@@ -1,58 +1,48 @@
 # Language Maturity Matrix
 
-Nyx supports ten languages at uneven depth. Calibrate expectations here before
-depending on Nyx for a given stack.
-
-Three signals drive the classifications:
-
-1. Rule depth: how many source / sanitizer / sink matchers the language has in
-   `src/labels/<lang>.rs`, and how many vulnerability classes (Cap bits) they
-   cover.
-2. Benchmark results: rule-level precision / recall / F1 on the synthetic
-   corpus, scored in
-   [`tests/benchmark/RESULTS.md`](https://github.com/nyx-sec/nyx/blob/master/tests/benchmark/RESULTS.md),
-   authoritative for case counts and per-language scores.
-3. Known weak spots, also in `RESULTS.md`: FPs and FNs the maintainers
-   deliberately left in the benchmark rather than suppressing, plus structural
-   engine limitations the corpus does not stress.
-
-The corpus has saturated: every real-CVE fixture fires, rule-level precision
-and recall are both 100%, all ten languages report rule-level F1 = 100.0%, and
-the aggregate is P=1.000, R=1.000, F1=1.000. F1 no longer separates tiers;
-rule depth, gated-sink coverage, and structural idioms the corpus does not
-fully stress (deep pointer aliasing in C/C++, framework-specific context) do.
-All parser integrations use tree-sitter and are stable, so parsing is not a
-differentiator.
-
----
+Support tiers describe how deeply Nyx analyzes each language. They account for
+the rules it ships, the language features exercised by its tests, and the
+constructs that can hide a finding in real code.
 
 ## Tier Summary
 
-| Tier | Languages | F1 | What to expect |
-|------|-----------|----|----------------|
-| **Stable** | Python, JavaScript, TypeScript | 100% | Deep rule sets, gated sinks (argument-role-aware), framework detection, extensive fixtures, and most advanced-analysis coverage (SSA two-level solve, context-sensitivity, symbolic execution, abstract interpretation). Safe to depend on in CI gates, with strict `--fail-on HIGH`. |
-| **Beta** | Go, Java, PHP, Ruby, Rust | 100% | Mid-depth rule sets with narrower cap coverage and **no gated sinks**. Cross-file flows work; some idioms (variable-typed method receivers, framework context, string interpolation, match-arm guards) are partially modeled. Usable in CI; review FP/FN lists before tightening gates. |
-| **Preview** | C, C++ | 100% on synthetic corpus | Taint follows STL containers (including `c_str()`), fluent builder chains, and inline class member functions; function pointers and deeper aliasing through `*p` / `p->field` are not tracked. Perfect scores on obvious unsafe-API uses are not a clean audit of a real codebase. Pair with clang-tidy, Clang Static Analyzer, or Infer. See [Preview tier](#preview-tier). |
-
----
+| Support tier | Languages | What to expect |
+| --- | --- | --- |
+| Stable | Python, JavaScript, TypeScript, Go, Java, PHP, Ruby, Rust | Broad source and sink coverage, rules that distinguish argument roles, and regression tests for how values flow through functions. Framework coverage varies by language. |
+| Preview | C, C++ | Common library calls and direct flows are covered. An indirect call or a write through an aliased pointer can break the trace. |
 
 ## Rule Coverage
 
-Classes are the vulnerability classes with source / sanitizer / sink matchers in
-each label file.
+All ten languages have input sources that can carry every taint category and
+registered sink rules that inspect individual arguments. The table counts
+distinct sink categories in each language’s built-in `RULES` table. Categories
+added only by argument-aware or framework-specific rules are outside this
+count. [Language rules](https://github.com/nyx-sec/nyx/tree/master/src/labels)
 
-| Language | Label file | Classes | Framework context |
-|----------|------------|---------|-------------------|
-| Python | [`python.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/python.rs) | Deep: HTML, URL, Shell, SQL, Code, SSRF, File I/O, Deserialization | Flask, Django, argparse source matchers; `flask_request` import-alias support |
-| JavaScript | [`javascript.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/javascript.rs) | Deep: HTML, URL, JSON, Shell, SQL, Code, SSRF, File I/O | Express, Koa, Fastify (in-file import scan when `package.json` is absent) |
-| TypeScript | [`typescript.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/typescript.rs) | Shares the JS ruleset, plus TS-specific grammar handling | Fastify via `detect_in_file_frameworks` (import-driven, no `package.json` required) |
-| Go | [`go.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/go.rs) | Mid-depth: HTML, URL, Shell, SQL, SSRF, Crypto, File I/O | Gin, Echo source matchers |
-| Java | [`java.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/java.rs) | Mid-depth: HTML, URL, Shell, SQL, Code, SSRF, Deserialization | Spring, JPA, Hibernate ORM rules; JNDI injection sinks |
-| PHP | [`php.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/php.rs) | HTML, URL, Shell, SQL, Code, SSRF, File I/O, Deserialization; `$_GET` / `$_POST` / `$_REQUEST` superglobal sources | Limited: Laravel raw methods only |
-| Ruby | [`ruby.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/ruby.rs) | HTML, Shell, SQL, Code, SSRF, File I/O, Deserialization | Rails helpers (`sanitize_sql`, `permit`, `require`) |
-| Rust | [`rust.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/rust.rs) | HTML, Shell, SQL, SSRF, Deserialization, File I/O | Axum, Actix, Rocket; widest source-side framework coverage of any language |
-| C | [`c.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/c.rs) | Sinks: Shell, File, SSRF, Format-String. Sanitizers: `sanitize_*` prefix and numeric-parse functions only | None |
-| C++ | [`cpp.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/cpp.rs) | C ruleset plus `std::cin` / `std::getline` sources and a wider numeric-sanitizer set covering the full `std::sto*` family | None |
+| Language | Base sink classes | Scored cases | Examples of library or framework coverage |
+| --- | ---: | ---: | --- |
+| Python | 13 | 206 | Flask, Django |
+| JavaScript | 14 | 198 | Express, Koa, Fastify |
+| TypeScript | 14 | 100 | Express, Fastify |
+| Go | 9 | 152 | net/http, Gin, Echo |
+| Java | 14 | 127 | Spring, Hibernate |
+| PHP | 11 | 87 | PDO, Laravel |
+| Ruby | 14 | 118 | Rails, OpenURI |
+| Rust | 9 | 173 | Axum, Actix, sqlx |
+| C | 6 | 66 | stdio, libcurl |
+| C++ | 6 | 38 | STL containers, libcurl |
+
+At `4a371611`, all ten languages scored 100% rule-level F1 on the enabled
+benchmark cases (1,265 scored, 14 disabled). The two earlier main-branch
+runs linked below recorded the same per-language results on the same corpus.
+These scores measure agreement with the fixture expectations.
+[Baseline accuracy job](https://github.com/nyx-sec/nyx/actions/runs/45284255732/job/138076328111) · [Run at `6c3bed9e`](https://github.com/nyx-sec/nyx/actions/runs/45205069187) · [Run at `8de5216d`](https://github.com/nyx-sec/nyx/actions/runs/45087189426)
+
+The SSA equivalence suite lowers fixtures in all ten languages and checks
+structural invariants. Each language also has a scored case that follows a
+path check across a function call. Together these exercise both the internal
+representation and the findings a user sees.
+[SSA equivalence tests](https://github.com/nyx-sec/nyx/blob/master/tests/ssa_equivalence_tests.rs) · [Benchmark manifest](https://github.com/nyx-sec/nyx/blob/master/tests/benchmark/ground_truth.json)
 
 ---
 
@@ -62,25 +52,16 @@ each label file.
 
 #### Python
 
-Gated sinks cover `Popen` and `subprocess.run/call` with activation-arg
-awareness. Most SSA-equivalence and symbolic-execution fixtures target Python,
-on top of extensive `.py` coverage under `tests/fixtures/` and the benchmark
-cases.
-
-Blind spot: f-string interpolation is not explicitly modeled as a distinct
-taint-producing construct, so string-formatting flows are caught by the general
-concatenation path.
+Tests cover calls from two sites into the same helper, including a constant
+argument at one site and a request value at the other. Argument-aware rules
+also model the shell option on Python subprocess calls.
 
 #### JavaScript
 
-Gated sinks (`setAttribute`, `parseFromString`), two-level SSA solve over
-top-level plus per-function scopes (`analyse_ssa_js_two_level`), prefix-locked
-SSRF suppression via StringFact, abstract-interpretation interval tracking.
-`tests/fixtures/` holds the largest `.js` set of any language.
-
-Blind spots: template literals lower through concatenation rather than a
-first-class taint operator, and dynamic property access (`obj[user]`) is
-conservatively treated.
+Nyx tracks values between top-level code and functions. DOM rules such as
+`setAttribute` use the attribute name to decide how to check the value.
+Cross-file tests exercise callbacks and HTML sanitizers. Dynamic property
+names can make a trace less precise.
 
 #### TypeScript
 
@@ -92,8 +73,6 @@ under `tests/fixtures/` plus the benchmark cases.
 Blind spot: `as any` casts and `any`-typed flows are handled conservatively,
 treated as tainted.
 
-### Beta tier
-
 #### Go
 
 `strings.Replace` and `strings.ReplaceAll` count as a sanitiser only when the
@@ -102,22 +81,23 @@ literal pair is a complete escape for the cap (see the symex limitations in
 metacharacter such as `;` is not one, so the `go-safe-009` fixture validates
 through a `strconv.Atoi` round trip instead.
 
-Gaps: no gated sinks, no deserialization class, and `fmt.Sprintf` is
-deliberately not a sink. Cap coverage is narrower than the Stable tier and
-argument-role-aware sink modeling is not yet implemented for Go, so production
-CI gates may surface additional FPs the corpus does not exercise.
+Argument-aware rules distinguish the URL from the other arguments to HTTP
+clients. Symbolic-execution fixtures cover URL escaping and paths through a
+`switch`. Calls through an implicitly satisfied Go interface can lose
+precision because the hierarchy pass does not enumerate its implementations.
 
 #### Java
 
-Gaps: no gated sinks. Variable-receiver method calls (`client.send(...)` vs
-`HttpClient.send(...)`) rely on type-qualified resolution from receiver-type
-inference; flows where the receiver type cannot be inferred are conservatively
-over-tainted on unusual builder chains.
+Nyx models Spring, JPA and Hibernate. For `Files.write`, it checks the path
+argument separately from the bytes being written. Fixtures cover URL
+encoding, switch branches and receiver types. Calls on unusual builder chains
+depend on Nyx being able to infer the receiver type.
 
 #### PHP
 
-Gaps: no gated sinks. `echo` language-construct detection is wired, but its
-inner-argument propagation is narrower than function-call sinks.
+For a parameterized database call, Nyx distinguishes the SQL text from the
+bound values. Fixtures cover closures, path validation across functions and
+the difference between a constant query and a query built from request data.
 
 #### Ruby
 
@@ -128,46 +108,48 @@ chained-call wrappers (`YAML.safe_load(File.read(filename))`,
 sink for cross-function summary extraction, so the outer call does not strip
 the sink classification on the helper.
 
-Gaps: string interpolation inside shell and SQL strings is recognized
-structurally but not modeled as a distinct operator, and `begin/rescue/ensure`
-exception-edge wiring is not implemented.
+Ruby’s control-flow tests cover exception edges through `begin`, `rescue` and
+`ensure`. Symbolic-execution fixtures also exercise Ruby’s string-escaping
+functions.
 
 #### Rust
 
-Rust holds the largest per-language adversarial corpus, and PathFact-driven
-path-domain narrowing covers the `rs-safe-*` regression set. The narrow
-sanitizer rule set (prefix and type-coercion only) is the primary reason Rust
-is not Stable: engine-side path/typed sanitizer recognition (PathFact)
-compensates, but the ruleset itself is shallow.
+Rust’s argument-aware rules distinguish filesystem paths from data being
+written and SQL text from bound parameters. The rules cover SQL libraries
+such as `sqlx` and `rusqlite`, deserialization, and outbound HTTP clients
+including `reqwest`, `hyper`, `surf` and `ureq`.
 
-Class coverage: SQL (`rusqlite`, `sqlx`, `diesel`, `postgres`),
-Deserialization (`serde_yaml`, `bincode`, `rmp_serde`, `ciborium`, `ron`,
-`toml`), file I/O (`fs::remove_file/dir/rename/copy`), and the `reqwest` SSRF
-builder chain.
+Rust fixtures exercise path checks across function calls, including helpers
+that return an `Option` and callers that inspect it in a `match` arm.
 
-PathFact-narrowed shapes (`src/abstract_interp/path_domain.rs` plus
-per-return-path PathFact entries on `SsaFuncSummary`) cover
-`.replace("..","")` sanitisers, negative-validation returns, match-arm guards
-via condition lifting, static-map lookups, `.contains("..")` +
-`.starts_with('/')` rejection, Option-returning user sanitisers,
-`Path::new(p).is_absolute()` typed rejection, cross-function `.contains("..")`
-rejection, and the `CVE-2018-20997` / `CVE-2022-36113` / `CVE-2024-24576`
-patch shapes.
+Native calls through FFI can take the data flow outside the Rust source that
+Nyx can analyze.
 
-Not yet covered: unsafe FFI / `std::mem::transmute` (no rules), Tokio
-`process::Command` async variants (not distinguished from sync), and
-`hyper` / `surf` / `ureq` SSRF clients (reqwest family only).
+### Beta tier
+
+No language currently falls in this tier.
 
 ### Preview tier
 
-C and C++ remain **Preview** despite 100% rule-level F1 on the synthetic
-corpus. The engine now follows taint through the constructs listed below, so
-the gap between "passes the synthetic corpus" and "would catch the same flow on
-a real codebase" is narrower than the numbers suggest. It is not zero: deep
-pointer aliasing and function pointers are the biggest remaining gaps, and both
-are pervasive in real C/C++ code.
+C and C++ score well on the benchmark, including cases that pass data through
+a helper. Their Preview classification reflects the prevalence of indirect
+calls and pointer aliasing in systems code. Those constructs can hide a
+flow even when Nyx recognizes both the input and the eventual operation.
 
-**What works:**
+Field-sensitive analysis can follow a direct field access. Writes through
+arbitrary pointer aliases and updates to individual array elements can still
+lose the connection between an input and its use.
+[Pointer-analysis limits](advanced-analysis.md)
+
+#### C
+
+Nyx models argument roles in calls such as `fprintf`, where the format
+string and its arguments serve different purposes. A control-flow regression
+test checks that Nyx distinguishes a call through a local function pointer
+from a direct call to a function of the same name. The pointer’s target can
+still be unresolved. [Control-flow tests](https://github.com/nyx-sec/nyx/blob/master/src/cfg/cfg_tests.rs)
+
+#### C++
 
 - STL container flow through `std::vector`, `std::string`, and map containers:
   `vec.push_back(tainted)` then `vec.front().c_str()` carries taint into a
@@ -189,39 +171,13 @@ are pervasive in real C/C++ code.
   as C++ alongside `.cpp` and `.c++`. `.h` still routes to C, intentionally,
   since it's ambiguous without a build system.
 
-**Still not modeled** (common to both C and C++):
-
-- Deep pointer aliasing: taint through `*p`, `p->field`, and arbitrary pointer
-  arithmetic is not tracked through arbitrary aliased writes. Field-sensitive
-  points-to (see [Advanced analysis](advanced-analysis.md)) handles the "lock
-  on a sub-field" case but is not a general escape analysis.
-- Function pointers and callback dispatch: an indirect call through
-  `void (*fn)(char *)` resolves to no callee, so cross-pointer flows are
-  invisible.
-- Array-element taint by index: writes to `buf[i]` do not always propagate
-  taint to `buf` as a whole; subscript-handling helps the general case but
-  doesn't make `buf` an alias for every element.
-- Nested classes beyond one level (C++ only).
-
-#### C
-
-Gaps: no framework rules, no gated sinks. The structural limitations above are
-the dominant concern, and rule additions alone will not lift C out of Preview.
-
-#### C++
-
-Gaps: still no framework rules and no gated sinks. The structural blind spots
-are narrower than they were a release ago (see the list above), but function
-pointers and the harder pointer-aliasing patterns still produce false
-negatives.
-
 ---
 
 ## How the tiers were assigned
 
-Because rule-level F1 has saturated for nine of ten languages, tier boundaries
-are drawn on rule depth and engine coverage of real-world idioms, not benchmark
-scores alone.
+Rule breadth, benchmark performance and advanced-analysis fixtures determine
+the tier. Structural gaps in common language features can warrant Preview even
+when the benchmark score is high.
 
 **Stable** requires all three:
 
@@ -232,10 +188,8 @@ scores alone.
 - Fixtures for the language that exercise advanced analysis (SSA lowering,
   context-sensitivity, symbolic execution, abstract interpretation).
 
-**Beta** is benchmark F1 in the mid-90s or higher on a meaningful corpus with
-at least one Stable criterion failing, usually no gated sinks or a sanitizer
-rule set narrow enough that the engine compensates structurally rather than via
-the ruleset.
+**Beta** applies when a language scores in the mid-90s or higher on a
+meaningful corpus but falls short of at least one Stable criterion.
 
 **Preview** means documented structural blind spots for constructs pervasive in
 typical codebases for that language: for C and C++, deep pointer aliasing,
@@ -250,22 +204,12 @@ future additions whose corpus has not yet stabilised.
 
 ## What this means for you
 
-On Beta-tier languages, expect occasional FP triage on production code, since
-the synthetic corpus does not cover every framework idiom; the weak-spot lists
-above say what to skim for. On Preview-tier, treat findings as a starting point
-for manual review rather than authoritative: STL container flow and builder
-chains are tracked, deep pointer aliasing and function pointers are not, so a
-clean report does not tell you what the engine could not see.
+For a Stable language, check which of your frameworks and libraries Nyx
+recognizes when deciding which findings should fail CI. For C and C++,
+review pointer-heavy paths with a complementary tool such as clang-tidy or
+the Clang Static Analyzer.
 
-The shortest path to raising a language's tier is contributing sink matchers
-and gated-sink registrations. Label files live at `src/labels/<lang>.rs`,
-benchmark cases at `tests/benchmark/corpus/<lang>/`.
-
-With C or C++ as a primary stack, Nyx will surface real findings on obvious
-unsafe-API uses, but budget review time and combine it with `clang-tidy` or the
-Clang Static Analyzer. Rust is now Beta-tier and suitable as a CI gate; pair
-with `cargo-audit` for dependency CVEs.
-
-Benchmark thresholds in `tests/benchmark_test.rs` sit ~5 pp below current
-baselines, so any drop in a language's F1 fails CI. Tier promotions require
-sustained benchmark performance, not just rule additions.
+When reassessing a tier, inspect the language’s source and sink rules, its
+advanced-analysis fixtures and sustained per-language benchmark results.
+A higher score on the same corpus cannot demonstrate coverage of a language
+feature the corpus does not exercise.

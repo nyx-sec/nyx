@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/nyx-readme-header.png" alt="NYX" width="640"/>
 
-**本地优先的安全扫描器，带沙箱动态验证和浏览器 UI。在本地扫描代码仓库并在浏览器中分诊处理，无需云端、无需账号。**
+**本地优先的安全扫描器，支持沙箱动态验证。在本地扫描代码仓库，在浏览器中审查告警，无需云服务或账号。**
 
 [![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
@@ -17,7 +17,7 @@
 ## Nyx 能发现哪些问题
 
 - **跨文件的 SQL 注入。** 请求处理函数把搜索词传给另一个文件中的数据库函数。Nyx 跟踪这个值，指出它在哪里被拼进 SQL 语句。
-- **缺少资源归属校验。** 处理函数按请求中的文档 ID 更新记录。如果 Nyx 在这条路径上找不到确认当前用户有权编辑该文档的检查，就会给出告警。
+- **缺少资源归属校验。** 处理函数按请求中的文档 ID 更新记录。如果这条路径上缺少对当前用户编辑权限的校验，Nyx 就会给出告警。
 - **资源管理错误。** 错误处理分支已经关闭了文件，随后又进入公共清理逻辑，再次关闭同一文件。Nyx 可以标出第二次关闭的位置。
 
 你也可以用自定义规则描述项目自己的函数。例如，如果项目封装了 HTML 转义函数，可以用规则告诉 Nyx，该函数的返回值已经过 HTML 输出所需的转义。[检测器指南](docs/detectors.md) · [自定义规则示例](docs/configuration.md#custom-rules-for-a-nodejs-project)
@@ -54,7 +54,7 @@ Nyx 会在浏览器中打开本地界面 `http://localhost:9700`。点击 **Star
 
 | 验证结果 | 含义 |
 | --- | --- |
-| `Confirmed` | 在本次测试条件下，Nyx 观察到了告警描述的行为。正常对照输入未触发该行为。 |
+| `Confirmed` | 在本次测试条件下，Nyx 观察到了告警描述的行为。 |
 | `PartiallyConfirmed` | 执行过程到达了告警指出的操作。实际影响仍需审查。 |
 | `NotConfirmed` | 检查已完成，但未观察到告警描述的行为。关闭告警前，仍应审查静态证据。 |
 | `Inconclusive` | 检查未能得出可靠结论。具体原因可能是构建失败或超时。 |
@@ -121,11 +121,12 @@ Nyx 在第一次扫描时建立本地 SQLite 索引。再次扫描时，如果�
 
 ## 语言支持
 
-| 成熟度 | 语言 |
+以下级别反映各语言的静态分析覆盖情况。
+
+| 支持级别 | 语言 |
 | --- | --- |
-| 稳定 | Python、JavaScript、TypeScript |
-| 测试版 | Go、Java、PHP、Ruby、Rust |
-| 预览版 | C、C++ |
+| 稳定 | Python、JavaScript、TypeScript、Go、Java、PHP、Ruby、Rust |
+| 预览 | C、C++ |
 
 Nyx 可以在同一种受支持的语言内跟踪函数调用。涉及跨语言调用、运行时反射或多层指针别名时，分析得到的路径可能不完整。测试集将已公开安全公告中的问题代码和修复版本配对，检查相应规则能否在原版中标出相关操作，以及在修复后是否还会对同一位置给出告警。[各语言覆盖范围与局限](docs/language-maturity.md) · [基准测试结果](tests/benchmark/RESULTS.md) · [CVE 测试用例](tests/benchmark/cve_corpus/)
 

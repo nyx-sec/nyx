@@ -55,7 +55,7 @@ Nyx opens the local UI at `http://localhost:9700`. Choose **Start scan**, then o
 
 | Verdict | How to read it |
 | --- | --- |
-| `Confirmed` | Nyx observed the reported effect under the test conditions. The benign control stayed clean. |
+| `Confirmed` | Nyx observed the reported effect under the test conditions. |
 | `PartiallyConfirmed` | Execution reached the operation named in the finding. Its impact still needs review. |
 | `NotConfirmed` | The check ran without observing the reported effect. Review the static evidence before closing the finding. |
 | `Inconclusive` | The check could not yield a reliable result. The reason may be a build failure or a timeout. |
@@ -122,10 +122,11 @@ In the example above, appending a comment to `storage.py` can leave both callers
 
 ## Language coverage
 
-| Maturity | Languages |
+These tiers describe static analysis coverage.
+
+| Support tier | Languages |
 | --- | --- |
-| Stable | Python, JavaScript, TypeScript |
-| Beta | Go, Java, PHP, Ruby, Rust |
+| Stable | Python, JavaScript, TypeScript, Go, Java, PHP, Ruby, Rust |
 | Preview | C, C++ |
 
 Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve deep pointer aliasing can be incomplete. The corpus pairs vulnerable code from published advisories with its fix. These cases check that the rule flags the relevant operation in the vulnerable version and stays quiet at that site in the patched version. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
