@@ -1,302 +1,132 @@
-<div align="center">
-  <img src="assets/nyx-readme-header.png" alt="NYX" width="640"/>
+<h1 align="center"><img src="assets/nyx-readme-header.png" alt="Nyx" width="560"></h1>
 
-**A local-first security scanner with sandboxed dynamic verification and a browser UI. Scan your repo and triage in your browser, with no cloud and no account.**
+<p align="center">
+  <a href="https://crates.io/crates/nyx-scanner"><img alt="Crates.io version" src="https://img.shields.io/crates/v/nyx-scanner.svg"></a>
+  <a href="https://github.com/nyx-sec/nyx/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master"></a>
+  <a href="LICENSE"><img alt="GPL v3 or later" src="https://img.shields.io/badge/license-GPLv3%2B-blue.svg"></a>
+</p>
 
-[![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
-[![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxscan.dev%2Fdocs-blue)](https://nyxscan.dev/docs/)
+Nyx is a local security scanner for source code. It follows data across function calls and files, checks how resources are acquired and released, and points reviewers to the lines behind each finding. Use it from the terminal, in CI, or through the browser UI. Scans run on your machine and require no account.
 
-English · [简体中文](./README.zh-CN.md)
-</div>
+[Documentation](https://nyxscan.dev/docs/) · [Releases](https://github.com/nyx-sec/nyx/releases) · [简体中文](README.zh-CN.md)
 
-<p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx UI walkthrough: empty Welcome state, kicking off a scan, the populated overview with Health Score, drilling into a HIGH finding's flow visualizer, then the triage flow" width="900"/></p>
+## Scan a project
 
----
+Prebuilt binaries are available for Linux, macOS and Windows. To install from Cargo, use Rust 1.89 or later. [Release downloads](https://github.com/nyx-sec/nyx/releases)
 
-## Scan locally, browse locally
-
-Nyx runs cross-language taint analysis on your repository, then verifies Medium or higher confidence findings by running small sandboxed harnesses against the real code. Results are served to a React UI bound to `127.0.0.1`. You get severity, static evidence, dynamic verdicts, and a step-by-step **flow visualiser** that walks the dataflow from source → sanitizer → sink. Triage decisions persist to `.nyx/triage.json`, which commits alongside your code so the team shares one triage state.
-
-```bash
-cargo install nyx-scanner
-nyx scan           # runs the analyzer, caches findings in .nyx/
-nyx serve          # opens http://localhost:9700 in your browser
+```sh
+cargo install --locked nyx-scanner
 ```
 
-Everything stays on your machine: loopback-only bind, host-header enforcement, CSRF on every mutation, no remote telemetry, no login.
+Run the static checks from the root of the repository you want to review.
 
-<p align="center"><img src="assets/screenshots/overview.png" alt="Overview dashboard for a small JS app: Health Score C 78 with the five-component breakdown (Severity pressure, Confidence quality, Trend, Triage coverage, Regression resistance), 3 findings detected, OWASP A03 and A02 buckets, confidence distribution and issue category bars, top affected files" width="900"/></p>
-
----
-
-## What's in the UI
-
-| Page | What it shows |
-|---|---|
-| **Overview** | Dashboard: finding counts by severity, top offenders, engine profile summary |
-| **Findings** | Browsable list with severity badges, triage status, rule filter, language filter |
-| **Finding detail** | Flow-path visualiser with numbered steps (source → sanitizer → sink), dynamic verdicts, code snippets, evidence, cross-file markers, triage dropdown |
-| **Triage** | Bulk update states (open, investigating, fixed, false_positive, accepted_risk, suppressed), audit trail, import/export JSON |
-| **Explorer** | File tree with per-file symbol list and finding overlay |
-| **Scans** | Run history, metrics, diff two scans to see what changed |
-| **Rules** | Built-in and custom rules per language; add rules from the UI |
-| **Config** | Live config editor; reload without restart |
-
-
-`nyx serve` flags: `--port <N>` (default `9700`), `--host <addr>` (loopback only: `127.0.0.1`, `localhost`, or `::1`), `--no-browser`. See `[server]` in `nyx.conf` for persistent settings, and the [Browser UI guide](https://nyxscan.dev/docs/serve.html) for the page-by-page UI tour and security model.
-
----
-
-## CLI for CI
-
-The same engine runs headless for CI pipelines. SARIF output uploads directly to GitHub Code Scanning.
-
-<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="nyx scan console output: HIGH taint findings across a JS and Python file with source → sink arrows" width="820"/></p>
-
-```bash
-# Fail the job on medium or higher, emit SARIF
-nyx scan --format sarif --fail-on MEDIUM > results.sarif
-
-# Ad-hoc JSON, no index
-nyx scan ./server --format json --index off
-
-# AST patterns only (fastest; skips CFG + taint)
-nyx scan --mode ast
-
-# Engine-depth shortcut: fast | balanced (default) | deep
-# `deep` adds symex + demand-driven backwards taint for higher precision at ~2-3× cost
-nyx scan --engine-profile deep
+```sh
+nyx scan . --no-verify
 ```
 
-Forward cross-file taint runs in every profile. Symex and the demand-driven backwards walk are opt-in. Turn them on either via `--engine-profile deep`, or individually (`--symex`, `--backwards-analysis`). See the [CLI reference](https://nyxscan.dev/docs/cli.html#engine-depth-profile) for the full toggle matrix.
+A finding includes the rule, location, severity and confidence. For a data-flow finding, follow the reported path from the input to the operation that uses it. This lets you check, for example, whether a request parameter supplies SQL text or is passed separately as a bound value. In the default build, eligible findings also go through runtime verification unless you pass `--no-verify`.
 
-### GitHub Action
+To review a project in the browser, run `nyx serve .` and start a scan from the UI. The server opens on the loopback interface at `http://localhost:9700`. You can inspect the evidence, compare scans and record triage decisions. With the default triage sync setting, those decisions are written to `.nyx/triage.json` in the repository so teammates can share them through version control.
 
-```yaml
-- uses: nyx-sec/nyx@v0.9.0
-  with:
-    format: sarif
-    fail-on: MEDIUM
-- uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: nyx-results.sarif
-```
+<p align="center"><img src="assets/screenshots/overview.png" alt="Nyx scan overview with findings grouped by severity, issue category and affected file" width="820"></p>
 
-Inputs: `path`, `version`, `format` (`sarif`|`json`|`console`), `fail-on`, `args`, `token`. Outputs: `finding-count`, `sarif-file`, `exit-code`, `nyx-version`. Linux and macOS runners (x86_64, ARM64).
+## How a full static scan works
 
----
-
-## Install
-
-**Cargo (recommended):**
-```bash
-cargo install nyx-scanner
-```
-
-**Pre-built binaries:** Grab the archive for your platform from [Releases](https://github.com/nyx-sec/nyx/releases), verify against `SHA256SUMS` (and the detached `SHA256SUMS.asc` GPG signature, when present), unzip, and drop `nyx` on your `PATH`.
-
-```bash
-# Optional: verify the checksum file's GPG signature (when SHA256SUMS.asc is published)
-gpg --verify SHA256SUMS.asc SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing
-unzip nyx-x86_64-unknown-linux-gnu.zip && chmod +x nyx && sudo mv nyx /usr/local/bin/
-```
-
-**From source:**
-```bash
-git clone https://github.com/nyx-sec/nyx.git
-cd nyx && cargo build --release
-```
-
-Requires stable Rust 1.89+. The frontend is compiled and embedded in the binary at build time, so there is no separate install step for `nyx serve`.
-
----
-
-## Languages
-
-All 10 languages parse via tree-sitter and run through the full pipeline, but rule depth and engine coverage are uneven. Benchmark F1 on the synthetic corpus at [`tests/benchmark/ground_truth.json`](tests/benchmark/ground_truth.json) is 100% across all ten languages at the last measured baseline (see [`tests/benchmark/RESULTS.md`](tests/benchmark/RESULTS.md)), so F1 alone no longer separates the tiers. Tiering reflects rule depth, gated-sink coverage, and structural idioms the synthetic corpus does not fully stress:
-
-| Tier | Languages | F1 | Use as a CI gate? |
-|---|---|---|---|
-| **Stable** | Python, JavaScript, TypeScript | 100% | Yes |
-| **Beta** | Java, PHP, Ruby, Rust, Go | 100% | Yes, with light FP triage |
-| **Preview** | C, C++ | 100% on synthetic corpus | No. STL container flow, builder chains, and inline class member functions are tracked, but deep pointer aliasing and function pointers are not. Pair with clang-tidy or Clang Static Analyzer |
-
-All real-CVE fixtures fire and the corpus carries zero open FPs at the recorded baseline (P=R=F1=1.000). Per-dimension detail and known blind spots live on the [Language maturity page](https://nyxscan.dev/docs/language-maturity.html).
-
-### Validated against real CVEs
-
-The corpus also holds a small set of vulnerable/patched pairs extracted from published advisories, so the benchmark floor is defended by regression protection on demonstrably real bugs rather than just synthetic analogues. Nyx fires on the vulnerable file and emits zero findings on the patched file for each pair.
-
-| CVE | Project | Language | Class |
-|---|---|---|---|
-| [CVE-2023-48022](https://nvd.nist.gov/vuln/detail/CVE-2023-48022) | Ray | Python | Command injection |
-| [CVE-2017-18342](https://nvd.nist.gov/vuln/detail/CVE-2017-18342) | PyYAML | Python | Deserialization |
-| [CVE-2019-14939](https://nvd.nist.gov/vuln/detail/CVE-2019-14939) | mongo-express | JavaScript | Code execution (`eval`) |
-| [CVE-2023-22621](https://nvd.nist.gov/vuln/detail/CVE-2023-22621) | Strapi | JavaScript | Code execution (SSTI) |
-| [CVE-2025-64430](https://nvd.nist.gov/vuln/detail/CVE-2025-64430) | Parse Server | JavaScript | SSRF |
-| [CVE-2023-26159](https://nvd.nist.gov/vuln/detail/CVE-2023-26159) | follow-redirects | TypeScript | SSRF |
-| [GHSA-4x48-cgf9-q33f](https://github.com/advisories/GHSA-4x48-cgf9-q33f) | Novu | TypeScript | SSRF |
-| [CVE-2026-25544](https://nvd.nist.gov/vuln/detail/CVE-2026-25544) | Payload CMS | TypeScript | SQL injection |
-| [CVE-2022-30323](https://nvd.nist.gov/vuln/detail/CVE-2022-30323) | hashicorp/go-getter | Go | Command injection |
-| [CVE-2024-31450](https://nvd.nist.gov/vuln/detail/CVE-2024-31450) | owncast | Go | Path traversal |
-| [CVE-2023-3188](https://nvd.nist.gov/vuln/detail/CVE-2023-3188) | owncast | Go | SSRF |
-| [CVE-2026-41422](https://github.com/daptin/daptin/security/advisories/GHSA-rw2c-8rfq-gwfv) | daptin | Go | SQL injection |
-| [CVE-2015-7501](https://nvd.nist.gov/vuln/detail/CVE-2015-7501) | Apache Commons Collections | Java | Deserialization |
-| [CVE-2017-12629](https://nvd.nist.gov/vuln/detail/CVE-2017-12629) | Apache Solr | Java | Command injection |
-| [CVE-2022-1471](https://nvd.nist.gov/vuln/detail/CVE-2022-1471) | SnakeYAML | Java | Deserialization |
-| [CVE-2022-42889](https://nvd.nist.gov/vuln/detail/CVE-2022-42889) | Apache Commons Text | Java | Code execution |
-| [GHSA-h8cj-hpmg-636v](https://github.com/advisories/GHSA-h8cj-hpmg-636v) | Appsmith | Java | SQL injection |
-| [CVE-2013-0156](https://nvd.nist.gov/vuln/detail/CVE-2013-0156) | Ruby on Rails | Ruby | Deserialization |
-| [CVE-2020-8130](https://nvd.nist.gov/vuln/detail/CVE-2020-8130) | Rake | Ruby | Command injection |
-| [CVE-2021-21288](https://nvd.nist.gov/vuln/detail/CVE-2021-21288) | CarrierWave | Ruby | SSRF |
-| [CVE-2023-38337](https://nvd.nist.gov/vuln/detail/CVE-2023-38337) | rswag-api | Ruby | Path traversal |
-| [CVE-2017-9841](https://nvd.nist.gov/vuln/detail/CVE-2017-9841) | PHPUnit | PHP | Code execution (`eval`) |
-| [CVE-2018-15133](https://nvd.nist.gov/vuln/detail/CVE-2018-15133) | Laravel | PHP | Deserialization |
-| [CVE-2018-20997](https://nvd.nist.gov/vuln/detail/CVE-2018-20997) | tar-rs | Rust | Path traversal |
-| [CVE-2022-36113](https://nvd.nist.gov/vuln/detail/CVE-2022-36113) | cargo | Rust | Path traversal |
-| [CVE-2024-24576](https://nvd.nist.gov/vuln/detail/CVE-2024-24576) | Rust stdlib | Rust | Command injection |
-| [CVE-2023-42456](https://rustsec.org/advisories/RUSTSEC-2023-0069.html) | sudo-rs | Rust | Path traversal |
-| [CVE-2024-32884](https://rustsec.org/advisories/RUSTSEC-2024-0335.html) | gitoxide | Rust | Command injection |
-| [CVE-2025-53549](https://rustsec.org/advisories/RUSTSEC-2025-0043.html) | matrix-rust-sdk | Rust | SQL injection |
-| [CVE-2016-3714](https://nvd.nist.gov/vuln/detail/CVE-2016-3714) | ImageMagick (ImageTragick) | C | Command injection |
-| [CVE-2019-18634](https://nvd.nist.gov/vuln/detail/CVE-2019-18634) | sudo (pwfeedback) | C | Memory safety |
-| [CVE-2019-13132](https://nvd.nist.gov/vuln/detail/CVE-2019-13132) | ZeroMQ libzmq | C++ | Memory safety |
-| [CVE-2022-1941](https://nvd.nist.gov/vuln/detail/CVE-2022-1941) | Protocol Buffers | C++ | Memory safety |
-| [CVE-2025-69662](https://nvd.nist.gov/vuln/detail/CVE-2025-69662) | geopandas | Python | SQL injection |
-| [CVE-2026-33626](https://nvd.nist.gov/vuln/detail/CVE-2026-33626) | LMDeploy | Python | SSRF |
-
-Fixtures live under [`tests/benchmark/cve_corpus/`](tests/benchmark/cve_corpus/) with upstream attribution headers.
-
-<!--
-### Real-world findings
-
-- **Nextcloud server**, [PR #59979](https://github.com/nextcloud/server/pull/59979), merged. The runtime decoder for this column already restricted `allowed_classes`, but the repair routine called `unserialize()` without it, so magic methods on referenced classes could still run. Fix matches the runtime path.
--->
-
----
-
-## How it works
-
-Two passes over the filesystem, with an optional SQLite index to skip unchanged files:
+Both passes use parallel workers. In the first pass, Nyx parses files independently and summarizes what each function reads, returns and passes to other calls. Once those summaries are available, the second pass follows calls across files in dependency order. In the example below, the API handler and background job can be checked together once their shared storage helper has been analyzed.
 
 ```mermaid
-flowchart LR
-    Repo["Repository files"] --> Pass1["Pass 1 per file<br/>tree-sitter, CFG, SSA"]
-    Pass1 --> Summaries["Function summaries<br/>sources, sinks, sanitizers, points-to"]
-    Summaries --> Index["SQLite index<br/>optional incremental cache"]
-    Index --> Pass2["Pass 2 cross-file<br/>global summaries, k=1 inline, SCC fixpoint"]
-    Pass2 --> Rank["Rank and dedupe<br/>severity, evidence, exploitability"]
-    Rank --> Verify["Dynamic verification<br/>sandboxed harnesses, verdicts"]
-    Verify --> Output["Console, JSON, SARIF<br/>and browser UI"]
+---
+config:
+  flowchart:
+    nodeSpacing: 20
+    rankSpacing: 30
+    padding: 12
+    subGraphTitleMargin:
+      top: 4
+      bottom: 14
+---
+flowchart TB
+    accTitle: Parallel work in a two-pass scan
+    accDescr: Three files are summarized independently. Both callers can be analyzed in parallel after their shared helper.
+    subgraph pass1["Pass 1 · parallel summaries"]
+        readApi["api.py"]
+        readDb["storage.py"]
+        readJob["jobs.py"]
+    end
+    readApi --> callGraph["Build the call graph"]
+    readDb --> callGraph
+    readJob --> callGraph
+    subgraph pass2["Pass 2 · check callees first"]
+        helper["storage.py"] --> api["api.py"]
+        helper --> job["jobs.py"]
+    end
+    callGraph --> pass2
+    api --> findings["Rank findings for review"]
+    job --> findings
 ```
 
-1. **Pass 1**: parse each file via tree-sitter, build an intra-procedural CFG (petgraph), lower to pruned SSA (Cytron phi insertion over dominance frontiers), and export per-function summaries (source/sanitizer/sink caps, taint transforms, points-to, callees).
-2. **Summary merge**: union all per-file summaries into a `GlobalSummaries` map.
-3. **Pass 2**: re-analyze each file with cross-file context under bounded context sensitivity (k=1 inlining for intra-file callees, SCC fixpoint capped at 64 iterations, and summary fallback for callees above the inline body-size cap). A forward dataflow worklist propagates taint through the SSA lattice with guaranteed convergence. Call-graph SCCs iterate to fixed-point (within the cap) so mutually recursive functions get accurate summaries.
-4. **Rank, dedupe, verify, emit**: findings are scored by severity × evidence strength × source-kind exploitability. Medium or higher confidence findings are dynamically verified by default, then results are emitted to console, JSON, SARIF, and the browser UI.
+Callers see their callees’ updated summaries. For mutually recursive functions, Nyx repeats the analysis until the summaries stabilize or it reaches an iteration limit. The same scan also checks syntax patterns, control flow and resource lifetimes. [Detector guide](docs/detectors.md)
 
-Detector families: taint (cross-file source→sink, with cap-specific rule classes for SQLi, XSS, command/code exec, deserialization, SSRF, path traversal, format string, crypto, LDAP injection, XPath injection, HTTP header / response splitting, open redirect, server-side template injection, XXE, prototype pollution, data exfiltration, and the auth fold-in), CFG structural (auth gaps, unguarded sinks, resource leaks), state model (use-after-close, double-close, must-leak, unauthed-access), AST patterns (tree-sitter structural match). Full detector docs: [Detectors](https://nyxscan.dev/docs/detectors.html).
+## What happens after an edit
 
+The first indexed scan builds its SQLite index as it analyzes the project. On the next run, Nyx reuses a result when the file contents and settings still match and every cross-file lookup it used gives the same answer. Nyx restores both the findings and the summary updates that later callers need. An edit to a helper can change a caller’s finding even if the caller’s file is untouched. Appending a comment to the helper can leave all its callers’ results reusable.
+
+```mermaid
 ---
-
-## Verify findings dynamically
-
-Static analysis says a sink is reachable. Dynamic verification tries to prove it. With `--verify` (on by default), Nyx builds a small harness around each Medium-or-higher finding, runs it in a sandbox against a curated payload corpus, and stamps a verdict onto the finding.
-
-```bash
-nyx scan --verify          # build + run a harness per finding (default)
-nyx scan --no-verify       # static analysis only, for fast local loops
+config:
+  flowchart:
+    nodeSpacing: 20
+    rankSpacing: 30
+    padding: 12
+---
+flowchart TB
+    accTitle: How an indexed rescan decides what to reuse
+    accDescr: A cached file or recursive group is reused if its contents and analysis inputs still match. Otherwise its findings and summaries are recomputed.
+    unit["File or recursive group"] --> check{"Cache still valid?"}
+    check -->|Yes| reuse["Replay cached results"]
+    check -->|No| analyze["Recheck and save"]
+    reuse --> callers["Continue to callers"]
+    analyze --> callers
 ```
 
-A finding is **Confirmed** only when an attacker-controlled payload fires the sink *and* a paired benign control stays clean. That differential rule, plus behavioral oracles (a template that renders `49`, a deserializer that resolves a gadget class, a redirect that leaves the origin), keeps the verifier from confirming on an echoed string. Sinks behind a recognized guard demote to `ConfirmedWithKnownGuard`; sinks reached without a completed exploit chain land as `PartiallyConfirmed`.
+The indexing benchmarks on `master` measured the following wall times for repeat scans. The unchanged columns compare the previous index with the index that also reuses cross-file results. [Benchmark details and edit scenarios](https://github.com/nyx-sec/nyx/pull/131)
 
-Coverage spans 18 verifiable capability classes and 120+ registered adapters across all ten languages (Flask, Django, Express, NestJS, Spring, Rails, Laravel, Gin, Axum, and more), with per-language build pools and copy-on-write workdirs to keep the per-finding cost low. Confirmed findings write a hermetic repro bundle with a `reproduce.sh`. Runs are deterministic: every payload is seeded from the spec hash.
+| Repository | Unchanged, previous index | Unchanged, current index | One-file edits, current index |
+| --- | ---: | ---: | ---: |
+| Gitea | 9.65 s | 🟢 1.15 s | 1.2–1.8 s |
+| Strapi | 12.1 s | 🟢 1.6 s | 1.8–2.1 s |
 
-```bash
-# CI: fail the build if a new Confirmed finding appears vs. a baseline
-nyx scan --baseline .nyx/baseline.json --gate no-new-confirmed
+Indexing is automatic. Use `--index off` for a one-off scan or `--index rebuild` to rebuild the project index. Nyx keeps the database in the platform’s local application data directory.
+
+## Use in CI
+
+To use High severity as your CI threshold, write the findings to SARIF and let Nyx set the job status. This command returns exit code 1 when an active finding reaches the threshold.
+
+```sh
+nyx scan . --no-verify --format sarif --fail-on HIGH > nyx.sarif
 ```
 
-Backends: Docker (preferred, network-blocked by default) or an in-process runner with `--harden {standard,strict}`. Full matrix, oracle list, and limitations: [Dynamic verification](https://nyxscan.dev/docs/dynamic.html).
+For integrations that consume individual findings, use `--format json`. The repository also includes a GitHub Action. [Action inputs and outputs](action.yml) · [CLI reference](docs/cli.md) · [Output formats](docs/output.md)
 
----
+## Language coverage
 
-## Configuration
+| Maturity | Languages |
+| --- | --- |
+| Stable | Python, JavaScript, TypeScript |
+| Beta | Go, Java, PHP, Ruby, Rust |
+| Preview | C, C++ |
 
-Config merges `nyx.conf` (defaults) and `nyx.local` (your overrides) from the platform config directory (`~/.config/nyx/` on Linux, `~/Library/Application Support/nyx/` on macOS, `%APPDATA%\nyx\config\` on Windows).
+Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve deep pointer aliasing can be incomplete. The test corpus includes vulnerable and patched examples from published advisories. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
 
-```toml
-[scanner]
-mode         = "full"        # full | ast | cfg | taint
-min_severity = "Medium"
+## Project
 
-[server]
-host = "127.0.0.1"
-port = 9700
-open_browser = true
+[Installation](docs/installation.md) · [Configuration](docs/configuration.md) · [Browser UI](docs/serve.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-# Project-specific sanitizer
-[[analysis.languages.javascript.rules]]
-matchers = ["escapeHtml"]
-kind     = "sanitizer"
-cap      = "html_escape"
-```
+<details>
+<summary>Development and AI use</summary>
 
-Or add rules interactively: `nyx config add-rule --lang javascript --matcher escapeHtml --kind sanitizer --cap html_escape`. Caps: `env_var`, `html_escape`, `shell_escape`, `url_encode`, `json_parse`, `file_io`, `fmt_string`, `sql_query`, `deserialize`, `ssrf`, `data_exfil`, `code_exec`, `crypto`, `unauthorized_id`, `ldap_injection`, `xpath_injection`, `header_injection`, `open_redirect`, `ssti`, `xxe`, `prototype_pollution`, `all`. Full schema: [Configuration](https://nyxscan.dev/docs/configuration.html). Run `nyx rules list` to browse the registry from the terminal.
+The core analysis engine is predominantly human-written. The project uses AI assistance for selected refactors, boilerplate, the frontend, documentation and test fixtures. Maintainers review changes and audit fixtures before merging.
 
----
+</details>
 
-## Status
-
-Under active development. APIs, detector behavior, and configuration options may change between releases. Rule-level F1 on the synthetic corpus is the CI regression floor; per-language detail lives in [`tests/benchmark/RESULTS.md`](tests/benchmark/RESULTS.md).
-
-Taint analysis is interprocedural. Persisted per-function SSA summaries carry per-return-path transforms and parameter-granularity points-to, and call-graph SCCs (including SCCs that span files) iterate to a joint fixed-point. The default `balanced` profile also runs k=1 context-sensitive inlining for intra-file callees. Symex (with cross-file and interprocedural frames) and the demand-driven backwards walk are opt-in. Enable them individually with `--symex` and `--backwards-analysis`, or together with `--engine-profile deep`.
-
-Limitations:
-- Interprocedural precision is bounded rather than unlimited. Context-sensitive inlining is k=1 with a callee body-size cap, and SCC fixed-point has an iteration cap. When the engine hits a bound it falls back to summaries and records an `engine_note` on the finding.
-- Cross-language calls (FFI, subprocess, WASM) are not traversed. Each language is analysed independently.
-- Several language features are not modeled: macros, most dynamic dispatch, aliased imports, reflection.
-- C/C++ are preview tier. STL container flow, builder chains, and inline class member functions are tracked now; deep pointer aliasing and function pointers are not. A clean report should not be read as a clean audit. Pair with a clang-based tool before using as a hard CI gate.
-- Results may contain false positives or false negatives; manual review is expected.
-
----
-
-## Documentation
-
-Browse the full docs site at **[nyxscan.dev/docs](https://nyxscan.dev/docs/)**.
-
-- [Quick Start](https://nyxscan.dev/docs/quickstart.html) · [CLI Reference](https://nyxscan.dev/docs/cli.html) · [Installation](https://nyxscan.dev/docs/installation.html)
-- [`nyx serve`](https://nyxscan.dev/docs/serve.html) · [Output Formats](https://nyxscan.dev/docs/output.html) · [Configuration](https://nyxscan.dev/docs/configuration.html) · [Dynamic verification](https://nyxscan.dev/docs/dynamic.html)
-- [How it works](https://nyxscan.dev/docs/how-it-works.html) · [Detectors](https://nyxscan.dev/docs/detectors.html) ([Taint](https://nyxscan.dev/docs/detectors/taint.html), [CFG](https://nyxscan.dev/docs/detectors/cfg.html), [State](https://nyxscan.dev/docs/detectors/state.html), [AST Patterns](https://nyxscan.dev/docs/detectors/patterns.html))
-- [Rule Reference](https://nyxscan.dev/docs/rules.html) · [Language Maturity](https://nyxscan.dev/docs/language-maturity.html) · [Advanced Analysis](https://nyxscan.dev/docs/advanced-analysis.html) · [Auth Analysis](https://nyxscan.dev/docs/auth.html)
-
----
-
-## Contributing
-
-Contributions are welcome.
-
-Nyx is open source and will always have a fully open-source core. To support long-term development and keep the project sustainable, contributors may be asked to sign a Contributor License Agreement before their first merged contribution.
-
-Run `sh scripts/check.sh` before submitting. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full guide, including how to add rules and support new languages. Open an issue for crashes, panics, or suspicious results; attach a minimal snippet and the Nyx version.
-
----
-
-## AI Disclosure
-
-- **Engine code** (taint, SSA, CFG, call graph, abstract interp, symbolic exec): predominantly human-written. AI was used selectively for refactors and boilerplate, with all merges human-reviewed.
-- **Docs and most of this README**: AI-generated from the code and hand-edited. Report doc/code drift as a bug.
-- **Test fixtures and `expected.yaml` files**: AI-assisted drafting, human-audited before landing.
-- **Frontend UI** (React app): built with AI assistance, human-reviewed.
-
-As with any static analyzer, validate findings against your own corpus before using Nyx as a CI gate.
-
----
-
-## License
-
-GNU General Public License v3.0 or later (GPL-3.0-or-later). The optional `smt` feature bundles Z3 (MIT-licensed); distributors of binaries built with `--features smt` should include Z3's license in their attribution. Full text in [LICENSE](./LICENSE); third-party dependencies in [THIRDPARTY-LICENSES.html](./THIRDPARTY-LICENSES.html).
+Nyx is licensed under the GNU General Public License v3.0 or later. Distributors who enable the optional `smt` feature should include the MIT license for the bundled Z3 library. [License](LICENSE) · [Third-party notices](THIRDPARTY-LICENSES.html)
