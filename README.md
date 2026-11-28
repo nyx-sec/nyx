@@ -15,24 +15,55 @@ English · [简体中文](./README.zh-CN.md)
 
 <p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx browser walkthrough, from starting a scan to inspecting a finding and recording a triage decision" width="900"/></p>
 
-## Scan a project
+## What Nyx finds
 
-Install Nyx with Cargo, then run the static checks from the root of your repository.
+- **SQL injection across files.** A request handler passes a search term to a database helper. Nyx follows the value to the query so you can see where it becomes part of the SQL text.
+- **Missing ownership checks.** A handler takes a document ID and updates the matching record. Nyx flags paths where it cannot find a check that the signed-in user may edit that document.
+- **Resource handling errors.** An error branch closes a file, then falls through to shared cleanup that closes it again. Nyx can report the second close.
+
+You can also teach Nyx about project-specific functions. For example, a custom rule can mark your own HTML-escaping helper as a sanitizer for HTML output. [Detector guide](docs/detectors.md) · [Custom rule example](docs/configuration.md#custom-rules-for-a-nodejs-project)
+
+## Quick start
+
+Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo with Rust 1.89 or later.
 
 ```sh
 cargo install --locked nyx-scanner
+```
+
+From your repository root, choose the terminal or browser workflow.
+
+### Terminal
+
+```sh
 nyx scan . --no-verify
 ```
 
-Cargo installs require Rust 1.89 or later. Prebuilt binaries are available for Linux, macOS and Windows. [Release downloads](https://github.com/nyx-sec/nyx/releases) · [Installation guide](docs/installation.md)
+This runs the static checks and prints findings with their locations. The `--no-verify` flag skips runtime verification for this scan.
+
+### Browser
+
+```sh
+nyx serve .
+```
+
+Nyx opens the local UI at `http://localhost:9700`. Choose **Start scan**, then open a finding to inspect the source lines and follow its data flow. [Browser UI guide](docs/serve.md)
 
 ## Review a finding
 
-Run `nyx serve .` to open the browser UI at `http://localhost:9700`. Start a scan in the UI, then open a finding to see the rule, its source location and the evidence behind it. For a data-flow finding, you can follow the value across files. If a request parameter reaches a database helper, for example, the path shows where to check whether the helper binds the value or incorporates it into the SQL text.
+**Severity** describes the potential impact. **Confidence** describes the strength of the static evidence. When an eligible finding has a runtime verdict, it tells you what Nyx observed in the sandbox.
 
-Severity describes the potential impact. Confidence describes how much evidence supports the finding. Eligible findings can also carry a runtime verification verdict. Record your decision and a note in the UI. With triage sync enabled (the default), Nyx writes decisions to `.nyx/triage.json`, which you can commit so teammates see the same review. [Browser UI guide](docs/serve.md)
+| Verdict | How to read it |
+| --- | --- |
+| `Confirmed` | Nyx observed the reported effect under the test conditions. The benign control stayed clean. |
+| `PartiallyConfirmed` | Execution reached the operation named in the finding. Its impact still needs review. |
+| `NotConfirmed` | The check ran without observing the reported effect. Review the static evidence before closing the finding. |
+| `Inconclusive` | The check could not yield a reliable result. The reason may be a build failure or a timeout. |
+| `Unsupported` | Nyx skipped runtime verification for this finding. The reason explains why. |
 
-## Terminal and CI
+Record your decision and a note in the UI. With triage sync enabled (the default), Nyx writes decisions to `.nyx/triage.json`. Commit that file to share the review with your team.
+
+## Use in CI
 
 <p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx terminal scan showing finding locations and the path from source to sink" width="820"/></p>
 
@@ -42,7 +73,7 @@ Use the console for local review, JSON for scripts and SARIF for code-scanning d
 nyx scan . --no-verify --format sarif --fail-on HIGH > nyx.sarif
 ```
 
-[GitHub Action](action.yml) · [CLI reference](docs/cli.md) · [Output formats](docs/output.md)
+[GitHub Code Scanning workflow example](docs/output.md#github-code-scanning-integration) · [CLI reference](docs/cli.md) · [Output formats](docs/output.md)
 
 ## How Nyx analyzes code
 
@@ -81,7 +112,7 @@ flowchart TB
     job --> findings
 ```
 
-For mutually recursive functions, Nyx refines the summaries until they stabilize or the analysis reaches its iteration limit. Alongside data flow, Nyx checks syntax patterns, control flow and resource lifetimes. [Detector guide](docs/detectors.md)
+For mutually recursive functions, Nyx refines the summaries until they stabilize or the analysis reaches its iteration limit.
 
 ### Rescanning after an edit
 
@@ -97,7 +128,7 @@ In the example above, appending a comment to `storage.py` can leave both callers
 | Beta | Go, Java, PHP, Ruby, Rust |
 | Preview | C, C++ |
 
-Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve deep pointer aliasing can be incomplete. The test corpus includes vulnerable and patched examples from published advisories. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
+Nyx follows calls within a supported language. Paths that cross a language boundary, depend on runtime reflection or involve deep pointer aliasing can be incomplete. The corpus pairs vulnerable code from published advisories with its fix. These cases check that the rule flags the relevant operation in the vulnerable version and stays quiet at that site in the patched version. [Language coverage and limitations](docs/language-maturity.md) · [Benchmark results](tests/benchmark/RESULTS.md) · [CVE fixtures](tests/benchmark/cve_corpus/)
 
 ## Project
 
