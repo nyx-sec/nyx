@@ -2,7 +2,11 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
-## Unreleased
+## [0.9.0] - 2026-11-22
+
+The accuracy and speed release. Pass 2 now analyses files in parallel, so large repos scan in a fraction of the time: keycloak goes from 660 s to about 30 s, Ghost from 304 s to about 20 s and strapi from 140 s to about 15 s, and gogs and roundcube no longer time out. Indexed rescans re-analyse only what changed, so rescanning strapi after a one-file edit takes about 3 s.
+
+Security findings on 23 open-source repos drop by more than a third, almost all of them false positives, and every language gets recall fixes. The benchmark corpus grows from 674 to 1279 cases, including 23 new CVE pairs, and scores TP 655, FP 0, FN 0, TN 610.
 
 ### Static-only builds
 
@@ -10,12 +14,6 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 - Structural `cfg-unguarded-sink` findings based only on a formal parameter move to Quality when the call chain supplies no evidence of external input. PHP `filter_var` now clears only the risks its selected filter addresses.
 - Method resolution follows more production call paths, while test files create no new dispatch edges. Go archive and SSH request data and Rust receiver methods have expanded flow coverage. C alias and Java exception handling more accurately track resource ownership.
 - The static index uses schema version 8 and a separate default cache directory. When supplying a custom database path, choose one dedicated to the same build.
-
-## [0.9.0] - 2026-11-22
-
-The accuracy and speed release. Pass 2 now analyses files in parallel, so large repos scan in a fraction of the time: keycloak goes from 660 s to about 30 s, Ghost from 304 s to about 20 s and strapi from 140 s to about 15 s, and gogs and roundcube no longer time out. Indexed rescans re-analyse only what changed, so rescanning strapi after a one-file edit takes about 3 s.
-
-Security findings on 23 open-source repos drop by more than a third, almost all of them false positives, and every language gets recall fixes. The benchmark corpus grows from 674 to 1279 cases, including 23 new CVE pairs, and scores TP 655, FP 0, FN 0, TN 610.
 
 ### Behaviour changes
 
