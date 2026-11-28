@@ -1,0 +1,84 @@
+{
+  "description": "Rebinding an accessor result drops no handle; a helper that also caches the stream it returns gives the caller no sole ownership",
+  "tags": [
+    "state",
+    "resource-leak",
+    "ownership"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        54,
+        60
+      ],
+      "evidence_contains": [],
+      "notes": "twoStatements: the first prepared statement is dropped open by the rebinding"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        29,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "upgradeAndCheck: getConnection is an accessor of the pool"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        29,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "upgradeAndCheck: getConnection is an accessor of the pool"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        29,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "upgradeAndCheck: getConnection is an accessor of the pool"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        40,
+        50
+      ],
+      "evidence_contains": [],
+      "notes": "openCached stores the stream in the cache, so peek does not own it"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        40,
+        50
+      ],
+      "evidence_contains": [],
+      "notes": "openCached stores the stream in the cache, so peek does not own it"
+    }
+  ]
+}

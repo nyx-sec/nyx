@@ -1,0 +1,48 @@
+{
+  "description": "$_ENV value concatenated with a $_GET value in one statement: the request value's taint still reaches readfile and system; the $_ENV-only twin stays quiet.",
+  "tags": [
+    "taint",
+    "path-traversal",
+    "cmdi",
+    "env"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        3,
+        4
+      ],
+      "evidence_contains": [],
+      "notes": "$_ENV[..] . '/' . $_GET value reaches readfile"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        7,
+        8
+      ],
+      "evidence_contains": [],
+      "notes": "$_ENV[..] . ' -c 1 ' . $_GET value reaches system"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        10,
+        11
+      ],
+      "evidence_contains": [],
+      "notes": "$_ENV[..] joined with a literal: operator config only",
+      "must_not_match": true
+    }
+  ]
+}

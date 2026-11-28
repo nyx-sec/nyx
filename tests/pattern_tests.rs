@@ -15,7 +15,7 @@ use tree_sitter::{Language, Query, QueryCursor, StreamingIterator};
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 fn fixture_path(lang: &str, kind: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests/fixtures/patterns")
         .join(lang)
         .join(kind)

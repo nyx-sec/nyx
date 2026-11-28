@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 fn auth_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("auth_analysis")

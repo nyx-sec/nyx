@@ -1,0 +1,36 @@
+{
+  "description": "env::var(..).unwrap_or(user) with user read from a request header: the default operand keeps its taint into the shell command; a literal default stays quiet.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "env"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        6,
+        7
+      ],
+      "evidence_contains": [],
+      "notes": "unwrap_or(user) carries the header value into sh -c"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        11,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "env::var(..).unwrap_or(literal): operator config only",
+      "must_not_match": true
+    }
+  ]
+}

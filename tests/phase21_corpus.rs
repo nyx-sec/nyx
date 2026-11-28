@@ -148,7 +148,7 @@ fn detect_phase21_fp_fixture(
     typed_call: Option<(&str, &str, &str)>,
 ) -> Option<FrameworkBinding> {
     let bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        std::path::Path::new(env!("NYX_TEST_DATA_ROOT"))
             .join("tests/fixtures/fp_guards/phase21_adapter_collisions")
             .join(fixture),
     )

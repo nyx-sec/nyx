@@ -1,0 +1,14 @@
+#include <curl/curl.h>
+#include <stdio.h>
+#include <sys/socket.h>
+
+void search_upstream(int sock) {
+    char q[256];
+    char url[1024];
+    recv(sock, q, sizeof(q), 0);
+    CURL *curl = curl_easy_init();
+    snprintf(url, sizeof(url), "https://search.example.com/?q=%s", curl_easy_escape(curl, q, 0));
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+}

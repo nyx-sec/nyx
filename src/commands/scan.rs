@@ -1780,6 +1780,7 @@ fn run_topo_batches(
                     .copied()
                     .collect();
 
+                #[cfg(feature = "dynamic")]
                 #[allow(clippy::type_complexity)]
                 let batch_results: Vec<(
                     std::path::PathBuf,
@@ -1870,8 +1871,99 @@ fn run_topo_batches(
                     }
                 });
 
+                #[cfg(not(feature = "dynamic"))]
+                #[allow(clippy::type_complexity)]
+                let batch_results: Vec<(
+                    std::path::PathBuf,
+                    // `false` when this file's read or analysis failed this
+                    // iteration. A failed file must NOT overwrite the diags it
+                    // produced in an earlier successful iteration with an empty
+                    // vector, so the result loop below skips the diags cache
+                    // update when this flag is false.
+                    bool,
+                    Vec<Diag>,
+                    Vec<crate::summary::FuncSummary>,
+                    Vec<(
+                        crate::symbol::FuncKey,
+                        crate::summary::ssa_summary::SsaFuncSummary,
+                    )>,
+                    crate::summary::deps::DepTrace,
+                )> = par_map_largest_first(&iter_files, |path| {
+                    if let Some(p) = progress {
+                        p.set_current_file(&path.to_string_lossy());
+                    }
+                    let bytes = match std::fs::read(path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::warn!(
+                                "pass 2 (SCC iter {}): cannot read {}: {e}",
+                                iter,
+                                path.display()
+                            );
+                            if let Some(l) = logs {
+                                l.warn(
+                                    format!("Cannot read file for pass 2: {e}"),
+                                    Some(path.display().to_string()),
+                                    None,
+                                );
+                            }
+                            return (
+                                path.to_path_buf(),
+                                false,
+                                vec![],
+                                vec![],
+                                vec![],
+                                Default::default(),
+                            );
+                        }
+                    };
+                    let (res, trace) = incremental::traced(incr, || {
+                        recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
+                            crate::ast::analyse_file_fused_for_recursive_batch(
+                                &bytes,
+                                path,
+                                cfg,
+                                global_summaries,
+                                scan_root,
+                            )
+                        })
+                    });
+                    match res {
+                        Ok(r) => {
+                            pb.inc(0); // don't double-count iterations in progress bar
+                            (
+                                path.to_path_buf(),
+                                true,
+                                r.diags,
+                                r.summaries,
+                                r.ssa_summaries,
+                                trace,
+                            )
+                        }
+                        Err(e) => {
+                            tracing::warn!("pass 2 (SCC iter {}): {}: {e}", iter, path.display());
+                            if let Some(l) = logs {
+                                l.warn(
+                                    format!("Pass 2 (SCC iter {iter}) analysis failed: {e}"),
+                                    Some(path.display().to_string()),
+                                    None,
+                                );
+                            }
+                            (
+                                path.to_path_buf(),
+                                false,
+                                vec![],
+                                vec![],
+                                vec![],
+                                Default::default(),
+                            )
+                        }
+                    }
+                });
+
                 let mut ssa_count: usize = 0;
                 let mg = cfg.module_graph.as_deref();
+                #[cfg(feature = "dynamic")]
                 for (path, analysis_ok, diags, summaries, ssa_summaries, _ssa_bodies, trace) in
                     batch_results
                 {
@@ -1910,6 +2002,45 @@ fn run_topo_batches(
                         ssa_count += 1;
                     }
                 }
+
+                #[cfg(not(feature = "dynamic"))]
+                for (path, analysis_ok, diags, summaries, ssa_summaries, trace) in batch_results {
+                    if unit.is_some() {
+                        batch_complete &= analysis_ok;
+                        batch_trace.merge(trace);
+                    }
+                    // Phase-B: replace (not append) this file's diags
+                    // so the cache always reflects the latest
+                    // iteration's output.  Clean files skipped this
+                    // iteration retain their previous diags.
+                    //
+                    // A file whose read or analysis FAILED this iteration is
+                    // not "clean" but must be treated like one for the diags
+                    // cache: overwriting with the empty vector would erase
+                    // findings the same file produced in an earlier successful
+                    // iteration. Its (empty) summaries are likewise a no-op
+                    // below, leaving the previous iteration's summaries intact.
+                    if analysis_ok {
+                        diags_by_file.insert(path, diags);
+                    }
+
+                    for s in summaries {
+                        let key = s.func_key_with_resolver(root_str_ref, mg);
+                        if unit.is_some() {
+                            batch_ops.push(GsOp::Func(key.clone(), s.clone()));
+                        }
+                        global_summaries.insert_tracked(key, s, &mut change_log);
+                    }
+
+                    for (key, ssa_sum) in ssa_summaries {
+                        if unit.is_some() {
+                            batch_ops.push(GsOp::Ssa(key.clone(), ssa_sum.clone()));
+                        }
+                        global_summaries.insert_ssa_tracked(key, ssa_sum, &mut change_log);
+                        ssa_count += 1;
+                    }
+                }
+
                 if unit.is_some() {
                     batch_written.extend(change_log.written_keys().cloned());
                 }
@@ -2671,6 +2802,7 @@ pub(crate) fn scan_filesystem_with_observer(
         let root_str = root.to_string_lossy();
         let mg = cfg.module_graph.as_deref();
 
+        #[cfg(feature = "dynamic")]
         let gs = all_paths
             .par_iter()
             .fold(GlobalSummaries::new, |mut local_gs, path| {
@@ -2715,6 +2847,112 @@ pub(crate) fn scan_filesystem_with_observer(
                             // declarations across the
                             // `<parent>.include_router(<this_file>.<router>,
                             // ...)` boundary — the canonical airflow
+                            // execution-API auth shape.
+                            if let Some((module_id, facts)) = r.router_facts {
+                                local_gs.insert_router_facts(module_id, facts);
+                            }
+
+                            // Fold per-file cross-file caller-scope edges so
+                            // pass 2 can lift route-level auth onto private
+                            // helpers reached only from authorized route
+                            // handlers in other files (the sentry / saleor /
+                            // airflow cross-file helper FP shape).  See
+                            // `auth_analysis::caller_scope`.
+                            for edge in r.caller_scope_facts {
+                                local_gs.fold_caller_scope_edge(edge);
+                            }
+
+                            // Phase-09 indexed-mode parity: cache the
+                            // file's cross-package import map by namespace
+                            // so an inlined callee body loaded from SQLite
+                            // (where the body's own Arc is stripped by
+                            // `#[serde(skip)]`) can recover its package
+                            // boundary at step 0.7.
+                            if let Some((ns, map)) = r.cross_package_imports {
+                                local_gs.insert_cross_package_imports(ns, map);
+                            }
+
+                            // Record language for progress
+                            if let Some(p) = progress {
+                                if let Some(ref lang) = first_lang {
+                                    p.record_language(lang);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("pass 1: {}: {e}", path.display());
+                            if let Some(l) = logs {
+                                l.warn(
+                                    format!("Pass 1 analysis failed: {e}"),
+                                    Some(path.display().to_string()),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    tracing::warn!("pass 1: cannot read {}", path.display());
+                    if let Some(l) = logs {
+                        l.warn("Cannot read file", Some(path.display().to_string()), None);
+                    }
+                }
+                pb.inc(1);
+                if let Some(p) = progress {
+                    p.inc_parsed(1);
+                    p.set_current_file(&path.to_string_lossy());
+                }
+                local_gs
+            })
+            .reduce(GlobalSummaries::new, |mut a, b| {
+                a.merge(b);
+                a
+            });
+
+        #[cfg(not(feature = "dynamic"))]
+        let gs = all_paths
+            .par_iter()
+            .fold(GlobalSummaries::new, |mut local_gs, path| {
+                if let Ok(bytes) = std::fs::read(path) {
+                    match recover_or_propagate(
+                        cfg.scanner.enable_panic_recovery,
+                        path,
+                        logs,
+                        || crate::ast::analyse_file_fused_unindexed_pass1(&bytes, path, cfg, root),
+                    ) {
+                        Ok((r, bodies)) => {
+                            // Extract lang slug before consuming summaries
+                            let first_lang = r.summaries.first().map(|s| s.lang.clone());
+
+                            for s in r.summaries {
+                                let key = s.func_key_with_resolver(Some(&root_str), mg);
+                                local_gs.insert(key, s);
+                            }
+
+                            // Insert SSA summaries keyed by FuncKey
+                            if !r.ssa_summaries.is_empty() {
+                                for (key, ssa_sum) in r.ssa_summaries {
+                                    local_gs.insert_ssa(key, ssa_sum);
+                                }
+                            }
+
+                            // Insert eligible callee bodies
+                            for (key, body) in bodies {
+                                local_gs.insert_unindexed_body(key, body);
+                            }
+
+                            // Insert per-function auth-check summaries so
+                            // pass 2's `run_auth_analysis` can lift helpers
+                            // defined in other files.
+                            for (key, auth_sum) in r.auth_summaries {
+                                local_gs.insert_auth(key, auth_sum);
+                            }
+
+                            // Insert per-Python-file router-dep facts so
+                            // pass 2's auth analysis can lift FastAPI
+                            // router-level `dependencies=[Security(...)]`
+                            // declarations across the
+                            // `<parent>.include_router(<this_file>.<router>,
+                            // ...)` boundary - the canonical airflow
                             // execution-API auth shape.
                             if let Some((module_id, facts)) = r.router_facts {
                                 local_gs.insert_router_facts(module_id, facts);

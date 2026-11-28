@@ -11,7 +11,7 @@ use super::*;
 use std::path::PathBuf;
 
 fn fixture_root() -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut p = PathBuf::from(env!("NYX_TEST_DATA_ROOT"));
     p.push("tests/fixtures/resolver");
     p
 }

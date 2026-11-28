@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 fn fixture_path(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests/fixtures")
         .join(name)
 }

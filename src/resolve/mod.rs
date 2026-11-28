@@ -621,6 +621,26 @@ fn walk_require_decl(node: tree_sitter::Node, code: &[u8], out: &mut Vec<RawJsIm
             continue;
         };
         let Some(spec) = require_spec_from_value(value, code) else {
+            #[cfg(not(feature = "dynamic"))]
+            // `const execSync = require('child_process').execSync` binds one
+            // named export, like `const { execSync } = require(..)`.
+            if pattern.kind() == "identifier"
+                && value.kind() == "member_expression"
+                && let Some(spec) = value
+                    .child_by_field_name("object")
+                    .and_then(|o| require_spec_from_value(o, code))
+                && let Some(exported) = value
+                    .child_by_field_name("property")
+                    .and_then(|p| crate::cfg::node_str(p, code))
+                && let Some(name) = crate::cfg::node_str(pattern, code)
+            {
+                out.push(RawJsImport {
+                    local: name.to_string(),
+                    exported: exported.to_string(),
+                    source_spec: spec,
+                });
+            }
+
             continue;
         };
         match pattern.kind() {

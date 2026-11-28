@@ -1540,6 +1540,7 @@ pub fn analyse_function_taint(
     let interner = SymbolInterner::default();
     let empty_interop = vec![];
 
+    #[cfg(feature = "dynamic")]
     let transfer = SsaTaintTransfer {
         lang,
         namespace: "",
@@ -1580,6 +1581,50 @@ pub fn analyse_function_taint(
         entry_kind: None,
         param_route_capture: None,
         recording_summary: false,
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    let transfer = SsaTaintTransfer {
+        lang,
+        namespace: "",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries,
+        interop_edges: &empty_interop,
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: Some(&opt.const_values),
+        type_facts: Some(&opt.type_facts),
+        xml_parser_config: Some(&opt.xml_parser_config),
+        xpath_config: Some(&opt.xpath_config),
+        ssa_summaries: None,
+        extra_labels: None,
+        callee_bodies: None,
+        inline_cache: None,
+        base_aliases: Some(&opt.alias_result),
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: Some(&opt.points_to),
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: if opt.module_aliases.is_empty() {
+            None
+        } else {
+            Some(&opt.module_aliases)
+        },
+        static_map: None,
+        auto_seed_handler_params: matches!(lang, Lang::JavaScript | Lang::TypeScript),
+        cross_file_bodies: global_summaries,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
     };
 
     crate::taint::ssa_transfer::run_ssa_taint_full_with_exits(ssa, cfg, &transfer)
@@ -1761,11 +1806,24 @@ mod tests {
     fn taint_debug_uses_exit_states_for_single_block_flows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.js");
+        #[cfg(feature = "dynamic")]
         std::fs::write(
             &path,
             r#"
 function demo() {
   const cmd = process.env.CRON_JOB_CMD;
+  eval(cmd);
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        std::fs::write(
+            &path,
+            r#"
+function demo() {
+  const cmd = req.query.CRON_JOB_CMD;
   eval(cmd);
 }
 "#,
@@ -1816,11 +1874,24 @@ function demo() {
     fn taint_view_without_global_summaries_marks_no_cross_file_context() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("local.js");
+        #[cfg(feature = "dynamic")]
         std::fs::write(
             &path,
             r#"
 function sink() {
   const x = process.env.SECRET;
+  eval(x);
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        std::fs::write(
+            &path,
+            r#"
+function sink() {
+  const x = req.query.SECRET;
   eval(x);
 }
 "#,
@@ -1893,6 +1964,7 @@ function consume() {
             None,
             crate::symbol::FuncKind::Function,
         );
+        #[cfg(feature = "dynamic")]
         global.insert_ssa(
             key,
             crate::summary::ssa_summary::SsaFuncSummary {
@@ -1924,6 +1996,44 @@ function consume() {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        global.insert_ssa(
+            key,
+            crate::summary::ssa_summary::SsaFuncSummary {
+                param_to_return: vec![],
+                param_to_sink: vec![],
+                source_caps: crate::labels::Cap::all(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         );
 

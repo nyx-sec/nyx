@@ -443,10 +443,20 @@ fn audit_n3_zero_match_falls_through_to_today() {
         ..Default::default()
     };
 
+    #[cfg(feature = "dynamic")]
     // Single `process` on `Worker`.  Caller's typed_call_receivers
     // says "Other", there is no such container, so the typed lookup
     // misses and we fall through to today's name-only resolution.
     let worker = make("process", "Worker", "src/worker.rs", 1);
+
+    #[cfg(not(feature = "dynamic"))]
+    // Single `process` on `Worker`.  Caller's typed_call_receivers
+    // says "Other", there is no such container, so the typed lookup
+    // misses and we fall through to today's name-only resolution.
+    // Rust method keys count the `self` formal: a one-argument method call
+    // targets a key of arity 2.
+    let worker = make("process", "Worker", "src/worker.rs", 2);
+
     let caller = FuncSummary {
         name: "drive".into(),
         file_path: "src/main.rs".into(),
@@ -589,8 +599,20 @@ fn audit_r4_arity_filter_still_applies_after_devirt() {
         ..Default::default()
     };
 
+    #[cfg(feature = "dynamic")]
     let one = make("encode", "Codec", "src/codec.rs", 1);
+
+    #[cfg(not(feature = "dynamic"))]
+    // Rust method keys count the `self` formal, so the one- and
+    // two-argument methods have arity 2 and 3.
+    let one = make("encode", "Codec", "src/codec.rs", 2);
+
+    #[cfg(feature = "dynamic")]
     let two = make("encode", "Codec", "src/codec.rs", 2);
+
+    #[cfg(not(feature = "dynamic"))]
+    let two = make("encode", "Codec", "src/codec.rs", 3);
+
     let caller = FuncSummary {
         name: "drive".into(),
         file_path: "src/main.rs".into(),
@@ -637,7 +659,11 @@ fn audit_r4_arity_filter_still_applies_after_devirt() {
         1,
         "R-4: arity filter must narrow to the 2-arg overload; got {targets:?}"
     );
+    #[cfg(feature = "dynamic")]
     assert_eq!(targets[0].arity, Some(2));
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_eq!(targets[0].arity, Some(3));
 }
 
 /// R-6: Anonymous / closure caller without a stable FuncKey must not

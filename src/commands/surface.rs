@@ -197,55 +197,111 @@ fn render_coverage(cov: &SurfaceCoverage) -> String {
 fn build_summaries_inline(files: &[PathBuf], scan_root: &Path, config: &Config) -> GlobalSummaries {
     let root_str = scan_root.to_string_lossy().into_owned();
     let mg = config.module_graph.as_deref();
-    files
-        .par_iter()
-        .fold(GlobalSummaries::new, |mut local_gs, path| {
-            let Ok(bytes) = std::fs::read(path) else {
-                return local_gs;
-            };
-            let Ok((
-                func_summaries,
-                ssa_summaries,
-                ssa_bodies,
-                auth_summaries,
-                cross_pkg,
-                caller_scope_facts,
-                router_facts,
-            )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
-            else {
-                return local_gs;
-            };
-            for s in func_summaries {
-                let key = s.func_key_with_resolver(Some(&root_str), mg);
-                local_gs.insert(key, s);
-            }
-            for (key, ssa_sum) in ssa_summaries {
-                local_gs.insert_ssa(key, ssa_sum);
-            }
-            for (key, body) in ssa_bodies {
-                local_gs.insert_body(key, body);
-            }
-            for (key, auth_sum) in auth_summaries {
-                local_gs.insert_auth(key, auth_sum);
-            }
-            if let Some((ns, map)) = cross_pkg {
-                local_gs.insert_cross_package_imports(ns, map);
-            }
-            // Fold the cross-file authorization facts into the same
-            // accumulator: the surface pass builds a real `GlobalSummaries`,
-            // and `merge` carries both fact sets through the rayon reduce.
-            for edge in caller_scope_facts {
-                local_gs.fold_caller_scope_edge(edge);
-            }
-            if let Some((module_id, facts)) = router_facts {
-                local_gs.insert_router_facts(module_id, facts);
-            }
-            local_gs
-        })
-        .reduce(GlobalSummaries::new, |mut a, b| {
-            a.merge(b);
-            a
-        })
+    #[cfg(feature = "dynamic")]
+    {
+        files
+            .par_iter()
+            .fold(GlobalSummaries::new, |mut local_gs, path| {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return local_gs;
+                };
+                let Ok((
+                    func_summaries,
+                    ssa_summaries,
+                    ssa_bodies,
+                    auth_summaries,
+                    cross_pkg,
+                    caller_scope_facts,
+                    router_facts,
+                )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
+                else {
+                    return local_gs;
+                };
+                for s in func_summaries {
+                    let key = s.func_key_with_resolver(Some(&root_str), mg);
+                    local_gs.insert(key, s);
+                }
+                for (key, ssa_sum) in ssa_summaries {
+                    local_gs.insert_ssa(key, ssa_sum);
+                }
+                for (key, body) in ssa_bodies {
+                    local_gs.insert_body(key, body);
+                }
+                for (key, auth_sum) in auth_summaries {
+                    local_gs.insert_auth(key, auth_sum);
+                }
+                if let Some((ns, map)) = cross_pkg {
+                    local_gs.insert_cross_package_imports(ns, map);
+                }
+                // Fold the cross-file authorization facts into the same
+                // accumulator: the surface pass builds a real `GlobalSummaries`,
+                // and `merge` carries both fact sets through the rayon reduce.
+                for edge in caller_scope_facts {
+                    local_gs.fold_caller_scope_edge(edge);
+                }
+                if let Some((module_id, facts)) = router_facts {
+                    local_gs.insert_router_facts(module_id, facts);
+                }
+                local_gs
+            })
+            .reduce(GlobalSummaries::new, |mut a, b| {
+                a.merge(b);
+                a
+            })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        files
+            .par_iter()
+            .fold(GlobalSummaries::new, |mut local_gs, path| {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return local_gs;
+                };
+                let Ok((
+                    func_summaries,
+                    ssa_summaries,
+                    ssa_bodies,
+                    auth_summaries,
+                    cross_pkg,
+                    caller_scope_facts,
+                    router_facts,
+                )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
+                else {
+                    return local_gs;
+                };
+                for s in func_summaries {
+                    let key = s.func_key_with_resolver(Some(&root_str), mg);
+                    local_gs.insert(key, s);
+                }
+                for (key, ssa_sum) in ssa_summaries {
+                    local_gs.insert_ssa(key, ssa_sum);
+                }
+                for (key, body) in ssa_bodies {
+                    local_gs.insert_scan_body(key, body);
+                }
+                for (key, auth_sum) in auth_summaries {
+                    local_gs.insert_auth(key, auth_sum);
+                }
+                if let Some((ns, map)) = cross_pkg {
+                    local_gs.insert_cross_package_imports(ns, map);
+                }
+                // Fold the cross-file authorization facts into the same
+                // accumulator: the surface pass builds a real `GlobalSummaries`,
+                // and `merge` carries both fact sets through the rayon reduce.
+                for edge in caller_scope_facts {
+                    local_gs.fold_caller_scope_edge(edge);
+                }
+                if let Some((module_id, facts)) = router_facts {
+                    local_gs.insert_router_facts(module_id, facts);
+                }
+                local_gs
+            })
+            .reduce(GlobalSummaries::new, |mut a, b| {
+                a.merge(b);
+                a
+            })
+    }
 }
 
 fn collect_files(root: &Path, config: &Config) -> NyxResult<Vec<PathBuf>> {

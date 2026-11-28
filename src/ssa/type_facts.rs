@@ -1400,6 +1400,7 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
         "RoaringBitmap",
         "RoaringTreemap",
     ];
+    #[cfg(feature = "dynamic")]
     const VERBS: &[&str] = &[
         "new",
         "with_capacity",
@@ -1410,11 +1411,35 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
         "new_in",
         "default",
     ];
-    TYPES.iter().any(|ty| {
-        VERBS
-            .iter()
-            .any(|verb| base.ends_with(&format!("{ty}::{verb}")))
-    })
+
+    #[cfg(not(feature = "dynamic"))]
+    let Some((owner, verb)) = base.rsplit_once("::") else {
+        return false;
+    };
+
+    #[cfg(feature = "dynamic")]
+    {
+        TYPES.iter().any(|ty| {
+            VERBS
+                .iter()
+                .any(|verb| base.ends_with(&format!("{ty}::{verb}")))
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        matches!(
+            verb,
+            "new"
+                | "with_capacity"
+                | "with_capacity_and_hasher"
+                | "with_hasher"
+                | "from"
+                | "from_iter"
+                | "new_in"
+                | "default"
+        ) && TYPES.iter().any(|ty| owner.ends_with(ty))
+    }
 }
 
 /// Does the peeled Rust callee correspond to a known HTTP request-builder
@@ -1429,37 +1454,81 @@ fn is_rust_local_collection_constructor(base: &str) -> bool {
 /// reqwest's `Client::new` keeps its existing `HttpClient` mapping ,
 /// it produces the client, not a builder.
 fn is_rust_request_builder_constructor(base: &str) -> bool {
+    #[cfg(feature = "dynamic")]
     // surf free verbs that return Request (acts as a builder).
     const SURF_VERBS: &[&str] = &[
         "post", "get", "put", "delete", "patch", "head", "connect", "trace",
     ];
+
+    #[cfg(feature = "dynamic")]
     if SURF_VERBS
         .iter()
         .any(|v| base.ends_with(&format!("surf::{v}")))
     {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // ureq free verbs that return Request.
     const UREQ_VERBS: &[&str] = &["post", "get", "put", "delete", "patch", "head"];
+
+    #[cfg(feature = "dynamic")]
     if UREQ_VERBS
         .iter()
         .any(|v| base.ends_with(&format!("ureq::{v}")))
     {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // hyper request builder.
     if base.ends_with("Request::builder") || base.ends_with("hyper::Request::builder") {
         return true;
     }
+
+    #[cfg(feature = "dynamic")]
     // reqwest Client verb-on-instance.  `Client::post(url)` /
     // `Client::get(url)` chained-form returns a RequestBuilder.  We match
     // the constructor-style segment used by chain text after CFG receiver
     // collapse (`reqwest::Client::new.post`, `Client::post`, etc.).
     const REQWEST_CLIENT_VERBS: &[&str] =
         &["post", "get", "put", "delete", "patch", "head", "request"];
-    REQWEST_CLIENT_VERBS.iter().any(|v| {
-        base.ends_with(&format!("Client::new.{v}")) || base.ends_with(&format!("Client::{v}"))
-    })
+
+    #[cfg(feature = "dynamic")]
+    {
+        REQWEST_CLIENT_VERBS.iter().any(|v| {
+            base.ends_with(&format!("Client::new.{v}")) || base.ends_with(&format!("Client::{v}"))
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    if let Some((owner, verb)) = base.rsplit_once("::") {
+        match verb {
+            "builder" if owner.ends_with("Request") => return true,
+            "post" | "get" | "put" | "delete" | "patch" | "head"
+                if owner.ends_with("surf")
+                    || owner.ends_with("ureq")
+                    || owner.ends_with("Client") =>
+            {
+                return true;
+            }
+            "connect" | "trace" if owner.ends_with("surf") => return true,
+            "request" if owner.ends_with("Client") => return true,
+            _ => {}
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        // Chained reqwest calls can retain the constructor as the receiver.
+        base.rsplit_once('.').is_some_and(|(owner, verb)| {
+            owner.ends_with("Client::new")
+                && matches!(
+                    verb,
+                    "post" | "get" | "put" | "delete" | "patch" | "head" | "request"
+                )
+        })
+    }
 }
 
 pub fn is_identity_method(callee: &str) -> bool {
@@ -1652,6 +1721,15 @@ pub fn is_int_producing_callee(lang: Option<Lang>, callee: &str) -> bool {
     // `s.parse::`.  Trimming recovers the method suffix (`parse`) instead of
     // an empty segment.
     let trimmed = base.trim_end_matches([':', '.']);
+    #[cfg(not(feature = "dynamic"))]
+    // The head is cut at the first `(`.  When that `(` sits inside a literal
+    // receiver (Ruby `{ size: File.size(io) }.merge(s)`, `[f.size(x)].first`),
+    // the cut text ends inside the literal and its last segment names a call
+    // nested in the receiver, not the method this call invokes.
+    if head_ends_inside_literal(trimmed) {
+        return false;
+    }
+
     let suffix = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
     // Zero-argument numeric-length accessors (`s.length()`, `list.size()`,
     // `vec.len()`, `xs.count()`) produce an integer in every grammar we scan.
@@ -1692,6 +1770,21 @@ pub fn is_int_producing_callee(lang: Option<Lang>, callee: &str) -> bool {
         | "intval" | "floatval"                       // PHP
         | "to_i" | "to_f" // Ruby
     )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `head` holds an unclosed `{` or `[`, so a cut at the first `(`
+/// landed inside a hash, block or array literal.
+fn head_ends_inside_literal(head: &str) -> bool {
+    let mut depth = 0i32;
+    for b in head.bytes() {
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 /// True when `callee` produces a string value that is provably free of

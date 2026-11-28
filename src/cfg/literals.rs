@@ -1217,11 +1217,16 @@ fn ruby_arg0_is_inert_value(call: Node, code: &[u8]) -> bool {
     if matches!(arg0.fkind(), "string" | "binary") && ruby_sql_text_is_static(arg0, code) {
         return true;
     }
+    #[cfg(feature = "dynamic")]
     if subtree_has_interpolation(arg0) || !matches!(arg0.fkind(), "call" | "element_reference") {
         return false;
     }
+
+    #[cfg(feature = "dynamic")]
     // Walk the receiver chain looking for `arel_table` or an `Arel` root.
     let mut cur = arg0;
+
+    #[cfg(feature = "dynamic")]
     loop {
         match cur.fkind() {
             "call" => {
@@ -1248,6 +1253,90 @@ fn ruby_arg0_is_inert_value(call: Node, code: &[u8]) -> bool {
             _ => return false,
         }
     }
+
+    #[cfg(not(feature = "dynamic"))]
+    if !matches!(arg0.fkind(), "call" | "element_reference") {
+        return false;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // Walk the receiver chain looking for `arel_table` or an `Arel` root.
+    // Inside a class method `arel_table` is a bare receiver-less call, which
+    // the grammar parses as an identifier.
+    let mut cur = arg0;
+
+    #[cfg(not(feature = "dynamic"))]
+    let root = loop {
+        match cur.fkind() {
+            "call" => {
+                if cur
+                    .child_by_field_name("method")
+                    .and_then(|m| text_of(m, code))
+                    .as_deref()
+                    == Some("arel_table")
+                {
+                    break ArelRoot::Table;
+                }
+                match cur.child_by_field_name("receiver") {
+                    Some(r) => cur = unwrap_parens(r),
+                    None => return false,
+                }
+            }
+            "identifier" if text_of(cur, code).as_deref() == Some("arel_table") => {
+                break ArelRoot::Table;
+            }
+            "element_reference" => match cur.child_by_field_name("object") {
+                Some(r) => cur = unwrap_parens(r),
+                None => return false,
+            },
+            "scope_resolution" | "constant" => {
+                if text_of(cur, code).is_some_and(|t| t == "Arel" || t.starts_with("Arel::")) {
+                    break ArelRoot::Arel;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    if !subtree_has_interpolation(arg0) {
+        return true;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        // A predicate built on a table attribute quotes its operands
+        // (`arel_table[:code].matches("%#{q}%")`), so an interpolated operand is
+        // a bound value.  Raw SQL nested anywhere (`Arel.sql("#{x}")`) is not.
+        root == ArelRoot::Table && !subtree_calls_arel_sql(arg0, code)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[derive(PartialEq, Eq)]
+enum ArelRoot {
+    Table,
+    Arel,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `n` contains a call that passes text through as raw SQL:
+/// any `sql(..)` call (`Arel.sql`) or `Arel::Nodes::SqlLiteral.new(..)`.
+fn subtree_calls_arel_sql(n: Node, code: &[u8]) -> bool {
+    if n.fkind() == "call"
+        && n.child_by_field_name("method")
+            .and_then(|m| text_of(m, code))
+            .is_some_and(|m| {
+                m == "sql"
+                    || (m == "new" && text_of(n, code).is_some_and(|t| t.contains("SqlLiteral")))
+            })
+    {
+        return true;
+    }
+    let mut cursor = n.walk();
+    n.named_children(&mut cursor)
+        .any(|c| subtree_calls_arel_sql(c, code))
 }
 
 /// A `+` concatenation of string literals whose interpolations are all
@@ -3001,6 +3090,58 @@ pub(super) fn extract_arg_string_literals(call_node: Node, code: &[u8]) -> Vec<O
     result
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// For each positional argument of the PHP call `call_node`, `Some(name)` when
+/// the argument is a bare named constant (`PHP_URL_HOST`, `\PHP_URL_HOST`), a
+/// boolean literal (recorded in lower case, `false`) or an integer literal
+/// (its source text, `0`), and `None` otherwise.  Parallel to
+/// [`extract_arg_string_literals`].  Empty when no argument is such a
+/// constant, and when a named argument (PHP 8) or an unpacked `...$args`
+/// leaves the positions unknown.
+pub(super) fn extract_php_arg_const_names(call_node: Node, code: &[u8]) -> Vec<Option<String>> {
+    let Some(args_node) = call_node.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut any = false;
+    let mut cursor = args_node.walk();
+    for arg in args_node.named_children(&mut cursor) {
+        match arg.fkind() {
+            "argument" => {}
+            "variadic_unpacking" => return Vec::new(),
+            _ => continue,
+        }
+        let Some(value) = (arg.named_child_count() as u32)
+            .checked_sub(1)
+            .and_then(|i| arg.named_child(i))
+        else {
+            return Vec::new();
+        };
+        if value.fkind() == "variadic_unpacking"
+            || arg
+                .child_by_field_name("name")
+                .is_some_and(|label| label.id() != value.id())
+        {
+            return Vec::new();
+        }
+        let name = match value.fkind() {
+            "name" => text_of(value, code),
+            // Only the fully qualified global form: `Ns\PHP_URL_HOST` names
+            // another constant.
+            "qualified_name" => text_of(value, code).and_then(|t| {
+                let rest = t.trim().strip_prefix('\\')?;
+                (!rest.contains('\\')).then(|| rest.to_string())
+            }),
+            "boolean" => text_of(value, code).map(|t| t.trim().to_ascii_lowercase()),
+            "integer" => text_of(value, code).map(|t| t.trim().to_string()),
+            _ => None,
+        };
+        any |= name.is_some();
+        result.push(name);
+    }
+    if any { result } else { Vec::new() }
+}
+
 /// Constant leading text of each positional argument of `call_node`, parallel
 /// to [`extract_arg_string_literals`] and `arg_uses`.  `Some(prefix)` when the
 /// argument is a string being built from a literal head (`"https://h/" + id`,
@@ -3138,6 +3279,110 @@ fn is_bare_name(node: Node) -> bool {
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// C / C++ argument shapes of `call_node`: the projection bit mask for
+/// `CallMeta::arg_projection_mask` (indexed like [`extract_arg_uses`]) and
+/// the names for `CallMeta::out_param_names`.
+pub(super) fn extract_c_arg_shapes(call_node: Node, code: &[u8]) -> (u64, Vec<String>) {
+    let mut projection = 0u64;
+    let mut out_params = Vec::new();
+    let Some(args_node) = call_node.child_by_field_name("arguments") else {
+        return (projection, out_params);
+    };
+    let mut cursor = args_node.walk();
+    for (pos, child) in args_node.named_children(&mut cursor).enumerate() {
+        let arg = peel_c_value_wrappers(child);
+        let projected = match arg.fkind() {
+            "field_expression" | "subscript_expression" => true,
+            "pointer_expression"
+                if arg
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.fkind() == "&") =>
+            {
+                arg.child_by_field_name("argument")
+                    .map(peel_c_value_wrappers)
+                    .is_some_and(|part| addressed_subobject(part, code))
+            }
+            _ => false,
+        };
+        if pos < 64 && projected {
+            projection |= 1 << pos;
+        }
+        collect_c_out_params(arg, code, 0, &mut out_params);
+    }
+    (projection, out_params)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A nonzero element of an array has a different address from its base.
+/// An initial struct member or a union member can share the owner's address,
+/// including when a custom cleanup wrapper receives that member.
+fn addressed_subobject(part: Node, code: &[u8]) -> bool {
+    match part.fkind() {
+        "subscript_expression" => part
+            .child_by_field_name("index")
+            .or_else(|| {
+                let indices = part.child_by_field_name("indices")?;
+                (indices.named_child_count() == 1)
+                    .then(|| indices.named_child(0))
+                    .flatten()
+            })
+            .map(peel_c_value_wrappers)
+            .and_then(|n| super::parse_int_literal(n, code))
+            .is_some_and(|i| i > 0),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `node` without surrounding parentheses and pointer casts.
+fn peel_c_value_wrappers(node: Node) -> Node {
+    let mut cur = node;
+    loop {
+        if cur.fkind() == "parenthesized_expression" && cur.named_child_count() == 1 {
+            match cur.named_child(0) {
+                Some(inner) => cur = inner,
+                None => return cur,
+            }
+        } else if let Some(inner) = c_pointer_cast_operand(cur) {
+            cur = inner;
+        } else {
+            return cur;
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Collect `p` when the argument `arg` is `&p`, and the same for the
+/// arguments of a call passed as `arg`, a few levels deep.
+fn collect_c_out_params(arg: Node, code: &[u8], depth: usize, out: &mut Vec<String>) {
+    match arg.fkind() {
+        "pointer_expression"
+            if arg
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.fkind() == "&") =>
+        {
+            if let Some(name) = arg
+                .child_by_field_name("argument")
+                .filter(|a| a.fkind() == "identifier")
+                .and_then(|a| text_of(a, code))
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
+        "call_expression" if depth < 3 => {
+            if let Some(args) = arg.child_by_field_name("arguments") {
+                let mut cursor = args.walk();
+                for inner in args.named_children(&mut cursor) {
+                    collect_c_out_params(peel_c_value_wrappers(inner), code, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Strip surrounding quotes from a syntactic string literal, resolving the
 /// `string_content` child for Rust-style two-level string nodes.  Returns the
 /// raw inner text (no escape-sequence processing), sufficient for whitelist
@@ -3186,6 +3431,31 @@ pub(super) fn extract_arg_raw_string_mask(call_node: Node) -> u64 {
             return 0;
         }
         if pos < 64 && child.fkind() == "raw_string_literal" {
+            mask |= 1 << pos;
+        }
+    }
+    mask
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Positional arguments of a C / C++ `call_node` that are the integer literal
+/// zero (`0`, `0u`, `0UL`), as the bit mask stored in
+/// `CallMeta::arg_zero_literal_mask`.  Indexed like [`extract_arg_uses`].
+pub(super) fn extract_arg_zero_literal_mask(call_node: Node, code: &[u8]) -> u64 {
+    let Some(args_node) = call_node.child_by_field_name("arguments") else {
+        return 0;
+    };
+    let mut mask = 0u64;
+    let mut cursor = args_node.walk();
+    for (pos, child) in args_node.named_children(&mut cursor).enumerate() {
+        if pos >= 64 {
+            break;
+        }
+        if child.fkind() == "number_literal"
+            && child
+                .utf8_text(code)
+                .is_ok_and(|t| t.trim_end_matches(['u', 'U', 'l', 'L']) == "0")
+        {
             mask |= 1 << pos;
         }
     }
@@ -3609,6 +3879,26 @@ pub(super) fn def_use(
                 let (defs, uses) = rmw_def_use(&rmw, code);
                 return (defs, uses, Vec::new(), SmallVec::new(), SmallVec::new());
             }
+            #[cfg(not(feature = "dynamic"))]
+            // Ruby `h[k] = v` stores one element of `h`: the container keeps
+            // its other elements, so it is a weak update of `h` (reads `h`
+            // and `v`), never a redefinition by `v` alone.  The key selects
+            // the slot and is not stored data, so it neither defines nor
+            // taints `h`.
+            if lang == "ruby"
+                && let Some(lhs) = ast.child_by_field_name("left")
+                && lhs.fkind() == "element_reference"
+                && let Some(container) = lhs.child_by_field_name("object")
+            {
+                let store = RmwAssign {
+                    target: container,
+                    value: ast.child_by_field_name("right"),
+                    op: "=",
+                };
+                let (defs, uses) = rmw_def_use(&store, code);
+                return (defs, uses, Vec::new(), SmallVec::new(), SmallVec::new());
+            }
+
             let mut defs = None;
             let mut extra_defs = Vec::new();
             let mut pattern_indices: SmallVec<[usize; 4]> = SmallVec::new();

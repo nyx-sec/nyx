@@ -986,6 +986,7 @@ mod goto_succ_propagation_tests {
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = std::collections::HashMap::new();
 
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -1022,6 +1023,46 @@ mod goto_succ_propagation_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         // A non-bottom exit state, the test only cares that *every* succ
@@ -1083,6 +1124,7 @@ mod goto_succ_propagation_tests {
         let cfg: Cfg = Graph::new();
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = std::collections::HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -1120,6 +1162,47 @@ mod goto_succ_propagation_tests {
             param_route_capture: None,
             recording_summary: false,
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
+        };
+
         let exit_state = SsaTaintState::initial();
 
         let succ_states = compute_succ_states(&block, &cfg, &ssa, &transfer, &exit_state);
@@ -2269,28 +2352,60 @@ mod fanout_merge_tests {
     use smallvec::smallvec;
 
     fn empty() -> ResolvedSummary {
-        ResolvedSummary {
-            source_caps: Cap::empty(),
-            sanitizer_caps: Cap::empty(),
-            sink_caps: Cap::empty(),
-            param_to_sink: vec![],
-            param_to_sink_sites: vec![],
-            param_to_return_strip: vec![],
-            propagates_taint: false,
-            propagating_params: vec![],
-            param_container_to_return: vec![],
-            param_to_container_store: vec![],
-            return_type: None,
-            return_abstract: None,
-            source_to_callback: vec![],
-            receiver_to_return: None,
-            receiver_to_sink: Cap::empty(),
-            abstract_transfer: vec![],
-            param_return_paths: vec![],
-            points_to: Default::default(),
-            field_points_to: Default::default(),
-            param_to_gate_filters: vec![],
-            validated_params_to_return: vec![],
+        #[cfg(feature = "dynamic")]
+        {
+            ResolvedSummary {
+                source_caps: Cap::empty(),
+                sanitizer_caps: Cap::empty(),
+                sink_caps: Cap::empty(),
+                param_to_sink: vec![],
+                param_to_sink_sites: vec![],
+                param_to_return_strip: vec![],
+                propagates_taint: false,
+                propagating_params: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+                receiver_to_return: None,
+                receiver_to_sink: Cap::empty(),
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                param_to_gate_filters: vec![],
+                validated_params_to_return: vec![],
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            ResolvedSummary {
+                source_caps: Cap::empty(),
+                sanitizer_caps: Cap::empty(),
+                sink_caps: Cap::empty(),
+                param_to_sink: vec![],
+                param_to_sink_sites: vec![],
+                param_to_return_strip: vec![],
+                propagates_taint: false,
+                propagating_params: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+                receiver_to_return: None,
+                receiver_to_sink: Cap::empty(),
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                param_to_gate_filters: vec![],
+                validated_params_to_return: vec![],
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            }
         }
     }
 
@@ -2671,6 +2786,7 @@ mod field_write_tests {
         let (cfg, _, _, _, _) = make_cfg();
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -2707,6 +2823,46 @@ mod field_write_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(7),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         let mut state = SsaTaintState::initial();
@@ -2759,6 +2915,7 @@ mod field_write_tests {
         let (cfg, _, _, _, _) = make_cfg();
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -2796,6 +2953,47 @@ mod field_write_tests {
             param_route_capture: None,
             recording_summary: false,
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
+        };
+
         let mut state = SsaTaintState::initial();
         for inst in &body.blocks[0].body {
             transfer_inst(inst, &cfg, &body, &transfer, &mut state);
@@ -2831,6 +3029,7 @@ mod field_write_tests {
 
         let (cfg, _, _, _, _) = make_cfg();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -2867,6 +3066,46 @@ mod field_write_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(7),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(&pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         // Validate `src` right after its definition, as a guard on it
@@ -2986,6 +3225,7 @@ mod field_write_tests {
 
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -3022,6 +3262,46 @@ mod field_write_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(&pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         let mut state = SsaTaintState::initial();
@@ -3088,6 +3368,7 @@ mod container_elem_tests {
     ) -> SsaTaintState {
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -3124,6 +3405,46 @@ mod container_elem_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(7),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         let mut state = SsaTaintState::initial();
@@ -3373,6 +3694,7 @@ mod container_elem_tests {
         let sym_cmd = interner.intern("cmd");
 
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -3409,6 +3731,46 @@ mod container_elem_tests {
             entry_kind: None,
             param_route_capture: None,
             recording_summary: false,
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(7),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(&pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
         };
 
         // Validate `src` right after its definition (before the push
@@ -3520,6 +3882,7 @@ mod container_elem_tests {
 
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -3557,6 +3920,47 @@ mod container_elem_tests {
             param_route_capture: None,
             recording_summary: false,
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
+        };
+
         let mut state = SsaTaintState::initial();
         for inst in &body.blocks[0].body {
             transfer_inst(inst, &cfg, &body, &transfer, &mut state);
@@ -4081,6 +4485,7 @@ mod field_taint_origin_cap_tests {
         // must also be ≤ 2.
         let interner = SymbolInterner::new();
         let local_summaries: FuncSummaries = HashMap::new();
+        #[cfg(feature = "dynamic")]
         let transfer = SsaTaintTransfer {
             lang: Lang::JavaScript,
             namespace: "",
@@ -4118,6 +4523,47 @@ mod field_taint_origin_cap_tests {
             param_route_capture: None,
             recording_summary: false,
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let transfer = SsaTaintTransfer {
+            lang: Lang::JavaScript,
+            namespace: "",
+            interner: &interner,
+            local_summaries: &local_summaries,
+            global_summaries: None,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: None,
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: Some(&pf),
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
+        };
+
         for inst in &body.blocks[0].body {
             transfer_inst(inst, &cfg, &body, &transfer, &mut state);
         }
@@ -4374,42 +4820,87 @@ mod pointer_lattice_worklist_tests {
         local_summaries: &'a FuncSummaries,
         pf: &'a crate::pointer::PointsToFacts,
     ) -> SsaTaintTransfer<'a> {
-        SsaTaintTransfer {
-            lang: Lang::JavaScript,
-            namespace: "",
-            interner,
-            local_summaries,
-            global_summaries: None,
-            interop_edges: &[],
-            owner_body_id: crate::cfg::BodyId(7),
-            parent_body_id: None,
-            global_seed: None,
-            param_seed: None,
-            receiver_seed: None,
-            const_values: None,
-            type_facts: None,
-            xml_parser_config: None,
-            xpath_config: None,
-            ssa_summaries: None,
-            extra_labels: None,
-            base_aliases: None,
-            callee_bodies: None,
-            inline_cache: None,
-            context_depth: 0,
-            callback_bindings: None,
-            points_to: None,
-            dynamic_pts: None,
-            import_bindings: None,
-            promisify_aliases: None,
-            module_aliases: None,
-            static_map: None,
-            auto_seed_handler_params: false,
-            cross_file_bodies: None,
-            pointer_facts: Some(pf),
-            cross_package_imports: None,
-            entry_kind: None,
-            param_route_capture: None,
-            recording_summary: false,
+        #[cfg(feature = "dynamic")]
+        {
+            SsaTaintTransfer {
+                lang: Lang::JavaScript,
+                namespace: "",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(7),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: None,
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: None,
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: Some(pf),
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            SsaTaintTransfer {
+                lang: Lang::JavaScript,
+                namespace: "",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(7),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: None,
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: None,
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: Some(pf),
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+                field_seed: None,
+            }
         }
     }
 
@@ -4679,42 +5170,87 @@ mod confinement_gate_tests {
         local_summaries: &'a FuncSummaries,
         summaries: Option<&'a std::collections::HashMap<FuncKey, SsaFuncSummary>>,
     ) -> SsaTaintTransfer<'a> {
-        SsaTaintTransfer {
-            lang: Lang::Go,
-            namespace: "",
-            interner,
-            local_summaries,
-            global_summaries: None,
-            interop_edges: &[],
-            owner_body_id: crate::cfg::BodyId(0),
-            parent_body_id: None,
-            global_seed: None,
-            param_seed: None,
-            receiver_seed: None,
-            const_values: None,
-            type_facts: None,
-            xml_parser_config: None,
-            xpath_config: None,
-            ssa_summaries: summaries,
-            extra_labels: None,
-            base_aliases: None,
-            callee_bodies: None,
-            inline_cache: None,
-            context_depth: 0,
-            callback_bindings: None,
-            points_to: None,
-            dynamic_pts: None,
-            import_bindings: None,
-            promisify_aliases: None,
-            module_aliases: None,
-            static_map: None,
-            auto_seed_handler_params: false,
-            cross_file_bodies: None,
-            pointer_facts: None,
-            cross_package_imports: None,
-            entry_kind: None,
-            param_route_capture: None,
-            recording_summary: false,
+        #[cfg(feature = "dynamic")]
+        {
+            SsaTaintTransfer {
+                lang: Lang::Go,
+                namespace: "",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(0),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: summaries,
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: None,
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: None,
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            SsaTaintTransfer {
+                lang: Lang::Go,
+                namespace: "",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(0),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: summaries,
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: None,
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: None,
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+                field_seed: None,
+            }
         }
     }
 
@@ -4888,42 +5424,87 @@ mod resolve_memo_tests {
         summaries: &'a std::collections::HashMap<FuncKey, SsaFuncSummary>,
         callbacks: &'a std::collections::HashMap<String, FuncKey>,
     ) -> SsaTaintTransfer<'a> {
-        SsaTaintTransfer {
-            lang: Lang::JavaScript,
-            namespace: "app.js",
-            interner,
-            local_summaries,
-            global_summaries: None,
-            interop_edges: &[],
-            owner_body_id: crate::cfg::BodyId(0),
-            parent_body_id: None,
-            global_seed: None,
-            param_seed: None,
-            receiver_seed: None,
-            const_values: None,
-            type_facts: None,
-            xml_parser_config: None,
-            xpath_config: None,
-            ssa_summaries: Some(summaries),
-            extra_labels: None,
-            base_aliases: None,
-            callee_bodies: None,
-            inline_cache: None,
-            context_depth: 0,
-            callback_bindings: Some(callbacks),
-            points_to: None,
-            dynamic_pts: None,
-            import_bindings: None,
-            promisify_aliases: None,
-            module_aliases: None,
-            static_map: None,
-            auto_seed_handler_params: false,
-            cross_file_bodies: None,
-            pointer_facts: None,
-            cross_package_imports: None,
-            entry_kind: None,
-            param_route_capture: None,
-            recording_summary: false,
+        #[cfg(feature = "dynamic")]
+        {
+            SsaTaintTransfer {
+                lang: Lang::JavaScript,
+                namespace: "app.js",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(0),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: Some(summaries),
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: Some(callbacks),
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: None,
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            SsaTaintTransfer {
+                lang: Lang::JavaScript,
+                namespace: "app.js",
+                interner,
+                local_summaries,
+                global_summaries: None,
+                interop_edges: &[],
+                owner_body_id: crate::cfg::BodyId(0),
+                parent_body_id: None,
+                global_seed: None,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: None,
+                type_facts: None,
+                xml_parser_config: None,
+                xpath_config: None,
+                ssa_summaries: Some(summaries),
+                extra_labels: None,
+                base_aliases: None,
+                callee_bodies: None,
+                inline_cache: None,
+                context_depth: 0,
+                callback_bindings: Some(callbacks),
+                points_to: None,
+                dynamic_pts: None,
+                import_bindings: None,
+                promisify_aliases: None,
+                module_aliases: None,
+                static_map: None,
+                auto_seed_handler_params: false,
+                cross_file_bodies: None,
+                pointer_facts: None,
+                cross_package_imports: None,
+                entry_kind: None,
+                param_route_capture: None,
+                recording_summary: false,
+                field_seed: None,
+            }
         }
     }
 

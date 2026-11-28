@@ -19,6 +19,7 @@ fn parse_and_analyse<A: CfgAnalysis>(
     let entry = file_cfg.first_body().entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg,
         entry,
@@ -40,6 +41,35 @@ fn parse_and_analyse<A: CfgAnalysis>(
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg,
+        entry,
+        lang,
+        source_bytes: src,
+        func_summaries: summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings: &[],
+        analysis_rules: None,
+        taint_active: true,
+        body_const_facts: None,
+        type_facts: None,
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     analysis.run(&ctx)
 }
 
@@ -53,6 +83,7 @@ fn parse_and_run_all(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<CfgFi
     let entry = file_cfg.first_body().entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg,
         entry,
@@ -74,6 +105,35 @@ fn parse_and_run_all(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<CfgFi
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg,
+        entry,
+        lang,
+        source_bytes: src,
+        func_summaries: summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings: &[],
+        analysis_rules: None,
+        taint_active: true,
+        body_const_facts: None,
+        type_facts: None,
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     run_all(&ctx)
 }
 
@@ -92,6 +152,7 @@ fn parse_and_run_all_with_taint(
     let entry = file_cfg.first_body().entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg,
         entry,
@@ -113,6 +174,35 @@ fn parse_and_run_all_with_taint(
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg,
+        entry,
+        lang,
+        source_bytes: src,
+        func_summaries: summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings,
+        analysis_rules: None,
+        taint_active: true,
+        body_const_facts: None,
+        type_facts: None,
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     run_all(&ctx)
 }
 
@@ -215,6 +305,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
     let body = file_cfg.first_body();
     let lang = Lang::from_slug(lang_str).unwrap();
     let facts = build_body_const_facts(body, lang);
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg: &body.graph,
         entry: body.entry,
@@ -236,6 +327,35 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg: &body.graph,
+        entry: body.entry,
+        lang,
+        source_bytes: src,
+        func_summaries: &file_cfg.summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings: &[],
+        analysis_rules: None,
+        taint_active: true,
+        body_const_facts: facts.as_ref(),
+        type_facts: facts.as_ref().map(|f| &f.type_facts),
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     analysis.run(&ctx)
 }
 
@@ -273,6 +393,7 @@ fn ssa_const_prop_suppresses_sink_on_unused_source() {
 
 #[test]
 fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
+    #[cfg(feature = "dynamic")]
     // Positive case: even with SSA facts available, a sink whose argument
     // flows from a source must still raise the structural finding.
     let src = br#"
@@ -282,6 +403,19 @@ fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
             let shell = "sh";
             let flag = "-c";
             let user_cmd = env::var("USER_CMD").unwrap();
+            Command::new(shell).arg(flag).arg(&user_cmd).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Positive case: even with SSA facts available, a sink whose argument
+    // flows from a source must still raise the structural finding.
+    let src = br#"
+        use std::env;
+        use std::process::Command;
+        fn main() {
+            let shell = "sh";
+            let flag = "-c";
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().map(str::to_string).unwrap();
             Command::new(shell).arg(flag).arg(&user_cmd).status().unwrap();
         }"#;
 
@@ -364,14 +498,31 @@ fn unguarded_sink_file(
     lang_str: &str,
     ts_lang: Language,
 ) -> Vec<(usize, crate::patterns::Severity)> {
+    #[cfg(feature = "dynamic")]
     let mut parser = tree_sitter::Parser::new();
+
+    #[cfg(feature = "dynamic")]
     parser.set_language(&ts_lang).unwrap();
+
+    #[cfg(feature = "dynamic")]
     let tree = parser.parse(src, None).unwrap();
+
+    #[cfg(feature = "dynamic")]
     let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
+
+    #[cfg(feature = "dynamic")]
     let lang = Lang::from_slug(lang_str).unwrap();
+
+    #[cfg(feature = "dynamic")]
     let module_constants = module_constant_names(&file_cfg.bodies);
+
+    #[cfg(feature = "dynamic")]
     let module_constant_collections = module_constant_collection_names(&file_cfg.bodies);
+
+    #[cfg(feature = "dynamic")]
     let mut out = Vec::new();
+
+    #[cfg(feature = "dynamic")]
     for body in &file_cfg.bodies {
         let facts = build_body_const_facts(body, lang);
         let mut captured: Vec<String> = Vec::new();
@@ -410,7 +561,461 @@ fn unguarded_sink_file(
             out.push((line, f.severity));
         }
     }
+
+    #[cfg(feature = "dynamic")]
+    {
+        out
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        unguarded_sink_file_quality(src, lang_str, ts_lang)
+            .into_iter()
+            .map(|(line, sev, _)| (line, sev))
+            .collect()
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Like [`unguarded_sink_file`], with the finding's `quality` flag.
+fn unguarded_sink_file_quality(
+    src: &[u8],
+    lang_str: &str,
+    ts_lang: Language,
+) -> Vec<(usize, crate::patterns::Severity, bool)> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts_lang).unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
+    let lang = Lang::from_slug(lang_str).unwrap();
+    let module_constants = module_constant_names(&file_cfg.bodies);
+    let module_constant_collections = module_constant_collection_names(&file_cfg.bodies);
+    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies);
+    let input_bodies = input_reachable_bodies(&file_cfg.bodies, &file_cfg.entry_kinds, &tree, src);
+    // The file's summaries stand in for the scan's pass 1.
+    let mut summaries = crate::cfg::export_summaries(&file_cfg.summaries, "src/app", lang_str);
+    annotate_summaries(
+        &file_cfg.bodies,
+        &file_cfg.entry_kinds,
+        &tree,
+        src,
+        &mut summaries,
+    );
+    let mut global = crate::summary::merge_summaries(summaries, None);
+    let call_graph = crate::callgraph::build_call_graph(&global, &[]);
+    global.install_called_keys(&call_graph);
+    let param_facts = FileFacts::default();
+    let mut out = Vec::new();
+    for body in &file_cfg.bodies {
+        let names = enclosing_names(&file_cfg.bodies, body);
+        let facts = build_body_const_facts(body, lang);
+        let mut captured: Vec<String> = Vec::new();
+        let mut parent = body.meta.parent_body_id;
+        while let Some(pid) = parent {
+            let outer = file_cfg.body(pid);
+            if outer.meta.kind == crate::cfg::BodyKind::TopLevel {
+                break;
+            }
+            captured.extend(outer.meta.params.iter().cloned());
+            parent = outer.meta.parent_body_id;
+        }
+        let ctx = AnalysisContext {
+            cfg: &body.graph,
+            entry: body.entry,
+            lang,
+            source_bytes: src,
+            func_summaries: &file_cfg.summaries,
+            global_summaries: Some(&global),
+            ssa_summaries: None,
+            taint_findings: &[],
+            analysis_rules: None,
+            taint_active: true,
+            body_const_facts: facts.as_ref(),
+            type_facts: facts.as_ref().map(|f| &f.type_facts),
+            auth_decorators: &[],
+            closure_released_var_names: None,
+            class_constant_scalars: None,
+            body_params: &body.meta.params,
+            captured_params: &captured,
+            module_constants: Some(&module_constants),
+            module_constant_collections: Some(&module_constant_collections),
+            noreturn_functions: Some(&noreturn_functions),
+            tree: Some(&tree),
+            body_takes_input: input_bodies.contains(&body.meta.id),
+            enclosing_names: &names,
+            param_facts: Some(&param_facts),
+        };
+        for f in guards::UnguardedSink.run(&ctx) {
+            let line = src[..f.span.0].iter().filter(|&&b| b == b'\n').count() + 1;
+            out.push((line, f.severity, f.quality));
+        }
+    }
     out
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_param_basis_is_quality_unless_spliced() {
+    // No source in either function: the argv form rests on its parameters
+    // alone (Quality); the shell form splices them into command text.
+    let src = br#"package p
+
+import (
+	"context"
+	"os/exec"
+)
+
+func Fetch(ctx context.Context, remote string, branch string) error {
+	return exec.CommandContext(ctx, "git", "fetch", "--", remote, branch).Run()
+}
+
+func List(ctx context.Context, dir string) ([]byte, error) {
+	return exec.CommandContext(ctx, "sh", "-c", "ls -la "+dir).Output()
+}
+
+func nightly() error {
+	if _, err := List(context.Background(), "/srv"); err != nil {
+		return err
+	}
+	return Fetch(context.Background(), "origin", "main")
+}
+"#;
+    let mut found =
+        unguarded_sink_file_quality(src, "go", Language::from(tree_sitter_go::LANGUAGE));
+    found.dedup();
+    assert_eq!(
+        found,
+        vec![
+            (9, crate::patterns::Severity::Medium, true),
+            (13, crate::patterns::Severity::Medium, false),
+        ]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_param_basis_follows_caller_chains() {
+    // Fetch has no caller in the scan, Push is called only by a function
+    // that takes a parameter nothing passes, Pull is called through two
+    // layers from a request handler, and Prune only from a function with no
+    // parameters.  Only Pull's chain shows attacker input.
+    let src = br#"package p
+
+import (
+	"context"
+	"net/http"
+	"os/exec"
+)
+
+func Fetch(ctx context.Context, remote string) error {
+	return exec.CommandContext(ctx, "git", "fetch", "--", remote).Run()
+}
+
+func Push(ctx context.Context, remote string) error {
+	return exec.CommandContext(ctx, "git", "push", "--", remote).Run()
+}
+
+func Pull(ctx context.Context, remote string) error {
+	return exec.CommandContext(ctx, "git", "pull", "--", remote).Run()
+}
+
+func Prune(ctx context.Context, remote string) error {
+	return exec.CommandContext(ctx, "git", "remote", "prune", remote).Run()
+}
+
+func publish(remote string) error {
+	return Push(context.Background(), remote)
+}
+
+func update(remote string) error {
+	return Pull(context.Background(), remote)
+}
+
+func handle(w http.ResponseWriter, r *http.Request) {
+	_ = update(r.URL.Query().Get("remote"))
+}
+
+func cleanup() error {
+	return Prune(context.Background(), "origin")
+}
+"#;
+    let mut found =
+        unguarded_sink_file_quality(src, "go", Language::from(tree_sitter_go::LANGUAGE));
+    found.dedup();
+    assert_eq!(
+        found,
+        vec![
+            (10, crate::patterns::Severity::Medium, true),
+            (14, crate::patterns::Severity::Medium, true),
+            (18, crate::patterns::Severity::Medium, false),
+            (22, crate::patterns::Severity::Medium, true),
+        ]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_spliced_local_in_enclosing_function_is_security() {
+    // The command is built in the method and run inside a callback
+    // (CVE-2026-25041 shape): the splice is found through the outer local.
+    let src = br#"const { exec } = require('child_process');
+class Pg {
+  dump(cfg) {
+    const cmd = `pg_dump --schema-only "host=${cfg.host}"`;
+    return new Promise((resolve, reject) => {
+      exec(cmd, (error, stdout) => resolve(stdout));
+    });
+  }
+}
+module.exports = Pg;
+"#;
+    let found = unguarded_sink_file_quality(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    assert!(
+        found.iter().all(|&(_, _, q)| !q) && !found.is_empty(),
+        "spliced command must stay a security finding: {found:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_deserialising_a_file_read_is_security() {
+    let src = b"from yaml import load, Loader
+
+
+def load_settings(filename):
+    with open(filename) as stream:
+        data = load(stream, Loader=Loader)
+    return data
+
+
+def decode(text):
+    return load(text, Loader=Loader)
+
+
+def startup():
+    return decode(\"debug: false\")
+";
+    let found =
+        unguarded_sink_file_quality(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    let at = |line: usize| found.iter().find(|f| f.0 == line).map(|f| f.2);
+    assert_eq!(at(6), Some(false), "file read keeps Security: {found:?}");
+    assert_eq!(
+        at(11),
+        Some(true),
+        "caller value alone is Quality: {found:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_source_in_function_is_not_quality() {
+    // A Source node in the function is evidence of attacker input even when
+    // taint did not confirm the flow.
+    let src = b"import subprocess
+from flask import request
+
+
+def run(ref):
+    name = request.args.get('name')
+    subprocess.check_call(['git', 'update-ref', ref, 'HEAD'])
+    return name
+";
+    let found =
+        unguarded_sink_file_quality(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    assert!(
+        found.iter().all(|&(_, _, q)| !q),
+        "a source in the function keeps Security: {found:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_helper_called_from_route_is_security() {
+    // The route passes a request value into a helper nested in another
+    // call's argument.  The helper's sink has no Source node, but its caller
+    // in the file reads attacker input.
+    let src = br#"const express = require('express');
+const db = require('./db');
+const router = express.Router();
+
+function runReport(sql) {
+  return db.query(sql);
+}
+
+function runNightly(sql) {
+  return db.query(sql);
+}
+
+router.get('/report', (req, res) => {
+  res.json(runReport(req.query.sql));
+});
+
+function nightly() {
+  return runNightly('SELECT 1');
+}
+module.exports = { router, nightly };
+"#;
+    let found = unguarded_sink_file_quality(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let at = |line: usize| found.iter().find(|f| f.0 == line).map(|f| f.2);
+    assert_eq!(at(6), Some(false), "route caller keeps Security: {found:?}");
+    assert_eq!(at(10), Some(true), "no input caller is Quality: {found:?}");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_helper_two_calls_from_route_is_security() {
+    // route -> service -> helper: two same-file call steps.
+    let src = b"import sqlite3
+from flask import Flask, request
+
+app = Flask(__name__)
+DB = sqlite3.connect('a.db')
+
+
+def run(sql):
+    return DB.execute(sql)
+
+
+def service(sql):
+    return run(sql)
+
+
+@app.route('/q')
+def view():
+    return str(service(request.args['q']))
+";
+    let found =
+        unguarded_sink_file_quality(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    assert!(
+        !found.is_empty() && found.iter().all(|&(_, _, q)| !q),
+        "two-step route caller keeps Security: {found:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_spring_handler_private_helper_is_security() {
+    let src = br#"package app;
+
+import java.sql.*;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+public class C {
+    private Connection conn;
+
+    private ResultSet runFilter(String where) throws SQLException {
+        return conn.createStatement().executeQuery(where);
+    }
+
+    private ResultSet runFixed(String where) throws SQLException {
+        return conn.createStatement().executeQuery(where);
+    }
+
+    @GetMapping("/orders")
+    public String orders(@RequestParam String filter) throws SQLException {
+        return runFilter(filter).toString();
+    }
+
+    public String nightly() throws SQLException {
+        ResultSet rs = runFixed("SELECT 1");
+        return rs.toString();
+    }
+}
+"#;
+    let found =
+        unguarded_sink_file_quality(src, "java", Language::from(tree_sitter_java::LANGUAGE));
+    let at = |line: usize| found.iter().find(|f| f.0 == line).map(|f| f.2);
+    assert_eq!(
+        at(11),
+        Some(false),
+        "handler caller keeps Security: {found:?}"
+    );
+    assert_eq!(at(15), Some(true), "plain caller is Quality: {found:?}");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_named_template_and_joined_argv_are_security() {
+    let src = b"import os
+import subprocess
+
+FIND = \"SELECT * FROM u WHERE n = '{}'\"
+
+
+def find(conn, name):
+    return conn.execute(FIND.format(name))
+
+
+def checkout(repo, branch):
+    cmd = \" \".join([\"git\", \"-C\", repo, \"checkout\", branch])
+    return subprocess.check_output(cmd, shell=True)
+
+
+def plain(sql):
+    return DB.execute(sql)
+
+
+def nightly():
+    return plain(\"SELECT count(*) FROM orders\")
+";
+    let found =
+        unguarded_sink_file_quality(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    let at = |line: usize| found.iter().find(|f| f.0 == line).map(|f| f.2);
+    assert_eq!(
+        at(8),
+        Some(false),
+        "constant template keeps Security: {found:?}"
+    );
+    assert_eq!(
+        at(13),
+        Some(false),
+        "joined shell argv keeps Security: {found:?}"
+    );
+    assert_eq!(at(17), Some(true), "whole parameter is Quality: {found:?}");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn input_call_leaves_records_value_calls_of_input_reading_bodies() {
+    let src = br#"const express = require('express');
+const { findOrders, nightly } = require('./dao');
+const router = express.Router();
+
+router.get('/orders', (req, res) => {
+  res.json(findOrders(req.query.customer));
+  res.json(audit('fixed'));
+});
+
+function job(table) {
+  return nightly(table);
+}
+module.exports = { router, job };
+"#;
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&Language::from(tree_sitter_javascript::LANGUAGE))
+        .unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let file_cfg = build_cfg(&tree, src, "javascript", "routes.js", None);
+    let leaves = input_call_leaves(&file_cfg.bodies, &file_cfg.entry_kinds, &tree, src);
+    let all: Vec<&str> = leaves
+        .iter()
+        .flat_map(|(_, l)| l.iter().map(String::as_str))
+        .collect();
+    assert!(all.contains(&"findOrders"), "{leaves:?}");
+    // A call with literal arguments passes no input; a function that reads
+    // none records nothing.
+    assert!(!all.contains(&"audit"), "{leaves:?}");
+    assert!(!all.contains(&"nightly"), "{leaves:?}");
 }
 
 #[test]
@@ -585,11 +1190,21 @@ fn chained_rebind_sink_not_suppressed_by_misaligned_syntactic_const() {
 
 #[test]
 fn unguarded_sink_detected() {
+    #[cfg(feature = "dynamic")]
     // Sink with no validation, should be flagged
     let src = br#"
         use std::process::Command;
         fn main() {
             let x = std::env::var("INPUT").unwrap();
+            Command::new("sh").arg(&x).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Sink with no validation, should be flagged
+    let src = br#"
+        use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             Command::new("sh").arg(&x).status().unwrap();
         }"#;
 
@@ -1379,11 +1994,21 @@ fn shortest_distance_basic() {
 
 #[test]
 fn unguarded_sink_source_derived_is_high() {
+    #[cfg(feature = "dynamic")]
     // Sink with source-derived arg (env var → Command) in main → should be HIGH
     let src = br#"
         use std::process::Command;
         fn main() {
             let x = std::env::var("INPUT").unwrap();
+            Command::new("sh").arg(&x).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Sink with source-derived arg (request header → Command) → should be HIGH
+    let src = br#"
+        use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             Command::new("sh").arg(&x).status().unwrap();
         }"#;
 
@@ -1403,6 +2028,34 @@ fn unguarded_sink_source_derived_is_high() {
     assert!(
         !high.is_empty(),
         "Source-derived unguarded sink should be HIGH severity"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn unguarded_sink_env_derived_is_not_high() {
+    // An environment read is operator-controlled, so it does not count as
+    // untrusted data that would promote the structural finding to HIGH.
+    let src = br#"
+        use std::env;
+        use std::process::Command;
+        fn main() {
+            let x = env::var("INPUT").unwrap();
+            Command::new("sh").arg(&x).status().unwrap();
+        }"#;
+
+    let findings = parse_and_analyse(
+        &guards::UnguardedSink,
+        src,
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    );
+
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.severity != crate::patterns::Severity::High),
+        "env-derived sink argument must not be treated as source-derived: {findings:?}"
     );
 }
 
@@ -2013,6 +2666,7 @@ fn config_sanitizer_suppresses_unguarded_sink() {
     let entry = file_cfg.first_body().entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug(lang_str).unwrap();
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg,
         entry,
@@ -2034,6 +2688,35 @@ fn config_sanitizer_suppresses_unguarded_sink() {
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg,
+        entry,
+        lang,
+        source_bytes: src,
+        func_summaries: summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings: &[],
+        analysis_rules: Some(&rules),
+        taint_active: true,
+        body_const_facts: None,
+        type_facts: None,
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     let findings = run_all(&ctx);
 
     let unguarded = findings
@@ -2172,10 +2855,21 @@ int main() {
 
 #[test]
 fn cpp_system_with_getenv_produces_finding() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
 #include <stdlib.h>
 int main() {
     char* input = getenv("USER_CMD");
+    system(input);
+    return 0;
+}
+"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+#include <stdlib.h>
+int main() {
+    char* input = fgets(line, sizeof line, stdin);
     system(input);
     return 0;
 }
@@ -2497,6 +3191,7 @@ fn cfg_only_no_taint_produces_low_severity() {
     let entry = file_cfg.first_body().entry;
     let summaries = &file_cfg.summaries;
     let lang = Lang::from_slug("rust").unwrap();
+    #[cfg(feature = "dynamic")]
     let ctx = AnalysisContext {
         cfg,
         entry,
@@ -2518,6 +3213,35 @@ fn cfg_only_no_taint_produces_low_severity() {
         module_constants: None,
         module_constant_collections: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ctx = AnalysisContext {
+        cfg,
+        entry,
+        lang,
+        source_bytes: src,
+        func_summaries: summaries,
+        global_summaries: None,
+        ssa_summaries: None,
+        taint_findings: &[],
+        analysis_rules: None,
+        taint_active: false, // cfg-only mode
+        body_const_facts: None,
+        type_facts: None,
+        auth_decorators: &[],
+        closure_released_var_names: None,
+        class_constant_scalars: None,
+        body_params: &file_cfg.first_body().meta.params,
+        captured_params: &[],
+        module_constants: None,
+        module_constant_collections: None,
+        noreturn_functions: None,
+        tree: Some(&tree),
+        body_takes_input: false,
+        enclosing_names: &[],
+        param_facts: None,
+    };
+
     let findings = guards::UnguardedSink.run(&ctx);
 
     let medium_or_high: Vec<_> = findings
@@ -2802,12 +3526,24 @@ def run():
 
 #[test]
 fn js_template_literal_with_interpolation_produces_finding() {
+    #[cfg(feature = "dynamic")]
     // exec(`ls ${dir}`) with interpolation must report
     let src = br#"
 const { exec } = require('child_process');
 
 function run() {
     const dir = process.env.DIR;
+    exec(`ls ${dir}`);
+}
+"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // exec(`ls ${dir}`) with interpolation must report
+    let src = br#"
+const { exec } = require('child_process');
+
+function run() {
+    const dir = req.query.DIR;
     exec(`ls ${dir}`);
 }
 "#;
@@ -2943,6 +3679,7 @@ fn type_facts_suppress_int_typed_shell_arg() {
 
 #[test]
 fn type_facts_preserve_untyped_string_shell_arg() {
+    #[cfg(feature = "dynamic")]
     // Companion negative test: env::var() flows directly into a Command arg
     // with no int typing.  The sink argument is a String of unknown content,
     // so the structural finding must still fire.  Guards against the
@@ -2952,6 +3689,19 @@ fn type_facts_preserve_untyped_string_shell_arg() {
         use std::process::Command;
         fn main() {
             let cmd = env::var("USER_CMD").unwrap();
+            Command::new("sh").arg("-c").arg(cmd).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Companion negative test: env::var() flows directly into a Command arg
+    // with no int typing.  The sink argument is a String of unknown content,
+    // so the structural finding must still fire.  Guards against the
+    // suppression helper over-reaching into cases without an Int fact.
+    let src = br#"
+        use std::env;
+        use std::process::Command;
+        fn main() {
+            let cmd = headers.get("user-cmd").unwrap().to_str().map(str::to_string).unwrap();
             Command::new("sh").arg("-c").arg(cmd).status().unwrap();
         }"#;
 
@@ -2974,6 +3724,7 @@ fn type_facts_preserve_untyped_string_shell_arg() {
 
 #[test]
 fn type_facts_pathbuf_let_annotation_not_suppressed() {
+    #[cfg(feature = "dynamic")]
     // Recall counterpart to `type_facts_suppress_int_typed_shell_arg`
     // (deep_engine_fixes #4-deep): a `let p: PathBuf = raw.parse()` binding
     // lowers its annotation to `TypeKind::Object` (non-Int), which OVERRIDES
@@ -2986,6 +3737,23 @@ fn type_facts_pathbuf_let_annotation_not_suppressed() {
         use std::path::PathBuf;
         fn main() {
             let raw = env::var("USER_PATH").unwrap();
+            let p: PathBuf = raw.parse().expect("invalid path");
+            Command::new("listener").arg(p.to_string()).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Recall counterpart to `type_facts_suppress_int_typed_shell_arg`
+    // (deep_engine_fixes #4-deep): a `let p: PathBuf = raw.parse()` binding
+    // lowers its annotation to `TypeKind::Object` (non-Int), which OVERRIDES
+    // the conservative bare-`parse` -> Int heuristic.  A parsed path is
+    // attacker-controlled and can carry `..` traversal, so the structural
+    // cfg-unguarded-sink must NOT be suppressed.
+    let src = br#"
+        use std::env;
+        use std::process::Command;
+        use std::path::PathBuf;
+        fn main() {
+            let raw = headers.get("user-path").unwrap().to_str().map(str::to_string).unwrap();
             let p: PathBuf = raw.parse().expect("invalid path");
             Command::new("listener").arg(p.to_string()).status().unwrap();
         }"#;
@@ -3760,4 +4528,701 @@ fn unguarded_sink_ruby_joins_with_request_interpolation_is_kept() {
 end
 ";
     assert!(ruby_unguarded_sink_lines(src).contains(&4));
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Lines of `cfg-error-fallthrough` findings over every body of the file,
+/// with the file-scope noreturn set `ast.rs` builds.
+fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<usize> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts_lang).unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
+    let lang = Lang::from_slug(lang_str).unwrap();
+    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies);
+    let mut out = Vec::new();
+    for body in &file_cfg.bodies {
+        let ctx = AnalysisContext {
+            cfg: &body.graph,
+            entry: body.entry,
+            lang,
+            source_bytes: src,
+            func_summaries: &file_cfg.summaries,
+            global_summaries: None,
+            ssa_summaries: None,
+            taint_findings: &[],
+            analysis_rules: None,
+            taint_active: true,
+            body_const_facts: None,
+            type_facts: None,
+            auth_decorators: &[],
+            closure_released_var_names: None,
+            class_constant_scalars: None,
+            body_params: &body.meta.params,
+            captured_params: &[],
+            module_constants: None,
+            module_constant_collections: None,
+            noreturn_functions: Some(&noreturn_functions),
+            tree: Some(&tree),
+            body_takes_input: false,
+            enclosing_names: &[],
+            param_facts: None,
+        };
+        for f in error_handling::IncompleteErrorHandling.run(&ctx) {
+            out.push(src[..f.span.0].iter().filter(|&&b| b == b'\n').count() + 1);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn go_lang() -> Language {
+    Language::from(tree_sitter_go::LANGUAGE)
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn c_lang() -> Language {
+    Language::from(tree_sitter_c::LANGUAGE)
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_local_noreturn_helper_terminates() {
+    let exits = b"package main
+import (\"log\"; \"os\")
+func fail(msg string) {
+\tlog.Print(msg)
+\tos.Exit(1)
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert!(error_fallthrough_file_lines(exits, "go", go_lang()).is_empty());
+
+    // The helper returns when its argument is empty, so it can return.
+    let may_return = b"package main
+import (\"log\"; \"os\")
+func fail(msg string) {
+\tif msg == \"\" {
+\t\treturn
+\t}
+\tlog.Print(msg)
+\tos.Exit(1)
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(may_return, "go", go_lang()),
+        vec![12]
+    );
+
+    // A helper of a helper that exits also never returns.
+    let chained = b"package main
+import (\"log\"; \"os\")
+func die() { os.Exit(2) }
+func fail(msg string) {
+\tlog.Print(msg)
+\tdie()
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert!(error_fallthrough_file_lines(chained, "go", go_lang()).is_empty());
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_panic_helper_with_recover_in_file_can_return() {
+    let src = b"package main
+import \"os\"
+func boom() {
+\tdefer func() { recover() }()
+\tpanic(\"x\")
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tboom()
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![9]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_c_exit_dead_end_terminates() {
+    let exits = b"#include <stdio.h>
+#include <stdlib.h>
+int load(char *p);
+void run(char *p) {
+\tint err = load(p);
+\tif (err) {
+\t\tfprintf(stderr, \"load\");
+\t\texit(1);
+\t}
+\tfopen(p, \"r\");
+}
+";
+    assert!(error_fallthrough_file_lines(exits, "c", c_lang()).is_empty());
+
+    let prints = b"#include <stdio.h>
+int load(char *p);
+void run(char *p) {
+\tint err = load(p);
+\tif (err) {
+\t\tfprintf(stderr, \"load\");
+\t}
+\tfopen(p, \"r\");
+}
+";
+    assert_eq!(error_fallthrough_file_lines(prints, "c", c_lang()), vec![5]);
+
+    // The function itself ends in exit(1): the error branch still falls
+    // through to the open before that exit.
+    let tail_exit = b"#include <stdio.h>
+#include <stdlib.h>
+int load(char *p);
+void run(char *p) {
+	int err = load(p);
+	if (err) {
+		fprintf(stderr, \"load\");
+	}
+	fopen(p, \"r\");
+	exit(1);
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(tail_exit, "c", c_lang()),
+        vec![6]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_requires_the_condition_to_test_the_error() {
+    // Classification of an error already held: a field compared, the
+    // error passed to a predicate, an instanceof test.
+    let js_classify = b"const fs = require('fs');
+function h(err, p) {
+  if (err.code === 'ENOENT') {
+    err = new Error('missing');
+  } else if (err instanceof SyntaxError) {
+    err.status = 400;
+  }
+  fs.readFileSync(p);
+}
+";
+    assert!(error_fallthrough_file_lines(js_classify, "javascript", js()).is_empty());
+
+    let go_predicate = b"package main
+import \"os\"
+func run(p string, err error) {
+\tif os.IsNotExist(err) {
+\t\tos.MkdirAll(p, 0o755)
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert!(error_fallthrough_file_lines(go_predicate, "go", go_lang()).is_empty());
+
+    // An error-named identifier passed as a call argument is not tested.
+    let c_arg = b"#include <stdio.h>
+#include <stdarg.h>
+void report(char *p, const char *err, va_list ap) {
+\tchar buf[64];
+\tif (vsnprintf(buf, sizeof buf, err, ap) < 0) {
+\t\tbuf[0] = 0;
+\t}
+\tfopen(p, \"r\");
+}
+";
+    assert!(error_fallthrough_file_lines(c_arg, "c", c_lang()).is_empty());
+
+    // A tested error field still fires.
+    let c_field = b"#include <stdio.h>
+struct ctx { int err; };
+void run(struct ctx *c, char *p) {
+\tif (c->err) {
+\t\tfprintf(stderr, \"err\");
+\t}
+\tfopen(p, \"r\");
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(c_field, "c", c_lang()),
+        vec![4]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_ignores_sinks_in_the_success_else() {
+    let in_else = b"const fs = require('fs');
+function h(response, next) {
+  if (response.error) {
+    console.error(response.error);
+  } else {
+    next(fs.readFileSync(response.file));
+  }
+}
+";
+    assert!(error_fallthrough_file_lines(in_else, "javascript", js()).is_empty());
+
+    let after = b"const fs = require('fs');
+function h(response, next) {
+  if (response.error) {
+    console.error(response.error);
+  } else {
+    next(null);
+  }
+  next(fs.readFileSync(response.file));
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(after, "javascript", js()),
+        vec![3]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_counts_sinks_after_a_partly_returning_branch() {
+    // One path of the error branch returns, the other falls through into
+    // the read after the if.
+    let src = b"package main
+import (\"log\"; \"os\")
+func run(p string, verbose bool) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tlog.Print(err)
+\t\tif verbose {
+\t\t\treturn
+\t\t}
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![5]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// 1-based lines of `src` that contain `marker`.
+fn lines_containing(src: &[u8], marker: &str) -> Vec<usize> {
+    std::str::from_utf8(src)
+        .unwrap()
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains(marker))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_occurrence_wrappers_test_the_error() {
+    // Branch-prediction hints wrap the test itself.
+    let c = b"#include <stdio.h>
+#include <stdlib.h>
+int load(const char *p);
+void a(char **argv) {
+\tint err = load(argv[1]);
+\tif (unlikely(err)) { /* CHECK */
+\t\tfprintf(stderr, \"load\");
+\t}
+\tsystem(argv[2]);
+}
+void b(char **argv) {
+\tint err = load(argv[1]);
+\tif (unlikely(err < 0)) { /* CHECK */
+\t\tfprintf(stderr, \"load\");
+\t}
+\tsystem(argv[2]);
+}
+void c(char **argv) {
+\tint err = load(argv[1]);
+\tif (unlikely(err < 0)) {
+\t\tfprintf(stderr, \"load\");
+\t\treturn;
+\t}
+\tsystem(argv[2]);
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(c, "c", c_lang()),
+        lines_containing(c, "CHECK")
+    );
+
+    let php = b"<?php
+function validate_id($id) { return is_numeric($id) ? null : 'bad id'; }
+function a($id) {
+    $error = validate_id($id);
+    if (isset($error)) { // CHECK
+        echo 'invalid';
+    }
+    system($id);
+}
+function b($id) {
+    $error = validate_id($id);
+    if (strlen($error) > 0) { // CHECK
+        echo 'invalid';
+    }
+    system($id);
+}
+function c($id) {
+    $error = validate_id($id);
+    if (is_string($error)) { // CHECK
+        echo 'invalid';
+    }
+    system($id);
+}
+function d($id) {
+    $error = validate_id($id);
+    if (isset($error)) {
+        echo 'invalid';
+        return;
+    }
+    system($id);
+}
+";
+    let php_lang = Language::from(tree_sitter_php::LANGUAGE_PHP);
+    assert_eq!(
+        error_fallthrough_file_lines(php, "php", php_lang),
+        lines_containing(php, "CHECK")
+    );
+
+    let java = b"import java.util.Objects;
+import org.apache.commons.lang3.StringUtils;
+class C {
+    String validate(String id) { return id.isEmpty() ? \"bad\" : null; }
+    void a(String id) throws Exception {
+        String error = validate(id);
+        if (Objects.nonNull(error)) { // CHECK
+            System.out.println(\"invalid\");
+        }
+        Runtime.getRuntime().exec(id);
+    }
+    void b(String id) throws Exception {
+        String error = validate(id);
+        if (StringUtils.isNotEmpty(error)) { // CHECK
+            System.out.println(\"invalid\");
+        }
+        Runtime.getRuntime().exec(id);
+    }
+    void c(String id) throws Exception {
+        String error = validate(id);
+        if (Objects.nonNull(error)) {
+            System.out.println(\"invalid\");
+            return;
+        }
+        Runtime.getRuntime().exec(id);
+    }
+}
+";
+    let java_lang = Language::from(tree_sitter_java::LANGUAGE);
+    assert_eq!(
+        error_fallthrough_file_lines(java, "java", java_lang),
+        lines_containing(java, "CHECK")
+    );
+
+    let javascript = b"const fs = require('fs');
+function a(schema, q) {
+  const { error } = schema.validate(q);
+  if (Boolean(error)) { // CHECK
+    console.warn('invalid');
+  }
+  fs.readFileSync(q.file);
+}
+function b(schema, q) {
+  const result = schema.validate(q);
+  if (result.error?.details.length > 0) { // CHECK
+    console.warn('invalid');
+  }
+  fs.readFileSync(q.file);
+}
+function c(schema, q) {
+  const { error } = schema.validate(q);
+  if (Boolean(error)) {
+    console.warn('invalid');
+    return;
+  }
+  fs.readFileSync(q.file);
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(javascript, "javascript", js()),
+        lines_containing(javascript, "CHECK")
+    );
+
+    let python = b"import os
+def validate(name):
+    return '' if name.isalnum() else 'bad name'
+def a(name):
+    error = validate(name)
+    if len(error) > 0:  # CHECK
+        print('invalid')
+    os.system(name)
+def b(name):
+    error = validate(name)
+    if len(error) > 0:
+        print('invalid')
+        return
+    os.system(name)
+";
+    assert_eq!(
+        error_fallthrough_file_lines(python, "python", py()),
+        lines_containing(python, "CHECK")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_accessor_and_presence_methods_test_the_error() {
+    let go = b"package main
+import (\"bufio\"; \"log\"; \"net/http\"; \"os\")
+func a(r *http.Request, p string) {
+\tscanner := bufio.NewScanner(r.Body)
+\tfor scanner.Scan() {
+\t}
+\tif scanner.Err() != nil { // CHECK
+\t\tlog.Printf(\"read failed\")
+\t}
+\tos.ReadFile(p)
+}
+func b(r *http.Request, p string) {
+\tif r.Context().Err() != nil { // CHECK
+\t\tlog.Printf(\"gone\")
+\t}
+\tos.ReadFile(p)
+}
+func c(r *http.Request, p string) {
+\tif r.Context().Err() != nil {
+\t\treturn
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(go, "go", go_lang()),
+        lines_containing(go, "CHECK")
+    );
+
+    let ruby = b"class UsersController
+  def a
+    error = validate(params[:name])
+    if error.present? # CHECK
+      logger.warn(error)
+    end
+    system(params[:name])
+  end
+
+  def b
+    error = validate(params[:name])
+    if error.present?
+      logger.warn(error)
+      return
+    end
+    system(params[:name])
+  end
+end
+";
+    let ruby_lang = Language::from(tree_sitter_ruby::LANGUAGE);
+    assert_eq!(
+        error_fallthrough_file_lines(ruby, "ruby", ruby_lang),
+        lines_containing(ruby, "CHECK")
+    );
+
+    let rust = b"use std::fs;
+fn validate(s: &str) -> Option<String> { None }
+fn a(arg: &str) {
+    let err = validate(arg);
+    if err.is_some() { // CHECK
+        eprintln!(\"invalid\");
+    }
+    fs::remove_file(arg).unwrap();
+}
+fn b(arg: &str) {
+    let err = validate(arg);
+    if err.is_some() {
+        eprintln!(\"invalid\");
+        return;
+    }
+    fs::remove_file(arg).unwrap();
+}
+";
+    let rust_lang = Language::from(tree_sitter_rust::LANGUAGE);
+    assert_eq!(
+        error_fallthrough_file_lines(rust, "rust", rust_lang),
+        lines_containing(rust, "CHECK")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_receiver_abort_does_not_make_a_noreturn_helper() {
+    // `upstream.abort()` cancels a request and returns; the helper returns.
+    let src = b"const fs = require('fs');
+let upstream = null;
+function cancelUpstream(reason) {
+  upstream.abort();
+  console.warn('cancelled', reason);
+}
+function stopAll() {
+  process.abort();
+}
+function a(p, err) {
+  if (err) { // CHECK
+    cancelUpstream(err.message);
+  }
+  fs.readFileSync(p);
+}
+function b(p, err) {
+  if (err) {
+    stopAll();
+  }
+  fs.readFileSync(p);
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(src, "javascript", js()),
+        lines_containing(src, "CHECK")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_local_function_named_like_a_terminator_returns() {
+    // The file defines its own `err` that prints and returns, so the call
+    // in the error branch is not the BSD err(3) that exits.
+    let returns = b"#include <stdio.h>
+#include <stdlib.h>
+static void err(const char *msg)
+{
+\tfputs(msg, stderr);
+}
+int load(const char *p);
+int run(char **argv)
+{
+\tint error = load(argv[1]);
+\tif (error) { /* CHECK */
+\t\terr(\"could not load\");
+\t}
+\treturn system(argv[1]);
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(returns, "c", c_lang()),
+        lines_containing(returns, "CHECK")
+    );
+
+    let exits = b"#include <stdio.h>
+#include <stdlib.h>
+static void err(const char *msg)
+{
+\tfputs(msg, stderr);
+\texit(1);
+}
+int load(const char *p);
+int run(char **argv)
+{
+\tint error = load(argv[1]);
+\tif (error) {
+\t\terr(\"could not load\");
+\t}
+\treturn system(argv[1]);
+}
+";
+    assert!(error_fallthrough_file_lines(exits, "c", c_lang()).is_empty());
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_shadowed_helper_is_not_the_noreturn_helper() {
+    let src = b"const fs = require('fs');
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
+function a(p, err, fail) {
+  if (err) { // CHECK
+    fail(err.message);
+  }
+  fs.writeFileSync(p, 'x');
+}
+function b(p, err) {
+  if (err) {
+    fail(err.message);
+  }
+  fs.writeFileSync(p, 'x');
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(src, "javascript", js()),
+        lines_containing(src, "CHECK")
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_noreturn_helper_chain_declared_in_any_order() {
+    // Each helper calls the one declared after it; the last exits.  Every
+    // helper of the chain is found, whatever the declaration order.
+    let mut src = String::from("package main\nimport (\"log\"; \"os\")\n");
+    let n = 200;
+    for i in 0..n {
+        src.push_str(&format!(
+            "func h{i}() {{ log.Print(\"x\"); h{}() }}\n",
+            i + 1
+        ));
+    }
+    src.push_str(&format!("func h{n}() {{ os.Exit(1) }}\n"));
+    src.push_str(
+        "func run(p string) {\n\t_, err := os.Stat(p)\n\tif err != nil {\n\t\th0()\n\t}\n\tos.ReadFile(p)\n}\n",
+    );
+    assert!(error_fallthrough_file_lines(src.as_bytes(), "go", go_lang()).is_empty());
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn error_fallthrough_caught_exit_does_not_make_a_noreturn_helper() {
+    let src = b"import os, sys
+def quiet_exit(msg):
+    try:
+        sys.exit(msg)
+    except SystemExit:
+        print('exit suppressed')
+def hard_exit(msg):
+    print(msg)
+    sys.exit(1)
+def a(p, err):
+    if err:  # CHECK
+        quiet_exit('x')
+    os.system(p)
+def b(p, err):
+    if err:
+        hard_exit('x')
+    os.system(p)
+";
+    assert_eq!(
+        error_fallthrough_file_lines(src, "python", py()),
+        lines_containing(src, "CHECK")
+    );
 }

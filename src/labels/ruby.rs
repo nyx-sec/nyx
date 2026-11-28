@@ -5,9 +5,31 @@ use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["ENV", "gets"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    LabelRule {
+        matchers: &["ENV"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Lowercase `env` is the Rack request hash (`env["PATH_INFO"]`,
+    // `request.env`), request data rather than the process environment.
+    LabelRule {
+        matchers: &["env"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &["gets"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -136,6 +158,33 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["=open"],
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Process-spawning calls that take their command the way `Kernel#system`
+    // does: a single string runs through `/bin/sh`.  Their shell-free argv
+    // forms (an array command, or a fixed non-shell program followed by more
+    // words) get a same-node sanitizer in `cfg::push_node`, see
+    // `spawn_call_is_argv_form`.  `IO.popen(cmd)` with a String was the
+    // CVE-2023-28102 sink (discordrb voice encoder).
+    LabelRule {
+        matchers: &[
+            "IO.popen",
+            "=spawn",
+            "Kernel.system",
+            "Kernel.exec",
+            "Kernel.spawn",
+            "Process.spawn",
+            "Process.exec",
+            "PTY.spawn",
+            "Open3.popen3",
+            "Open3.popen2",
+            "Open3.popen2e",
+            "Open3.capture2",
+            "Open3.capture2e",
+            "Open3.capture3",
+        ],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
     },
     // Backtick shell execution: tree-sitter-ruby represents `` `cmd` `` as a
     // `subshell` node with no callee field. push_node normalises the synthetic
@@ -885,6 +934,114 @@ pub fn kernel_exec_is_argv_form(call: tree_sitter::Node, code: &[u8]) -> bool {
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Callees that run a command with `Kernel#system` argument rules, as the
+/// CFG spells them.  `IO.popen` is separate: its later arguments are a mode
+/// and options, never command words.
+const SYSTEM_LIKE_SPAWNERS: &[&str] = &[
+    "system",
+    "exec",
+    "spawn",
+    "Kernel.system",
+    "Kernel.exec",
+    "Kernel.spawn",
+    "Process.spawn",
+    "Process.exec",
+    "PTY.spawn",
+    "Open3.popen3",
+    "Open3.popen2",
+    "Open3.popen2e",
+    "Open3.capture2",
+    "Open3.capture2e",
+    "Open3.capture3",
+];
+
+#[cfg(not(feature = "dynamic"))]
+/// True when a Ruby process-spawning call (`callee` as the CFG spells it)
+/// cannot run caller data as shell code: a shell-free argv form, or a
+/// command made only of plain string literals.
+///
+/// The command words are the arguments after an optional environment hash,
+/// minus option pairs, a block argument and comments; `IO.popen` has one
+/// command word (its later arguments are a mode and options).  An array
+/// command (`IO.popen(["git", "log", x])`, `spawn(["ls", "ls"], x)`) is argv
+/// form unless its program is a shell, interpreter or wrapper, or is not a
+/// fixed string.  The `system`-like spawners also take the multi-word form
+/// [`kernel_exec_is_argv_form`] describes.  The environment hash and options
+/// never reach the shell, so a literal command
+/// (`Open3.popen2e({ "PORT" => port }, "node index.js")`) is safe whatever
+/// they hold.  Any other callee is `false`.
+pub fn spawn_call_is_argv_form(callee: &str, call: tree_sitter::Node, code: &[u8]) -> bool {
+    let popen = callee == "IO.popen";
+    if !popen && !SYSTEM_LIKE_SPAWNERS.contains(&callee) {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut words: Vec<tree_sitter::Node> = Vec::new();
+    let mut spread = false;
+    for (i, child) in args.named_children(&mut cursor).enumerate() {
+        match child.kind() {
+            // Spread words after a first word: see the program check below.
+            "splat_argument" if !words.is_empty() && !popen => spread = true,
+            "splat_argument" | "hash_splat_argument" => return false,
+            "pair" | "block_argument" | "comment" => {}
+            "hash" if i == 0 => {}
+            _ => words.push(child),
+        }
+    }
+    let Some(&command) = words.first() else {
+        return false;
+    };
+    // `capture2e("pdfunite", *paths, out)`: any spread word makes the call
+    // exec the program directly, and an empty spread leaves the bare program
+    // name, which holds nothing a shell would interpret.
+    if spread {
+        return plain_string_value(command, code).is_some_and(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+')
+                })
+                && !super::is_command_runner_program(&p)
+        });
+    }
+    if command.kind() == "array" {
+        return array_command_is_fixed_program(command, code);
+    }
+    let literal_words = if popen { &words[..1] } else { &words[..] };
+    if literal_words
+        .iter()
+        .all(|w| plain_string_value(*w, code).is_some())
+    {
+        return true;
+    }
+    !popen && kernel_exec_is_argv_form(call, code)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// An argv array whose program (first element, or the first element of a
+/// leading `[program, argv0]` pair) is a fixed string that is not a shell,
+/// interpreter or wrapper.  `IO.popen` also allows a leading env hash inside
+/// the array.
+fn array_command_is_fixed_program(array: tree_sitter::Node, code: &[u8]) -> bool {
+    let mut cursor = array.walk();
+    let mut program = array
+        .named_children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "hash" | "comment"));
+    if let Some(pair) = program
+        && pair.kind() == "array"
+    {
+        let mut inner = pair.walk();
+        program = pair.named_children(&mut inner).next();
+    }
+    match program.and_then(|p| plain_string_value(p, code)) {
+        Some(program) => !super::is_command_runner_program(&program),
+        None => false,
+    }
+}
+
 /// Value of a Ruby string literal with no interpolation, `None` otherwise.
 fn plain_string_value(node: tree_sitter::Node, code: &[u8]) -> Option<String> {
     if node.kind() != "string" {
@@ -900,4 +1057,86 @@ fn plain_string_value(node: tree_sitter::Node, code: &[u8]) -> Option<String> {
     let raw = node.utf8_text(code).ok()?;
     let body = raw.get(1..raw.len().checked_sub(1)?)?;
     Some(body.to_string())
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[cfg(test)]
+mod spawn_shape_tests {
+    use super::spawn_call_is_argv_form;
+
+    /// Callee text as the CFG spells it, plus whether the first call in
+    /// `src` cannot run caller data as shell code.
+    fn shell_safe(callee: &str, src: &str) -> bool {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_ruby::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        fn first_call(n: tree_sitter::Node) -> Option<tree_sitter::Node> {
+            if n.kind() == "call" {
+                return Some(n);
+            }
+            let mut c = n.walk();
+            n.named_children(&mut c).find_map(first_call)
+        }
+        let call = first_call(tree.root_node()).expect("call");
+        spawn_call_is_argv_form(callee, call, src.as_bytes())
+    }
+
+    #[test]
+    fn popen_string_command_runs_a_shell() {
+        assert!(!shell_safe("IO.popen", "IO.popen(\"ffmpeg -i #{f}\")"));
+        assert!(!shell_safe("IO.popen", "IO.popen(cmd, 'r')"));
+        assert!(!shell_safe("IO.popen", "IO.popen({ 'A' => a }, cmd)"));
+    }
+
+    #[test]
+    fn popen_array_and_literal_commands_are_shell_free() {
+        assert!(shell_safe("IO.popen", "IO.popen(['ffmpeg', '-i', f])"));
+        assert!(shell_safe(
+            "IO.popen",
+            "IO.popen({ 'A' => a }, ['git', 'log', r])"
+        ));
+        assert!(shell_safe("IO.popen", "IO.popen('uptime', 'r')"));
+        // A shell or a dynamic program in the array still runs data as code.
+        assert!(!shell_safe("IO.popen", "IO.popen(['sh', '-c', c])"));
+        assert!(!shell_safe("IO.popen", "IO.popen([prog, '-v'])"));
+    }
+
+    #[test]
+    fn system_like_spawners_follow_kernel_system() {
+        assert!(!shell_safe(
+            "Open3.capture2",
+            "Open3.capture2(\"convert #{f} out.png\")"
+        ));
+        assert!(shell_safe(
+            "Open3.capture2",
+            "Open3.capture2('convert', f, 'out.png')"
+        ));
+        assert!(!shell_safe(
+            "Open3.capture2",
+            "Open3.capture2('bash', '-c', c)"
+        ));
+        assert!(shell_safe("spawn", "spawn('git', 'log', r, chdir: d)"));
+        assert!(!shell_safe("Process.spawn", "Process.spawn(cmd)"));
+        assert!(!shell_safe("Process.spawn", "Process.spawn(*args)"));
+        // A spread after a fixed program word: argv form, or the bare program.
+        assert!(shell_safe(
+            "Open3.capture2e",
+            "Open3.capture2e('pdfunite', *files.map(&:path), out.path)"
+        ));
+        assert!(!shell_safe("Open3.capture3", "Open3.capture3(cmd, *args)"));
+        assert!(!shell_safe("system", "system('sh', *args)"));
+        assert!(!shell_safe("system", "system('tar -x', *args)"));
+        // The env hash and options never reach the shell.
+        assert!(shell_safe(
+            "Open3.popen2e",
+            "Open3.popen2e({ 'PORT' => port.to_s }, 'node index.js', chdir: dir)"
+        ));
+    }
+
+    #[test]
+    fn other_callees_are_not_spawners() {
+        assert!(!shell_safe("IO.read", "IO.read('a', 'b')"));
+    }
 }

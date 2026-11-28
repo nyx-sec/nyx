@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 const RULE_PREFIX: &str = "taint-prototype-pollution";
 
 fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("prototype_pollution")

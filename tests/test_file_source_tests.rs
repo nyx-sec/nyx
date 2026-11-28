@@ -10,7 +10,7 @@ use std::path::Path;
 
 #[test]
 fn test_file_mock_source_does_not_reach_production_sink() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("cross_file_js_test_mock_source");

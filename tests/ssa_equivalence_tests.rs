@@ -61,7 +61,7 @@ struct Fixture {
 }
 
 fn discover_fixtures() -> Vec<Fixture> {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_world");
+    let base = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/real_world");
     let mut fixtures = Vec::new();
 
     let langs = [
@@ -719,7 +719,7 @@ fn build_and_lower_all(path: &Path, cfg: &Config) -> usize {
 #[test]
 fn await_emits_at_most_one_assign_per_node() {
     use nyx_scanner::ssa::SsaOp;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests/fixtures/realistic/async_await/await_count.rs");
     let cfg = test_config(AnalysisMode::Full);
     let (file_cfg, _) = build_cfg_for_file(&fixture, &cfg)

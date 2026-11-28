@@ -104,6 +104,10 @@ name = "dynamic_bench"
 harness = false
 required-features = []
 
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }

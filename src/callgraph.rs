@@ -174,9 +174,37 @@ pub(crate) fn normalize_callee_name(raw: &str) -> &str {
 /// "foo"           → "foo"
 /// ```
 pub(crate) fn callee_leaf_name(raw: &str) -> &str {
+    #[cfg(feature = "dynamic")]
     let raw = trim_trailing_turbofish(raw);
+
+    #[cfg(feature = "dynamic")]
     let after_colons = raw.rsplit("::").next().unwrap_or(raw);
-    after_colons.rsplit('.').next().unwrap_or(after_colons)
+
+    #[cfg(feature = "dynamic")]
+    {
+        after_colons.rsplit('.').next().unwrap_or(after_colons)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        callee_leaf_and_method(raw).0
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Return the leaf and whether it follows a method separator. A lone colon
+/// is part of the leaf. Both separators are ASCII and end on a UTF-8 boundary.
+pub(crate) fn callee_leaf_and_method(raw: &str) -> (&str, bool) {
+    let raw = trim_trailing_turbofish(raw);
+    let bytes = raw.as_bytes();
+    for i in (0..bytes.len()).rev() {
+        match bytes[i] {
+            b'.' => return (&raw[i + 1..], true),
+            b':' if i > 0 && bytes[i - 1] == b':' => return (&raw[i + 1..], false),
+            _ => {}
+        }
+    }
+    (raw, false)
 }
 
 /// Extract the segment *immediately before* the leaf as a container hint.
@@ -553,7 +581,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     .collect()
             })
             .unwrap_or_default();
-
+        #[cfg(feature = "dynamic")]
         for site in &summary.callees {
             let raw_callee = site.name.as_str();
             // Use leaf name for the initial lookup (FuncKey.name is always leaf).
@@ -828,6 +856,350 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 }
             }
         }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Java declared receiver types, for class-hierarchy edges on calls
+        // that name-based resolution leaves unresolved.
+        let declared_receivers: HashMap<u32, &str> = summaries
+            .get_ssa(caller_key)
+            .map(|ssa| {
+                ssa.declared_call_receivers
+                    .iter()
+                    .map(|(ord, c)| (*ord, c.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        #[cfg(not(feature = "dynamic"))]
+        for site in &summary.callees {
+            let raw_callee = site.name.as_str();
+            // Use leaf name for the initial lookup (FuncKey.name is always leaf).
+            let leaf = callee_leaf_name(raw_callee);
+            // Two-segment form for diagnostics / fallback disambiguation.
+            let qualified = normalize_callee_name(raw_callee);
+            // Structured arity carried per call site, used to disambiguate
+            // same-name/different-arity overloads during resolution.
+            // A Rust method call also passes its `self` formal (the receiver),
+            // which `FuncKey::arity` counts.
+            let rust_method_site = caller_key.lang == Lang::Rust
+                && (site.receiver.is_some() || crate::summary::rust_method_call_syntax(raw_callee));
+            let arity_hint: Option<usize> = if rust_method_site {
+                site.arity.map(|a| a + 1)
+            } else {
+                site.arity
+            };
+            // That arity only fits a method taking `self`; a same-name free
+            // function is not a target of `recv.m(..)`.
+            let method_target_ok = |key: &FuncKey| -> bool {
+                !rust_method_site
+                    || crate::summary::rust_method_call_target(
+                        key,
+                        summaries
+                            .get(key)
+                            .and_then(|fs| fs.param_names.first())
+                            .map(String::as_str),
+                    )
+            };
+            // The receiver segment right before the leaf (`repo` in
+            // `this.repo.find`), which is what the resolver's
+            // caller-container step keys on.  `site.receiver` holds the
+            // root of the chain (`this`) and is only the fallback for a
+            // callee name that does not spell its receiver.
+            let receiver_hint: Option<&str> = site.receiver.as_deref().map(|root| {
+                let immediate = callee_container_hint(raw_callee);
+                if immediate.is_empty() {
+                    root
+                } else {
+                    immediate
+                }
+            });
+            // Name-based resolution may only produce a self edge for a call
+            // on the caller's own instance; see `site_may_call_self`.
+            let may_call_self = site_may_call_self(caller_key, raw_callee);
+
+            // Devirtualisation: for method calls whose SSA summary
+            // recorded a typed container, resolve via ClassMethodIndex
+            // first. Single match → direct edge; multi → fall through
+            // with `receiver_type` set; zero → name-only fallback so
+            // misclassified receivers never silently drop edges.
+            let typed_container: Option<&str> = if site.receiver.is_some() {
+                typed_receivers.get(&site.ordinal).copied()
+            } else {
+                None
+            };
+
+            if let Some(container) = typed_container {
+                // Resolve the typed container plus every known
+                // sub-type / impl, so a super-class / trait / interface
+                // receiver fans out to every concrete implementer.
+                // No hierarchy entry → direct-container lookup.
+                let widened: Vec<FuncKey> = hierarchy.resolve_with_hierarchy(
+                    &method_index,
+                    caller_key.lang,
+                    Some(container),
+                    leaf,
+                );
+                let arity_filtered: Vec<&FuncKey> = widened
+                    .iter()
+                    .filter(|k| match arity_hint {
+                        Some(a) => k.arity == Some(a),
+                        None => true,
+                    })
+                    .collect();
+                if arity_filtered.len() == 1 {
+                    if let Some(&target_node) = index.get(arity_filtered[0]) {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+                // multiple arity-filtered candidates means
+                // genuine virtual dispatch through a super-type, fan
+                // out to *every* implementer.  This widens edges
+                // (correctly: the call genuinely may target any
+                // implementer at runtime) so SCC sizes may grow on
+                // codebases with deep inheritance hierarchies.
+                //
+                // Authoritative narrowing via `resolve_callee` only
+                // applies when the typed container is a *concrete*
+                // class (sub-types empty); we detect this by checking
+                // whether the direct method_index lookup would yield
+                // every arity-filtered candidate.  If hierarchy
+                // expansion produced extra candidates, fan out.
+                let direct_matches: Vec<&FuncKey> = method_index
+                    .resolve(caller_key.lang, Some(container), leaf)
+                    .iter()
+                    .filter(|k| match arity_hint {
+                        Some(a) => k.arity == Some(a),
+                        None => true,
+                    })
+                    .collect();
+                if !arity_filtered.is_empty() && arity_filtered.len() > direct_matches.len() {
+                    // Hierarchy fan-out path: add an edge per
+                    // implementer.  Continue past the
+                    // `resolve_callee` block so we don't double-add.
+                    for &target_key in &arity_filtered {
+                        if let Some(&target_node) = index.get(target_key) {
+                            graph.add_edge(
+                                caller_node,
+                                target_node,
+                                CallEdge {
+                                    call_site: raw_callee.to_string(),
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
+                // Either zero matches (fall through to legacy path) or
+                // multiple matches on the direct container, let
+                // `resolve_callee` apply its authoritative
+                // receiver_type filter + tie-breakers.
+                if !arity_filtered.is_empty() {
+                    let caller_container: Option<&str> = if caller_key.container.is_empty() {
+                        None
+                    } else {
+                        Some(caller_key.container.as_str())
+                    };
+                    let resolution = summaries.resolve_callee(&CalleeQuery {
+                        name: leaf,
+                        caller_lang: caller_key.lang,
+                        caller_namespace: &caller_key.namespace,
+                        caller_container,
+                        receiver_type: Some(container),
+                        namespace_qualifier: site.qualifier.as_deref(),
+                        receiver_var: receiver_hint,
+                        arity: arity_hint,
+                        caller_name: Some(caller_key.name.as_str()),
+                        receiver_class: declared_receivers.get(&site.ordinal).copied(),
+                    });
+                    if let CalleeResolution::Resolved(key) = resolution
+                        && let Some(&target_node) = index.get(&key)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    // Authoritative receiver_type miss with multiple
+                    // bare candidates: fall through to today's path.
+                }
+            }
+
+            // Rust callers with a module-qualified call (no receiver) go
+            // through the `use`-map aware resolver first.  When the call has
+            // a structured receiver it is a method call, the qualifier is
+            // an impl/trait name, not a module path, so we fall back to the
+            // structured resolver.  All other languages skip the use-map
+            // branch entirely.
+            let use_rust_path = caller_key.lang == Lang::Rust && site.receiver.is_none();
+            let resolution = if use_rust_path {
+                summaries.resolve_callee_key_rust(
+                    leaf,
+                    site.qualifier.as_deref(),
+                    arity_hint,
+                    &caller_key.namespace,
+                    rust_use_map.as_ref(),
+                )
+            } else {
+                // Non-Rust, or Rust method call with a receiver: route
+                // through the qualified-first resolver.  We deliberately
+                // categorize each hint so the resolver can apply the right
+                // policy:
+                //
+                //   * `namespace_qualifier`, structured module/namespace
+                //     prefix (`env` in `env::var`, `http` in `http.Get`).
+                //   * `receiver_var`, syntactic receiver variable (e.g.
+                //     `obj` in `obj.method`); used only as a last tie-break.
+                //   * `caller_container`, caller's own class/impl, so bare
+                //     `foo()` inside a method resolves to the same class.
+                //
+                // The raw text-parsed container (legacy
+                // `callee_container_hint`) is only consulted when the
+                // structured `CalleeSite` fields are absent (e.g. old
+                // summaries loaded from SQLite without `qualifier`).
+                let parsed_container = {
+                    let raw = callee_container_hint(raw_callee);
+                    if raw.is_empty() {
+                        None
+                    } else {
+                        Some(raw.to_string())
+                    }
+                };
+                let namespace_qualifier = site.qualifier.clone().or_else(|| {
+                    if site.receiver.is_none() {
+                        parsed_container.clone()
+                    } else {
+                        None
+                    }
+                });
+                let caller_container: Option<&str> = if caller_key.container.is_empty() {
+                    None
+                } else {
+                    Some(caller_key.container.as_str())
+                };
+                summaries.resolve_callee(&CalleeQuery {
+                    name: leaf,
+                    caller_lang: caller_key.lang,
+                    caller_namespace: &caller_key.namespace,
+                    caller_container,
+                    receiver_type: None,
+                    namespace_qualifier: namespace_qualifier.as_deref(),
+                    receiver_var: receiver_hint,
+                    arity: arity_hint,
+                    caller_name: Some(caller_key.name.as_str()),
+                    receiver_class: declared_receivers.get(&site.ordinal).copied(),
+                })
+            };
+
+            if !matches!(resolution, CalleeResolution::Resolved(_)) {
+                let dispatched = declared_dispatch_targets(
+                    summaries,
+                    caller_key,
+                    site,
+                    receiver_hint,
+                    leaf,
+                    &declared_receivers,
+                );
+                let mut added = false;
+                for target_key in &dispatched {
+                    if let Some(&target_node) = index.get(target_key)
+                        && target_node != caller_node
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        added = true;
+                    }
+                }
+                if added {
+                    continue;
+                }
+            }
+
+            match resolution {
+                CalleeResolution::Resolved(target_key) => {
+                    if method_target_ok(&target_key)
+                        && let Some(&target_node) = index.get(&target_key)
+                        && (may_call_self || target_node != caller_node)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                    }
+                }
+                CalleeResolution::NotFound => {
+                    // Try interop edges before recording as not-found.
+                    if let Some(target_key) =
+                        resolve_via_interop(raw_callee, caller_key, interop_edges)
+                        && let Some(&target_node) = index.get(&target_key)
+                    {
+                        graph.add_edge(
+                            caller_node,
+                            target_node,
+                            CallEdge {
+                                call_site: raw_callee.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    unresolved_not_found.push(UnresolvedCallee {
+                        caller: caller_key.clone(),
+                        callee_name: raw_callee.to_string(),
+                    });
+                }
+                CalleeResolution::Ambiguous(candidates) => {
+                    // Use the two-segment qualified name to narrow ambiguous candidates.
+                    // If the callee was qualified (e.g. "env::var"), prefer candidates
+                    // whose namespace contains the qualifier prefix.
+                    if qualified != leaf {
+                        let qualifier =
+                            &qualified[..qualified.len() - leaf.len()].trim_end_matches([':', '.']);
+                        let narrowed: Vec<_> = candidates
+                            .iter()
+                            .filter(|k| k.namespace.contains(qualifier))
+                            .cloned()
+                            .collect();
+                        if narrowed.len() == 1
+                            && method_target_ok(&narrowed[0])
+                            && let Some(&target_node) = index.get(&narrowed[0])
+                            && (may_call_self || target_node != caller_node)
+                        {
+                            graph.add_edge(
+                                caller_node,
+                                target_node,
+                                CallEdge {
+                                    call_site: raw_callee.to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    unresolved_ambiguous.push(AmbiguousCallee {
+                        caller: caller_key.clone(),
+                        callee_name: raw_callee.to_string(),
+                        candidates,
+                    });
+                }
+            }
+        }
     }
 
     CallGraph {
@@ -836,6 +1208,56 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
         unresolved_not_found,
         unresolved_ambiguous,
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The project methods a Java call that name-based resolution leaves
+/// unresolved can dispatch to: through the receiver's declared type, or
+/// through the caller's own class for a call on the caller's instance (a
+/// template method calling an abstract method).  See
+/// [`GlobalSummaries::dispatch_targets`].  Empty for other
+/// languages, `Type::` paths and receivers without a declared type.
+fn declared_dispatch_targets(
+    summaries: &GlobalSummaries,
+    caller_key: &FuncKey,
+    site: &crate::summary::CalleeSite,
+    receiver_hint: Option<&str>,
+    leaf: &str,
+    declared_receivers: &HashMap<u32, &str>,
+) -> Vec<FuncKey> {
+    if caller_key.lang != Lang::Java || site.qualifier.is_some() {
+        return Vec::new();
+    }
+    let (own, declared) = match receiver_hint {
+        None | Some("this") => {
+            let cc = caller_key.container.as_str();
+            (true, cc.rsplit("::").next().unwrap_or(cc))
+        }
+        Some(_) => match declared_receivers.get(&site.ordinal) {
+            Some(ty) => (false, *ty),
+            None => return Vec::new(),
+        },
+    };
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let caller_container = Some(caller_key.container.as_str()).filter(|c| !c.is_empty());
+    summaries.dispatch_targets(
+        &CalleeQuery {
+            name: leaf,
+            caller_lang: caller_key.lang,
+            caller_namespace: &caller_key.namespace,
+            caller_container,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: receiver_hint,
+            arity: site.arity,
+            caller_name: Some(caller_key.name.as_str()),
+            receiver_class: None,
+        },
+        own,
+        declared,
+    )
 }
 
 /// Check interop edges for a matching cross-language bridge.
@@ -2689,10 +3111,23 @@ mod tests {
     /// when two classes in the same file define the same method name.
     #[test]
     fn receiver_field_disambiguates_methods() {
+        #[cfg(feature = "dynamic")]
         // Two `process` methods on two classes in the same file.
         let mut fs_order = make_summary("process", "src/app.rs", "rust", 1, vec![]);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        // Two `process` methods on two classes in the same file.
+        let mut fs_order = make_summary("process", "src/app.rs", "rust", 2, vec![]);
+
         fs_order.container = "OrderService".into();
+        #[cfg(feature = "dynamic")]
         let mut fs_user = make_summary("process", "src/app.rs", "rust", 1, vec![]);
+
+        #[cfg(not(feature = "dynamic"))]
+        let mut fs_user = make_summary("process", "src/app.rs", "rust", 2, vec![]);
+
         fs_user.container = "UserService".into();
 
         // Caller in another file uses the structured receiver field rather
@@ -2722,6 +3157,7 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+        #[cfg(feature = "dynamic")]
         let order_key = FuncKey::from_parts(
             Lang::Rust,
             "src/app.rs",
@@ -2731,6 +3167,18 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        let order_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/app.rs",
+            "OrderService",
+            "process",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+
         let caller_node = cg.index[&caller_key];
         let order_node = cg.index[&order_key];
         let edges: Vec<_> = cg.graph.edges(caller_node).collect();
@@ -2959,10 +3407,26 @@ mod tests {
     /// two and would record the call as ambiguous (no edge at all).
     #[test]
     fn typed_call_receivers_devirtualises_method_call() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 2);
+
         // Caller's SSA summary will record `(ordinal=0, "Repository")`
         // for the single method call below.
         let caller = summary_with_sites(
@@ -3000,6 +3464,7 @@ mod tests {
 
         let cg = build_call_graph(&gs, &[]);
 
+        #[cfg(feature = "dynamic")]
         let repo_key = FuncKey::from_parts(
             Lang::Rust,
             "src/repo.rs",
@@ -3009,6 +3474,18 @@ mod tests {
             None,
             crate::symbol::FuncKind::Function,
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo_key = FuncKey::from_parts(
+            Lang::Rust,
+            "src/repo.rs",
+            "Repository",
+            "findById",
+            Some(2),
+            None,
+            crate::symbol::FuncKind::Function,
+        );
+
         let caller_node = cg.index[&caller_key];
         let repo_node = cg.index[&repo_key];
 
@@ -3033,12 +3510,26 @@ mod tests {
     /// can never cause regression.
     #[test]
     fn typed_call_receivers_falls_through_on_zero_match() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         // Single `process` on `Worker`.  No `process` exists on
         // `Other`, that's the receiver type the caller's SSA
         // summary will (incorrectly) record.
         let worker = make_method_summary("process", "Worker", "src/worker.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Single `process` on `Worker`.  No `process` exists on
+        // `Other`, that's the receiver type the caller's SSA
+        // summary will (incorrectly) record.
+        let worker = make_method_summary("process", "Worker", "src/worker.rs", "rust", 2);
+
         let caller = summary_with_sites(
             "drive",
             "src/main.rs",
@@ -3284,10 +3775,26 @@ mod tests {
     /// every `impl Repo for X` `find`.
     #[test]
     fn b4_rust_trait_dispatch_fans_out_to_impls() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let user_repo = make_method_summary("find", "UserRepo", "src/user_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let user_repo = make_method_summary("find", "UserRepo", "src/user_repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache_repo = make_method_summary("find", "CacheRepo", "src/cache_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache_repo = make_method_summary("find", "CacheRepo", "src/cache_repo.rs", "rust", 2);
+
         let mut hierarchy_carrier = make_method_summary("__h", "Repo", "src/repo.rs", "rust", 0);
         hierarchy_carrier.hierarchy_edges = vec![
             ("UserRepo".to_string(), "Repo".to_string()),
@@ -3344,10 +3851,26 @@ mod tests {
     /// `ClassMethodIndex::resolve` lookup.
     #[test]
     fn b7_empty_hierarchy_falls_back_to_single_container() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let repo = make_method_summary("findById", "Repository", "src/repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache = make_method_summary("findById", "Cache", "src/cache.rs", "rust", 2);
+
         let caller = summary_with_sites(
             "lookup",
             "src/main.rs",
@@ -3398,11 +3921,28 @@ mod tests {
     /// expansion fires.
     #[test]
     fn b8_concrete_subtype_does_not_widen() {
+        #[cfg(feature = "dynamic")]
         use crate::summary::ssa_summary::SsaFuncSummary;
 
+        #[cfg(not(feature = "dynamic"))]
+        // Rust method keys count the `self` formal: a one-argument method
+        // call targets a key of arity 2.
+        use crate::summary::ssa_summary::SsaFuncSummary;
+
+        #[cfg(feature = "dynamic")]
         let user_repo = make_method_summary("findById", "UserRepo", "src/user_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let user_repo = make_method_summary("findById", "UserRepo", "src/user_repo.rs", "rust", 2);
+
+        #[cfg(feature = "dynamic")]
         let cache_repo =
             make_method_summary("findById", "CacheRepo", "src/cache_repo.rs", "rust", 1);
+
+        #[cfg(not(feature = "dynamic"))]
+        let cache_repo =
+            make_method_summary("findById", "CacheRepo", "src/cache_repo.rs", "rust", 2);
+
         let mut h = make_method_summary("__h", "Repo", "src/repo.rs", "rust", 0);
         h.hierarchy_edges = vec![
             ("UserRepo".to_string(), "Repo".to_string()),

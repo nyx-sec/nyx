@@ -1,8 +1,18 @@
 use super::{AnalysisContext, CfgAnalysis, CfgFinding, Confidence, is_sink};
+#[cfg(feature = "dynamic")]
 use crate::cfg::{EdgeKind, StmtKind};
+
+#[cfg(not(feature = "dynamic"))]
+use crate::cfg::{BodyCfg, BodyKind, EdgeKind, StmtKind};
+
 use crate::patterns::Severity;
+#[cfg(not(feature = "dynamic"))]
+use crate::symbol::FuncKind;
+
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
+#[cfg(not(feature = "dynamic"))]
+use std::collections::{HashMap, HashSet};
 
 /// Strict err-identifier match for cfg-error-fallthrough.
 ///
@@ -216,11 +226,27 @@ pub struct IncompleteErrorHandling;
 /// Check if the true branch of an If node terminates (has Return/Break/Continue).
 #[cfg(test)]
 fn branch_terminates(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> bool {
+    #[cfg(feature = "dynamic")]
     let join = super::dominators::compute_post_dominators(cfg)
         .and_then(|pd| pd.immediate_dominator(if_node));
-    error_branch_terminates(cfg, if_node, EdgeKind::True, join)
+
+    #[cfg(not(feature = "dynamic"))]
+    let join = super::dominators::compute_post_dominators_with_dead_ends(cfg)
+        .and_then(|pd| pd.immediate_dominator(if_node));
+
+    #[cfg(feature = "dynamic")]
+    {
+        error_branch_terminates(cfg, if_node, EdgeKind::True, join)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        error_branch_end(cfg, if_node, EdgeKind::True, join, &LocalCalls::none())
+            == BranchEnd::Terminates
+    }
 }
 
+#[cfg(feature = "dynamic")]
 /// Check if the branch an If node takes on `error_edge` terminates (has
 /// Return/Break/Continue or a never-returning call) before `join`.
 ///
@@ -240,6 +266,42 @@ fn error_branch_terminates(
     cfg.edges(if_node)
         .filter(|e| *e.weight() == error_edge)
         .any(|e| terminates_on_all_paths(cfg, e.target(), join))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// How the branch an If node takes on `error_edge` ends: every path
+/// terminates (Return / Break / Continue / Throw or a never-returning
+/// call) before the if's `join`, or some path falls through.  `join` is
+/// the if's immediate post-dominator; a `return` in the function tail past
+/// it does not count as the error branch terminating (see [`path_end`]).
+/// `FallsThroughCut` is a fall-through that runs into a call the CFG
+/// builder cut as never returning although the file defines a returning
+/// function of that name, so the CFG has no edge to where the path
+/// continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchEnd {
+    Terminates,
+    FallsThrough,
+    FallsThroughCut,
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn error_branch_end(
+    cfg: &crate::cfg::Cfg,
+    if_node: NodeIndex,
+    error_edge: EdgeKind,
+    join: Option<NodeIndex>,
+    calls: &LocalCalls,
+) -> BranchEnd {
+    let mut end = BranchEnd::FallsThrough;
+    for e in cfg.edges(if_node).filter(|e| *e.weight() == error_edge) {
+        match path_end(cfg, e.target(), join, calls) {
+            BranchEnd::Terminates => return BranchEnd::Terminates,
+            BranchEnd::FallsThroughCut => end = BranchEnd::FallsThroughCut,
+            BranchEnd::FallsThrough => {}
+        }
+    }
+    end
 }
 
 /// The synthetic pass-through node the CFG builder places on the FALSE edge
@@ -338,6 +400,7 @@ fn call_never_returns(info: &crate::cfg::NodeInfo) -> bool {
     false
 }
 
+#[cfg(feature = "dynamic")]
 /// Check if all paths from `node` reach a Return/Break/Continue (or a
 /// known never-returning call) before reaching the if's join point.
 ///
@@ -402,6 +465,346 @@ fn terminates_on_all_paths(
     true
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// What the error-fallthrough rule knows about the free functions of one
+/// file; see [`noreturn_function_names`].
+#[derive(Debug, Default)]
+pub struct LocalFunctionFacts {
+    /// Uniquely named free functions that never return to their caller.
+    pub noreturn: HashSet<String>,
+    /// Names of functions defined in this file whose Exit is reachable, so
+    /// a call to one returns even when the CFG builder cut it as a
+    /// terminator by name (a project-local C `err(..)` that only prints).
+    pub returning: HashSet<String>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The local functions a body's bare calls can reach: the noreturn helpers
+/// and the returning functions of the file, except the names the body
+/// rebinds (a parameter, a captured parameter or a local of the same name
+/// shadows the helper).
+struct LocalCalls<'a> {
+    noreturn: Option<&'a HashSet<String>>,
+    returning: Option<&'a HashSet<String>>,
+    /// Names the body binds itself (see [`body_bound_names`]).
+    bound: &'a HashSet<&'a str>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl LocalCalls<'_> {
+    #[cfg(test)]
+    fn none() -> Self {
+        static EMPTY: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+        LocalCalls {
+            noreturn: None,
+            returning: None,
+            bound: EMPTY.get_or_init(HashSet::new),
+        }
+    }
+
+    /// A bare call (`fail(..)`, no receiver) to a local helper that never
+    /// returns.
+    fn calls_noreturn(&self, info: &crate::cfg::NodeInfo) -> bool {
+        info.kind == StmtKind::Call
+            && info.call.callee.as_deref().is_some_and(|c| {
+                self.noreturn.is_some_and(|s| s.contains(c)) && !self.bound.contains(c)
+            })
+    }
+
+    /// A call the CFG builder cut as never returning although it names a
+    /// function of this file that returns.
+    fn calls_returning_local(&self, info: &crate::cfg::NodeInfo) -> bool {
+        info.kind == StmtKind::Call
+            && info
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|c| self.returning.is_some_and(|r| r.contains(c)))
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The parameters of a body, the parameters it captures, and the names
+/// assigned anywhere in it.
+fn body_bound_names<'a>(
+    cfg: &'a crate::cfg::Cfg,
+    params: &'a [String],
+    captured: &'a [String],
+) -> HashSet<&'a str> {
+    let mut out: HashSet<&str> = params.iter().chain(captured).map(String::as_str).collect();
+    for n in cfg.node_weights() {
+        out.extend(n.taint.defines.as_deref());
+        out.extend(n.taint.extra_defines.iter().map(String::as_str));
+    }
+    out
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A never-returning call that can seed a noreturn helper.  `x.abort()` on
+/// an arbitrary receiver (an `AbortController`, an HTTP request, a
+/// transaction) returns, so only the process-level `abort` forms count.
+fn seeds_noreturn_helper(info: &crate::cfg::NodeInfo) -> bool {
+    if !call_never_returns(info) {
+        return false;
+    }
+    let callee = info.call.callee.as_deref().unwrap_or("");
+    let last = callee.rsplit(['.', ':']).next().unwrap_or(callee);
+    last != "abort"
+        || matches!(
+            callee,
+            "abort"
+                | "::abort"
+                | "std::abort"
+                | "process.abort"
+                | "process::abort"
+                | "std::process::abort"
+                | "os.abort"
+        )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Facts about the free functions of this file for the error-fallthrough
+/// rule.
+///
+/// A function is in `noreturn` when no path from its entry reaches its
+/// Exit node and at least one path ends in a never-returning call: one
+/// whose fall-through edge the CFG builder dropped (`os.Exit`, C `exit`,
+/// `panic!`) and that does not name a returning function of this file, a
+/// process-level call `call_never_returns` knows (not `x.abort()`), or a
+/// call to another function of this set (computed with a worklist over the
+/// callers).  Thrown exceptions reach Exit, so a helper that only throws
+/// does not qualify.
+///
+/// Only uniquely named free functions count, and callers match them by the
+/// bare callee name, so a method or a same-named function elsewhere in the
+/// file is never taken for the helper; a caller that rebinds the name does
+/// not reach it.  Go `panic` does not count as terminating when the file
+/// calls `recover`, because a deferred recover makes the panicking function
+/// return.
+///
+/// Returns empty sets unless some body has an error check this rule would
+/// examine, so files without one pay only for that scan.
+pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
+    let mut facts = LocalFunctionFacts::default();
+    let has_error_check = bodies.iter().any(|b| {
+        b.graph.node_weights().any(|n| {
+            n.kind == StmtKind::If && n.condition_vars.iter().any(|v| is_error_var_ident(v))
+        })
+    });
+    if !has_error_check {
+        return facts;
+    }
+
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for b in bodies {
+        if let Some(name) = b.meta.name.as_deref() {
+            *name_counts.entry(name).or_default() += 1;
+            if exit_reachable(b) {
+                facts.returning.insert(name.to_string());
+            }
+        }
+    }
+    let candidates: Vec<(&BodyCfg, &str)> = bodies
+        .iter()
+        .filter_map(|b| {
+            let name = b.meta.name.as_deref()?;
+            let key = b.meta.func_key.as_ref()?;
+            let free = b.meta.kind == BodyKind::NamedFunction
+                && key.kind == FuncKind::Function
+                && key.container.is_empty();
+            (free && name_counts.get(name) == Some(&1)).then_some((b, name))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return facts;
+    }
+    let recover_present = bodies.iter().any(|b| {
+        b.graph
+            .node_weights()
+            .any(|n| n.call.callee.as_deref() == Some("recover"))
+    });
+
+    // callers[i]: candidates whose bodies call candidate i by its bare name.
+    // A body is re-examined only when one of its callees joins the set.
+    let index: HashMap<&str, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, name))| (name, i))
+        .collect();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
+    let mut bound: Vec<HashSet<&str>> = vec![HashSet::new(); candidates.len()];
+    for (j, &(body, _)) in candidates.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for n in body.graph.node_weights() {
+            if n.kind != StmtKind::Call {
+                continue;
+            }
+            if let Some(&i) = n.call.callee.as_deref().and_then(|c| index.get(c))
+                && seen.insert(i)
+            {
+                callers[i].push(j);
+            }
+        }
+        if !seen.is_empty() {
+            bound[j] = body_bound_names(&body.graph, &body.meta.params, &[]);
+        }
+    }
+
+    let mut queue: Vec<usize> = (0..candidates.len()).rev().collect();
+    while let Some(i) = queue.pop() {
+        let (body, name) = candidates[i];
+        if facts.noreturn.contains(name) {
+            continue;
+        }
+        let calls = LocalCalls {
+            noreturn: Some(&facts.noreturn),
+            returning: Some(&facts.returning),
+            bound: &bound[i],
+        };
+        if body_never_returns(body, &calls, recover_present) {
+            facts.noreturn.insert(name.to_string());
+            queue.extend(callers[i].iter().copied());
+        }
+    }
+    facts
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Some path from `body`'s entry reaches its Exit node.
+fn exit_reachable(body: &BodyCfg) -> bool {
+    let cfg = &body.graph;
+    let mut visited = HashSet::new();
+    let mut stack = vec![body.entry];
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if cfg[current].kind == StmtKind::Exit {
+            return true;
+        }
+        stack.extend(cfg.neighbors(current));
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// No path from `body`'s entry reaches its Exit node, and some path ends
+/// in a never-returning call that no handler of the body catches.
+fn body_never_returns(body: &BodyCfg, calls: &LocalCalls, recover_present: bool) -> bool {
+    let cfg = &body.graph;
+    let mut visited = HashSet::new();
+    let mut stack = vec![body.entry];
+    let mut ends_in_call = false;
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        let info = &cfg[current];
+        if info.kind == StmtKind::Exit {
+            return false;
+        }
+        let mut succs = cfg.neighbors(current).peekable();
+        let dead_end_call = info.kind == StmtKind::Call && succs.peek().is_none();
+        if dead_end_call && calls.calls_returning_local(info) {
+            // Cut by name, but the local function of that name returns.
+            return false;
+        }
+        if dead_end_call || seeds_noreturn_helper(info) || calls.calls_noreturn(info) {
+            if recover_present && info.call.callee.as_deref() == Some("panic") {
+                return false;
+            }
+            ends_in_call = true;
+            // Inside a `try`, the exit can be caught (Python `SystemExit`):
+            // the handler its exception edge leads to keeps running.
+            stack.extend(
+                cfg.edges(current)
+                    .filter(|e| *e.weight() == EdgeKind::Exception)
+                    .map(|e| e.target()),
+            );
+            continue;
+        }
+        stack.extend(succs);
+    }
+    ends_in_call
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether all paths from `node` reach a Return/Break/Continue (or a
+/// known never-returning call) before reaching the if's join point.
+///
+/// `join` is the if statement's immediate post-dominator (`None` if it
+/// could not be computed - e.g. no Exit node).  The walk stops at the
+/// join: reaching it means the true branch fell through past the if
+/// without terminating, so that path does NOT terminate and the rule
+/// should fire.  This prevents a `return` in the function tail (after the
+/// join) from being mis-attributed to the error branch.
+fn path_end(
+    cfg: &crate::cfg::Cfg,
+    node: NodeIndex,
+    join: Option<NodeIndex>,
+    calls: &LocalCalls,
+) -> BranchEnd {
+    let mut visited = HashSet::new();
+    let mut stack = vec![node];
+
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+
+        // Reaching the if's join point means this path fell through past
+        // the if without terminating inside the branch.
+        if join == Some(current) {
+            return BranchEnd::FallsThrough;
+        }
+
+        let info = &cfg[current];
+        match info.kind {
+            StmtKind::Return | StmtKind::Throw | StmtKind::Break | StmtKind::Continue => {
+                // This path terminates
+                continue;
+            }
+            _ => {}
+        }
+        if call_never_returns(info) || calls.calls_noreturn(info) {
+            // Documented never-returning call (`t.Fatalf`, `os.Exit`,
+            // `panic`, `runtime.Goexit`, …) or a helper of this file whose
+            // every path ends in one, this path terminates.
+            continue;
+        }
+
+        let successors: Vec<_> = cfg.neighbors(current).collect();
+        if successors.is_empty() {
+            // The CFG builder drops the fall-through edge of a call it knows
+            // never returns (C `exit`, PHP `die`, configured terminators), so
+            // a call with no successor ends the path, unless the file
+            // defines a returning function of that name (a local C `err`
+            // that only prints).  Any other dead end falls off the graph
+            // without terminating.
+            if info.kind == StmtKind::Call {
+                if calls.calls_returning_local(info) {
+                    return BranchEnd::FallsThroughCut;
+                }
+                continue;
+            }
+            return BranchEnd::FallsThrough;
+        }
+
+        for succ in successors {
+            // Don't follow back edges (loops)
+            let is_back_edge = cfg
+                .edges(current)
+                .any(|e| e.target() == succ && matches!(e.weight(), EdgeKind::Back));
+            if !is_back_edge {
+                stack.push(succ);
+            }
+        }
+    }
+
+    BranchEnd::Terminates
+}
+
+#[cfg(feature = "dynamic")]
 /// Find successor nodes after an If node merges.
 ///
 /// Walks **only** the False edge of the if (and Seq edges from there),
@@ -425,6 +828,74 @@ fn find_post_if_sinks(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> Vec<NodeInde
         .map(|e| e.target())
         .collect();
     collect_calls_from(cfg, seeds)
+}
+#[cfg(not(feature = "dynamic"))]
+/// Sink and call nodes that run after the error branch of `if_node` falls
+/// through: reachable both from the error branch and from the other
+/// (success) edge of the if, so they lie past the point where the two
+/// paths meet.
+///
+/// Sinks inside the error branch, and sinks in an `else` that only the
+/// success path runs (`if err { log() } else { sink(v) }`), are not
+/// fall-through.  For `if err != nil { warn() }` with no statement after
+/// the if, nothing is collected; for `if err != nil { warn() } sink(x)`,
+/// `sink(x)` is, also when part of the error branch returns early.  Loop
+/// back edges and exception edges are not followed, so an if that ends a
+/// loop body collects nothing.  When the if has no edge of the success
+/// kind, its Seq successors stand in for it.
+///
+/// `error_end` is how the error branch ends.  When it falls through into a
+/// call the CFG cut by name although it returns
+/// ([`BranchEnd::FallsThroughCut`]), the CFG has no edge to where that path
+/// continues, so every sink on the success path counts.
+fn find_post_if_sinks(
+    cfg: &crate::cfg::Cfg,
+    if_node: NodeIndex,
+    error_edge: EdgeKind,
+    error_end: BranchEnd,
+) -> Vec<NodeIndex> {
+    let success_edge = if error_edge == EdgeKind::True {
+        EdgeKind::False
+    } else {
+        EdgeKind::True
+    };
+    let seeds = |kind: EdgeKind| -> Vec<NodeIndex> {
+        cfg.edges(if_node)
+            .filter(|e| *e.weight() == kind)
+            .map(|e| e.target())
+            .collect()
+    };
+    let mut success_seeds = seeds(success_edge);
+    if success_seeds.is_empty() {
+        success_seeds = seeds(EdgeKind::Seq);
+    }
+    if error_end == BranchEnd::FallsThroughCut {
+        return collect_calls_from(cfg, success_seeds);
+    }
+    let from_error = forward_reach(cfg, seeds(error_edge));
+    collect_calls_from(cfg, success_seeds)
+        .into_iter()
+        .filter(|n| from_error.contains(n))
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Nodes reachable from `seeds`, not following loop back edges or
+/// exception edges.
+fn forward_reach(cfg: &crate::cfg::Cfg, seeds: Vec<NodeIndex>) -> HashSet<NodeIndex> {
+    let mut visited = HashSet::new();
+    let mut stack = seeds;
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        for edge in cfg.edges(current) {
+            if !matches!(edge.weight(), EdgeKind::Back | EdgeKind::Exception) {
+                stack.push(edge.target());
+            }
+        }
+    }
+    visited
 }
 
 /// Sink and call nodes reachable from `seeds`, not following loop back
@@ -547,11 +1018,13 @@ impl CfgAnalysis for IncompleteErrorHandling {
     fn run(&self, ctx: &AnalysisContext) -> Vec<CfgFinding> {
         let mut findings = Vec::new();
 
+        #[cfg(feature = "dynamic")]
         // Post-dominators bound both the error-branch termination walk and
         // the recovery-idiom walk; compute once per CFG rather than once per
         // error check.
         let post_doms = super::dominators::compute_post_dominators(ctx.cfg);
 
+        #[cfg(feature = "dynamic")]
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
 
@@ -681,6 +1154,171 @@ impl CfgAnalysis for IncompleteErrorHandling {
                     .to_string(),
                 evidence: vec![idx],
                 score: None,
+            });
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Post-dominators bound both the error-branch termination walk and
+        // the recovery-idiom walk; computed once per CFG, on the first error
+        // check.  Calls cut as never returning count as leaving the
+        // function, so an if in a function that always ends in `exit(1)`
+        // still has a join.
+        let mut post_doms = None;
+
+        #[cfg(not(feature = "dynamic"))]
+        // Names this body binds, which shadow the file's helpers; also
+        // computed on the first error check.
+        let mut bound_names = None;
+
+        #[cfg(not(feature = "dynamic"))]
+        for idx in ctx.cfg.node_indices() {
+            let info = &ctx.cfg[idx];
+
+            // Look for If nodes whose CONDITION tests an error value.
+            // Use the condition's tested identifiers (from
+            // `collect_tested_idents`) rather than `info.taint.uses`, which
+            // also carries dotted paths and, on a switch dispatch header,
+            // the identifiers of the whole case.  A condition that only
+            // passes the error to a call (`IsNotExist(err)`,
+            // `strncmp(err, ..)`) or reads one of its fields
+            // (`err.statusCode === 404`) classifies an error it already
+            // has; it does not check whether one occurred.
+            // A conditional expression (`msg = error > 0 ? ko : ok`) picks a
+            // value on both arms; there is no branch that should have
+            // returned.
+            if info.kind != StmtKind::If || info.is_ternary_condition {
+                continue;
+            }
+
+            let tested = info
+                .condition_tested_vars
+                .as_deref()
+                .unwrap_or(&info.condition_vars);
+            let mentions_err = tested.iter().any(|u| is_error_var_ident(u));
+
+            if !mentions_err {
+                continue;
+            }
+
+            // Polarity gate: only fire when the condition POSITIVELY
+            // checks for an error.  `if (!data.error && other)` is a
+            // happy-path check, the TRUE branch is the success branch
+            // and is not expected to terminate.  Detect by scanning the
+            // condition text for any `!` (logical-not, distinct from
+            // `!=`) preceding an identifier whose name contains "err".
+            //
+            // This is the polarity-aware complement to
+            // `condition_negated` (which only catches the top-level
+            // unary `!`); compound conditions with embedded
+            // `!response.error` legitimately fall outside the rule's
+            // intended target shape (Go `if err != nil { non-return }`
+            // / JS `if (err) { warn(); }`).
+            if let Some(text) = info.condition_text.as_deref()
+                && contains_negated_err_identifier(text)
+            {
+                continue;
+            }
+            if info.condition_negated {
+                continue;
+            }
+
+            let join = post_doms
+                .get_or_insert_with(|| {
+                    super::dominators::compute_post_dominators_with_dead_ends(ctx.cfg)
+                })
+                .as_ref()
+                .and_then(|pd| pd.immediate_dominator(idx));
+
+            // Success check (`if err == nil { use(v) }`, `if (err ===
+            // null)`): the TRUE branch is the happy path and the error path
+            // is the FALSE edge.  With no `else` there is no error handler
+            // to judge; this is the best-effort idiom whose results are
+            // scoped to the if body, so the rule does not apply.  With an
+            // `else`, that branch is the error handler and is held to the
+            // same standard as the body of `if err != nil`.
+            let success_check = info
+                .condition_text
+                .as_deref()
+                .is_some_and(contains_err_nil_equality);
+            let error_edge = if success_check {
+                let mut else_succs = ctx
+                    .cfg
+                    .edges(idx)
+                    .filter(|e| *e.weight() == EdgeKind::False)
+                    .map(|e| e.target())
+                    .peekable();
+                if else_succs.peek().is_none()
+                    || else_succs.all(|n| is_no_else_pass_through(&ctx.cfg[n]))
+                {
+                    continue;
+                }
+                EdgeKind::False
+            } else {
+                EdgeKind::True
+            };
+
+            // Check: does the error branch terminate?
+            let bound = bound_names.get_or_insert_with(|| {
+                if ctx
+                    .noreturn_functions
+                    .is_some_and(|f| !f.noreturn.is_empty())
+                {
+                    body_bound_names(ctx.cfg, ctx.body_params, ctx.captured_params)
+                } else {
+                    HashSet::new()
+                }
+            });
+            let calls = LocalCalls {
+                noreturn: ctx.noreturn_functions.map(|f| &f.noreturn),
+                returning: ctx.noreturn_functions.map(|f| &f.returning),
+                bound,
+            };
+            let error_end = error_branch_end(ctx.cfg, idx, error_edge, join, &calls);
+            if error_end == BranchEnd::Terminates {
+                continue;
+            }
+
+            // Check: are there dangerous calls/sinks after this error check?
+            let post_sinks = find_post_if_sinks(ctx.cfg, idx, error_edge, error_end);
+            let dangerous: Vec<NodeIndex> = post_sinks
+                .iter()
+                .copied()
+                .filter(|&s| is_sink(&ctx.cfg[s]))
+                .filter(|&s| !sink_payload_provably_constant(ctx, s))
+                .collect();
+
+            if dangerous.is_empty() {
+                continue;
+            }
+
+            // Default-on-error recovery idiom: the error branch re-binds
+            // the value(s) the post-if sink consumes
+            // (`if err != nil { name = "default" }; os.Open(name)`), so on
+            // the error path the sink sees the recovered value, not the
+            // failed result.  Suppress only when EVERY dangerous sink
+            // consumes a recovered variable - a sink reading a
+            // non-recovered failed value (`if err != nil { log(err) };
+            // sink(failed)`) still fires.
+            let recovered = collect_error_branch_defines(ctx.cfg, idx, error_edge, join);
+            if !recovered.is_empty()
+                && dangerous
+                    .iter()
+                    .all(|&s| ctx.cfg[s].taint.uses.iter().any(|u| recovered.contains(u)))
+            {
+                continue;
+            }
+
+            findings.push(CfgFinding {
+                rule_id: "cfg-error-fallthrough".to_string(),
+                severity: Severity::Medium,
+                confidence: Confidence::Medium,
+                span: info.ast.span,
+                message: "Error check does not terminate on error; \
+                          execution falls through to dangerous operations"
+                    .to_string(),
+                evidence: vec![idx],
+                score: None,
+                quality: false,
             });
         }
 

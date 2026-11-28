@@ -31,15 +31,36 @@ use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(not(feature = "dynamic"))]
+pub mod accessors;
+
 mod blocks;
+#[cfg(not(feature = "dynamic"))]
+mod c_labels;
+
 mod conditions;
 mod decorators;
 mod dto;
+#[cfg(not(feature = "dynamic"))]
+mod env_reads;
+
 mod fast_kind;
+#[cfg(not(feature = "dynamic"))]
+mod go_peer_values;
+
 mod helpers;
 mod hierarchy;
 mod imports;
+#[cfg(not(feature = "dynamic"))]
+mod java_escaper;
+
+#[cfg(not(feature = "dynamic"))]
+mod js_command_output;
+
 mod keyword_args;
+#[cfg(not(feature = "dynamic"))]
+mod libarchive;
+
 mod literals;
 mod module_consts;
 mod nested_calls;
@@ -48,6 +69,14 @@ pub(crate) mod python_shapes;
 mod rust_receivers;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
+#[cfg(feature = "dynamic")]
+// Re-exports so sibling submodules can keep using `super::name` for
+// helpers that physically live in `helpers.rs`.
+use conditions::{
+    build_condition_chain, build_ternary_diamond, classify_ternary_lhs,
+    detect_rust_let_match_guard, emit_rust_match_guard_if, extract_null_check,
+    find_ternary_rhs_wrapper, is_boolean_operator, ternary_parts, unwrap_parens,
+};
 use helpers::{
     call_fn_callee_text, call_ident_at_or_under, call_node_ident_with_span,
     collect_nested_function_nodes, collect_rhs_object_literal, derive_anon_fn_name_from_context,
@@ -58,14 +87,19 @@ use helpers::{
     scope_sets_html_content_type, subscript_components, subscript_lhs_node,
 };
 pub use nested_calls::{CallSlot, NestedCall, NestedCallTree, NestedUse};
+
+#[cfg(not(feature = "dynamic"))]
 // Re-exports so sibling submodules can keep using `super::name` for
 // helpers that physically live in `helpers.rs`.
 use conditions::{
     build_condition_chain, build_ternary_diamond, classify_ternary_lhs,
     detect_rust_let_match_guard, emit_rust_match_guard_if, extract_null_check,
-    find_ternary_rhs_wrapper, is_boolean_operator, ternary_parts, unwrap_parens,
+    extract_ptr_equality, find_ternary_rhs_wrapper, is_boolean_operator, ternary_parts,
+    unwrap_condition, unwrap_parens,
 };
+
 use decorators::{extract_auth_decorators, extract_route_path_captures};
+#[cfg(feature = "dynamic")]
 pub(crate) use helpers::{
     HeaderExpr, RmwAssign, ValidSourceGuard, collect_idents, collect_idents_with_paths,
     control_header_expr, find_condition_subtree, find_constructor_type_child, first_call_ident,
@@ -73,6 +107,16 @@ pub(crate) use helpers::{
     node_str, rmw_assignment, rmw_statement, rmw_target_define, rmw_target_reads,
     root_receiver_text, slice_str, subtree_has_call, text_of,
 };
+
+#[cfg(not(feature = "dynamic"))]
+pub(crate) use helpers::{
+    HeaderExpr, RmwAssign, ValidSourceGuard, collect_idents, collect_idents_with_paths,
+    collect_tested_idents, control_header_expr, find_condition_subtree,
+    find_constructor_type_child, first_call_ident, has_call_descendant, has_function_descendant,
+    member_expr_text, member_expr_text_full, node_str, rmw_assignment, rmw_statement,
+    rmw_target_define, rmw_target_reads, root_receiver_text, slice_str, subtree_has_call, text_of,
+};
+
 use imports::{
     collect_python_noreturn_imports, extract_import_bindings, extract_local_import_view,
     extract_promisify_aliases, extract_python_import_paths, rust_bare_join_crate_prefix,
@@ -81,6 +125,7 @@ use literals::go_leading_arg_is_context;
 #[cfg(test)]
 use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
+#[cfg(feature = "dynamic")]
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
     detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer,
@@ -98,6 +143,26 @@ use literals::{
     parameterized_query_shape, python_positional_arity, ruby_statement_ar_queries_safe,
     walk_chain_inner_call_args,
 };
+
+#[cfg(not(feature = "dynamic"))]
+use literals::{
+    ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
+    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer,
+    extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
+    extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
+    extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
+    extract_destination_field_pairs, extract_destination_kwarg_pairs, extract_kwargs,
+    extract_literal_rhs, extract_object_arg_property, extract_php_arg_const_names,
+    extract_shell_array_payload_idents, find_call_node, find_call_node_deep,
+    find_chained_gated_sink_call, find_chained_inner_call, find_orm_query_chain_call,
+    has_keyword_arg, has_object_arg_property, has_only_literal_args, is_object_create_null_call,
+    is_rust_format_style_macro, java_chain_arg0_kind_for_method, js_arg_is_prototype_object,
+    js_arg_is_string_valued, js_arg_is_structured_condition, js_chain_arg0_kind_for_method,
+    js_chain_outer_method_for_inner, js_orm_query_arg0_is_uid_ref, js_positional_arity,
+    js_shell_option_argv_positions, js_sql_template_raw_splices, parameterized_query_shape,
+    python_positional_arity, ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
+};
+
 use params::{
     compute_container_and_kind, extract_param_meta, inject_framework_param_sources,
     is_terminator_call,
@@ -528,6 +593,29 @@ impl NullCheck {
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// A C / C++ branch condition that compares two plain names for equality
+/// (`out == buf`, `data != raw`), built by `conditions::extract_ptr_equality`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PtrEquality {
+    pub left: String,
+    pub right: String,
+    /// `true` when the condition holding means the names are equal.
+    pub equal_on_true: bool,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl PtrEquality {
+    /// The edge on which the two names hold the same value.
+    pub fn equal_edge(&self) -> EdgeKind {
+        if self.equal_on_true {
+            EdgeKind::True
+        } else {
+            EdgeKind::False
+        }
+    }
+}
+
 /// Maximum number of identifiers to store from a condition expression.
 pub(super) const MAX_COND_VARS: usize = 8;
 pub(super) const MAX_CONDITION_TEXT_LEN: usize = 256;
@@ -709,6 +797,7 @@ pub enum CalleeNesting {
     Hoisted,
 }
 
+#[cfg(feature = "dynamic")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
@@ -886,6 +975,246 @@ pub struct CallMeta {
     /// `first_member_label` descends through function literals, so a wrapper
     /// like `queryInterface.sequelize.transaction(async (t) => {
     /// queryInterface.sequelize.query(`…const DDL…`, { transaction: t }) })`
+    /// inherits the inner `sequelize.query` `Sink` label - but the wrapper's
+    /// own arguments are the callback, not the SQL payload.  This records the
+    /// INNER sink call's own payload-arg positions + per-argument string
+    /// literals so the `cfg-unguarded-sink` syntactic payload-const check
+    /// (`sink_payload_args_syntactic_const`) can prove the *inner* payload is
+    /// a constant (suppress the phantom wrapper finding) while a tainted inner
+    /// payload still fires.  `None` for the common case (no hoist, or the
+    /// hoisted label did not come from inside a callback body).
+    #[serde(default)]
+    pub hoisted_sink: Option<Box<HoistedSink>>,
+    /// How the calls inside this node's expression nest and which operands
+    /// each one wraps (see [`NestedCallTree`]).  `None` when the node holds a
+    /// single call with every operand inside it, the shape the flat
+    /// `arg_uses` / `taint.uses` view already describes exactly.
+    #[serde(default)]
+    pub nested_calls: Option<Box<NestedCallTree>>,
+    /// Java: service kind of the call's receiver taken from its declared
+    /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
+    /// Spring injects these receivers, so no constructor in the method body
+    /// types them for SSA type facts.  Type-qualified label resolution uses
+    /// it after the SSA type facts and path environment.  Only set when the
+    /// call carries no `Sink` label of its own; see
+    /// `java_declared_receiver_kind` for the kinds that qualify.
+    #[serde(default)]
+    pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+}
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallMeta {
+    pub callee: Option<String>,
+    /// Original textual callee path (e.g. `"c.mu.Lock"`) preserved for legacy
+    /// consumers when SSA lowering decomposes a chained-receiver call into a
+    /// `FieldProj` chain plus a bare-method `Call`.
+    ///
+    /// CFG construction does NOT populate this field today (callee already
+    /// carries the full path). It is the canonical place to read the original
+    /// textual callee for **debug/display only**, analysis code should walk
+    /// SSA `FieldProj` receivers or use the
+    /// [`crate::labels::bare_method_name`] textual fallback.
+    #[doc(hidden)]
+    #[serde(default)]
+    pub callee_text: Option<String>,
+    /// When `find_classifiable_inner_call` overrides the primary callee
+    /// (e.g. `parts.add(req.getParameter("input"))` → callee becomes
+    /// "req.getParameter"), this field preserves the original outer callee
+    /// ("parts.add") so container propagation can still recognise it.
+    pub outer_callee: Option<String>,
+    /// Byte span of the inner call that supplied the classification, when
+    /// `find_classifiable_inner_call` overrode the outer callee.  `None` when
+    /// the classification came from the outer AST node directly, in that
+    /// case `AstMeta.span` already points at the classified expression.
+    ///
+    /// Consumers that want the location of the *labeled* call (sink/source/
+    /// sanitizer display, flow-step rendering, taint origin attribution)
+    /// should use [`NodeInfo::classification_span`] rather than reading this
+    /// field directly.  `AstMeta.span` remains the authoritative "whole
+    /// statement" span, used by structural passes (unreachability,
+    /// resource lifecycle, guard byte scans, CFG/taint span dedup).
+    #[serde(default)]
+    pub callee_span: Option<(usize, usize)>,
+    /// Per-function call ordinal (0-based, only meaningful for Call nodes).
+    pub call_ordinal: u32,
+    /// Per-argument identifiers for Call nodes. Each inner Vec holds the
+    /// identifiers from one argument expression, in parameter-position order.
+    /// Empty for non-call nodes or when argument boundaries can't be determined.
+    pub arg_uses: Vec<Vec<String>>,
+    /// For `CallMethod` nodes: the receiver identifier (e.g. `tainted` in
+    /// `tainted.foo()`).  `None` for non-method calls or complex receivers
+    /// (member expressions, call expressions, etc.).
+    pub receiver: Option<String>,
+    /// For gated sinks: which argument positions carry the tainted payload.
+    /// When `Some`, only variables from these `arg_uses` positions are checked
+    /// for taint.  `None` = all arguments are payload (default).
+    pub sink_payload_args: Option<Vec<usize>>,
+    /// Identifiers syntactically contained in a nested inner sink call when the
+    /// node's `Sink` label was contributed by
+    /// `find_classifiable_inner_call` /
+    /// `find_inner_sink_call` overriding the outer callee.
+    ///
+    /// A flattened aggregate node (`Ok(Reader { meta: <tainted>, h:
+    /// File::open(const) })`) collapses the whole expression into one CFG
+    /// node whose `Sink` label applies only to the inner `File::open`
+    /// sub-expression, yet whose def-use set (and hence the SSA Call's
+    /// implicit args) includes the tainted sibling field `meta`.  Without a
+    /// filter the sink scan's aggregate fallback would treat that sibling as
+    /// reaching the sink.  When `Some`, the SSA sink scan drops any tainted
+    /// value whose `var_name` is present but NOT in this set; unnamed
+    /// temporaries are kept (conservative for recall).  `None` for the common
+    /// case where the classified call IS the outer AST node.
+    #[serde(default)]
+    pub sink_reaching_uses: Option<Vec<String>>,
+    /// Keyword/named arguments attached to this call, in source order.
+    ///
+    /// Each entry is `(keyword_name, uses)` where `uses` are the identifier
+    /// references from the keyword's value expression (same shape as an entry
+    /// in `arg_uses`).  Populated for languages that expose named arguments
+    /// at the call site (e.g. Python `func(shell=True)`, Ruby hash-arg style).
+    /// Empty for languages without named arguments and for calls that use
+    /// only positional arguments.
+    pub kwargs: Vec<(String, Vec<String>)>,
+    /// Ruby keyword arguments as `(name, position in arg_uses)`.  Ruby passes
+    /// them as `pair` entries in the argument list, so each sits in a
+    /// positional slot; `keyword_args::reorder_keyword_args` moves the ones
+    /// aimed at a same-file method to that method's parameter slot.  Empty for
+    /// other languages and for calls without keywords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kw_arg_positions: Vec<(String, usize)>,
+    /// String-literal value at each positional argument of this call, parallel
+    /// to `arg_uses`, `Some(s)` when the argument is a syntactic string
+    /// literal, `None` otherwise.  Empty for non-call nodes or when positional
+    /// boundaries can't be determined.  Consumed by the static-map abstract
+    /// analysis (and future literal-aware passes) so they don't need the
+    /// source bytes.
+    pub arg_string_literals: Vec<Option<String>>,
+    /// Constant leading text of each positional argument that is a string
+    /// built from a literal head (`"https://h/" + id`, a template literal, an
+    /// f-string, `fmt.Sprintf("https://h/%s", id)`), parallel to
+    /// `arg_string_literals`.  `None` for plain literals (see above) and for
+    /// arguments with no literal head.  Empty when no argument has one.
+    /// Lets sinks and URL builders that take the URL at a position other
+    /// than the first read the prefix of the argument they care about.
+    #[serde(default)]
+    pub arg_string_prefixes: Vec<Option<String>>,
+    /// Named constant at each positional argument, parallel to `arg_uses`:
+    /// `Some(name)` when the argument is a bare PHP constant (`PHP_URL_HOST`;
+    /// the global form `\PHP_URL_HOST` is recorded without its leading
+    /// separator), a boolean literal (lower case) or an integer literal,
+    /// `None` otherwise.  Such a constant selects what
+    /// a builtin does but is no variable, so `arg_uses` leaves it out.  Empty
+    /// when no argument is a constant, when a named or unpacked argument hides
+    /// the positions, and for other languages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arg_const_names: Vec<Option<String>>,
+    /// Bit `i` is set when positional argument `i` is exactly a name: an
+    /// identifier, or a member path of identifiers (`clean`, `cfg.root`),
+    /// with parentheses and PHP's `argument` wrapper peeled.  The SSA use of
+    /// such an argument is its whole value, so a fact on that use describes
+    /// the argument.  An expression over one name (`x + "/.."`, `x[1:]`) has
+    /// the same single SSA use but leaves its bit clear.  Positions past 63
+    /// are never set.
+    #[serde(default)]
+    pub arg_bare_names: u64,
+    /// Positional arguments that are Go raw string literals (bit `i` for
+    /// argument `i`).  `arg_string_literals[i]` is then the literal's value,
+    /// where for an interpreted literal it is the source text between the
+    /// quotes, escapes unread.  Go only; positions past 63 are never set.
+    #[serde(default)]
+    pub arg_raw_string_mask: u64,
+    /// PHP only: the [`PhpFilterEffect`] code of each positional argument
+    /// that is a `FILTER_*` constant, 4 bits per argument for the first
+    /// [`crate::summary::field_flow::PHP_FILTER_ARG_SLOTS`] arguments
+    /// (`0`: not a filter constant).  A call to a wrapper whose summary
+    /// forwards its filter parameter to `filter_input` / `filter_var` reads
+    /// the filter it passes from here.
+    #[serde(default)]
+    pub php_filter_args: u32,
+    /// C / C++ only.  Bit `i` is set when positional argument `i` is a part
+    /// of the object a name points to rather than the name's own value: a
+    /// field (`c->buf`, `c.buf`) or an element (`v[i]`, `n->l[j].p`), with
+    /// parentheses and pointer casts peeled.  Freeing such an argument frees
+    /// that part, not the object.  Positions past 63 are never set.
+    #[serde(default)]
+    pub arg_projection_mask: u64,
+    /// C / C++ only.  Plain names whose address (`&p`) is an argument of
+    /// this call or of a call nested in its arguments
+    /// (`check(posix_memalign(&p, a, n))`): the callee may store a new value
+    /// into `p`.
+    #[serde(default)]
+    pub out_param_names: Vec<String>,
+    /// Positional arguments that are the integer literal zero (bit `i` for
+    /// argument `i`), so the resource pass can read `realloc(p, 0)` as a
+    /// release.  C and C++ only; positions past 63 are never set.
+    #[serde(default)]
+    pub arg_zero_literal_mask: u64,
+    /// Destination-aware sink filter for outbound-HTTP gates.
+    ///
+    /// When `Some(names)`, the SSA sink scan restricts taint checks to
+    /// identifiers whose `var_name` matches one of `names`.  Populated by
+    /// gated sinks whose activation is [`crate::labels::GateActivation::Destination`]
+    /// with `object_destination_fields` set and whose positional destination
+    /// arg is an object literal: CFG walks the object literal, collects
+    /// identifiers from the named destination fields (url, host, path, …),
+    /// and stores them here so `fetch({url: taintedUrl, body: fixed})` fires
+    /// while `fetch({url: fixed, body: taintedData})` does not.
+    ///
+    /// Takes priority over `sink_payload_args` in the SSA sink scan: when a
+    /// call has an object-literal destination arg, only idents under the
+    /// listed fields may contribute sink findings, not every ident in the
+    /// positional slot.
+    ///
+    /// Legacy single-gate path: populated only when this call site matched
+    /// exactly one gate.  When a callee carries multiple gates (e.g. `fetch`
+    /// is both an SSRF and a `DATA_EXFIL` gate), per-gate filters live in
+    /// [`Self::gate_filters`] and this field is left `None`.
+    #[serde(default)]
+    pub destination_uses: Option<Vec<String>>,
+    /// Per-gate filters for callees that carry multiple gated-sink rules.
+    ///
+    /// Each entry preserves one matching gate's `(label_caps, payload_args,
+    /// destination_uses)` so the SSA sink scan can attribute findings
+    /// per-cap.  Empty when the call site matches zero or exactly one gate
+    /// (the single-gate case continues to use [`Self::sink_payload_args`] +
+    /// [`Self::destination_uses`]).
+    #[serde(default)]
+    pub gate_filters: Vec<GateFilter>,
+    /// True when this call expression is a constructor invocation
+    /// (e.g. JS/TS `new Stripe(key)`, PHP `new PDO(...)`).  The SSA Call
+    /// transfer uses this to narrow the constructed value's caps: a wrapper
+    /// object instance is structurally not a path string, format string,
+    /// URL component, or JSON input, so out-of-process side-effect bits
+    /// (FILE_IO, FMT_STRING, URL_ENCODE, JSON_PARSE) on the arguments
+    /// must not survive into the constructed object.
+    #[serde(default)]
+    pub is_constructor: bool,
+    /// Where `callee` sits relative to the node's own call.  See
+    /// [`CalleeNesting`].
+    #[serde(default)]
+    pub callee_nesting: CalleeNesting,
+    /// Bare variables whose ownership this constructor takes over: the
+    /// arguments of a Java wrapper constructor (`new BufferedInputStream(in)`,
+    /// nested wrappers included) and the initialiser of a C++ smart-pointer
+    /// declaration (`std::unique_ptr<T> p(raw)`).  Whether the handoff
+    /// happens is decided by the resource passes; see
+    /// `state::transfer::DefaultTransfer::apply_call`.
+    #[serde(default)]
+    pub ctor_owned_args: Vec<String>,
+    /// True when this call is `Object.create(null)` (or alias). The returned
+    /// value has no prototype chain.  Consumed by TypeFacts to tag the
+    /// SsaValue with [`crate::ssa::type_facts::TypeKind::NullPrototypeObject`]
+    /// so PROTOTYPE_POLLUTION suppression can fire flow-sensitively at the
+    /// synthetic `__index_set__` sink.  Set during CFG node construction so
+    /// SSA does not need to re-walk the AST.
+    #[serde(default)]
+    pub produces_null_proto: bool,
+    /// Provenance for a `Sink` label that was HOISTED onto this wrapper call
+    /// from an inner call nested inside a callback-argument function literal.
+    ///
+    /// `first_member_label` descends through function literals, so a wrapper
+    /// like `queryInterface.sequelize.transaction(async (t) => {
+    /// queryInterface.sequelize.query(`…const DDL…`, { transaction: t }) })`
     /// inherits the inner `sequelize.query` `Sink` label — but the wrapper's
     /// own arguments are the callback, not the SQL payload.  This records the
     /// INNER sink call's own payload-arg positions + per-argument string
@@ -911,6 +1240,14 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Java: simple name of the receiver's declared class or interface
+    /// (`LogServer` for `private LogServer logServer;`), generics and
+    /// package stripped.  Lets callee resolution dispatch a call it cannot
+    /// pin by name to the implementations of that type.  Set under the
+    /// same condition as `receiver_decl_type`; `None` for `var` locals,
+    /// type variables and receivers the file does not declare.
+    #[serde(default)]
+    pub receiver_decl_class: Option<String>,
 }
 
 /// Recorded provenance of a callback-nested inner sink call whose `Sink` label
@@ -1128,6 +1465,7 @@ pub struct CondCall {
     pub arg_uses: Vec<Vec<String>>,
 }
 
+#[cfg(feature = "dynamic")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     pub kind: StmtKind,
@@ -1475,6 +1813,373 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub map_stores: Vec<MapStore>,
 }
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeInfo {
+    pub kind: StmtKind,
+    pub call: CallMeta,
+    pub taint: TaintMeta,
+    pub ast: AstMeta,
+    /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
+    pub condition_text: Option<String>,
+    /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).
+    pub condition_vars: Vec<String>,
+    /// For If nodes: whether the condition has a leading negation (`!` / `not`).
+    pub condition_negated: bool,
+    /// For If nodes: the subset of `condition_vars` the condition tests as a
+    /// value (see `helpers::collect_tested_idents`).  `err != nil` and
+    /// `c->err` test `err`; `IsNotExist(err)` and `err.code == 404` do not.
+    /// `None` where the builder did not compute it (switch dispatch
+    /// headers); readers then fall back to `condition_vars`.
+    #[serde(default)]
+    pub condition_tested_vars: Option<Vec<String>>,
+    /// For If nodes whose condition is a single-variable null / failure test
+    /// (`if (!f)`, `f == NULL`, `fd < 0`, `err != nil`): the variable and
+    /// which edge is its null edge.  `None` for any other condition shape.
+    /// Consumed by the resource-lifecycle passes to prune the branch on which
+    /// an acquire produced nothing.
+    #[serde(default)]
+    pub null_check: Option<NullCheck>,
+    /// For C / C++ If nodes whose condition compares two plain names
+    /// (`if (out != buf)`): the names and which edge proves them equal.
+    /// Read by the resource-lifecycle pass, where two names proven equal
+    /// stand for one handle.
+    #[serde(default)]
+    pub ptr_equality: Option<Box<PtrEquality>>,
+    /// For If headers whose condition is a call (`if (fclose(f))`): that call
+    /// as structured data.  The header node
+    /// is not a `StmtKind::Call`, so the resource passes read this to apply
+    /// the call's release effect, which runs before either branch.
+    #[serde(default)]
+    pub cond_call: Option<Box<CondCall>>,
+    /// For Return nodes: variables (and member paths) the returned expression
+    /// hands to the caller, in escape positions only (see
+    /// `helpers::collect_return_escapes`).  `return f`, `return f, nil`,
+    /// `return &W{f: f}` and `return new BufferedReader(r)` list `f` / `r`;
+    /// `return f.read()` and `return io.ReadAll(f)` list nothing.  Consumed by
+    /// the resource-leak passes as "ownership moved to the caller".
+    #[serde(default)]
+    pub returned_idents: Vec<String>,
+    /// For Return nodes: callee text of each call / constructor whose result
+    /// is itself the returned value (`return os.Open(p)`,
+    /// `return new Foo()`), spelled like `CallMeta::callee`.
+    #[serde(default)]
+    pub returned_call_callees: Vec<String>,
+    /// True for the node built from the last statement of a Ruby method
+    /// body, whose value the method implicitly returns.  `returned_idents` /
+    /// `returned_call_callees` then describe that value, exactly as they do
+    /// for an explicit Return node.  The node keeps its own `StmtKind`.
+    #[serde(default)]
+    pub implicit_return: bool,
+    /// True when this node's assignment stores into storage the body does
+    /// not own as a plain local: through a pointer (`*out = v`), into a
+    /// container element (`a[k] = v`, `$a[] = v`), or (C / C++ / Go / Java,
+    /// where locals must be declared) into a name that is neither a
+    /// parameter nor declared anywhere in the function: a global, a package
+    /// variable, or an unqualified field / member.  The resource passes
+    /// treat a handle stored this way as handed off, not as a new local
+    /// resource that must be released before the function returns.
+    #[serde(default)]
+    pub escaping_store: bool,
+    /// Shape of this C / C++ assignment's value; see [`RhsShape`].
+    #[serde(default)]
+    pub rhs_shape: RhsShape,
+    /// Go: the variable this node defines has its address taken (`&p`) or is
+    /// assigned inside a nested function literal, so it can change without
+    /// an assignment the SSA form sees.  Abstract string facts that rest on
+    /// the exclusion of characters (`Trim`, `ReplaceAll`) are not trusted for
+    /// such a variable.
+    #[serde(default)]
+    pub aliased_def: bool,
+    /// For If / conditional (ternary) nodes: the condition as a pure
+    /// integer-arithmetic + comparison expression tree, when the whole
+    /// condition is built only from integer literals, identifiers, arithmetic
+    /// / comparison operators, and parentheses.  `None` for any condition that
+    /// touches a call, field access, string, compound boolean (`&&`/`||`), or
+    /// any shape this evaluator cannot prove constant.  Consumed by
+    /// [`crate::ssa::const_prop::fold_constant_branches`] to prune branches
+    /// whose condition folds to a definite boolean once its variables are
+    /// resolved to constants - closing the synthetic "dead branch keeps the
+    /// tainted phi operand alive" false positive without any text re-parsing.
+    pub cond_arith: Option<CondArith>,
+    /// True when this is a Call node whose argument list contains only
+    /// syntactic literal values (strings, numbers, booleans, null/nil,
+    /// arrays/lists/tuples of literals). Also true for zero-argument calls
+    /// (no argument-carried taint vector).
+    ///
+    /// This flag is scoped to taint-style sink suppression: it indicates
+    /// that no attacker-controlled data enters through the immediate
+    /// arguments. It does NOT mean the call is "safe" in general, other
+    /// detectors (resource lifecycle, structural analysis) may still
+    /// legitimately flag these calls.
+    pub all_args_literal: bool,
+    /// True for synthetic catch-parameter nodes injected at catch clause entry.
+    /// The taint transfer function uses this to conservatively taint the
+    /// caught exception variable.
+    pub catch_param: bool,
+    /// For Call nodes: the callee name of the call expression wrapping each
+    /// argument (per-position, matching arg_uses). For Assignment sink nodes:
+    /// the RHS call callee at position 0 (if the RHS is a call expression).
+    /// Used by SSA sink detection for interprocedural sanitizer resolution.
+    pub arg_callees: Vec<Option<String>>,
+    /// For cast/type-assertion expressions: the target type name extracted
+    /// from the AST.  E.g. `(String) x` → `"String"`, `x as number` → `"number"`,
+    /// `x.(io.Reader)` → `"io.Reader"`.  Used by type-flow constraint solving
+    /// to refine the type environment at the SSA level.
+    pub cast_target_type: Option<String>,
+    /// Arithmetic operator for binary expression assignments.
+    /// Only set when the CFG node is a single binary expression with a
+    /// clear one-to-one operator mapping. `None` for nested, compound,
+    /// boolean, or ambiguous expressions.
+    pub bin_op: Option<BinOp>,
+    /// Parsed literal operand from a binary expression.
+    /// When `bin_op` is set and one operand is a numeric literal (the other
+    /// being an identifier captured in `uses`), this holds the parsed value.
+    /// Enables abstract-domain transfer even when the SSA instruction has
+    /// only one use (the literal isn't an identifier and isn't in `uses`).
+    pub bin_op_const: Option<i64>,
+    /// Read-modify-write assignment (`x += y`, `$x .= $y`, `x ||= y`): the
+    /// node defines its target and `taint.uses` starts with the target's own
+    /// reads, so the new value depends on the old one.  SSA lowering uses
+    /// this to keep the node from collapsing into a copy of its first
+    /// operand when the right-hand side contributes no SSA value.
+    #[serde(default)]
+    pub rmw_assign: bool,
+    /// Set on the combine node `x = x <op> <call result>` that
+    /// `split_rmw_call` splits off a read-modify-write assignment whose
+    /// right-hand side is a call.  The call result is the SSA value of the
+    /// node's single CFG predecessor (the call node).
+    #[serde(default)]
+    pub rmw_rhs_from_pred: bool,
+    /// Return node that leaves its function through the `finally` / `ensure`
+    /// clause of an enclosing try.  It keeps one Seq edge into the clause's
+    /// early-exit copy instead of the usual edge to the function exit, and
+    /// SSA lowering keeps that edge as a block successor of the return.
+    /// See `blocks::build_finally_paths`.
+    #[serde(default)]
+    pub finally_return: bool,
+    /// Synthetic Return that ends an early-exit copy of a `finally` /
+    /// `ensure` clause.  It stands for the returns the copy was entered from
+    /// and carries the union of their uses.  SSA lowers it as
+    /// `Terminator::Unreachable`: the value was already returned at the
+    /// original Return block.
+    #[serde(default)]
+    pub finally_tail: bool,
+    /// Synthetic entry of the copy of a `finally` clause that runs when an
+    /// exception leaves its try.  Raising nodes of the try reach it through
+    /// `Exception` edges, so an enclosing try does not wire them to its own
+    /// handlers a second time.  See `blocks::build_finally_exception_copy`.
+    #[serde(default)]
+    pub finally_exc_entry: bool,
+    /// True when this acquisition node is inside a language-managed cleanup
+    /// scope (Python `with`, Java try-with-resources, C# `using`).
+    /// Only meaningful on Call nodes that define a resource variable.
+    /// Leak detectors check this flag on the acquire site, not the variable.
+    pub managed_resource: bool,
+    /// True when this is a Java `X.getConnection()` acquire whose receiver
+    /// `X` has a statically-declared *borrowed-owner* type - a managed
+    /// session / DB abstraction (Liquibase `Database`, Hibernate `Session`,
+    /// MyBatis `SqlSession`, JPA `EntityManager`) that closes the connection
+    /// as part of its own lifecycle.  The borrowing body must NOT close it,
+    /// so a leak-at-exit finding on such an acquire is a false positive.
+    /// `DataSource` / static `DriverManager` `getConnection(...)` return an
+    /// OWNED connection the caller must close (this stays `false` - those
+    /// leaks are real).  Set only at CFG build for Java (see
+    /// `java_getconnection_receiver_is_borrowed`); consumed by the
+    /// `state-resource-leak` and `cfg-resource-leak` passes.
+    #[serde(default)]
+    pub borrowed_resource: bool,
+    /// True when this Call node is a deferred release (Go `defer f.Close()`).
+    /// Deferred releases are not processed as immediate closes; instead they
+    /// suppress leak findings (defer guarantees cleanup at function exit).
+    /// Only set on Call nodes, not on all nodes within a defer_statement.
+    pub in_defer: bool,
+    /// True when this is a SQL_QUERY sink whose first argument is a string
+    /// literal containing parameterized-query placeholders (`$1`, `?`, `%s`,
+    /// `:name`) AND the call has >= 2 arguments (the params array/tuple).
+    /// Both CFG analysis and SSA taint suppress findings on such nodes.
+    pub parameterized_query: bool,
+    /// Same call shape as [`Self::parameterized_query`] (SQL_QUERY sink, query
+    /// text plus a params argument, a placeholder in the text), but the query
+    /// text is itself interpolated (`f"... {sort} LIMIT ?"`, Ruby
+    /// `"... #{q} ... = ?"`, JS `` `... ${t} ... $1` ``).  The sink is kept
+    /// and `sink_payload_args` narrows to the query text, since the bound
+    /// params are never the injection vector.  The structural
+    /// `cfg-unguarded-sink` pass only reports these when taint reaches arg 0.
+    #[serde(default)]
+    pub parameterized_query_interpolated: bool,
+    /// Constant leading string prefix recovered from the node's RHS when it
+    /// is a template literal (JS/TS) with a leading `string_fragment` or an
+    /// equivalent constant-string-then-interpolation shape.  Populated for
+    /// assignment-like nodes (`variable_declarator`, `assignment_expression`,
+    /// `lexical_declaration`).  Consumed by the abstract string domain in
+    /// `transfer_abstract` to seed a `StringFact::from_prefix` on the result
+    /// SSA value so SSRF prefix-suppression can fire for values constructed
+    /// from template literals.
+    pub string_prefix: Option<String>,
+    /// True when this node's RHS is exactly `<string literal> + <operand>`
+    /// with a bare identifier or a single call as the operand, and
+    /// [`Self::string_prefix`] is that whole literal.  The result's string
+    /// fact is then the literal concatenated with the operand's fact (a
+    /// `"/" + strings.Trim(p, "/\\")` tail still says which character
+    /// follows the `/`), not just the literal prefix.  Go only for now.
+    #[serde(default)]
+    pub string_concat_tail: bool,
+    /// `(identifier, literal tail)` when the string this node builds starts
+    /// with a bare identifier instead of a literal (`API + p`,
+    /// `` `${API}/x/${id}` ``).  Resolved into [`Self::string_prefix`] at the
+    /// end of `build_cfg` when the identifier is a module-level string
+    /// constant; cleared there either way, so it is never serialized.
+    #[serde(skip)]
+    pub string_prefix_ident: Option<(String, String)>,
+    /// For If nodes whose condition is a prefix test against a bare
+    /// identifier (`p.startswith(ROOT)`): true when that identifier resolves
+    /// to a constant that is provably not separator-terminated, so the test
+    /// also admits a sibling directory sharing the prefix.  Set at the end of
+    /// `build_cfg` by `module_consts::resolve_root_idents`.
+    #[serde(skip)]
+    pub root_unterminated: bool,
+    /// True when this node is a binary equality/inequality expression whose
+    /// operator is `==` / `!=` / `===` / `!==` and exactly one operand is a
+    /// syntactic literal (string / number / null / boolean). The SSA taint
+    /// transfer uses this to suppress boolean-result taint propagation: the
+    /// boolean outcome of `x === 'literal'` carries no attacker-controlled
+    /// data, so downstream branches on it should not inherit x's caps.
+    pub is_eq_with_const: bool,
+    /// True when this assignment's right-hand side is a PHP numeric
+    /// conversion (`(int)`, `(float)`, `(bool)` cast) or an arithmetic
+    /// expression (`-`, `*`, `/`, `%`, `**`). PHP evaluates those to a
+    /// number (or throws), so the stored value cannot carry injection
+    /// payload and the SSA taint transfer clears its caps, like `intval`.
+    #[serde(default)]
+    pub yields_number: bool,
+    /// True when this node reads a numeric-length property on a container:
+    /// `arr.length`, `map.size`, `buf.byteLength`, `items.count`, `vec.len()`
+    ///, either as a pure property access or as a zero-arg method call.
+    /// Populated by inspecting the AST in `push_node` across JS/TS, Python,
+    /// Ruby, Java, Rust, PHP, and C/C++ idioms where these accessors return
+    /// an integer.  Consumed by the type-fact analysis (`ssa::type_facts`)
+    /// to infer `TypeKind::Int`, which drives HTML_ESCAPE / SQL_QUERY /
+    /// FILE_IO / SHELL_ESCAPE sink suppression for provably numeric
+    /// payloads.
+    pub is_numeric_length_access: bool,
+    /// the field name read on the RHS of an assignment whose
+    /// RHS is a single member-access expression (e.g. `let x = dto.email`).
+    /// Set to `Some("email")` for that shape; left `None` otherwise.
+    /// Consumed by the type-fact analysis (`ssa::type_facts`) so reads
+    /// against a [`crate::ssa::type_facts::TypeKind::Dto`] receiver pick
+    /// up the field's declared `TypeKind`.  Strictly additive, when
+    /// `None`, the legacy copy-prop semantics apply.
+    pub member_field: Option<String>,
+    /// True when this assignment / declaration's RHS is a function or
+    /// lambda literal (`obj.handler = (e) => {...}`, `let f = function(){}`).
+    /// State analysis uses this to suppress resource-ownership transfer:
+    /// storing a function reference into a property does not move the
+    /// resources captured by the closure body, so the lifecycle of those
+    /// captures must remain unchanged on the assignment node.
+    pub rhs_is_function_literal: bool,
+    /// True when this CFG node was produced from a tree-sitter
+    /// `await_expression` (JS/TS `Kind::AwaitForward`).  The SSA lowering
+    /// emits `SsaOp::Assign(operand)` for such nodes so taint, origins,
+    /// and abstract-domain facts forward 1:1 across the await boundary.
+    /// Strictly additive: when `false`, legacy lowering applies.
+    #[serde(default)]
+    pub is_await_forward: bool,
+    /// Declared type annotation of a `let x: T = <rhs>` binding, lowered to
+    /// the lattice [`crate::ssa::type_facts::TypeKind`] it denotes.  Rust
+    /// only (the sole language whose binding RHS - `str::parse` - is
+    /// ambiguous between numeric and non-numeric `FromStr` targets).
+    /// Consumed by [`crate::ssa::type_facts`] as a high-priority override on
+    /// the bound value's type: `let p: PathBuf = s.parse()?` → `Object`
+    /// (recall - FILE_IO fires) while `let port: u16 = s.parse()?` → `Int`
+    /// (precision - numeric shell arg stays suppressed).  `None` for
+    /// un-annotated bindings, non-`let` nodes, and unrecognised annotation
+    /// types, so the conservative bare-`parse` → `Int` default is preserved.
+    #[serde(default)]
+    pub decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Value-use identifiers in this (sink) node whose **every** syntactic
+    /// occurrence is consumed by a numeric- or safe-string-producing call
+    /// (`x.parse::<u16>()`, `parseInt(x)`, `Atoi(x)`, `Integer.toString(x)`,
+    /// …).  Such an identifier reaches the node only as a number (or a
+    /// number stringified by an injection-free converter), so it cannot
+    /// carry CRLF / `..` / quote / shell metacharacters at a
+    /// type-suppressible sink.
+    ///
+    /// This is the inline-chain analogue of the value-level
+    /// [`crate::ssa::type_facts::TypeKind::Int`] suppression: an expression
+    /// like `sink(s.parse::<u16>().unwrap().to_string())` /
+    /// `read(format!("/d/{}", s.parse::<u32>()))` never lowers its inner
+    /// numeric chain to a dedicated SSA value (the outer call/macro flattens
+    /// the tainted source leaf `s` directly into its use set), so there is no
+    /// intermediate value to carry the `Int` fact.  Recovered here at CFG
+    /// construction by an AST walk (`collect_numeric_confined_value_idents`)
+    /// and consumed by the SSA taint sink-event collector to drop the
+    /// confined leaf.  Soundness: an identifier that *also* appears raw
+    /// anywhere in the node is **not** listed (a single un-wrapped occurrence
+    /// blocks confinement), so a real injection through the same variable
+    /// still fires.
+    #[serde(default)]
+    pub numeric_confined_uses: Vec<String>,
+
+    /// Syntactic phantom identifiers lifted from a Rust `format!`-family
+    /// macro's flattened `token_tree` - the macro name (`format`) and the
+    /// method-name tokens (`parse`, `unwrap`, …) of a *numeric-confined*
+    /// interpolation argument.  tree-sitter-rust models macro arguments as a
+    /// flat token run, so `g.parse::<u32>().unwrap()` contributes `g`, `parse`,
+    /// and `unwrap` as bare-identifier uses; only `g` is a real value.  Recorded
+    /// here so the structural `cfg-unguarded-sink` confinement check
+    /// ([`crate::cfg_analysis`]) can skip these non-value SSA `Param`
+    /// operands (the SSA-taint side ignores them automatically - they are never
+    /// tainted).  Empty unless [`Self::numeric_confined_uses`] is non-empty for
+    /// a Rust format-macro sink, so non-format nodes are unperturbed.
+    #[serde(default)]
+    pub format_macro_method_idents: Vec<String>,
+
+    /// Go map-membership lookup bound to a boolean result: `_, ok := m[k]`,
+    /// `v, ok := m[k]`, or `ok := m[k]` on a `map[K]bool`.  Lets the taint
+    /// engine treat `if !ok { return }` as the same allowlist check as the
+    /// inline `if !m[k] { return }`.  `None` everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_lookup: Option<MembershipLookup>,
+
+    /// True for the `If` node `build_ternary_diamond` creates for the
+    /// condition of `x = c ? a : b` / `x = a if c else b`.  Both arms yield
+    /// a value, so rules about a branch that should have returned
+    /// (`cfg-error-fallthrough`) do not apply to it.
+    #[serde(default)]
+    pub is_ternary_condition: bool,
+    /// For an assignment whose whole right-hand side is a subscript read
+    /// `container[key]` of a plain-identifier container (`user = repos[name]`):
+    /// the text of the key.  The key picks which element is read; it is not
+    /// part of the value, so the taint transfer leaves the key operand out of
+    /// the result and takes taint from the container only.  `None` for every
+    /// other node.
+    #[serde(default)]
+    pub index_read_key: Option<Box<str>>,
+    /// Go only: constant-index element reads `base[3]` this node performs on a
+    /// plain identifier, spelled `base[3]`, where `base` is read nowhere else
+    /// in the node.  SSA lowering gives each one a value of its own (one per
+    /// version of `base`), so a check on `parts[0]` and a later read of
+    /// `parts[0]` talk about the same value, as they would for `k := parts[0]`.
+    /// Empty for every other node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elem_reads: Vec<Box<str>>,
+    /// Go only: some base named in [`Self::elem_reads`] can be written other
+    /// than by redefining it (an indexed store, `sort.Strings(b)`, `copy(b, x)`,
+    /// `f(b)`, `p := &b`, `q := b`, a closure doing any of these), so a check
+    /// on one of its elements does not hold for a later read of the same
+    /// element and no element value is made for it.  Set after the whole file
+    /// is built (see `mark_unstable_elem_bases`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elem_base_unstable: bool,
+    /// Go only: the map keys this statement adds to a named map, by
+    /// `m[k] = v`, `m[k]++`, or a composite literal with variable keys
+    /// (`m := map[string]bool{k: true}`).  The taint engine reads it to tell
+    /// whether a map used as an allowlist can hold request-controlled keys.
+    /// Empty for every other node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub map_stores: Vec<MapStore>,
+}
 
 /// One named map receiving keys; see [`NodeInfo::map_stores`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1576,6 +2281,7 @@ pub enum BodyKind {
     AnonymousFunction,
 }
 
+#[cfg(feature = "dynamic")]
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
@@ -1645,6 +2351,84 @@ pub struct BodyMeta {
     /// body does not bind (module-level or captured variables) leave the
     /// body.  Sorted and deduplicated; empty for other languages.
     pub declared_names: Vec<String>,
+}
+#[cfg(not(feature = "dynamic"))]
+/// Metadata for a single executable body.
+#[derive(Debug, Clone)]
+pub struct BodyMeta {
+    pub id: BodyId,
+    pub kind: BodyKind,
+    pub name: Option<String>,
+    pub params: Vec<String>,
+    /// Per-parameter [`crate::ssa::type_facts::TypeKind`] inferred from
+    /// decorators / annotations / static type text at CFG construction
+    /// time.  Same length as `params`; positions with no recoverable
+    /// type info are `None`.  Strictly additive, when every entry is
+    /// `None`, downstream behaviour is identical to the type-unaware path.
+    pub param_types: Vec<Option<crate::ssa::type_facts::TypeKind>>,
+    /// Per-parameter destructured-binding sibling names.  Same length
+    /// as `params`; entry `i` lists field names bound by the same
+    /// argument slot as `params[i]`, excluding the primary name itself.
+    /// Empty for non-destructured params.  Today populated only for
+    /// JS/TS object-pattern formals (`({ a, b, c })` → params=["a"],
+    /// destructured=[["b","c"]]).  Used by per-parameter taint-summary
+    /// probing in `extract_ssa_func_summary` so destructured bindings
+    /// inside the body share the slot's seeded caps and any of them
+    /// being in `validated_must` at a return path counts as the slot
+    /// being validated.  Closes the residual gap behind CVE-2026-25544.
+    pub param_destructured_fields: Vec<Vec<String>>,
+    pub param_count: usize,
+    pub span: (usize, usize),
+    pub parent_body_id: Option<BodyId>,
+    /// Canonical identity for this body.
+    ///
+    /// `Some(..)` for named/anonymous function bodies, carrying the same
+    /// `FuncKey` under which `FileCfg::summaries` stores its
+    /// `LocalFuncSummary`.  `None` for the synthetic top-level body.
+    ///
+    /// All intra-file maps keyed on function identity (SSA summaries, callee
+    /// bodies, inline cache, callback bindings) use this key, never the bare
+    /// leaf `name`, which is collision-prone across (container, arity,
+    /// disambig, kind).
+    pub func_key: Option<FuncKey>,
+    /// Normalized auth-decorator/annotation/attribute names attached to this
+    /// function (Python `@login_required`, Java `@PreAuthorize`, Ruby class
+    /// `before_action :authenticate_user!`, etc.). Lowercased, bare names
+    /// without `@`, `#[..]`, `[[..]]` wrappers or argument tails. The state
+    /// machine consumes this to seed the entry `AuthLevel` for privileged-sink
+    /// checks. Empty for top-level and for functions without auth markers.
+    pub auth_decorators: Vec<String>,
+    /// Per-formal request-binding flag. Same length as `params`.
+    /// For Python and Ruby, `true` at position `i` iff the formal name
+    /// appears as a path capture in a framework routing decorator on this
+    /// function (Flask `@app.route("/users/<name>")`, blueprint-prefixed
+    /// `@bp.get("/u/<int:id>")`, FastAPI / Starlette verb decorators,
+    /// Sinatra `:name` segments). For Java, `true` iff the formal carries a
+    /// Spring / JAX-RS binding annotation or has a non-infrastructure type
+    /// (see `params::java_formal_is_request_bound`). For TypeScript, `true`
+    /// iff the formal carries a request-binding parameter decorator (NestJS
+    /// `@Query('q') q`, `@Body() dto`). The entry-kind seeding pass consults
+    /// this so only request-bound formals (not implicit globals, DI handles
+    /// or injected response / session objects) are painted as adversary
+    /// input, and the JS/TS handler-param auto-seed paints the decorated
+    /// TypeScript formals. Empty for top-level bodies.
+    pub param_route_capture: Vec<bool>,
+    /// JS/TS only: names this body binds itself, namely its formals plus
+    /// every `var` / `let` / `const` / destructured binding, function or
+    /// class declaration, `catch` parameter and `for-in` / `for-of` loop
+    /// variable in its own scope (nested functions excluded, their bindings
+    /// belong to them).  The two-level JS/TS solve consults it to keep a
+    /// body's locals out of the top-level seed: only writes to names the
+    /// body does not bind (module-level or captured variables) leave the
+    /// body.  Sorted and deduplicated; empty for other languages.
+    pub declared_names: Vec<String>,
+    /// Accessor shape of a method (a setter storing parameters into receiver
+    /// fields, a getter returning one).  PHP only; `None` elsewhere and for
+    /// other bodies.  See `accessors::php_accessor`.
+    pub field_accessor: Option<accessors::FieldAccessor>,
+    /// Declared class of each formal, PHP only (empty elsewhere).  See
+    /// `accessors::php_param_classes`.
+    pub param_classes: Vec<Option<String>>,
 }
 
 /// A single executable body's CFG plus metadata.
@@ -1810,6 +2594,19 @@ fn create_body_graph(
     (g, entry, exit)
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// `(condition_text, condition_vars, condition_negated, cond_arith,
+/// null_check, condition_tested_vars)` of an If node.
+type ConditionRaw = (
+    Option<String>,
+    Vec<String>,
+    bool,
+    Option<CondArith>,
+    Option<NullCheck>,
+    Option<Vec<String>>,
+);
+
+#[cfg(feature = "dynamic")]
 /// Extract raw condition metadata from an If AST node.
 ///
 /// Returns `(condition_text, condition_vars, condition_negated)`.
@@ -1873,6 +2670,74 @@ fn extract_condition_raw<'a>(
     };
 
     (text, vars, negated, cond_arith, null_check)
+}
+#[cfg(not(feature = "dynamic"))]
+/// Extract raw condition metadata from an If AST node.
+///
+/// Returns a [`ConditionRaw`].
+/// The condition subtree is located via `child_by_field_name("condition")`
+/// for most languages, with a positional fallback for Rust `if_expression`.
+///
+/// Negation is detected by checking for a leading unary `!` operator or
+/// `not` keyword.  Variables are sorted, deduped, and capped at
+/// [`MAX_COND_VARS`].
+fn extract_condition_raw<'a>(ast: Node<'a>, lang: &str, code: &'a [u8]) -> ConditionRaw {
+    // 1. Find the condition subtree.
+    let Some(cond) = find_condition_subtree(ast, lang) else {
+        return (None, Vec::new(), false, None, None, None);
+    };
+
+    // 2. Detect leading negation (`!expr`, `not expr`, Ruby `unless`).
+    let (inner, negated) = detect_negation(cond, ast, lang);
+
+    // 3. Collect identifiers from the (inner) condition subtree.
+    let mut vars = Vec::new();
+    collect_idents(inner, code, &mut vars);
+    vars.sort();
+    vars.dedup();
+    vars.truncate(MAX_COND_VARS);
+    let tested = tested_condition_vars(inner, lang, code);
+
+    // 4. Extract text, truncated.  UTF-8-safe, gogs (Gurmukhi) /
+    //    discourse (Cyrillic) trip raw byte slices on regex literals.
+    let text = text_of(cond, code)
+        .map(|t| truncate_at_char_boundary(&t, MAX_CONDITION_TEXT_LEN).to_string());
+
+    // 5. Capture the pure integer-arithmetic + comparison tree (for constant
+    //    branch folding).  Built from the FULL condition node `cond` (not the
+    //    negation-stripped `inner`) so the folded boolean matches the
+    //    Branch terminator's `true_blk = cond-true` semantics directly.  Ruby
+    //    `unless` swaps the True/False edges in the CFG builder (lines
+    //    ~5029), so the branch polarity would be inverted - skip it to stay
+    //    sound (`unless` with a constant arithmetic guard is negligible).
+    let cond_arith = if ast.fkind() == "unless" {
+        None
+    } else {
+        build_cond_arith(cond, lang, code, 0)
+    };
+
+    // 6. Single-variable null / failure test (`if (!f)`, `f == NULL`,
+    //    `err != nil`).  Skipped for Ruby `unless` for the same reason as
+    //    `cond_arith` above.
+    let null_check = if ast.fkind() == "unless" {
+        None
+    } else {
+        extract_null_check(cond, lang, code)
+    };
+
+    (text, vars, negated, cond_arith, null_check, Some(tested))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Sorted, deduped [`collect_tested_idents`] of a condition, capped like
+/// `condition_vars`.
+pub(super) fn tested_condition_vars(cond: Node, lang: &str, code: &[u8]) -> Vec<String> {
+    let mut tested = Vec::new();
+    collect_tested_idents(cond, lang, code, &mut tested);
+    tested.sort();
+    tested.dedup();
+    tested.truncate(MAX_COND_VARS);
+    tested
 }
 
 /// Detect leading negation and return the inner expression.
@@ -4067,6 +4932,7 @@ pub(super) fn push_node<'a>(
         text = "subshell".to_string();
     }
 
+    #[cfg(feature = "dynamic")]
     // JS/TS `for (… of iter)` / `for (… in iter)` / `for await (… of iter)`:
     // tree-sitter classifies all three as `for_in_statement` with the
     // iterator on the `right` field.  Use the iterator expression's text
@@ -4087,6 +4953,33 @@ pub(super) fn push_node<'a>(
         && ast.fkind() == "for_in_statement"
         && let Some(right) = ast.child_by_field_name("right")
         && let Some(iter_text) = text_of(right, code)
+    {
+        text = iter_text;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // JS/TS `for (… of iter)` / `for (… in iter)` / `for await (… of iter)`:
+    // tree-sitter classifies all three as `for_in_statement` with the
+    // iterator on the `right` field.  Use the iterator expression's text
+    // (e.g. `"req.body"`) for label classification so the loop binding
+    // inherits a Source taint when the iterator matches a Source rule.
+    // Without this, the for_in_statement's text is the full multi-line
+    // loop, which never matches any short suffix-style Source matcher.
+    //
+    // Phase 03 originally proposed narrowing this rewrite to the
+    // `for await` form alone (where the iterator text classification
+    // was the immediate motivation).  The rewrite is kept broader here
+    // because the same iterator-text classification benefits plain
+    // `for (const x of req.body)` and `for (const k in process.env)`
+    // identically - the loop-binding-inherits-iterator-taint semantics
+    // are uniform across all three forms, and narrowing would create
+    // an arbitrary distinction the source rules would have to mirror.
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && ast.fkind() == "for_in_statement"
+        && let Some(right) = ast.child_by_field_name("right")
+        // `for (const f of await this.list())` iterates the awaited call's
+        // result, so classify the call, not the `await` text.
+        && let Some(iter_text) = text_of(awaited_call(right, lang).unwrap_or(right), code)
     {
         text = iter_text;
     }
@@ -4231,6 +5124,22 @@ pub(super) fn push_node<'a>(
         };
         if source_call.is_some_and(|call| java_stream_source_is_local(call, code)) {
             labels.retain(|l| !matches!(l, DataLabel::Source(_)));
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // PHP `filter_input` / `filter_var`: the filter constant decides.
+    if lang == "php" && !labels.is_empty() {
+        let filter_call = match inner_text_span {
+            Some((start, end)) => ast.descendant_for_byte_range(start, end).filter(|c| {
+                c.start_byte() == start
+                    && c.end_byte() == end
+                    && c.fkind() == "function_call_expression"
+            }),
+            None => find_call_node(ast, lang),
+        };
+        if let Some(adjusted) = filter_call.and_then(|call| php_filter_call_labels(call, code)) {
+            labels = adjusted;
         }
     }
 
@@ -4471,6 +5380,24 @@ pub(super) fn push_node<'a>(
         // one walk and no gate lookup.
         let inner = if labels.is_empty() {
             match find_classifiable_inner_call(ast, lang, code, extra) {
+                #[cfg(not(feature = "dynamic"))]
+                // C / C++ string and buffer builders (`snprintf`, `strncat`)
+                // write their inputs into an output argument through the
+                // arg-to-arg propagation table, which is keyed on the
+                // builder's own name.  A sanitizer nested in one argument
+                // (`snprintf(url, n, "%s?q=%s", host, curl_easy_escape(c, q, 0))`)
+                // cleans only that argument: taking over the callee would
+                // drop the propagation and clean every other input with it.
+                // The propagation applies the nested sanitizer to the
+                // operands it wraps through the nested-call tree.
+                Some((_, DataLabel::Sanitizer(_), _))
+                    if matches!(lang, "c" | "cpp")
+                        && !text.is_empty()
+                        && crate::labels::arg_propagation(lang, &text).is_some() =>
+                {
+                    find_inner_sink_call(ast, lang, code, extra)
+                }
+
                 Some((_, DataLabel::Sanitizer(_), _))
                     if !text.is_empty()
                         && (!crate::labels::classify_gated_sink(
@@ -4506,6 +5433,18 @@ pub(super) fn push_node<'a>(
                 && matches!(label, DataLabel::Source(_))
                 && java_stream_source_is_local(*node, code))
         });
+        #[cfg(not(feature = "dynamic"))]
+        // A nested PHP filter call takes the label of its filter constant.
+        let inner = inner.and_then(|(t, label, node)| {
+            if lang != "php" {
+                return Some((t, label, node));
+            }
+            match php_filter_call_labels(node, code) {
+                Some(adjusted) => adjusted.first().map(|l| (t, *l, node)),
+                None => Some((t, label, node)),
+            }
+        });
+
         if let Some((inner_text, inner_label, inner_node)) = inner {
             let inner_is_sink = matches!(inner_label, DataLabel::Sink(_));
             labels.push(inner_label);
@@ -5281,6 +6220,29 @@ pub(super) fn push_node<'a>(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // libarchive (C / C++).  An entry reader the function points at the local
+    // file system (`archive_read_disk_new`) reads no archive input.  An
+    // extraction call writes its entry argument to disk, and is a FILE_IO
+    // sink on that argument only when the disk writer's options are proven
+    // to leave absolute and `..` entry paths unchecked (see `libarchive`).
+    if matches!(lang, "c" | "cpp")
+        && let Some(cn) = call_ast
+        && let Some(name) = libarchive::plain_callee(cn, code)
+    {
+        if libarchive::is_entry_reader_callee(name) {
+            if libarchive::reader_is_local_disk_walk(cn, code) {
+                labels.retain(|l| !matches!(l, DataLabel::Source(_)));
+            }
+        } else if libarchive::is_extraction_callee(name)
+            && !has_sink_label
+            && let Some(entry) = libarchive::unprotected_extraction_entry_arg(cn, code)
+        {
+            labels.push(DataLabel::Sink(Cap::FILE_IO));
+            sink_payload_args = Some(vec![entry]);
+        }
+    }
+
     // A JS/TS payload position the call does not pass carries no payload.
     // Without this trim, a zero-arg `res.json()` / `res.status(code).json()`
     // is checked against the SSA lowering's fallback argument group, which
@@ -5534,6 +6496,22 @@ pub(super) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // A Java builder filled only with literals and characters compared
+    // unequal to every HTML metacharacter (a project's own `escape(text)`
+    // loop) holds no input-controlled markup: its `toString()` clears
+    // `HTML_ESCAPE`, the same as a library encoder.  Other caps stay.
+    if lang == "java"
+        && text.ends_with("toString")
+        && let Some(cn) = call_ast
+        && !labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sanitizer(c) if c.contains(Cap::HTML_ESCAPE)))
+        && java_escaper::to_string_is_html_encoded(cn, code)
+    {
+        labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
+    }
+
     // Python call shapes the flat sink labels cannot tell apart from the
     // dangerous ones: `make_response(render_template(..))`, a JSON
     // `HttpResponse`, `yaml.load(f, Loader=yaml.SafeLoader)`.
@@ -5574,6 +6552,7 @@ pub(super) fn push_node<'a>(
         }
     }
 
+    #[cfg(feature = "dynamic")]
     // Ruby `system(prog, arg, ...)` / `exec(prog, arg, ...)` with two or more
     // command words and a fixed non-shell program is the argv form: Ruby
     // execs the program directly and never starts a shell, so metacharacters
@@ -5590,6 +6569,28 @@ pub(super) fn push_node<'a>(
             .iter()
             .any(|l| matches!(l, DataLabel::Sanitizer(c) if c.contains(Cap::SHELL_ESCAPE)))
         && call_ast.is_some_and(|cn| crate::labels::ruby::kernel_exec_is_argv_form(cn, code))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::SHELL_ESCAPE));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // Ruby `system(prog, arg, ...)` / `exec(prog, arg, ...)` with two or more
+    // command words and a fixed non-shell program is the argv form: Ruby
+    // execs the program directly and never starts a shell, so metacharacters
+    // in any word are inert.  The single-string form goes through `/bin/sh`,
+    // and a dynamic or shell/interpreter program still runs tainted text as
+    // code (see `kernel_exec_is_argv_form`).  `spawn`, `IO.popen`, `Open3.*`
+    // and the rest follow the same rules plus the array command form (see
+    // `spawn_call_is_argv_form`).  The same-node `Sanitizer` follows the
+    // AR-query precedent above.
+    if (lang == "ruby" || lang == "rb")
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && !labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sanitizer(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && call_ast.is_some_and(|cn| crate::labels::ruby::spawn_call_is_argv_form(&text, cn, code))
     {
         labels.push(DataLabel::Sanitizer(Cap::SHELL_ESCAPE));
     }
@@ -5883,6 +6884,7 @@ pub(super) fn push_node<'a>(
         None
     };
 
+    #[cfg(feature = "dynamic")]
     // Extract condition metadata for If nodes.  Python `elif_clause` and PHP
     // `else_if_clause` are lowered as guard nodes by `build_alternative_chain`
     // (the flat-sibling elif-chain handler) and carry their own `condition`
@@ -5898,6 +6900,38 @@ pub(super) fn push_node<'a>(
         } else {
             (None, Vec::new(), false, None, None)
         };
+
+    #[cfg(not(feature = "dynamic"))]
+    // Extract condition metadata for If nodes.  Python `elif_clause` and PHP
+    // `else_if_clause` are lowered as guard nodes by `build_alternative_chain`
+    // (the flat-sibling elif-chain handler) and carry their own `condition`
+    // field, so they must also receive condition-metadata extraction even
+    // though their grammar kind maps to `Kind::Block`.  These two node kinds
+    // only ever reach `push_node` from that handler, so widening the guard
+    // here cannot affect ordinary block lowering.
+    let (
+        condition_text,
+        condition_vars,
+        condition_negated,
+        cond_arith,
+        null_check,
+        condition_tested_vars,
+    ) = if matches!(lookup_node(lang, ast), Kind::If)
+        || matches!(ast.fkind(), "elif_clause" | "else_if_clause")
+    {
+        extract_condition_raw(ast, lang, code)
+    } else {
+        (None, Vec::new(), false, None, None, None)
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ptr_equality = if condition_text.is_some() && ast.fkind() != "unless" {
+        find_condition_subtree(ast, lang)
+            .and_then(|cond| extract_ptr_equality(cond, lang, code))
+            .map(Box::new)
+    } else {
+        None
+    };
 
     // Detect parameterized SQL queries: arg 0 is a string literal with
     // placeholder patterns ($1, ?, %s, :name) and >= 2 args present.
@@ -5956,12 +6990,27 @@ pub(super) fn push_node<'a>(
         None
     };
 
+    #[cfg(feature = "dynamic")]
     // Extract per-argument identifiers for Call nodes.
     // Also extract for gated-sink nodes so payload-arg filtering works.
     // A C / C++ branch or loop header whose condition calls something
     // (`if (!realpath(a, b))`, `while ((n = read(fd, buf, len)) > 0)`) needs
     // the per-argument groups too, so output-argument positions resolve.
     let c_header_call = header.is_some() && callee.is_some() && matches!(lang, "c" | "cpp");
+
+    #[cfg(not(feature = "dynamic"))]
+    // Extract per-argument identifiers for Call nodes.
+    // Also extract for gated-sink nodes so payload-arg filtering works.
+    // A C / C++ branch or loop header whose condition calls something
+    // (`if (!realpath(a, b))`, `while ((n = read(fd, buf, len)) > 0)`) needs
+    // the per-argument groups too, so output-argument positions resolve.  So
+    // does one operand of a short-circuit condition, which
+    // `push_condition_node` lowers as an `If` node over the operand alone
+    // (`while (!stop && archive_read_next_header(a, &entry) == ARCHIVE_OK)`).
+    let c_header_call = (header.is_some() || kind == StmtKind::If)
+        && callee.is_some()
+        && matches!(lang, "c" | "cpp");
+
     let arg_uses = if php_test_in_output {
         // The `isset` call is not the callee, so its arguments are not the
         // echo's arguments.
@@ -5996,9 +7045,44 @@ pub(super) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    #[cfg(not(feature = "dynamic"))]
+    let arg_const_names = if lang == "php" {
+        call_ast
+            .map(|cn| extract_php_arg_const_names(cn, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
+    #[cfg(not(feature = "dynamic"))]
+    let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
+        call_ast
+            .map(|c| literals::extract_c_arg_shapes(c, code))
+            .unwrap_or_default()
+    } else {
+        (0, Vec::new())
+    };
+
     let arg_raw_string_mask = if lang == "go" {
         call_ast.map(extract_arg_raw_string_mask).unwrap_or(0)
+    } else {
+        0
+    };
+    #[cfg(not(feature = "dynamic"))]
+    let php_filter_args = if lang == "php" {
+        call_ast
+            .map(|cn| php_filter_arg_codes(cn, code))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    let arg_zero_literal_mask = if matches!(lang, "c" | "cpp") {
+        call_ast
+            .map(|cn| literals::extract_arg_zero_literal_mask(cn, code))
+            .unwrap_or(0)
     } else {
         0
     };
@@ -6193,6 +7277,7 @@ pub(super) fn push_node<'a>(
     // Python `with` and Java try-with-resources.
     let is_raii_managed = is_raii_factory(lang, &text);
 
+    #[cfg(feature = "dynamic")]
     // Ruby block form auto-close: `File.open(path) { |f| f.read }` ,
     // the block parameter receives the resource and Ruby guarantees close
     // at block exit.  If assigned (`f = File.open(p) { ... }`), the
@@ -6203,6 +7288,36 @@ pub(super) fn push_node<'a>(
             cn.children(&mut c)
                 .any(|ch| ch.fkind() == "do_block" || ch.fkind() == "block")
         });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Ruby block form auto-close: `File.open(path) { |f| f.read }` ,
+    // the block parameter receives the resource and Ruby guarantees close
+    // at block exit.  If assigned (`f = File.open(p) { ... }`), the
+    // variable holds the block's return value, not an open resource.
+    // The same holds when the block-form call sits inside another call's
+    // arguments (`assert_equal t, file.open { |f| type_of(f) }`) and supplied
+    // the callee: that inner call is the one that carries the block.
+    let is_ruby_block_managed = lang == "ruby" && {
+        let has_block = |cn: Node| {
+            let mut c = cn.walk();
+            cn.children(&mut c)
+                .any(|ch| ch.fkind() == "do_block" || ch.fkind() == "block")
+        };
+        call_ast.is_some_and(has_block)
+            || inner_callee_span.is_some_and(|(s, e)| {
+                ast.descendant_for_byte_range(s, e).is_some_and(|mut n| {
+                    while (n.start_byte(), n.end_byte()) != (s, e) {
+                        match n.parent() {
+                            Some(p) => n = p,
+                            None => return false,
+                        }
+                    }
+                    n.fkind() == "call"
+                        && has_block(n)
+                        && !ruby_other_call_outside(scope.unwrap_or(ast), n)
+                })
+            })
+    };
 
     // The URL-bearing argument is the sink's lowest payload position
     // (`http.NewRequest(method, url, body)` pins arg 1), else the first.
@@ -6290,6 +7405,7 @@ pub(super) fn push_node<'a>(
     let produces_null_proto = matches!(lang, "javascript" | "typescript")
         && call_ast.is_some_and(|cn| is_object_create_null_call(cn, code));
 
+    #[cfg(feature = "dynamic")]
     // Java receivers typed only by a declaration (injected fields, formals,
     // locals bound to an untyped call).  Skipped when the node already has a
     // sink: type-qualified resolution only runs on calls with none.  The one
@@ -6300,6 +7416,28 @@ pub(super) fn push_node<'a>(
         "java" if labels.iter().all(html_escape_only_sink_or_non_sink) => {
             call_ast.and_then(|cn| java_call_receiver_decl_type(cn, code))
         }
+        "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
+            call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
+        }
+        _ => None,
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    // Java receivers typed only by a declaration (injected fields, formals,
+    // locals bound to an untyped call).  Skipped when the node already has a
+    // sink: type-qualified resolution only runs on calls with none.  The one
+    // Java exception is a node whose sinks are all response-write sinks
+    // (`println` / `write`): the declared type lets the taint engine drop the
+    // cap when the receiver is plainly not an HTTP response (a `PrintStream`).
+    let mut receiver_decl_class = None;
+
+    #[cfg(not(feature = "dynamic"))]
+    let receiver_decl_type = match lang {
+        "java" if labels.iter().all(html_escape_only_sink_or_non_sink) => call_ast.and_then(|cn| {
+            let ty = java_receiver_declared_type(cn, code)?;
+            receiver_decl_class = java_dispatch_class_name(&ty);
+            java_receiver_kind_from_declared(cn, &ty, code)
+        }),
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
@@ -6339,6 +7477,7 @@ pub(super) fn push_node<'a>(
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
     }
+    #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
         call: CallMeta {
@@ -6450,6 +7589,127 @@ pub(super) fn push_node<'a>(
         map_stores,
     });
 
+    #[cfg(not(feature = "dynamic"))]
+    let idx = g.add_node(NodeInfo {
+        kind,
+        call: CallMeta {
+            callee,
+            callee_text: None,
+            outer_callee,
+            callee_span,
+            call_ordinal,
+            arg_uses,
+            receiver,
+            sink_payload_args,
+            sink_reaching_uses,
+            kwargs,
+            kw_arg_positions,
+            arg_string_literals,
+            arg_string_prefixes,
+            arg_const_names,
+            arg_bare_names,
+            arg_raw_string_mask,
+            php_filter_args,
+            arg_projection_mask,
+            out_param_names,
+            arg_zero_literal_mask,
+            destination_uses,
+            gate_filters,
+            is_constructor,
+            callee_nesting,
+            ctor_owned_args,
+            produces_null_proto,
+            hoisted_sink,
+            nested_calls,
+            receiver_decl_type,
+            receiver_decl_class,
+        },
+        taint: TaintMeta {
+            labels,
+            const_text,
+            const_collection,
+            defines,
+            uses,
+            extra_defines,
+            array_pattern_indices,
+            rhs_array_elements,
+            rhs_object_literal,
+        },
+        ast: AstMeta {
+            span,
+            enclosing_func: enclosing_func.map(|s| s.to_string()),
+        },
+        condition_text,
+        condition_vars,
+        condition_negated,
+        condition_tested_vars,
+        null_check,
+        ptr_equality,
+        cond_call,
+        returned_idents: return_escapes.idents,
+        returned_call_callees: return_escapes.call_callees,
+        implicit_return: false,
+        escaping_store: assignment_target_is_indirect(ast, lang),
+        rhs_shape: if matches!(lang, "c" | "cpp") {
+            rhs_shape_of(ast)
+        } else {
+            RhsShape::Whole
+        },
+        aliased_def: false,
+        cond_arith,
+        all_args_literal,
+        catch_param: false,
+        arg_callees,
+        cast_target_type,
+        bin_op,
+        bin_op_const,
+        rmw_assign: rmw.is_some(),
+        rmw_rhs_from_pred: false,
+        finally_return: false,
+        finally_tail: false,
+        finally_exc_entry: false,
+        managed_resource: is_raii_managed || is_ruby_block_managed || new_into_smart_pointer,
+        borrowed_resource: lang == "java"
+            && code
+                .get(span.0..span.1)
+                .is_some_and(|s| s.windows(13).any(|w| w == b"getConnection"))
+            && java_getconnection_receiver_is_borrowed(ast, code),
+        in_defer: false,
+        parameterized_query,
+        parameterized_query_interpolated,
+        string_prefix,
+        string_concat_tail,
+        string_prefix_ident,
+        root_unterminated: false,
+        is_eq_with_const: rmw.is_none() && detect_eq_with_const(ast, lang),
+        yields_number,
+        is_numeric_length_access: rmw.is_none() && detect_numeric_length_access(ast, lang, code),
+        member_field: if rmw.is_none() {
+            detect_member_field_assignment(ast, code)
+        } else {
+            None
+        },
+        rhs_is_function_literal: rhs_is_function_literal(ast, lang),
+        is_await_forward: lookup_node(lang, ast) == Kind::AwaitForward,
+        decl_type: extract_decl_type(ast, lang, code),
+        numeric_confined_uses,
+        format_macro_method_idents,
+        membership_lookup: if lang == "go" {
+            extract_go_membership_lookup(ast, code)
+        } else {
+            None
+        },
+        is_ternary_condition: false,
+        index_read_key: if rmw.is_none() {
+            plain_index_read_key(ast, code)
+        } else {
+            None
+        },
+        elem_reads,
+        elem_base_unstable: false,
+        map_stores,
+    });
+
     debug!(
         target: "cfg",
         "node {} ← {:?} txt=`{}` span={:?} labels={:?}",
@@ -6460,6 +7720,35 @@ pub(super) fn push_node<'a>(
         g[idx].taint.labels
     );
     idx
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Ruby: whether `stmt` holds a call other than `block_call`, the calls that
+/// enclose it, and the calls inside its block (`f(File.open(a) { .. }, g(b))`).
+/// Any such call may hand back a handle no block closes (`File.new(b)`,
+/// `Tempfile.new`, `open(b)`), so the statement is block-managed only when
+/// the block-form call is the one call it makes.
+fn ruby_other_call_outside(stmt: Node, block_call: Node) -> bool {
+    let (start, end) = (block_call.start_byte(), block_call.end_byte());
+    let block_body = {
+        let mut c = block_call.walk();
+        block_call
+            .children(&mut c)
+            .find(|ch| matches!(ch.fkind(), "do_block" | "block"))
+    };
+    let mut stack = vec![stmt];
+    while let Some(n) = stack.pop() {
+        if block_body.is_some_and(|b| b.id() == n.id()) {
+            continue;
+        }
+        let encloses = n.start_byte() <= start && end <= n.end_byte();
+        if n.fkind() == "call" && !encloses {
+            return true;
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    false
 }
 
 /// Simple leaf name of a Java type text: strip generic arguments
@@ -6821,6 +8110,159 @@ fn java_veto_non_reflective_lookup(
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+use crate::summary::field_flow::PhpFilterEffect;
+
+#[cfg(not(feature = "dynamic"))]
+/// PHP `filter_input($type, $name, $filter)` and `filter_var($v, $filter)`:
+/// the labels the call earns from its filter argument, or `None` when `call`
+/// is neither builtin or its filter is not a named `FILTER_*` constant (or is
+/// `FILTER_CALLBACK`, whose callback decides).  The
+/// call then keeps the flat label rule (`Sanitizer(all)` for both).  A
+/// wrapper that forwards its own filter argument gets a
+/// [`crate::summary::field_flow::ForwardedFilter`] summary instead, which
+/// each call site evaluates with the filter it names.
+///
+/// `filter_input` reads the request (`INPUT_GET`, `INPUT_POST`, ...), the
+/// same boundary as the superglobals.  It is a Source unless the filter
+/// reduces the value to a scalar; an HTML-encoding filter leaves every cap
+/// but `HTML_ESCAPE`.
+///
+/// `filter_var` clears only what its filter guarantees: everything for the
+/// scalar validators, `HTML_ESCAPE` for the HTML-safe sanitizers,
+/// `URL_ENCODE` for `FILTER_SANITIZE_ENCODED`, and nothing for the default
+/// filter or the e-mail / URL validators, which accept quotes.
+pub(super) fn php_filter_call_labels(call: Node, code: &[u8]) -> Option<SmallVec<[DataLabel; 2]>> {
+    if call.fkind() != "function_call_expression" {
+        return None;
+    }
+    let name = call
+        .child_by_field_name("function")
+        .and_then(|f| f.utf8_text(code).ok())?;
+    let name = name.trim_start_matches('\\');
+    let (is_input, filter_pos) = if name.eq_ignore_ascii_case("filter_input") {
+        (true, 2)
+    } else if name.eq_ignore_ascii_case("filter_var") {
+        (false, 1)
+    } else {
+        return None;
+    };
+    // `None`: the filter is an expression whose value the call site does
+    // not name.  An absent filter is `FILTER_DEFAULT`.
+    let effect = match php_call_argument(call, code, filter_pos, "filter") {
+        Err(()) => None,
+        Ok(None) => Some(PhpFilterEffect::Raw),
+        Ok(Some(arg)) => match arg.fkind() {
+            "name" | "qualified_name" => arg
+                .utf8_text(code)
+                .ok()
+                .and_then(|t| PhpFilterEffect::of_constant(t.rsplit('\\').next().unwrap_or(t))),
+            _ => None,
+        },
+    };
+    let mut out: SmallVec<[DataLabel; 2]> = SmallVec::new();
+    match (is_input, effect) {
+        (true, Some(PhpFilterEffect::Scalar)) => {}
+        (true, Some(PhpFilterEffect::HtmlEncoded)) => {
+            out.push(DataLabel::Source(Cap::all() & !Cap::HTML_ESCAPE));
+        }
+        (true, Some(PhpFilterEffect::UrlEncoded)) => {
+            out.push(DataLabel::Source(Cap::all() & !Cap::URL_ENCODE));
+        }
+        // A forwarded filter (`function filterInput($type, $name, $filter)`)
+        // keeps the flat label here: the wrapper's callers pass every kind
+        // of filter.  The wrapper's summary records the forwarding and each
+        // call site applies the filter it names.
+        (true, None) => return None,
+        (true, Some(PhpFilterEffect::Raw)) => out.push(DataLabel::Source(Cap::all())),
+        (false, Some(PhpFilterEffect::Scalar) | None) => {
+            out.push(DataLabel::Sanitizer(Cap::all()));
+        }
+        (false, Some(PhpFilterEffect::HtmlEncoded)) => {
+            out.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
+        }
+        (false, Some(PhpFilterEffect::UrlEncoded)) => {
+            out.push(DataLabel::Sanitizer(Cap::URL_ENCODE));
+        }
+        (false, Some(PhpFilterEffect::Raw)) => {}
+    }
+    Some(out)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Packed [`CallMeta::php_filter_args`] of a PHP call: the effect code of
+/// every positional argument that is a `FILTER_*` constant.
+fn php_filter_arg_codes(call: Node, code: &[u8]) -> u32 {
+    use crate::summary::field_flow::{PHP_FILTER_ARG_SLOTS, PHP_FILTER_CALLBACK_CODE};
+    let mut packed = 0u32;
+    for pos in 0..PHP_FILTER_ARG_SLOTS {
+        let arg = match php_call_argument(call, code, pos, "") {
+            Ok(Some(arg)) => arg,
+            Ok(None) | Err(()) => break,
+        };
+        if !matches!(arg.fkind(), "name" | "qualified_name") {
+            continue;
+        }
+        let Ok(text) = arg.utf8_text(code) else {
+            continue;
+        };
+        let constant = text.rsplit('\\').next().unwrap_or(text);
+        if !constant.starts_with("FILTER_") {
+            continue;
+        }
+        let effect_code = PhpFilterEffect::of_constant(constant)
+            .map_or(PHP_FILTER_CALLBACK_CODE, PhpFilterEffect::code);
+        packed |= effect_code << (pos * 4);
+    }
+    packed
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The value expression of a PHP call's argument at `pos`, or of the named
+/// argument `name:` (PHP 8).  `Ok(None)` when the call has no such argument,
+/// `Err(())` when an unpacked `...$args` hides the positions.
+fn php_call_argument<'a>(
+    call: Node<'a>,
+    code: &[u8],
+    pos: usize,
+    name: &str,
+) -> Result<Option<Node<'a>>, ()> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Ok(None);
+    };
+    let mut cursor = args.walk();
+    let mut positional = 0usize;
+    for arg in args.named_children(&mut cursor) {
+        match arg.fkind() {
+            "argument" => {}
+            "variadic_unpacking" => return Err(()),
+            _ => continue,
+        }
+        let Some(value) = (arg.named_child_count() as u32)
+            .checked_sub(1)
+            .and_then(|i| arg.named_child(i))
+        else {
+            continue;
+        };
+        if value.fkind() == "variadic_unpacking" {
+            return Err(());
+        }
+        if let Some(label) = arg.child_by_field_name("name")
+            && label.id() != value.id()
+        {
+            if label.utf8_text(code).is_ok_and(|t| t == name) {
+                return Ok(Some(value));
+            }
+            continue;
+        }
+        if positional == pos {
+            return Ok(Some(value));
+        }
+        positional += 1;
+    }
+    Ok(None)
+}
+
 /// Whether the Java call `call` is a stream accessor whose `Source` label
 /// does not apply.
 ///
@@ -6937,7 +8379,37 @@ fn java_call_receiver_decl_type(
     code: &[u8],
 ) -> Option<crate::ssa::type_facts::TypeKind> {
     let ty = java_receiver_declared_type(call, code)?;
+    #[cfg(feature = "dynamic")]
     if let Some(kind) = java_declared_receiver_kind(&ty) {
+        return Some(kind);
+    }
+
+    #[cfg(feature = "dynamic")]
+    {
+        // A wrapping stream (`PrintStream`, `PrintWriter`, ...) can sit on the
+        // servlet response, so its declared type alone says nothing.  When the
+        // variable is bound once to a constructor chain that bottoms out in a
+        // file or memory stream (`new PrintStream(new FileOutputStream(f))`), it
+        // is a file writer.
+        (java_is_wrapping_stream_type(&ty) && java_receiver_wraps_file_stream(call, code))
+            .then_some(crate::ssa::type_facts::TypeKind::FileHandle)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        java_receiver_kind_from_declared(call, &ty, code)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// [`java_call_receiver_decl_type`] for a declared type text already looked
+/// up for `call`.
+fn java_receiver_kind_from_declared(
+    call: Node,
+    ty: &str,
+    code: &[u8],
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    if let Some(kind) = java_declared_receiver_kind(ty) {
         return Some(kind);
     }
     // A wrapping stream (`PrintStream`, `PrintWriter`, ...) can sit on the
@@ -6945,8 +8417,27 @@ fn java_call_receiver_decl_type(
     // variable is bound once to a constructor chain that bottoms out in a
     // file or memory stream (`new PrintStream(new FileOutputStream(f))`), it
     // is a file writer.
-    (java_is_wrapping_stream_type(&ty) && java_receiver_wraps_file_stream(call, code))
+    (java_is_wrapping_stream_type(ty) && java_receiver_wraps_file_stream(call, code))
         .then_some(crate::ssa::type_facts::TypeKind::FileHandle)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Simple class name a declared Java receiver type dispatches on, or `None`
+/// for `var` and for a type variable (`T`, `K2`), which name no class.
+fn java_dispatch_class_name(ty: &str) -> Option<String> {
+    let leaf = java_type_leaf(ty);
+    let type_variable = leaf.len() <= 2
+        && leaf
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    if leaf.is_empty()
+        || leaf == "var"
+        || type_variable
+        || !leaf.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some(leaf.to_string())
 }
 
 /// Java stream and writer types that wrap another stream or writer.
@@ -9531,6 +11022,58 @@ fn js_rebound_chain_sink_call<'a>(
         .then_some(inner)
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Caps a Ruby sanitizer call strips from every request source inside `n`
+/// (`File.basename(params[:p])` strips `FILE_IO`, `params[:id].to_i` strips
+/// all).  Sibling sources combine by intersection, so a source outside the
+/// sanitizer (`File.join(params[:d], File.basename(params[:f]))`) keeps its
+/// caps.  `None` when `n` holds no source.
+fn ruby_sanitized_source_caps(
+    n: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<Cap> {
+    match n.fkind() {
+        "identifier" | "constant" | "element_reference" => {
+            if let Some(DataLabel::Source(_)) = first_member_label(n, "ruby", code, extra) {
+                return Some(Cap::empty());
+            }
+        }
+        // A block passed to the call is a body of its own.
+        "block" | "do_block" => return None,
+        _ => {}
+    }
+    let mut cursor = n.walk();
+    let inner = n
+        .named_children(&mut cursor)
+        .filter_map(|c| ruby_sanitized_source_caps(c, code, extra))
+        .reduce(|a, b| a & b)?;
+    if n.fkind() != "call" {
+        return Some(inner);
+    }
+    let Some(method) = n
+        .child_by_field_name("method")
+        .and_then(|m| text_of(m, code))
+    else {
+        return Some(inner);
+    };
+    let callee = match n
+        .child_by_field_name("receiver")
+        .and_then(|r| text_of(r, code))
+    {
+        Some(r) => format!("{r}.{method}"),
+        None => method,
+    };
+    let stripped =
+        classify_all("ruby", &callee, extra)
+            .iter()
+            .fold(Cap::empty(), |acc, l| match l {
+                DataLabel::Sanitizer(c) => acc | *c,
+                _ => acc,
+            });
+    Some(inner | stripped)
+}
+
 /// Step 1 (`pre_emit_arg_source_nodes`): scan the AST, create Source nodes,
 /// wire them to `preds`, and return (effective_preds, synth_bindings,
 /// uses_only_synth_names).
@@ -9659,6 +11202,22 @@ fn pre_emit_arg_source_nodes(
 
     for (pos, child) in children.iter().enumerate() {
         let src_label = first_member_label(*child, lang, code, extra);
+        #[cfg(not(feature = "dynamic"))]
+        // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
+        // source reaches the argument through a sanitizer call, which no
+        // node of its own models, so its caps come off the synthetic source.
+        let src_label = match src_label {
+            Some(DataLabel::Source(caps)) if lang == "ruby" => {
+                let cleared = ruby_sanitized_source_caps(*child, code, extra).unwrap_or_default();
+                let left = caps & !cleared;
+                if left.is_empty() {
+                    continue;
+                }
+                Some(DataLabel::Source(left))
+            }
+            other => other,
+        };
+
         if let Some(DataLabel::Source(caps)) = src_label {
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
@@ -10079,7 +11638,7 @@ pub(super) fn build_alternative_chain<'a>(
 /// path.  `back_sources` are the body/continue exits that would otherwise
 /// back-edge straight to the loop header.  When an `update_subtree` exists it
 /// is lowered from those sources and its exits are returned, so callers
-/// back-edge the update's exits to the header instead — making increment-clause
+/// back-edge the update's exits to the header instead - making increment-clause
 /// side effects (assignments, sanitizer calls) visible to taint analysis.
 /// Without an update clause the input sources are returned unchanged, so the
 /// CFG is bit-identical to the pre-fix behaviour.
@@ -10919,6 +12478,18 @@ fn mark_aliased_defines(g: &mut Cfg, func: Node, lang: &str, code: &[u8]) {
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// The call a JS/TS `await` expression waits on, looking through nested
+/// `await` and parentheses (`await (await f(x))`).  `None` when the awaited
+/// expression is not a call.
+fn awaited_call<'a>(ast: Node<'a>, lang: &str) -> Option<Node<'a>> {
+    let mut cur = ast;
+    while lookup_node(lang, cur) == Kind::AwaitForward {
+        cur = unwrap_parens(cur.named_child(0)?);
+    }
+    matches!(lookup_node(lang, cur), Kind::CallFn | Kind::CallMethod).then_some(cur)
+}
+
 /// Mark the CFG node built from the tail statement of a Ruby method body, or
 /// from the expression body of an arrow function / lambda / closure, as the
 /// function's implicit return value.  Only a plain value expression
@@ -10951,6 +12522,7 @@ fn mark_implicit_return(g: &mut Cfg, stmt: Node, exits: &[NodeIndex], lang: &str
     }
 }
 
+#[cfg(feature = "dynamic")]
 //    The recursive *work‑horse* that converts an AST node into a CFG slice.
 //    Returns the set of *exit* nodes that need to be wired further.
 #[allow(clippy::too_many_arguments)]
@@ -11324,7 +12896,7 @@ pub(super) fn build_sub<'a>(
         Kind::While | Kind::For => {
             // C-style `for (init; cond; incr) body` loops (C/C++, JS/TS, Go
             // three-clause, PHP) attach `initializer`/`update` (or `increment`)
-            // subtrees that the previous loop lowering ignored entirely — so a
+            // subtrees that the previous loop lowering ignored entirely - so a
             // taint source bound in the init (`for (cmd = getenv("X"); …)`) or a
             // side effect in the increment had no CFG node at all and was
             // invisible to taint analysis.  Tree-sitter exposes these either as
@@ -11414,7 +12986,7 @@ pub(super) fn build_sub<'a>(
             // recovery (or a fuzz mutation that truncates a `for`/`while`
             // header before the block) can leave a loop node with no body
             // child at all.  Match the InfiniteLoop arm above and degrade
-            // gracefully instead of panicking — header alone is a valid CFG
+            // gracefully instead of panicking - header alone is a valid CFG
             // skeleton for the malformed input.
             let body = match ast.child_by_field_name("body").or_else(|| {
                 let mut c = ast.walk();
@@ -11680,7 +13252,7 @@ pub(super) fn build_sub<'a>(
                     effective_preds = vec![synth];
                 }
                 // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
-                // (Phase 06) — fires when the JSX has no descendant call so
+                // (Phase 06) - fires when the JSX has no descendant call so
                 // the wrapping Return arm reaches this branch.
                 effective_preds = try_lower_jsx_dangerous_html(
                     ast,
@@ -12821,7 +14393,7 @@ pub(super) fn build_sub<'a>(
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
             // (Phase 06): handles arrow-bodied components like
             // `() => <div .../>` that reach this arm without a wrapping
-            // return / call statement.  Strictly additive — when no JSX
+            // return / call statement.  Strictly additive - when no JSX
             // attribute matches the helper returns `preds` unchanged.
             let preds_v = try_lower_jsx_dangerous_html(
                 ast,
@@ -12847,6 +14419,2414 @@ pub(super) fn build_sub<'a>(
             vec![n]
         }
     }
+}
+#[cfg(not(feature = "dynamic"))]
+//    The recursive *work‑horse* that converts an AST node into a CFG slice.
+//    Returns the set of *exit* nodes that need to be wired further.
+//    Each large arm of the dispatch below lives in its own `build_*_arm`
+//    function.  build_sub recurses once per nesting level of the source
+//    (`if` inside a block inside an `if` ...), and an unoptimised build gives
+//    a function one stack slot per local of every arm, so keeping the arms
+//    out of this frame keeps deep nesting within the worker stack.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_sub<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex], // predecessor frontier
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // C / C++ `#if` / `#ifdef` / `#elif` / `#else` groups wrap statements,
+    // declarations and whole function definitions.  Lower them as a branch
+    // with a merge so their contents are analysed instead of collapsing into
+    // one opaque node.
+    if matches!(lang, "c" | "cpp")
+        && matches!(
+            ast.fkind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+        )
+    {
+        return build_preproc_group(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+    }
+    match lookup_node(lang, ast) {
+        //  IF‑/ELSE: two branches that re‑merge afterwards
+        Kind::If => build_if_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        Kind::InfiniteLoop => build_infinite_loop_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        //  WHILE / FOR: classic loop with a back edge.
+        Kind::While | Kind::For => build_while_for_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        //  Control-flow sinks (return / break / continue).
+        Kind::Return => build_return_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+        Kind::Throw => build_throw_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+        Kind::Try => build_try(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+        Kind::Break => {
+            let brk = push_node(
+                g,
+                StmtKind::Break,
+                ast,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            connect_all(g, preds, brk, EdgeKind::Seq);
+            break_targets.push(brk);
+            Vec::new()
+        }
+        Kind::Continue => {
+            let cont = push_node(
+                g,
+                StmtKind::Continue,
+                ast,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            connect_all(g, preds, cont, EdgeKind::Seq);
+            continue_targets.push(cont);
+            Vec::new()
+        }
+
+        Kind::Switch => build_switch(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        //  BLOCK: statements execute sequentially
+        Kind::SourceFile | Kind::Block => build_block_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        // Function item – create a header and dive into its body
+        Kind::Function => build_function_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            analysis_rules,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        // Statements that **may** contain a call ---------------------------------
+        // A JS/TS `await` reaches here on its own only as the expression body
+        // of an arrow function (`async (s) => await s.delete(x)`); statement
+        // forms are wrapped in an `expression_statement`.  Lower the awaited
+        // call itself so it becomes a Call node with its own callee.
+        Kind::AwaitForward
+            if matches!(lang, "javascript" | "typescript" | "tsx")
+                && awaited_call(ast, lang).is_some() =>
+        {
+            let inner = awaited_call(ast, lang).unwrap_or(ast);
+            build_sub(
+                inner,
+                preds,
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            )
+        }
+
+        Kind::CallWrapper => build_call_wrapper_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        // Direct call nodes (Ruby `call`, Python `call`, etc. when they appear
+        // as direct children of a block rather than wrapped in expression_statement)
+        Kind::CallFn | Kind::CallMethod | Kind::CallMacro => build_call_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        ),
+
+        // Assignment that may contain a call (Python `x = os.getenv(...)`, Ruby `x = gets()`)
+        Kind::Assignment => build_assignment_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        ),
+
+        // Trivia we drop completely ---------------------------------------------
+        Kind::Trivia => preds.to_vec(),
+
+        // React JSX attribute (`name={value}`).  The CFG builder synthesises
+        // a sink Call node when the attribute is `dangerouslySetInnerHTML`
+        // with a `{__html: x}` shape; otherwise no node is added (JSX
+        // attributes carry no execution semantics on their own).
+        Kind::JsxAttr => try_lower_jsx_dangerous_html(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        ),
+
+        //  Every other node = simple sequential statement
+        _ => build_seq_arm(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        ),
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// An `if` / `else`: two branches that merge afterwards. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_if_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // Some grammars (Go `if init; cond {}`, sibling C-style forms)
+    // attach an init / "initializer" subtree that runs before the
+    // condition.  Tree-sitter exposes it under the `initializer`
+    // field.  Without lowering it, side-effecting calls in the
+    // init (e.g. Owncast CVE-2024-31450's
+    // `if err := json.NewDecoder(r.Body).Decode(emoji); err != nil`)
+    // disappear from the CFG and downstream taint never sees the
+    // call.  Languages that don't expose `initializer` here return
+    // None and the post-init `preds` is bit-identical to the
+    // pre-fix behaviour.  The init's exits become the predecessors
+    // for the condition so its side effects are visible to both
+    // branches.
+    let init_exits_owned = ast.child_by_field_name("initializer").map(|init| {
+        build_sub(
+            init,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        )
+    });
+    let preds: &[NodeIndex] = match &init_exits_owned {
+        Some(exits) => exits.as_slice(),
+        None => preds,
+    };
+    // Check if condition contains a boolean operator for short-circuit decomposition.
+    let cond_subtree = find_condition_subtree(ast, lang);
+
+    let has_short_circuit = cond_subtree
+        .map(|c| is_boolean_operator(unwrap_condition(c)).is_some())
+        .unwrap_or(false);
+
+    // Check for negation wrapping the entire condition (e.g. `!(a && b)`)
+    //, if present, skip short-circuit decomposition (De Morgan out of scope).
+    let has_short_circuit = has_short_circuit
+        && cond_subtree.map_or(false, |c| {
+            let unwrapped = unwrap_condition(c);
+            !matches!(
+                unwrapped.fkind(),
+                "unary_expression"
+                    | "not_operator"
+                    | "prefix_unary_expression"
+                    | "unary_not"
+                    | "unary_op_expression"
+            )
+        });
+
+    let is_unless = ast.fkind() == "unless";
+
+    // Determine true/false exit sets for wiring branches.
+    let (true_exits, false_exits) = if has_short_circuit {
+        let cond_ast = cond_subtree.unwrap();
+        build_condition_chain(
+            cond_ast,
+            preds,
+            EdgeKind::Seq,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        )
+    } else {
+        // Single-node path (original behavior)
+        let cond = push_node(
+            g,
+            StmtKind::If,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, preds, cond, EdgeKind::Seq);
+        (vec![cond], vec![cond])
+    };
+
+    // For `unless`, swap: body runs when condition is false.
+    let (then_preds, else_preds) = if is_unless {
+        (&false_exits, &true_exits)
+    } else {
+        (&true_exits, &false_exits)
+    };
+    let (then_edge, else_edge) = if is_unless {
+        (EdgeKind::False, EdgeKind::True)
+    } else {
+        (EdgeKind::True, EdgeKind::False)
+    };
+
+    // Locate then & else blocks using field-based lookup first,
+    // then positional fallback (Rust uses positional blocks).
+    //
+    // `alternatives` collects *every* `alternative` field, not just the
+    // first.  In tree-sitter-python and tree-sitter-php an
+    // `if/elif/.../else` (Python) or `if/elseif/.../else` (PHP) chain
+    // produces several FLAT sibling `alternative` fields on one
+    // `if_statement` (a list of `elif_clause`/`else_if_clause` nodes
+    // optionally trailed by an `else_clause`).  JS/TS/Rust/Go/Java/C
+    // nest their `else if`, so they expose at most one `alternative`
+    // (the nested if) and the list has length ≤ 1.
+    let (then_block, else_block, alternatives) = {
+        let field_then = ast
+            .child_by_field_name("consequence")
+            .or_else(|| ast.child_by_field_name("body"));
+        let mut alt_cursor = ast.walk();
+        let alternatives: Vec<Node> = ast
+            .children_by_field_name("alternative", &mut alt_cursor)
+            .collect();
+        let field_else = alternatives.first().copied();
+
+        if field_then.is_some() || field_else.is_some() {
+            (field_then, field_else, alternatives)
+        } else {
+            // Fallback: positional block children (Rust `if_expression`)
+            let mut cursor = ast.walk();
+            let blocks: Vec<_> = ast
+                .children(&mut cursor)
+                .filter(|n| lookup_node(lang, n) == Kind::Block)
+                .collect();
+            (blocks.first().copied(), blocks.get(1).copied(), Vec::new())
+        }
+    };
+
+    // A flat elif/elseif chain has 2+ `alternative` siblings, or a
+    // single `alternative` that is itself an elif/else-if clause (the
+    // `if a: .. elif b: ..` form with no trailing `else`, where the lone
+    // alternative is an `elif_clause` rather than a nested if).  In both
+    // cases the default single-`else_block` lowering below would either
+    // drop later siblings entirely or fail to treat the elif condition
+    // as a branch guard, so route through the dedicated chain builder.
+    let is_flat_elif_chain = alternatives.len() > 1
+        || alternatives
+            .first()
+            .is_some_and(|a| matches!(a.fkind(), "elif_clause" | "else_if_clause"));
+
+    // THEN branch
+    let then_first_node = NodeIndex::new(g.node_count());
+    let then_exits = if let Some(b) = then_block {
+        let exits = build_sub(
+            b,
+            then_preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        // Add True/False edge from condition exit(s) to first node of then-branch.
+        if then_first_node.index() < g.node_count() {
+            connect_all(g, then_preds, then_first_node, then_edge);
+        } else if let Some(&first) = exits.first() {
+            connect_all(g, then_preds, first, then_edge);
+        }
+        exits
+    } else {
+        then_preds.to_vec()
+    };
+
+    // ELSE branch
+    let else_first_node = NodeIndex::new(g.node_count());
+    let else_exits = if is_flat_elif_chain {
+        // Flat elif/elseif chain: lower every alternative sibling as a
+        // proper nested else-if so 2nd+ elif and trailing else clauses
+        // are no longer dropped from the CFG.
+        build_alternative_chain(
+            &alternatives,
+            else_preds,
+            else_edge,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        )
+    } else if let Some(b) = else_block {
+        let exits = build_sub(
+            b,
+            else_preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        if else_first_node.index() < g.node_count() {
+            connect_all(g, else_preds, else_first_node, else_edge);
+        } else if let Some(&first) = exits.first() {
+            connect_all(g, else_preds, first, else_edge);
+        }
+        exits
+    } else {
+        // No explicit else → create a synthetic pass-through node
+        // for the false path.
+        let pass = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            ast: AstMeta {
+                span: (ast.end_byte(), ast.end_byte()),
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            ..Default::default()
+        });
+        connect_all(g, else_preds, pass, else_edge);
+        vec![pass]
+    };
+
+    // Frontier = union of both branches
+    then_exits.into_iter().chain(else_exits).collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A loop with no condition (`loop {}`, `for {}`). One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_infinite_loop_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // Synthetic header node
+    let header = push_node(
+        g,
+        StmtKind::Loop,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        0,
+        analysis_rules,
+    );
+    connect_all(g, preds, header, EdgeKind::Seq);
+
+    // Fresh break/continue targets scoped to this loop
+    let mut loop_breaks = Vec::new();
+    let mut loop_continues = Vec::new();
+
+    // The body is the single `block` child
+    let body = match ast.child_by_field_name("body") {
+        Some(b) => b,
+        None => {
+            warn!(
+                "loop without body (error recovery?): kind={} byte={}",
+                ast.fkind(),
+                ast.start_byte()
+            );
+            return vec![header];
+        }
+    };
+    let body_exits = build_sub(
+        body,
+        &[header],
+        g,
+        lang,
+        code,
+        summaries,
+        file_path,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+        &mut loop_breaks,
+        &mut loop_continues,
+        throw_targets,
+        bodies,
+        next_body_id,
+        current_body_id,
+    );
+
+    // Back-edge from every linear exit to header
+    for &e in &body_exits {
+        connect_all(g, &[e], header, EdgeKind::Back);
+    }
+    // Wire continue targets as back edges to header
+    for &c in &loop_continues {
+        connect_all(g, &[c], header, EdgeKind::Back);
+    }
+    // Break targets become exits of the loop
+    if loop_breaks.is_empty() {
+        // No break → infinite loop; header is the only exit for
+        // downstream code (fallthrough semantics)
+        vec![header]
+    } else {
+        loop_breaks
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A `while` or `for` loop. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_while_for_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // C-style `for (init; cond; incr) body` loops (C/C++, JS/TS, Go
+    // three-clause, PHP) attach `initializer`/`update` (or `increment`)
+    // subtrees that the previous loop lowering ignored entirely - so a
+    // taint source bound in the init (`for (cmd = getenv("X"); …)`) or a
+    // side effect in the increment had no CFG node at all and was
+    // invisible to taint analysis.  Tree-sitter exposes these either as
+    // direct fields on the loop node (C/C++/JS/TS/PHP) or nested under a
+    // `for_clause` child (Go's three-clause form).  The init runs once
+    // before the header; its exits become the header's predecessors so
+    // its defs flow into both the condition and the body.
+    let clause_owner = ast
+        .child_by_field_name("body")
+        .is_none()
+        .then(|| {
+            let mut c = ast.walk();
+            ast.children(&mut c).find(|n| n.fkind() == "for_clause")
+        })
+        .flatten();
+    let init_subtree = ast
+        .child_by_field_name("initializer")
+        .or_else(|| ast.child_by_field_name("initialize"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
+    let update_subtree = ast
+        .child_by_field_name("update")
+        .or_else(|| ast.child_by_field_name("increment"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+
+    // Lower the initializer (if any) from `preds`; its exits become the
+    // header's predecessors.  Empty / absent inits leave `preds`
+    // bit-identical to the pre-fix behaviour.
+    let init_exits_owned = init_subtree.map(|init| {
+        build_sub(
+            init,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        )
+    });
+    let mut header_preds: &[NodeIndex] = match &init_exits_owned {
+        Some(exits) if !exits.is_empty() => exits.as_slice(),
+        _ => preds,
+    };
+
+    // JS/TS `for (const f of await this.list())`: the iterable call
+    // runs once, before the first iteration.  Lower it as
+    // `tmp = this.list(); for (const f of tmp)` so the call gets its
+    // labels, sink checks and callee summary, which a loop header
+    // never applies.
+    let iter_call = (matches!(lang, "javascript" | "typescript" | "tsx")
+        && ast.fkind() == "for_in_statement")
+        .then(|| ast.child_by_field_name("right"))
+        .flatten()
+        .and_then(|right| awaited_call(unwrap_parens(right), lang));
+    let iter_call_exit;
+    let mut iter_temp = None;
+    if let Some(call) = iter_call {
+        let (n, _) = emit_call_node(
+            call,
+            header_preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        let temp = format!("__nyx_iter_{}", n.index());
+        g[n].taint.defines = Some(temp.clone());
+        iter_temp = Some(temp);
+        iter_call_exit = [n];
+        header_preds = &iter_call_exit;
+    }
+
+    let header = push_node(
+        g,
+        StmtKind::Loop,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        0,
+        analysis_rules,
+    );
+    if let Some(temp) = iter_temp {
+        // The header also reads the call's result; the call node
+        // carries the iterable's labels.  The header keeps its own
+        // identifier uses, so an unresolved iterable call
+        // (`Object.entries(files)`) still binds the loop variable
+        // from its operands as before.
+        let info = &mut g[header];
+        info.taint.uses.push(temp);
+        info.taint.labels.clear();
+    }
+    connect_all(g, header_preds, header, EdgeKind::Seq);
+
+    // Check for short-circuit condition
+    let cond_subtree = ast.child_by_field_name("condition");
+    let has_short_circuit = cond_subtree
+        .map(|c| {
+            let unwrapped = unwrap_condition(c);
+            is_boolean_operator(unwrapped).is_some()
+                && !matches!(
+                    unwrapped.fkind(),
+                    "unary_expression"
+                        | "not_operator"
+                        | "prefix_unary_expression"
+                        | "unary_not"
+                        | "unary_op_expression"
+                )
+        })
+        .unwrap_or(false);
+
+    // Fresh break/continue targets scoped to this loop
+    let mut loop_breaks = Vec::new();
+    let mut loop_continues = Vec::new();
+
+    // Body = first (and usually only) block child.  Tree-sitter error
+    // recovery (or a fuzz mutation that truncates a `for`/`while`
+    // header before the block) can leave a loop node with no body
+    // child at all.  Match the InfiniteLoop arm above and degrade
+    // gracefully instead of panicking - header alone is a valid CFG
+    // skeleton for the malformed input.
+    let body = match ast.child_by_field_name("body").or_else(|| {
+        let mut c = ast.walk();
+        ast.children(&mut c)
+            .find(|n| lookup_node(lang, n) == Kind::Block)
+    }) {
+        Some(b) => b,
+        None => {
+            warn!(
+                "loop without body (error recovery?): kind={} byte={}",
+                ast.fkind(),
+                ast.start_byte()
+            );
+            return vec![header];
+        }
+    };
+
+    if has_short_circuit {
+        let cond_ast = cond_subtree.unwrap();
+        let (true_exits, false_exits) = build_condition_chain(
+            cond_ast,
+            &[header],
+            EdgeKind::Seq,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+
+        // Wire body from true_exits
+        let body_first = NodeIndex::new(g.node_count());
+        let body_exits = build_sub(
+            body,
+            &true_exits,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            &mut loop_breaks,
+            &mut loop_continues,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        // Add True edges from condition chain to body
+        if body_first.index() < g.node_count() {
+            connect_all(g, &true_exits, body_first, EdgeKind::True);
+        }
+
+        // The increment runs at the end of each iteration before the
+        // condition is re-checked, so it sits on the back-edge path
+        // between the body/continue exits and the header.
+        let mut back_sources: Vec<NodeIndex> = body_exits;
+        back_sources.extend(loop_continues.iter().copied());
+        let back_sources = lower_loop_update(
+            update_subtree,
+            &back_sources,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        // Back-edges go to header (not into the condition chain)
+        for &e in &back_sources {
+            connect_all(g, &[e], header, EdgeKind::Back);
+        }
+
+        // Loop exits = false_exits + breaks
+        let mut exits: Vec<NodeIndex> = false_exits;
+        exits.extend(loop_breaks);
+        exits
+    } else {
+        let body_exits = build_sub(
+            body,
+            &[header],
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            &mut loop_breaks,
+            &mut loop_continues,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+
+        // The increment runs on the back-edge path (end of each
+        // iteration, before the next condition check).
+        let mut back_sources: Vec<NodeIndex> = body_exits;
+        back_sources.extend(loop_continues.iter().copied());
+        let back_sources = lower_loop_update(
+            update_subtree,
+            &back_sources,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        // Back‑edge for every linear exit → header.
+        for &e in &back_sources {
+            connect_all(g, &[e], header, EdgeKind::Back);
+        }
+        // Falling out of the loop = header’s false branch +
+        // any break targets that exit the loop.
+        let mut exits = vec![header];
+        exits.extend(loop_breaks);
+        exits
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A `return` statement. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_return_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    if has_call_descendant(ast, lang) {
+        // Return-call bug fix: emit a Call node BEFORE the Return so
+        // that callee labels (source/sanitizer/sink) are applied.
+        let ord = *call_ordinal;
+        *call_ordinal += 1;
+        let (effective_preds, src_bindings, src_uses_only) =
+            pre_emit_arg_source_nodes(g, ast, lang, code, enclosing_func, analysis_rules, preds);
+        let call_idx = push_node(
+            g,
+            StmtKind::Call,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            ord,
+            analysis_rules,
+        );
+        apply_arg_source_bindings(g, call_idx, &src_bindings, &src_uses_only);
+        connect_all(g, &effective_preds, call_idx, EdgeKind::Seq);
+        // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
+        // (Phase 06): inserted between the wrapping Call (the inner
+        // sanitizer / source call picked up by find_classifiable_inner_call)
+        // and the Return so the synthetic sink fires on the
+        // post-sanitization payload.
+        let post_jsx = try_lower_jsx_dangerous_html(
+            ast,
+            &[call_idx],
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+        let post_jsx = try_lower_spring_html_return(
+            ast,
+            &post_jsx,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+        );
+        let ret = push_node(
+            g,
+            StmtKind::Return,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, &post_jsx, ret, EdgeKind::Seq);
+
+        // Recurse into any function expressions nested inside the
+        // returned call's arguments (e.g.
+        // `return new Promise((res, rej) => { ... })`). Without this
+        // the executor and any further inner callbacks are silently
+        // swallowed and the gated sinks they contain become invisible
+        // to classification. Mirrors the same recursion done by the
+        // CallWrapper / CallFn arms. Motivated by CVE-2025-64430.
+        //
+        // Disconnect the placeholder Seq edge from the call after
+        // build_sub returns; the inner body is independently
+        // registered, so the outer call should flow straight to its
+        // real successor (the Return below) without a phantom branch.
+        let nested = collect_nested_function_nodes(ast, lang);
+        for func_node in nested {
+            let placeholders = build_sub(
+                func_node,
+                &[call_idx],
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            );
+            for ph in placeholders {
+                let to_remove: Vec<_> = g.edges_connecting(call_idx, ph).map(|e| e.id()).collect();
+                for eid in to_remove {
+                    g.remove_edge(eid);
+                }
+            }
+        }
+
+        Vec::new()
+    } else {
+        // Spring MVC `return "redirect:" + url` open-redirect
+        // synthetic-sink emission.  When matched the synthetic
+        // call sequences between `preds` and the Return node.
+        let mut effective_preds: Vec<NodeIndex> = preds.to_vec();
+        if let Some(synth) = try_lower_spring_redirect_return(
+            ast,
+            &effective_preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+        ) {
+            effective_preds = vec![synth];
+        }
+        // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
+        // (Phase 06) - fires when the JSX has no descendant call so
+        // the wrapping Return arm reaches this branch.
+        effective_preds = try_lower_jsx_dangerous_html(
+            ast,
+            &effective_preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+        effective_preds = try_lower_spring_html_return(
+            ast,
+            &effective_preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+        );
+        let ret = push_node(
+            g,
+            StmtKind::Return,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, &effective_preds, ret, EdgeKind::Seq);
+        Vec::new() // terminates this path
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A `throw` / `raise` statement. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_throw_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    if has_call_descendant(ast, lang) {
+        let ord = *call_ordinal;
+        *call_ordinal += 1;
+        let (effective_preds, src_bindings, src_uses_only) =
+            pre_emit_arg_source_nodes(g, ast, lang, code, enclosing_func, analysis_rules, preds);
+        let call_idx = push_node(
+            g,
+            StmtKind::Call,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            ord,
+            analysis_rules,
+        );
+        apply_arg_source_bindings(g, call_idx, &src_bindings, &src_uses_only);
+        connect_all(g, &effective_preds, call_idx, EdgeKind::Seq);
+        let ret = push_node(
+            g,
+            StmtKind::Throw,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, &[call_idx], ret, EdgeKind::Seq);
+        throw_targets.push(ret);
+
+        // Same nested-function recursion as the Return arm: a
+        // `throw new Promise(() => { ... })` would otherwise lose
+        // any inner gated sinks.  Disconnect the placeholder edge
+        // (see Return arm comment).
+        let nested = collect_nested_function_nodes(ast, lang);
+        for func_node in nested {
+            let placeholders = build_sub(
+                func_node,
+                &[call_idx],
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            );
+            for ph in placeholders {
+                let to_remove: Vec<_> = g.edges_connecting(call_idx, ph).map(|e| e.id()).collect();
+                for eid in to_remove {
+                    g.remove_edge(eid);
+                }
+            }
+        }
+
+        Vec::new()
+    } else {
+        let ret = push_node(
+            g,
+            StmtKind::Throw,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, preds, ret, EdgeKind::Seq);
+        throw_targets.push(ret);
+        Vec::new()
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A source file or block: its children in sequence. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_block_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // Ruby body_statement with rescue/ensure = implicit begin/rescue
+    if lang == "ruby" && ast.fkind() == "body_statement" {
+        let mut check = ast.walk();
+        if ast
+            .children(&mut check)
+            .any(|c| c.fkind() == "rescue" || c.fkind() == "ensure")
+        {
+            return build_begin_rescue(
+                ast,
+                preds,
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            );
+        }
+    }
+
+    // Ruby methods return the value of their last statement.  Note it
+    // so the resource passes can see `def open_log(p) File.open(p) end`
+    // and `f = File.open(p); f` hand the handle to the caller.
+    let ruby_tail_stmt = if lang == "ruby"
+        && ast.fkind() == "body_statement"
+        && ast
+            .parent()
+            .is_some_and(|p| matches!(p.fkind(), "method" | "singleton_method"))
+    {
+        let mut c = ast.walk();
+        ast.named_children(&mut c)
+            .filter(|n| n.fkind() != "comment")
+            .last()
+            .map(|n| n.id())
+    } else {
+        None
+    };
+
+    let mut cursor = ast.walk();
+    let mut frontier = preds.to_vec();
+    // With per-body CFGs, function definitions become placeholder
+    // nodes that always have exactly one exit.  The frontier never
+    // empties due to a function's internal return.  We still keep a
+    // last-live fallback for preprocessor dangling-else edge cases.
+    let mut last_live_frontier = preds.to_vec();
+    let mut prev_was_preproc = false;
+    for child in ast.children(&mut cursor) {
+        let child_preds = if frontier.is_empty() && prev_was_preproc {
+            last_live_frontier.clone()
+        } else {
+            frontier.clone()
+        };
+
+        // Go `defer`: record node count before recursing so we can
+        // mark the deferred Call node(s) afterward.
+        let is_defer = lang == "go" && child.fkind() == "defer_statement";
+        let defer_first_idx = if is_defer { g.node_count() } else { 0 };
+
+        let child_exits = build_sub(
+            child,
+            &child_preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+
+        // Mark only Call nodes inside the defer as deferred releases.
+        if is_defer {
+            for raw in defer_first_idx..g.node_count() {
+                let idx = NodeIndex::new(raw);
+                if g[idx].kind == StmtKind::Call {
+                    g[idx].in_defer = true;
+                }
+            }
+        }
+
+        if ruby_tail_stmt == Some(child.id()) {
+            mark_implicit_return(g, child, &child_exits, lang, code);
+        }
+
+        let is_preproc = child.fkind().starts_with("preproc_");
+        if !child_exits.is_empty() {
+            last_live_frontier = child_exits.clone();
+        }
+        frontier = child_exits;
+        prev_was_preproc = is_preproc;
+    }
+    frontier
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A function item: a header node and its body as a separate body CFG. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_function_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    analysis_rules: Option<&LangAnalysisRules>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    // A function declared in a `finally` clause lowered a second time
+    // for the early-exit paths: the first copy registered its body.
+    if in_duplicate_finally_copy() {
+        let placeholder = g.add_node(make_empty_node_info(
+            StmtKind::Seq,
+            (ast.start_byte(), ast.end_byte()),
+            enclosing_func,
+        ));
+        connect_all(g, preds, placeholder, EdgeKind::Seq);
+        return vec![placeholder];
+    }
+
+    // ── 1) Extract function name ──────────────────────────────────────
+    // Lambda expressions don't have meaningful names; force the
+    // synthetic anon name to avoid C++ lambdas picking up parameter
+    // names via "declarator".
+    let fn_name = if ast.fkind() == "lambda_expression" {
+        anon_fn_name(ast.start_byte())
+    } else {
+        ast.child_by_field_name("name")
+            .or_else(|| {
+                params::c_function_declarator(ast).and_then(|d| d.child_by_field_name("declarator"))
+            })
+            .or_else(|| ast.child_by_field_name("declarator"))
+            .and_then(|n| {
+                let mut tmp = Vec::new();
+                collect_idents(n, code, &mut tmp);
+                tmp.into_iter().next()
+            })
+            .unwrap_or_else(|| anon_fn_name(ast.start_byte()))
+    };
+
+    // When the grammar-level name is anonymous, try to derive a binding
+    // name from the surrounding declaration or assignment. This lets
+    // `var h = function(x){...}` / `this.run = () => {...}` participate
+    // in callback resolution, callers referencing `h` or `run` can
+    // find the body via `resolve_local_func_key` and intra-file calls
+    // like `h()` can resolve to the anonymous body's summary. Without
+    // this, the body is keyed with the synthetic anon name and there
+    // is no path from the variable identifier to the body.
+    let fn_name = if is_anon_fn_name(&fn_name) {
+        derive_anon_fn_name_from_context(ast, lang, code).unwrap_or(fn_name)
+    } else {
+        fn_name
+    };
+
+    let is_anon = is_anon_fn_name(&fn_name);
+    let param_meta = extract_param_meta(ast, lang, code);
+    let param_count = param_meta.len();
+    let param_names: Vec<String> = param_meta.iter().map(|(n, _, _)| n.clone()).collect();
+    let param_types: Vec<Option<crate::ssa::type_facts::TypeKind>> =
+        param_meta.iter().map(|(_, t, _)| t.clone()).collect();
+    let param_destructured_fields: Vec<Vec<String>> = param_meta
+        .iter()
+        .map(|(_, _, siblings)| siblings.clone())
+        .collect();
+
+    // ── 1b) Compute identity discriminators ───────────────────────────
+    let (fn_container, fn_kind) = compute_container_and_kind(ast, ast.fkind(), &fn_name, code);
+    // Disambiguator: depth-first preorder index of this function node
+    // within the file.  Always populated so two same-name, same-
+    // container definitions never collide (e.g. duplicate defs in a
+    // file, overload-like patterns, nested defs with identical names
+    // in sibling scopes).  Stable against unrelated edits above the
+    // function.  Falls back to the start byte when the DFS-index
+    // map is absent (tests bypassing build_cfg).
+    let fn_disambig: Option<u32> =
+        Some(fn_dfs_index(ast.start_byte()).unwrap_or(ast.start_byte() as u32));
+
+    // ── 2) Create a separate body graph for this function ─────────────
+    let (mut fn_graph, fn_entry, fn_exit) =
+        create_body_graph(ast.start_byte(), ast.end_byte(), Some(&fn_name));
+
+    let body_ast = match ast.child_by_field_name("body").or_else(|| {
+        let mut c = ast.walk();
+        ast.children(&mut c)
+            .find(|n| matches!(lookup_node(lang, n), Kind::Block | Kind::SourceFile))
+    }) {
+        Some(b) => b,
+        None => {
+            warn!(
+                "fn without body (forward decl / abstract / error recovery): kind={} name=’{}’",
+                ast.fkind(),
+                fn_name
+            );
+            // Insert placeholder in parent graph and skip body processing
+            let placeholder = g.add_node(make_empty_node_info(
+                StmtKind::Seq,
+                (ast.start_byte(), ast.end_byte()),
+                enclosing_func,
+            ));
+            connect_all(g, preds, placeholder, EdgeKind::Seq);
+            return vec![placeholder];
+        }
+    };
+
+    // Allocate a BodyId for this function
+    let fn_body_id = BodyId(*next_body_id);
+    *next_body_id += 1;
+
+    let entry_preds = inject_framework_param_sources(
+        ast,
+        code,
+        analysis_rules,
+        &mut fn_graph,
+        fn_entry,
+        Some(&fn_name),
+    );
+
+    // Go typed formals (`req *http.Request`, `ctx *gin.Context`,
+    // `w http.ResponseWriter`, `c *http.Client`) classify under their
+    // canonical receiver prefix while this body (and any closure
+    // nested in it) is built.
+    //
+    // Rust `conn: &Connection` formals take the `DatabaseConnection`
+    // prefix the same way.
+    let receiver_aliases = match lang {
+        "go" => Some(crate::labels::push_receiver_aliases(
+            params::go_receiver_alias_frame(ast, code),
+        )),
+        "rust" => Some(crate::labels::push_receiver_aliases(
+            params::rust_receiver_alias_frame(ast, code),
+        )),
+        _ => None,
+    };
+
+    let mut fn_call_ordinal: u32 = 0;
+    let mut fn_breaks = Vec::new();
+    let mut fn_continues = Vec::new();
+    let mut fn_throws = Vec::new();
+    let catching_scope = blocks::CatchingTryScope::function_body();
+    let params_scope = blocks::FunctionParamsScope::enter(&param_names);
+    let body_exits = build_sub(
+        body_ast,
+        &entry_preds,
+        &mut fn_graph,
+        lang,
+        code,
+        summaries,
+        file_path,
+        Some(&fn_name),
+        &mut fn_call_ordinal,
+        analysis_rules,
+        &mut fn_breaks,
+        &mut fn_continues,
+        &mut fn_throws,
+        bodies,
+        next_body_id,
+        fn_body_id,
+    );
+    drop(params_scope);
+    drop(catching_scope);
+    drop(receiver_aliases);
+
+    // An expression body (`() => fs.createReadStream(p)`,
+    // `lambda: open(p)`) is the function's return value.
+    if matches!(
+        lang,
+        "javascript" | "typescript" | "tsx" | "python" | "rust"
+    ) && lookup_node(lang, body_ast) != Kind::Block
+        && !callback_result_is_discarded(ast, code)
+    {
+        // `async (s) => await s.read(x)` returns the awaited call,
+        // which build_sub lowered as the body's node.
+        let returned = if matches!(lang, "javascript" | "typescript" | "tsx") {
+            awaited_call(body_ast, lang).unwrap_or(body_ast)
+        } else {
+            body_ast
+        };
+        mark_implicit_return(&mut fn_graph, returned, &body_exits, lang, code);
+    }
+
+    // ── 3) Wire exits to Exit node ────────────────────────────────────
+    for &b in &body_exits {
+        connect_all(&mut fn_graph, &[b], fn_exit, EdgeKind::Seq);
+    }
+    // Wire internal Return/Throw nodes to Exit (both terminate this
+    // body).  A return that runs a `finally` clause first reaches
+    // Exit through that clause's tail instead.  A throw that a handler
+    // or `finally` clause of this body receives (it has an `Exception`
+    // edge) leaves through that handler, unless it may also leave the
+    // body: a try whose catch clauses are not known to receive it hands
+    // it outward, so it ends among the body's own throws (`fn_throws`).
+    let leaving_throws: HashSet<NodeIndex> = fn_throws.iter().copied().collect();
+    for idx in fn_graph.node_indices().collect::<Vec<_>>() {
+        if matches!(fn_graph[idx].kind, StmtKind::Return | StmtKind::Throw)
+            && idx != fn_exit
+            && !fn_graph[idx].finally_return
+            && !(fn_graph[idx].kind == StmtKind::Throw
+                && !leaving_throws.contains(&idx)
+                && fn_graph
+                    .edges(idx)
+                    .any(|e| *e.weight() == EdgeKind::Exception))
+            && !fn_graph.contains_edge(idx, fn_exit)
+        {
+            connect_all(&mut fn_graph, &[idx], fn_exit, EdgeKind::Seq);
+        }
+    }
+
+    if matches!(lang, "c" | "cpp") {
+        c_labels::connect_detached_labels(body_ast, code, &mut fn_graph, fn_entry);
+    }
+
+    // ── 4) Light-weight dataflow on the body graph ────────────────────
+    let mut var_taint = HashMap::<String, Cap>::new();
+    let mut node_bits = HashMap::<NodeIndex, Cap>::new();
+    let mut fn_src_bits = Cap::empty();
+    let mut fn_sani_bits = Cap::empty();
+    let mut fn_sink_bits = Cap::empty();
+    let mut callees = Vec::<crate::summary::CalleeSite>::new();
+    let mut tainted_sink_params: Vec<usize> = Vec::new();
+
+    for idx in fn_graph.node_indices() {
+        let info = &fn_graph[idx];
+        if let Some(callee) = &info.call.callee {
+            let site = build_callee_site(callee, info, lang, code);
+            // Dedup by (name, arity, receiver, qualifier, ordinal).  A
+            // single function may legitimately contain multiple distinct
+            // calls to the same callee (e.g. different ordinals or
+            // different receivers); all of those are kept.
+            if !callees.iter().any(|c| {
+                c.name == site.name
+                    && c.arity == site.arity
+                    && c.receiver == site.receiver
+                    && c.qualifier == site.qualifier
+                    && c.ordinal == site.ordinal
+            }) {
+                callees.push(site);
+            }
+        }
+        for lbl in &info.taint.labels {
+            match *lbl {
+                DataLabel::Source(bits) => fn_src_bits |= bits,
+                DataLabel::Sanitizer(bits) => fn_sani_bits |= bits,
+                DataLabel::Sink(bits) => {
+                    fn_sink_bits |= bits;
+                    for u in &info.taint.uses {
+                        if let Some(pos) = param_names.iter().position(|p| p == u)
+                            && !tainted_sink_params.contains(&pos)
+                        {
+                            tainted_sink_params.push(pos);
+                        }
+                    }
+                }
+            }
+        }
+        let mut in_bits = Cap::empty();
+        for u in &info.taint.uses {
+            if let Some(b) = var_taint.get(u) {
+                in_bits |= *b;
+            }
+        }
+        let mut out_bits = in_bits;
+        for lab in &info.taint.labels {
+            match *lab {
+                DataLabel::Source(bits) => out_bits |= bits,
+                DataLabel::Sanitizer(bits) => out_bits &= !bits,
+                DataLabel::Sink(_) => {}
+            }
+        }
+        if let Some(def) = &info.taint.defines {
+            if out_bits.is_empty() {
+                var_taint.remove(def);
+            } else {
+                var_taint.insert(def.clone(), out_bits);
+            }
+        }
+        node_bits.insert(idx, out_bits);
+    }
+    for (&idx, &bits) in &node_bits {
+        if fn_graph[idx].kind == StmtKind::Return {
+            fn_src_bits |= bits;
+        }
+    }
+    for &pred in &body_exits {
+        if let Some(&bits) = node_bits.get(&pred) {
+            fn_src_bits |= bits;
+        }
+    }
+
+    // ── propagating_params ────────────────────────────────────────────
+    let propagating_params = {
+        let mut params = Vec::new();
+        for (i, pname) in param_names.iter().enumerate() {
+            let mut flows = false;
+            for &idx in node_bits.keys() {
+                if fn_graph[idx].kind == StmtKind::Return {
+                    for u in &fn_graph[idx].taint.uses {
+                        if u == pname {
+                            flows = true;
+                        }
+                        if let Some(bits) = var_taint.get(u)
+                            && !bits.is_empty()
+                            && var_taint.contains_key(pname)
+                        {
+                            flows = true;
+                        }
+                    }
+                }
+            }
+            if !flows {
+                for &exit_pred in &body_exits {
+                    let info = &fn_graph[exit_pred];
+                    for u in &info.taint.uses {
+                        if u == pname {
+                            flows = true;
+                        }
+                    }
+                    if let Some(def) = &info.taint.defines
+                        && def == pname
+                    {
+                        flows = true;
+                    }
+                }
+            }
+            if flows {
+                params.push(i);
+            }
+        }
+        params
+    };
+
+    tainted_sink_params.sort_unstable();
+    tainted_sink_params.dedup();
+
+    // ── 5) Store summary (entry/exit are body-local) ──────────────────
+    let key = FuncKey::from_parts(
+        Lang::from_slug(lang).unwrap_or(Lang::Rust),
+        file_path.to_owned(),
+        fn_container.clone(),
+        fn_name.clone(),
+        Some(param_count),
+        fn_disambig,
+        fn_kind,
+    );
+    let body_func_key = key.clone();
+    summaries.insert(
+        key,
+        LocalFuncSummary {
+            entry: fn_entry,
+            source_caps: fn_src_bits,
+            sanitizer_caps: fn_sani_bits,
+            sink_caps: fn_sink_bits,
+            param_count,
+            param_names: param_names.clone(),
+            propagating_params,
+            tainted_sink_params,
+            callees,
+            container: fn_container,
+            disambig: fn_disambig,
+            kind: fn_kind,
+        },
+    );
+
+    // ── 5b) Flag assignments to names this body never declares ───────
+    mark_nonlocal_defines(&mut fn_graph, ast, lang, code, &param_names);
+    mark_aliased_defines(&mut fn_graph, ast, lang, code);
+
+    // ── 6) Push BodyCfg ───────────────────────────────────────────────
+    let declared_names = if is_js_ts_lang(lang) {
+        let mut names = param_names.clone();
+        for fields in &param_destructured_fields {
+            names.extend(fields.iter().cloned());
+        }
+        collect_js_declared_names(ast, code, true, &mut names);
+        names.sort_unstable();
+        names.dedup();
+        names
+    } else {
+        Vec::new()
+    };
+    let auth_decorators = extract_auth_decorators(ast, lang, code);
+    let field_accessor = if lang == "php" && !is_anon {
+        accessors::php_accessor(ast, code, &param_names)
+    } else {
+        None
+    };
+    let param_classes = if lang == "php" {
+        accessors::php_param_classes(ast, code)
+    } else {
+        Vec::new()
+    };
+    let route_captures = extract_route_path_captures(ast, lang, code);
+    let param_route_capture: Vec<bool> = if lang == "java" {
+        params::java_request_bound_flags(ast, code, param_names.len())
+    } else if route_captures.is_empty() {
+        vec![false; param_names.len()]
+    } else {
+        param_names
+            .iter()
+            .map(|n| {
+                let lc = n.to_ascii_lowercase();
+                route_captures.iter().any(|c| c == &lc)
+            })
+            .collect()
+    };
+    bodies.push(BodyCfg {
+        meta: BodyMeta {
+            id: fn_body_id,
+            kind: if is_anon {
+                BodyKind::AnonymousFunction
+            } else {
+                BodyKind::NamedFunction
+            },
+            name: if is_anon { None } else { Some(fn_name.clone()) },
+            params: param_names,
+            param_types,
+            param_destructured_fields,
+            param_count,
+            span: (ast.start_byte(), ast.end_byte()),
+            parent_body_id: Some(current_body_id),
+            func_key: Some(body_func_key),
+            auth_decorators,
+            param_route_capture,
+            declared_names,
+            field_accessor,
+            param_classes,
+        },
+        graph: fn_graph,
+        entry: fn_entry,
+    });
+
+    // ── 7) Insert placeholder in parent graph ─────────────────────────
+    // Declaration-marker only: no defines, uses, callee, or labels.
+    let placeholder = g.add_node(make_empty_node_info(
+        StmtKind::Seq,
+        (ast.start_byte(), ast.end_byte()),
+        enclosing_func,
+    ));
+    connect_all(g, preds, placeholder, EdgeKind::Seq);
+
+    vec![placeholder]
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A statement that may contain a call (expression statement and similar wrappers). One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_call_wrapper_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    let mut cursor = ast.walk();
+
+    // Recurse into divergent control-flow constructs nested inside
+    // an expression-statement wrapper.  Rust's `expression_statement`
+    // wraps `return_expression` / `break_expression` /
+    // `continue_expression`; without this delegation the wrapper
+    // would lower the return as a plain `StmtKind::Call`, losing
+    // the return semantics and letting fall-through Seq edges
+    // survive into the SSA terminator (the OR-chain rejection-arm
+    // defect, see `or_chain_rejection_block_terminates_with_return`).
+    //
+    // A statement-level Rust `match`, bare `{ .. }` block or
+    // `unsafe { .. }` block is wrapped the same way.  Collapsing it
+    // into one node would hide every source, sink and definition in
+    // its arms or body, so walk it instead.  Only the statement
+    // wrapper qualifies: `let x = match ..` and `let v = unsafe { .. }`
+    // keep their single-node lowering (the let binding and
+    // `detect_rust_let_match_guard` depend on it), and `async` /
+    // `const` blocks stay collapsed because their bodies do not run
+    // in place.  Known limit, shared with `if` bodies: SSA is keyed
+    // by name, so a `let x` inside the block that shadows an outer
+    // `x` also replaces it for the code after the block.
+    let rust_stmt_block = lang == "rust" && ast.fkind() == "expression_statement";
+    if let Some(inner) = ast.children(&mut cursor).find(|c| {
+        matches!(
+            lookup_node(lang, c),
+            Kind::InfiniteLoop
+                | Kind::While
+                | Kind::For
+                | Kind::If
+                | Kind::Return
+                | Kind::Throw
+                | Kind::Break
+                | Kind::Continue
+        ) || (rust_stmt_block && matches!(c.fkind(), "match_expression" | "block" | "unsafe_block"))
+    }) {
+        return build_sub(
+            inner,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+    }
+
+    // Ternary-RHS split: `var x = c ? a : b;`, `obj.prop = c ? a : b;`,
+    // Python `x = a if c else b`, PHP `$x = c ? a : b;` lower to a
+    // real diamond CFG so the condition is control-flow (not a
+    // data-flow `uses` entry) and an allowlist test in it guards the
+    // arm it selects.  Routing Java through the diamond also lets
+    // `fold_constant_branches` prune dead constant-condition arms
+    // (`cond ? "const" : param`) the same way it does for the if-form.
+    if ternary_split_lang(lang)
+        && let Some((lhs_ast, ternary_ast)) = find_ternary_rhs_wrapper(ast)
+    {
+        let (lhs_text, lhs_labels) = classify_ternary_lhs(lhs_ast, lang, code, analysis_rules);
+        return build_ternary_diamond(
+            lhs_text,
+            lhs_labels,
+            ternary_ast,
+            preds,
+            EdgeKind::Seq,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+    }
+
+    //subscript-write lowering when the
+    // CallWrapper's inner expression is `arr[i] = v` (JS/TS,
+    // Python).  See `try_lower_subscript_write` for shape +
+    // bail matrix.
+    if crate::pointer::is_enabled()
+        && let Some(n) =
+            try_lower_subscript_write(ast, preds, g, lang, code, enclosing_func, call_ordinal)
+    {
+        return vec![n];
+    }
+
+    let has_call = has_call_descendant(ast, lang);
+
+    let kind = if has_call {
+        StmtKind::Call
+    } else {
+        StmtKind::Seq
+    };
+    let ord = if kind == StmtKind::Call {
+        let o = *call_ordinal;
+        *call_ordinal += 1;
+        o
+    } else {
+        0
+    };
+
+    // Pre-emit Source nodes for call arguments containing source
+    // member expressions (e.g. `req.body.returnTo` inside
+    // `res.redirect(req.body.returnTo)`).  Created BEFORE the Call
+    // node so they get lower indices, see doc comment on
+    // `pre_emit_arg_source_nodes` for why this ordering matters.
+    let (effective_preds, src_bindings, mut src_uses_only) =
+        if kind == StmtKind::Call || (lang == "php" && php_output_construct(ast, code).is_some()) {
+            pre_emit_arg_source_nodes(g, ast, lang, code, enclosing_func, analysis_rules, preds)
+        } else {
+            (SmallVec::from_slice(preds), Vec::new(), Vec::new())
+        };
+    let (effective_preds, rhs_sources) = pre_emit_sink_assignment_sources(
+        g,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        analysis_rules,
+        &effective_preds,
+    );
+    src_uses_only.extend(rhs_sources);
+
+    let node = push_node(
+        g,
+        kind,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        ord,
+        analysis_rules,
+    );
+    apply_arg_source_bindings(g, node, &src_bindings, &src_uses_only);
+
+    // Python `with_item`: acquisition inside a context manager.
+    // Only mark if this is actually an acquisition (Call + defines).
+    if ast.fkind() == "with_item"
+        && g[node].kind == StmtKind::Call
+        && g[node].taint.defines.is_some()
+    {
+        g[node].managed_resource = true;
+    }
+
+    connect_all(g, &effective_preds, node, EdgeKind::Seq);
+
+    // If the callee never returns, treat as a dead end: no
+    // fall-through edge, so a guard whose failing arm aborts stays
+    // dominating.  See `is_terminator_call`.
+    let never_returns = kind == StmtKind::Call
+        && g[node]
+            .call
+            .callee
+            .as_deref()
+            .is_some_and(|callee| is_terminator_call(lang, callee, analysis_rules));
+
+    // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
+    let tail = if never_returns {
+        node
+    } else {
+        split_rmw_call(g, node, ast, lang, code)
+    };
+
+    // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
+    // (Phase 06): chained after the wrapper Call/Seq for cases like
+    // `<div .../>;` (expression_statement) where the JSX appears as
+    // a top-level expression statement.  No-op when the wrapper has
+    // no matching JSX descendant.
+    let post_jsx_frontier = try_lower_jsx_dangerous_html(
+        ast,
+        &[tail],
+        g,
+        lang,
+        code,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+    );
+
+    if never_returns {
+        return Vec::new();
+    }
+
+    // Recurse into any function expressions nested in arguments
+    // (e.g. `app.get('/path', function(req, res) { ... })`)
+    // so that they get proper function summaries.  The build_sub
+    // invocation registers the inner body but also adds a
+    // Seq-edge `node → placeholder` from the inner Kind::Function
+    // arm.  That phantom successor turns the outer call into a
+    // 2-successor branch with an empty Return(None) leg, which
+    // breaks `validated_params_to_return` summary extraction
+    // (CVE-2026-25544).  Disconnect the spurious edge after
+    // build_sub returns; the inner body is still reachable to
+    // closure-capture passes via `parent_body_id` metadata.
+    let nested = collect_nested_function_nodes(ast, lang);
+    for func_node in nested {
+        let placeholders = build_sub(
+            func_node,
+            &[node],
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        for ph in placeholders {
+            let to_remove: Vec<_> = g.edges_connecting(node, ph).map(|e| e.id()).collect();
+            for eid in to_remove {
+                g.remove_edge(eid);
+            }
+        }
+    }
+
+    // Rust match-guard synthesis: `let <name> = match <scrutinee> { <arm> if <guard> => .., ... }`
+    // collapses to this single Call node, hiding the guard from the predicate-classification
+    // pipeline. Append a synthetic If node (condition_vars includes <name>) so validation
+    // predicates like `.chars().all(|c| c.is_ascii_*())` narrow taint on the guarded branch.
+    if lang == "rust"
+        && let Some((guard, let_name, alternatives_diverge)) =
+            detect_rust_let_match_guard(ast, code)
+    {
+        let if_node = emit_rust_match_guard_if(g, guard, &let_name, code, enclosing_func);
+        connect_all(g, &[node], if_node, EdgeKind::Seq);
+        let true_gate = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            ast: AstMeta {
+                span: (ast.end_byte(), ast.end_byte()),
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            ..Default::default()
+        });
+        let false_gate = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            ast: AstMeta {
+                span: (ast.end_byte(), ast.end_byte()),
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            ..Default::default()
+        });
+        connect_all(g, &[if_node], true_gate, EdgeKind::True);
+        connect_all(g, &[if_node], false_gate, EdgeKind::False);
+        // When every other arm diverges (`_ => return`,
+        // `_ => panic!(…)`), the guard-false path never reaches the
+        // code after the `let`: the binding only exists on the
+        // guarded arm.  Leaving the false gate on the frontier would
+        // hand the join an unvalidated predecessor, and
+        // `validated_must` (AND-on-join) would drop the guard's
+        // narrowing, reporting a value the guard already proved safe.
+        // The false gate stays in the graph as a dead end, the same
+        // CFG shape an explicit `return` arm produces.
+        if alternatives_diverge {
+            return vec![true_gate];
+        }
+        return vec![true_gate, false_gate];
+    }
+
+    post_jsx_frontier
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A call that appears directly as a statement. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_call_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Vec<NodeIndex> {
+    let (n, never_returns) = emit_call_node(
+        ast,
+        preds,
+        g,
+        lang,
+        code,
+        summaries,
+        file_path,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+        break_targets,
+        continue_targets,
+        throw_targets,
+        bodies,
+        next_body_id,
+        current_body_id,
+    );
+    if never_returns {
+        return Vec::new();
+    }
+    vec![n]
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// An assignment that may contain a call. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_assignment_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+) -> Vec<NodeIndex> {
+    // Ternary-RHS split, same rationale as the CallWrapper branch
+    // (Ruby `x = c ? a : b` is a bare `assignment` statement).  Not for
+    // `x += c ? a : b`, which reads `x`.
+    if ternary_split_lang(lang)
+        && rmw_assignment(ast).is_none()
+        && let (Some(left), Some(right)) = (
+            ast.child_by_field_name("left"),
+            ast.child_by_field_name("right"),
+        )
+    {
+        let rhs = unwrap_parens(right);
+        if ternary_parts(rhs).is_some() {
+            let (lhs_text, lhs_labels) = classify_ternary_lhs(left, lang, code, analysis_rules);
+            return build_ternary_diamond(
+                lhs_text,
+                lhs_labels,
+                rhs,
+                preds,
+                EdgeKind::Seq,
+                g,
+                lang,
+                code,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+            );
+        }
+    }
+
+    //subscript-write lowering.  See
+    // `try_lower_subscript_write` for the per-language shape
+    // matrix and bail conditions.
+    if crate::pointer::is_enabled()
+        && let Some(n) =
+            try_lower_subscript_write(ast, preds, g, lang, code, enclosing_func, call_ordinal)
+    {
+        return vec![n];
+    }
+
+    let has_call = has_call_descendant(ast, lang);
+    let kind = if has_call {
+        StmtKind::Call
+    } else {
+        StmtKind::Seq
+    };
+    let ord = if kind == StmtKind::Call {
+        let o = *call_ordinal;
+        *call_ordinal += 1;
+        o
+    } else {
+        0
+    };
+    let (effective_preds, rhs_sources) =
+        pre_emit_sink_assignment_sources(g, ast, lang, code, enclosing_func, analysis_rules, preds);
+    let n = push_node(
+        g,
+        kind,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        ord,
+        analysis_rules,
+    );
+    // A node carries one label.  When the assigned call is itself a
+    // sink (Ruby `out = system(params[:c])`, `f = File.open(params[:p])`),
+    // the source written straight into its argument list gets no label
+    // of its own, so it is pre-emitted as in the CallWrapper arm.  A
+    // call that is not a sink keeps the Source label `push_node`
+    // already gives the node.
+    let sink_call = kind == StmtKind::Call
+        && (g[n]
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(_)))
+            || !g[n].call.gate_filters.is_empty());
+    let (effective_preds, src_bindings, mut src_uses_only) = if sink_call {
+        pre_emit_arg_source_nodes(
+            g,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            &effective_preds,
+        )
+    } else {
+        (effective_preds, Vec::new(), Vec::new())
+    };
+    src_uses_only.extend(rhs_sources);
+    apply_arg_source_bindings(g, n, &src_bindings, &src_uses_only);
+    connect_all(g, &effective_preds, n, EdgeKind::Seq);
+    // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
+    let n = split_rmw_call(g, n, ast, lang, code);
+    // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
+    // (Phase 06): chained after the assignment for shapes like
+    // `const el = <div .../>`. No-op when no matching JSX descendant
+    // is found in the assignment subtree.
+    try_lower_jsx_dangerous_html(
+        ast,
+        &[n],
+        g,
+        lang,
+        code,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Any other node: one sequential statement. One arm of [`build_sub`], kept out of its stack frame (see the
+/// note there).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn build_seq_arm<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+) -> Vec<NodeIndex> {
+    // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
+    // (Phase 06): handles arrow-bodied components like
+    // `() => <div .../>` that reach this arm without a wrapping
+    // return / call statement.  Strictly additive - when no JSX
+    // attribute matches the helper returns `preds` unchanged.
+    let preds_v = try_lower_jsx_dangerous_html(
+        ast,
+        preds,
+        g,
+        lang,
+        code,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+    );
+    let n = push_node(
+        g,
+        StmtKind::Seq,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        0,
+        analysis_rules,
+    );
+    connect_all(g, &preds_v, n, EdgeKind::Seq);
+    vec![n]
 }
 
 /// Lower one C / C++ preprocessor conditional group.
@@ -12963,6 +16943,8 @@ pub(crate) fn build_cfg<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    #[cfg(not(feature = "dynamic"))]
+    let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
 
     // Populate the per-file structural DFS-index map before any build_sub
     // call reads from it.  Cleared unconditionally at the end of this
@@ -13113,6 +17095,7 @@ pub(crate) fn build_cfg<'a>(
     } else {
         Vec::new()
     };
+    #[cfg(feature = "dynamic")]
     let toplevel = BodyCfg {
         meta: BodyMeta {
             id: BodyId(0),
@@ -13132,6 +17115,30 @@ pub(crate) fn build_cfg<'a>(
         graph: g,
         entry,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let toplevel = BodyCfg {
+        meta: BodyMeta {
+            id: BodyId(0),
+            kind: BodyKind::TopLevel,
+            name: None,
+            params: Vec::new(),
+            param_types: Vec::new(),
+            param_destructured_fields: Vec::new(),
+            param_count: 0,
+            span: (0, code.len()),
+            parent_body_id: None,
+            func_key: None,
+            auth_decorators: Vec::new(),
+            param_route_capture: Vec::new(),
+            declared_names: top_declared_names,
+            field_accessor: None,
+            param_classes: Vec::new(),
+        },
+        graph: g,
+        entry,
+    };
+
     bodies.insert(0, toplevel);
     // Sort by BodyId so that bodies[i].meta.id == BodyId(i).
     // Nested functions are pushed before their parents during build_sub,
@@ -13180,6 +17187,13 @@ pub(crate) fn build_cfg<'a>(
         let local_imports = extract_local_import_view(tree, code);
         if !local_imports.is_empty() {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);
+            #[cfg(not(feature = "dynamic"))]
+            if local_imports
+                .values()
+                .any(|m| matches!(m.as_str(), "child_process" | "node:child_process"))
+            {
+                js_command_output::label_captured_reads(&mut bodies, tree, code);
+            }
         }
         local_imports
     } else {
@@ -13188,6 +17202,16 @@ pub(crate) fn build_cfg<'a>(
     };
 
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
+    #[cfg(not(feature = "dynamic"))]
+    env_reads::decide_env_read_sources(
+        &mut bodies,
+        &mut summaries,
+        tree.root_node(),
+        lang,
+        code,
+        extra,
+    );
+
     if lang == "go" {
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
@@ -14202,48 +18226,101 @@ pub(crate) fn export_summaries(
     file_path: &str,
     lang: &str,
 ) -> Vec<FuncSummary> {
-    summaries
-        .iter()
-        .map(|(key, local)| FuncSummary {
-            name: key.name.clone(),
-            file_path: file_path.to_owned(),
-            lang: lang.to_owned(),
-            param_count: local.param_count,
-            param_names: local.param_names.clone(),
-            source_caps: local.source_caps.bits(),
-            sanitizer_caps: local.sanitizer_caps.bits(),
-            sink_caps: local.sink_caps.bits(),
-            propagating_params: local.propagating_params.clone(),
-            propagates_taint: false,
-            tainted_sink_params: local.tainted_sink_params.clone(),
-            // Primary sink-location attribution: the legacy
-            // `export_summaries` runs without tree/bytes access, so
-            // cannot resolve sink node spans to line/col/snippet.
-            // `ParsedFile::export_summaries_with_root` is responsible
-            // for populating this field when it has tree access.
-            param_to_sink: Vec::new(),
-            callees: local.callees.clone(),
-            container: local.container.clone(),
-            disambig: local.disambig,
-            kind: local.kind,
-            // Rust use-map metadata is attached later in
-            // `ParsedFile::export_summaries_with_root`, which has access to
-            // the file's tree and scan root. Leaving these `None` here keeps
-            // `export_summaries` a pure graph→summary transform.
-            module_path: None,
-            rust_use_map: None,
-            rust_wildcards: None,
-            // Hierarchy edges live on `FileCfg`, not on the
-            // graph-local `FuncSummaries`.  `ParsedFile::export_summaries_with_root`
-            // attaches them after this transform returns.
-            hierarchy_edges: Vec::new(),
-            // Phase-10 entry-point classification is attached after
-            // this transform returns by
-            // `ParsedFile::export_summaries_with_root` (which has
-            // access to `FileCfg::entry_kinds`).
-            entry_kind: None,
-        })
-        .collect()
+    #[cfg(feature = "dynamic")]
+    {
+        summaries
+            .iter()
+            .map(|(key, local)| FuncSummary {
+                name: key.name.clone(),
+                file_path: file_path.to_owned(),
+                lang: lang.to_owned(),
+                param_count: local.param_count,
+                param_names: local.param_names.clone(),
+                source_caps: local.source_caps.bits(),
+                sanitizer_caps: local.sanitizer_caps.bits(),
+                sink_caps: local.sink_caps.bits(),
+                propagating_params: local.propagating_params.clone(),
+                propagates_taint: false,
+                tainted_sink_params: local.tainted_sink_params.clone(),
+                // Primary sink-location attribution: the legacy
+                // `export_summaries` runs without tree/bytes access, so
+                // cannot resolve sink node spans to line/col/snippet.
+                // `ParsedFile::export_summaries_with_root` is responsible
+                // for populating this field when it has tree access.
+                param_to_sink: Vec::new(),
+                callees: local.callees.clone(),
+                container: local.container.clone(),
+                disambig: local.disambig,
+                kind: local.kind,
+                // Rust use-map metadata is attached later in
+                // `ParsedFile::export_summaries_with_root`, which has access to
+                // the file's tree and scan root. Leaving these `None` here keeps
+                // `export_summaries` a pure graph→summary transform.
+                module_path: None,
+                rust_use_map: None,
+                rust_wildcards: None,
+                // Hierarchy edges live on `FileCfg`, not on the
+                // graph-local `FuncSummaries`.  `ParsedFile::export_summaries_with_root`
+                // attaches them after this transform returns.
+                hierarchy_edges: Vec::new(),
+                // Phase-10 entry-point classification is attached after
+                // this transform returns by
+                // `ParsedFile::export_summaries_with_root` (which has
+                // access to `FileCfg::entry_kinds`).
+                entry_kind: None,
+            })
+            .collect()
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        summaries
+            .iter()
+            .map(|(key, local)| FuncSummary {
+                name: key.name.clone(),
+                file_path: file_path.to_owned(),
+                lang: lang.to_owned(),
+                param_count: local.param_count,
+                param_names: local.param_names.clone(),
+                source_caps: local.source_caps.bits(),
+                sanitizer_caps: local.sanitizer_caps.bits(),
+                sink_caps: local.sink_caps.bits(),
+                propagating_params: local.propagating_params.clone(),
+                propagates_taint: false,
+                tainted_sink_params: local.tainted_sink_params.clone(),
+                // Primary sink-location attribution: the legacy
+                // `export_summaries` runs without tree/bytes access, so
+                // cannot resolve sink node spans to line/col/snippet.
+                // `ParsedFile::export_summaries_with_root` is responsible
+                // for populating this field when it has tree access.
+                param_to_sink: Vec::new(),
+                callees: local.callees.clone(),
+                container: local.container.clone(),
+                disambig: local.disambig,
+                kind: local.kind,
+                // Rust use-map metadata is attached later in
+                // `ParsedFile::export_summaries_with_root`, which has access to
+                // the file's tree and scan root. Leaving these `None` here keeps
+                // `export_summaries` a pure graph→summary transform.
+                module_path: None,
+                rust_use_map: None,
+                rust_wildcards: None,
+                // Hierarchy edges live on `FileCfg`, not on the
+                // graph-local `FuncSummaries`.  `ParsedFile::export_summaries_with_root`
+                // attaches them after this transform returns.
+                hierarchy_edges: Vec::new(),
+                // Phase-10 entry-point classification is attached after
+                // this transform returns by
+                // `ParsedFile::export_summaries_with_root` (which has
+                // access to `FileCfg::entry_kinds`).
+                entry_kind: None,
+                // Attached by `ParsedFile::export_summaries_with_root`, which
+                // has the tree.
+                input_call_leaves: Vec::new(),
+                reads_input: false,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

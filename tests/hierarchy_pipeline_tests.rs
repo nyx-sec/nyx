@@ -124,6 +124,7 @@ public class FileLogger implements ILogger {
         "FileLogger missing from ILogger sub-types: {subs:?}"
     );
 
+    #[cfg(feature = "dynamic")]
     // Runtime widening: receiver typed as ILogger must reach every
     // concrete impl's `log(s)`.
     let widened = gs.resolve_callee_widened(&CalleeQuery {
@@ -136,6 +137,23 @@ public class FileLogger implements ILogger {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Runtime widening: receiver typed as ILogger must reach every
+    // concrete impl's `log(s)`.
+    let widened = gs.resolve_callee_widened(&CalleeQuery {
+        name: "log",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/Main.java",
+        caller_container: None,
+        receiver_type: Some("ILogger"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     let containers: Vec<&str> = widened.iter().map(|k| k.container.as_str()).collect();
     assert!(
         containers.contains(&"ConsoleLogger"),
@@ -211,6 +229,7 @@ impl Logger for EvalLogger {
         "EvalLogger missing from Logger impls: {subs:?}"
     );
 
+    #[cfg(feature = "dynamic")]
     let widened = gs.resolve_callee_widened(&CalleeQuery {
         name: "log",
         caller_lang: Lang::Rust,
@@ -221,20 +240,54 @@ impl Logger for EvalLogger {
         receiver_var: None,
         arity: Some(2),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let widened = gs.resolve_callee_widened(&CalleeQuery {
+        name: "log",
+        caller_lang: Lang::Rust,
+        caller_namespace: "src/main.rs",
+        caller_container: None,
+        receiver_type: Some("Logger"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(2),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     // `arity = 2` because the trait method takes `(&self, &str)`.
     // Some Rust pipelines record the receiver in arity, others don't ,
     // accept either as long as both impls fan out.
     let widened_any_arity = if widened.is_empty() {
-        gs.resolve_callee_widened(&CalleeQuery {
-            name: "log",
-            caller_lang: Lang::Rust,
-            caller_namespace: "src/main.rs",
-            caller_container: None,
-            receiver_type: Some("Logger"),
-            namespace_qualifier: None,
-            receiver_var: None,
-            arity: Some(1),
-        })
+        #[cfg(feature = "dynamic")]
+        {
+            gs.resolve_callee_widened(&CalleeQuery {
+                name: "log",
+                caller_lang: Lang::Rust,
+                caller_namespace: "src/main.rs",
+                caller_container: None,
+                receiver_type: Some("Logger"),
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: Some(1),
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            gs.resolve_callee_widened(&CalleeQuery {
+                name: "log",
+                caller_lang: Lang::Rust,
+                caller_namespace: "src/main.rs",
+                caller_container: None,
+                receiver_type: Some("Logger"),
+                namespace_qualifier: None,
+                receiver_var: None,
+                arity: Some(1),
+                caller_name: None,
+                receiver_class: None,
+            })
+        }
     } else {
         widened
     };
@@ -391,6 +444,7 @@ func (c *ConsoleLogger) Log(s string) {
          is deliberately omitted"
     );
 
+    #[cfg(feature = "dynamic")]
     // Runtime widening collapses to today's single-result behaviour.
     let widened = gs.resolve_callee_widened(&CalleeQuery {
         name: "Log",
@@ -402,6 +456,22 @@ func (c *ConsoleLogger) Log(s string) {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Runtime widening collapses to today's single-result behaviour.
+    let widened = gs.resolve_callee_widened(&CalleeQuery {
+        name: "Log",
+        caller_lang: Lang::Go,
+        caller_namespace: "src/main.go",
+        caller_container: None,
+        receiver_type: Some("Logger"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     // Either empty (Logger has no Log method body in summaries) or
     // single result, must NEVER fan out.
     assert!(

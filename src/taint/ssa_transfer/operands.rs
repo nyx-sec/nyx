@@ -32,13 +32,27 @@ use super::{
 };
 use crate::cfg::{CallSlot, NestedCallTree, NestedUse, NodeInfo};
 use crate::labels::{Cap, DataLabel};
+#[cfg(feature = "dynamic")]
 use crate::ssa::ir::{SsaBody, SsaValue};
+
+#[cfg(not(feature = "dynamic"))]
+use crate::ssa::ir::{SsaBody, SsaInst, SsaValue};
+
+#[cfg(not(feature = "dynamic"))]
+use crate::summary::field_flow::FieldFlowSummary;
+
 use crate::summary::ssa_summary::TaintTransform;
+#[cfg(feature = "dynamic")]
 use crate::taint::domain::TaintOrigin;
+
+#[cfg(not(feature = "dynamic"))]
+use crate::taint::domain::{TaintOrigin, VarTaint};
+
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 use std::rc::Rc;
 
+#[cfg(feature = "dynamic")]
 /// The nested-call record of one node, with each call's callee summary
 /// resolved on first use (label facts come precomputed from the CFG).
 pub(super) struct NestedOperands<'a, 't> {
@@ -48,6 +62,24 @@ pub(super) struct NestedOperands<'a, 't> {
     transfer: &'a SsaTaintTransfer<'t>,
     summaries: Vec<OnceCell<Option<Rc<ResolvedSummary>>>>,
 }
+#[cfg(not(feature = "dynamic"))]
+/// The nested-call record of one node, with each call's callee summary
+/// resolved on first use (label facts come precomputed from the CFG).
+pub(super) struct NestedOperands<'a, 't> {
+    tree: &'a NestedCallTree,
+    anchor: u16,
+    info: &'a NodeInfo,
+    transfer: &'a SsaTaintTransfer<'t>,
+    summaries: Vec<OnceCell<Option<Rc<ResolvedSummary>>>>,
+    /// Accessor facts of calls whose callee name resolves to several
+    /// functions (see [`super::field_flow::fanout_field_flow`]), computed on
+    /// first use.
+    fanout: Vec<OnceCell<Option<FieldFlowSummary>>>,
+    /// The op and body, when the caller supplied them
+    /// ([`Self::with_values`]): needed to name the object a nested accessor
+    /// call runs on.
+    values: Option<(&'a SsaInst, &'a SsaBody, &'a crate::cfg::Cfg)>,
+}
 
 impl<'a, 't> NestedOperands<'a, 't> {
     /// `None` unless the node has a nested-call record whose anchor call is
@@ -55,13 +87,29 @@ impl<'a, 't> NestedOperands<'a, 't> {
     pub(super) fn new(info: &'a NodeInfo, transfer: &'a SsaTaintTransfer<'t>) -> Option<Self> {
         let tree = info.call.nested_calls.as_deref()?;
         let anchor = tree.anchor?;
-        Some(Self {
-            tree,
-            anchor,
-            info,
-            transfer,
-            summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
-        })
+        #[cfg(feature = "dynamic")]
+        {
+            Some(Self {
+                tree,
+                anchor,
+                info,
+                transfer,
+                summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            Some(Self {
+                tree,
+                anchor,
+                info,
+                transfer,
+                summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+                fanout: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+                values: None,
+            })
+        }
     }
 
     /// The record of a node whose expression is one statement-level call
@@ -74,13 +122,29 @@ impl<'a, 't> NestedOperands<'a, 't> {
     ) -> Option<Self> {
         let tree = info.call.nested_calls.as_deref()?;
         let anchor = tree.calls.iter().position(|c| c.parent.is_none())? as u16;
-        Some(Self {
-            tree,
-            anchor,
-            info,
-            transfer,
-            summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
-        })
+        #[cfg(feature = "dynamic")]
+        {
+            Some(Self {
+                tree,
+                anchor,
+                info,
+                transfer,
+                summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+            })
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            Some(Self {
+                tree,
+                anchor,
+                info,
+                transfer,
+                summaries: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+                fanout: (0..tree.calls.len()).map(|_| OnceCell::new()).collect(),
+                values: None,
+            })
+        }
     }
 
     /// Callee summary of call `c`, when one resolves.
@@ -100,6 +164,283 @@ impl<'a, 't> NestedOperands<'a, 't> {
                 )
             })
             .as_deref()
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Attach the op and body, so accessor calls of the record can name the
+    /// object they run on.
+    pub(super) fn with_values(
+        mut self,
+        inst: &'a SsaInst,
+        ssa: &'a SsaBody,
+        cfg: &'a crate::cfg::Cfg,
+    ) -> Self {
+        self.values = Some((inst, ssa, cfg));
+        self
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Accessor facts of call `c`'s callee, when it has any.
+    fn field_flow(&self, c: u16) -> Option<&FieldFlowSummary> {
+        match self.summary(c) {
+            Some(r) => Some(&r.field_flow),
+            None => self.fanout[c as usize]
+                .get_or_init(|| {
+                    let call = &self.tree.calls[c as usize];
+                    let arity = usize::from(call.arity?);
+                    if call.callee.is_empty() || self.transfer.lang != crate::symbol::Lang::Php {
+                        return None;
+                    }
+                    // On an object built in this body (`$o = new User()`),
+                    // the method of that class; otherwise what every
+                    // same-name method agrees on.
+                    if let Some(class) = self.root_class(c)
+                        && let Some(r) = super::resolve_callee_full(
+                            self.transfer,
+                            &call.callee,
+                            self.info.ast.enclosing_func.as_deref().unwrap_or(""),
+                            self.info.call.call_ordinal,
+                            Some(arity),
+                            Some(class),
+                            super::ReceiverDecl {
+                                class: self.info.call.receiver_decl_class.as_deref(),
+                                dispatch: false,
+                            },
+                        )
+                    {
+                        return Some(r.field_flow.clone());
+                    }
+                    super::field_flow::fanout_field_flow(self.transfer, &call.callee, arity)
+                })
+                .as_ref(),
+        }
+        .filter(|f| !f.is_empty())
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Class of the object at the root of call `c`'s receiver chain, when
+    /// this body built it with `new`.
+    fn root_class(&self, c: u16) -> Option<&'a str> {
+        let (inst, ssa, cfg) = self.values?;
+        let mut cur = c;
+        for _ in 0..=self.tree.calls.len() {
+            match self
+                .tree
+                .calls
+                .iter()
+                .position(|d| d.parent == Some(cur) && d.slot == CallSlot::Receiver)
+            {
+                Some(d) => cur = d as u16,
+                None => {
+                    let name = self
+                        .tree
+                        .uses
+                        .iter()
+                        .find(|u| u.call == Some(cur) && u.slot == CallSlot::Receiver)?
+                        .text
+                        .as_str();
+                    let v = super::field_flow::operand_named(inst, ssa, name)?;
+                    return super::field_flow::constructed_class(ssa, cfg, v);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The variable call `c` runs on: its receiver occurrence, or for a link
+    /// of a fluent chain (`$o->setA($a)->setB($b)`) the receiver of the
+    /// innermost link, when every link below `c` returns its receiver.
+    fn chain_receiver(&self, c: u16) -> Option<&'a str> {
+        let mut cur = c;
+        for _ in 0..=self.tree.calls.len() {
+            let child = self
+                .tree
+                .calls
+                .iter()
+                .position(|d| d.parent == Some(cur) && d.slot == CallSlot::Receiver);
+            match child {
+                Some(d) => {
+                    let d = d as u16;
+                    if !self.field_flow(d).is_some_and(|f| f.returns_self) {
+                        return None;
+                    }
+                    cur = d;
+                }
+                None => {
+                    return self
+                        .tree
+                        .uses
+                        .iter()
+                        .find(|u| u.call == Some(cur) && u.slot == CallSlot::Receiver)
+                        .map(|u| u.text.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The op operand naming the object call `c` runs on.
+    fn object_value(&self, c: u16) -> Option<SsaValue> {
+        let (inst, ssa, _) = self.values?;
+        let name = self.chain_receiver(c)?;
+        super::field_flow::operand_named(inst, ssa, name)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Accessor-cell taint getter call `c` returns: the cell of its field on
+    /// the object it runs on.  `None` when `c` is no getter, the object
+    /// cannot be named, or the cell is clean.
+    pub(super) fn field_source(
+        &self,
+        c: u16,
+        state: &SsaTaintState,
+    ) -> Option<(Cap, SmallVec<[TaintOrigin; 2]>)> {
+        let field = self.field_flow(c)?.self_field_to_return.as_deref()?;
+        let (_, ssa, _) = self.values?;
+        let obj = self.object_value(c)?;
+        let cell = super::field_flow::field_cell(state, ssa, obj, field)?;
+        Some((cell.taint.caps, cell.taint.origins.clone()))
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Taint of argument `k` of call `c`: every operand and source call
+    /// inside that argument, passed through the calls between it and `c`.
+    /// Returns the taint and its `validated_must` / `validated_may` bits.
+    fn arg_taint(&self, c: u16, k: u16, state: &SsaTaintState) -> (VarTaint, bool, bool) {
+        let mut out = VarTaint {
+            caps: Cap::empty(),
+            origins: SmallVec::new(),
+            uses_summary: false,
+        };
+        let mut must = true;
+        let mut may = false;
+        let Some((inst, ssa, _)) = self.values else {
+            return (out, false, false);
+        };
+        // Path from a call or occurrence up to `c`: the calls passed and the
+        // slot entered at each, or `None` when it does not reach argument
+        // `k` of `c`.
+        let path_to = |mut call: Option<u16>, mut slot: CallSlot| {
+            let mut hops: SmallVec<[(u16, CallSlot); 4]> = SmallVec::new();
+            while let Some(cc) = call {
+                if cc == c {
+                    break;
+                }
+                hops.push((cc, slot));
+                let node = &self.tree.calls[cc as usize];
+                slot = node.slot;
+                call = node.parent;
+            }
+            (call == Some(c) && slot == CallSlot::Arg(k)).then_some(hops)
+        };
+        let through = |hops: &[(u16, CallSlot)], mut caps: Cap| {
+            for &(cc, slot) in hops {
+                if caps.is_empty() {
+                    break;
+                }
+                caps = self.apply(cc, slot, caps, state);
+            }
+            caps
+        };
+        for u in &self.tree.uses {
+            let Some(hops) = path_to(u.call, u.slot) else {
+                continue;
+            };
+            // A source read in the argument (`$_POST['email']`), which the
+            // op carries as a label rather than as an operand value.
+            let read_source = super::field_flow::occurrence_source_caps(self.transfer, &u.text);
+            if !read_source.is_empty() {
+                let caps = through(&hops, read_source);
+                if !caps.is_empty() {
+                    out.caps |= caps;
+                    must = false;
+                    super::push_origin_bounded(
+                        &mut out.origins,
+                        TaintOrigin {
+                            node: inst.cfg_node,
+                            source_kind: crate::labels::infer_source_kind(read_source, &u.text),
+                            source_span: None,
+                        },
+                    );
+                }
+                continue;
+            }
+            let Some(v) = super::field_flow::operand_named(inst, ssa, &u.text) else {
+                continue;
+            };
+            let Some(t) = state.get(v) else {
+                continue;
+            };
+            let caps = through(&hops, t.caps);
+            if caps.is_empty() {
+                continue;
+            }
+            out.caps |= caps;
+            out.uses_summary |= t.uses_summary;
+            for o in &t.origins {
+                super::push_origin_bounded(&mut out.origins, *o);
+            }
+            let (m, y) = super::ssa_value_validated_bits(v, ssa, self.transfer.interner, state);
+            must &= m;
+            may |= y;
+        }
+        for (d, call) in self.tree.calls.iter().enumerate() {
+            let d = d as u16;
+            if d == c {
+                continue;
+            }
+            let source = self.source(d, true);
+            if source.is_empty() {
+                continue;
+            }
+            let Some(hops) = path_to(call.parent, call.slot) else {
+                continue;
+            };
+            let caps = through(&hops, source);
+            if caps.is_empty() {
+                continue;
+            }
+            out.caps |= caps;
+            must = false;
+            super::push_origin_bounded(
+                &mut out.origins,
+                TaintOrigin {
+                    node: inst.cfg_node,
+                    source_kind: crate::labels::infer_source_kind(source, &call.callee),
+                    source_span: Some(call.span),
+                },
+            );
+        }
+        if out.caps.is_empty() {
+            must = false;
+        }
+        (out, must, may)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Store the arguments of every setter call of the record into the
+    /// accessor cells of the object the call runs on.
+    pub(super) fn apply_setters(&self, state: &mut SsaTaintState) {
+        let Some((_, ssa, _)) = self.values else {
+            return;
+        };
+        for c in 0..self.tree.calls.len() as u16 {
+            let Some(ff) = self.field_flow(c) else {
+                continue;
+            };
+            if ff.param_to_self_field.is_empty() {
+                continue;
+            }
+            let Some(obj) = self.object_value(c) else {
+                continue;
+            };
+            for (param, field) in &ff.param_to_self_field {
+                let (taint, must, may) = self.arg_taint(c, *param as u16, state);
+                super::field_flow::store_field(state, ssa, obj, field, taint, must, may);
+            }
+        }
     }
 
     /// What call `c` does to the taint of an operand in `slot`: its summary
@@ -308,10 +649,32 @@ impl<'a, 't> NestedOperands<'a, 't> {
             if i == self.anchor || !self.tree.call_within(i, self.anchor) {
                 continue;
             }
+            #[cfg(feature = "dynamic")]
             let source = self.source(i, true);
+
+            #[cfg(feature = "dynamic")]
             if source.is_empty() {
                 continue;
             }
+
+            #[cfg(not(feature = "dynamic"))]
+            let mut source = self.source(i, true);
+
+            #[cfg(not(feature = "dynamic"))]
+            let mut field_origins = None;
+
+            #[cfg(not(feature = "dynamic"))]
+            if source.is_empty() {
+                // A getter on an object whose field holds stored taint.
+                match self.field_source(i, state) {
+                    Some((caps, origins)) => {
+                        source = caps;
+                        field_origins = Some(origins);
+                    }
+                    None => continue,
+                }
+            }
+
             let mut caps = source;
             let mut slot = call.slot;
             let mut cur = call.parent;
@@ -329,6 +692,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
             if caps.is_empty() {
                 continue;
             }
+            #[cfg(feature = "dynamic")]
             out.push(NestedSource {
                 caps,
                 slot,
@@ -336,6 +700,17 @@ impl<'a, 't> NestedOperands<'a, 't> {
                 span: call.span,
                 confined,
                 via_summary: call.label_source.is_empty(),
+            });
+
+            #[cfg(not(feature = "dynamic"))]
+            out.push(NestedSource {
+                caps,
+                slot,
+                callee: &call.callee,
+                span: call.span,
+                confined,
+                via_summary: call.label_source.is_empty(),
+                origins: field_origins,
             });
         }
         out
@@ -367,6 +742,7 @@ impl NestedOperands<'_, '_> {
         {
             return (caps_out, origins);
         }
+        #[cfg(feature = "dynamic")]
         for (i, call) in self.tree.calls.iter().enumerate() {
             let i = i as u16;
             // Calls enclosing the anchor pass their arguments through (see
@@ -416,6 +792,82 @@ impl NestedOperands<'_, '_> {
                 },
             );
         }
+
+        #[cfg(not(feature = "dynamic"))]
+        let accessor_cells = super::field_flow::has_accessor_cells(state);
+
+        #[cfg(not(feature = "dynamic"))]
+        for (i, call) in self.tree.calls.iter().enumerate() {
+            let i = i as u16;
+            // Calls enclosing the anchor pass their arguments through (see
+            // `anchor_separable`) and carry no source of their own.  Only
+            // labelled sources are looked at here: this runs on every visit
+            // of the op, and a summary lookup per nested call would cost more
+            // than the rare `siteHeader() + getCmd()` shape is worth.  The
+            // sink check covers summary sources (`exec(getCmd())`).
+            if i == self.anchor || self.tree.call_within(self.anchor, i) {
+                continue;
+            }
+            let mut source = self.source(i, false);
+            let mut field_origins = None;
+            if source.is_empty() {
+                // A getter on an object whose field holds stored taint.  The
+                // summary lookup runs only once the state holds such a field.
+                if !accessor_cells {
+                    continue;
+                }
+                match self.field_source(i, state) {
+                    Some((caps, origins)) => {
+                        source = caps;
+                        field_origins = Some(origins);
+                    }
+                    None => continue,
+                }
+            }
+            let mut caps = source;
+            let mut slot = call.slot;
+            let mut cur = call.parent;
+            let mut on_receiver_chain = false;
+            while let Some(c) = cur {
+                if caps.is_empty() {
+                    break;
+                }
+                if c == self.anchor {
+                    // A call on the anchor's receiver chain is part of the
+                    // anchor expression itself (`env::var("X").unwrap()`),
+                    // whose labels the op already applies.
+                    on_receiver_chain = !matches!(slot, CallSlot::Arg(_));
+                    caps = self.apply(c, slot, caps, state);
+                    break;
+                }
+                caps = self.apply(c, slot, caps, state);
+                let n = &self.tree.calls[c as usize];
+                slot = n.slot;
+                cur = n.parent;
+            }
+            if caps.is_empty() || on_receiver_chain {
+                continue;
+            }
+            caps_out |= caps;
+            match field_origins {
+                Some(field_origins) => {
+                    for o in field_origins {
+                        super::push_origin_bounded(&mut origins, o);
+                    }
+                }
+                None => {
+                    super::push_origin_bounded(
+                        &mut origins,
+                        TaintOrigin {
+                            node,
+                            source_kind: crate::labels::infer_source_kind(source, &call.callee),
+                            source_span: Some(call.span),
+                        },
+                    );
+                }
+            }
+        }
+
         (caps_out, origins)
     }
 }
@@ -443,6 +895,7 @@ fn is_value_predicate(method: &str) -> bool {
     )
 }
 
+#[cfg(feature = "dynamic")]
 /// A source call nested inside a sink call's arguments.  See
 /// [`NestedOperands::nested_sources`].
 pub(super) struct NestedSource<'a> {
@@ -453,6 +906,21 @@ pub(super) struct NestedSource<'a> {
     pub(super) confined: bool,
     /// The source caps come from the callee summary, not a label.
     pub(super) via_summary: bool,
+}
+#[cfg(not(feature = "dynamic"))]
+/// A source call nested inside a sink call's arguments.  See
+/// [`NestedOperands::nested_sources`].
+pub(super) struct NestedSource<'a> {
+    pub(super) caps: Cap,
+    pub(super) slot: CallSlot,
+    pub(super) callee: &'a str,
+    pub(super) span: (usize, usize),
+    pub(super) confined: bool,
+    /// The source caps come from the callee summary, not a label.
+    pub(super) via_summary: bool,
+    /// Origins of a getter's stored field taint; `None` for a source call,
+    /// whose origin is the call itself.
+    pub(super) origins: Option<SmallVec<[TaintOrigin; 2]>>,
 }
 
 /// Cheap pre-check for [`NestedOperands::expression_sources`]: the node has
@@ -865,17 +1333,42 @@ pub(super) fn add_nested_source_values(
             continue;
         }
         via_summary |= src.via_summary;
+        #[cfg(feature = "dynamic")]
         let origin = TaintOrigin {
             node: sink_node,
             source_kind: crate::labels::infer_source_kind(src.caps, src.callee),
             source_span: Some(src.span),
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let new_origins: SmallVec<[TaintOrigin; 2]> = match &src.origins {
+            Some(field_origins) => field_origins.clone(),
+            None => SmallVec::from_elem(
+                TaintOrigin {
+                    node: sink_node,
+                    source_kind: crate::labels::infer_source_kind(src.caps, src.callee),
+                    source_span: Some(src.span),
+                },
+                1,
+            ),
+        };
+
         match out.iter_mut().find(|(v, _, _)| *v == sink_value) {
             Some((_, caps, origins)) => {
                 *caps |= src.caps;
+                #[cfg(feature = "dynamic")]
                 super::push_origin_bounded(origins, origin);
+
+                #[cfg(not(feature = "dynamic"))]
+                for o in new_origins {
+                    super::push_origin_bounded(origins, o);
+                }
             }
+            #[cfg(feature = "dynamic")]
             None => out.push((sink_value, src.caps, SmallVec::from_elem(origin, 1))),
+
+            #[cfg(not(feature = "dynamic"))]
+            None => out.push((sink_value, src.caps, new_origins)),
         }
     }
     via_summary

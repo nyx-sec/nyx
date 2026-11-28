@@ -116,6 +116,7 @@ impl CfgAnalysis for UnreachableCode {
 
             let callee_desc = info.call.callee.as_deref().unwrap_or("(unknown)");
 
+            #[cfg(feature = "dynamic")]
             findings.push(CfgFinding {
                 rule_id: rule_id.to_string(),
                 severity,
@@ -124,6 +125,18 @@ impl CfgAnalysis for UnreachableCode {
                 message: format!("{title}: `{callee_desc}` is unreachable and will never execute"),
                 evidence: vec![idx],
                 score: None,
+            });
+
+            #[cfg(not(feature = "dynamic"))]
+            findings.push(CfgFinding {
+                rule_id: rule_id.to_string(),
+                severity,
+                confidence: Confidence::High,
+                span: info.ast.span,
+                message: format!("{title}: `{callee_desc}` is unreachable and will never execute"),
+                evidence: vec![idx],
+                score: None,
+                quality: false,
             });
         }
 

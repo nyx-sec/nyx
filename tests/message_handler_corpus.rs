@@ -694,7 +694,7 @@ fn detect_collision_fixture_with_receiver(
     receiver_ty: &str,
 ) -> Option<FrameworkBinding> {
     let bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        std::path::Path::new(env!("NYX_TEST_DATA_ROOT"))
             .join("tests/fixtures/fp_guards/broker_adapter_collisions")
             .join(fixture),
     )
