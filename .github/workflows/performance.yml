@@ -6,11 +6,13 @@ on:
     paths:
       - 'src/**'
       - 'benches/**'
+      - 'tests/dynamic_fixtures/chain_composer/python/flask_eval/app.py'
       - 'build.rs'
+      - 'default-nyx.conf'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/performance.yml'
-      - '.github/scripts/performance-*'
+      - '.github/scripts/performance*'
   # Fork PRs get a read-only token, so run those by hand after reviewing the diff.
   workflow_dispatch:
     inputs:
@@ -51,17 +53,28 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
 
+      - name: Test benchmark reporting
+        run: python3 -B .github/scripts/performance-report-test.py
+
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           cache: true
           cache-key: performance
 
+      - name: Check out Express workload
+        uses: actions/checkout@v6
+        with:
+          repository: expressjs/express
+          ref: 6340c1eaaedc0ddcae8be8df2cdb1d2e961cbf2f
+          path: .performance-corpus/express
+          persist-credentials: false
+
       - name: Benchmark base and PR
         env:
           BASE: ${{ steps.revisions.outputs.base }}
           HEAD: ${{ steps.revisions.outputs.head }}
-        run: bash .github/scripts/performance-measure.sh "$BASE" "$HEAD" results
+        run: bash .github/scripts/performance-measure.sh "$BASE" "$HEAD" results .performance-corpus/express
 
       - name: Write summary
         if: always()
