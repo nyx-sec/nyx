@@ -28,12 +28,16 @@ concurrency:
   group: performance-${{ github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
+env:
+  PERF_ROUNDS: 2
+  PERF_DRIVER: ${{ github.event_name == 'workflow_dispatch' && '.performance-driver/.github/scripts' || '.github/scripts' }}
+
 jobs:
-  measure:
-    name: Measure
+  revisions:
+    name: Benchmark revisions
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
     outputs:
       base: ${{ steps.revisions.outputs.base }}
       head: ${{ steps.revisions.outputs.head }}
@@ -53,16 +57,90 @@ jobs:
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
 
+      # A dispatched PR may predate this workflow's driver and artifact format.
+      - &checkout-dispatch-driver
+        name: Check out workflow driver
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          path: .performance-driver
+          persist-credentials: false
+
       - name: Test benchmark reporting
-        run: python3 -B .github/scripts/performance-report-test.py
+        run: python3 -B "$PERF_DRIVER/performance-report-test.py"
+
+  build:
+    name: Build benchmark (${{ matrix.role }})
+    needs: revisions
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [base, head]
+    env:
+      BASE: ${{ needs.revisions.outputs.base }}
+      HEAD: ${{ needs.revisions.outputs.head }}
+      ROLE: ${{ matrix.role }}
+    steps:
+      - &checkout-sources
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.revisions.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - *checkout-dispatch-driver
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           cache: true
-          cache-key: performance
+          cache-shared-key: benchmark-gate-release-benchmark-gate
+          cache-save-if: false
+
+      - name: Build benchmark and scanner
+        run: |
+          bash "$PERF_DRIVER/performance-measure.sh" --build "$ROLE" "$BASE" "$HEAD" bundle
+          strip --strip-debug "bundle/$ROLE.bin" "bundle/$ROLE.cli"
+
+      - uses: actions/upload-artifact@v7
+        if: '!cancelled()'
+        with:
+          name: performance-build-${{ matrix.role }}
+          path: bundle
+          overwrite: true
+          retention-days: 14
+
+  sample:
+    name: Benchmark (${{ matrix.worker }})
+    needs: [revisions, build]
+    if: "!cancelled() && needs.revisions.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [phases-a, phases-b, scans]
+    env:
+      BASE: ${{ needs.revisions.outputs.base }}
+      HEAD: ${{ needs.revisions.outputs.head }}
+      PERF_WORKER: ${{ matrix.worker }}
+      PERF_BUILDS: builds
+    steps:
+      - *checkout-sources
+      - *checkout-dispatch-driver
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: performance-build-*
+          merge-multiple: true
+          path: builds
 
       - name: Check out Express workload
+        if: matrix.worker == 'scans'
         uses: actions/checkout@v6
         with:
           repository: expressjs/express
@@ -70,28 +148,73 @@ jobs:
           path: .performance-corpus/express
           persist-credentials: false
 
-      - name: Benchmark base and PR
+      - name: Measure alternating base and PR rounds
+        run: bash "$PERF_DRIVER/performance-measure.sh" "$BASE" "$HEAD" results .performance-corpus/express
+
+      - uses: actions/upload-artifact@v7
+        if: '!cancelled()'
+        with:
+          name: performance-samples-${{ matrix.worker }}
+          path: results
+          overwrite: true
+          retention-days: 14
+
+  measure:
+    name: Measure
+    needs: [revisions, build, sample]
+    if: "!cancelled() && needs.revisions.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      report-id: ${{ steps.report.outputs.artifact-id }}
+    env:
+      BASE: ${{ needs.revisions.outputs.base }}
+      HEAD: ${{ needs.revisions.outputs.head }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.revisions.outputs.head }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: performance-samples-*
+          merge-multiple: true
+          path: results
+
+      - name: Collect all phase and scan measurements
         env:
-          BASE: ${{ steps.revisions.outputs.base }}
-          HEAD: ${{ steps.revisions.outputs.head }}
-        run: bash .github/scripts/performance-measure.sh "$BASE" "$HEAD" results .performance-corpus/express
+          JOBS_PASSED: ${{ needs.build.result == 'success' && needs.sample.result == 'success' }}
+        run: |
+          mkdir -p results
+          python3 .github/scripts/performance-report.py collect --workers --raw results/raw --output results/report.json \
+            --base "$BASE" --head "$HEAD" --bench pipeline --harness shared --rounds "$PERF_ROUNDS"
+          # A retry that fails before upload can leave its previous artifact in the run.
+          if [[ $JOBS_PASSED != true ]]; then
+            rm results/report.json
+            echo "::error::A benchmark job failed before publishing its failure details."
+            exit 1
+          fi
 
       - name: Write summary
         if: always()
         run: python3 .github/scripts/performance-report.py render results/report.json >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v7
-        if: always()
+      - id: report
+        uses: actions/upload-artifact@v7
+        if: '!cancelled()'
         with:
           name: performance-${{ github.run_attempt }}
           path: |
             results/report.json
             results/logs/
+          overwrite: true
           retention-days: 14
 
   comment:
     name: PR comment
-    needs: measure
+    needs: [revisions, measure]
     if: always() && !cancelled() && needs.measure.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -102,20 +225,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           # This job has a write token. Manual runs may target fork PRs, so use master's scripts.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.measure.outputs.head }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.revisions.outputs.head }}
           sparse-checkout: .github/scripts
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
+        if: needs.measure.outputs.report-id != ''
         continue-on-error: true
         with:
-          name: performance-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.measure.outputs.report-id }}
+          merge-multiple: true
           path: results
 
       - name: Render comment
         env:
-          BASE: ${{ needs.measure.outputs.base }}
-          HEAD: ${{ needs.measure.outputs.head }}
+          BASE: ${{ needs.revisions.outputs.base }}
+          HEAD: ${{ needs.revisions.outputs.head }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 .github/scripts/performance-report.py render results/report.json \
@@ -123,7 +248,7 @@ jobs:
 
       - uses: actions/github-script@v9
         env:
-          HEAD: ${{ needs.measure.outputs.head }}
+          HEAD: ${{ needs.revisions.outputs.head }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
         with:
           script: |

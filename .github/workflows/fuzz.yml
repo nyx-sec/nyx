@@ -6,13 +6,16 @@ on:
   schedule:
     # Long-form weekly run, Sundays at 06:00 UTC.
     - cron: "0 6 * * 0"
+    # Nightly rustc changes the dependency cache key each day. Sunday already
+    # populates it during the full run.
+    - cron: "25 9 * * 1-6"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.schedule == '25 9 * * 1-6' && 'warm-nightly' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -28,10 +31,30 @@ jobs:
         .github/workflows/fuzz.yml
         .github/workflows/pr-paths.yml
 
+  warm-dependencies:
+    name: Warm nightly compiler dependencies
+    if: github.event_name == 'schedule' && github.event.schedule == '25 9 * * 1-6'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          cache-shared-key: fuzz
+          cache-workspaces: &fuzz-workspaces |
+            .
+            fuzz
+          cache-on-failure: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Compile with the PR instrumentation
+        run: cargo fuzz build --target x86_64-unknown-linux-gnu scan_bytes
+
   scan-bytes:
     name: fuzz-scan_bytes
     needs: changes
-    if: &run-target ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
+    if: &run-target ${{ !cancelled() && github.event.schedule != '25 9 * * 1-6' && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
     runs-on: ubuntu-latest
     env:
       FUZZ_TARGET: scan_bytes
@@ -44,9 +67,8 @@ jobs:
           toolchain: nightly
           cache: true
           cache-shared-key: fuzz
-          cache-workspaces: |
-            .
-            fuzz
+          cache-workspaces: *fuzz-workspaces
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && env.FUZZ_TARGET == 'scan_bytes' }}
 
       - uses: taiki-e/install-action@v2
         with:
@@ -126,7 +148,7 @@ jobs:
                     -o -name '*.rb' -o -name '*.php' -o -name '*.c' \
                     -o -name '*.cpp' \))
           fi
-          echo "Corpus dir: $(ls "$dest" | wc -l) files"
+          echo "Corpus dir: $(find "$dest" -maxdepth 1 -type f -printf . | wc -c) files"
 
       - name: Choose fuzz duration
         id: budget
@@ -178,7 +200,7 @@ jobs:
     runs-on: ubuntu-latest
     # Run only on schedule and manual dispatch — 50 k iterations per cap is
     # too slow for PR checks but is the right cadence for weekly corpus growth.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 6 * * 0' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
