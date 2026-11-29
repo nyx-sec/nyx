@@ -215,6 +215,7 @@ fn build_taint_diag(
     path: &Path,
     src: &[u8],
     scan_root: Option<&Path>,
+    #[cfg(not(feature = "dynamic"))] lang: Lang,
 ) -> Option<Diag> {
     let call_site_byte = cfg_graph[finding.sink].classification_span().0;
     let call_site_point = byte_offset_to_point(tree, call_site_byte);
@@ -456,6 +457,18 @@ fn build_taint_diag(
             })
             .fold(0u32, |acc, b| acc | b)
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    if finding.symbolic.is_some()
+        && let Some(note) = crate::symex::witness::transform_mismatch_note(
+            finding,
+            cfg_graph,
+            lang,
+            Cap::from_bits_truncate(sink_caps_bits),
+        )
+    {
+        evidence_notes.push(note);
+    }
 
     // Cap-specific rule-id routing.
     //
@@ -1221,6 +1234,45 @@ fn is_nonprod_path(path: &Path) -> bool {
     is_test_file(path) || is_spec_tree_path(path)
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Whether a Rust file only runs under cargo on the developer's or CI's
+/// machine: a Cargo build script (`build.rs` next to the package's
+/// `Cargo.toml`) or a file whose inner attributes include `#![cfg(test)]`,
+/// which the compiler leaves out of every non-test build.  Environment
+/// variables such code reads (`OUT_DIR`, `CARGO_MANIFEST_DIR`, a test
+/// database URL) are set by whoever runs cargo, so they are not a deployment
+/// input.  `path` is the file on disk; `root` its syntax tree.
+fn rust_cargo_build_or_test_only_file(
+    root: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    path: &Path,
+) -> bool {
+    if path.file_name().is_some_and(|n| n == "build.rs")
+        && path
+            .parent()
+            .is_some_and(|dir| dir.join("Cargo.toml").is_file())
+    {
+        return true;
+    }
+    // Inner attributes come before the first item; comments may sit
+    // between them.
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "inner_attribute_item" => {
+                let text = child.utf8_text(bytes).unwrap_or_default();
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact == "#![cfg(test)]" {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Normalize a callee description for display.
 fn sanitize_desc(s: &str) -> String {
     crate::fmt::normalize_snippet(s)
@@ -1255,6 +1307,7 @@ fn downgrade_severity(s: Severity) -> Severity {
 #[doc(hidden)]
 pub mod benchmark;
 
+#[cfg(feature = "dynamic")]
 /// Level 1: parsed tree + lang info. No CFG construction.
 struct ParsedSource<'a> {
     tree: tree_sitter::Tree,
@@ -1267,6 +1320,38 @@ struct ParsedSource<'a> {
     /// read this one.
     rel_path: &'a Path,
     file_path_str: Cow<'a, str>,
+    /// Registers `bytes` as this thread's validated source (once, on parse) so
+    /// node-text extraction can slice the pre-validated bytes as `&str` instead
+    /// of re-validating each range. Kept last so its `Drop` clears the thread-
+    /// local registration before the borrowed `bytes` can be freed by the
+    /// caller. See [`crate::cfg::ValidSourceGuard`].
+    _valid_source: crate::cfg::ValidSourceGuard,
+}
+//  ParsedSource + ParsedFile: shared parse/CFG pipeline
+
+#[cfg(not(feature = "dynamic"))]
+/// Level 1: parsed tree + lang info. No CFG construction.
+struct ParsedSource<'a> {
+    tree: tree_sitter::Tree,
+    ts_lang: Language,
+    lang_slug: &'static str,
+    bytes: &'a [u8],
+    path: &'a Path,
+    /// `path` relative to the scan root (see [`scan_relative_path`]).  The
+    /// path-shape classifiers (test file, non-production, vendored asset)
+    /// read this one.
+    rel_path: &'a Path,
+    file_path_str: Cow<'a, str>,
+    /// Identifier positions and JS exports, built on the first weak-hash or
+    /// insecure-random match (Layer P).
+    crypto_names: std::cell::OnceCell<crate::patterns::crypto_purpose::NameIndex>,
+    /// Java pattern layer J: per-file memo of the local-variable walks behind
+    /// [`java_local_holds`], so many reflective calls on one local walk its
+    /// method once per check.
+    java_method_locals: JavaMemo,
+    /// Java pattern layer J3: per-file memo of the declared-type walks behind
+    /// [`java_readobject_receiver_is_format_reader`].
+    java_reader_types: JavaReaderMemo,
     /// Registers `bytes` as this thread's validated source (once, on parse) so
     /// node-text extraction can slice the pre-validated bytes as `&str` instead
     /// of re-validating each range. Kept last so its `Drop` clears the thread-
@@ -1342,16 +1427,36 @@ impl<'a> ParsedSource<'a> {
         // per-node `slice_str` fast path can skip re-validation. The guard's
         // registration is torn down when `ParsedSource` drops.
         let _valid_source = crate::cfg::ValidSourceGuard::new(bytes);
-        Ok(Some(Self {
-            tree,
-            ts_lang,
-            lang_slug,
-            bytes,
-            path,
-            rel_path,
-            file_path_str,
-            _valid_source,
-        }))
+        #[cfg(feature = "dynamic")]
+        {
+            Ok(Some(Self {
+                tree,
+                ts_lang,
+                lang_slug,
+                bytes,
+                path,
+                rel_path,
+                file_path_str,
+                _valid_source,
+            }))
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            Ok(Some(Self {
+                tree,
+                ts_lang,
+                lang_slug,
+                bytes,
+                path,
+                rel_path,
+                file_path_str,
+                crypto_names: std::cell::OnceCell::new(),
+                java_method_locals: Default::default(),
+                java_reader_types: Default::default(),
+                _valid_source,
+            }))
+        }
     }
 
     /// Run AST pattern queries and return diagnostics.
@@ -1653,6 +1758,30 @@ impl<'a> ParsedSource<'a> {
         {
             return None;
         }
+        #[cfg(not(feature = "dynamic"))]
+        // Layer P: weak hash / insecure random whose every use is shown to
+        // be a non-security use: an HTTP cache validator, a key of a memo
+        // table the file creates, a timer delay, a sampling comparison, a
+        // layout value, or a discarded result.  Any use the check cannot
+        // see or classify (another file, an unknown call, a visible field,
+        // a response, a comparison) keeps the finding.  See
+        // `patterns::crypto_purpose`.
+        if let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id) {
+            use crate::patterns::crypto_purpose as cp;
+            let index = self
+                .crypto_names
+                .get_or_init(|| cp::NameIndex::build(self.tree.root_node(), self.bytes));
+            if !cp::has_security_purpose(
+                kind,
+                cp::Lang::from_slug(self.lang_slug),
+                vuln_node.unwrap_or(cap_node),
+                self.bytes,
+                index,
+            ) {
+                return None;
+            }
+        }
+
         // Layer G: Python `<env>.from_string(...)` where `<env>` is a
         // Jinja2 *sandboxed* environment
         // (`jinja2.sandbox.SandboxedEnvironment` /
@@ -1791,6 +1920,7 @@ impl<'a> ParsedSource<'a> {
         {
             return None;
         }
+        #[cfg(feature = "dynamic")]
         // Layer J: Java `x.invoke(..)` that cannot be
         // `java.lang.reflect.Method.invoke`.  The query matches any call
         // named `invoke` with a receiver and an argument, which also picks
@@ -1805,6 +1935,36 @@ impl<'a> ParsedSource<'a> {
         {
             return None;
         }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Layer J: Java `x.invoke(..)` that cannot be
+        // `java.lang.reflect.Method.invoke`.  The query matches any call
+        // named `invoke` with a receiver and an argument, which also picks
+        // up user interfaces, builder DSLs, JMX and Mockito verifications.
+        // A lambda in the first slot or a receiver declared as some other
+        // type rules the reflective method out; an undeclared or computed
+        // receiver stays flagged.
+        if meta.id == "java.reflection.method_invoke"
+            && self.lang_slug == "java"
+            && let Some(call) = vuln_node.or_else(|| find_enclosing_call(cap_node))
+            && (!java_invoke_may_be_reflective(call, self.bytes)
+                || java_invoke_target_named_by_literal(call, self.bytes, &self.java_method_locals))
+        {
+            return None;
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Layer J3: Java `x.readObject()` whose receiver is declared as an
+        // imported library reader that parses its own format (ASN.1, PEM,
+        // JSON-P), not `java.io.ObjectInputStream`.
+        if meta.id == "java.deser.readobject"
+            && self.lang_slug == "java"
+            && let Some(call) = vuln_node.filter(|v| v.kind() == "method_invocation")
+            && java_readobject_receiver_is_format_reader(call, self.bytes, &self.java_reader_types)
+        {
+            return None;
+        }
+
         let point = cap_node.start_position();
         Some(Diag {
             path: self.path.to_string_lossy().into_owned(),
@@ -2083,6 +2243,19 @@ impl<'a> ParsedFile<'a> {
             }
         }
 
+        #[cfg(not(feature = "dynamic"))]
+        // Whether each function reads attacker input, and the calls made with
+        // a value by those that do and by top-level code, so pass 2 can
+        // account for the callers of a helper in another file
+        // (`cfg_analysis::annotate_summaries`).
+        cfg_analysis::annotate_summaries(
+            &self.file_cfg.bodies,
+            &self.file_cfg.entry_kinds,
+            &self.source.tree,
+            self.source.bytes,
+            &mut out,
+        );
+
         // Rust-specific enrichment: derive the crate-relative module path for
         // this file and parse every top-level `use` declaration into an alias
         // map. The information lets the call graph resolve same-name functions
@@ -2333,6 +2506,7 @@ impl<'a> ParsedFile<'a> {
         // already proved cannot reach a privileged location.
         let path_safe_suppressed_spans =
             crate::taint::ssa_transfer::take_path_safe_suppressed_spans();
+        #[cfg(feature = "dynamic")]
         for finding in &taint_results {
             let body_cfg = &self.file_cfg.body(finding.body_id).graph;
 
@@ -2380,6 +2554,74 @@ impl<'a> ParsedFile<'a> {
             }
         }
 
+        #[cfg(not(feature = "dynamic"))]
+        let env_set_by_cargo_run = caller_lang == Lang::Rust
+            && !cfg.scanner.include_nonprod
+            && !taint_results.is_empty()
+            && rust_cargo_build_or_test_only_file(
+                self.source.tree.root_node(),
+                self.source.bytes,
+                self.source.path,
+            );
+
+        #[cfg(not(feature = "dynamic"))]
+        for finding in &taint_results {
+            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+
+            // Suppress internal redirect taint findings: res.redirect(`/path/...`)
+            // with an origin-locking prefix is server-relative, not an open
+            // redirect.
+            let sink_info = &body_cfg[finding.sink];
+            let sink_is_url = sink_info.taint.labels.iter().any(
+                |l| matches!(l, DataLabel::Sink(c) if c.intersects(Cap::SSRF | Cap::OPEN_REDIRECT)),
+            );
+            if sink_is_url
+                && crate::cfg_analysis::guards::redirect_target_origin_locked(
+                    sink_info,
+                    self.source.bytes,
+                )
+            {
+                continue;
+            }
+
+            // A flow analysed in a test file whose sink sits in another,
+            // non-test file: the test supplies mock inputs (`req.query = {..}`),
+            // which no attacker controls, and the production flow into that
+            // sink is reported from the production file's own sources.
+            if !cfg.scanner.include_nonprod
+                && let Some(loc) = finding.primary_location.as_ref()
+                && (is_test_file(self.source.rel_path)
+                    || is_test_support_path(self.source.rel_path))
+                && !is_test_file(Path::new(&loc.file_rel))
+                && !is_test_support_path(Path::new(&loc.file_rel))
+                && resolve_file_rel(&loc.file_rel, scan_root, self.source.path)
+                    != self.source.path.to_string_lossy()
+            {
+                continue;
+            }
+
+            // Environment values read by a Cargo build script or by a file
+            // compiled only for tests come from the developer or CI running
+            // cargo, not from a deployment.
+            if env_set_by_cargo_run
+                && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
+            {
+                continue;
+            }
+
+            if let Some(diag) = build_taint_diag(
+                finding,
+                body_cfg,
+                &self.source.tree,
+                self.source.path,
+                self.source.bytes,
+                scan_root,
+                caller_lang,
+            ) {
+                out.push(diag);
+            }
+        }
+
         // ── CFG structural analyses (per body) ─────────────────────────
         let taint_active = global_summaries.is_some() || !taint_results.is_empty();
         // Pre-compute, per body, the set of variable names whose
@@ -2396,6 +2638,7 @@ impl<'a> ParsedFile<'a> {
         let module_constants = cfg_analysis::module_constant_names(&self.file_cfg.bodies);
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
+        #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
             let body_taint: Vec<_> = taint_results
                 .iter()
@@ -2545,7 +2788,196 @@ impl<'a> ParsedFile<'a> {
                     stable_hash: 0,
                 });
             }
-        } // end for body in bodies (CFG structural analyses)
+        }
+        #[cfg(not(feature = "dynamic"))]
+        let noreturn_functions =
+            cfg_analysis::error_handling::noreturn_function_names(&self.file_cfg.bodies);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Sinks the taint engine proved read nothing but constants and
+        // proven operator-config reads: an operator-set value is no more an
+        // input than a literal, so the structural rule has nothing to report
+        // there.  A sink that also reads a formal, a call result or any other
+        // value the proof cannot account for is left to the rule.
+        let operator_only_sinks = proven_operator_only_sinks();
+
+        #[cfg(not(feature = "dynamic"))]
+        let input_bodies = cfg_analysis::input_reachable_bodies(
+            &self.file_cfg.bodies,
+            &self.file_cfg.entry_kinds,
+            &self.source.tree,
+            self.source.bytes,
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        let param_facts = cfg_analysis::FileFacts::default();
+
+        #[cfg(not(feature = "dynamic"))]
+        for body in &self.file_cfg.bodies {
+            let body_taint: Vec<_> = taint_results
+                .iter()
+                .filter(|f| f.body_id == body.meta.id)
+                .cloned()
+                .collect();
+            let body_const_facts = self.body_const_facts(body);
+            // Parameters a closure or nested function can read from the
+            // functions around it (the top-level body has none).
+            let mut captured_params: Vec<String> = Vec::new();
+            let mut parent = body.meta.parent_body_id;
+            while let Some(pid) = parent {
+                let outer = self.file_cfg.body(pid);
+                if outer.meta.kind == crate::cfg::BodyKind::TopLevel {
+                    break;
+                }
+                captured_params.extend(outer.meta.params.iter().cloned());
+                parent = outer.meta.parent_body_id;
+            }
+            let enclosing_names = cfg_analysis::enclosing_names(&self.file_cfg.bodies, body);
+            let cfg_ctx = cfg_analysis::AnalysisContext {
+                cfg: &body.graph,
+                entry: body.entry,
+                lang: caller_lang,
+                source_bytes: self.source.bytes,
+                func_summaries: self.local_summaries(),
+                global_summaries,
+                ssa_summaries: Some(ssa_summaries),
+                taint_findings: &body_taint,
+                analysis_rules: self.rules_ref(),
+                taint_active,
+                body_const_facts,
+                type_facts: body_const_facts.map(|f| &f.type_facts),
+                auth_decorators: &body.meta.auth_decorators,
+                closure_released_var_names: Some(
+                    closure_released_per_body
+                        .get(&body.meta.id)
+                        .unwrap_or(&empty_set),
+                ),
+                class_constant_scalars: Some(&self.file_cfg.class_constant_scalars),
+                body_params: &body.meta.params,
+                captured_params: &captured_params,
+                module_constants: Some(&module_constants),
+                module_constant_collections: Some(&module_constant_collections),
+                noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
+                body_takes_input: input_bodies.contains(&body.meta.id),
+                enclosing_names: &enclosing_names,
+                param_facts: Some(&param_facts),
+            };
+            for cf in cfg_analysis::run_all(&cfg_ctx) {
+                if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
+                {
+                    continue;
+                }
+                // Layer C4 mirror at the CFG-emission point: Python
+                // `pickle.loads` / `yaml.load` / `shelve.open` calls
+                // wrapped inside a `unittest.TestCase` literal-bound
+                // assertion fire `cfg-unguarded-sink` because the
+                // structural rule has no taint context.  Apply the
+                // same recogniser used by the AST-pattern layer so
+                // both sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "python"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_python_deser_inside_unittest_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                // Layer C5 mirror: Ruby `Marshal.load` / `YAML.load` /
+                // `Psych.load` inside Minitest / RSpec assertions also
+                // fire `cfg-unguarded-sink` from the structural rule
+                // (which has no taint context).  Apply the same
+                // recogniser used by the AST-pattern layer so both
+                // sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "ruby"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_ruby_deser_inside_test_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                let point = byte_offset_to_point(&self.source.tree, cf.span.0);
+                let cfg_confidence = Some(match cf.confidence {
+                    cfg_analysis::Confidence::High => crate::evidence::Confidence::High,
+                    cfg_analysis::Confidence::Medium => crate::evidence::Confidence::Medium,
+                    cfg_analysis::Confidence::Low => crate::evidence::Confidence::Low,
+                });
+                // Carry the sink node's resolved Sink caps onto the structural
+                // finding's evidence so downstream cap-classification (and the
+                // eval `cap_of`) buckets `cfg-unguarded-sink` under its real cap
+                // (sqli/cmdi/ssrf/…) instead of the catch-all `other`. Without
+                // this every taint-less structural sink finding fell through to
+                // `other`, hiding real recall (e.g. dvpwa `cur.execute` SQLi)
+                // and inflating the `other` bucket. Non-sink structural findings
+                // (resource-leak, auth-gap) carry no Sink label, so this is 0.
+                let cf_sink_caps: u32 = cf
+                    .evidence
+                    .first()
+                    .map(|&n| {
+                        cfg_ctx.cfg[n].taint.labels.iter().fold(0u32, |acc, l| {
+                            if let crate::labels::DataLabel::Sink(c) = l {
+                                acc | c.bits()
+                            } else {
+                                acc
+                            }
+                        })
+                    })
+                    .unwrap_or(0);
+                let cf_category = if cf.quality {
+                    FindingCategory::Quality
+                } else {
+                    FindingCategory::for_structural_rule(&cf.rule_id)
+                };
+                out.push(Diag {
+                    path: self.source.path.to_string_lossy().into_owned(),
+                    line: point.row + 1,
+                    col: point.column + 1,
+                    severity: cf.severity,
+                    id: cf.rule_id,
+                    category: cf_category,
+                    path_validated: false,
+                    guard_kind: None,
+                    message: Some(cf.message),
+                    labels: vec![],
+                    confidence: cfg_confidence,
+                    evidence: Some(Evidence {
+                        source: None,
+                        sink: Some(SpanEvidence {
+                            path: self.source.path.to_string_lossy().into_owned(),
+                            line: (point.row + 1) as u32,
+                            col: (point.column + 1) as u32,
+                            kind: "sink".into(),
+                            snippet: None,
+                        }),
+                        sink_caps: cf_sink_caps,
+                        guards: vec![],
+                        sanitizers: vec![],
+                        state: None,
+                        notes: vec![],
+                        ..Default::default()
+                    }),
+                    rank_score: None,
+                    rank_reason: None,
+                    exposure: None,
+                    suppressed: false,
+                    suppression: None,
+                    triage_state: "open".to_string(),
+                    triage_note: String::new(),
+                    rollup: None,
+                    finding_id: String::new(),
+                    alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
+                });
+            }
+        }
+        // end for body in bodies (CFG structural analyses)
 
         // ── State-model dataflow analysis (per body) ─────────────────────
         if cfg.scanner.enable_state_analysis {
@@ -4794,6 +5226,7 @@ fn is_ruby_eval_string_arg(cap_node: tree_sitter::Node) -> bool {
     false
 }
 
+#[cfg(feature = "dynamic")]
 /// A `execute*` call on an instance receiver is judged JDBC.  With no
 /// receiver or a class-name receiver, the concatenation must contain a string
 /// literal that starts like a SQL statement.
@@ -4850,6 +5283,308 @@ fn java_execute_concat_may_be_sql(call: tree_sitter::Node, bytes: &[u8]) -> bool
         stack.extend(n.named_children(&mut w));
     }
     false
+}
+#[cfg(not(feature = "dynamic"))]
+/// A `execute*` call on an instance receiver is judged JDBC.  With no
+/// receiver or a class-name receiver, the concatenation must contain a string
+/// literal that starts like a SQL statement and is not the head of a command
+/// line for a CLI tool ([`java_execute_arg_is_command_line`]).
+fn java_execute_concat_may_be_sql(call: tree_sitter::Node, bytes: &[u8]) -> bool {
+    let class_like = |t: &str| {
+        let mut ch = t.chars();
+        ch.next().is_some_and(|c| c.is_ascii_uppercase())
+            && ch
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if let Some(o) = call.child_by_field_name("object") {
+        let Ok(t) = o.utf8_text(bytes) else {
+            return true;
+        };
+        if !class_like(t) {
+            return true;
+        }
+    }
+    let Some(arg) = call
+        .child_by_field_name("arguments")
+        .and_then(|a| a.named_child(0))
+    else {
+        return true;
+    };
+    let mut literals = Vec::new();
+    let mut stack = vec![arg];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "string_literal" {
+            literals.push(n);
+            continue;
+        }
+        let mut w = n.walk();
+        stack.extend(n.named_children(&mut w));
+    }
+    let command_head = java_execute_arg_is_command_line(arg, &literals, bytes).map(|h| h.id());
+    literals.iter().any(|lit| {
+        lit.utf8_text(bytes).is_ok_and(|raw| {
+            let t = java_string_literal_text(raw).to_ascii_lowercase();
+            let t = t.trim_start();
+            [
+                "select ",
+                "insert ",
+                "update ",
+                "delete ",
+                "drop ",
+                "create ",
+                "alter ",
+                "call ",
+                "merge ",
+                "with ",
+                "replace ",
+                "truncate ",
+            ]
+            .iter()
+            .any(|k| t.starts_with(k))
+                && command_head != Some(lit.id())
+        })
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The characters a Java string literal's source text `raw` stands for, with
+/// the surrounding quotes removed and the common escapes (`\"`, `\'`, `\\`,
+/// `\n`, `\t`, `\r`) decoded, the whitespace ones to a space.  Other escapes
+/// are kept as written.
+fn java_string_literal_text(raw: &str) -> String {
+    let delimiter = if raw.starts_with(r#"""""#) {
+        r#"""""#
+    } else {
+        r#"""#
+    };
+    let inner = raw
+        .strip_prefix(delimiter)
+        .and_then(|s| s.strip_suffix(delimiter))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(e @ ('"' | '\'' | '\\')) => out.push(e),
+            Some('n' | 't' | 'r') => out.push(' '),
+            Some(e) => {
+                out.push('\\');
+                out.push(e);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_decodes_a_quoted_label_at_the_end_of_a_literal() {
+    assert_eq!(java_string_literal_text(r#""say \"hi\"""#), r#"say "hi""#);
+    assert_eq!(java_string_literal_text(r#""""#), "");
+    assert_eq!(
+        java_string_literal_text("\"\"\"\nlabel\n\"\"\""),
+        "\nlabel\n"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the source text of a Java string literal may hold a line break:
+/// a text block, a raw line break, or a `\n`, `\r`, octal or unicode escape.
+fn java_literal_may_break_line(raw: &str) -> bool {
+    if raw.starts_with("\"\"\"") || raw.contains(['\n', '\r']) {
+        return true;
+    }
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            if matches!(b[i + 1], b'n' | b'r' | b'u' | b'0'..=b'7') {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The operands of the `+` chain `e`, left to right, with parentheses around
+/// inner `+` chains removed.
+fn java_concat_leaves<'t>(e: tree_sitter::Node<'t>, out: &mut Vec<tree_sitter::Node<'t>>) {
+    let mut e = e;
+    while e.kind() == "parenthesized_expression"
+        && let Some(inner) = e.named_child(0)
+        && inner.kind() == "binary_expression"
+    {
+        e = inner;
+    }
+    let is_plus = e.kind() == "binary_expression"
+        && e.child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "+");
+    match (
+        is_plus,
+        e.child_by_field_name("left"),
+        e.child_by_field_name("right"),
+    ) {
+        (true, Some(l), Some(r)) => {
+            java_concat_leaves(l, out);
+            java_concat_leaves(r, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `w` is a long command-line option: `--name` or `--name=value`,
+/// where `name` has two or more letters, digits or dashes and starts with a
+/// letter.
+fn java_is_long_option(w: &str) -> bool {
+    w.strip_prefix("--").is_some_and(|long| {
+        let name = long.split('=').next().unwrap_or("");
+        name.len() >= 2
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether operand `e` of a `+` chain opens with a long option
+/// ([`java_is_long_option`]) on every path: its leftmost operand is a
+/// literal whose first word is one, or it is a conditional whose branches
+/// both open so.
+fn java_operand_opens_with_option(e: tree_sitter::Node, bytes: &[u8], depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let mut e = e;
+    while e.kind() == "parenthesized_expression"
+        && let Some(inner) = e.named_child(0)
+    {
+        e = inner;
+    }
+    if e.kind() == "ternary_expression" {
+        return ["consequence", "alternative"].iter().all(|f| {
+            e.child_by_field_name(f)
+                .is_some_and(|b| java_operand_opens_with_option(b, bytes, depth - 1))
+        });
+    }
+    let mut leaves = Vec::new();
+    java_concat_leaves(e, &mut leaves);
+    let Some(&first) = leaves.first() else {
+        return false;
+    };
+    if first.kind() == "string_literal" {
+        first.utf8_text(bytes).is_ok_and(|raw| {
+            java_string_literal_text(raw)
+                .split_whitespace()
+                .next()
+                .is_some_and(java_is_long_option)
+        })
+    } else {
+        first.id() != e.id() && java_operand_opens_with_option(first, bytes, depth - 1)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The command-line proof behind [`java_execute_concat_may_be_sql`]: the
+/// head literal of `arg` when the whole argument reads as a command line for
+/// a CLI tool and cannot be the text of a SQL statement.  `literals` holds
+/// every string literal of `arg`.  All of these must hold:
+///
+/// * the leftmost operand of the `+` chain is a literal whose text starts
+///   with `create`, `drop`, `alter`, `update` or `delete` (verbs such tools
+///   use as subcommands) and a space;
+/// * no literal of the argument may hold a line break, and none holds what
+///   the SQL statement needs next: the word `SET` for UPDATE, `FROM` or
+///   `WHERE` for DELETE, a `(` or `;` for CREATE / DROP / ALTER;
+/// * the word after the verb is a resource path (`clients/`,
+///   `users/1/groups`), which no SQL statement has in that place; or, before
+///   any concatenated value, at most one plain word follows the verb and then
+///   a long option (`--config`, `--realm=x`), written in the head literal or
+///   opening every branch of the operand right after it.  Read as SQL, the
+///   text from `--` to the end of the line is a comment, so the statement
+///   would be the incomplete `VERB [word]` with every concatenated value
+///   inside that comment.
+///
+/// `"create clients --config '" + f` and `"delete groups/" + id` are command
+/// lines.  `"UPDATE \"user\" SET a = '" + n`, `"DROP TABLE t_" + n + " --x"`
+/// and `"create table " + n` are not.
+fn java_execute_arg_is_command_line<'t>(
+    arg: tree_sitter::Node<'t>,
+    literals: &[tree_sitter::Node<'t>],
+    bytes: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let mut leaves = Vec::new();
+    java_concat_leaves(arg, &mut leaves);
+    let head = *leaves.first()?;
+    if head.kind() != "string_literal" {
+        return None;
+    }
+    let mut texts = Vec::with_capacity(literals.len());
+    for lit in literals {
+        let raw = lit.utf8_text(bytes).ok()?;
+        if java_literal_may_break_line(raw) {
+            return None;
+        }
+        texts.push(java_string_literal_text(raw).to_ascii_lowercase());
+    }
+    let head_text = java_string_literal_text(head.utf8_text(bytes).ok()?).to_ascii_lowercase();
+    let t = head_text.trim_start();
+    let verb = ["create", "drop", "alter", "update", "delete"]
+        .into_iter()
+        .find(|v| t.strip_prefix(v).is_some_and(|r| r.starts_with(' ')))?;
+    let has_word = |word: &str| {
+        texts.iter().any(|t| {
+            t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == word)
+        })
+    };
+    let continues_sql = match verb {
+        "update" => has_word("set"),
+        "delete" => has_word("from") || has_word("where"),
+        _ => texts.iter().any(|t| t.contains(['(', ';'])),
+    };
+    if continues_sql {
+        return None;
+    }
+    let rest = &t[verb.len()..];
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let starts_alpha = |w: &str| w.starts_with(|c: char| c.is_ascii_alphabetic());
+    let is_resource_path = |w: &str| {
+        starts_alpha(w)
+            && w.contains('/')
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))
+    };
+    let is_plain_word = |w: &str| {
+        starts_alpha(w)
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if words.first().is_some_and(|w| is_resource_path(w)) {
+        return Some(head);
+    }
+    let skip = usize::from(words.first().is_some_and(|w| is_plain_word(w)));
+    let opens_with_option = match words.get(skip) {
+        Some(w) => java_is_long_option(w),
+        None => {
+            words.len() == skip
+                && rest.ends_with(char::is_whitespace)
+                && leaves
+                    .get(1)
+                    .is_some_and(|&next| java_operand_opens_with_option(next, bytes, 8))
+        }
+    };
+    opens_with_option.then_some(head)
 }
 
 /// True iff `ident` (the first argument of a Ruby `send`) is the element
@@ -6607,7 +7342,1037 @@ fn java_type_may_be_reflective_method(type_text: &str) -> bool {
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
 }
 
-/// Layer H — PHP `assert()` first-argument string check.
+#[cfg(not(feature = "dynamic"))]
+/// Whether a Java `m.invoke(..)` call runs a method the code fixes and
+/// passes it no outside data, so neither the method that runs nor what it
+/// receives can come from an outside value.  All of these must hold:
+///
+/// * the receiver is an inline `C.getMethod(N, ..)` / `C.getDeclaredMethod(N,
+///   ..)`, or a local of the enclosing method, declared in a block that
+///   encloses the call, whose every write there is `null` or such a lookup;
+/// * the name `N` is a string literal, or a local or `for` element proven to
+///   hold only string literals ([`java_expr_is_literal`]), and none of those
+///   literals names a method the scanner models as a sink or that loads or
+///   runs code ([`java_method_name_may_reach_sink`]);
+/// * `C` is a class the code fixes ([`java_class_expr_is_fixed`]);
+/// * every argument after the target object is a constant
+///   ([`java_expr_is_constant_value`]).  The taint engine does not follow
+///   values through `Method.invoke`, so a non-constant argument could carry
+///   outside data into the invoked method unseen.
+///
+/// Fields, formals, and any other binding of the `Method` stay flagged.
+fn java_invoke_target_named_by_literal(
+    call: tree_sitter::Node,
+    bytes: &[u8],
+    memo: &JavaMemo,
+) -> bool {
+    if call.kind() != "method_invocation" {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut w = args.walk();
+    if !args
+        .named_children(&mut w)
+        .skip(1)
+        .all(java_expr_is_constant_value)
+    {
+        return false;
+    }
+    let Some(mut recv) = call.child_by_field_name("object") else {
+        return false;
+    };
+    while recv.kind() == "parenthesized_expression"
+        && let Some(inner) = recv.named_child(0)
+    {
+        recv = inner;
+    }
+    match recv.kind() {
+        "method_invocation" => java_is_literal_method_lookup(recv, bytes, memo),
+        "identifier" => recv.utf8_text(bytes).is_ok_and(|name| {
+            java_local_holds(call, name, JavaWriteCheck::MethodLookup, bytes, memo)
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether Java expression `e` is a compile-time-known value: a literal,
+/// `null`, a class literal, a cast or sign of one, or an array or object
+/// creation (without an anonymous class body) whose arguments and elements
+/// are all such values.
+fn java_expr_is_constant_value(e: tree_sitter::Node) -> bool {
+    let all_named = |n: tree_sitter::Node| {
+        let mut w = n.walk();
+        n.named_children(&mut w).all(java_expr_is_constant_value)
+    };
+    match e.kind() {
+        "string_literal"
+        | "character_literal"
+        | "decimal_integer_literal"
+        | "hex_integer_literal"
+        | "octal_integer_literal"
+        | "binary_integer_literal"
+        | "decimal_floating_point_literal"
+        | "hex_floating_point_literal"
+        | "true"
+        | "false"
+        | "null_literal"
+        | "class_literal" => true,
+        "parenthesized_expression" => e.named_child(0).is_some_and(java_expr_is_constant_value),
+        "cast_expression" => e
+            .child_by_field_name("value")
+            .is_some_and(java_expr_is_constant_value),
+        "unary_expression" => e
+            .child_by_field_name("operand")
+            .is_some_and(java_expr_is_constant_value),
+        "object_creation_expression" => {
+            let mut w = e.walk();
+            !e.named_children(&mut w).any(|c| c.kind() == "class_body")
+                && e.child_by_field_name("arguments").is_some_and(all_named)
+        }
+        "array_creation_expression" => {
+            let mut w = e.walk();
+            e.children_by_field_name("dimensions", &mut w)
+                .filter(|d| d.kind() == "dimensions_expr")
+                .all(all_named)
+                && e.child_by_field_name("value").is_none_or(all_named)
+        }
+        "array_initializer" => all_named(e),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What the memoised walk behind [`java_local_holds`] checks every write of
+/// a local against.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum JavaWriteCheck {
+    /// A `Method` local: `null` or [`java_is_literal_method_lookup`].
+    MethodLookup,
+    /// A `Class` local: `null` or [`java_class_expr_is_fixed`] with the
+    /// given depth.
+    FixedClass(u8),
+    /// A `String` local: string literals that `JavaLiteralUse` allows.
+    Literal(JavaLiteralUse),
+    /// An array local that is only declared and iterated by enhanced `for`
+    /// statements, with initialisers of allowed string literals.
+    LiteralArray(JavaLiteralUse),
+    /// A `ClassLoader` local: `null` or [`java_class_loader_is_ambient`].
+    AmbientLoader,
+    /// An object local: every write is `null` or a `new T(..)` creation.
+    ConstructedObject,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What a constant string names, for the deny lists of
+/// [`java_literal_allowed`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum JavaLiteralUse {
+    MethodName,
+    ClassName,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Per-file memo of the walks behind [`java_local_holds`], keyed by the
+/// enclosing method's start byte, the variable name and the check.  The value
+/// is the `(declaration end, block start, block end)` list of the local, or
+/// `None` when the check fails.
+type JavaLocalDeclMemo = std::collections::HashMap<
+    (usize, Box<str>, JavaWriteCheck),
+    Option<Vec<(usize, usize, usize)>>,
+>;
+
+#[cfg(not(feature = "dynamic"))]
+type JavaMemo = std::cell::RefCell<JavaLocalDeclMemo>;
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `name`, read at `at`, is a local of the enclosing method whose
+/// writes all pass `check` ([`java_local_write_decls`]).  The walk over the
+/// method runs once per `(method, name, check)` and file.
+fn java_local_holds(
+    at: tree_sitter::Node,
+    name: &str,
+    check: JavaWriteCheck,
+    bytes: &[u8],
+    memo: &JavaMemo,
+) -> bool {
+    let Some(scope) = java_local_scope(at) else {
+        return false;
+    };
+    java_memo_walk(scope, name, check, bytes, memo).is_some_and(|d| java_decl_reaches(&d, at))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The memoised walk of `scope` for `(name, check)`.
+fn java_memo_walk(
+    scope: tree_sitter::Node,
+    name: &str,
+    check: JavaWriteCheck,
+    bytes: &[u8],
+    memo: &JavaMemo,
+) -> Option<Vec<(usize, usize, usize)>> {
+    let key = (scope.start_byte(), Box::<str>::from(name), check);
+    if let Some(hit) = memo.borrow().get(&key) {
+        return hit.clone();
+    }
+    // A provisional "unproven" entry makes a walk that reaches this same
+    // key again (`cl = cl;`, two loader locals assigned from each other)
+    // fail instead of recursing; the finished result replaces it below.
+    memo.borrow_mut().insert(key.clone(), None);
+    // The walk may consult the memo for other locals, so no borrow is held
+    // while it runs.
+    let null_or = |v: tree_sitter::Node, ok: bool| {
+        if v.kind() == "null_literal" {
+            Some(false)
+        } else {
+            ok.then_some(true)
+        }
+    };
+    let result = match check {
+        JavaWriteCheck::MethodLookup => java_local_write_decls(scope, name, bytes, |v| {
+            null_or(v, java_is_literal_method_lookup(v, bytes, memo))
+        }),
+        JavaWriteCheck::FixedClass(depth) => java_local_write_decls(scope, name, bytes, |v| {
+            null_or(
+                v,
+                java_class_expr_is_fixed(v, bytes, depth.saturating_sub(1), memo),
+            )
+        }),
+        JavaWriteCheck::Literal(usage) => java_local_write_decls(scope, name, bytes, |v| {
+            (v.kind() == "string_literal" && java_literal_allowed(v, usage, bytes)).then_some(true)
+        }),
+        JavaWriteCheck::LiteralArray(usage) => {
+            if java_local_only_iterated(scope, name, bytes) {
+                java_local_write_decls(scope, name, bytes, |v| {
+                    java_literal_array_allowed(v, usage, bytes).then_some(true)
+                })
+            } else {
+                None
+            }
+        }
+        JavaWriteCheck::AmbientLoader => java_local_write_decls(scope, name, bytes, |v| {
+            null_or(v, java_class_loader_is_ambient(v, bytes, memo))
+        }),
+        JavaWriteCheck::ConstructedObject => java_local_write_decls(scope, name, bytes, |v| {
+            null_or(
+                v,
+                java_peel_parens_and_casts(v)
+                    .is_some_and(|v| v.kind() == "object_creation_expression"),
+            )
+        }),
+    };
+    memo.borrow_mut().insert(key, result.clone());
+    result
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `C.getMethod(N, ..)` / `C.getDeclaredMethod(N, ..)` with a constant name
+/// `N` that does not name a sink ([`java_expr_is_literal`]) on a fixed class
+/// `C` ([`java_class_expr_is_fixed`]).
+fn java_is_literal_method_lookup(n: tree_sitter::Node, bytes: &[u8], memo: &JavaMemo) -> bool {
+    n.kind() == "method_invocation"
+        && n.child_by_field_name("name")
+            .and_then(|m| m.utf8_text(bytes).ok())
+            .is_some_and(|m| matches!(m, "getMethod" | "getDeclaredMethod"))
+        && n.child_by_field_name("object")
+            .is_some_and(|c| java_class_expr_is_fixed(c, bytes, 2, memo))
+        && n.child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+            .is_some_and(|a| java_expr_is_literal(a, n, JavaLiteralUse::MethodName, bytes, memo))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a reflective lookup of the method `name` may reach what a direct
+/// call of that name would: a method the scanner models as a sink (the
+/// method segment of every built-in Java sink matcher), or a JDK method that
+/// runs commands, evaluates or loads code, deserializes, exits or invokes
+/// further.  Compared without case, as the Java sink matchers are.
+fn java_method_name_may_reach_sink(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static SINK_NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    const CODE_APIS: &[&str] = &[
+        "exec",
+        "start",
+        "command",
+        "eval",
+        "evaluate",
+        "compile",
+        "parse",
+        "parseexpression",
+        "lookup",
+        "forname",
+        "loadclass",
+        "findclass",
+        "defineclass",
+        "definehiddenclass",
+        "addurl",
+        "newinstance",
+        "invoke",
+        "invokeexact",
+        "invokewitharguments",
+        "load",
+        "loadlibrary",
+        "exit",
+        "halt",
+        "readobject",
+        "readunshared",
+        "getruntime",
+        "setsecuritymanager",
+        "createinterpolator",
+        "execute",
+        "executequery",
+        "executeupdate",
+    ];
+    let n = name.trim().to_ascii_lowercase();
+    CODE_APIS.contains(&n.as_str())
+        || SINK_NAMES
+            .get_or_init(|| crate::labels::builtin_sink_method_names("java"))
+            .contains(&n)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a class name (a class literal's type or a constant class name,
+/// simple or qualified) is one whose own methods run commands, load or define
+/// code, reflect further, evaluate scripts, deserialize or resolve names:
+/// `Runtime`, `ProcessBuilder`, `System`, `Thread`, `Class`, `Method`,
+/// `Constructor`, `MethodHandle(s)`, `Unsafe`, `ObjectInputStream`,
+/// `XMLDecoder`, `GroovyShell`, the JNDI contexts, any `*ClassLoader` and
+/// any `ScriptEngine*`.
+fn java_class_name_runs_code(t: &str) -> bool {
+    let t = t.trim();
+    let leaf = t.rsplit(['.', '$']).next().unwrap_or(t);
+    matches!(
+        leaf,
+        "Runtime"
+            | "ProcessBuilder"
+            | "System"
+            | "Thread"
+            | "Class"
+            | "Method"
+            | "Constructor"
+            | "MethodHandle"
+            | "MethodHandles"
+            | "Unsafe"
+            | "ObjectInputStream"
+            | "XMLDecoder"
+            | "GroovyShell"
+            | "Context"
+            | "DirContext"
+            | "InitialContext"
+            | "InitialDirContext"
+            | "InitialLdapContext"
+    ) || leaf.ends_with("ClassLoader")
+        || leaf.starts_with("ScriptEngine")
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the string literal `lit` may stand as a constant of kind `usage`:
+/// a method name that does not reach a sink, or a class name whose class
+/// does not run code.
+fn java_literal_allowed(lit: tree_sitter::Node, usage: JavaLiteralUse, bytes: &[u8]) -> bool {
+    let Ok(raw) = lit.utf8_text(bytes) else {
+        return false;
+    };
+    let text = java_string_literal_text(raw);
+    match usage {
+        JavaLiteralUse::MethodName => !java_method_name_may_reach_sink(&text),
+        JavaLiteralUse::ClassName => !java_class_name_runs_code(&text),
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `init` (an array creation or initialiser) lists one or more
+/// string literals, each allowed for `usage`.
+fn java_literal_array_allowed(
+    init: tree_sitter::Node,
+    usage: JavaLiteralUse,
+    bytes: &[u8],
+) -> bool {
+    let init = if init.kind() == "array_creation_expression" {
+        match init.child_by_field_name("value") {
+            Some(v) => v,
+            None => return false,
+        }
+    } else {
+        init
+    };
+    let mut w = init.walk();
+    init.kind() == "array_initializer"
+        && init.named_child_count() > 0
+        && init
+            .named_children(&mut w)
+            .all(|c| c.kind() == "string_literal" && java_literal_allowed(c, usage, bytes))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether every occurrence of the identifier `name` in `scope` is the name
+/// of its declarator or the array an enhanced `for` iterates, so no alias,
+/// element store or callee can change the array's elements.
+fn java_local_only_iterated(scope: tree_sitter::Node, name: &str, bytes: &[u8]) -> bool {
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" && n.utf8_text(bytes).ok() == Some(name) {
+            let Some(p) = n.parent() else {
+                return false;
+            };
+            let field_is = |f: &str| p.child_by_field_name(f).is_some_and(|c| c.id() == n.id());
+            let ok = match p.kind() {
+                "variable_declarator" => field_is("name"),
+                "enhanced_for_statement" => field_is("value"),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        let mut w = n.walk();
+        stack.extend(n.named_children(&mut w));
+    }
+    true
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether Java expression `e` names a class the code fixes, so that a
+/// lookup on it cannot reach a class an outside value picks or a class whose
+/// own methods run code ([`java_class_name_runs_code`]):
+///
+/// * a class literal (`Foo.class`);
+/// * `getClass()` / `this.getClass()` / `super.getClass()`, `x.getClass()`
+///   where `x` is a `new T(..)` creation or a local whose every write is one
+///   ([`java_object_class_is_fixed`]), and `a.annotationType()` (an
+///   annotation interface, whose methods return element values);
+/// * `Class.forName(N)` / `L.loadClass(N)` / `L.findClass(N)` with a
+///   constant class name `N` ([`java_expr_is_literal`]) and a loader `L`
+///   that is the application's own ([`java_class_loader_is_ambient`]);
+///   `forName(N, init, L)` with such an `L`;
+/// * (up to `depth` steps) a local whose every write is one of these or
+///   `null`.
+///
+/// A formal, a field, or a class loaded by a computed name or through a
+/// loader the code builds is not settled.
+fn java_class_expr_is_fixed(
+    e: tree_sitter::Node,
+    bytes: &[u8],
+    depth: u8,
+    memo: &JavaMemo,
+) -> bool {
+    let e = java_peel_parens_and_casts(e);
+    let Some(e) = e else {
+        return false;
+    };
+    match e.kind() {
+        "class_literal" => e
+            .named_child(0)
+            .and_then(|t| t.utf8_text(bytes).ok())
+            .is_some_and(|t| !java_class_name_runs_code(t)),
+        "method_invocation" => {
+            let Some(args) = e.child_by_field_name("arguments") else {
+                return false;
+            };
+            let recv = e.child_by_field_name("object");
+            match e
+                .child_by_field_name("name")
+                .and_then(|m| m.utf8_text(bytes).ok())
+            {
+                Some("getClass") => {
+                    args.named_child_count() == 0
+                        && recv.is_none_or(|o| java_object_class_is_fixed(o, bytes, memo))
+                }
+                Some("annotationType") => args.named_child_count() == 0,
+                Some(m @ ("forName" | "loadClass" | "findClass")) => {
+                    let loader_ok = if m == "forName" {
+                        match args.named_child_count() {
+                            1 => true,
+                            3 => args
+                                .named_child(2)
+                                .is_some_and(|l| java_class_loader_is_ambient(l, bytes, memo)),
+                            _ => false,
+                        }
+                    } else {
+                        recv.is_some_and(|l| java_class_loader_is_ambient(l, bytes, memo))
+                    };
+                    loader_ok
+                        && args.named_child(0).is_some_and(|a| {
+                            java_expr_is_literal(a, e, JavaLiteralUse::ClassName, bytes, memo)
+                        })
+                }
+                _ => false,
+            }
+        }
+        "identifier" if depth > 0 => e.utf8_text(bytes).is_ok_and(|name| {
+            java_local_holds(e, name, JavaWriteCheck::FixedClass(depth), bytes, memo)
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `e` with enclosing parentheses and casts removed.
+fn java_peel_parens_and_casts(mut e: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    loop {
+        e = match e.kind() {
+            "parenthesized_expression" => e.named_child(0)?,
+            "cast_expression" => e.child_by_field_name("value")?,
+            _ => return Some(e),
+        };
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether class loader expression `l` is one the application already has
+/// rather than one the code builds over some location: `getClassLoader()`,
+/// `getContextClassLoader()`, `ClassLoader.getSystemClassLoader()` /
+/// `getPlatformClassLoader()`, or a local whose every write is one of these
+/// or `null`.  A `new URLClassLoader(..)`, a formal or a field is not.
+fn java_class_loader_is_ambient(l: tree_sitter::Node, bytes: &[u8], memo: &JavaMemo) -> bool {
+    let Some(l) = java_peel_parens_and_casts(l) else {
+        return false;
+    };
+    match l.kind() {
+        "method_invocation" => {
+            l.child_by_field_name("arguments")
+                .is_some_and(|a| a.named_child_count() == 0)
+                && l.child_by_field_name("name")
+                    .and_then(|m| m.utf8_text(bytes).ok())
+                    .is_some_and(|m| {
+                        matches!(
+                            m,
+                            "getClassLoader"
+                                | "getContextClassLoader"
+                                | "getSystemClassLoader"
+                                | "getPlatformClassLoader"
+                        )
+                    })
+        }
+        "identifier" => l.utf8_text(bytes).is_ok_and(|name| {
+            java_local_holds(l, name, JavaWriteCheck::AmbientLoader, bytes, memo)
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the runtime class of the object Java expression `o` yields is
+/// fixed by the code: `this` or `super`, a `new T(..)` creation, or a local
+/// of the method whose every write is one of those creations or `null`.  An
+/// object from a formal, a field, a call or `newInstance()` may be of a class
+/// an outside value picked elsewhere, so it is not settled.
+fn java_object_class_is_fixed(o: tree_sitter::Node, bytes: &[u8], memo: &JavaMemo) -> bool {
+    let Some(o) = java_peel_parens_and_casts(o) else {
+        return false;
+    };
+    match o.kind() {
+        "this" | "super" | "object_creation_expression" => true,
+        "identifier" => o.utf8_text(bytes).is_ok_and(|name| {
+            java_local_holds(o, name, JavaWriteCheck::ConstructedObject, bytes, memo)
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether Java expression `e` (read at `at`) can only hold string literals
+/// allowed for `usage` ([`java_literal_allowed`]): a literal, a local whose
+/// every write is one, or the element of an enhanced `for` over an array
+/// initialiser of such literals (inline, or a local array that is only
+/// declared and iterated, [`java_local_only_iterated`]).
+fn java_expr_is_literal(
+    e: tree_sitter::Node,
+    at: tree_sitter::Node,
+    usage: JavaLiteralUse,
+    bytes: &[u8],
+    memo: &JavaMemo,
+) -> bool {
+    match e.kind() {
+        "string_literal" => java_literal_allowed(e, usage, bytes),
+        "identifier" => {
+            let Ok(name) = e.utf8_text(bytes) else {
+                return false;
+            };
+            // The nearest enhanced `for` binding `name` decides.
+            let mut cur = at.parent();
+            while let Some(n) = cur {
+                if matches!(
+                    n.kind(),
+                    "method_declaration" | "constructor_declaration" | "lambda_expression"
+                ) {
+                    break;
+                }
+                if n.kind() == "enhanced_for_statement"
+                    && n.child_by_field_name("name")
+                        .and_then(|v| v.utf8_text(bytes).ok())
+                        == Some(name)
+                {
+                    let Some(iter) = n.child_by_field_name("value") else {
+                        return false;
+                    };
+                    // `for (String s : names) { s = other; .. }` rebinds it.
+                    if n.child_by_field_name("body")
+                        .is_some_and(|b| java_subtree_writes(b, name, bytes))
+                    {
+                        return false;
+                    }
+                    return match iter.kind() {
+                        "array_creation_expression" | "array_initializer" => {
+                            java_literal_array_allowed(iter, usage, bytes)
+                        }
+                        "identifier" => iter.utf8_text(bytes).is_ok_and(|arr| {
+                            java_local_holds(
+                                n,
+                                arr,
+                                JavaWriteCheck::LiteralArray(usage),
+                                bytes,
+                                memo,
+                            )
+                        }),
+                        _ => false,
+                    };
+                }
+                cur = n.parent();
+            }
+            java_local_holds(at, name, JavaWriteCheck::Literal(usage), bytes, memo)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `node`'s subtree assigns or increments the plain variable `name`.
+fn java_subtree_writes(node: tree_sitter::Node, name: &str, bytes: &[u8]) -> bool {
+    let ident_is = |n: Option<tree_sitter::Node>| {
+        n.is_some_and(|n| n.kind() == "identifier" && n.utf8_text(bytes).ok() == Some(name))
+    };
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "assignment_expression" if ident_is(n.child_by_field_name("left")) => return true,
+            "update_expression" => {
+                let mut w = n.walk();
+                if n.named_children(&mut w).any(|c| ident_is(Some(c))) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut w = n.walk();
+        stack.extend(n.named_children(&mut w));
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The method, constructor or static initializer whose body holds `at`, or
+/// `None` when `at` sits directly in a class body (a field initializer).
+fn java_local_scope(at: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut cur = at.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "method_declaration" | "constructor_declaration" | "static_initializer" => {
+                return Some(n);
+            }
+            "class_body" | "enum_body" | "interface_body" | "program" => return None,
+            _ => {}
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether one of the `(declaration end, block start, block end)` entries
+/// declares the local before `at` in a block that encloses `at`, with no
+/// class body (an anonymous or local class, whose inherited fields would
+/// shadow the local) between that block and `at`.
+fn java_decl_reaches(decls: &[(usize, usize, usize)], at: tree_sitter::Node) -> bool {
+    decls.iter().any(|&(end, b_start, b_end)| {
+        end <= at.start_byte()
+            && b_start <= at.start_byte()
+            && at.end_byte() <= b_end
+            && !java_class_body_between(at, b_start)
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether an ancestor of `at` that starts at or after byte `from` is a
+/// class body.
+fn java_class_body_between(at: tree_sitter::Node, from: usize) -> bool {
+    let mut cur = at.parent();
+    while let Some(n) = cur {
+        if n.start_byte() < from {
+            return false;
+        }
+        if n.kind() == "class_body" {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `n` is the identifier `name` bound by a pattern (`x instanceof T
+/// name`, a type pattern, a record pattern component).
+fn java_is_pattern_binding(n: tree_sitter::Node, name: &str, bytes: &[u8]) -> bool {
+    let ident_is =
+        |c: tree_sitter::Node| c.kind() == "identifier" && c.utf8_text(bytes).ok() == Some(name);
+    match n.kind() {
+        "instanceof_expression" => n.child_by_field_name("name").is_some_and(ident_is),
+        "type_pattern" | "record_pattern_component" => {
+            let mut w = n.walk();
+            n.named_children(&mut w).any(ident_is)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The walk behind [`java_local_holds`] over method `scope`: `None` when a
+/// write of `name` is rejected by `accept`, `name` has another kind of
+/// binding in the method, or no write counts; otherwise the
+/// `local_variable_declaration`s of `name` as `(declaration end, block start,
+/// block end)`.  `accept` returns `None` to reject a written value,
+/// `Some(true)` for a value that counts as a definition, and `Some(false)`
+/// for one that is allowed but does not count (such as `null`).
+///
+/// Any other binding of `name` in the method (a formal, a lambda, `catch`
+/// or pattern variable, a `for` variable, a resource, a field of a local
+/// class), an element store `name[i] = ..`, a compound assignment or an
+/// increment makes the answer `None`.
+fn java_local_write_decls(
+    scope: tree_sitter::Node,
+    name: &str,
+    bytes: &[u8],
+    accept: impl Fn(tree_sitter::Node) -> Option<bool>,
+) -> Option<Vec<(usize, usize, usize)>> {
+    let ident_is = |n: Option<tree_sitter::Node>| {
+        n.is_some_and(|n| n.kind() == "identifier" && n.utf8_text(bytes).ok() == Some(name))
+    };
+    let mut decls = Vec::new();
+    let mut counted = false;
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "variable_declarator" if ident_is(n.child_by_field_name("name")) => {
+                let decl = n.parent()?;
+                if decl.kind() != "local_variable_declaration" {
+                    // A field of a local or anonymous class.
+                    return None;
+                }
+                if let Some(b) = decl.parent() {
+                    decls.push((decl.end_byte(), b.start_byte(), b.end_byte()));
+                }
+                if let Some(v) = n.child_by_field_name("value") {
+                    counted |= accept(v)?;
+                }
+            }
+            "formal_parameter"
+            | "spread_parameter"
+            | "catch_formal_parameter"
+            | "enhanced_for_statement"
+            | "resource"
+                if ident_is(n.child_by_field_name("name")) =>
+            {
+                return None;
+            }
+            "instanceof_expression" | "type_pattern" | "record_pattern_component"
+                if java_is_pattern_binding(n, name, bytes) =>
+            {
+                return None;
+            }
+            "lambda_expression" => {
+                if let Some(p) = n.child_by_field_name("parameters")
+                    && (ident_is(Some(p)) || {
+                        let mut w = p.walk();
+                        p.named_children(&mut w)
+                            .any(|c| ident_is(Some(c)) || ident_is(c.child_by_field_name("name")))
+                    })
+                {
+                    return None;
+                }
+            }
+            "assignment_expression" => {
+                let left = n.child_by_field_name("left");
+                if ident_is(left) {
+                    let op_is_plain = n
+                        .child_by_field_name("operator")
+                        .and_then(|o| o.utf8_text(bytes).ok())
+                        .is_none_or(|o| o == "=");
+                    let v = n.child_by_field_name("right").filter(|_| op_is_plain)?;
+                    counted |= accept(v)?;
+                } else if left.is_some_and(|l| {
+                    l.kind() == "array_access" && ident_is(l.child_by_field_name("array"))
+                }) {
+                    return None;
+                }
+            }
+            "update_expression" => {
+                let mut w = n.walk();
+                if n.named_children(&mut w).any(|c| ident_is(Some(c))) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        let mut w = n.walk();
+        stack.extend(n.named_children(&mut w));
+    }
+    counted.then_some(decls)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Per-file memo for [`java_readobject_receiver_is_format_reader`]: the
+/// declared-type walk keyed by `(method start byte, name)`
+/// ([`java_local_type_walk`]), and [`java_text_may_declare_type`] keyed by
+/// type name, so many `readObject` calls in one method or file do not redo
+/// either.
+#[derive(Default)]
+struct JavaReaderMemo {
+    walks: std::cell::RefCell<std::collections::HashMap<(usize, Box<str>), Option<JavaLocalTypes>>>,
+    declared: std::cell::RefCell<std::collections::HashMap<Box<str>, bool>>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The type every binding of a local names (generic arguments dropped) and
+/// the `(declaration end, encloser start, encloser end)` of each declaration.
+type JavaLocalTypes = (String, Vec<(usize, usize, usize)>);
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a Java `x.readObject()` receiver is a local declared as a library
+/// reader whose `readObject` parses its own format rather than Java
+/// serialization: BouncyCastle `ASN1InputStream` / `ASN1StreamParser`
+/// (ASN.1) and `PEMParser` (PEM), and JSON-P `JsonReader`.  No subclass of
+/// these can be an `ObjectInputStream`.  All of these must hold:
+///
+/// * `x` is a plain identifier, and the enclosing method holds a
+///   `local_variable_declaration` or `try` resource of `x` before the call,
+///   in a block (or `try` statement) that encloses the call, with no class
+///   body between them;
+/// * every binding of `x` in the method is such a local or resource, and
+///   all of them name the same type (so whichever binding the call sees, and
+///   wherever pattern, `case` or lambda scopes begin, the type is that one);
+/// * the type names the reader fully qualified, or by a single-type import
+///   of it with no same-named class, interface, enum or record declared in
+///   the file.
+fn java_readobject_receiver_is_format_reader(
+    call: tree_sitter::Node,
+    bytes: &[u8],
+    memo: &JavaReaderMemo,
+) -> bool {
+    const FORMAT_READERS: &[&str] = &[
+        "org.bouncycastle.asn1.ASN1InputStream",
+        "org.bouncycastle.asn1.ASN1StreamParser",
+        "org.bouncycastle.openssl.PEMParser",
+        "javax.json.JsonReader",
+        "jakarta.json.JsonReader",
+    ];
+    let Some(recv) = call.child_by_field_name("object") else {
+        return false;
+    };
+    if recv.kind() != "identifier" {
+        return false;
+    }
+    let Ok(name) = recv.utf8_text(bytes) else {
+        return false;
+    };
+    let Some(ty) = java_local_declared_type(call, name, bytes, memo) else {
+        return false;
+    };
+    if FORMAT_READERS.contains(&ty.as_str()) {
+        return true;
+    }
+    let Some(fqn) = FORMAT_READERS
+        .iter()
+        .find(|f| f.rsplit('.').next() == Some(ty.as_str()))
+    else {
+        return false;
+    };
+    let mut root = call;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    // Imports are direct children of the compilation unit.
+    let mut w = root.walk();
+    let imported = root.named_children(&mut w).any(|n| {
+        n.kind() == "import_declaration" && {
+            let path: String = n
+                .utf8_text(bytes)
+                .unwrap_or("")
+                .trim_start_matches("import")
+                .trim_end_matches(';')
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            path == *fqn
+        }
+    });
+    imported && {
+        let hit = memo.declared.borrow().get(ty.as_str()).copied();
+        let declared = hit.unwrap_or_else(|| {
+            let d = java_text_may_declare_type(bytes, &ty);
+            memo.declared.borrow_mut().insert(ty.as_str().into(), d);
+            d
+        });
+        !declared
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The declared type text (whitespace removed) shared by every binding of
+/// the identifier `name` in the method that holds `call`, when each of them
+/// is a `local_variable_declaration` or a `try` resource with an explicit
+/// type, and one of them declares `name` before `call` in a block or `try`
+/// statement that encloses it with no class body between.  `None` otherwise.
+fn java_local_declared_type(
+    call: tree_sitter::Node,
+    name: &str,
+    bytes: &[u8],
+    memo: &JavaReaderMemo,
+) -> Option<String> {
+    let scope = java_local_scope(call)?;
+    let key = (scope.start_byte(), Box::<str>::from(name));
+    let hit = memo.walks.borrow().get(&key).cloned();
+    let walked = hit.unwrap_or_else(|| {
+        let w = java_local_type_walk(scope, name, bytes);
+        memo.walks.borrow_mut().insert(key, w.clone());
+        w
+    });
+    let (ty, decls) = walked?;
+    let at = call.start_byte();
+    decls
+        .iter()
+        .any(|&(decl_end, enc_start, enc_end)| {
+            decl_end <= at
+                && enc_start <= at
+                && call.end_byte() <= enc_end
+                && !java_class_body_between(call, enc_start)
+        })
+        .then_some(ty)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The call-independent part of [`java_local_declared_type`]: the walk of
+/// method `scope` for the bindings of `name`.
+fn java_local_type_walk(
+    scope: tree_sitter::Node,
+    name: &str,
+    bytes: &[u8],
+) -> Option<JavaLocalTypes> {
+    let type_text = |t: tree_sitter::Node| -> Option<String> {
+        Some(
+            t.utf8_text(bytes)
+                .ok()?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect(),
+        )
+    };
+    let mut ty: Option<String> = None;
+    let mut decls = Vec::new();
+    let mut stack = vec![scope];
+    while let Some(n) = stack.pop() {
+        let mut w = n.walk();
+        stack.extend(n.named_children(&mut w));
+        if n.kind() != "identifier" || n.utf8_text(bytes).ok() != Some(name) {
+            continue;
+        }
+        let p = n.parent()?;
+        let field_is = |f: &str| p.child_by_field_name(f).is_some_and(|c| c.id() == n.id());
+        let (t, encloser, decl_end) = match p.kind() {
+            "variable_declarator" if field_is("name") => {
+                if p.child_by_field_name("dimensions").is_some() {
+                    return None;
+                }
+                let decl = p.parent()?;
+                if decl.kind() != "local_variable_declaration" {
+                    return None;
+                }
+                (
+                    type_text(decl.child_by_field_name("type")?)?,
+                    decl.parent()?,
+                    decl.end_byte(),
+                )
+            }
+            "resource" if field_is("name") => {
+                if p.child_by_field_name("dimensions").is_some() {
+                    return None;
+                }
+                let stmt = p.parent().and_then(|s| s.parent())?;
+                (
+                    type_text(p.child_by_field_name("type")?)?,
+                    stmt,
+                    p.end_byte(),
+                )
+            }
+            "formal_parameter" | "catch_formal_parameter" | "enhanced_for_statement"
+                if field_is("name") =>
+            {
+                return None;
+            }
+            "instanceof_expression" | "type_pattern" | "record_pattern_component"
+                if java_is_pattern_binding(p, name, bytes) =>
+            {
+                return None;
+            }
+            "inferred_parameters" => return None,
+            "lambda_expression" if field_is("parameters") => return None,
+            _ => continue,
+        };
+        if ty.as_ref().is_some_and(|prev| *prev != t) {
+            return None;
+        }
+        ty = Some(t);
+        decls.push((decl_end, encloser.start_byte(), encloser.end_byte()));
+    }
+    let ty = ty?;
+    Some((ty.split('<').next().unwrap_or(&ty).to_string(), decls))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the source text may declare a class, interface, enum or record
+/// named `ty` anywhere (nested and local classes included).  Every textual
+/// occurrence of `ty` preceded, across whitespace, by one of those keywords
+/// or by the end of a comment counts, so the answer errs toward `true`.
+fn java_text_may_declare_type(bytes: &[u8], ty: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let needle = ty.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(off) = bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let at = from + off;
+        from = at + 1;
+        let end = at + needle.len();
+        if (at > 0 && is_ident(bytes[at - 1])) || bytes.get(end).is_some_and(|&b| is_ident(b)) {
+            continue;
+        }
+        let mut k = at;
+        while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k == at {
+            continue;
+        }
+        if k > 0 && bytes[k - 1] == b'/' {
+            return true;
+        }
+        let mut b = k;
+        while b > 0 && is_ident(bytes[b - 1]) {
+            b -= 1;
+        }
+        if matches!(&bytes[b..k], b"class" | b"interface" | b"enum" | b"record") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Layer H - PHP `assert()` first-argument string check.
 ///
 /// PHP's `assert()` evaluates a *string FIRST argument* as live PHP code
 /// under PHP < 8.0 / `zend.assertions=1` (the dangerous `assert("code")`
@@ -6616,13 +8381,13 @@ fn java_type_may_be_reflective_method(type_text: &str) -> bool {
 /// evaluated: `assert($a === $b, 'values must match')`.  The
 /// `php.code_exec.assert_string` query matches a `(string)` in any argument
 /// position, so it over-fires on the two-argument form's (typically
-/// single-quoted) description — pervasive in PHPUnit / atoum test suites
+/// single-quoted) description - pervasive in PHPUnit / atoum test suites
 /// (e.g. glpi `tests/src/GLPITestCase.php:131`,
 /// `tests/functional/SLMTest.php:2217`).
 ///
 /// Returns `true` when the enclosing `assert(...)` call's FIRST argument is
-/// itself a string literal (`string` / `encapsed_string`) — the genuinely
-/// dangerous shape the rule targets — and `false` when the first argument is
+/// itself a string literal (`string` / `encapsed_string`) - the genuinely
+/// dangerous shape the rule targets - and `false` when the first argument is
 /// any non-string expression (comparison, instance-of test, call, …), so the
 /// caller suppresses the finding.
 fn is_php_assert_string_first_arg(cap_node: tree_sitter::Node) -> bool {
@@ -6711,7 +8476,7 @@ fn resolve_php_lvalue_name(lhs: tree_sitter::Node, bytes: &[u8]) -> Option<Strin
                 }
             })?;
             // Property access can name a `name` (bare ident) or a
-            // `variable_name` (dynamic ${$x} — which we don't resolve).
+            // `variable_name` (dynamic ${$x} - which we don't resolve).
             if n.kind() == "name" {
                 crate::cfg::node_str(n, bytes).map(String::from)
             } else {
@@ -6841,7 +8606,7 @@ pub(crate) fn name_is_non_crypto(name: &str) -> bool {
             return false;
         }
     }
-    // `sig` / `mac` are excluded only at word boundaries — the substrings
+    // `sig` / `mac` are excluded only at word boundaries - the substrings
     // appear in legitimate non-crypto names (`signal`, `unsigned`,
     // `assignee`, `design`, `magic`).
     if lower == "sig" || lower.ends_with("_sig") || lower.ends_with("sig_") {
@@ -6904,8 +8669,8 @@ pub(crate) fn name_is_non_crypto(name: &str) -> bool {
         }
         // Word boundary: previous byte is ASCII non-letter (underscore,
         // digit, etc.).  Treat non-ASCII (UTF-8 continuation / leading
-        // bytes) conservatively as part of an identifier letter — no
-        // boundary — to avoid mis-classifying `ëhash`-style names that
+        // bytes) conservatively as part of an identifier letter - no
+        // boundary - to avoid mis-classifying `ëhash`-style names that
         // have no real word break before the suffix.
         let prev_byte = bytes_orig[prev_pos - 1];
         if prev_byte.is_ascii() && !prev_byte.is_ascii_alphabetic() {
@@ -6916,7 +8681,7 @@ pub(crate) fn name_is_non_crypto(name: &str) -> bool {
         if bytes_orig[prev_pos].is_ascii_uppercase() {
             return true;
         }
-        // Long stand-alone suffix (≥4 chars) — accept without boundary.
+        // Long stand-alone suffix (≥4 chars) - accept without boundary.
         if s.len() >= 4 {
             return true;
         }
@@ -6945,7 +8710,7 @@ fn method_name_is_non_crypto(name: &str) -> bool {
 /// Recognise PHP method names that signal a lookup / cache / store /
 /// container key-or-value operation.  When `md5(...)` / `sha1(...)` is
 /// passed to such a method, the result is being used as a content-
-/// addressed key — not for cryptographic strength.  The verb set is
+/// addressed key - not for cryptographic strength.  The verb set is
 /// purposely narrow so cryptographic comparison helpers
 /// (`hash_equals`, `verify`, `password_verify`, `decryptWith`) keep
 /// firing.
@@ -6991,7 +8756,7 @@ fn method_is_lookup_verb(method: &str) -> bool {
     if VERBS.contains(&lower.as_str()) {
         return true;
     }
-    // Composite forms like `getCacheKey`, `setCacheKey`, `getRoute` —
+    // Composite forms like `getCacheKey`, `setCacheKey`, `getRoute` -
     // very common in cache adapters, accept any name ending in one of
     // a few non-crypto-typed-result suffixes preceded by a get/set/has
     // verb.
@@ -7056,6 +8821,7 @@ fn pattern_category_cap(pattern_id: &str) -> Option<Cap> {
     }
 }
 
+#[cfg(feature = "dynamic")]
 /// Suppression context built from CFG + taint results. Used to decide whether
 /// an AST pattern finding can be safely suppressed because taint analysis
 /// evaluated the data flow and found it safe.
@@ -7122,6 +8888,86 @@ struct TaintSuppressionCtx {
     /// `py.cmdi.subprocess_shell` or `c.cmdi.system`.
     specific_taint_finding_caps_by_line: HashMap<usize, u32>,
 }
+#[cfg(not(feature = "dynamic"))]
+/// Suppression context built from CFG + taint results. Used to decide whether
+/// an AST pattern finding can be safely suppressed because taint analysis
+/// evaluated the data flow and found it safe.
+///
+/// Evidence is kept per CFG body ([`crate::cfg::BodyId`]), not per function
+/// name: two `get` methods in different classes are different scopes, and a
+/// flow the engine tracked in one says nothing about the other.  Evidence
+/// that clears a flow (sanitizers, taint findings) also has to match the
+/// pattern's capability: an `html.escape` or a SQL finding in the same
+/// function does not show that the engine evaluated an `os.system` call.
+struct TaintSuppressionCtx {
+    /// For each body, the lines containing Source-labeled nodes.
+    source_lines_by_body: HashMap<BodyId, HashSet<usize>>,
+    /// For each body, the union of the caps its Sanitizer-labeled nodes
+    /// clear.  An explicit sanitizer for the pattern's cap is the structural
+    /// signal that taint analysis evaluated (and cleared) the flow, so
+    /// AST-pattern suppression is safe even when no taint findings fired in
+    /// the body.
+    sanitizer_caps_by_body: HashMap<BodyId, Cap>,
+    /// For each line, the bodies with a Sink-labeled node on it.  More than
+    /// one body when a closure sits on the same line as its parent's sink.
+    sink_bodies_at_line: HashMap<usize, Vec<BodyId>>,
+    /// Lines where taint emitted a `taint-unsanitised-flow` finding, or
+    /// where operator-config taint (an environment read) reached a sink.
+    taint_finding_lines: HashSet<usize>,
+    /// For each body, the union of the sink caps of its
+    /// `taint-unsanitised-flow` findings.  Used by Condition 4 of
+    /// [`Self::should_suppress`] to distinguish "taint proved safe" from
+    /// "taint failed to track".
+    taint_finding_caps_by_body: HashMap<BodyId, Cap>,
+    /// Sink lines where the SSA engine emitted an `all_validated` event:
+    /// every tainted input to that sink passed through a recognised
+    /// validation/sanitisation predicate.  Drained from
+    /// `take_all_validated_spans`; positive evidence that the engine
+    /// reached this sink and proved safety, even when no
+    /// `taint-unsanitised-flow` finding fired and no Sanitizer label is
+    /// present.  Covers validation, dominator-based pruning, early-return
+    /// guards, type-check predicates, and interprocedural sanitiser
+    /// wrappers, all of which legitimately clear taint via SSA
+    /// branch-narrowing rather than a labelled sanitiser node.
+    engine_validated_lines: HashSet<usize>,
+    /// Bodies where some Source's defining variable is later rebound to a
+    /// literal RHS (carries `TaintMeta.const_text`) in the same scope, with
+    /// no Source label on the rebinding node.  Positive evidence that the
+    /// engine's SSA renaming structurally kills the source's taint before
+    /// any sink can read it, covers `cmd = getenv(); cmd = "echo hello";
+    /// system(cmd)` patterns where the rebind is what makes the code safe
+    /// but the engine has no `Sanitizer` label or `taint-unsanitised-flow`
+    /// finding to witness it.
+    source_killed_bodies: HashSet<BodyId>,
+    /// For each body, the union of the sanitizer caps of the same-file
+    /// helpers it calls (helpers whose own body contains a labelled
+    /// Sanitizer).  Positive evidence that the engine's interprocedural
+    /// analysis cleared the flow through a user-defined wrapper (e.g.
+    /// `def sanitize(s): return shlex.quote(s)`): the engine cleared the
+    /// value via Phase 11 inline analysis but the sink's own body has no
+    /// labelled Sanitizer.
+    interproc_sanitizer_caps_by_body: HashMap<BodyId, Cap>,
+    /// Union of resolved sink-cap bits for cap-specific taint findings at
+    /// each line.  Used by [`Self::is_redundant_ast_pattern`] to drop an
+    /// AST-pattern finding only when the flow engine already emitted a
+    /// specific rule id for the same vulnerability class.  Legacy generic
+    /// findings (`taint-unsanitised-flow`, `cfg-unguarded-sink`) are not
+    /// canonical enough to subsume language-specific AST rule IDs such as
+    /// `py.cmdi.subprocess_shell` or `c.cmdi.system`.
+    specific_taint_finding_caps_by_line: HashMap<usize, u32>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Spans of sinks the SSA engine proved read only constants and proven
+/// operator-config reads (see `note_operator_only_sink`), with the sink caps
+/// evaluated there.
+fn proven_operator_only_sinks() -> HashMap<(usize, usize), Cap> {
+    crate::taint::ssa_transfer::operator_sink_facts()
+        .into_iter()
+        .filter(|(_, fact)| fact.operator_only)
+        .map(|(span, fact)| (span, fact.caps))
+        .collect()
+}
 
 impl TaintSuppressionCtx {
     /// Build suppression context from ALL per-body CFG graphs, tree (for
@@ -7148,6 +8994,11 @@ impl TaintSuppressionCtx {
         let mut source_lines_by_body: HashMap<BodyId, HashSet<usize>> = HashMap::new();
         let mut sanitizer_caps_by_body: HashMap<BodyId, Cap> = HashMap::new();
         let mut sink_bodies_at_line: HashMap<usize, Vec<BodyId>> = HashMap::new();
+        #[cfg(not(feature = "dynamic"))]
+        // Spans of the Sink-labeled nodes on each line, as the SSA engine
+        // records them for operator-config sinks.
+        let mut sink_spans_at_line: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+
         // Per-body (var_name, source_line) pairs for Source nodes whose
         // `defines` is set.  Used below to detect SSA source kills via
         // const reassignment (`cmd = getenv(); cmd = "echo hello"`).
@@ -7236,6 +9087,13 @@ impl TaintSuppressionCtx {
                     let bodies = sink_bodies_at_line.entry(line).or_default();
                     if !bodies.contains(&body_id) {
                         bodies.push(body_id);
+                    }
+                    #[cfg(not(feature = "dynamic"))]
+                    let spans = sink_spans_at_line.entry(line).or_default();
+
+                    #[cfg(not(feature = "dynamic"))]
+                    if !spans.contains(&info.ast.span) {
+                        spans.push(info.ast.span);
                     }
                 }
                 // Const-rebind detection: a node that defines a variable
@@ -7339,9 +9197,40 @@ impl TaintSuppressionCtx {
 
         let local_diags = || taint_diags.iter().filter(|d| d.path == file_path);
 
+        #[cfg(feature = "dynamic")]
         let taint_finding_lines: HashSet<usize> = local_diags()
             .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
             .map(|d| d.line)
+            .collect();
+
+        #[cfg(not(feature = "dynamic"))]
+        // Sinks operator-config taint (an environment read) reached, through
+        // no sanitizer covering the sink's class, and no attacker taint did.
+        // Before environment reads stopped being attacker sources, such a
+        // sink carried a taint finding that kept the AST pattern on its line.
+        // The engine's silence there now says nothing about the sink's other
+        // inputs, so the line keeps its pattern (Condition 3).  It is not
+        // counted as evidence for other lines.
+        let operator_facts = crate::taint::ssa_transfer::operator_sink_facts();
+
+        #[cfg(not(feature = "dynamic"))]
+        let operator_lines: HashSet<usize> = sink_spans_at_line
+            .iter()
+            .filter(|(_, spans)| {
+                spans.iter().any(|span| {
+                    operator_facts
+                        .get(span)
+                        .is_some_and(|fact| fact.unsanitized)
+                })
+            })
+            .map(|(line, _)| *line)
+            .collect();
+
+        #[cfg(not(feature = "dynamic"))]
+        let taint_finding_lines: HashSet<usize> = local_diags()
+            .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+            .map(|d| d.line)
+            .chain(operator_lines.iter().copied())
             .collect();
 
         // Cap bits per line for cap-specific flow-backed findings only, so a
@@ -7398,7 +9287,7 @@ impl TaintSuppressionCtx {
     /// taint-found-it-SAFE logic: there, no flow finding means the pattern
     /// may carry unique signal; here, a same-cap flow finding means it does
     /// not.  Cap-matched (not line-only) so a pattern whose cap differs from
-    /// the co-located flow's cap — a genuinely distinct sink — is preserved.
+    /// the co-located flow's cap - a genuinely distinct sink - is preserved.
     fn is_redundant_ast_pattern(&self, pattern_id: &str, line: usize) -> bool {
         let Some(cap) = pattern_category_cap(pattern_id) else {
             return false;
@@ -7641,6 +9530,318 @@ pub fn analyse_file_fused(
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
 ) -> NyxResult<FusedResult> {
+    #[cfg(feature = "dynamic")]
+    let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
+
+    #[cfg(feature = "dynamic")]
+    maybe_inject_test_panic(path);
+
+    #[cfg(feature = "dynamic")]
+    let Some(source) = ParsedSource::try_new(bytes, path, scan_root)? else {
+        // Not a recognized tree-sitter language, try text-based patterns,
+        // and surface a parse-timeout synthetic diag if that's what caused
+        // try_new to return None.
+        let mut diags = scan_text_based_patterns(bytes, path, cfg);
+        if let Some(timeout_ms) = take_last_parse_timeout_ms() {
+            diags.push(parse_timeout_diag(path, timeout_ms));
+        }
+        return Ok(FusedResult {
+            summaries: vec![],
+            diags,
+            ssa_summaries: vec![],
+            cfg_nodes: 0,
+            ssa_bodies: vec![],
+            auth_summaries: vec![],
+            router_facts: None,
+            cross_package_imports: None,
+            caller_scope_facts: vec![],
+        });
+    };
+
+    #[cfg(feature = "dynamic")]
+    let parsed = ParsedFile::from_source(source, cfg);
+
+    #[cfg(feature = "dynamic")]
+    let cfg_nodes = parsed.cfg_graph().node_count();
+
+    #[cfg(feature = "dynamic")]
+    let summaries = parsed.export_summaries_with_root(scan_root);
+
+    #[cfg(feature = "dynamic")]
+    let mut out = Vec::new();
+
+    #[cfg(feature = "dynamic")]
+    let needs_cfg = matches!(
+        cfg.scanner.mode,
+        AnalysisMode::Full | AnalysisMode::Cfg | AnalysisMode::Taint
+    );
+
+    #[cfg(feature = "dynamic")]
+    let (ssa_summaries, ssa_bodies) = if needs_cfg {
+        // Lower SSA exactly once and feed both the taint engine and the
+        // SSA-artifact extractor.  Pre-fix, both consumers re-lowered the
+        // same `FileCfg` independently, `lower_all_functions_from_bodies`
+        // accounted for ~20% of `analyse_file_fused` wall-clock on the
+        // bench corpus.
+        //
+        // Reset the path-safe-suppressed span set BEFORE lowering: the
+        // per-parameter probes inside the lowering phase publish spans
+        // (`record_path_safe_suppressed_span`), and the state-analysis
+        // pass downstream relies on those spans surviving until
+        // `take_path_safe_suppressed_spans` drains the set inside
+        // `run_cfg_analyses_with_lowered`.  The all-validated span set
+        // (cap-agnostic, AST-pattern suppression evidence) follows the
+        // same lifecycle and is drained inside `TaintSuppressionCtx`.
+        crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
+        crate::taint::ssa_transfer::reset_all_validated_spans();
+        let (lowered_summaries, lowered_bodies) =
+            parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+        out.extend(parsed.run_cfg_analyses_with_lowered(
+            cfg,
+            global_summaries,
+            scan_root,
+            &lowered_summaries,
+            &lowered_bodies,
+        ));
+        let eligible_bodies = crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies);
+        let summaries_vec: Vec<_> = lowered_summaries.into_iter().collect();
+        (summaries_vec, eligible_bodies)
+    } else {
+        (vec![], vec![])
+    };
+
+    #[cfg(feature = "dynamic")]
+    let mut auth_summaries: Vec<(
+        crate::symbol::FuncKey,
+        auth_analysis::model::AuthCheckSummary,
+    )> = Vec::new();
+
+    #[cfg(feature = "dynamic")]
+    let mut caller_scope_facts: Vec<auth_analysis::caller_scope::CallerScopeEdge> = Vec::new();
+
+    #[cfg(feature = "dynamic")]
+    // Per-file router-dep facts for cross-file FastAPI propagation.
+    // Extracted unconditionally for Python files so pass 1 can persist
+    // them into `GlobalSummaries.router_facts_by_module` even on Cfg /
+    // Taint modes (the auth analysis itself runs only under Full, but
+    // the index has to be populated by the time pass 2 launches).
+    let router_facts_for_this_file = if parsed.source.lang_slug == "python" {
+        auth_analysis::router_facts::module_id_for_storage(parsed.source.path).map(|module_id| {
+            let facts = auth_analysis::router_facts::extract_router_facts_for_python(
+                &parsed.source.tree,
+                parsed.source.bytes,
+            );
+            (module_id, facts)
+        })
+    } else {
+        None
+    };
+
+    #[cfg(feature = "dynamic")]
+    if cfg.scanner.mode == AnalysisMode::Full || cfg.scanner.mode == AnalysisMode::Ast {
+        let ast_findings = parsed.source.run_ast_queries(cfg);
+        // Layer B only applies when taint had the opportunity to evaluate
+        if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
+            let suppression = TaintSuppressionCtx::build(&parsed, &out);
+            out.extend(ast_findings.into_iter().filter(|d| {
+                !suppression.should_suppress(&d.id, d.line)
+                    && !suppression.is_redundant_ast_pattern(&d.id, d.line)
+            }));
+        } else {
+            out.extend(ast_findings);
+        }
+        // Build the AuthorizationModel exactly once per file when Full
+        // mode needs both diagnostics AND per-file summaries; pre-fix
+        // the diag path and the summary path each ran their own
+        // `extract::extract_authorization_model`, duplicating
+        // `collect_top_level_units` + every framework extractor's AST
+        // walk.  See `auth_analysis::run_auth_analysis_with_model` for
+        // measured savings.
+        let auth_rules = auth_analysis::config::build_auth_rules(cfg, parsed.source.lang_slug);
+        if auth_rules.enabled {
+            // Resolve cross-file router-deps for the current file (Python only).
+            // The resolved map lives on `AuthorizationModel.cross_file_router_deps`
+            // BEFORE `FlaskExtractor::extract` runs, so the in-extractor merge
+            // sees both inline router-deps and the cross-file lift in one pass.
+            let cross_file_router_deps = if parsed.source.lang_slug == "python"
+                && let Some(gs) = global_summaries
+                && let Some(child_module_id) =
+                    auth_analysis::router_facts::module_id_for_path(parsed.source.path)
+            {
+                let resolved = gs.resolve_cross_file_router_deps(&child_module_id);
+                if resolved.is_empty() {
+                    None
+                } else {
+                    Some(resolved)
+                }
+            } else {
+                None
+            };
+            let auth_model = auth_analysis::extract::extract_authorization_model(
+                parsed.source.lang_slug,
+                cfg.framework_ctx.as_ref(),
+                &parsed.source.tree,
+                parsed.source.bytes,
+                parsed.source.path,
+                &auth_rules,
+                cross_file_router_deps.as_ref(),
+            );
+            // Extract summaries from the **base** model (pre var-types,
+            // pre-helper-lifting) so the persisted per-file summary
+            // carries only the helper's own intrinsic auth checks,
+            // matching the legacy `extract_auth_summaries_by_key` path
+            // bit-for-bit.
+            if cfg.scanner.mode == AnalysisMode::Full {
+                auth_summaries = auth_analysis::extract_auth_summaries_from_model(
+                    &auth_model,
+                    parsed.source.lang_slug,
+                    parsed.source.path,
+                    scan_root,
+                );
+                // Harvest cross-file caller-scope edges from the same base
+                // model so pass 1 can record, per callee leaf, whether
+                // every caller across the index is an authorized route
+                // handler.  Pass 2 lifts route-level auth onto private
+                // helpers reached only from authorized routes in other
+                // files.  See `auth_analysis::caller_scope`.
+                caller_scope_facts = auth_analysis::harvest_caller_scope_facts(
+                    &auth_model,
+                    parsed.source.lang_slug,
+                    &parsed.source.tree,
+                    parsed.source.bytes,
+                );
+            }
+            if parsed.source.reports_auth_findings(cfg) {
+                let var_types = parsed.collect_file_var_types();
+                out.extend(auth_analysis::run_auth_analysis_with_model(
+                    auth_model,
+                    &parsed.source.tree,
+                    parsed.source.lang_slug,
+                    parsed.source.path,
+                    &auth_rules,
+                    var_types.as_ref(),
+                    global_summaries,
+                    scan_root,
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "dynamic")]
+    parsed.source.finalize_diags(&mut out, cfg);
+
+    #[cfg(feature = "dynamic")]
+    let cross_package_imports_for_this_file = if parsed.file_cfg.resolved_imports.is_empty() {
+        None
+    } else {
+        let scan_root_str = scan_root.map(|p| p.to_string_lossy());
+        let ns = crate::symbol::namespace_with_package(
+            &parsed.source.file_path_str,
+            scan_root_str.as_deref(),
+            cfg.module_graph.as_deref(),
+        );
+        let caller_lang = Lang::from_slug(parsed.source.lang_slug).unwrap_or(Lang::Rust);
+        let map = crate::taint::build_cross_package_func_keys(
+            &parsed.file_cfg.resolved_imports,
+            scan_root_str.as_deref(),
+            cfg.module_graph.as_deref(),
+            caller_lang,
+        );
+        if map.is_empty() {
+            None
+        } else {
+            Some((ns, std::sync::Arc::new(map)))
+        }
+    };
+
+    #[cfg(feature = "dynamic")]
+    {
+        Ok(FusedResult {
+            summaries,
+            diags: out,
+            ssa_summaries,
+            cfg_nodes,
+            ssa_bodies,
+            auth_summaries,
+            router_facts: router_facts_for_this_file,
+            cross_package_imports: cross_package_imports_for_this_file,
+            caller_scope_facts,
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        analyse_file_fused_impl(
+            bytes,
+            path,
+            cfg,
+            global_summaries,
+            scan_root,
+            BodyExports::Complete,
+        )
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+type UnindexedBodyExports = Vec<(crate::symbol::FuncKey, crate::taint::UnindexedCalleeBody)>;
+
+#[cfg(not(feature = "dynamic"))]
+enum BodyExports<'a> {
+    Complete,
+    UnindexedPass1(&'a mut UnindexedBodyExports),
+    Skip,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Recursive refinement consumes the diagnostics and summaries produced with
+/// local callee bodies but never exports the bodies themselves.
+pub(crate) fn analyse_file_fused_for_recursive_batch(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    global_summaries: &GlobalSummaries,
+    scan_root: Option<&Path>,
+) -> NyxResult<FusedResult> {
+    analyse_file_fused_impl(
+        bytes,
+        path,
+        cfg,
+        Some(global_summaries),
+        scan_root,
+        BodyExports::Skip,
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Only the in-memory pass-1 driver can receive deferred body snapshots.
+/// The public extraction result and all persisted rows always have full snapshots.
+pub(crate) fn analyse_file_fused_unindexed_pass1(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: &Path,
+) -> NyxResult<(FusedResult, UnindexedBodyExports)> {
+    let mut exports = Vec::new();
+    let result = analyse_file_fused_impl(
+        bytes,
+        path,
+        cfg,
+        None,
+        Some(scan_root),
+        BodyExports::UnindexedPass1(&mut exports),
+    )?;
+    Ok((result, exports))
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn analyse_file_fused_impl(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    global_summaries: Option<&GlobalSummaries>,
+    scan_root: Option<&Path>,
+    body_exports: BodyExports<'_>,
+) -> NyxResult<FusedResult> {
     let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
     maybe_inject_test_panic(path);
 
@@ -7702,7 +9903,16 @@ pub fn analyse_file_fused(
             &lowered_summaries,
             &lowered_bodies,
         ));
-        let eligible_bodies = crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies);
+        let eligible_bodies = match body_exports {
+            BodyExports::Complete => {
+                crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies)
+            }
+            BodyExports::UnindexedPass1(exports) => {
+                *exports = crate::taint::unindexed_pass1_bodies(&parsed.file_cfg, lowered_bodies);
+                Vec::new()
+            }
+            BodyExports::Skip => Vec::new(),
+        };
         let summaries_vec: Vec<_> = lowered_summaries.into_iter().collect();
         (summaries_vec, eligible_bodies)
     } else {
@@ -10535,7 +12745,8 @@ fn java_pattern_lines(src: &str, rule_id: &str) -> Vec<usize> {
 
 #[test]
 fn java_method_invoke_needs_a_receiver_that_can_be_a_method() {
-    let src = "\
+    #[cfg(feature = "dynamic")]
+let src = "\
 class T extends Base {
     interface Invocation { Object invoke(String realm); }
     private final Invocation invoker;
@@ -10569,9 +12780,195 @@ class T extends Base {
     void handle(MethodHandle h) throws Throwable { h.invoke(1); }
 }
 ";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = "\
+class T extends Base {
+    interface Invocation { Object invoke(String realm); }
+    private final Invocation invoker;
+    private Method field;
+    private Object invoke(Object o) { return o; }
+    // line 7 onward: none of these can be Method.invoke
+    void bare() { invoke(\"x\"); }
+    void viaThis() { this.invoke(\"x\"); }
+    void viaSuper() { super.invoke(\"x\"); }
+    void zeroArg(Helper h) { h.invoke(); }
+    void lambda(Callbacks c) { c.invoke(x -> x); }
+    void methodRef(Callbacks c) { c.invoke(String::length); }
+    void created() { new Scanner(\"**\").invoke(f, null); }
+    void typedField(String ctx) { this.invoker.invoke(ctx); }
+    void typedParam(MBeanServer server) { server.invoke(name, \"stop\", null, null); }
+    void typedLocal() { Invocation inv = lookup(); inv.invoke(\"r\"); }
+    void forEach(List<Invocation> all) { for (Invocation i : all) { i.invoke(\"r\"); } }
+    void staticCall() { Stapler.invoke(req, rsp, node); }
+    void mockito(Ctx c) { then(target).should().invoke(c); }
+    void castOther(Object o) { ((Invocation) o).invoke(\"r\"); }
+    // line 22 onward: a Method receiver, or one the file does not settle
+    void localMethod(Object t, String n) throws Exception { Method m = t.getClass().getMethod(n); m.invoke(t); }
+    void qualified(Object t, java.lang.reflect.Method q) throws Exception { q.invoke(t); }
+    void fieldMethod(Object t) throws Exception { field.invoke(t); }
+    void thisField(Object t) throws Exception { this.field.invoke(t); }
+    void varLocal(Object t) throws Exception { var m = lookup(t); m.invoke(t); }
+    void chained(Object t, String n) throws Exception { t.getClass().getMethod(n).invoke(t); }
+    void inherited(Object t) throws Exception { inheritedMethod.invoke(t); }
+    void indexed(Method[] ms, Object t) throws Exception { ms[0].invoke(t); }
+    void castMethod(Object o, Object t) throws Exception { ((Method) o).invoke(t); }
+    void handle(MethodHandle h) throws Throwable { h.invoke(1); }
+}
+";
+
     let lines = java_pattern_lines(src, "java.reflection.method_invoke");
     let expected: Vec<usize> = (22..=31).collect();
     assert_eq!(lines, expected, "only the Method-shaped receivers survive");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_method_invoke_on_a_literal_named_lookup_is_not_flagged() {
+    let src = "\
+class T {
+    Method field;
+    void inline(Object t) throws Exception { getClass().getMethod(\"run\").invoke(this); }
+    void local(Object t) throws Exception { Method m = getClass().getDeclaredMethod(\"run\", int.class); m.invoke(this, 1); }
+    void nullThen() throws Exception { Object t = null; t = new StringBuilder(); Method m = null; m = t.getClass().getMethod(\"length\"); m.invoke(t); }
+    void literalArray(Object t) throws Exception { String[] ns = { \"a\", \"b\" }; for (String n : ns) { Method m = getClass().getMethod(n); m.invoke(this); } }
+    void inlineArray(Object t) throws Exception { for (String n : new String[] { \"a\" }) { getClass().getMethod(n).invoke(this); } }
+    void thisClass() throws Exception { Class<?> k = this.getClass(); k.getMethod(\"run\", String.class).invoke(this, \"x\"); }
+    void forNameLiteral() throws Exception { Class<?> k = Class.forName(\"a.B\"); Method m = k.getMethod(\"run\"); m.invoke(null, (Object) new String[0]); }
+    void contextLoader() throws Exception { ClassLoader cl = Thread.currentThread().getContextClassLoader(); Class<?> k; k = cl.loadClass(\"a.B\"); k.getMethod(\"run\").invoke(null); }
+    void annotation(java.lang.annotation.Annotation n) throws Exception { Class<?> k = n.annotationType(); k.getMethod(\"value\").invoke(n); }
+    void privateConst() throws Exception { T.class.getDeclaredMethod(\"run\", Exception.class, int.class).invoke(this, new Exception(\"x\"), -1); }
+    // line 14 onward: kept
+    void param(Object t, String n) throws Exception { getClass().getMethod(n).invoke(this); }
+    void reassigned(Object t, Method o) throws Exception { Method m = getClass().getMethod(\"run\"); m = o; m.invoke(this); }
+    void fieldRecv(Object t) throws Exception { field = getClass().getMethod(\"run\"); field.invoke(this); }
+    void storedArray(Object t, String x) throws Exception { String[] ns = { \"a\" }; ns[0] = x; for (String n : ns) { getClass().getMethod(n).invoke(this); } }
+    void paramArray(Object t, String[] ns) throws Exception { for (String n : ns) { getClass().getMethod(n).invoke(this); } }
+    void concatName(Object t, String x) throws Exception { getClass().getMethod(\"get\" + x).invoke(this); }
+    void ownGetMethod(Object t) throws Exception { getMethod(\"run\").invoke(this); }
+    void rebound(Object t, String x) throws Exception { for (String n : new String[] { \"a\" }) { n = x; getClass().getMethod(n).invoke(this); } }
+    void aliasArray(Object t, String x) throws Exception { String[] ns = { \"a\" }; String[] v = ns; v[0] = x; for (String n : ns) { getClass().getMethod(n).invoke(this); } }
+    void filledArray(Object t, String x) throws Exception { String[] ns = { \"a\" }; java.util.Arrays.fill(ns, x); for (String n : ns) { getClass().getMethod(n).invoke(this); } }
+    void loaded(ClassLoader cl, String c) throws Exception { cl.loadClass(\"p.\" + c).getMethod(\"run\").invoke(this); }
+    void loadedLocal(ClassLoader cl, String c) throws Exception { Class<?> k = cl.loadClass(c); Method m = k.getMethod(\"run\"); m.invoke(this); }
+    void forNamed(String c) throws Exception { Class<?> k = Class.forName(c); k.getMethod(\"run\").invoke(this); }
+    void formalClass(Class<?> k) throws Exception { k.getMethod(\"valueOf\", String.class).invoke(this, \"1\"); }
+    void mixedClass(Class<?> o) throws Exception { Class<?> k = Object.class; k = o; k.getMethod(\"run\").invoke(this); }
+    void runtime() throws Exception { Runtime.class.getMethod(\"availableProcessors\").invoke(Runtime.getRuntime()); }
+    void urlLoader(Object l) throws Exception { java.net.URLClassLoader.class.getMethod(\"getURLs\").invoke(l); }
+    void sinkName(Object t) throws Exception { getClass().getMethod(\"exec\").invoke(this); }
+    void labelSinkName(Object t) throws Exception { getClass().getMethod(\"sendRedirect\", String.class).invoke(this, \"/x\"); }
+    void localClassName() throws Exception { String cn = \"java.lang.Runtime\"; Class.forName(cn).getMethod(\"availableProcessors\").invoke(this); }
+    void dataArg(String x) throws Exception { T.class.getDeclaredMethod(\"run\", String.class).invoke(this, x); }
+    void builtLoader() throws Exception { ClassLoader cl = new java.net.URLClassLoader(new java.net.URL[0]); cl.loadClass(\"a.B\").getMethod(\"run\").invoke(this); }
+    void formalLoader(ClassLoader cl) throws Exception { cl.loadClass(\"a.B\").getMethod(\"run\").invoke(this); }
+    void loadedObject(String c) throws Exception { Object h = Class.forName(c).getDeclaredConstructor().newInstance(); h.getClass().getMethod(\"run\").invoke(h); }
+    void evalName(Object t) throws Exception { Method m = getClass().getMethod(\"eval\", String.class); m.invoke(this, \"1\"); }
+    void forNameLoader(ClassLoader cl) throws Exception { Class.forName(\"a.B\", true, cl).getMethod(\"run\").invoke(this); }
+    void formalGetClass(Object t) throws Exception { t.getClass().getMethod(\"run\").invoke(t); }
+    void callGetClass() throws Exception { Object h = make(); h.getClass().getMethod(\"run\").invoke(h); }
+}
+";
+    let lines = java_pattern_lines(src, "java.reflection.method_invoke");
+    let expected: Vec<usize> = (14..=41).collect();
+    assert_eq!(
+        lines, expected,
+        "only fixed targets invoked with constants are dropped"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_execute_helper_drops_only_command_lines() {
+    let src = "\
+class T {
+    static Object execute(String s) { return null; }
+    void cli(String f, String id) {
+        execute(\"create clients --config '\" + f + \"'\");
+        execute(\"update my_client --config '\" + f + \"' -s enabled=false\");
+        execute(\"delete test-client --server \" + f);
+        execute(\"delete groups/\" + id);
+        execute(\"update users/\" + id + \"/groups\");
+        execute(\"delete test-client \" + (id == null ? \"--no-config\" : \"--config '\" + f + \"'\"));
+        execute(\"create --config '\" + f + \"' -s clientId=x\");
+        execute(\"create \" + (f == null ? \"--no-config\" : (\"--config '\" + f) + \"'\"));
+    }
+    // line 15 onward: SQL text, or text that may be SQL
+    void sql(String n, String t) {
+        execute(\"update accounts set owner = '\" + n + \"'\");
+        execute(\"UPDATE accounts a SET owner = '\" + n + \"'\");
+        execute(\"delete from t where a = '\" + n + \"'\");
+        execute(\"DELETE t1 WHERE a = '\" + n + \"'\");
+        execute(\"create table archive_\" + n);
+        execute(\"CREATE OR REPLACE VIEW v AS SELECT \" + n);
+        execute(\"drop index \" + n);
+        execute(\"create \" + n);
+        execute(\"update \" + t + \" set a = '\" + n + \"'\");
+        execute(\"select a from t where b = '\" + n + \"'\");
+        execute(\"UPDATE \\\"user\\\" SET email = '\" + n + \"'\");
+        execute(\"UPDATE public.\\\"order\\\" SET s = '\" + n + \"'\");
+        execute(\"UPDATE users u JOIN orders o ON o.uid = u.id SET u.x = '\" + n + \"'\");
+        execute(\"UPDATE TOP (10) jobs SET owner = '\" + n + \"'\");
+        execute(\"DELETE TOP (100) FROM audit_log WHERE t = '\" + n + \"'\");
+        execute(\"UPDATE accounts WITH (ROWLOCK) SET locked = 1 WHERE id = '\" + n + \"'\");
+        execute(\"CREATE PROC p_\" + n + \" AS SELECT 1\");
+        execute(\"DROP OWNED BY \" + n);
+        execute(\"CREATE SECURE VIEW v_\" + n + \" AS SELECT 1\");
+        execute(\"DROP TABLE tmp_\" + n + \" --cleanup\");
+        execute(\"CREATE VIEW v AS SELECT price -d AS net FROM t WHERE o = '\" + n + \"'\");
+        execute(\"delete stale \" + n + \" --purge\");
+        execute(\"delete t --x\\n\" + n);
+        execute(\"create \" + n + \" --config\");
+        execute(\"drop \" + (n == null ? \"table a\" : \"--x\"));
+    }
+}
+";
+    let lines = java_pattern_lines(src, "java.sqli.execute_concat");
+    let expected: Vec<usize> = (15..=39).collect();
+    assert_eq!(lines, expected, "command lines drop, SQL text stays");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_readobject_on_imported_format_readers_is_not_flagged() {
+    let src = "\
+import java.io.*;
+import org.bouncycastle.asn1.ASN1InputStream;
+import org.bouncycastle.openssl.PEMParser;
+class T {
+    Object asn1(byte[] b) throws Exception { ASN1InputStream in = new ASN1InputStream(b); return in.readObject(); }
+    Object pem(Reader r) throws Exception { try (PEMParser p = new PEMParser(r)) { return p.readObject(); } }
+    Object qualified(InputStream s) throws Exception { javax.json.JsonReader j = make(s); return j.readObject(); }
+    Object two(byte[] a, byte[] b) throws Exception { { ASN1InputStream in = new ASN1InputStream(a); in.readObject(); } ASN1InputStream in = new ASN1InputStream(b); return in.readObject(); }
+    // line 10 onward: Java serialization or an unsettled receiver
+    Object ois(InputStream s) throws Exception { ObjectInputStream in = new ObjectInputStream(s); return in.readObject(); }
+    Object objectInput(ObjectInput in) throws Exception { return in.readObject(); }
+    Object notImported(InputStream s) throws Exception { ASN1StreamParser p = make(s); return p.readObject(); }
+    Object untyped(InputStream s) throws Exception { var in = new ASN1InputStream(s); return in.readObject(); }
+    PEMParser pem;
+    Object caseLocal(String k, InputStream s) throws Exception {
+        switch (k) {
+            case \"a\":
+                ObjectInputStream pem = new ObjectInputStream(s);
+                return pem.readObject();
+            default:
+                return null;
+        }
+    }
+    Object fieldOnly() throws Exception { return pem.readObject(); }
+    Object pattern(Object o) throws Exception { if (o instanceof ObjectInputStream in) { return in.readObject(); } ASN1InputStream in = null; return in; }
+    Object later() throws Exception { Object r = raw.readObject(); ASN1InputStream raw = new ASN1InputStream(new byte[0]); return r; }
+    ObjectInputStream raw;
+    Object anon(byte[] b) throws Exception { ASN1InputStream in = new ASN1InputStream(b); return new Base() { Object get() throws Exception { return in.readObject(); } }.get(); }
+    Object mixed(byte[] b, InputStream s) throws Exception { if (b == null) { ObjectInputStream in = new ObjectInputStream(s); return in.readObject(); } ASN1InputStream in = new ASN1InputStream(b); return in.readObject(); }
+}
+";
+    let lines = java_pattern_lines(src, "java.deser.readobject");
+    assert_eq!(
+        lines,
+        vec![10, 11, 12, 13, 19, 24, 25, 26, 28, 29, 29],
+        "only proven format readers are dropped"
+    );
 }
 
 #[test]

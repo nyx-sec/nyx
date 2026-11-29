@@ -1738,6 +1738,26 @@ pub(crate) fn control_header_expr<'a>(ast: Node<'a>, lang: &str) -> Option<Heade
     {
         return Some(HeaderExpr::Condition(ast));
     }
+    #[cfg(not(feature = "dynamic"))]
+    // Any other C++ short-circuit operand with a call (`std::getline(std::cin,
+    // line)` or `fgets(buf, n, in) != NULL` in `if (... && ...)`).  C++ lowers
+    // such a condition operand by operand (`unwrap_condition`), and each
+    // operand node evaluates its calls the way the whole condition header
+    // does: named after the call, with its argument groups, so output
+    // arguments and arg-to-arg propagation resolve.  Only
+    // `push_condition_node` pushes these expression kinds as branch nodes.
+    if lang == "cpp"
+        && matches!(
+            ast.fkind(),
+            "binary_expression"
+                | "parenthesized_expression"
+                | "unary_expression"
+                | "call_expression"
+        )
+    {
+        return Some(HeaderExpr::Condition(ast));
+    }
+
     match lookup_node(lang, ast) {
         Kind::If | Kind::While => cond(find_condition_subtree(ast, lang)),
         Kind::For => {
@@ -2104,6 +2124,7 @@ pub(crate) fn collect_rhs_object_literal(
     Some(Box::new(object_literal_shape(value, code, 0)))
 }
 
+#[cfg(feature = "dynamic")]
 /// `(binding name, value)` of a single-binding JS/TS declaration or
 /// assignment node.
 fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
@@ -2142,10 +2163,70 @@ fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
         _ => None,
     }
 }
+#[cfg(not(feature = "dynamic"))]
+/// `(binding name, value)` of a single-binding JS/TS declaration or
+/// assignment node.
+pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
+    match ast.fkind() {
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = ast.walk();
+            let mut declarators = ast
+                .named_children(&mut cursor)
+                .filter(|c| c.fkind() == "variable_declarator");
+            let only = declarators.next()?;
+            if declarators.next().is_some() {
+                return None;
+            }
+            single_binding_name_value(only)
+        }
+        "variable_declarator" => Some((
+            ast.child_by_field_name("name")?,
+            ast.child_by_field_name("value")?,
+        )),
+        "assignment_expression" => Some((
+            ast.child_by_field_name("left")?,
+            ast.child_by_field_name("right")?,
+        )),
+        "export_statement" => single_binding_name_value(ast.child_by_field_name("declaration")?),
+        "expression_statement" => {
+            let mut cursor = ast.walk();
+            let mut inner = ast
+                .named_children(&mut cursor)
+                .filter(|c| c.fkind() != "comment");
+            let only = inner.next()?;
+            if inner.next().is_some() {
+                return None;
+            }
+            single_binding_name_value(only)
+        }
+        _ => None,
+    }
+}
 
+#[cfg(feature = "dynamic")]
 /// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
 /// `x!`, `<T>x`) that do not change the runtime value.
 fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
+    loop {
+        let inner = match n.fkind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => n.named_child(0),
+            // `<T>expr`: the type comes first, the expression last.
+            "type_assertion" => n.named_child(n.named_child_count().saturating_sub(1) as u32),
+            _ => None,
+        };
+        match inner {
+            Some(i) => n = i,
+            None => return n,
+        }
+    }
+}
+#[cfg(not(feature = "dynamic"))]
+/// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
+/// `x!`, `<T>x`) that do not change the runtime value.
+pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
     loop {
         let inner = match n.fkind() {
             "parenthesized_expression"
@@ -2282,6 +2363,249 @@ pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
             }
         }
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Collect the identifiers a branch condition tests as values: operands of
+/// comparisons, `&&` / `||` / `!`, or the whole condition (truthiness).
+///
+/// Unlike [`collect_idents`], an identifier that only feeds a computation
+/// whose result is tested is not itself tested: an argument of a call
+/// (`IsNotExist(err)`, `strncmp(err, ..)`), the object of a member access
+/// (`err.statusCode` tests `statusCode`), part of a subscript (`err[0]`),
+/// or an operand of a type / membership test (`err instanceof E`,
+/// `'k' in error.values`).  Those conditions classify an error already
+/// held.  Exceptions, where the computed value is the occurrence of the
+/// operand itself:
+///
+/// * the arguments of a well-known occurrence or identity wrapper
+///   (`unlikely(err)`, `isset($error)`, `len(error) > 0`,
+///   `Objects.nonNull(error)`, see [`is_occurrence_wrapper_call`]);
+/// * the receiver of a well-known occurrence method called without
+///   arguments (`err.is_some()`, `error.present?`, `error.isEmpty()`, see
+///   [`is_occurrence_method`]);
+/// * the object of a length field (`error_msg.len`, `err.length`) or of an
+///   optional / null-safe access (`result.error?.details`).
+///
+/// A call contributes its own name (`scanner.Err()` tests `Err`), and a
+/// member access its field (`c->err`, `res.error`).
+pub(crate) fn collect_tested_idents(n: Node, lang: &str, code: &[u8], out: &mut Vec<String>) {
+    match n.fkind() {
+        "identifier" | "field_identifier" | "property_identifier" | "name" => {
+            if let Some(txt) = text_of(n, code) {
+                out.push(txt);
+            }
+            return;
+        }
+        "variable_name" => {
+            if let Some(txt) = text_of(n, code) {
+                out.push(txt.trim_start_matches('$').to_string());
+            }
+            return;
+        }
+        "member_expression"
+        | "selector_expression"
+        | "field_expression"
+        | "attribute"
+        | "field_access"
+        | "member_access_expression"
+        | "nullsafe_member_access_expression" => {
+            let field = ["property", "field", "attribute", "name"]
+                .iter()
+                .find_map(|f| n.child_by_field_name(f))
+                .or_else(|| n.named_child(n.named_child_count().saturating_sub(1) as u32));
+            let mut field_is_length = false;
+            if let Some(field) = field {
+                collect_idents(field, code, out);
+                field_is_length = text_of(field, code).is_some_and(|t| is_length_name(&t));
+            }
+            let optional = n.fkind() == "nullsafe_member_access_expression"
+                || n.child_by_field_name("optional_chain").is_some();
+            if (optional || field_is_length)
+                && let Some(object) = member_object(n)
+            {
+                collect_tested_idents(object, lang, code, out);
+            }
+            return;
+        }
+        "subscript_expression"
+        | "subscript"
+        | "index_expression"
+        | "element_reference"
+        | "array_access"
+        | "instanceof_expression" => return,
+        _ => {}
+    }
+    if matches!(
+        lookup_node(lang, n),
+        Kind::CallFn | Kind::CallMethod | Kind::CallMacro
+    ) {
+        collect_tested_call(n, lang, code, out);
+        return;
+    }
+    let mut c = n.walk();
+    if n.children(&mut c)
+        .any(|ch| !ch.is_named() && matches!(ch.fkind(), "instanceof" | "in" | "not in"))
+    {
+        return;
+    }
+    for ch in n.children(&mut c) {
+        collect_tested_idents(ch, lang, code, out);
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// [`collect_tested_idents`] for a call node: the callee's own name, the
+/// arguments of an occurrence wrapper, and the receiver of an occurrence
+/// method or of an optional call (`error&.message`, `err?.foo()`).
+fn collect_tested_call(n: Node, lang: &str, code: &[u8], out: &mut Vec<String>) {
+    // Method name and receiver: Ruby `call` (method / receiver), Java
+    // `method_invocation` and PHP member calls (name / object), otherwise
+    // the `function` child, split when it is a member access.
+    let function = n.child_by_field_name("function");
+    let function_member = function.filter(|f| {
+        matches!(
+            f.fkind(),
+            "member_expression" | "selector_expression" | "field_expression" | "attribute"
+        )
+    });
+    let name_node = n
+        .child_by_field_name("method")
+        .or_else(|| n.child_by_field_name("name"))
+        .or_else(|| n.child_by_field_name("macro"))
+        .or_else(|| {
+            function_member.and_then(|m| {
+                ["property", "field", "attribute"]
+                    .iter()
+                    .find_map(|f| m.child_by_field_name(f))
+            })
+        })
+        .or(function);
+    let receiver = n
+        .child_by_field_name("receiver")
+        .or_else(|| n.child_by_field_name("object"))
+        .or_else(|| function_member.and_then(member_object));
+    let name = name_node.and_then(|m| text_of(m, code));
+    let short = name
+        .as_deref()
+        .map(|t| {
+            t.rsplit(['.', ':', '\\', '>'])
+                .next()
+                .unwrap_or(t)
+                .trim_start_matches('$')
+        })
+        .unwrap_or("");
+    if !short.is_empty()
+        && short
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'?' | b'!'))
+    {
+        out.push(short.to_string());
+    }
+
+    let args = n.child_by_field_name("arguments");
+    let arg_count = args.map_or(0, |a| {
+        let mut c = a.walk();
+        a.named_children(&mut c)
+            .filter(|ch| ch.fkind() != "comment")
+            .count()
+    });
+    if arg_count > 0 {
+        if is_occurrence_wrapper_call(short)
+            && let Some(args) = args
+        {
+            let mut c = args.walk();
+            for arg in args.named_children(&mut c) {
+                collect_tested_idents(arg, lang, code, out);
+            }
+        }
+        return;
+    }
+    let optional = n.child_by_field_name("optional_chain").is_some()
+        || n.fkind() == "nullsafe_member_call_expression"
+        || n.child_by_field_name("operator")
+            .and_then(|o| text_of(o, code))
+            .is_some_and(|o| o == "&.");
+    if (optional || is_occurrence_method(short))
+        && let Some(receiver) = receiver
+    {
+        collect_tested_idents(receiver, lang, code, out);
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The object of a member access (`a` in `a.b`, `a->b`, `$a->b`).
+fn member_object(n: Node) -> Option<Node> {
+    ["object", "operand", "value", "argument"]
+        .iter()
+        .find_map(|f| n.child_by_field_name(f))
+        .or_else(|| n.named_child(0))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Field or method names that read the length of their object.
+fn is_length_name(name: &str) -> bool {
+    matches!(name, "len" | "length" | "size" | "count" | "Len" | "Length")
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Well-known calls whose value is the occurrence, presence or truth of
+/// their argument, so `if (wrapper(err))` tests `err` itself: C / C++
+/// branch-prediction hints and kernel error-pointer tests, PHP presence
+/// and type tests, length functions, JS / Python truthiness conversions,
+/// `java.util.Objects` and the commons-lang / Spring `StringUtils` presence
+/// tests.  Matched on the callee's last name segment.
+pub(crate) fn is_occurrence_wrapper_call(name: &str) -> bool {
+    matches!(
+        name,
+        "likely"
+            | "unlikely"
+            | "__builtin_expect"
+            | "IS_ERR"
+            | "IS_ERR_OR_NULL"
+            | "isset"
+            | "empty"
+            | "is_null"
+            | "is_string"
+            | "strlen"
+            | "mb_strlen"
+            | "count"
+            | "len"
+            | "Boolean"
+            | "bool"
+            | "nonNull"
+            | "isNull"
+            | "isNotEmpty"
+            | "isNotBlank"
+            | "isEmpty"
+            | "isBlank"
+            | "hasText"
+            | "hasLength"
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Well-known methods that, called without arguments, test the presence
+/// or emptiness of their receiver: Rust `Option` / `Result`, Ruby / Rails
+/// presence predicates, Java / JS / C++ emptiness and length accessors.
+pub(crate) fn is_occurrence_method(name: &str) -> bool {
+    matches!(
+        name,
+        "is_some"
+            | "is_none"
+            | "is_err"
+            | "is_empty"
+            | "present?"
+            | "blank?"
+            | "nil?"
+            | "empty?"
+            | "any?"
+            | "isPresent"
+            | "isEmpty"
+            | "isNotEmpty"
+            | "isBlank"
+            | "empty"
+    ) || is_length_name(name)
 }
 
 /// AST kind names for subscript / index expressions

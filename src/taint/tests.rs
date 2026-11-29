@@ -31,6 +31,7 @@ fn ssa_analyse_rust(src: &[u8]) -> Vec<Finding> {
     let ssa =
         crate::ssa::lower_to_ssa(cfg, entry, None, true).expect("SSA lowering should succeed");
 
+    #[cfg(feature = "dynamic")]
     let transfer = ssa_transfer::SsaTaintTransfer {
         lang: Lang::Rust,
         namespace: "test.rs",
@@ -68,6 +69,47 @@ fn ssa_analyse_rust(src: &[u8]) -> Vec<Finding> {
         param_route_capture: None,
         recording_summary: false,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let transfer = ssa_transfer::SsaTaintTransfer {
+        lang: Lang::Rust,
+        namespace: "test.rs",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries: None,
+        interop_edges: &[],
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: None,
+        type_facts: None,
+        xml_parser_config: None,
+        xpath_config: None,
+        ssa_summaries: None,
+        extra_labels: None,
+        base_aliases: None,
+        callee_bodies: None,
+        inline_cache: None,
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: None,
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: None,
+        static_map: None,
+        auto_seed_handler_params: false,
+        cross_file_bodies: None,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
+    };
+
     let events = ssa_transfer::run_ssa_taint(&ssa, cfg, &transfer);
     let mut findings = ssa_transfer::ssa_events_to_findings(&events, &ssa, cfg);
     findings.sort_by_key(|f| (f.sink.index(), f.source.index()));
@@ -77,12 +119,22 @@ fn ssa_analyse_rust(src: &[u8]) -> Vec<Finding> {
 
 #[test]
 fn ssa_linear_source_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("DANGEROUS_ARG").unwrap();
             Command::new("sh").arg(x).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("dangerous-arg").unwrap().to_str().map(str::to_string).unwrap();
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert_eq!(
         findings.len(),
@@ -125,6 +177,7 @@ fn ssa_reassignment_kills_taint() {
 
 #[test]
 fn ssa_taint_through_branch_merge() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
@@ -136,6 +189,20 @@ fn ssa_taint_through_branch_merge() {
                 Command::new("sh").arg(&safe).status().unwrap();
             }
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            let safe = html_escape::encode_safe(&x);
+            if x.len() > 5 {
+                Command::new("sh").arg(&x).status().unwrap();
+            } else {
+                Command::new("sh").arg(&safe).status().unwrap();
+            }
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert!(
         !findings.is_empty(),
@@ -145,6 +212,7 @@ fn ssa_taint_through_branch_merge() {
 
 #[test]
 fn ssa_taint_through_loop() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
@@ -154,6 +222,18 @@ fn ssa_taint_through_loop() {
             }
             Command::new("sh").arg(x).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let mut x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            while x.len() < 100 {
+                x.push_str("a");
+            }
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert_eq!(
         findings.len(),
@@ -179,6 +259,7 @@ fn ssa_multi_variable_independence() {
     );
 }
 
+#[cfg(feature = "dynamic")]
 #[test]
 fn env_to_arg_is_flagged() {
     use crate::cfg::build_cfg;
@@ -203,14 +284,84 @@ fn env_to_arg_is_flagged() {
     assert_eq!(findings.len(), 1); // exactly one unsanitised Source→Sink
 }
 
+#[cfg(not(feature = "dynamic"))]
 #[test]
-fn taint_through_if_else() {
+fn header_to_arg_is_flagged() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
+            let x = headers.get("dangerous-arg").unwrap().to_str().map(str::to_string).unwrap();
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&Language::from(tree_sitter_rust::LANGUAGE))
+        .unwrap();
+    let tree = parser.parse(src as &[u8], None).unwrap();
+
+    let file_cfg = build_cfg(&tree, src, "rust", "test.rs", None);
+    let summaries = &file_cfg.summaries;
+    let findings = analyse_file(&file_cfg, summaries, None, Lang::Rust, "test.rs", &[], None);
+
+    assert_eq!(findings.len(), 1); // exactly one unsanitised Source→Sink
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// An environment variable is set by whoever runs the program, so it cannot
+/// inject into a command; only leak sinks stay live for it.
+#[test]
+fn env_to_arg_is_not_flagged() {
+    use crate::cfg::build_cfg;
+    use tree_sitter::Language;
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = env::var("DANGEROUS_ARG").unwrap();
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&Language::from(tree_sitter_rust::LANGUAGE))
+        .unwrap();
+    let tree = parser.parse(src as &[u8], None).unwrap();
+
+    let file_cfg = build_cfg(&tree, src, "rust", "test.rs", None);
+    let summaries = &file_cfg.summaries;
+    let findings = analyse_file(&file_cfg, summaries, None, Lang::Rust, "test.rs", &[], None);
+
+    assert!(
+        findings.is_empty(),
+        "env read must not reach a command sink: {findings:?}"
+    );
+}
+
+#[test]
+fn taint_through_if_else() {
+    use crate::cfg::build_cfg;
+    use tree_sitter::Language;
+    #[cfg(feature = "dynamic")]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let safe = html_escape::encode_safe(&x);
+
+            if x.len() > 5 {
+                Command::new("sh").arg(&x).status().unwrap();   // UNSAFE
+            } else {
+                Command::new("sh").arg(&safe).status().unwrap(); // SAFE
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let safe = html_escape::encode_safe(&x);
 
             if x.len() > 5 {
@@ -240,10 +391,22 @@ fn taint_through_if_else() {
 fn taint_through_while_loop() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let mut x = env::var("DANGEROUS").unwrap();
+            while x.len() < 100 {                       // Loop header (Loop)
+                x.push_str("a");
+            }
+            Command::new("sh").arg(x).status().unwrap(); // Should be flagged
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let mut x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             while x.len() < 100 {                       // Loop header (Loop)
                 x.push_str("a");
             }
@@ -297,12 +460,24 @@ fn wrong_sanitizer_preserves_taint() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // html_escape sanitizer strips HTML_ESCAPE, but Command sink checks
     // SHELL_ESCAPE → the wrong bit was stripped → finding persists.
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let clean = html_escape::encode_safe(&x);
+            Command::new("sh").arg(clean).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // html_escape sanitizer strips HTML_ESCAPE, but Command sink checks
+    // SHELL_ESCAPE → the wrong bit was stripped → finding persists.
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let clean = html_escape::encode_safe(&x);
             Command::new("sh").arg(clean).status().unwrap();
         }"#;
@@ -327,11 +502,23 @@ fn wrong_sanitizer_preserves_taint() {
 fn taint_breaks_out_of_loop() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             loop {
                 let x = env::var("DANGEROUS").unwrap();
+                Command::new("sh").arg(&x).status().unwrap(); // vulnerable
+                break;
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            loop {
+                let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
                 Command::new("sh").arg(&x).status().unwrap(); // vulnerable
                 break;
             }
@@ -354,6 +541,7 @@ fn test_two_sources_one_sanitised() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Two env sources, one properly sanitised with the MATCHING sanitiser.
     // x → unsanitised → Command = FINDING
     // y → shell_escape → Command = safe
@@ -362,6 +550,20 @@ fn test_two_sources_one_sanitised() {
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
             let y = env::var("ANOTHER").unwrap();
+            let clean = shell_escape::unix::escape(&y);
+            Command::new("sh").arg(x).status().unwrap();
+            Command::new("sh").arg(clean).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Two env sources, one properly sanitised with the MATCHING sanitiser.
+    // x → unsanitised → Command = FINDING
+    // y → shell_escape → Command = safe
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            let y = headers.get("another").unwrap().to_str().map(str::to_string).unwrap();
             let clean = shell_escape::unix::escape(&y);
             Command::new("sh").arg(x).status().unwrap();
             Command::new("sh").arg(clean).status().unwrap();
@@ -388,6 +590,7 @@ fn test_two_sources_wrong_sanitiser_both_flagged() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Two env sources, one "sanitised" with the WRONG sanitiser.
     // x → unsanitised → Command = FINDING
     // y → html_escape → Command = FINDING (wrong sanitiser for shell sink)
@@ -396,6 +599,20 @@ fn test_two_sources_wrong_sanitiser_both_flagged() {
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
             let y = env::var("ANOTHER").unwrap();
+            let clean = html_escape::encode_safe(&y);
+            Command::new("sh").arg(x).status().unwrap();
+            Command::new("sh").arg(clean).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Two env sources, one "sanitised" with the WRONG sanitiser.
+    // x → unsanitised → Command = FINDING
+    // y → html_escape → Command = FINDING (wrong sanitiser for shell sink)
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            let y = headers.get("another").unwrap().to_str().map(str::to_string).unwrap();
             let clean = html_escape::encode_safe(&y);
             Command::new("sh").arg(x).status().unwrap();
             Command::new("sh").arg(clean).status().unwrap();
@@ -574,6 +791,101 @@ fn parse_rust(src: &[u8]) -> FileCfg {
     build_cfg(&tree, src, "rust", "test.rs", None)
 }
 
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn deferred_capture_uses_only_proven_unique_lowering_origins() {
+    use super::UnindexedCalleeBody;
+    for shape in ["unique", "duplicate", "unkeyed"] {
+        let mut file =
+            parse_rust(b"fn one(x: u32) -> u32 { x + 1 } fn two(x: u32) -> u32 { x + 2 }");
+        match shape {
+            "duplicate" => file.bodies[2].meta.func_key = file.bodies[1].meta.func_key.clone(),
+            "unkeyed" => file.bodies[2].meta.func_key = None,
+            _ => {}
+        }
+        let (_, bodies) = super::lower_all_functions_from_bodies(
+            &file,
+            Lang::Rust,
+            "normalized.rs",
+            &file.summaries,
+            None,
+            None,
+            None,
+            None,
+        );
+        let expected = super::build_eligible_bodies(&file, bodies.clone());
+        let actual = super::unindexed_pass1_bodies(&file, bodies);
+        assert!(!expected.is_empty());
+        assert_eq!(actual.len(), expected.len());
+        for ((expected_key, expected), (key, body)) in expected.into_iter().zip(actual) {
+            assert_eq!(key, expected_key);
+            assert_eq!(
+                matches!(&body, UnindexedCalleeBody::FromLiveGraph(_)),
+                shape == "unique"
+            );
+            let mut gs = crate::summary::GlobalSummaries::default();
+            gs.insert_unindexed_body(key.clone(), body);
+            let actual = gs.get_body(&key).unwrap();
+            assert_eq!(
+                rmp_serde::to_vec_named(actual).unwrap(),
+                rmp_serde::to_vec_named(&expected).unwrap()
+            );
+            let graph = actual.body_graph.as_ref().unwrap();
+            let original = expected.body_graph.as_ref().unwrap();
+            assert!(graph.node_weights().eq(original.node_weights()));
+            assert!(graph.edge_weights().eq(original.edge_weights()));
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn deferred_capture_rejects_every_invalid_ssa_graph_reference() {
+    use crate::ssa::ir::{BlockId, Terminator};
+    use petgraph::graph::NodeIndex;
+    let file = parse_rust(b"fn one(x: u32) -> u32 { x + 1 }");
+    let (_, original) = super::lower_all_functions_from_bodies(
+        &file,
+        Lang::Rust,
+        "test.rs",
+        &file.summaries,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(original.len(), 1);
+    for site in ["phi", "instruction", "terminator"] {
+        let mut bodies = original.clone();
+        let body = bodies.values_mut().next().unwrap();
+        let invalid = NodeIndex::new(body.body_graph.as_ref().unwrap().node_count());
+        let block = body
+            .ssa
+            .blocks
+            .iter_mut()
+            .find(|b| !b.body.is_empty())
+            .unwrap();
+        match site {
+            "phi" => {
+                let mut phi = block.body[0].clone();
+                phi.cfg_node = invalid;
+                block.phis.push(phi);
+            }
+            "instruction" => block.body[0].cfg_node = invalid,
+            _ => {
+                block.terminator = Terminator::Branch {
+                    cond: invalid,
+                    true_blk: BlockId(0),
+                    false_blk: BlockId(0),
+                    condition: None,
+                }
+            }
+        }
+        assert!(super::build_eligible_bodies(&file, bodies.clone()).is_empty());
+        assert!(super::unindexed_pass1_bodies(&file, bodies).is_empty());
+    }
+}
+
 /// Parse Rust source bytes, build CFG, and export cross-file summaries.
 fn extract_summaries_from_bytes(src: &[u8], path: &str) -> Vec<crate::summary::FuncSummary> {
     use crate::cfg::export_summaries;
@@ -585,11 +897,21 @@ fn extract_summaries_from_bytes(src: &[u8], path: &str) -> Vec<crate::summary::F
 fn cross_file_sink_resolved_via_global_summaries() {
     use crate::summary::FuncSummary;
 
+    #[cfg(feature = "dynamic")]
     // File B calls `dangerous_exec(x)` from file A which is a sink.
     let src = br#"
         use std::env;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            dangerous_exec(x);
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // File B calls `dangerous_exec(x)` from file A which is a sink.
+    let src = br#"
+        use std::env;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             dangerous_exec(x);
         }"#;
 
@@ -646,10 +968,19 @@ fn cross_file_sink_finding_carries_primary_location() {
     use crate::summary::{FuncSummary, SinkSite};
     use smallvec::smallvec;
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            dangerous_exec(x);
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             dangerous_exec(x);
         }"#;
 
@@ -729,10 +1060,19 @@ fn cross_file_sink_cap_only_site_leaves_primary_location_none() {
     // otherwise the formatter would claim a (0, 0) position as authoritative.
     use crate::summary::FuncSummary;
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            dangerous_exec(x);
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             dangerous_exec(x);
         }"#;
 
@@ -791,11 +1131,21 @@ fn cross_file_sink_cap_only_site_leaves_primary_location_none() {
 fn multi_file_source_to_sink_detected() {
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     // File A: defines get_dangerous() which calls env::var (a source).
     let lib_src = br#"
         use std::env;
         fn get_dangerous() -> String {
             env::var("SECRET").unwrap()
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // File A: defines get_dangerous() which calls env::var (a source).
+    let lib_src = br#"
+        use std::env;
+        fn get_dangerous() -> String {
+            headers.get("secret").unwrap().to_str().map(str::to_string).unwrap()
         }
     "#;
 
@@ -883,11 +1233,24 @@ fn multi_file_sanitizer_neutralises_cross_file_source() {
 fn multi_file_wrong_sanitizer_preserves_taint() {
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     // File A: source + HTML sanitizer (wrong for shell sink).
     let lib_src = br#"
         use std::env;
         fn get_input() -> String {
             env::var("INPUT").unwrap()
+        }
+        fn clean_html(s: &str) -> String {
+            html_escape::encode_safe(s).to_string()
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // File A: source + HTML sanitizer (wrong for shell sink).
+    let lib_src = br#"
+        use std::env;
+        fn get_input() -> String {
+            headers.get("input").unwrap().to_str().map(str::to_string).unwrap()
         }
         fn clean_html(s: &str) -> String {
             html_escape::encode_safe(s).to_string()
@@ -938,11 +1301,22 @@ fn multi_file_sink_in_another_file() {
         }
     "#;
 
+    #[cfg(feature = "dynamic")]
     // File B: env::var → exec_cmd(), sink is cross-file.
     let caller_src = br#"
         use std::env;
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            exec_cmd(&x);
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // File B: env::var → exec_cmd(), sink is cross-file.
+    let caller_src = br#"
+        use std::env;
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             exec_cmd(&x);
         }
     "#;
@@ -1000,10 +1374,21 @@ fn multi_file_passthrough_preserves_taint() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let caller_src = br#"
         use std::{env, process::Command};
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let y = identity(&x);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let caller_src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let y = identity(&x);
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -1082,6 +1467,7 @@ fn multi_file_chain_source_sanitize_sink_across_files() {
 
 #[test]
 fn sanitizer_strips_only_matching_bits() {
+    #[cfg(feature = "dynamic")]
     // Source(ALL) → shell_escape → sink_html (HTML sink).
     // shell_escape strips SHELL_ESCAPE but not HTML_ESCAPE.
     // sink_html is an HTML sink, HTML_ESCAPE bit is still set → 1 finding.
@@ -1090,6 +1476,20 @@ fn sanitizer_strips_only_matching_bits() {
         fn sink_html(s: &str) {}
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let clean = shell_escape::unix::escape(&x);
+            sink_html(&clean);
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Source(ALL) → shell_escape → sink_html (HTML sink).
+    // shell_escape strips SHELL_ESCAPE but not HTML_ESCAPE.
+    // sink_html is an HTML sink, HTML_ESCAPE bit is still set → 1 finding.
+    let src = br#"
+        use std::env;
+        fn sink_html(s: &str) {}
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let clean = shell_escape::unix::escape(&x);
             sink_html(&clean);
         }
@@ -1133,10 +1533,21 @@ fn multiple_sanitizers_strip_all_bits() {
 
 #[test]
 fn taint_through_variable_reassignment() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let y = x;
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let y = x;
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -1178,6 +1589,7 @@ fn untainted_variable_at_sink_is_safe() {
 fn local_summary_takes_precedence_over_global() {
     use crate::summary::FuncSummary;
 
+    #[cfg(feature = "dynamic")]
     // The caller file defines my_func locally as a source.
     // Global says my_func is a sanitizer.
     // Local should win → finding expected.
@@ -1185,6 +1597,21 @@ fn local_summary_takes_precedence_over_global() {
         use std::{env, process::Command};
         fn my_func() -> String {
             env::var("SECRET").unwrap()
+        }
+        fn main() {
+            let x = my_func();
+            Command::new("sh").arg(x).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // The caller file defines my_func locally as a source.
+    // Global says my_func is a sanitizer.
+    // Local should win → finding expected.
+    let caller_src = br#"
+        use std::{env, process::Command};
+        fn my_func() -> String {
+            headers.get("secret").unwrap().to_str().map(str::to_string).unwrap()
         }
         fn main() {
             let x = my_func();
@@ -1329,11 +1756,22 @@ fn source_and_sink_on_same_function() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     // Pass tainted data from env::var into source_and_sink.
     let src = br#"
         use std::env;
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            source_and_sink(x);
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Pass tainted data from env::var into source_and_sink.
+    let src = br#"
+        use std::env;
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             source_and_sink(x);
         }
     "#;
@@ -1622,7 +2060,12 @@ const isWithinBaseDir = (id) => normalizePath(id).startsWith(`${baseDir}/`)
 
 #[test]
 fn python_source_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src = b"def main():\n    x = os.getenv(\"SECRET\")\n    os.system(x)\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = b"def main():\n    x = input()\n    os.system(x)\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let file_cfg = parse_lang(src, "python", lang);
     let summaries = &file_cfg.summaries;
@@ -1644,8 +2087,14 @@ fn python_source_to_sink() {
 
 #[test]
 fn go_source_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src =
         b"package main\n\nfunc main() {\n\tx := os.Getenv(\"SECRET\")\n\texec.Command(x)\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let src =
+        b"package main\n\nfunc main() {\n\tx := r.FormValue(\"SECRET\")\n\texec.Command(x)\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_go::LANGUAGE);
     let file_cfg = parse_lang(src, "go", lang);
     let summaries = &file_cfg.summaries;
@@ -1748,7 +2197,12 @@ func ProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 #[test]
 fn java_source_to_sink() {
-    let src = b"class Main {\n  void main() {\n    String x = System.getenv(\"SECRET\");\n    Runtime.exec(x);\n  }\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"class Main {\n  void main() {\n    String x = System.getenv(\"SECRET\");\n    Runtime.exec(x);\n  }\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"class Main {\n  void main() {\n    String x = request.getParameter(\"SECRET\");\n    Runtime.exec(x);\n  }\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_java::LANGUAGE);
     let file_cfg = parse_lang(src, "java", lang);
     let summaries = &file_cfg.summaries;
@@ -1898,7 +2352,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// confinement is applied only at an actual guarded call site.
 #[test]
 fn rust_path_validator_defined_unused_still_fires() {
-    let src = br#"use std::env;
+    #[cfg(feature = "dynamic")]
+let src = br#"use std::env;
 use std::path::PathBuf;
 #[derive(Debug)]
 pub struct InvalidPathComponentError { pub value: String }
@@ -1920,6 +2375,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 "#;
+
+    #[cfg(not(feature = "dynamic"))]
+let src = br#"use std::env;
+use std::path::PathBuf;
+#[derive(Debug)]
+pub struct InvalidPathComponentError { pub value: String }
+impl std::fmt::Display for InvalidPathComponentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.value) }
+}
+impl std::error::Error for InvalidPathComponentError {}
+pub fn ensure_safe_path_component(component: &str) -> Result<(), InvalidPathComponentError> {
+    let is_unsafe = component == "." || component == ".."
+        || component.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'));
+    if is_unsafe { Err(InvalidPathComponentError { value: component.to_string() }) } else { Ok(()) }
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cache_root = PathBuf::from("/tmp/pkgs");
+    let build = headers.get("pkg-build").unwrap().to_str().map(str::to_string).unwrap_or_default();
+    let segment = format!("demo-1.0-{}", build);
+    let cache_path = cache_root.join(segment);
+    std::fs::write(cache_path.join("payload"), b"x")?;
+    Ok(())
+}
+"#;
+
     let lang = tree_sitter::Language::from(tree_sitter_rust::LANGUAGE);
     let file_cfg = parse_lang(src, "rust", lang);
     let findings = analyse_file(
@@ -1944,7 +2424,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `apply_path_validator_confinement` requires the path-safety-validator name.
 #[test]
 fn rust_non_path_result_guard_does_not_confine() {
-    let src = br#"use std::env;
+    #[cfg(feature = "dynamic")]
+let src = br#"use std::env;
 use std::path::PathBuf;
 #[derive(Debug)]
 pub struct InvalidEmailError { pub value: String }
@@ -1965,6 +2446,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 "#;
+
+    #[cfg(not(feature = "dynamic"))]
+let src = br#"use std::env;
+use std::path::PathBuf;
+#[derive(Debug)]
+pub struct InvalidEmailError { pub value: String }
+impl std::fmt::Display for InvalidEmailError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.value) }
+}
+impl std::error::Error for InvalidEmailError {}
+pub fn ensure_valid_email(addr: &str) -> Result<(), InvalidEmailError> {
+    if !addr.contains('@') { Err(InvalidEmailError { value: addr.to_string() }) } else { Ok(()) }
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cache_root = PathBuf::from("/tmp/pkgs");
+    let build = headers.get("pkg-build").unwrap().to_str().map(str::to_string).unwrap_or_default();
+    let segment = format!("demo-1.0-{}", build);
+    ensure_valid_email(&segment)?;
+    let cache_path = cache_root.join(segment);
+    std::fs::write(cache_path.join("payload"), b"x")?;
+    Ok(())
+}
+"#;
+
     let lang = tree_sitter::Language::from(tree_sitter_rust::LANGUAGE);
     let file_cfg = parse_lang(src, "rust", lang);
     let findings = analyse_file(
@@ -1984,7 +2489,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn c_source_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src = b"void main() {\n  char* x = getenv(\"SECRET\");\n  system(x);\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = b"void main() {\n  char* x = fgets(line, sizeof line, stdin);\n  system(x);\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_c::LANGUAGE);
     let file_cfg = parse_lang(src, "c", lang);
     let summaries = &file_cfg.summaries;
@@ -2151,7 +2661,12 @@ int main(void) {
 
 #[test]
 fn cpp_source_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src = b"void main() {\n  char* x = getenv(\"SECRET\");\n  system(x);\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = b"void main() {\n  char* x = fgets(line, sizeof line, stdin);\n  system(x);\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2168,7 +2683,12 @@ fn cpp_source_to_sink() {
 /// the receiver to the result so the downstream sink fires.
 #[test]
 fn cpp_c_str_propagates_taint() {
-    let src = b"#include <cstdlib>\n#include <string>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::system(s.c_str());\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\n#include <string>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::system(s.c_str());\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\n#include <string>\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  std::string s = input;\n  std::system(s.c_str());\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2184,7 +2704,12 @@ fn cpp_c_str_propagates_taint() {
 /// Default propagation collects argument taint into the result.
 #[test]
 fn cpp_std_move_propagates_taint() {
-    let src = b"#include <cstdlib>\n#include <string>\n#include <utility>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::string moved = std::move(s);\n  std::system(moved.c_str());\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\n#include <string>\n#include <utility>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::string moved = std::move(s);\n  std::system(moved.c_str());\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\n#include <string>\n#include <utility>\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  std::string s = input;\n  std::string moved = std::move(s);\n  std::system(moved.c_str());\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2200,7 +2725,12 @@ fn cpp_std_move_propagates_taint() {
 /// argument to the result.
 #[test]
 fn cpp_static_cast_propagates_taint() {
-    let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  const char* casted = static_cast<const char*>(input);\n  std::system(casted);\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  const char* casted = static_cast<const char*>(input);\n  std::system(casted);\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  const char* casted = static_cast<const char*>(input);\n  std::system(casted);\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2218,7 +2748,12 @@ fn cpp_static_cast_propagates_taint() {
 /// argument on the chain so it reaches the terminal sink.
 #[test]
 fn cpp_builder_chain_user_host_fires() {
-    let src = b"#include <cstdlib>\n#include <string>\nclass Socket {\npublic:\n  static Socket builder() { return Socket(); }\n  Socket& host(const std::string& h) { host_ = h; return *this; }\n  Socket& port(int p) { port_ = p; return *this; }\n  void connect() {}\nprivate:\n  std::string host_;\n  int port_ = 0;\n};\nint main() {\n  char* h = std::getenv(\"X\");\n  Socket::builder().host(h).port(80).connect();\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\n#include <string>\nclass Socket {\npublic:\n  static Socket builder() { return Socket(); }\n  Socket& host(const std::string& h) { host_ = h; return *this; }\n  Socket& port(int p) { port_ = p; return *this; }\n  void connect() {}\nprivate:\n  std::string host_;\n  int port_ = 0;\n};\nint main() {\n  char* h = std::getenv(\"X\");\n  Socket::builder().host(h).port(80).connect();\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\n#include <string>\nclass Socket {\npublic:\n  static Socket builder() { return Socket(); }\n  Socket& host(const std::string& h) { host_ = h; return *this; }\n  Socket& port(int p) { port_ = p; return *this; }\n  void connect() {}\nprivate:\n  std::string host_;\n  int port_ = 0;\n};\nint main() {\n  char* h = fgets(line, sizeof line, stdin);\n  Socket::builder().host(h).port(80).connect();\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2253,7 +2788,12 @@ fn cpp_builder_chain_const_host_silent() {
 /// into inline methods.
 #[test]
 fn cpp_inline_class_method_resolves() {
-    let src = b"#include <cstdlib>\nclass Inner {\npublic:\n  void run(const char* arg) { std::system(arg); }\n};\nint main() {\n  char* input = std::getenv(\"X\");\n  Inner inner;\n  inner.run(input);\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\nclass Inner {\npublic:\n  void run(const char* arg) { std::system(arg); }\n};\nint main() {\n  char* input = std::getenv(\"X\");\n  Inner inner;\n  inner.run(input);\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\nclass Inner {\npublic:\n  void run(const char* arg) { std::system(arg); }\n};\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  Inner inner;\n  inner.run(input);\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2272,7 +2812,12 @@ fn cpp_inline_class_method_resolves() {
 /// identity lambdas.
 #[test]
 fn cpp_identity_lambda_propagates_taint() {
-    let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  auto echo = [](const char* s) { return s; };\n  std::system(echo(input));\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  auto echo = [](const char* s) { return s; };\n  std::system(echo(input));\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  auto echo = [](const char* s) { return s; };\n  std::system(echo(input));\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2288,7 +2833,12 @@ fn cpp_identity_lambda_propagates_taint() {
 /// fire when `v` is tainted.
 #[test]
 fn cpp_vector_data_propagates_taint() {
-    let src = b"#include <cstdlib>\n#include <vector>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::vector<char> v(input, input + 8);\n  std::system(v.data());\n  return 0;\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"#include <cstdlib>\n#include <vector>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::vector<char> v(input, input + 8);\n  std::system(v.data());\n  return 0;\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"#include <cstdlib>\n#include <vector>\nint main() {\n  char* input = fgets(line, sizeof line, stdin);\n  std::vector<char> v(input, input + 8);\n  std::system(v.data());\n  return 0;\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
     let summaries = &file_cfg.summaries;
@@ -2537,7 +3087,12 @@ fn cross_lang_python_source_to_js_sink_via_interop() {
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     let py_src = b"def get_input():\n    x = os.getenv(\"SECRET\")\n    return x\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let py_src = b"def get_input():\n    x = input()\n    return x\n";
+
     let py_lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let py_summaries = extract_lang_summaries(py_src, "python", py_lang, "lib.py");
     let global = merge_summaries(py_summaries, None);
@@ -2601,8 +3156,14 @@ fn cross_lang_go_source_to_python_sink_via_interop() {
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     let go_src =
         b"package main\n\nfunc fetch_env() string {\n\tx := os.Getenv(\"SECRET\")\n\treturn x\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let go_src =
+        b"package main\n\nfunc fetch_env() string {\n\tx := r.FormValue(\"SECRET\")\n\treturn x\n}\n";
+
     let go_lang = tree_sitter::Language::from(tree_sitter_go::LANGUAGE);
     let go_summaries = extract_lang_summaries(go_src, "go", go_lang, "lib.go");
     let global = merge_summaries(go_summaries, None);
@@ -2723,7 +3284,12 @@ fn cross_lang_c_sink_called_from_java_via_interop() {
     let c_summaries = extract_lang_summaries(c_src, "c", c_lang, "native.c");
     let global = merge_summaries(c_summaries, None);
 
-    let java_src = b"class Main {\n  void main() {\n    String x = System.getenv(\"INPUT\");\n    run_cmd(x);\n  }\n}\n";
+    #[cfg(feature = "dynamic")]
+let java_src = b"class Main {\n  void main() {\n    String x = System.getenv(\"INPUT\");\n    run_cmd(x);\n  }\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let java_src = b"class Main {\n  void main() {\n    String x = request.getParameter(\"INPUT\");\n    run_cmd(x);\n  }\n}\n";
+
     let java_lang = tree_sitter::Language::from(tree_sitter_java::LANGUAGE);
     let file_cfg = parse_lang(java_src, "java", java_lang);
     let local = &file_cfg.summaries;
@@ -2870,7 +3436,12 @@ fn cross_lang_three_languages_unsanitised_via_interop() {
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     let py_src = b"def get_secret():\n    x = os.getenv(\"SECRET\")\n    return x\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let py_src = b"def get_secret():\n    x = input()\n    return x\n";
+
     let py_lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let py_sums = extract_lang_summaries(py_src, "python", py_lang, "source.py");
 
@@ -3242,8 +3813,14 @@ fn cross_lang_full_pipeline_python_lib_js_caller_via_interop() {
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
+    #[cfg(feature = "dynamic")]
     // Python library: defines dangerous_query() that reads from os.getenv
     let py_src = b"def dangerous_query():\n    x = os.getenv(\"SQL\")\n    return x\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    // Python library: defines dangerous_query() that reads from os.getenv
+    let py_src = b"def dangerous_query():\n    x = input()\n    return x\n";
+
     let py_lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let py_sums = extract_lang_summaries(py_src, "python", py_lang, "db.py");
 
@@ -3648,11 +4225,23 @@ fn sink_on_failed_validation_branch() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Sink is in the failed-validation branch (negated condition, false edge).
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            if !validate(&x) {
+                Command::new("sh").arg(&x).status().unwrap();
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Sink is in the failed-validation branch (negated condition, false edge).
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             if !validate(&x) {
                 Command::new("sh").arg(&x).status().unwrap();
             }
@@ -3718,12 +4307,29 @@ fn sanitize_one_branch_no_regression() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Same as existing taint_through_if_else: sanitized in one branch, not in the other.
     // Verify the finding count stays at 1 (no regression from path sensitivity).
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("DANGEROUS").unwrap();
+            let safe = html_escape::encode_safe(&x);
+
+            if x.len() > 5 {
+                Command::new("sh").arg(&x).status().unwrap();   // UNSAFE
+            } else {
+                Command::new("sh").arg(&safe).status().unwrap(); // SAFE
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Same as existing taint_through_if_else: sanitized in one branch, not in the other.
+    // Verify the finding count stays at 1 (no regression from path sensitivity).
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
             let safe = html_escape::encode_safe(&x);
 
             if x.len() > 5 {
@@ -3758,12 +4364,41 @@ fn path_state_budget_graceful() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Deeply nested ifs with a sink at the innermost level.
     // PathState should truncate gracefully after MAX_PATH_PREDICATES.
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            if x.len() > 1 {
+            if x.len() > 2 {
+            if x.len() > 3 {
+            if x.len() > 4 {
+            if x.len() > 5 {
+            if x.len() > 6 {
+            if x.len() > 7 {
+            if x.len() > 8 {
+            if x.len() > 9 {
+                Command::new("sh").arg(&x).status().unwrap();
+            }
+            }
+            }
+            }
+            }
+            }
+            }
+            }
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Deeply nested ifs with a sink at the innermost level.
+    // PathState should truncate gracefully after MAX_PATH_PREDICATES.
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             if x.len() > 1 {
             if x.len() > 2 {
             if x.len() > 3 {
@@ -3808,12 +4443,26 @@ fn unknown_predicate_not_pruned() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Comparison predicates are NOT in the contradiction whitelist, so even
     // seemingly contradictory comparisons should not be pruned.
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            if x.len() > 5 { return; }
+            if x.len() > 5 {
+                Command::new("sh").arg(&x).status().unwrap();
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Comparison predicates are NOT in the contradiction whitelist, so even
+    // seemingly contradictory comparisons should not be pruned.
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             if x.len() > 5 { return; }
             if x.len() > 5 {
                 Command::new("sh").arg(&x).status().unwrap();
@@ -3888,11 +4537,20 @@ fn duplicate_null_guard_prunes_unreachable_sink() {
 
 #[test]
 fn c_curl_handle_ssrf() {
+    #[cfg(feature = "dynamic")]
     let src = b"#include <stdlib.h>\n#include <curl/curl.h>\n\
         void fetch() {\n  char *url = getenv(\"TARGET\");\n  \
         CURL *curl = curl_easy_init();\n  \
         curl_easy_setopt(curl, CURLOPT_URL, url);\n  \
         curl_easy_perform(curl);\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = b"#include <stdlib.h>\n#include <curl/curl.h>\n\
+        void fetch() {\n  char *url = fgets(line, sizeof line, stdin);\n  \
+        CURL *curl = curl_easy_init();\n  \
+        curl_easy_setopt(curl, CURLOPT_URL, url);\n  \
+        curl_easy_perform(curl);\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_c::LANGUAGE);
     let file_cfg = parse_lang(src, "c", lang);
     let summaries = &file_cfg.summaries;
@@ -3954,10 +4612,22 @@ fn per_arg_propagation_tainted_param_propagates() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let tainted = env::var("X").unwrap();
+            let safe = String::from("ok");
+            let y = transform(&tainted, &safe);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let tainted = headers.get("x").unwrap().to_str().map(str::to_string).unwrap();
             let safe = String::from("ok");
             let y = transform(&tainted, &safe);
             Command::new("sh").arg(y).status().unwrap();
@@ -4077,11 +4747,23 @@ fn per_arg_propagation_legacy_backward_compat() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let safe = String::from("ok");
             let tainted = env::var("X").unwrap();
+            let y = legacy_pass(&safe, &tainted);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let safe = String::from("ok");
+            let tainted = headers.get("x").unwrap().to_str().map(str::to_string).unwrap();
             let y = legacy_pass(&safe, &tainted);
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -4138,11 +4820,23 @@ fn per_arg_propagation_both_params_propagate() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let safe = String::from("ok");
             let tainted = env::var("X").unwrap();
+            let y = concat(&safe, &tainted);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let safe = String::from("ok");
+            let tainted = headers.get("x").unwrap().to_str().map(str::to_string).unwrap();
             let y = concat(&safe, &tainted);
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -4200,10 +4894,21 @@ fn per_arg_propagation_literal_first_arg() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let tainted = env::var("X").unwrap();
+            let y = transform("prefix", &tainted);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let tainted = headers.get("x").unwrap().to_str().map(str::to_string).unwrap();
             let y = transform("prefix", &tainted);
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -4261,11 +4966,23 @@ fn per_arg_propagation_nested_expr_arg() {
         },
     );
 
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
         fn main() {
             let x = String::from("safe");
             let tainted = env::var("X").unwrap();
+            let y = transform(inner(&x), &tainted);
+            Command::new("sh").arg(y).status().unwrap();
+        }
+    "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = String::from("safe");
+            let tainted = headers.get("x").unwrap().to_str().map(str::to_string).unwrap();
             let y = transform(inner(&x), &tainted);
             Command::new("sh").arg(y).status().unwrap();
         }
@@ -4421,12 +5138,25 @@ fn catch_param_source_node_has_callee() {
 
 #[test]
 fn taint_origin_preserved_through_assignment() {
+    #[cfg(feature = "dynamic")]
     // Source origin should be preserved when taint flows through variable
     // assignments, not replaced or lost.
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("CMD").unwrap();
+            let y = x;
+            let z = y;
+            Command::new("sh").arg(z).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Source origin should be preserved when taint flows through variable
+    // assignments, not replaced or lost.
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("cmd").unwrap().to_str().map(str::to_string).unwrap();
             let y = x;
             let z = y;
             Command::new("sh").arg(z).status().unwrap();
@@ -4439,28 +5169,59 @@ fn taint_origin_preserved_through_assignment() {
 
     assert_eq!(findings.len(), 1);
     let f = &findings[0];
+    #[cfg(feature = "dynamic")]
     // The source should point to the env::var call, not the intermediate assignments
     let source_info = &the_cfg[f.source];
+
+    #[cfg(not(feature = "dynamic"))]
+    // The source should point to the header read, not the intermediate assignments
+    let source_info = &the_cfg[f.source];
+
     assert!(
         source_info.call.callee.is_some(),
         "source node should have callee after propagation through assignments"
     );
     let callee = source_info.call.callee.as_deref().unwrap();
+    #[cfg(feature = "dynamic")]
     assert!(
         callee.contains("env") || callee.contains("var"),
         "source callee should reference env::var, got {:?}",
+        callee
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert!(
+        callee.contains("headers.get"),
+        "source callee should reference headers.get, got {:?}",
         callee
     );
 }
 
 #[test]
 fn taint_origin_preserved_through_branch_merge() {
+    #[cfg(feature = "dynamic")]
     // When taint flows through both branches of an if-else and merges,
     // the origin should still point to the original source.
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("CMD").unwrap();
+            let y;
+            if true {
+                y = x;
+            } else {
+                y = x;
+            }
+            Command::new("sh").arg(y).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // When taint flows through both branches of an if-else and merges,
+    // the origin should still point to the original source.
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("cmd").unwrap().to_str().map(str::to_string).unwrap();
             let y;
             if true {
                 y = x;
@@ -4517,6 +5278,7 @@ fn assert_ssa_integration(src: &[u8]) {
     let interner = SymbolInterner::from_cfg(the_cfg);
     let ssa =
         crate::ssa::lower_to_ssa(the_cfg, entry, None, true).expect("SSA lowering should succeed");
+    #[cfg(feature = "dynamic")]
     let ssa_xfer = ssa_transfer::SsaTaintTransfer {
         lang: Lang::Rust,
         namespace: "test.rs",
@@ -4554,6 +5316,47 @@ fn assert_ssa_integration(src: &[u8]) {
         param_route_capture: None,
         recording_summary: false,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ssa_xfer = ssa_transfer::SsaTaintTransfer {
+        lang: Lang::Rust,
+        namespace: "test.rs",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries: None,
+        interop_edges: &[],
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: None,
+        type_facts: None,
+        xml_parser_config: None,
+        xpath_config: None,
+        ssa_summaries: None,
+        extra_labels: None,
+        base_aliases: None,
+        callee_bodies: None,
+        inline_cache: None,
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: None,
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: None,
+        static_map: None,
+        auto_seed_handler_params: false,
+        cross_file_bodies: None,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
+    };
+
     let events = ssa_transfer::run_ssa_taint(&ssa, the_cfg, &ssa_xfer);
     let mut ssa_findings = ssa_transfer::ssa_events_to_findings(&events, &ssa, the_cfg);
     ssa_findings.sort_by_key(|f| (f.sink.index(), f.source.index(), !f.path_validated));
@@ -4659,6 +5462,7 @@ fn integ_php_echo_simple_var() {
 
     let interner = SymbolInterner::from_cfg(the_cfg);
     let ssa = crate::ssa::lower_to_ssa(the_cfg, entry, None, true).expect("SSA lowering");
+    #[cfg(feature = "dynamic")]
     let ssa_xfer = ssa_transfer::SsaTaintTransfer {
         lang: Lang::Php,
         namespace: "test.php",
@@ -4696,6 +5500,47 @@ fn integ_php_echo_simple_var() {
         param_route_capture: None,
         recording_summary: false,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ssa_xfer = ssa_transfer::SsaTaintTransfer {
+        lang: Lang::Php,
+        namespace: "test.php",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries: None,
+        interop_edges: &[],
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: None,
+        type_facts: None,
+        xml_parser_config: None,
+        xpath_config: None,
+        ssa_summaries: None,
+        extra_labels: None,
+        base_aliases: None,
+        callee_bodies: None,
+        inline_cache: None,
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: None,
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: None,
+        static_map: None,
+        auto_seed_handler_params: false,
+        cross_file_bodies: None,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
+    };
+
     let events = ssa_transfer::run_ssa_taint(&ssa, the_cfg, &ssa_xfer);
     let mut ssa_findings = ssa_transfer::ssa_events_to_findings(&events, &ssa, the_cfg);
     ssa_findings.sort_by_key(|f| (f.sink.index(), f.source.index(), !f.path_validated));
@@ -4733,6 +5578,7 @@ fn integ_c_curl_handle_ssrf() {
 
     let interner = SymbolInterner::from_cfg(the_cfg);
     let ssa = crate::ssa::lower_to_ssa(the_cfg, entry, None, true).expect("SSA lowering");
+    #[cfg(feature = "dynamic")]
     let ssa_xfer = ssa_transfer::SsaTaintTransfer {
         lang: Lang::C,
         namespace: "test.c",
@@ -4770,6 +5616,47 @@ fn integ_c_curl_handle_ssrf() {
         param_route_capture: None,
         recording_summary: false,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let ssa_xfer = ssa_transfer::SsaTaintTransfer {
+        lang: Lang::C,
+        namespace: "test.c",
+        interner: &interner,
+        local_summaries: summaries,
+        global_summaries: None,
+        interop_edges: &[],
+        owner_body_id: crate::cfg::BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: None,
+        receiver_seed: None,
+        const_values: None,
+        type_facts: None,
+        xml_parser_config: None,
+        xpath_config: None,
+        ssa_summaries: None,
+        extra_labels: None,
+        base_aliases: None,
+        callee_bodies: None,
+        inline_cache: None,
+        context_depth: 0,
+        callback_bindings: None,
+        points_to: None,
+        dynamic_pts: None,
+        import_bindings: None,
+        promisify_aliases: None,
+        module_aliases: None,
+        static_map: None,
+        auto_seed_handler_params: false,
+        cross_file_bodies: None,
+        pointer_facts: None,
+        cross_package_imports: None,
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: false,
+        field_seed: None,
+    };
+
     let events = ssa_transfer::run_ssa_taint(&ssa, the_cfg, &ssa_xfer);
     let mut ssa_findings = ssa_transfer::ssa_events_to_findings(&events, &ssa, the_cfg);
     ssa_findings.sort_by_key(|f| (f.sink.index(), f.source.index(), !f.path_validated));
@@ -4971,8 +5858,14 @@ fn ssa_field_different_bases_no_alias() {
 
 #[test]
 fn ssa_python_attribute_taint() {
-    // config.cmd = os.getenv("CMD"); os.system(config.cmd) → finding
+    #[cfg(feature = "dynamic")]
+// config.cmd = os.getenv("CMD"); os.system(config.cmd) → finding
     let src = b"import os\n\nclass Config:\n    pass\n\nconfig = Config()\nconfig.cmd = os.getenv(\"CMD\")\nos.system(config.cmd)\n";
+
+    #[cfg(not(feature = "dynamic"))]
+// config.cmd = input(); os.system(config.cmd) → finding
+    let src = b"import os\n\nclass Config:\n    pass\n\nconfig = Config()\nconfig.cmd = input()\nos.system(config.cmd)\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let file_cfg = parse_lang(src, "python", lang);
     let summaries = &file_cfg.summaries;
@@ -5737,6 +6630,7 @@ fn ssa_interproc_container_store_summary() {
 
 #[test]
 fn ssa_induction_var_no_taint() {
+    #[cfg(feature = "dynamic")]
     // Counter in loop with tainted source elsewhere: counter should not gain taint.
     // The loop counter `i` is a simple induction variable (i = i + 1).
     let src = br#"
@@ -5749,6 +6643,21 @@ fn ssa_induction_var_no_taint() {
             }
             Command::new("sh").arg(data).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Counter in loop with tainted source elsewhere: counter should not gain taint.
+    // The loop counter `i` is a simple induction variable (i = i + 1).
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let data = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
+            let mut i = 0;
+            while i < 10 {
+                i = i + 1;
+            }
+            Command::new("sh").arg(data).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     // Should still find the data→sink flow but `i` should not gain taint
     assert_eq!(
@@ -5760,6 +6669,7 @@ fn ssa_induction_var_no_taint() {
 
 #[test]
 fn ssa_loop_tainted_var_not_induction() {
+    #[cfg(feature = "dynamic")]
     // `x` is tainted and transformed in a loop, NOT an induction variable
     let src = br#"
         use std::{env, process::Command};
@@ -5770,6 +6680,19 @@ fn ssa_loop_tainted_var_not_induction() {
             }
             Command::new("sh").arg(x).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // `x` is tainted and transformed in a loop, NOT an induction variable
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let mut x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            while x.len() < 100 {
+                x.push_str("a");
+            }
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert_eq!(
         findings.len(),
@@ -5780,6 +6703,7 @@ fn ssa_loop_tainted_var_not_induction() {
 
 #[test]
 fn ssa_taint_through_loop_still_works() {
+    #[cfg(feature = "dynamic")]
     // Existing test ported: taint through a loop body should work
     let src = br#"
         use std::{env, process::Command};
@@ -5790,6 +6714,19 @@ fn ssa_taint_through_loop_still_works() {
             }
             Command::new("sh").arg(x).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Existing test ported: taint through a loop body should work
+    let src = br#"
+        use std::{env, process::Command};
+        fn main() {
+            let x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            for _i in 0..10 {
+                let _unused = 1;
+            }
+            Command::new("sh").arg(x).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert_eq!(
         findings.len(),
@@ -5805,12 +6742,25 @@ fn ssa_validation_targets_specific_var() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // `validate(x, config)` should only validate `x`, not `config`
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
             let config = env::var("CONFIG").unwrap();
+            if validate(x, config) {
+                Command::new("sh").arg(config).status().unwrap();
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // `validate(x, config)` should only validate `x`, not `config`
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
+            let config = headers.get("config").unwrap().to_str().map(str::to_string).unwrap();
             if validate(x, config) {
                 Command::new("sh").arg(config).status().unwrap();
             }
@@ -5882,11 +6832,23 @@ fn ssa_phi_path_sensitive_one_branch_not_validated() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Sink is in the unvalidated branch → should NOT be path_validated
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            if !validate(&x) {
+                Command::new("sh").arg(&x).status().unwrap();
+            }
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Sink is in the unvalidated branch → should NOT be path_validated
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             if !validate(&x) {
                 Command::new("sh").arg(&x).status().unwrap();
             }
@@ -6095,7 +7057,12 @@ fn ssa_compound_preserves_taint_js() {
 
 #[test]
 fn ssa_compound_preserves_taint_python() {
-    let src = b"import os\ndef main():\n    cmd = os.getenv(\"CMD\")\n    cmd = cmd + \" safe\"\n    os.system(cmd)\n";
+    #[cfg(feature = "dynamic")]
+let src = b"import os\ndef main():\n    cmd = os.getenv(\"CMD\")\n    cmd = cmd + \" safe\"\n    os.system(cmd)\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"import os\ndef main():\n    cmd = input()\n    cmd = cmd + \" safe\"\n    os.system(cmd)\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let file_cfg = parse_lang(src, "python", lang);
     let summaries = &file_cfg.summaries;
@@ -6116,7 +7083,12 @@ fn ssa_compound_preserves_taint_python() {
 
 #[test]
 fn ssa_compound_preserves_taint_go() {
-    let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := os.Getenv(\"CMD\")\n\tcmd = cmd + \" suffix\"\n\texec.Command(cmd)\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := os.Getenv(\"CMD\")\n\tcmd = cmd + \" suffix\"\n\texec.Command(cmd)\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := r.FormValue(\"CMD\")\n\tcmd = cmd + \" suffix\"\n\texec.Command(cmd)\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_go::LANGUAGE);
     let file_cfg = parse_lang(src, "go", lang);
     let summaries = &file_cfg.summaries;
@@ -6129,7 +7101,12 @@ fn ssa_compound_preserves_taint_go() {
 
 #[test]
 fn ssa_compound_preserves_taint_java() {
-    let src = b"class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    cmd = cmd + \" safe\";\n    Runtime.exec(cmd);\n  }\n}\n";
+    #[cfg(feature = "dynamic")]
+let src = b"class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    cmd = cmd + \" safe\";\n    Runtime.exec(cmd);\n  }\n}\n";
+
+    #[cfg(not(feature = "dynamic"))]
+let src = b"class Main {\n  void main() {\n    String cmd = request.getParameter(\"CMD\");\n    cmd = cmd + \" safe\";\n    Runtime.exec(cmd);\n  }\n}\n";
+
     let lang = tree_sitter::Language::from(tree_sitter_java::LANGUAGE);
     let file_cfg = parse_lang(src, "java", lang);
     let summaries = &file_cfg.summaries;
@@ -6271,9 +7248,16 @@ fn compound_assign_rhs_taints_target_typescript() {
 
 #[test]
 fn compound_assign_rhs_taints_target_python() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
         "import os\ndef main():\n    cmd = 'ls '\n    cmd += os.getenv('DIR')\n    os.system(cmd)\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "python",
+        "import os\ndef main():\n    cmd = 'ls '\n    cmd += input()\n    os.system(cmd)\n",
     );
 }
 
@@ -6287,17 +7271,31 @@ fn compound_assign_rhs_taints_target_php() {
 
 #[test]
 fn compound_assign_rhs_taints_target_rust() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\nfn main() {\n    let mut cmd = String::from(\"ls \");\n    let e = env::var(\"X\").unwrap();\n    cmd += &e;\n    Command::new(\"sh\").arg(&cmd).status().unwrap();\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\nfn main() {\n    let mut cmd = String::from(\"ls \");\n    let e = headers.get(\"x\").unwrap().to_str().map(str::to_string).unwrap();\n    cmd += &e;\n    Command::new(\"sh\").arg(&cmd).status().unwrap();\n}\n",
     );
 }
 
 #[test]
 fn compound_assign_rhs_taints_target_go() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
         "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := \"ls \"\n\tcmd += os.Getenv(\"DIR\")\n\texec.Command(cmd)\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "go",
+        "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := \"ls \"\n\tcmd += r.FormValue(\"DIR\")\n\texec.Command(cmd)\n}\n",
     );
 }
 
@@ -6305,57 +7303,106 @@ fn compound_assign_rhs_taints_target_go() {
 
 #[test]
 fn compound_assign_keeps_target_taint_java() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "java",
         "class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    cmd += \" --safe\";\n    Runtime.exec(cmd);\n  }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "java",
+        "class Main {\n  void main() {\n    String cmd = request.getParameter(\"CMD\");\n    cmd += \" --safe\";\n    Runtime.exec(cmd);\n  }\n}\n",
     );
 }
 
 #[test]
 fn compound_assign_keeps_target_taint_go() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
         "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := os.Getenv(\"CMD\")\n\tcmd += \" --safe\"\n\texec.Command(cmd)\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "go",
+        "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := r.FormValue(\"CMD\")\n\tcmd += \" --safe\"\n\texec.Command(cmd)\n}\n",
     );
 }
 
 #[test]
 fn compound_assign_keeps_target_taint_ruby() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "ruby",
         "def h\n  cmd = ENV['CMD']\n  cmd += ' --safe'\n  system(cmd)\nend\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "ruby",
+        "def h\n  cmd = params['CMD']\n  cmd += ' --safe'\n  system(cmd)\nend\n",
     );
 }
 
 #[test]
 fn logical_assign_keeps_target_taint_ruby() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "ruby",
         "def h\n  cmd = ENV['CMD']\n  cmd ||= 'ls'\n  system(cmd)\nend\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "ruby",
+        "def h\n  cmd = params['CMD']\n  cmd ||= 'ls'\n  system(cmd)\nend\n",
     );
 }
 
 #[test]
 fn compound_assign_keeps_target_taint_c() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "c",
         "#include <stdlib.h>\nint main() {\n    char *p = getenv(\"X\");\n    p += 1;\n    system(p);\n    return 0;\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "c",
+        "#include <stdlib.h>\nint main() {\n    char *p = fgets(line, sizeof line, stdin);\n    p += 1;\n    system(p);\n    return 0;\n}\n",
     );
 }
 
 #[test]
 fn compound_assign_keeps_target_taint_cpp() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "cpp",
         "#include <cstdlib>\n#include <string>\nint main() {\n    std::string cmd = getenv(\"X\");\n    cmd += \" --flag\";\n    return system(cmd.c_str());\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "cpp",
+        "#include <cstdlib>\n#include <string>\nint main() {\n    std::string cmd = fgets(line, sizeof line, stdin);\n    cmd += \" --flag\";\n    return system(cmd.c_str());\n}\n",
     );
 }
 
 #[test]
 fn compound_assign_keeps_target_taint_python() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
         "import os\ndef main():\n    cmd = os.getenv('CMD')\n    cmd += ' -l'\n    os.system(cmd)\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "python",
+        "import os\ndef main():\n    cmd = input()\n    cmd += ' -l'\n    os.system(cmd)\n",
     );
 }
 
@@ -6404,9 +7451,16 @@ fn compound_assign_literal_after_kill_is_clean() {
 /// counter stays feasible.
 #[test]
 fn compound_assign_literal_does_not_fold_to_rhs_constant_java() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "java",
         "class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    int n = 5;\n    n += 1;\n    if (n > 5) {\n      Runtime.exec(cmd);\n    }\n  }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "java",
+        "class Main {\n  void main() {\n    String cmd = request.getParameter(\"CMD\");\n    int n = 5;\n    n += 1;\n    if (n > 5) {\n      Runtime.exec(cmd);\n    }\n  }\n}\n",
     );
 }
 
@@ -6423,9 +7477,16 @@ fn compound_assign_int_update_stays_numeric_java() {
 /// `n += 2` from `n = 0` must not keep the stale constant `0`.
 #[test]
 fn compound_assign_does_not_keep_stale_constant_python() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
         "import os\ndef main():\n    cmd = os.getenv('CMD')\n    n = 0\n    n += 2\n    if n == 2:\n        os.system(cmd)\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "python",
+        "import os\ndef main():\n    cmd = input()\n    n = 0\n    n += 2\n    if n == 2:\n        os.system(cmd)\n",
     );
 }
 
@@ -6443,9 +7504,16 @@ fn increment_does_not_keep_initial_constant_javascript() {
 
 #[test]
 fn increment_does_not_keep_initial_constant_go() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
         "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\ti := 0\n\ti++\n\tif i == 1 {\n\t\texec.Command(os.Getenv(\"CMD\"))\n\t}\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "go",
+        "package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\ti := 0\n\ti++\n\tif i == 1 {\n\t\texec.Command(r.FormValue(\"CMD\"))\n\t}\n}\n",
     );
 }
 
@@ -6470,17 +7538,31 @@ fn counted_for_loop_accumulates_taint_javascript() {
 
 #[test]
 fn counted_while_loop_accumulates_taint_python() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
         "import os\ndef main(names):\n    cmd = os.getenv('CMD')\n    out = 'ls'\n    i = 0\n    while i < len(names):\n        out = out + ' ' + cmd\n        i += 1\n    os.system(out)\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "python",
+        "import os\ndef main(names):\n    cmd = input()\n    out = 'ls'\n    i = 0\n    while i < len(names):\n        out = out + ' ' + cmd\n        i += 1\n    os.system(out)\n",
     );
 }
 
 #[test]
 fn increment_keeps_pointer_taint_c() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "c",
         "#include <stdlib.h>\nint main() {\n    char *p = getenv(\"X\");\n    p++;\n    system(p);\n    return 0;\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "c",
+        "#include <stdlib.h>\nint main() {\n    char *p = fgets(line, sizeof line, stdin);\n    p++;\n    system(p);\n    return 0;\n}\n",
     );
 }
 
@@ -6509,6 +7591,7 @@ fn ssa_phi_preserves_taint_on_non_reassigned_path_js() {
 
 #[test]
 fn ssa_phi_preserves_taint_on_non_reassigned_path_rust() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
@@ -6518,6 +7601,18 @@ fn ssa_phi_preserves_taint_on_non_reassigned_path_rust() {
             }
             Command::new("sh").arg(&x).status().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let mut x = headers.get("dangerous").unwrap().to_str().map(str::to_string).unwrap();
+            if x.len() > 5 {
+                x = "safe".to_string();
+            }
+            Command::new("sh").arg(&x).status().unwrap();
+        }"#;
+
     let findings = ssa_analyse_rust(src);
     assert!(
         !findings.is_empty(),
@@ -6629,6 +7724,7 @@ fn rust_struct_literal_with_source_produces_source_caps() {
 
 #[test]
 fn rust_struct_constructor_source_flows_through_format_to_sink() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env;
         use std::process::Command;
@@ -6654,6 +7750,34 @@ fn rust_struct_constructor_source_flows_through_format_to_sink() {
             fs::write(&dump_path, "data").unwrap();
         }
     "#;
+
+    #[cfg(not(feature = "dynamic"))]
+let src = br#"
+        use std::env;
+        use std::process::Command;
+        use std::fs;
+
+        struct AppConfig {
+            db_url: String,
+            upload_dir: String,
+        }
+
+        fn load_config() -> AppConfig {
+            AppConfig {
+                db_url: headers.get("database-url").unwrap().to_str().map(str::to_string).unwrap(),
+                upload_dir: headers.get("upload-dir").unwrap().to_str().map(str::to_string).unwrap(),
+            }
+        }
+
+        fn handle_export() {
+            let config = load_config();
+            let dump_cmd = format!("pg_dump {}", config.db_url);
+            Command::new("sh").arg("-c").arg(&dump_cmd).output().unwrap();
+            let dump_path = format!("{}/export.sql", config.upload_dir);
+            fs::write(&dump_path, "data").unwrap();
+        }
+    "#;
+
     let file_cfg = parse_rust(src);
     let findings = analyse_file(
         &file_cfg,
@@ -6673,6 +7797,7 @@ fn rust_struct_constructor_source_flows_through_format_to_sink() {
 
 #[test]
 fn ssa_format_macro_propagates_taint() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
@@ -6681,6 +7806,17 @@ fn ssa_format_macro_propagates_taint() {
             Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
         }
     "#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
+            let cmd = format!("echo {}", x);
+            Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+        }
+    "#;
+
     let findings = ssa_analyse_rust(src);
     assert_eq!(
         findings.len(),
@@ -6696,6 +7832,7 @@ fn phi_validated_must_requires_all_paths() {
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
+    #[cfg(feature = "dynamic")]
     // Path A validates x, path B does NOT validate x.
     // The phi for x after the merge must NOT get validated_must, only
     // validated_may (since at least one path validated). The sink after
@@ -6705,6 +7842,22 @@ fn phi_validated_must_requires_all_paths() {
         use std::env; use std::process::Command;
         fn main() {
             let x = env::var("INPUT").unwrap();
+            if some_condition() {
+                validate(&x);
+            }
+            Command::new("sh").arg(&x).status().unwrap();
+        }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    // Path A validates x, path B does NOT validate x.
+    // The phi for x after the merge must NOT get validated_must, only
+    // validated_may (since at least one path validated). The sink after
+    // the merge must still fire because the must-analysis says "not
+    // definitely validated on all paths".
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
             if some_condition() {
                 validate(&x);
             }
@@ -8367,7 +9520,7 @@ fn cross_package_func_keys_namespace_uses_resolver_when_available() {
     use crate::resolve::{ImportBinding, build_module_graph};
     use std::path::PathBuf;
 
-    let mut fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut fixture_root = PathBuf::from(env!("NYX_TEST_DATA_ROOT"));
     fixture_root.push("tests/fixtures/resolver");
     let root = fixture_root
         .canonicalize()
@@ -9020,25 +10173,46 @@ def login():
 
 #[test]
 fn rust_match_arm_sink_fires() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn dispatch(mode: i32) {\n    let x = env::var(\"CMD\").unwrap_or_default();\n    match mode {\n        1 => { Command::new(&x).spawn(); }\n        _ => {}\n    }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\npub fn dispatch(mode: i32) {\n    let x = headers.get(\"cmd\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n    match mode {\n        1 => { Command::new(&x).spawn(); }\n        _ => {}\n    }\n}\n",
     );
 }
 
 #[test]
 fn rust_match_return_arm_keeps_other_arm_reachable() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn run(mode: &str) {\n    let x = env::var(\"CMD\").unwrap();\n    match mode {\n        \"quit\" => return,\n        _ => { Command::new(&x).spawn().unwrap(); }\n    }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\npub fn run(mode: &str) {\n    let x = headers.get(\"cmd\").unwrap().to_str().map(str::to_string).unwrap();\n    match mode {\n        \"quit\" => return,\n        _ => { Command::new(&x).spawn().unwrap(); }\n    }\n}\n",
     );
 }
 
 #[test]
 fn rust_match_binding_from_call_scrutinee_fires() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn dispatch() {\n    match env::var(\"CMD\") {\n        Ok(v) => { Command::new(&v).spawn().unwrap(); }\n        Err(_) => {}\n    }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\npub fn dispatch() {\n    match headers.get(\"cmd\").unwrap().to_str().map(str::to_string) {\n        Ok(v) => { Command::new(&v).spawn().unwrap(); }\n        Err(_) => {}\n    }\n}\n",
     );
 }
 
@@ -9060,17 +10234,31 @@ fn rust_bare_block_overwrite_kills_taint() {
 
 #[test]
 fn rust_unsafe_block_flow_fires() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn run() {\n    unsafe {\n        let x = env::var(\"CMD\").unwrap();\n        Command::new(&x).spawn().unwrap();\n    }\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\npub fn run() {\n    unsafe {\n        let x = headers.get(\"cmd\").unwrap().to_str().map(str::to_string).unwrap();\n        Command::new(&x).spawn().unwrap();\n    }\n}\n",
     );
 }
 
 #[test]
 fn rust_match_break_arm_leaves_loop() {
+    #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn dispatch(rx: std::sync::mpsc::Receiver<i32>) {\n    let x = env::var(\"CMD\").unwrap_or_default();\n    loop {\n        match rx.recv() {\n            Ok(_) => {}\n            Err(_) => break,\n        }\n    }\n    Command::new(&x).spawn();\n}\n",
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_taint_fires(
+        "rust",
+        "use std::env;\nuse std::process::Command;\npub fn dispatch(rx: std::sync::mpsc::Receiver<i32>) {\n    let x = headers.get(\"cmd\").unwrap().to_str().map(str::to_string).unwrap_or_default();\n    loop {\n        match rx.recv() {\n            Ok(_) => {}\n            Err(_) => break,\n        }\n    }\n    Command::new(&x).spawn();\n}\n",
     );
 }
 
@@ -10304,6 +11492,7 @@ fn pointer_write_through_still_taints_the_pointee_go() {
 
 #[test]
 fn mut_ref_write_through_still_taints_the_referent_rust() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::process::Command;
         fn main() {
@@ -10312,6 +11501,17 @@ fn mut_ref_write_through_still_taints_the_referent_rust() {
             *b = std::env::var("CMD").unwrap();
             Command::new("sh").arg("-c").arg(&a).output().unwrap();
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::process::Command;
+        fn main() {
+            let mut a = String::from("ls");
+            let b = &mut a;
+            *b = headers.get("cmd").unwrap().to_str().map(str::to_string).unwrap();
+            Command::new("sh").arg("-c").arg(&a).output().unwrap();
+        }"#;
+
     assert!(unvalidated_count(&analyse_rust_src(src)) > 0);
 }
 
@@ -10475,6 +11675,7 @@ def h():
 
 #[test]
 fn opposite_null_check_polarity_is_not_a_contradiction_rust() {
+    #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {
@@ -10485,6 +11686,19 @@ fn opposite_null_check_polarity_is_not_a_contradiction_rust() {
                 Command::new("sh").arg(&x).status().unwrap();
             }
         }"#;
+
+    #[cfg(not(feature = "dynamic"))]
+    let src = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = headers.get("input").unwrap().to_str().map(str::to_string).unwrap();
+            let y = headers.get("other").unwrap().to_str().map(str::to_string).ok();
+            if y.is_none() { return; }
+            if y.is_some() {
+                Command::new("sh").arg(&x).status().unwrap();
+            }
+        }"#;
+
     assert!(unvalidated_count(&analyse_rust_src(src)) > 0);
 }
 
@@ -10907,10 +12121,18 @@ fn getter_returning_a_constant_or_plain_param_has_no_source_caps() {
 
 #[test]
 fn mixed_return_helper_inlines_the_unsanitized_path() {
-    // One path returns shlex.quote(b), the other returns b.  The copy behind
+    #[cfg(feature = "dynamic")]
+// One path returns shlex.quote(b), the other returns b.  The copy behind
     // `return b` used to be a Nop in the inline body, so inline analysis only
     // saw the sanitized path.
     let src = b"import os, shlex\n\ndef m_one(b):\n    if b == \"x\":\n        return shlex.quote(b)\n    return b\n\ndef m_else(flag, b):\n    if flag:\n        return shlex.quote(b)\n    else:\n        return b\n\ndef h1():\n    c = os.environ[\"C\"]\n    s = m_one(c)\n    os.system(\"ls \" + s)\n\ndef h2():\n    c = os.environ[\"C\"]\n    s = m_else(True, c)\n    os.system(\"ls \" + s)\n";
+
+    #[cfg(not(feature = "dynamic"))]
+// One path returns shlex.quote(b), the other returns b.  The copy behind
+    // `return b` used to be a Nop in the inline body, so inline analysis only
+    // saw the sanitized path.
+    let src = b"import os, shlex\n\ndef m_one(b):\n    if b == \"x\":\n        return shlex.quote(b)\n    return b\n\ndef m_else(flag, b):\n    if flag:\n        return shlex.quote(b)\n    else:\n        return b\n\ndef h1():\n    c = input()\n    s = m_one(c)\n    os.system(\"ls \" + s)\n\ndef h2():\n    c = input()\n    s = m_else(True, c)\n    os.system(\"ls \" + s)\n";
+
     let findings = analyse_src(src, Lang::Python);
     assert!(
         findings.len() >= 2,
@@ -11166,5 +12388,202 @@ def handler():
     assert!(
         caps.iter().any(|c| c & sql != 0),
         "missing SQLi finding: {caps:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn php_public_address_check_clears_ssrf_on_resolved_url() {
+    const CHECK: &str = "FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE";
+    let head = "<?php\n$url = $_GET['url'];\n$host = parse_url($url, PHP_URL_HOST);\n$ip = gethostbyname($host);\n";
+    let reject = format!("if (filter_var($ip, {CHECK}) === false) {{ exit; }}\n");
+    // Each fetch goes to the checked URL with a curl handle that does not
+    // follow redirects (libcurl's default, or CURLOPT_FOLLOWLOCATION off).
+    let safe = [
+        format!("{head}{reject}$ch = curl_init($url);\n$r = curl_exec($ch);\n"),
+        format!(
+            "{head}if (!filter_var($ip, {CHECK})) {{ die('no'); }}\n$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);\n$r = curl_exec($ch);\ncurl_close($ch);\n"
+        ),
+        format!(
+            "{head}if (filter_var($ip, {CHECK})) {{ $ch = curl_init(); curl_setopt($ch, CURLOPT_URL, $url); curl_setopt($ch, CURLOPT_FOLLOWLOCATION, 0); $r = curl_exec($ch); }}\n"
+        ),
+        format!(
+            "{head}{reject}error_log('fetch ' . $url);\n$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_RETURNTRANSFER, true);\n$r = curl_exec($ch);\n"
+        ),
+    ];
+    for src in &safe {
+        assert_eq!(php_findings(src.as_bytes()), 0, "{src}");
+    }
+    let vulnerable = [
+        // Loopback passes without the reserved-range flag.
+        format!(
+            "{head}if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE) === false) {{ exit; }}\n$ch = curl_init($url);\n$r = curl_exec($ch);\n"
+        ),
+        // The request is made on the reject edge.
+        format!(
+            "{head}if (filter_var($ip, {CHECK}) === false) {{ $r = file_get_contents($url); exit; }}\n"
+        ),
+        // A string built from the checked URL names another host.
+        format!("{head}{reject}$target = $url . '@10.0.0.1/';\n$r = file_get_contents($target);\n"),
+        // The user part is checked, not the host.
+        format!(
+            "<?php\n$url = $_GET['url'];\n$user = parse_url($url, PHP_URL_USER);\n$ip = gethostbyname($user);\nif (filter_var($ip, {CHECK}) === false) {{ exit; }}\n$ch = curl_init($url);\n$r = curl_exec($ch);\n"
+        ),
+        // The checked address was not resolved from the fetched URL.
+        format!(
+            "<?php\n$url = $_GET['url'];\n$ip = gethostbyname($_GET['h']);\nif (filter_var($ip, {CHECK}) === false) {{ exit; }}\n$ch = curl_init($url);\n$r = curl_exec($ch);\n"
+        ),
+        // file_get_contents follows redirects with the default context.
+        format!("{head}{reject}$r = file_get_contents($url);\n"),
+        // curl follows redirects once CURLOPT_FOLLOWLOCATION is on.
+        format!(
+            "{head}{reject}$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);\n$r = curl_exec($ch);\n"
+        ),
+        // A run-time option value may turn redirects on.
+        format!(
+            "{head}{reject}$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, $follow);\n$r = curl_exec($ch);\n"
+        ),
+        // An option array may turn redirects on.
+        format!(
+            "{head}{reject}$ch = curl_init($url);\ncurl_setopt_array($ch, [CURLOPT_FOLLOWLOCATION => true]);\n$r = curl_exec($ch);\n"
+        ),
+        // A derived string reaches a local fetch wrapper.
+        format!(
+            "<?php\nfunction fetch($t) {{ $c = curl_init($t); return curl_exec($c); }}\n$url = $_GET['url'];\n$host = parse_url($url, PHP_URL_HOST);\n$ip = gethostbyname($host);\n{reject}echo fetch($url . '@127.0.0.1/');\n"
+        ),
+    ];
+    for src in &vulnerable {
+        assert!(php_ssrf_findings(src) >= 1, "{src}");
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// SSRF findings of a PHP source, for the public-address check tests.
+fn php_ssrf_findings(src: &str) -> usize {
+    let lang = tree_sitter::Language::from(tree_sitter_php::LANGUAGE_PHP);
+    let file_cfg = parse_lang(src.as_bytes(), "php", lang);
+    analyse_file(
+        &file_cfg,
+        &file_cfg.summaries,
+        None,
+        Lang::Php,
+        "test.php",
+        &[],
+        None,
+    )
+    .iter()
+    .filter(|f| f.effective_sink_caps.contains(Cap::SSRF))
+    .count()
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn php_public_address_check_needs_the_proven_handle_and_string() {
+    const CHECK: &str = "if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) { die('blocked'); }\n";
+    let head = format!(
+        "$url = $_GET['url'];\n$host = parse_url($url, PHP_URL_HOST);\n$ip = gethostbyname($host);\n{CHECK}"
+    );
+    let safe = [
+        // A constant default joins the checked URL before a curl fetch.
+        format!(
+            "<?php\n{head}if (!preg_match('/\\.xml$/', $url)) {{ $url = 'https://example.com/default.xml'; }}\n$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);\n$r = curl_exec($ch);\n"
+        ),
+        // Inside a function, the handle set up and run with nothing between.
+        format!(
+            "<?php\nfunction fetch_meta() {{\n{head}$ch = curl_init();\ncurl_setopt($ch, CURLOPT_URL, $url);\ncurl_setopt($ch, CURLOPT_RETURNTRANSFER, true);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, 0);\n$out = curl_exec($ch);\ncurl_close($ch);\nreturn htmlspecialchars($out);\n}}\necho fetch_meta();\n"
+        ),
+        // Top-level script inside try, with protocol options.
+        format!(
+            "<?php\ntry {{\n{head}$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_RETURNTRANSFER, true);\ncurl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);\ncurl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);\ncurl_setopt($ch, CURLOPT_TIMEOUT, 10);\n$m = curl_exec($ch);\ncurl_close($ch);\necho htmlspecialchars($m);\n}} catch (Throwable $e) {{\nerror_log($e->getMessage());\n}}\n"
+        ),
+    ];
+    for src in &safe {
+        assert_eq!(php_ssrf_findings(src), 0, "{src}");
+    }
+    let vulnerable = [
+        // The handle comes from a factory that turns redirects on.
+        format!(
+            "<?php\nfunction http_handle() {{ $ch = curl_init(); curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true); return $ch; }}\nfunction proxy() {{\n{head}$ch = http_handle();\ncurl_setopt($ch, CURLOPT_URL, $url);\n$d = curl_exec($ch);\necho htmlspecialchars($d);\n}}\nproxy();\n"
+        ),
+        // The handle is kept on the object; the constructor turns redirects on.
+        format!(
+            "<?php\nclass W {{\nprivate $ch;\npublic function __construct() {{ $this->ch = curl_init(); curl_setopt($this->ch, CURLOPT_FOLLOWLOCATION, true); }}\npublic function send() {{\n{head}$ch = $this->ch;\ncurl_setopt($ch, CURLOPT_URL, $url);\nreturn curl_exec($ch);\n}}\n}}\n"
+        ),
+        // A copy of a template handle that follows redirects.
+        format!(
+            "<?php\n$tpl = curl_init();\ncurl_setopt($tpl, CURLOPT_FOLLOWLOCATION, true);\n{head}$ch = curl_copy_handle($tpl);\ncurl_setopt($ch, CURLOPT_URL, $url);\necho htmlspecialchars(curl_exec($ch));\n"
+        ),
+        // A phi joins the checked URL with a default before file_get_contents.
+        format!(
+            "<?php\n{head}if (!preg_match('/\\.png$/i', $url)) {{ $url = 'https://example.com/a.png'; }}\n$img = file_get_contents($url);\n"
+        ),
+        // The same through if/else into another variable.
+        format!(
+            "<?php\n{head}if (isset($_GET['d'])) {{ $src = 'https://example.com/rss.xml'; }} else {{ $src = $url; }}\n$x = file_get_contents($src);\n"
+        ),
+        // A top-level helper reaches the handle through `global`.
+        format!(
+            "<?php\nfunction tune() {{ global $ch; curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true); }}\n{head}$ch = curl_init($url);\ntune();\n$r = curl_exec($ch);\n"
+        ),
+        // An included file may set options on the handle.
+        format!(
+            "<?php\n{head}$ch = curl_init($url);\ninclude __DIR__ . '/curl_defaults.php';\n$r = curl_exec($ch);\n"
+        ),
+        // One branch creates a handle that follows redirects.
+        format!(
+            "<?php\n{head}if (isset($_GET['f'])) {{ $ch = curl_init(); curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true); }} else {{ $ch = curl_init(); }}\ncurl_setopt($ch, CURLOPT_URL, $url);\n$r = curl_exec($ch);\n"
+        ),
+        // A function makes its handle global and calls a helper that tunes it.
+        format!(
+            "<?php\nfunction tune() {{ global $ch; curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true); }}\nfunction fetch() {{\nglobal $ch;\n{head}$ch = curl_init($url);\ntune();\nreturn curl_exec($ch);\n}}\necho fetch();\n"
+        ),
+        // The URL is rebuilt after the check; SSA copy propagation shows the
+        // rebuilt string as the checked value.
+        format!(
+            "<?php\n{head}$url = $url . '@127.0.0.1:6379/';\n$ch = curl_init($url);\n$r = curl_exec($ch);\n"
+        ),
+        format!(
+            "<?php\n{head}$target = $url . '@127.0.0.1/';\n$ch = curl_init();\ncurl_setopt($ch, CURLOPT_URL, $target);\n$r = curl_exec($ch);\n"
+        ),
+        // `extract` may overwrite the checked variable.
+        format!("<?php\n{head}extract($_POST);\n$ch = curl_init($url);\n$r = curl_exec($ch);\n"),
+        // A run-time value is computed between creating and running the handle.
+        format!(
+            "<?php\nfunction ua() {{ global $ch; curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true); return 'x'; }}\n{head}$ch = curl_init($url);\ncurl_setopt($ch, CURLOPT_USERAGENT, ua());\n$r = curl_exec($ch);\n"
+        ),
+        // The filtered variable is reassigned from another lookup before the
+        // filter; copy propagation folds the assignment away.
+        format!(
+            "<?php\n$url = $_GET['url'];\n$host = parse_url($url, PHP_URL_HOST);\n$ip = gethostbyname($host);\n$pub = gethostbyname('example.com');\n$ip = $pub;\n{CHECK}$ch = curl_init($url);\n$r = curl_exec($ch);\n"
+        ),
+        // Control: the checked URL fetched directly with file_get_contents.
+        format!("<?php\n{head}$img = file_get_contents($url);\n"),
+    ];
+    for src in &vulnerable {
+        assert!(php_ssrf_findings(src) >= 1, "{src}");
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn reading_process_output_keeps_the_next_call_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.js");
+    std::fs::write(
+        path,
+        br#"const {execFileSync, execSync} = require('node:child_process');
+        function report() {
+            const network = execFileSync('iwgetid', ['--raw']).toString();
+            const count = execFileSync('node', ['-p','42']).toString();
+            console.log(network);
+            return execSync('echo ' + count);
+        }"#,
+    )
+    .unwrap();
+    let findings = crate::scan_no_index(dir.path(), &crate::utils::Config::default()).unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow"))
     );
 }

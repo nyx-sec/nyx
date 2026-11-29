@@ -1,0 +1,24 @@
+{
+  "description": "`scanner.Err() != nil` tests the error through the accessor, logs, and falls through to exec.",
+  "tags": [
+    "cfg",
+    "go",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        18,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "error branch falls through",
+      "must_match": true
+    }
+  ]
+}

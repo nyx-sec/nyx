@@ -4,13 +4,20 @@
 //! Tracks `ResourceLifecycle`, `AuthLevel`, and chain-proxy/product state to
 //! detect leaks, use-after-close, double-close, and auth-state issues.
 
+#[cfg(feature = "dynamic")]
 use super::domain::{AuthLevel, ChainProxyState, ProductState, ResourceLifecycle};
+
+#[cfg(not(feature = "dynamic"))]
+use super::domain::{AuthLevel, ChainProxyState, ProductState, ResourceLifecycle, SubAlias};
+
 use super::engine::Transfer;
 use super::symbol::{SymbolId, SymbolInterner};
 use crate::cfg::{CalleeNesting, EdgeKind, NodeInfo, RhsShape, StmtKind};
 use crate::cfg_analysis::rules::{self, ResourcePair};
 use crate::symbol::Lang;
 use petgraph::graph::NodeIndex;
+#[cfg(not(feature = "dynamic"))]
+use std::collections::BTreeSet;
 
 /// Whether an acquire whose destination `def` is a struct-field / object-property
 /// LHS should be treated as ownership-transfer to the containing object and thus
@@ -381,10 +388,22 @@ pub struct TransferEvent {
     pub var: SymbolId,
 }
 
+#[cfg(feature = "dynamic")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferEventKind {
     UseAfterClose,
     DoubleClose,
+}
+#[cfg(not(feature = "dynamic"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferEventKind {
+    UseAfterClose,
+    DoubleClose,
+    /// A new acquire rebound the variable while the handle acquired at
+    /// `acquired_at` was still open on every path, so that handle leaks.
+    OverwrittenOpen {
+        acquired_at: (usize, usize),
+    },
 }
 
 /// Resource-use patterns: callees that read/write/operate on a resource handle
@@ -466,6 +485,7 @@ static ADMIN_PATTERNS: &[&str] = &[
     "require_admin",
 ];
 
+#[cfg(feature = "dynamic")]
 /// Effect type for resource method summaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceEffect {
@@ -475,6 +495,21 @@ pub enum ResourceEffect {
     /// (`static void cleanup(struct t *p) { free(p); }`); a call passing an
     /// OPEN handle there releases it.  Plain functions only, never a method.
     ReleaseParam(usize),
+}
+#[cfg(not(feature = "dynamic"))]
+/// Effect type for resource method summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceEffect {
+    Acquire,
+    Release,
+    /// A C function that releases its parameter at this index
+    /// (`static void cleanup(struct t *p) { free(p); }`); a call passing an
+    /// OPEN handle there releases it.  Plain functions only, never a method.
+    ReleaseParam(usize),
+    /// Java: the method returns a handle it acquired into a local
+    /// (`is = new FileInputStream(p); ... return is;`), so the caller that
+    /// binds the result owns it.  Never a receiver effect.
+    ReturnsAcquired,
 }
 
 /// Summary for a method body that wraps a known resource operation.
@@ -562,10 +597,22 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             }
         }
 
+        #[cfg(not(feature = "dynamic"))]
+        // A name that other names stand for is about to take a new value.
+        // Runs before the rewrite so a later `free(p)` does not reach the
+        // new value through a stale `p -> q` entry.
+        if !state.sub_aliases.is_empty() {
+            self.rebind_alias_root(info, &mut state);
+        }
+
         // A name bound to an offset or sub-object address of an OPEN handle
         // stands for that handle when it is released, handed on or stored.
         let rewritten = self.rewrite_aliases(info, &state);
+        #[cfg(not(feature = "dynamic"))]
+        let written_uses = &info.taint.uses;
+
         let info = rewritten.as_ref().unwrap_or(info);
+        #[cfg(feature = "dynamic")]
         if let Some(def) = info.taint.defines.as_deref()
             && !state.sub_aliases.is_empty()
             && let Some(def_sym) = self.get_sym(info, def)
@@ -573,6 +620,7 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             state.sub_aliases.remove(&def_sym);
         }
 
+        #[cfg(feature = "dynamic")]
         match info.kind {
             StmtKind::Call => {
                 self.apply_call(node_idx, info, &mut state, &mut events);
@@ -587,11 +635,173 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             _ => {}
         }
 
+        #[cfg(not(feature = "dynamic"))]
+        // `s += n` / `s++` on an alias moves it within the same storage: it
+        // still stands for the handle, and nothing changes owner.
+        let mut bumps_alias = false;
+
+        #[cfg(not(feature = "dynamic"))]
+        if let Some(def) = info.taint.defines.as_deref()
+            && !state.sub_aliases.is_empty()
+            && let Some(def_sym) = self.get_sym(info, def)
+        {
+            if info.rmw_assign && state.sub_aliases.contains_key(&def_sym) {
+                bumps_alias = true;
+            } else {
+                state.sub_aliases.remove(&def_sym);
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        if let Some(def) = info.taint.defines.as_deref()
+            && !state.realloc_origins.is_empty()
+            && let Some(def_sym) = self.get_sym(info, def)
+        {
+            state
+                .realloc_origins
+                .retain(|res, (old, _)| *res != def_sym && *old != def_sym);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // A store into a freed member (`c->buf = NULL`, `c->buf =
+        // strdup(s)`) or into the owner itself replaces what was freed.
+        if !state.member_released.is_empty()
+            && let Some(def) = info.taint.defines.as_deref()
+        {
+            forget_stored_members(self.get_sym(info, def), def, &mut state);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        match info.kind {
+            StmtKind::Call if edge == Some(EdgeKind::Exception) => {
+                // The call raised, so it bound nothing: an acquire that throws
+                // (`s = c.prepareStatement(q)`) hands no handle to the
+                // handler.  Its other effects stay (a close that throws still
+                // gave the handle up).
+                let bound = info
+                    .taint
+                    .defines
+                    .as_deref()
+                    .and_then(|d| self.get_sym(info, d))
+                    .map(|sym| {
+                        (
+                            sym,
+                            state.resource.vars.get(&sym).copied(),
+                            state.acquire_spans.get(&sym).copied(),
+                        )
+                    });
+                self.apply_call(node_idx, info, &mut state, &mut events);
+                if let Some((sym, lifecycle, span)) = bound {
+                    match lifecycle {
+                        Some(lc) => state.resource.set(sym, lc),
+                        None => {
+                            state.resource.vars.remove(&sym);
+                        }
+                    }
+                    match span {
+                        Some(sp) => {
+                            state.acquire_spans.insert(sym, sp);
+                        }
+                        None => {
+                            state.acquire_spans.remove(&sym);
+                        }
+                    }
+                }
+            }
+            StmtKind::Call => {
+                self.apply_call(node_idx, info, &mut state, &mut events);
+            }
+            StmtKind::If => {
+                // `if (posix_memalign(&p, a, n) != 0)`: the condition's call
+                // runs before either branch.
+                self.forget_out_param_handles(info, &mut state);
+                self.apply_cond_release(node_idx, info, &mut state, &mut events);
+                self.apply_if(info, edge, &mut state);
+            }
+            StmtKind::Seq if !bumps_alias => {
+                self.apply_assignment(node_idx, info, written_uses, &mut state);
+            }
+            _ => {}
+        }
+
         (state, events)
     }
 }
 
 impl DefaultTransfer<'_> {
+    #[cfg(not(feature = "dynamic"))]
+    /// A name other names stand for (`q` in `p -> q`) takes a new value here.
+    ///
+    /// - `q++` / `q += n`, `q = q + 1` and a cast of `q` move `q` within the
+    ///   same storage, and a store through `q` (`q[i] = v`, `*q = v`) leaves
+    ///   `q` as it is: the entries stay.
+    /// - Any other new value (`q = malloc(n)`, `q = fopen(..)`, `q = NULL`,
+    ///   `q = other`, `q = q->next`, `q = realloc(q, n)`, `q = f(q)`) ends what
+    ///   every copy or proven-equal name rooted at `q` stood for, so those
+    ///   entries are dropped.  Offset and sub-object entries keep their
+    ///   older handling.
+    /// - When the new value does not read `q`, a copy `p` (`q = p` earlier,
+    ///   `p` MOVED) takes back the handle `q` carried: `p` still holds that
+    ///   address, so `free(p)` releases the old block and the new value in
+    ///   `q` is tracked on its own.  After `q = f(q)` the callee may have
+    ///   released or kept the block, and after a walk (`q = q->next`) the
+    ///   handle stays where the projection rule leaves it, so nothing is
+    ///   handed back.
+    fn rebind_alias_root(&self, info: &NodeInfo, state: &mut ProductState) {
+        let Some(def) = info.taint.defines.as_deref() else {
+            return;
+        };
+        if info.rmw_assign
+            || info.escaping_store
+            || !def.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return;
+        }
+        let Some(q) = self.get_sym(info, def) else {
+            return;
+        };
+        if !state
+            .sub_aliases
+            .values()
+            .any(|a| a.root == q && a.same_address)
+        {
+            return;
+        }
+        let reads_root = info.taint.uses.iter().any(|u| u == def)
+            || info.call.arg_uses.iter().flatten().any(|u| u == def);
+        let projection = info.rhs_shape == RhsShape::Projection;
+        if reads_root && info.kind != StmtKind::Call && !projection {
+            return;
+        }
+        let q_lc = state.resource.get(q);
+        if !reads_root && q_lc.contains(ResourceLifecycle::OPEN) {
+            let copies: smallvec::SmallVec<[SymbolId; 2]> = state
+                .sub_aliases
+                .iter()
+                .filter(|(p, a)| {
+                    a.root == q
+                        && a.same_address
+                        && state.resource.get(**p).contains(ResourceLifecycle::MOVED)
+                })
+                .map(|(p, _)| *p)
+                .collect();
+            if !copies.is_empty() {
+                let span = state.acquire_spans.get(&q).copied();
+                for p in &copies {
+                    let own = state.resource.get(*p) - ResourceLifecycle::MOVED;
+                    state.resource.set(*p, own | q_lc);
+                    if let Some(span) = span {
+                        state.acquire_spans.insert(*p, span);
+                    }
+                }
+                state.resource.set(q, ResourceLifecycle::empty());
+            }
+        }
+        state
+            .sub_aliases
+            .retain(|_, a| a.root != q || !a.same_address);
+    }
+
     /// `info` with every alias of an OPEN handle replaced by the handle's
     /// name in its uses and call arguments, or `None` when nothing changes.
     /// A store into the alias (`s[-1] = t`) is left alone: it writes through
@@ -600,24 +810,68 @@ impl DefaultTransfer<'_> {
         if state.sub_aliases.is_empty() {
             return None;
         }
+        #[cfg(feature = "dynamic")]
         let mut names: Vec<(&str, &str)> = Vec::new();
+
+        #[cfg(not(feature = "dynamic"))]
+        // The flag marks an alias that is OPEN itself: a name proven equal
+        // to the handle on a branch (`if (out == buf)`), or a copy joined with
+        // a path where the alias holds a handle of its own and the root holds
+        // none.  A use of that name stands for both instead of being swapped
+        // away.
+        let mut names: Vec<(&str, &str, bool)> = Vec::new();
+
+        #[cfg(feature = "dynamic")]
         for (alias, root) in &state.sub_aliases {
             if state.resource.get(*root).contains(ResourceLifecycle::OPEN) {
                 names.push((self.interner.resolve(*alias), self.interner.resolve(*root)));
             }
         }
+
+        #[cfg(not(feature = "dynamic"))]
+        for (alias, sa) in &state.sub_aliases {
+            if state
+                .resource
+                .get(sa.root)
+                .contains(ResourceLifecycle::OPEN)
+            {
+                names.push((
+                    self.interner.resolve(*alias),
+                    self.interner.resolve(sa.root),
+                    state.resource.get(*alias).contains(ResourceLifecycle::OPEN),
+                ));
+            }
+        }
+
         if names.is_empty() {
             return None;
         }
+        #[cfg(feature = "dynamic")]
         let swap = |n: &str| names.iter().find(|(a, _)| *a == n).map(|(_, r)| *r);
+
+        #[cfg(not(feature = "dynamic"))]
+        let swap = |n: &str| {
+            names
+                .iter()
+                .find(|(a, _, _)| *a == n)
+                .map(|(_, r, keep)| (*r, *keep))
+        };
+
         let def_base = info.taint.defines.as_deref().map(|d| {
             d.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .next()
                 .unwrap_or("")
         });
+        #[cfg(feature = "dynamic")]
         let store_through = info.kind == StmtKind::Seq
             && def_base.is_some_and(|b| names.iter().any(|(a, _)| *a == b))
             && info.taint.defines.as_deref() != def_base;
+
+        #[cfg(not(feature = "dynamic"))]
+        let store_through = info.kind == StmtKind::Seq
+            && def_base.is_some_and(|b| names.iter().any(|(a, _, _)| *a == b))
+            && info.taint.defines.as_deref() != def_base;
+
         let touches = |v: &[String]| v.iter().any(|n| swap(n).is_some());
         if store_through
             || !(touches(&info.taint.uses) || info.call.arg_uses.iter().any(|a| touches(a)))
@@ -625,6 +879,7 @@ impl DefaultTransfer<'_> {
             return None;
         }
         let mut out = info.clone();
+        #[cfg(feature = "dynamic")]
         let fix = |v: &mut Vec<String>| {
             for n in v.iter_mut() {
                 if let Some(r) = swap(n) {
@@ -633,6 +888,27 @@ impl DefaultTransfer<'_> {
             }
             v.dedup();
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let fix = |v: &mut Vec<String>| {
+            let mut fixed: Vec<String> = Vec::with_capacity(v.len() + 1);
+            for n in v.drain(..) {
+                match swap(&n) {
+                    Some((r, true)) => {
+                        let r = r.to_string();
+                        fixed.push(n);
+                        if !fixed.contains(&r) {
+                            fixed.push(r);
+                        }
+                    }
+                    Some((r, false)) => fixed.push(r.to_string()),
+                    None => fixed.push(n),
+                }
+            }
+            fixed.dedup();
+            *v = fixed;
+        };
+
         fix(&mut out.taint.uses);
         for a in out.call.arg_uses.iter_mut() {
             fix(a);
@@ -681,9 +957,18 @@ impl DefaultTransfer<'_> {
         }
         let mut handled = false;
         for summary in self.resource_method_summaries {
+            #[cfg(feature = "dynamic")]
             if !self.proxy_name_matches(&summary.method_name, info, method_suffix) {
                 continue;
             }
+
+            #[cfg(not(feature = "dynamic"))]
+            if summary.effect == ResourceEffect::ReturnsAcquired
+                || !self.proxy_name_matches(&summary.method_name, info, method_suffix)
+            {
+                continue;
+            }
+
             handled = true;
             match summary.effect {
                 ResourceEffect::Acquire => {
@@ -696,7 +981,12 @@ impl DefaultTransfer<'_> {
                         },
                     );
                 }
+                #[cfg(feature = "dynamic")]
                 ResourceEffect::ReleaseParam(_) => {}
+
+                #[cfg(not(feature = "dynamic"))]
+                ResourceEffect::ReleaseParam(_) | ResourceEffect::ReturnsAcquired => {}
+
                 ResourceEffect::Release => {
                     if let Some(entry) = state.chain_proxies.get_mut(recv_name) {
                         if entry.class_group == summary.class_group
@@ -736,6 +1026,7 @@ impl DefaultTransfer<'_> {
             .any(|p| use_callee_matches(self.lang, callee_lower, p))
     }
 
+    #[cfg(feature = "dynamic")]
     /// Report a use-after-close for every CLOSED handle this use call
     /// operates on.
     ///
@@ -791,6 +1082,227 @@ impl DefaultTransfer<'_> {
                     node: node_idx,
                     var: sym,
                 });
+            }
+        }
+    }
+    #[cfg(not(feature = "dynamic"))]
+    /// Report a use-after-close for every CLOSED handle this use call
+    /// operates on.
+    ///
+    /// C, C++ and Rust count any mention: reading through a freed pointer
+    /// (`strcpy(buf, n->name)` after `free(n)`) is itself the bug.  In the
+    /// handle languages a closed object stays alive, so reading its name or
+    /// path (`f.name`, `f.Name()`, `tmp.path`) is fine.  There only the
+    /// handle the call works on counts: the receiver of the matched method,
+    /// a handle passed whole as an argument (`fwrite($fh, ..)`,
+    /// `fmt.Fprintf(f, ..)`), or the receiver of a nested use call
+    /// (`out.write(f.read())`).  A handle this same call released
+    /// (`released`, e.g. `stream.destroy()`, both a release and a use name)
+    /// is not used after its close.
+    fn emit_use_after_close(
+        &self,
+        node_idx: NodeIndex,
+        info: &NodeInfo,
+        state: &ProductState,
+        released: &[SymbolId],
+        events: &mut Vec<TransferEvent>,
+    ) {
+        let any_mention = matches!(self.lang, Lang::C | Lang::Cpp | Lang::Rust);
+        let mut operands: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
+        if !any_mention {
+            if let Some(r) = info.call.receiver.as_deref() {
+                operands.push(r);
+            }
+            if let Some((r, _)) = info.call.callee.as_deref().and_then(try_chain_decompose) {
+                operands.push(r);
+            }
+            for arg in &info.call.arg_uses {
+                if let [whole] = arg.as_slice() {
+                    operands.push(whole);
+                }
+            }
+            for inner in info.arg_callees.iter().flatten() {
+                if let Some((r, _)) = try_chain_decompose(inner)
+                    && self.is_use_callee(&inner.to_ascii_lowercase())
+                {
+                    operands.push(r);
+                }
+            }
+        }
+        let mut reported: smallvec::SmallVec<[SymbolId; 2]> = smallvec::SmallVec::new();
+        for used in &info.taint.uses {
+            if !any_mention && !operands.contains(&used.as_str()) {
+                continue;
+            }
+            if let Some(sym) = self.get_sym(info, used)
+                && !reported.contains(&sym)
+                && !released.contains(&sym)
+                && state.resource.get(sym) == ResourceLifecycle::CLOSED
+                && !realloc_pending(state, sym)
+            {
+                // Only members were freed through the owner: a use reads
+                // freed memory when it reaches through one of them.
+                if let Some(freed) = state.member_released.get(&sym)
+                    && !self.mentions_freed_member(info, freed)
+                {
+                    continue;
+                }
+                if events.iter().any(|e| e.node == node_idx && e.var == sym) {
+                    continue;
+                }
+                reported.push(sym);
+                events.push(TransferEvent {
+                    kind: TransferEventKind::UseAfterClose,
+                    node: node_idx,
+                    var: sym,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Whether an argument of `info` reaches into one of the `freed` member
+    /// paths (`c.buf`, `c.buf[0]`, `c.buf.len` for `c.buf`).
+    fn mentions_freed_member(&self, info: &NodeInfo, freed: &BTreeSet<String>) -> bool {
+        if freed.is_empty() {
+            return false;
+        }
+        info.call.arg_uses.iter().any(|arg| {
+            arg.first().is_some_and(|head| {
+                let path = normalize_member_path(head);
+                freed.iter().any(|p| {
+                    path.strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))
+                })
+            })
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The member path a C / C++ release call frees through `owner`: the
+    /// field argument naming it (`c->buf` for `free(c->buf)`), normalised
+    /// by [`normalize_member_path`].  `None` for an element or computed
+    /// path (`v[i]`, `n->l[j].p`, `(*c).buf`), whose identity the scanner
+    /// cannot compare between two calls.
+    fn released_member_path(&self, info: &NodeInfo, owner: &str) -> Option<String> {
+        let mask = info.call.arg_projection_mask;
+        info.call
+            .arg_uses
+            .iter()
+            .enumerate()
+            .filter(|(i, arg)| *i < 64 && mask & (1u64 << i) != 0 && arg.iter().any(|u| u == owner))
+            .find_map(|(_, arg)| {
+                let path = normalize_member_path(arg.first()?);
+                let rest = path.strip_prefix(owner)?.strip_prefix('.')?;
+                (!rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+                .then_some(path)
+            })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The symbol a Java call binds when it calls, unqualified or through
+    /// `this`, the one method of this file named so that returns a handle it
+    /// acquired (`ResourceEffect::ReturnsAcquired`).
+    fn returned_handle_binding(&self, info: &NodeInfo) -> Option<SymbolId> {
+        if self.lang != Lang::Java || info.call.callee_nesting != CalleeNesting::Own {
+            return None;
+        }
+        let def = info.taint.defines.as_deref()?;
+        let callee = info.call.callee.as_deref()?;
+        let name = callee.strip_prefix("this.").unwrap_or(callee);
+        if name.contains('.') || def.contains('.') {
+            return None;
+        }
+        let mut owner = None;
+        for s in self.resource_method_summaries {
+            if s.method_name != name {
+                continue;
+            }
+            if s.effect != ResourceEffect::ReturnsAcquired
+                || owner.is_some_and(|g| g != s.class_group)
+            {
+                return None;
+            }
+            owner = Some(s.class_group);
+        }
+        owner?;
+        self.get_sym(info, def)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// C / C++ names that reach a call only inside field or element
+    /// arguments (`c` in `free(c->buf)`, `n` in `free(n->l[j].p)`), never as
+    /// a whole argument.  Empty for other languages and for calls without
+    /// such arguments.
+    fn projected_only_operands<'i>(&self, info: &'i NodeInfo) -> smallvec::SmallVec<[&'i str; 2]> {
+        let mut out = smallvec::SmallVec::new();
+        let mask = info.call.arg_projection_mask;
+        if mask == 0 || !matches!(self.lang, Lang::C | Lang::Cpp) {
+            return out;
+        }
+        for used in &info.taint.uses {
+            let mut seen = false;
+            let mut whole = false;
+            for (i, arg) in info.call.arg_uses.iter().enumerate() {
+                if !arg.iter().any(|a| a == used) {
+                    continue;
+                }
+                seen = true;
+                // A member path heads its argument's uses: `c.buf` names the
+                // freed member itself (a tracked field of a local struct).
+                if i >= 64
+                    || mask & (1u64 << i) == 0
+                    || (arg.first() == Some(used) && (used.contains('.') || used.contains("->")))
+                {
+                    whole = true;
+                    break;
+                }
+            }
+            if seen && !whole && !out.contains(&used.as_str()) {
+                out.push(used.as_str());
+            }
+        }
+        out
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// A call whose result is stored into a name (`p = make()`) rebinds it:
+    /// a handle the name released before is no longer what it holds, so a
+    /// later release of the name is not a second release.  An OPEN handle
+    /// keeps its state (overwriting it is a leak, not a reset), and field or
+    /// escaping targets are left to their owners.  A call that reads the
+    /// name (`p = trim(p)` after `free(p)`) may hand the freed value back,
+    /// so it rebinds nothing proven.
+    fn forget_rebound_define(&self, info: &NodeInfo, state: &mut ProductState) {
+        if let Some(def) = info.taint.defines.as_deref()
+            && !def.contains('.')
+            && !def.contains("->")
+            && !info.escaping_store
+            && !info.taint.uses.iter().any(|u| u == def)
+        {
+            self.forget_released(info, def, state);
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// The out-parameter half of [`Self::forget_rebound_define`]: each name
+    /// a C / C++ call receives as `&p`.
+    fn forget_out_param_handles(&self, info: &NodeInfo, state: &mut ProductState) {
+        for name in &info.call.out_param_names {
+            self.forget_released(info, name, state);
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    fn forget_released(&self, info: &NodeInfo, name: &str, state: &mut ProductState) {
+        if let Some(sym) = self.get_sym(info, name) {
+            let lc = state.resource.get(sym);
+            if !lc.is_empty() && !lc.contains(ResourceLifecycle::OPEN) {
+                state.resource.set(sym, ResourceLifecycle::empty());
+                state.member_released.remove(&sym);
             }
         }
     }
@@ -853,6 +1365,7 @@ impl DefaultTransfer<'_> {
                             continue;
                         }
                         let current = state.resource.get(sym);
+                        #[cfg(feature = "dynamic")]
                         if current == ResourceLifecycle::CLOSED {
                             // Double close
                             events.push(TransferEvent {
@@ -863,12 +1376,106 @@ impl DefaultTransfer<'_> {
                         } else if current.contains(ResourceLifecycle::OPEN) {
                             state.resource.set(sym, ResourceLifecycle::CLOSED);
                         }
+
+                        #[cfg(not(feature = "dynamic"))]
+                        if current == ResourceLifecycle::CLOSED
+                            && state.member_released.remove(&sym).is_some()
+                        {
+                            // Only a member was freed so far: this is the
+                            // owner's own release.
+                        } else if current == ResourceLifecycle::CLOSED
+                            && realloc_pending(state, sym)
+                        {
+                            // The block went to a `realloc` whose success
+                            // is not proven: on its failure path this is
+                            // the one release the block gets.
+                        } else if current == ResourceLifecycle::CLOSED {
+                            // Double close
+                            events.push(TransferEvent {
+                                kind: TransferEventKind::DoubleClose,
+                                node: node_idx,
+                                var: sym,
+                            });
+                        } else if current.contains(ResourceLifecycle::OPEN) {
+                            state.resource.set(sym, ResourceLifecycle::CLOSED);
+                            state.member_released.remove(&sym);
+                        }
+
                         released.push(sym);
                     }
                 }
             }
         }
         direct_release
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// `q = realloc(p, n)` in C / C++: a successful call releases `p`'s block
+    /// (the allocator moves or frees it and `q` owns the result), so `p` is
+    /// CLOSED.  `p`'s state is kept in `realloc_origins` and comes back on
+    /// the branch where `q` is null, where the old block is still live and
+    /// still owed a release.
+    /// `p = realloc(p, n)` rebinds the same name and needs nothing here.
+    /// Only the C library `realloc`: a project wrapper may copy, keep or
+    /// free the old block on failure.
+    fn apply_realloc_handoff(&self, info: &NodeInfo, callee: &str, state: &mut ProductState) {
+        if !matches!(self.lang, Lang::C | Lang::Cpp)
+            || info.call.callee_nesting != CalleeNesting::Own
+            || !rules::is_libc_realloc(callee)
+        {
+            return;
+        }
+        if info.call.arg_bare_names & 1 == 0 {
+            return;
+        }
+        let (Some(def), Some([old])) = (
+            info.taint.defines.as_deref(),
+            info.call.arg_uses.first().map(Vec::as_slice),
+        ) else {
+            return;
+        };
+        let (Some(def_sym), Some(old_sym)) = (self.get_sym(info, def), self.get_sym(info, old))
+        else {
+            return;
+        };
+        if def_sym == old_sym {
+            return;
+        }
+        let lc = state.resource.get(old_sym);
+        if lc.contains(ResourceLifecycle::OPEN) {
+            state.resource.set(old_sym, ResourceLifecycle::CLOSED);
+            state.realloc_origins.insert(def_sym, (old_sym, lc));
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// `realloc(p, 0)` in C / C++ releases `p` on every path.  What it
+    /// returns is NULL or, under jemalloc's default, macOS and the BSDs, a
+    /// fresh minimum-size block, so the result is an ordinary nullable
+    /// acquire (bound by the resource pairs below) that still owes a
+    /// release.  Returns whether the call had that shape; then the null
+    /// branch of the result does not bring `p` back (see
+    /// `apply_realloc_handoff`).
+    fn realloc_to_zero_release(
+        &self,
+        info: &NodeInfo,
+        callee: &str,
+        state: &mut ProductState,
+    ) -> bool {
+        if !matches!(self.lang, Lang::C | Lang::Cpp)
+            || info.call.callee_nesting != CalleeNesting::Own
+            || !rules::is_realloc_to_zero(callee, info.call.arg_zero_literal_mask)
+        {
+            return false;
+        }
+        if info.call.arg_bare_names & 1 != 0
+            && let Some([old]) = info.call.arg_uses.first().map(Vec::as_slice)
+            && let Some(sym) = self.get_sym(info, old)
+            && state.resource.get(sym).contains(ResourceLifecycle::OPEN)
+        {
+            state.resource.set(sym, ResourceLifecycle::CLOSED);
+        }
+        true
     }
 
     /// A call to a function of this file that releases one of its
@@ -997,11 +1604,17 @@ impl DefaultTransfer<'_> {
         // pointer target (`*out = malloc(n)`) or a container element are
         // owned by whatever holds that storage, exactly like the field case.
         let define_is_field_lhs = define_is_field_lhs || info.escaping_store;
+        #[cfg(not(feature = "dynamic"))]
+        // `realloc(p, 0)` frees `p` and acquires its result: `free(p)` after
+        // `p = realloc(p, 0)` finishes it, a dropped result leaks.
+        let realloc_to_zero = self.realloc_to_zero_release(info, &callee, state);
+
         let resource_pairs_iter: &[ResourcePair] = if define_is_field_lhs {
             &[]
         } else {
             self.resource_pairs
         };
+        #[cfg(feature = "dynamic")]
         for pair in resource_pairs_iter {
             // Go `sync.Mutex` / `RWMutex` `Lock` returns nothing, and this
             // pass only tracks an acquire through the value it binds.  So a
@@ -1047,8 +1660,11 @@ impl DefaultTransfer<'_> {
             }
         }
 
+        #[cfg(feature = "dynamic")]
         // ── Resource release ─────────────────────────────────────────────
         let mut released: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
+
+        #[cfg(feature = "dynamic")]
         let direct_release = self.apply_release(
             false,
             node_idx,
@@ -1059,6 +1675,195 @@ impl DefaultTransfer<'_> {
             state,
             events,
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        for pair in resource_pairs_iter {
+            // Go `sync.Mutex` / `RWMutex` `Lock` returns nothing, and this
+            // pass only tracks an acquire through the value it binds.  So a
+            // bound `.Lock()` result (`cache := store.lock()`,
+            // `ok := l.Lock(ctx)`) is a user method that shares the name,
+            // not a held lock.  Go locks are checked by the cfg twin.
+            if self.lang == Lang::Go && pair.resource_name == "mutex" {
+                continue;
+            }
+            // Python `threading.Lock()` builds an unlocked lock; it is held
+            // only after `.acquire()`, which binds no handle.  The value the
+            // constructor binds owes no `.release()`.  Held locks are checked
+            // by the cfg twin (`has_explicit_lock_acquire`).
+            if self.lang == Lang::Python && pair.resource_name == "mutex" {
+                continue;
+            }
+            let is_acquire = pair
+                .acquire
+                .iter()
+                .any(|a| acquire_callee_matches(self.lang, &callee, a));
+            let is_excluded = pair
+                .exclude_acquire
+                .iter()
+                .any(|e| acquire_callee_matches(self.lang, &callee, e));
+
+            // A callee promoted out of another call's arguments binds nothing
+            // here (the definition holds the outer call's result), and a
+            // hoisted member read is no call of this node at all.
+            if is_acquire
+                && !is_excluded
+                && info.call.callee_nesting == CalleeNesting::Own
+                && let Some(ref def) = info.taint.defines
+                && let Some(sym) = self.get_sym(info, def)
+            {
+                // Java: rebinding a name that still holds an open handle on
+                // every path drops the only reference to it
+                // (`s = c.prepareStatement(a); ... s = c.prepareStatement(b);`).
+                // `in = new BufferedInputStream(in)` reads the old handle and
+                // is left to the wrapper handoff.
+                if self.lang == Lang::Java
+                    && !direct_acquire
+                    && state.resource.get(sym) == ResourceLifecycle::OPEN
+                    && !info.taint.uses.iter().any(|u| u == def)
+                    && let Some(&acquired_at) = state.acquire_spans.get(&sym)
+                {
+                    events.push(TransferEvent {
+                        kind: TransferEventKind::OverwrittenOpen { acquired_at },
+                        node: node_idx,
+                        var: sym,
+                    });
+                }
+                state.resource.set(sym, ResourceLifecycle::OPEN);
+                state.acquire_spans.insert(sym, info.ast.span);
+                state.member_released.remove(&sym);
+                direct_acquire = true;
+                // Go `f, err := os.Open(p)`: pair the handle with the error
+                // result so `if err != nil { return err }` can prune the
+                // failure branch (see `apply_if`).
+                if self.lang == Lang::Go {
+                    for extra in &info.taint.extra_defines {
+                        if let Some(err_sym) = self.get_sym(info, extra)
+                            && err_sym != sym
+                        {
+                            state.err_companions.bind(err_sym, sym);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Java: `is = openConfig(ctx)` where `openConfig` is a method of this
+        // file that returns a handle it acquired.  The caller owns it.
+        if !direct_acquire
+            && !define_is_field_lhs
+            && let Some(sym) = self.returned_handle_binding(info)
+        {
+            state.resource.set(sym, ResourceLifecycle::OPEN);
+            state.acquire_spans.insert(sym, info.ast.span);
+            state.member_released.remove(&sym);
+            direct_acquire = true;
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        if direct_acquire && !realloc_to_zero {
+            self.apply_realloc_handoff(info, &callee, state);
+        } else if matches!(self.lang, Lang::C | Lang::Cpp)
+            && info.call.callee_nesting == CalleeNesting::Own
+            && let Some(def) = info.taint.defines.as_deref()
+            && let Some(sym) = self.get_sym(info, def)
+            && state.resource.get(sym) == ResourceLifecycle::CLOSED
+            && !info.taint.uses.iter().any(|u| u == def)
+            && !info.call.arg_uses.iter().flatten().any(|u| u == def)
+        {
+            // `dallocx(p); p = mallocx(n);`: the call binds a new value to
+            // `p`, so the released block is no longer what `p` names and a
+            // later release of `p` is not a second one.  Only a CLOSED name
+            // is reset; an OPEN one overwritten this way is still a leak.
+            // `free(p); p = f(p);` reads the freed block to make the new
+            // value, so `p` keeps its CLOSED state there.
+            state.resource.set(sym, ResourceLifecycle::empty());
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // ── Resource release ─────────────────────────────────────────────
+        // C / C++: `free(c->buf)` releases the member, not the object `c`
+        // holds, so a name that only reaches the call through a field or
+        // element argument is no operand of the release.
+        let projected = self.projected_only_operands(info);
+
+        #[cfg(not(feature = "dynamic"))]
+        let release_uses: std::borrow::Cow<'_, [String]> = if projected.is_empty() {
+            std::borrow::Cow::Borrowed(&info.taint.uses)
+        } else {
+            std::borrow::Cow::Owned(
+                info.taint
+                    .uses
+                    .iter()
+                    .filter(|u| !projected.contains(&u.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let mut released: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
+
+        #[cfg(not(feature = "dynamic"))]
+        let direct_release = self.apply_release(
+            false,
+            node_idx,
+            info,
+            &callee,
+            &release_uses,
+            &mut released,
+            state,
+            events,
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        // A member release reads as the owner's teardown for leak purposes
+        // (`member_released`), so freeing the owner next is its first
+        // release.  After the owner itself was freed, it reads through the
+        // freed pointer.
+        if direct_release && !info.in_defer {
+            for name in &projected {
+                let Some(sym) = self.get_sym(info, name) else {
+                    continue;
+                };
+                let path = self.released_member_path(info, name);
+                let current = state.resource.get(sym);
+                let reported = events.iter().any(|e| e.node == node_idx && e.var == sym);
+                if current.contains(ResourceLifecycle::OPEN) {
+                    state.resource.set(sym, ResourceLifecycle::CLOSED);
+                    let freed = state.member_released.entry(sym).or_default();
+                    freed.extend(path);
+                } else if current == ResourceLifecycle::CLOSED {
+                    match state.member_released.get_mut(&sym) {
+                        // The same member freed again on every path here.
+                        Some(freed) => match path {
+                            Some(p) if freed.contains(&p) => {
+                                if !reported {
+                                    events.push(TransferEvent {
+                                        kind: TransferEventKind::DoubleClose,
+                                        node: node_idx,
+                                        var: sym,
+                                    });
+                                }
+                            }
+                            Some(p) => {
+                                freed.insert(p);
+                            }
+                            None => {}
+                        },
+                        None if !reported => {
+                            events.push(TransferEvent {
+                                kind: TransferEventKind::UseAfterClose,
+                                node: node_idx,
+                                var: sym,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
         // ── Call to a same-file function that frees its parameter ────────
         if !direct_acquire && !direct_release && !info.in_defer {
             self.apply_release_wrappers(info, state);
@@ -1172,6 +1977,7 @@ impl DefaultTransfer<'_> {
             }
         }
 
+        #[cfg(feature = "dynamic")]
         // ── Resource method proxy ────────────────────────────────────────
         // When no direct resource pair matched, check if the callee is a
         // method wrapper for a known resource operation.
@@ -1270,9 +2076,130 @@ impl DefaultTransfer<'_> {
             }
         }
 
+        #[cfg(feature = "dynamic")]
         // ── Resource use (pair-specific patterns, then the global fallback)
         if self.is_use_callee(&callee) {
             self.emit_use_after_close(node_idx, info, state, events);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // ── Resource method proxy ────────────────────────────────────────
+        // When no direct resource pair matched, check if the callee is a
+        // method wrapper for a known resource operation.
+        //
+        // the previous
+        // single-dot band-aid (`callee.matches('.').count() == 1 &&
+        // !callee.contains('(')`) silently dropped chained receivers
+        // because the original textual extractor took the chain root as
+        // receiver, collapsing `c.writer.header().set` to `c` and
+        // marking `c` as proxy-acquired (the gin/context.go FP class).
+        //
+        // The band-aid is now deleted.  Chained-receiver method calls
+        // are routed to a *separate* state map (`chain_proxies`) keyed by
+        // the joined receiver chain text, so `c.mu.Lock()` acquires
+        // `c.mu` (a chain-receiver entity), not `c`.  The chain receiver
+        // is independent of the chain root: leaks/double-closes are
+        // tracked per chain, never propagated up to the root.
+        //
+        // The single-dot case (`<recv>.<method>`) keeps the original
+        // SymbolId-based path so existing fixtures' lifecycle tracking,
+        // leak detection, and finding attribution stay bit-for-bit
+        // identical.
+        // Chain-receiver proxy path runs independently of the direct
+        // acquire/release flags: it touches a *separate* state map
+        // (`chain_proxies`) that doesn't overlap with the SymbolId-based
+        // `state.resource` / `receiver_class_group` lattice.  This is
+        // important for callees like `c.mu.Unlock()` where the textual
+        // direct-release matcher (`.Unlock`) fires (sets `direct_release`
+        // even without a SymbolId state change), but the chain receiver
+        // (`c.mu`) is still the semantically meaningful target.
+        if let Some((receiver_text, method_suffix)) = try_chain_decompose(&callee) {
+            let receiver_is_chain = receiver_text.contains('.');
+            if receiver_is_chain {
+                for summary in self.resource_method_summaries {
+                    if !self.proxy_name_matches(&summary.method_name, info, method_suffix) {
+                        continue;
+                    }
+                    match summary.effect {
+                        ResourceEffect::Acquire => {
+                            state.chain_proxies.insert(
+                                receiver_text.to_string(),
+                                ChainProxyState {
+                                    lifecycle: ResourceLifecycle::OPEN,
+                                    class_group: summary.class_group,
+                                    acquire_span: summary.original_span,
+                                },
+                            );
+                        }
+                        ResourceEffect::ReleaseParam(_) | ResourceEffect::ReturnsAcquired => {}
+                        ResourceEffect::Release => {
+                            if let Some(entry) = state.chain_proxies.get_mut(receiver_text) {
+                                if entry.class_group == summary.class_group
+                                    && entry.lifecycle.contains(ResourceLifecycle::OPEN)
+                                {
+                                    entry.lifecycle = ResourceLifecycle::CLOSED;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !direct_acquire && !direct_release {
+                // Single-dot receiver (`<recv>.<method>`): existing
+                // SymbolId-based path.  Gated on direct_acquire/release
+                // because it shares state with the direct paths above ,
+                // running both would double-transition.  Honour the
+                // explicit `info.call.receiver` when it's the same bare
+                // ident, otherwise fall back to the parsed receiver text.
+                let recv_name: &str = match info.call.receiver.as_deref() {
+                    Some(r) if !r.contains('.') && !r.contains('(') => r,
+                    _ => receiver_text,
+                };
+                for summary in self.resource_method_summaries {
+                    if !self.proxy_name_matches(&summary.method_name, info, method_suffix) {
+                        continue;
+                    }
+                    let Some(sym) = self.get_sym(info, recv_name) else {
+                        continue;
+                    };
+                    match summary.effect {
+                        ResourceEffect::Acquire => {
+                            state.resource.set(sym, ResourceLifecycle::OPEN);
+                            state.receiver_class_group.insert(sym, summary.class_group);
+                            state.proxy_acquire_spans.insert(sym, summary.original_span);
+                        }
+                        ResourceEffect::ReleaseParam(_) | ResourceEffect::ReturnsAcquired => {}
+                        ResourceEffect::Release => {
+                            if state.receiver_class_group.get(&sym) == Some(&summary.class_group) {
+                                let current = state.resource.get(sym);
+                                if current.contains(ResourceLifecycle::OPEN) {
+                                    state.resource.set(sym, ResourceLifecycle::CLOSED);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // ── Resource use (pair-specific patterns, then the global fallback)
+        // `&p` hands the callee the variable, not the memory it points to,
+        // so rebinding through it comes before the use check.
+        let rebinds = !direct_acquire && !direct_release;
+
+        #[cfg(not(feature = "dynamic"))]
+        if rebinds {
+            self.forget_out_param_handles(info, state);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        if self.is_use_callee(&callee) {
+            self.emit_use_after_close(node_idx, info, state, &released, events);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        if rebinds {
+            self.forget_rebound_define(info, state);
         }
 
         // ── Auth call ────────────────────────────────────────────────────
@@ -1317,6 +2244,7 @@ impl DefaultTransfer<'_> {
             matches!(edge, Some(EdgeKind::True))
         };
 
+        #[cfg(feature = "dynamic")]
         // Resource null-check: on the branch where a tracked handle is null
         // (or its failure sentinel), the acquire produced nothing, so no
         // close is owed on that path.  Covers the NULL-safe close idiom and
@@ -1349,6 +2277,85 @@ impl DefaultTransfer<'_> {
                 for res in paired {
                     clear_open(state, res);
                 }
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // Resource null-check: on the branch where a tracked handle is null
+        // (or its failure sentinel), the acquire produced nothing, so no
+        // close is owed on that path.  Covers the NULL-safe close idiom and
+        // the check-and-return idiom in every spelling the CFG builder
+        // recognises (`if (f)`, `if (!f)`, `f == NULL`, `NULL != f`,
+        // `f is None`, `$fh === false`, `fd < 0`):
+        //
+        //     FILE *f = fopen(path, "r");
+        //     if (f == NULL) return -1;
+        //     ...
+        //     fclose(f);
+        //
+        // Without this the null edge keeps OPEN, joins with the CLOSED of
+        // the success path at function exit, and reports a may-leak on
+        // correct code.
+        if let Some(nc) = &info.null_check {
+            if edge == Some(nc.null_edge())
+                && let Some(sym) = self.get_sym(info, &nc.var)
+            {
+                clear_open(state, sym);
+                // A null copy means a null handle: `q = p; ... if (p)
+                // free(p);` owes nothing on the edge where `p` is null.  An
+                // offset or sub-object address says nothing about its base.
+                if let Some(alias) = state.sub_aliases.get(&sym).copied()
+                    && alias.same_address
+                {
+                    clear_open(state, alias.root);
+                }
+                // A failed `q = realloc(p, n)` leaves `p`'s block with `p`.
+                if let Some((old, lc)) = state.realloc_origins.remove(&sym)
+                    && state.resource.get(old) == ResourceLifecycle::CLOSED
+                {
+                    state.resource.set(old, lc);
+                }
+            }
+            // A non-null `q = realloc(p, n)` proves the call succeeded: `p`'s
+            // block is released for good.
+            if matches!(self.lang, Lang::C | Lang::Cpp)
+                && edge == Some(nc.non_null_edge())
+                && let Some(sym) = self.get_sym(info, &nc.var)
+            {
+                state.realloc_origins.remove(&sym);
+            }
+            // Go error companion: on the `err != nil` branch the paired
+            // acquire failed and its handle is the zero value.
+            if self.lang == Lang::Go
+                && edge == Some(nc.non_null_edge())
+                && let Some(err_sym) = self.get_sym(info, &nc.var)
+            {
+                let paired: smallvec::SmallVec<[SymbolId; 2]> =
+                    state.err_companions.resources_of(err_sym).collect();
+                for res in paired {
+                    clear_open(state, res);
+                }
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        // `if (out != buf)`: on the edge where both names hold the same
+        // handle, a release through either releases both.
+        if let Some(eq) = info.ptr_equality.as_deref()
+            && edge == Some(eq.equal_edge())
+            && let (Some(a), Some(b)) =
+                (self.get_sym(info, &eq.left), self.get_sym(info, &eq.right))
+            && state.resource.get(a).contains(ResourceLifecycle::OPEN)
+            && state.resource.get(b).contains(ResourceLifecycle::OPEN)
+        {
+            for (key, root) in [(a, b), (b, a)] {
+                state.sub_aliases.insert(
+                    key,
+                    SubAlias {
+                        root,
+                        same_address: true,
+                    },
+                );
             }
         }
 
@@ -1402,6 +2409,7 @@ impl DefaultTransfer<'_> {
         }
     }
 
+    #[cfg(feature = "dynamic")]
     fn apply_assignment(&self, _node_idx: NodeIndex, info: &NodeInfo, state: &mut ProductState) {
         // Ownership transfer: if `defines` reassigns a tracked resource
         // variable from a `uses` variable, transfer the lifecycle.
@@ -1558,6 +2566,203 @@ impl DefaultTransfer<'_> {
             }
         }
     }
+    #[cfg(not(feature = "dynamic"))]
+    /// `written_uses` are the uses as the source spells them, before alias
+    /// names were replaced by the handles they stand for.
+    fn apply_assignment(
+        &self,
+        _node_idx: NodeIndex,
+        info: &NodeInfo,
+        written_uses: &[String],
+        state: &mut ProductState,
+    ) {
+        // Ownership transfer: if `defines` reassigns a tracked resource
+        // variable from a `uses` variable, transfer the lifecycle.
+        //
+        // Skip when the RHS is a function or lambda literal: storing a
+        // closure into a property (`ws.onclose = () => { ... }`,
+        // `obj.handler = function(){...}`) does not move ownership of the
+        // resources the closure body references - those identifiers appear
+        // in `info.taint.uses` only because `def_use` walks the literal's
+        // body, not because the assignment itself reads them.  Without this
+        // gate, the first OPEN-tracked capture inside the closure body gets
+        // marked MOVED and the property's symbol becomes the new OPEN
+        // owner, which then surfaces as a spurious leak on the property.
+        if info.rhs_is_function_literal {
+            return;
+        }
+        if let Some(ref def) = info.taint.defines
+            && let Some(def_sym) = self.get_sym(info, def)
+        {
+            // `close(fd); fd = -1;` / `free(p); p = NULL;`: once a released
+            // handle's variable is overwritten with a constant it no longer
+            // names that handle, so a later guarded release
+            // (`if (fd >= 0) close(fd);`) is not a second close.  An OPEN
+            // handle keeps its state: overwriting it is a leak, not a reset.
+            let lc = state.resource.get(def_sym);
+            if info.taint.uses.is_empty() && !lc.is_empty() && !lc.contains(ResourceLifecycle::OPEN)
+            {
+                state.resource.set(def_sym, ResourceLifecycle::empty());
+                return;
+            }
+            // SAFE-FOR-FIELD-LHS: when the LHS is a member expression
+            // (struct field / object property), do NOT track the field as
+            // a separate resource - the parent struct/object owns the
+            // field's lifecycle and the local function body cannot
+            // observe whether/when the parent's destructor (or paired
+            // Stop()/dispose() method on the parent) releases the
+            // underlying storage.  Still mark the RHS as MOVED so the
+            // local-leak analysis treats the assignment as ownership
+            // transfer to the parent, not as a continuing local handle.
+            //
+            // Two real-repo shapes this closes (curl, openssl, postgres):
+            //
+            //   (i) Sub-buffer alias inside a returned struct:
+            //       e = curlx_calloc(...);
+            //       e->name = (char *)e + sizeof(*e);  // sub-buffer alias
+            //       return e;
+            //   Without this gate, e's OPEN transferred to e->name, e went
+            //   MOVED, and e->name surfaced as "never closed".
+            //
+            //   (ii) Local-into-field ownership transfer:
+            //       ptr = malloc(...);
+            //       mem->buf = ptr;        // ownership now lives in *mem
+            //   Without this gate, ptr was MOVED to mem->buf, but mem->buf
+            //   then leaked at exit because *mem's lifecycle is owned by
+            //   the caller.  With this gate, ptr is MOVED (transfer
+            //   acknowledged) and mem->buf is not separately tracked.
+            //
+            // Multi-language: applies to all languages.  This is distinct
+            // from the `apply_call` field-LHS gate (Go-only because the
+            // documented TS/JS class-field acquire
+            // `this.fd = fs.openSync(...)` IS the expected leak pattern
+            // in tests/fixtures/.../typescript/state/resource_class.ts -
+            // that path remains untouched here because RHS-is-a-call
+            // routes through `apply_call`, not `apply_assignment`).
+            // A read-modify-write (`p += n`, `p++`) lists its own target as
+            // a use: the handle stays where it is, it does not move to itself.
+            // The same holds for an `escaping_store`: `*out = buf`,
+            // `g_cache = buf`, `this.in = s` written as `in = s` in Java,
+            // `handles[i] = f`.
+            let not_rmw_self = |u: &&String| !(info.rmw_assign && *u == def);
+            if def.contains('.') || def.contains("->") || info.escaping_store {
+                for used in info.taint.uses.iter().filter(not_rmw_self) {
+                    if let Some(use_sym) = self.get_sym(info, used) {
+                        let lc = state.resource.get(use_sym);
+                        if lc.contains(ResourceLifecycle::OPEN) {
+                            state.resource.set(use_sym, ResourceLifecycle::MOVED);
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            // The address of a sub-object (`c = &ac->c`), an aggregate
+            // initializer or arithmetic on a handle is not the handle: it
+            // stays with its own name.  A projection (`cur = cur->next`) is
+            // another object; rebinding the walker to it drops the name's
+            // claim on the handle it held.
+            match info.rhs_shape {
+                RhsShape::SubObject | RhsShape::CastView => {
+                    // `s = sh + n`, `b = &it->base`: `s` points into the
+                    // handle's storage.  The handle keeps its state, `s`
+                    // is remembered as a way to release or hand it on.
+                    for used in info.taint.uses.iter().filter(not_rmw_self) {
+                        if let Some(use_sym) = self.get_sym(info, used)
+                            && use_sym != def_sym
+                            && state
+                                .resource
+                                .get(use_sym)
+                                .contains(ResourceLifecycle::OPEN)
+                        {
+                            state.sub_aliases.insert(
+                                def_sym,
+                                SubAlias {
+                                    root: use_sym,
+                                    same_address: false,
+                                },
+                            );
+                            break;
+                        }
+                    }
+                    return;
+                }
+                RhsShape::Aggregate => {
+                    // The handle is stored in the aggregate; whoever holds
+                    // the aggregate owns it now.
+                    for used in info.taint.uses.iter().filter(not_rmw_self) {
+                        if let Some(use_sym) = self.get_sym(info, used)
+                            && state
+                                .resource
+                                .get(use_sym)
+                                .contains(ResourceLifecycle::OPEN)
+                        {
+                            state.resource.set(use_sym, ResourceLifecycle::MOVED);
+                        }
+                    }
+                    return;
+                }
+                RhsShape::Projection => {
+                    if info.taint.uses.iter().any(|u| u == def)
+                        && state
+                            .resource
+                            .get(def_sym)
+                            .contains(ResourceLifecycle::OPEN)
+                    {
+                        state.resource.set(def_sym, ResourceLifecycle::MOVED);
+                    }
+                    return;
+                }
+                RhsShape::Whole => {}
+            }
+            // Reading a field of a handle (`desc = cursor.description`,
+            // `n = node->next`) yields a different value; the handle itself
+            // stays put.  Only a plain alias (`g = f`) moves it.
+            if info.member_field.is_some() {
+                return;
+            }
+            // If the RHS is a tracked resource, transfer its state
+            for used in info.taint.uses.iter().filter(not_rmw_self) {
+                if let Some(use_sym) = self.get_sym(info, used) {
+                    let lc = state.resource.get(use_sym);
+                    if lc.contains(ResourceLifecycle::OPEN) {
+                        state.resource.set(def_sym, lc);
+                        state.resource.set(use_sym, ResourceLifecycle::MOVED);
+                        if let Some(span) = state.acquire_spans.get(&use_sym).copied() {
+                            state.acquire_spans.insert(def_sym, span);
+                        }
+                        // In C and C++ the old name still holds the same
+                        // address after `q = p`: `for (q = p; *q; q++)`
+                        // walks the buffer and `free(p)` releases it.  `p`
+                        // stays a way to release, return or store the
+                        // handle `q` now carries, until `p` is rebound.
+                        // Only when `p` is written here: a name reached
+                        // through an offset or value alias is not a copy.
+                        if matches!(self.lang, Lang::C | Lang::Cpp)
+                            && use_sym != def_sym
+                            && written_uses.iter().any(|w| w == used)
+                        {
+                            state.sub_aliases.insert(
+                                use_sym,
+                                SubAlias {
+                                    root: def_sym,
+                                    same_address: true,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `sym` is the old block of a `q = realloc(sym, n)` whose result has not yet
+/// been tested non-null.
+fn realloc_pending(state: &ProductState, sym: SymbolId) -> bool {
+    state.realloc_origins.values().any(|(old, _)| *old == sym)
 }
 
 /// Public wrapper for `callee_matches` used by `build_resource_method_summaries`.
@@ -1728,6 +2933,36 @@ pub(crate) fn condition_contains_auth_token(cond: &str, matcher: &str) -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A C / C++ member path with spaces removed and `->` spelled `.`, so
+/// `c->buf`, `c -> buf` and `c.buf` compare equal.
+fn normalize_member_path(text: &str) -> String {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.replace("->", ".")
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Drop what `member_released` says about storage a node assigns: the owner
+/// `def_sym` as a whole, or each listed member path `def` names or contains
+/// (a store into `c->buf` replaces the freed `c->buf` and its sub-paths).
+fn forget_stored_members(def_sym: Option<SymbolId>, def: &str, state: &mut ProductState) {
+    if let Some(sym) = def_sym {
+        state.member_released.remove(&sym);
+    }
+    let stored = normalize_member_path(def);
+    if !stored.contains('.') {
+        return;
+    }
+    for freed in state.member_released.values_mut() {
+        freed.retain(|p| {
+            let covered = p
+                .strip_prefix(stored.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
+            !covered
+        });
     }
 }
 
@@ -3853,5 +5088,183 @@ mod tests {
 
         let (state, _) = transfer.apply(NodeIndex::new(0), &info, None, ProductState::initial());
         assert!(state.resource.get(sym_f).contains(ResourceLifecycle::OPEN));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    fn c_transfer(interner: &SymbolInterner) -> DefaultTransfer<'_> {
+        DefaultTransfer {
+            lang: Lang::C,
+            resource_pairs: rules::resource_pairs(Lang::C),
+            interner,
+            resource_method_summaries: &[],
+            ptr_proxy_hints: None,
+            nonescaping_field_containers: None,
+            closeable_wrappers: None,
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    fn c_call(callee: &str, defines: Option<&str>, args: &[&[&str]]) -> NodeInfo {
+        let arg_uses: Vec<Vec<String>> = args
+            .iter()
+            .map(|a| a.iter().map(|s| s.to_string()).collect())
+            .collect();
+        let mut uses: Vec<String> = Vec::new();
+        for a in &arg_uses {
+            for u in a {
+                if !uses.contains(u) {
+                    uses.push(u.clone());
+                }
+            }
+        }
+        NodeInfo {
+            kind: StmtKind::Call,
+            taint: TaintMeta {
+                defines: defines.map(Into::into),
+                uses,
+                ..Default::default()
+            },
+            call: CallMeta {
+                callee: Some(callee.into()),
+                arg_uses,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// An acquire that raises binds nothing on its exception edge.
+    #[test]
+    fn raising_acquire_binds_nothing_on_exception_edge() {
+        let mut interner = SymbolInterner::new();
+        let sym_f = interner.intern("f");
+        let transfer = c_transfer(&interner);
+        let info = c_call("fopen", Some("f"), &[&["path"]]);
+        let (normal, _) = transfer.apply(
+            NodeIndex::new(1),
+            &info,
+            Some(EdgeKind::Seq),
+            ProductState::initial(),
+        );
+        assert_eq!(normal.resource.get(sym_f), ResourceLifecycle::OPEN);
+        let (raised, _) = transfer.apply(
+            NodeIndex::new(1),
+            &info,
+            Some(EdgeKind::Exception),
+            ProductState::initial(),
+        );
+        assert!(raised.resource.get(sym_f).is_empty());
+        assert!(!raised.acquire_spans.contains_key(&sym_f));
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// `free(c->buf)` frees the member: `c` reads as torn down, and freeing
+    /// it afterwards is its first release.  After `free(c)`, the member free
+    /// reads through the freed pointer.
+    #[test]
+    fn member_free_does_not_release_the_owner() {
+        let mut interner = SymbolInterner::new();
+        let sym_c = interner.intern("c");
+        let transfer = c_transfer(&interner);
+        let mut member = c_call("free", None, &[&["c->buf", "c", "buf"]]);
+        member.call.arg_projection_mask = 0b1;
+        let owner = c_call("free", None, &[&["c"]]);
+
+        let mut state = ProductState::initial();
+        state.resource.set(sym_c, ResourceLifecycle::OPEN);
+        let (state, ev1) = transfer.apply(NodeIndex::new(1), &member, None, state);
+        assert!(ev1.is_empty());
+        assert!(
+            state
+                .member_released
+                .get(&sym_c)
+                .is_some_and(|m| m.contains("c.buf"))
+        );
+        let (state, ev2) = transfer.apply(NodeIndex::new(2), &owner, None, state);
+        assert!(ev2.is_empty());
+        assert_eq!(state.resource.get(sym_c), ResourceLifecycle::CLOSED);
+        assert!(state.member_released.is_empty());
+        let (_, ev3) = transfer.apply(NodeIndex::new(3), &member, None, state);
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev3[0].kind, TransferEventKind::UseAfterClose);
+        assert_eq!(ev3[0].var, sym_c);
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// Freeing the same member twice through a live owner reads freed
+    /// memory; another member, or the member after a store into it, does
+    /// not.
+    #[test]
+    fn member_freed_twice_is_a_double_close() {
+        let mut interner = SymbolInterner::new();
+        let sym_c = interner.intern("c");
+        let transfer = c_transfer(&interner);
+        let member = |path: &str, field: &str| {
+            let mut m = c_call("free", None, &[&[path, "c", field]]);
+            m.call.arg_projection_mask = 0b1;
+            m
+        };
+        let mut state = ProductState::initial();
+        state.resource.set(sym_c, ResourceLifecycle::OPEN);
+        let (state, ev) = transfer.apply(NodeIndex::new(1), &member("c->buf", "buf"), None, state);
+        assert!(ev.is_empty());
+        let (state, ev) =
+            transfer.apply(NodeIndex::new(2), &member("c->name", "name"), None, state);
+        assert!(ev.is_empty());
+        let (_, ev) = transfer.apply(
+            NodeIndex::new(3),
+            &member("c -> buf", "buf"),
+            None,
+            state.clone(),
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, TransferEventKind::DoubleClose);
+        assert_eq!(ev[0].var, sym_c);
+
+        // A store into the member replaces what was freed.
+        let mut store = c_call("strdup", Some("c->buf"), &[&["s"]]);
+        store.kind = StmtKind::Call;
+        let (state, _) = transfer.apply(NodeIndex::new(5), &store, None, state);
+        let (_, ev) = transfer.apply(NodeIndex::new(6), &member("c->buf", "buf"), None, state);
+        assert!(ev.is_empty());
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// A freed name rebound by a call result or through `&p` holds a new
+    /// value; an open handle keeps its state.
+    #[test]
+    fn rebinding_a_released_name_forgets_the_release() {
+        let mut interner = SymbolInterner::new();
+        let sym_p = interner.intern("p");
+        let transfer = c_transfer(&interner);
+
+        let mut state = ProductState::initial();
+        state.resource.set(sym_p, ResourceLifecycle::CLOSED);
+        let (state, _) = transfer.apply(
+            NodeIndex::new(1),
+            &c_call("make", Some("p"), &[]),
+            None,
+            state,
+        );
+        assert!(state.resource.get(sym_p).is_empty());
+
+        let mut state = state;
+        state.resource.set(sym_p, ResourceLifecycle::CLOSED);
+        let mut out = c_call("posix_memalign", None, &[&["p"], &[], &["n"]]);
+        out.call.out_param_names = vec!["p".into()];
+        let (state, events) = transfer.apply(NodeIndex::new(2), &out, None, state);
+        assert!(events.is_empty());
+        assert!(state.resource.get(sym_p).is_empty());
+
+        let mut state = state;
+        state.resource.set(sym_p, ResourceLifecycle::OPEN);
+        let (state, _) = transfer.apply(
+            NodeIndex::new(3),
+            &c_call("make", Some("p"), &[]),
+            None,
+            state,
+        );
+        assert_eq!(state.resource.get(sym_p), ResourceLifecycle::OPEN);
     }
 }

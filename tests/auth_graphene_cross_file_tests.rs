@@ -23,7 +23,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("auth_analysis_graphene_cross_file")

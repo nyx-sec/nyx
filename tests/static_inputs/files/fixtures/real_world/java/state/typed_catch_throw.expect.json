@@ -1,0 +1,60 @@
+{
+  "description": "A throw that no catch clause is known to receive leaves the method with the handle open; a catch-all clause receives it",
+  "tags": [
+    "state",
+    "resource-leak",
+    "exception-path",
+    "catch"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        6,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "loadTyped: catch (IOException) may not receive the IllegalArgumentException"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        22,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "loadCatchAll: catch (Exception) receives the throw and closes the stream",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        22,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "loadCatchAll: catch (Exception) receives the throw and closes the stream",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        38,
+        51
+      ],
+      "evidence_contains": [],
+      "notes": "loadError: an AssertionError is no Exception, so catch (Exception) does not receive it"
+    }
+  ]
+}

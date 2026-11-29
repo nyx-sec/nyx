@@ -23,6 +23,7 @@ use std::collections::HashSet;
 
 pub struct UnguardedSink;
 
+#[cfg(feature = "dynamic")]
 /// True when this CFG node introduces untrusted data into the structural
 /// analysis.
 ///
@@ -41,6 +42,25 @@ fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
         .labels
         .iter()
         .any(|l| matches!(l, DataLabel::Source(_)))
+        && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
+}
+#[cfg(not(feature = "dynamic"))]
+/// True when this CFG node introduces untrusted data into the structural
+/// analysis.
+///
+/// A source label an attacker can steer ([`DataLabel::is_attacker_source`],
+/// so not an environment read) is the base signal, minus the hardcoded
+/// network-fetch exemption the SSA taint engine already applies
+/// (`file_get_contents("https://api.example.com/health")`): a network-fetch
+/// primitive is a source only because it reaches out over the network, so
+/// when its endpoint is pinned by a literal URL the response is
+/// developer-chosen and the result is as constant as the URL that produced
+/// it.  Without the mirror the taint engine stays silent on such a flow
+/// while the structural rule still treats the fetch result as a source,
+/// which both defeats the constant-argument suppressions below and promotes
+/// the finding to High via `sink_arg_is_source_derived`.
+fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
+    info.taint.labels.iter().any(DataLabel::is_attacker_source)
         && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
 }
 
@@ -185,7 +205,16 @@ fn ssa_all_sink_operands_const_or_param(ctx: &AnalysisContext, sink: NodeIndex) 
         return false;
     };
 
+    #[cfg(feature = "dynamic")]
     if !func_body_has_named_const_assign(facts) {
+        return false;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let gate = named_const_assigns(facts);
+
+    #[cfg(not(feature = "dynamic"))]
+    if gate == NamedConstAssigns::None {
         return false;
     }
 
@@ -194,7 +223,26 @@ fn ssa_all_sink_operands_const_or_param(ctx: &AnalysisContext, sink: NodeIndex) 
         .iter()
         .all(|group| group.iter().all(|v| operand_safe(*v)));
     let receiver_ok = receiver.is_none_or(operand_safe);
-    args_ok && receiver_ok
+    #[cfg(feature = "dynamic")]
+    {
+        args_ok && receiver_ok
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    if !(args_ok && receiver_ok) {
+        return false;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    match gate {
+        NamedConstAssigns::Plain => true,
+        // The reader walk covers the body, so it runs only once the
+        // sink's own operands qualify.
+        NamedConstAssigns::NullsOnly(nulls) => {
+            nulls_read_outside_finally_copies(facts, ctx.cfg, nulls)
+        }
+        NamedConstAssigns::None => false,
+    }
 }
 
 /// Suppress a `cfg-unguarded-sink` finding when the sink restricts its
@@ -549,6 +597,7 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
     })
 }
 
+#[cfg(feature = "dynamic")]
 /// Return true if the SSA body contains a *named* variable whose definition
 /// is a constant, the SSA signature of an explicit `name = "literal"`
 /// reassignment.  Used as the gate for the broader operand-Param suppression:
@@ -584,6 +633,160 @@ fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
         }
     }
     false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Find the *named* variables of the SSA body whose definition is a
+/// constant, the SSA signature of an explicit `name = "literal"`
+/// reassignment.  Used as the gate for the broader operand-Param suppression:
+/// the suppression's purpose is the reassign-to-constant idiom, which by
+/// definition has at least one named const assignment.  In a thin wrapper
+/// (`fn wrap(p) { sink(p) }` or `popen(buf, "r")` where `buf` is filled by
+/// `sprintf`), no such named const assignment exists and the suppression's
+/// rationale doesn't apply, so the bare-Param structural finding fires.
+///
+/// A null constant that only the exception copy of a `finally` clause reads
+/// (`Connection c = null; try { c = ds.getConnection(); ... } finally {
+/// if (c != null) c.close(); }`, where the copy runs when the acquire
+/// raises) does not count: the copy keeps a dead initialiser live, and that
+/// is no reassignment of a sink operand.
+fn named_const_assigns(facts: &BodyConstFacts) -> NamedConstAssigns {
+    let mut nulls: Vec<SsaValue> = Vec::new();
+    for block in &facts.ssa.blocks {
+        for inst in &block.body {
+            if inst.var_name.is_none() {
+                continue;
+            }
+            let rhs_const = match &inst.op {
+                SsaOp::Const(_) => true,
+                SsaOp::Assign(vals) => vals.iter().all(|v| {
+                    matches!(
+                        facts.const_values.get(v),
+                        Some(
+                            ConstLattice::Str(_)
+                                | ConstLattice::Int(_)
+                                | ConstLattice::Bool(_)
+                                | ConstLattice::Null
+                        )
+                    )
+                }),
+                _ => false,
+            };
+            if !rhs_const {
+                continue;
+            }
+            if facts.const_values.get(&inst.value) == Some(&ConstLattice::Null) {
+                nulls.push(inst.value);
+                continue;
+            }
+            return NamedConstAssigns::Plain;
+        }
+    }
+    if nulls.is_empty() {
+        NamedConstAssigns::None
+    } else {
+        NamedConstAssigns::NullsOnly(nulls)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What [`named_const_assigns`] found in a body.
+#[derive(PartialEq, Eq, Debug)]
+enum NamedConstAssigns {
+    /// No named constant definition.
+    None,
+    /// A named non-null constant definition.
+    Plain,
+    /// Only named null constants (the values listed).
+    NullsOnly(Vec<SsaValue>),
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether one of the named null constants `nulls` has a reader outside the
+/// exception copies of `finally` clauses, so it counts as a named constant
+/// assignment (see [`named_const_assigns`]).
+fn nulls_read_outside_finally_copies(
+    facts: &BodyConstFacts,
+    cfg: &crate::cfg::Cfg,
+    nulls: Vec<SsaValue>,
+) -> bool {
+    let copy_nodes = finally_exception_copy_nodes(cfg);
+    nulls
+        .into_iter()
+        .any(|v| !read_only_inside(facts, v, &copy_nodes))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Nodes of the exception copies of `finally` clauses: everything reached
+/// from a copy's entry (`finally_exc_entry`) without taking an exception
+/// edge.  The copy ends in a throw, so it does not run into normal flow.
+fn finally_exception_copy_nodes(cfg: &crate::cfg::Cfg) -> HashSet<NodeIndex> {
+    use petgraph::visit::EdgeRef;
+
+    let mut seen: HashSet<NodeIndex> = HashSet::new();
+    let mut stack: Vec<NodeIndex> = cfg
+        .node_indices()
+        .filter(|&n| cfg[n].finally_exc_entry)
+        .collect();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        stack.extend(
+            cfg.edges(n)
+                .filter(|e| *e.weight() != crate::cfg::EdgeKind::Exception)
+                .map(|e| e.target()),
+        );
+    }
+    seen
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `value` has a reader, following phis and plain copies, and every
+/// other reader is a node of `nodes`.  A reader without a node of its own
+/// (a return or switch terminator) is outside.
+fn read_only_inside(facts: &BodyConstFacts, value: SsaValue, nodes: &HashSet<NodeIndex>) -> bool {
+    if nodes.is_empty() {
+        return false;
+    }
+    let mut reached: HashSet<SsaValue> = HashSet::new();
+    let mut frontier = vec![value];
+    let mut readers = 0usize;
+    while let Some(v) = frontier.pop() {
+        if !reached.insert(v) {
+            continue;
+        }
+        for block in &facts.ssa.blocks {
+            for phi in &block.phis {
+                if phi.uses_iter().contains(&v) {
+                    frontier.push(phi.value);
+                }
+            }
+            for inst in &block.body {
+                if !inst.uses_iter().contains(&v) {
+                    continue;
+                }
+                // A copy (the merge the lowering places at a handler entry)
+                // reads nothing itself; its own readers decide.
+                if matches!(inst.op, SsaOp::Assign(_)) {
+                    frontier.push(inst.value);
+                    continue;
+                }
+                readers += 1;
+                if !nodes.contains(&inst.cfg_node) {
+                    return false;
+                }
+            }
+            if crate::ssa::dce::terminator_used_values(&block.terminator).contains(&v) {
+                readers += 1;
+                match &block.terminator {
+                    crate::ssa::ir::Terminator::Branch { cond, .. } if nodes.contains(cond) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    readers > 0
 }
 
 /// Variant of [`ssa_operand_constant`] that also accepts non-Source Params.
@@ -4033,6 +4236,7 @@ fn local_is_param_derived<'a>(
             all_def_clear = false;
             break;
         }
+        #[cfg(feature = "dynamic")]
         if info
             .taint
             .labels
@@ -4042,6 +4246,13 @@ fn local_is_param_derived<'a>(
             all_def_clear = false;
             break;
         }
+
+        #[cfg(not(feature = "dynamic"))]
+        if info.taint.labels.iter().any(DataLabel::is_attacker_source) {
+            all_def_clear = false;
+            break;
+        }
+
         // Compute the defining node's own callee fragments so method-name
         // segments (e.g. `createStatement` in `statement =
         // connection.createStatement();`) are recognised as pseudo-uses
@@ -4680,6 +4891,7 @@ impl CfgAnalysis for UnguardedSink {
             let param_only = sink_arg_is_parameter_only(ctx, *sink);
             let in_entrypoint = sink_in_entrypoint(ctx, *sink);
 
+            #[cfg(feature = "dynamic")]
             let (severity, confidence) = if has_taint || source_derived {
                 (Severity::High, Confidence::High)
             } else if param_only && !in_entrypoint {
@@ -4738,6 +4950,80 @@ impl CfgAnalysis for UnguardedSink {
                 (Severity::Medium, Confidence::Medium)
             };
 
+            #[cfg(not(feature = "dynamic"))]
+            let (severity, confidence, quality) = if has_taint || source_derived {
+                (Severity::High, Confidence::High, false)
+            } else if param_only && !in_entrypoint {
+                // Wrapper function with param-only args, zero signal. Suppress.
+                continue;
+            } else if !ctx.taint_active {
+                // AST-only / cfg-only mode, preserve as LOW (unchanged)
+                (Severity::Low, Confidence::Low, false)
+            } else {
+                // taint_active=true but found nothing.
+                // Keep high-risk sinks (SHELL_ESCAPE, CODE_EXEC, SQL_QUERY, DESERIALIZE)
+                // as structural backup. Suppress low-risk sinks (FILE_IO, SSRF, etc.).
+                let high_risk =
+                    Cap::SHELL_ESCAPE | Cap::CODE_EXEC | Cap::SQL_QUERY | Cap::DESERIALIZE;
+                if (sink_caps & high_risk).is_empty() {
+                    continue; // FILE_IO, SSRF, FMT_STRING etc. without taint → noise
+                }
+                // If the function containing the sink has no Source-labeled
+                // nodes AND no parameters (through which taint could flow
+                // from callers), taint ran and found nothing because there
+                // is nothing to find.  Suppress, the structural finding
+                // is noise.
+                let sink_func = sink_info.ast.enclosing_func.as_deref();
+                let has_sources = ctx.cfg.node_indices().any(|n| {
+                    let info = &ctx.cfg[n];
+                    info.ast.enclosing_func.as_deref() == sink_func
+                        && info.taint.labels.iter().any(DataLabel::is_attacker_source)
+                });
+                let has_params = ctx.scope_param_names().next().is_some();
+                if !has_sources && !has_params {
+                    continue; // No sources or params in scope → noise
+                }
+                // Rails migration: one-off DDL run by a developer, its block
+                // parameters come from rows the migration just selected.
+                if !has_sources
+                    && ctx.lang == Lang::Ruby
+                    && source_declares_rails_migration(ctx.source_bytes)
+                {
+                    continue;
+                }
+                // Ruby block / lambda body: a closure that merely has
+                // parameters in scope is not a signal.  The sink must read
+                // one of them, directly or through locals
+                // (`lambda { order(configuration[:order]) }` reads none).
+                if !has_sources
+                    && ctx.lang == Lang::Ruby
+                    && sink_in_closure(ctx, *sink)
+                    && !sink_operands_reach_param(ctx, *sink)
+                {
+                    continue;
+                }
+                // No Source node in the function, not an entry point, not a
+                // closure, and the sink reads the function's parameters: the
+                // finding rests on what callers pass.  It is reported as
+                // Quality when nothing shows attacker input reaching it: no
+                // caller chain, in the file or across files up to a bounded
+                // depth, holds a function that reads input or is an entry
+                // point, and the sink call itself neither splices a value
+                // into command or query text nor deserialises data the
+                // function read from a file or the network (see
+                // `param_basis`).
+                let quality = !has_sources
+                    && !in_entrypoint
+                    && !sink_in_closure(ctx, *sink)
+                    && sink_operands_reach_param(ctx, *sink)
+                    && !super::param_basis::caller_passes_input(ctx)
+                    && !super::param_basis::caller_chain_has_input(ctx)
+                    && !super::param_basis::payload_splices_value(ctx, *sink, sink_caps)
+                    && !super::param_basis::payload_reads_external_data(ctx, *sink, sink_caps);
+                (Severity::Medium, Confidence::Medium, quality)
+            };
+
+            #[cfg(feature = "dynamic")]
             findings.push(CfgFinding {
                 rule_id: "cfg-unguarded-sink".to_string(),
                 severity,
@@ -4746,6 +5032,18 @@ impl CfgAnalysis for UnguardedSink {
                 message: format!("Sink `{callee_desc}` has no dominating guard or sanitizer"),
                 evidence: vec![*sink],
                 score: None,
+            });
+
+            #[cfg(not(feature = "dynamic"))]
+            findings.push(CfgFinding {
+                rule_id: "cfg-unguarded-sink".to_string(),
+                severity,
+                confidence,
+                span: sink_info.ast.span,
+                message: format!("Sink `{callee_desc}` has no dominating guard or sanitizer"),
+                evidence: vec![*sink],
+                score: None,
+                quality,
             });
         }
 

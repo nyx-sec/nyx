@@ -71,8 +71,36 @@ fn build_use_counts(body: &SsaBody) -> HashMap<SsaValue, usize> {
     counts
 }
 
+#[cfg(feature = "dynamic")]
 /// Get all SSA values used by a block terminator.
 fn terminator_used_values(term: &Terminator) -> Vec<SsaValue> {
+    use crate::constraint::lower::{ConditionExpr, Operand};
+    match term {
+        Terminator::Return(Some(rv)) => vec![*rv],
+        Terminator::Return(None) => Vec::new(),
+        Terminator::Branch { condition, .. } => match condition.as_deref() {
+            Some(ConditionExpr::BoolTest { var, .. }) => vec![*var],
+            Some(ConditionExpr::NullCheck { var, .. }) => vec![*var],
+            Some(ConditionExpr::TypeCheck { var, .. }) => vec![*var],
+            Some(ConditionExpr::Comparison { lhs, rhs, .. }) => {
+                let mut out = Vec::new();
+                if let Operand::Value(v) = lhs {
+                    out.push(*v);
+                }
+                if let Operand::Value(v) = rhs {
+                    out.push(*v);
+                }
+                out
+            }
+            Some(ConditionExpr::Unknown) | None => Vec::new(),
+        },
+        Terminator::Switch { scrutinee, .. } => vec![*scrutinee],
+        Terminator::Goto(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+#[cfg(not(feature = "dynamic"))]
+/// Get all SSA values used by a block terminator.
+pub(crate) fn terminator_used_values(term: &Terminator) -> Vec<SsaValue> {
     use crate::constraint::lower::{ConditionExpr, Operand};
     match term {
         Terminator::Return(Some(rv)) => vec![*rv],

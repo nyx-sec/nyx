@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const RULE_PREFIX: &str = "taint-header-injection";
 
 fn fixture_dir(lang: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("header_injection")
@@ -231,7 +231,7 @@ fn rust_strip_crlf_sanitizes() {
 /// per cap.  The fixture lives under `open_redirect/php/`.
 #[test]
 fn php_header_location_cofires_header_injection_and_open_redirect() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dir = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("open_redirect")

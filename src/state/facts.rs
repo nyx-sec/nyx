@@ -84,7 +84,7 @@ pub fn extract_findings(
     closure_released_var_names: Option<&std::collections::HashSet<String>>,
 ) -> Vec<StateFinding> {
     let mut findings = Vec::new();
-
+    #[cfg(feature = "dynamic")]
     // ── 1. Use-after-close from transfer events ──────────────────────────
     for event in &result.events {
         let info = &cfg[event.node];
@@ -113,6 +113,49 @@ pub fn extract_findings(
                     from_state: "closed",
                     to_state: "closed",
                 });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut overwritten: Vec<((usize, usize), String)> = Vec::new();
+
+    #[cfg(not(feature = "dynamic"))]
+    // ── 1. Use-after-close from transfer events ──────────────────────────
+    for event in &result.events {
+        let info = &cfg[event.node];
+        let var_name = interner.resolve(event.var);
+        match event.kind {
+            TransferEventKind::UseAfterClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-use-after-close".into(),
+                    severity: Severity::High,
+                    span: info.ast.span,
+                    message: format!("variable `{var_name}` used after close"),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "closed",
+                    to_state: "used",
+                });
+            }
+            TransferEventKind::DoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!("variable `{var_name}` closed twice"),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "closed",
+                    to_state: "closed",
+                });
+            }
+            TransferEventKind::OverwrittenOpen { acquired_at } => {
+                // Placed after the exit-time scan, which may already report
+                // this handle.
+                if !overwritten.iter().any(|(s, _)| *s == acquired_at) {
+                    overwritten.push((acquired_at, var_name.to_string()));
+                }
             }
         }
     }
@@ -387,6 +430,7 @@ pub fn extract_findings(
                     if !pred_has_open {
                         continue;
                     }
+                    #[cfg(feature = "dynamic")]
                     // Only Return nodes can transfer resource ownership to the
                     // caller.  Non-Return predecessors (exception edges, implicit
                     // fallthrough) with OPEN resources represent genuine leaks.
@@ -398,6 +442,21 @@ pub fn extract_findings(
                         let id = interner.get_scoped(scope, u);
                         id == Some(sym) || id.and_then(|i| ps.sub_aliases.get(&i)) == Some(&sym)
                     });
+
+                    #[cfg(not(feature = "dynamic"))]
+                    // Only Return nodes can transfer resource ownership to the
+                    // caller.  Non-Return predecessors (exception edges, implicit
+                    // fallthrough) with OPEN resources represent genuine leaks.
+                    // The handle must be in an escape position of the returned
+                    // expression (`return f`, `return f, nil`,
+                    // `return &W{f: f}`); `return f.read()` merely mentions it.
+                    // C / C++ keep the mention rule, see `return_hands_off`.
+                    let returns_var = super::transfer::return_hands_off(lang, &cfg[pred], |u| {
+                        let id = interner.get_scoped(scope, u);
+                        id == Some(sym)
+                            || id.and_then(|i| ps.sub_aliases.get(&i)).map(|a| a.root) == Some(sym)
+                    });
+
                     if returns_var {
                         returned_open += 1;
                     } else {
@@ -581,6 +640,35 @@ pub fn extract_findings(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // ── Handles dropped by rebinding their variable while open ──────────
+    for (acquired_at, var_name) in overwritten {
+        let already_reported = findings.iter().any(|f| {
+            f.span == acquired_at
+                && matches!(
+                    f.rule_id.as_str(),
+                    "state-resource-leak" | "state-resource-leak-possible"
+                )
+        });
+        let owned_elsewhere = cfg
+            .node_references()
+            .find(|(_, n)| n.kind == StmtKind::Call && n.ast.span == acquired_at)
+            .is_some_and(|(acq, _)| rebound_handle_is_owned_elsewhere(cfg, acq, lang, interner));
+        if already_reported || owned_elsewhere {
+            continue;
+        }
+        findings.push(StateFinding {
+            rule_id: "state-resource-leak-possible".into(),
+            severity: Severity::Low,
+            span: acquired_at,
+            message: format!("resource `{var_name}` may not be closed on all paths"),
+            machine: "resource",
+            subject: Some(var_name),
+            from_state: "open",
+            to_state: "possibly_leaked",
+        });
+    }
+
     // Dedup
     findings.sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.rule_id.cmp(&b.rule_id)));
     findings.dedup_by(|a, b| a.span == b.span && a.rule_id == b.rule_id);
@@ -613,6 +701,45 @@ fn is_jdbc_resultset_acquire(callee: Option<&str>) -> bool {
         || callee.ends_with(".executequery")
         || callee == "getresultset"
         || callee.ends_with(".getresultset")
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the handle acquired at `acq` is released by something other than
+/// its own variable, so dropping that variable's reference does not leak
+/// it: a managed scope, a JDBC `ResultSet` (its statement owns it, and
+/// re-executing the statement closes it), a borrowed connection, an
+/// accessor result (`util.getConnection()`, which may hand out a handle
+/// its owner keeps), or a statement of a connection this body acquired.  The same acquire-site
+/// rules the exit-time leak scan applies.
+fn rebound_handle_is_owned_elsewhere(
+    cfg: &Cfg,
+    acq: petgraph::graph::NodeIndex,
+    lang: Lang,
+    interner: &SymbolInterner,
+) -> bool {
+    let info = &cfg[acq];
+    if info.managed_resource
+        || info.borrowed_resource
+        || is_jdbc_resultset_acquire(info.call.callee.as_deref())
+        || crate::cfg_analysis::rules::is_accessor_acquire(info.call.callee.as_deref())
+    {
+        return true;
+    }
+    let Some(owner) =
+        crate::cfg_analysis::rules::derived_resource_owner(lang, info.call.callee.as_deref())
+    else {
+        return false;
+    };
+    let scope = info.ast.enclosing_func.as_deref();
+    interner
+        .get_scoped(scope, owner)
+        .and_then(|owner_sym| find_acquire_node(cfg, owner_sym, interner, scope))
+        .is_some_and(|owner_acq| {
+            crate::cfg_analysis::rules::is_owning_connection_acquire(
+                lang,
+                cfg[owner_acq].call.callee.as_deref(),
+            )
+        })
 }
 
 fn find_acquire_node(

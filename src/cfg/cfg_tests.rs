@@ -1231,6 +1231,7 @@ fn condition_node_preserves_fields() {
 
 #[test]
 fn clone_preserves_all_sub_structs() {
+    #[cfg(feature = "dynamic")]
     let original = NodeInfo {
         kind: StmtKind::Call,
         call: CallMeta {
@@ -1307,6 +1308,91 @@ fn clone_preserves_all_sub_structs() {
         catch_param: true,
         ..Default::default()
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let original = NodeInfo {
+        kind: StmtKind::Call,
+        call: CallMeta {
+            callee: Some("foo".into()),
+            callee_text: Some("obj.foo".into()),
+            outer_callee: Some("bar".into()),
+            callee_span: Some((7, 17)),
+            call_ordinal: 5,
+            arg_uses: vec![vec!["a".into()]],
+            receiver: Some("obj".into()),
+            sink_payload_args: Some(vec![1, 2]),
+            sink_reaching_uses: Some(vec!["a".into()]),
+            kwargs: vec![("shell".into(), vec!["True".into()])],
+            arg_string_literals: vec![Some("lit".into())],
+            arg_string_prefixes: vec![None],
+            arg_const_names: vec![None, Some("PHP_URL_HOST".into())],
+            arg_bare_names: 0b1,
+            arg_raw_string_mask: 0b10,
+            php_filter_args: 0,
+            arg_projection_mask: 0b100,
+            out_param_names: vec!["p".into()],
+            arg_zero_literal_mask: 0b100,
+            destination_uses: None,
+            gate_filters: Vec::new(),
+            is_constructor: false,
+            callee_nesting: CalleeNesting::Own,
+            ctor_owned_args: vec!["in".into()],
+            produces_null_proto: false,
+            hoisted_sink: Some(Box::new(crate::cfg::HoistedSink {
+                payload_args: Some(vec![0]),
+                arg_string_literals: vec![Some("SELECT 1".into())],
+            })),
+            nested_calls: Some(Box::new(NestedCallTree {
+                calls: vec![NestedCall {
+                    callee: "foo".into(),
+                    span: (7, 17),
+                    parent: None,
+                    slot: CallSlot::Other,
+                    arity: Some(1),
+                    exact_arg: false,
+                    label_source: crate::labels::Cap::empty(),
+                    label_strip: crate::labels::Cap::HTML_ESCAPE,
+                    label_sink: false,
+                    labelled: true,
+                }],
+                anchor: Some(0),
+                uses: vec![NestedUse {
+                    text: "a".into(),
+                    call: None,
+                    slot: CallSlot::Other,
+                }],
+            })),
+            receiver_decl_type: Some(crate::ssa::type_facts::TypeKind::JdbcTemplate),
+            receiver_decl_class: Some("JdbcTemplate".into()),
+            kw_arg_positions: Vec::new(),
+        },
+        taint: TaintMeta {
+            labels: {
+                let mut v = SmallVec::new();
+                v.push(crate::labels::DataLabel::Source(crate::labels::Cap::all()));
+                v
+            },
+            const_text: Some("42".into()),
+            const_collection: false,
+            defines: Some("r".into()),
+            uses: vec!["a".into(), "b".into()],
+            extra_defines: vec!["c".into()],
+            array_pattern_indices: smallvec::SmallVec::new(),
+            rhs_array_elements: smallvec::SmallVec::new(),
+            rhs_object_literal: Some(Box::new(crate::cfg::RhsObjectLiteral {
+                fields: smallvec::smallvec![("k".into(), crate::cfg::RhsObjectSlot::Literal)],
+                open: false,
+            })),
+        },
+        ast: AstMeta {
+            span: (10, 100),
+            enclosing_func: Some("main".into()),
+        },
+        all_args_literal: true,
+        catch_param: true,
+        ..Default::default()
+    };
+
     let cloned = original.clone();
     assert_eq!(cloned.call.callee, original.call.callee);
     assert_eq!(cloned.call.outer_callee, original.call.outer_callee);
@@ -1326,6 +1412,12 @@ fn clone_preserves_all_sub_structs() {
         cloned.call.receiver_decl_type,
         original.call.receiver_decl_type
     );
+    #[cfg(not(feature = "dynamic"))]
+    assert_eq!(
+        cloned.call.receiver_decl_class,
+        original.call.receiver_decl_class
+    );
+
     assert_eq!(cloned.taint.labels.len(), original.taint.labels.len());
     assert_eq!(cloned.taint.const_text, original.taint.const_text);
     assert_eq!(cloned.taint.defines, original.taint.defines);
@@ -4666,6 +4758,7 @@ fn rhs_array_literal_elements_recognise_per_language_shapes() {
             RhsArraySlot::Literal,
         ],
     );
+    #[cfg(feature = "dynamic")]
     // Sibling-precision: a Source-classified Complex slot ALONGSIDE a
     // Complex slot whose subtree does NOT classify as Source. Pre-session
     // 0047 every Complex slot was conservatively re-emitted as Source by
@@ -4683,6 +4776,26 @@ fn rhs_array_literal_elements_recognise_per_language_shapes() {
             complex(&["helper", "local"]),
         ],
     );
+
+    #[cfg(not(feature = "dynamic"))]
+    // Sibling-precision: a Source-classified Complex slot ALONGSIDE a
+    // Complex slot whose subtree does NOT classify as Source. Pre-session
+    // 0047 every Complex slot was conservatively re-emitted as Source by
+    // the outer-node fallback in `src/ssa/lower.rs`; with per-slot
+    // classification the safe sibling stays empty so the SSA lowering can
+    // emit `Assign(safe)` instead.
+    assert_eq!(
+        run(
+            "javascript",
+            b"const _ = [req.query.X, helper(local)];\n",
+            &["array"],
+        ),
+        vec![
+            complex_source(&["req.query.X", "req", "query", "X"]),
+            complex(&["helper", "local"]),
+        ],
+    );
+
     // JS/TS spread bails entirely (index alignment shifts).
     assert!(run("javascript", b"const _ = [...arr, b];\n", &["array"]).is_empty());
     // JS/TS binary expression becomes Complex with the inner ident.
@@ -7964,6 +8077,61 @@ fn null_check_c_shapes() {
     assert_eq!(case("valid(f)"), None);
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// `(left, right, equal_on_true)` of every `If` node built from `src` that
+/// compares two plain names.
+fn ptr_equalities(src: &[u8], lang: &str, ts_lang: Language) -> Vec<(String, String, bool)> {
+    let fc = parse_to_file_cfg(src, lang, ts_lang);
+    fc.bodies
+        .iter()
+        .flat_map(|b| b.graph.node_indices().map(move |i| &b.graph[i]))
+        .filter(|n| n.kind == StmtKind::If)
+        .filter_map(|n| n.ptr_equality.as_deref())
+        .map(|eq| (eq.left.clone(), eq.right.clone(), eq.equal_on_true))
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ptr_equality_c_shapes() {
+    let c = || Language::from(tree_sitter_c::LANGUAGE);
+    let case = |cond: &str| {
+        let src = format!("void g(void) {{ if ({cond}) {{ h(); }} }}");
+        ptr_equalities(src.as_bytes(), "c", c())
+    };
+    let eq = |l: &str, r: &str, t: bool| vec![(l.to_string(), r.to_string(), t)];
+    assert_eq!(case("out == buf"), eq("out", "buf", true));
+    assert_eq!(case("out != buf"), eq("out", "buf", false));
+    assert_eq!(case("(out) != (buf)"), eq("out", "buf", false));
+    assert_eq!(case("!(out == buf)"), eq("out", "buf", false));
+    // A null test, a field, a literal or the same name twice is not a
+    // comparison of two handles.
+    assert!(case("out == NULL").is_empty());
+    assert!(case("out == p->buf").is_empty());
+    assert!(case("n == 1").is_empty());
+    assert!(case("a == a").is_empty());
+    assert!(case("a < b").is_empty());
+    // Each operand of a short-circuit chain carries its own.
+    let mut got = case("a != b && c == d");
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("a".to_string(), "b".to_string(), false),
+            ("c".to_string(), "d".to_string(), true)
+        ]
+    );
+    // Only C and C++.
+    assert!(
+        ptr_equalities(
+            b"def g(a, b):\n    if a == b:\n        h()\n",
+            "python",
+            Language::from(tree_sitter_python::LANGUAGE)
+        )
+        .is_empty()
+    );
+}
+
 #[test]
 fn null_check_cpp_nullptr() {
     let src = b"int g() { FILE* fp = fopen(p, \"r\"); if (fp == nullptr) return -1; return 0; }";
@@ -9427,5 +9595,842 @@ fn call_arg_nesting_descent_matches_the_bottom_up_walk() {
             stack.extend(n.children(&mut c));
         }
         assert!(checked > 50);
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn cpp_short_circuit_condition_clause_decomposes_into_operands() {
+    // C++ wraps the `while` condition in a `condition_clause`; its `&&` must
+    // split into operand nodes like C's parenthesised condition, so the
+    // operand's output-argument source keeps its argument groups.
+    let src = b"bool P::x() {\n struct archive_entry *entry;\n while (!QThread::currentThread()->isInterruptionRequested() && (archive_read_next_header(m_r.data(), &entry) == ARCHIVE_OK)) {\n  use(entry);\n }\n return true;\n}\n";
+    let ts_lang = Language::from(tree_sitter_cpp::LANGUAGE);
+    let (g, _entry) = parse_and_build(src, "cpp", ts_lang);
+    let operand = g
+        .node_indices()
+        .find(|&i| {
+            g[i].kind == StmtKind::If
+                && g[i]
+                    .taint
+                    .labels
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Source(_)))
+        })
+        .expect("the reading operand is a branch node of its own");
+    assert_eq!(g[operand].call.arg_uses.len(), 2);
+    assert!(g[operand].call.arg_uses[1].iter().any(|u| u == "entry"));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn cpp_condition_clause_with_initializer_is_not_decomposed() {
+    let src = b"void f(int a) {\n if (int n = g(); n > 0 && a > 0) {\n  h(n);\n }\n}\n";
+    let ts_lang = Language::from(tree_sitter_cpp::LANGUAGE);
+    let (g, _entry) = parse_and_build(src, "cpp", ts_lang);
+    let branches = g
+        .node_indices()
+        .filter(|&i| g[i].kind == StmtKind::If)
+        .count();
+    assert_eq!(branches, 1);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn cpp_short_circuit_operands_name_their_call() {
+    // A split C++ condition keeps what the whole condition header had: the
+    // operand that is a bare call, a negated call or a comparison of a call
+    // is named after the call and carries its argument groups, so the reader
+    // fills its output argument.
+    for (src, callee, out) in [
+        (
+            &b"int f() {\n std::string line;\n if (std::getline(std::cin, line) && !line.empty()) {\n  return 1;\n }\n return 0;\n}\n"[..],
+            "std::getline",
+            "line",
+        ),
+        (
+            &b"int f(FILE *in, bool off) {\n char cmd[64];\n if (off || !fgets(cmd, sizeof cmd, in)) {\n  return 0;\n }\n return 1;\n}\n"[..],
+            "fgets",
+            "cmd",
+        ),
+        (
+            &b"int f(FILE *in, bool on) {\n char cmd[64];\n if (fgets(cmd, sizeof cmd, in) != NULL && on) {\n  return 1;\n }\n return 0;\n}\n"[..],
+            "fgets",
+            "cmd",
+        ),
+    ] {
+        let ts_lang = Language::from(tree_sitter_cpp::LANGUAGE);
+        let (g, _entry) = parse_and_build(src, "cpp", ts_lang);
+        let operand = g
+            .node_indices()
+            .find(|&i| g[i].kind == StmtKind::If && g[i].call.callee.as_deref() == Some(callee))
+            .unwrap_or_else(|| panic!("an operand node named {callee}"));
+        assert!(
+            g[operand]
+                .call
+                .arg_uses
+                .iter()
+                .any(|group| group.iter().any(|u| u == out)),
+            "{callee} operand keeps the argument groups"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Source caps the CFG gives the statement whose text starts with `stmt`:
+/// the node's own Source labels plus the Source caps of the calls in its
+/// nested-call tree.
+fn env_source_caps(fc: &FileCfg, src: &[u8], stmt: &str) -> crate::labels::Cap {
+    let mut caps = crate::labels::Cap::empty();
+    let mut found = false;
+    for body in &fc.bodies {
+        for info in body.graph.node_weights() {
+            let (s, e) = info.ast.span;
+            if !src[s..e].starts_with(stmt.as_bytes()) {
+                continue;
+            }
+            found = true;
+            for l in &info.taint.labels {
+                if let DataLabel::Source(c) = l {
+                    caps |= *c;
+                }
+            }
+            for c in info.call.nested_calls.iter().flat_map(|t| t.calls.iter()) {
+                caps |= c.label_source;
+            }
+        }
+    }
+    assert!(found, "no CFG node for `{stmt}`");
+    caps
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn env_reads_are_operator_config_only_by_literal_operator_name() {
+    use crate::labels::Cap;
+    let op = Cap::OPERATOR_CONFIG;
+    let all = Cap::all();
+    // (source, language, grammar, [(statement prefix, expected caps)])
+    type Case<'a> = (&'a [u8], &'a str, Language, Vec<(&'a str, Cap)>);
+    let cases: Vec<Case> = vec![
+        (
+            b"int main(void){ FILE *a = fopen(getenv(\"PATH_TRANSLATED\"), \"r\"); FILE *b = fopen(getenv(\"HOME\"), \"r\"); char *c = getenv(\"TMPDIR\"); char *d = getenv(QS_VAR); char *e = getenv(\"SSH_ORIGINAL_COMMAND\"); return 0; }\n",
+            "c",
+            Language::from(tree_sitter_c::LANGUAGE),
+            vec![
+                ("FILE *a", all),
+                ("FILE *b", op),
+                ("char *c", op),
+                ("char *d", all),
+                ("char *e", all),
+            ],
+        ),
+        (
+            b"const char *var(const char *n) { return getenv(n); }\n",
+            "c",
+            Language::from(tree_sitter_c::LANGUAGE),
+            vec![("return getenv(n)", all)],
+        ),
+        (
+            b"package main\nfunc main() {\n a := os.Getenv(\"HOME\")\n b := os.Environ()\n c := os.Getenv(pkg.Name)\n d := os.Getenv(\"http_cookie\")\n}\n",
+            "go",
+            Language::from(tree_sitter_go::LANGUAGE),
+            vec![("a :=", op), ("b :=", all), ("c :=", all), ("d :=", all)],
+        ),
+        (
+            b"import os\ndef f():\n    a = os.environ\n    b = os.environ.get('B')\n    c = os.environ['QUERY_STRING']\n    d = os.getenv('D')\n    e = os.environ.copy()\n    g = os.environ.get(name)\n",
+            "python",
+            Language::from(tree_sitter_python::LANGUAGE),
+            vec![
+                ("a = ", all),
+                ("b = ", op),
+                ("c = ", all),
+                ("d = ", op),
+                ("e = ", all),
+                ("g = ", all),
+            ],
+        ),
+        (
+            b"function f(){ const { QUERY_STRING } = process.env; const { HOME, PATH: p } = process.env; const a = process.env.HOME; const b = process.env['X']; const k = process.env[name]; const port = process.env.PORT?.trim(); const all = {...process.env}; const h = process.env.GITHUB_HEAD_REF; }\n",
+            "javascript",
+            Language::from(tree_sitter_javascript::LANGUAGE),
+            vec![
+                ("const { QUERY_STRING }", all),
+                ("const { HOME", op),
+                ("const a =", op),
+                ("const b =", op),
+                ("const k =", all),
+                ("const port =", op),
+                ("const all =", all),
+                ("const h =", all),
+            ],
+        ),
+        (
+            b"class A { void f() { String a = System.getenv(\"HOME\"); java.util.Map env = System.getenv(); String b = System.getenv(\"PATH_INFO\"); String c = System.getenv(K).trim(); String d = System.getenv(\"X\").trim(); } }\n",
+            "java",
+            Language::from(tree_sitter_java::LANGUAGE),
+            vec![
+                ("String a", op),
+                ("java.util.Map env", all),
+                ("String b", all),
+                ("String c", all),
+                ("String d", op),
+            ],
+        ),
+        (
+            b"fn f() { let a = std::env::var(\"HOME\").unwrap(); let b = env::var(KEY).unwrap(); }\n",
+            "rust",
+            Language::from(tree_sitter_rust::LANGUAGE),
+            vec![("let a", op), ("let b", all)],
+        ),
+        (
+            b"<?php function f() { $a = $_ENV['HOME']; $b = $_ENV['QUERY_STRING']; }\n",
+            "php",
+            Language::from(tree_sitter_php::LANGUAGE_PHP),
+            vec![("$a = ", op), ("$b = ", all)],
+        ),
+    ];
+    for (src, lang, ts_lang, expect) in cases {
+        let fc = parse_to_file_cfg(src, lang, ts_lang);
+        for (stmt, caps) in expect {
+            assert_eq!(env_source_caps(&fc, src, stmt), caps, "{lang}: `{stmt}`");
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn cpp_very_long_short_circuit_condition_stays_whole() {
+    // Past the split depth the condition stays one branch node, as before
+    // C++ conditions were split, instead of recursing once per operand.
+    let operands: Vec<String> = (0..200).map(|i| format!("v[{i}]")).collect();
+    let src = format!(
+        "void f(int *v, const char *cmd) {{\n if ({}) {{\n  system(cmd);\n }}\n}}\n",
+        operands.join(" && ")
+    );
+    let ts_lang = Language::from(tree_sitter_cpp::LANGUAGE);
+    let (g, _entry) = parse_and_build(src.as_bytes(), "cpp", ts_lang);
+    let branches = g
+        .node_indices()
+        .filter(|&i| g[i].kind == StmtKind::If)
+        .count();
+    assert_eq!(branches, 1);
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Exception targets of `n`.
+fn exception_targets(cfg: &Cfg, n: NodeIndex) -> Vec<NodeIndex> {
+    cfg.edges(n)
+        .filter(|e| *e.weight() == EdgeKind::Exception)
+        .map(|e| e.target())
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A call in an inner try/finally that an outer try catches raises into the
+/// finally clause first.  Its only exception edge leads to the clause's
+/// exception copy, whose rethrow the outer handler receives.
+#[test]
+fn raising_call_runs_inner_finally_before_outer_handler() {
+    let (cfg, entry) = lang_cfg(
+        "java",
+        b"class C { void f(D d) { try { S s = d.open(); try { s.use(); } finally { s.close(); } } catch (Exception e) { log(e); } } }",
+    );
+    assert_eq!(reachable_from_entry(&cfg, entry), cfg.node_count());
+    let used = calls_named(&cfg, "s.use");
+    assert_eq!(used.len(), 1);
+    let targets = exception_targets(&cfg, used[0]);
+    assert_eq!(targets.len(), 1, "s.use raises only into the finally copy");
+    assert!(cfg[targets[0]].finally_exc_entry);
+
+    let closes = calls_named(&cfg, "s.close");
+    assert_eq!(closes.len(), 2, "normal copy and exception copy");
+    let handler = cfg
+        .node_indices()
+        .find(|&n| cfg[n].catch_param)
+        .expect("catch parameter node");
+    let exc_close = closes
+        .iter()
+        .copied()
+        .find(|&c| forward_reach(&cfg, targets[0], &[]).contains(&c))
+        .expect("the exception copy closes s");
+    let rethrow = cfg
+        .node_indices()
+        .find(|&n| {
+            cfg[n].kind == StmtKind::Throw && forward_reach(&cfg, exc_close, &[]).contains(&n)
+        })
+        .expect("the exception copy ends in a rethrow");
+    assert!(exception_targets(&cfg, rethrow).contains(&handler));
+
+    // The acquire sits outside the inner try: it raises straight to the
+    // outer handler.
+    let open = calls_named(&cfg, "d.open")[0];
+    assert_eq!(exception_targets(&cfg, open), vec![handler]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A throw in a catch handler runs the finally clause of its try before it
+/// leaves the function, so it has no edge of its own to the exit.
+#[test]
+fn throw_in_catch_runs_finally_before_exit() {
+    let (cfg, entry) = lang_cfg(
+        "java",
+        b"class C { void f() { try { a(); } catch (Exception e) { throw new RuntimeException(e); } finally { b(); } } }",
+    );
+    assert_eq!(reachable_from_entry(&cfg, entry), cfg.node_count());
+    let exit = exit_node(&cfg);
+    let throws: Vec<NodeIndex> = cfg
+        .node_indices()
+        .filter(|&n| cfg[n].kind == StmtKind::Throw)
+        .collect();
+    assert_eq!(throws.len(), 2, "the handler's throw and the rethrow");
+    let (handler_throw, rethrow): (Vec<NodeIndex>, Vec<NodeIndex>) = throws
+        .into_iter()
+        .partition(|&t| !exception_targets(&cfg, t).is_empty());
+    let (handler_throw, rethrow) = (handler_throw[0], rethrow[0]);
+    assert!(!cfg.contains_edge(handler_throw, exit));
+    let entry_copy = exception_targets(&cfg, handler_throw)[0];
+    assert!(cfg[entry_copy].finally_exc_entry);
+    assert_eq!(calls_named(&cfg, "b").len(), 2);
+    assert!(forward_reach(&cfg, entry_copy, &[]).contains(&rethrow));
+    assert!(cfg.contains_edge(rethrow, exit));
+    // Nothing encloses the try, so its raising call is not routed.
+    let a = calls_named(&cfg, "a")[0];
+    assert!(
+        exception_targets(&cfg, a)
+            .iter()
+            .all(|&t| !cfg[t].finally_exc_entry)
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Field and element arguments of a C call are projections, `&name` passes
+/// an out-parameter (also inside a nested call), and a cast or bare name is
+/// neither.
+#[test]
+fn c_arg_shape_masks() {
+    let (cfg, _) = lang_cfg(
+        "c",
+        b"void f(struct s *c, char **v, void *p, void *q) { g(c->buf, v[1], (char *)p, &p, c, h(&q)); }",
+    );
+    let g = calls_named(&cfg, "g")[0];
+    assert_eq!(cfg[g].call.arg_projection_mask, 0b000011);
+    assert_eq!(
+        cfg[g].call.out_param_names,
+        vec!["p".to_string(), "q".to_string()]
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Java source of `levels` tries nested in `finally` clauses, each with a
+/// rethrowing handler, inside an outer catching try.
+fn nested_rethrowing_finally(levels: usize) -> String {
+    let mut body = String::from("x.close();");
+    for i in 1..=levels {
+        body = format!(
+            "try {{ a{i}(); }} catch (Exception e{i}) {{ throw new RuntimeException(e{i}); }} finally {{ {body} }}"
+        );
+    }
+    format!(
+        "class N {{ void f(java.io.InputStream x) {{ try {{ {body} }} catch (Exception z) {{ log(z); }} }} }}"
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Exception copies of `finally` clauses nest only to a bounded depth, so a
+/// deep nest of rethrowing handlers grows the graph polynomially, not by a
+/// factor per level.
+#[test]
+fn nested_finally_exception_copies_are_bounded() {
+    let (small, _) = lang_cfg("java", nested_rethrowing_finally(6).as_bytes());
+    let (deep, _) = lang_cfg("java", nested_rethrowing_finally(12).as_bytes());
+    assert!(
+        deep.node_count() < small.node_count() * 8,
+        "12 levels: {} nodes, 6 levels: {} nodes",
+        deep.node_count(),
+        small.node_count()
+    );
+    assert!(deep.node_count() < 20_000);
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A call that runs unguarded before a release in a `finally` clause can
+/// raise past the release; a call in a handler inside the clause, and a
+/// release itself, do not get that edge.
+#[test]
+fn finally_call_before_release_raises_past_it() {
+    let (cfg, _) = lang_cfg(
+        "java",
+        b"class C { void f(Connection c, Boolean ac) throws Exception { Statement st = null; try { st = c.createStatement(); st.execute(\"x\"); } finally { if (ac != null) { c.setAutoCommit(ac); } if (st != null) { st.close(); } } } }",
+    );
+    let resets = calls_named(&cfg, "c.setAutoCommit");
+    assert!(!resets.is_empty());
+    for r in resets {
+        let targets = exception_targets(&cfg, r);
+        assert_eq!(targets.len(), 1, "setAutoCommit raises past the close");
+        assert_eq!(cfg[targets[0]].kind, StmtKind::Throw);
+    }
+    for c in calls_named(&cfg, "st.close") {
+        assert!(exception_targets(&cfg, c).is_empty());
+    }
+
+    let (guarded, _) = lang_cfg(
+        "java",
+        b"class C { void f(Connection c) throws Exception { Statement st = null; try { st = c.createStatement(); st.execute(\"x\"); } finally { try { c.setAutoCommit(true); } catch (Exception e) { log.warn(\"reset\", e); } if (st != null) { st.close(); } } } }",
+    );
+    for w in calls_named(&guarded, "log.warn") {
+        assert!(exception_targets(&guarded, w).is_empty());
+    }
+    for r in calls_named(&guarded, "c.setAutoCommit") {
+        assert!(
+            exception_targets(&guarded, r)
+                .iter()
+                .all(|&t| guarded[t].kind != StmtKind::Throw),
+            "the inner handler receives setAutoCommit"
+        );
+    }
+
+    let (logged, _) = lang_cfg(
+        "java",
+        b"class C { static Logger log; void f(Connection c) throws Exception { Statement st = null; try { st = c.createStatement(); st.execute(\"x\"); } finally { log.debug(\"closing\"); if (st != null) { st.close(); } } } }",
+    );
+    let debugs = calls_named(&logged, "log.debug");
+    assert!(!debugs.is_empty());
+    for d in debugs {
+        assert!(
+            exception_targets(&logged, d).is_empty(),
+            "a call on a field is not routed past the close"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the explicit throw whose source text starts with `prefix` has a
+/// plain edge to the body's exit (it may leave the function).
+fn throw_reaches_exit(cfg: &Cfg, src: &[u8], prefix: &str) -> bool {
+    let throw = cfg
+        .node_indices()
+        .find(|&n| {
+            let (s, e) = cfg[n].ast.span;
+            cfg[n].kind == StmtKind::Throw
+                && e > s
+                && std::str::from_utf8(&src[s..e]).is_ok_and(|t| t.starts_with(prefix))
+        })
+        .expect("throw node");
+    cfg.edges(throw)
+        .any(|e| *e.weight() == EdgeKind::Seq && cfg[e.target()].kind == StmtKind::Exit)
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn throw_leaves_a_try_whose_catch_may_not_receive_it() {
+    let typed: &[u8] = b"class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new IllegalArgumentException(\"x\"); } } catch (IOException e) { in.close(); } } }";
+    let (cfg, _) = lang_cfg("java", typed);
+    assert!(throw_reaches_exit(
+        &cfg,
+        typed,
+        "throw new IllegalArgumentException"
+    ));
+
+    let all: &[u8] = b"class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new IllegalArgumentException(\"x\"); } } catch (Exception e) { in.close(); } } }";
+    let (cfg, _) = lang_cfg("java", all);
+    assert!(!throw_reaches_exit(
+        &cfg,
+        all,
+        "throw new IllegalArgumentException"
+    ));
+
+    let error: &[u8] = b"class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new AssertionError(\"x\"); } } catch (Exception e) { in.close(); } } }";
+    let (cfg, _) = lang_cfg("java", error);
+    assert!(throw_reaches_exit(&cfg, error, "throw new AssertionError"));
+
+    let multi: &[u8] = b"class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new AssertionError(\"x\"); } } catch (IOException | Throwable e) { in.close(); } } }";
+    let (cfg, _) = lang_cfg("java", multi);
+    assert!(!throw_reaches_exit(&cfg, multi, "throw new AssertionError"));
+
+    // A local class named Exception is not java.lang's.
+    let shadowed: &[u8] = b"class Exception extends RuntimeException {} class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new IllegalArgumentException(\"x\"); } } catch (Exception e) { in.close(); } } }";
+    let file = parse_to_file_cfg(shadowed, "java", Language::from(tree_sitter_java::LANGUAGE));
+    let body = file
+        .bodies
+        .iter()
+        .find(|b| b.graph.node_weights().any(|n| n.kind == StmtKind::Throw))
+        .expect("method body");
+    assert!(throw_reaches_exit(
+        &body.graph,
+        shadowed,
+        "throw new IllegalArgumentException"
+    ));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn raise_leaves_a_try_whose_except_may_not_receive_it() {
+    let typed: &[u8] = b"def f(p):\n    fh = open(p)\n    try:\n        if not fh.read():\n            raise ValueError('x')\n    except OSError:\n        fh.close()\n";
+    let (cfg, _) = lang_cfg("python", typed);
+    assert!(throw_reaches_exit(&cfg, typed, "raise ValueError"));
+
+    let all: &[u8] = b"def f(p):\n    fh = open(p)\n    try:\n        if not fh.read():\n            raise ValueError('x')\n    except (OSError, Exception) as e:\n        fh.close()\n";
+    let (cfg, _) = lang_cfg("python", all);
+    assert!(!throw_reaches_exit(&cfg, all, "raise ValueError"));
+
+    let exit: &[u8] = b"def f(p):\n    fh = open(p)\n    try:\n        if not fh.read():\n            raise SystemExit(2)\n    except Exception:\n        fh.close()\n";
+    let (cfg, _) = lang_cfg("python", exit);
+    assert!(throw_reaches_exit(&cfg, exit, "raise SystemExit"));
+
+    let bare: &[u8] = b"def f(p):\n    fh = open(p)\n    try:\n        if not fh.read():\n            raise SystemExit(2)\n    except:\n        fh.close()\n";
+    let (cfg, _) = lang_cfg("python", bare);
+    assert!(!throw_reaches_exit(&cfg, bare, "raise SystemExit"));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn php_catch_names_resolve_against_the_namespace() {
+    let global: &[u8] = b"<?php\nfunction f($p) { $fh = fopen($p, 'r'); try { if (!fgets($fh)) { throw new InvalidArgumentException('x'); } } catch (Exception $e) { fclose($fh); } }\n";
+    let (cfg, _) = lang_cfg("php", global);
+    assert!(!throw_reaches_exit(
+        &cfg,
+        global,
+        "throw new InvalidArgumentException"
+    ));
+
+    // Inside a namespace, `Exception` names that namespace's class.
+    let namespaced: &[u8] = b"<?php\nnamespace App;\nfunction f($p) { $fh = fopen($p, 'r'); try { if (!fgets($fh)) { throw new \\InvalidArgumentException('x'); } } catch (Exception $e) { fclose($fh); } }\n";
+    let (cfg, _) = lang_cfg("php", namespaced);
+    assert!(throw_reaches_exit(
+        &cfg,
+        namespaced,
+        "throw new \\InvalidArgumentException"
+    ));
+
+    let imported: &[u8] = b"<?php\nnamespace App;\nuse Exception;\nfunction f($p) { $fh = fopen($p, 'r'); try { if (!fgets($fh)) { throw new \\InvalidArgumentException('x'); } } catch (Exception $e) { fclose($fh); } }\n";
+    let (cfg, _) = lang_cfg("php", imported);
+    assert!(!throw_reaches_exit(
+        &cfg,
+        imported,
+        "throw new \\InvalidArgumentException"
+    ));
+
+    let error: &[u8] = b"<?php\nfunction f($p) { $fh = fopen($p, 'r'); try { if (!fgets($fh)) { throw new \\TypeError('x'); } } catch (\\Exception $e) { fclose($fh); } }\n";
+    let (cfg, _) = lang_cfg("php", error);
+    assert!(throw_reaches_exit(&cfg, error, "throw new \\TypeError"));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn throw_escaping_a_typed_catch_runs_the_finally_copy() {
+    let src: &[u8] = b"class C { void f(InputStream in) throws IOException { try { if (in.read() < 0) { throw new IllegalStateException(\"x\"); } } catch (IOException e) { log(e); } finally { in.close(); } } }";
+    let (cfg, _) = lang_cfg("java", src);
+    let throw = cfg
+        .node_indices()
+        .find(|&n| cfg[n].kind == StmtKind::Throw && cfg[n].ast.span.1 > cfg[n].ast.span.0)
+        .expect("throw");
+    assert!(
+        exception_targets(&cfg, throw)
+            .iter()
+            .any(|&t| cfg[t].finally_exc_entry),
+        "the throw the typed catch may miss runs the finally clause on its way out"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn php_call_records_named_constant_arguments() {
+    let src = br#"<?php
+$host = parse_url($url, PHP_URL_HOST);
+$user = parse_url($url, \PHP_URL_USER);
+$other = parse_url($url, Ns\PHP_URL_HOST);
+$plain = parse_url($url);
+$named = parse_url(url: $url, component: PHP_URL_HOST);
+$off = curl_setopt($ch, CURLOPT_FOLLOWLOCATION, FALSE);
+$zero = curl_setopt($ch, CURLOPT_FOLLOWLOCATION, 0);
+$on = curl_setopt($ch, CURLOPT_FOLLOWLOCATION, $follow);
+"#;
+    let ts_lang = Language::from(tree_sitter_php::LANGUAGE_PHP);
+    let (cfg, _) = parse_and_build(src, "php", ts_lang);
+    let consts = |var: &str| {
+        cfg.node_indices()
+            .map(|i| &cfg[i])
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .map(|n| n.call.arg_const_names.clone())
+            .unwrap_or_else(|| panic!("no node defines {var}"))
+    };
+    assert_eq!(consts("host"), vec![None, Some("PHP_URL_HOST".to_string())]);
+    assert_eq!(consts("user"), vec![None, Some("PHP_URL_USER".to_string())]);
+    assert!(consts("other").is_empty());
+    assert!(consts("plain").is_empty());
+    assert!(consts("named").is_empty());
+    let opt = || Some("CURLOPT_FOLLOWLOCATION".to_string());
+    assert_eq!(consts("off"), vec![None, opt(), Some("false".to_string())]);
+    assert_eq!(consts("zero"), vec![None, opt(), Some("0".to_string())]);
+    assert_eq!(consts("on"), vec![None, opt(), None]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ternary_call_arm_is_a_call_node() {
+    let src = b"function h(req, flag) { const raw = req.query.h; const t = flag ? '-' : clean(raw); run(t); }";
+    let fc = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let arm = fc
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_indices().map(move |i| &b.graph[i]))
+        .find(|n| n.call.callee.as_deref() == Some("clean"))
+        .expect("the call arm is a Call node");
+    assert_eq!(arm.kind, StmtKind::Call);
+    assert_eq!(arm.taint.defines.as_deref(), Some("t"));
+    assert_eq!(arm.call.arg_uses, vec![vec!["raw".to_string()]]);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn env_read_through_parameter_widens_the_helper_summary() {
+    let src = b"const char *var(const char *n) { return getenv(n); }\nconst char *home(void) { return getenv(\"HOME\"); }\n";
+    let fc = parse_to_file_cfg(src, "c", Language::from(tree_sitter_c::LANGUAGE));
+    let caps = |name: &str| {
+        fc.summaries
+            .iter()
+            .find(|(k, _)| k.name == name)
+            .map(|(_, s)| s.source_caps)
+            .unwrap()
+    };
+    assert_eq!(caps("var"), crate::labels::Cap::all());
+    assert_eq!(caps("home"), crate::labels::Cap::OPERATOR_CONFIG);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn env_read_of_a_variable_the_file_writes_keeps_attacker_caps() {
+    use crate::labels::Cap;
+    let src = b"import os\ndef f(v):\n    os.environ['APP_DIR'] = v\n    a = os.environ['APP_DIR']\n    b = os.environ['HOME']\n";
+    let fc = parse_to_file_cfg(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    assert_eq!(env_source_caps(&fc, src, "a = "), Cap::all());
+    assert_eq!(env_source_caps(&fc, src, "b = "), Cap::OPERATOR_CONFIG);
+
+    let src =
+        b"package main\nfunc f(v string) {\n os.Setenv(v, \"x\")\n a := os.Getenv(\"HOME\")\n}\n";
+    let fc = parse_to_file_cfg(src, "go", Language::from(tree_sitter_go::LANGUAGE));
+    assert_eq!(env_source_caps(&fc, src, "a :="), Cap::all());
+
+    let src = b"function f(v) { process.env.TOOL = v; const a = process.env.TOOL; const b = process.env.HOME; }\n";
+    let fc = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    assert_eq!(env_source_caps(&fc, src, "const a"), Cap::all());
+    assert_eq!(env_source_caps(&fc, src, "const b"), Cap::OPERATOR_CONFIG);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn env_read_beside_a_variable_named_like_its_path_is_unproven() {
+    use crate::labels::Cap;
+    let src = b"function f(){ const PORT = process.env.PORT; const a = process.env.HOME + env; }\n";
+    let fc = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    assert_eq!(
+        env_source_caps(&fc, src, "const PORT"),
+        Cap::OPERATOR_CONFIG
+    );
+    assert_eq!(env_source_caps(&fc, src, "const a"), Cap::all());
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn direct_jumps_enter_detached_c_and_cpp_labels() {
+    let source = b"int f(int mode) { if (mode) goto end; return 1; end: record(); return 2; }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let (cfg, entry) = parse_and_build(source, lang, grammar);
+        let node_at = |text: &[u8]| {
+            cfg.node_indices()
+                .find(|&i| {
+                    let (start, end) = cfg[i].ast.span;
+                    &source[start..end] == text
+                })
+                .unwrap()
+        };
+        let jump = node_at(b"goto end;");
+        let label = node_at(b"end");
+        assert_eq!(cfg.neighbors(jump).collect::<Vec<_>>(), vec![label]);
+        assert!(petgraph::algo::has_path_connecting(
+            &cfg,
+            entry,
+            call_named(&cfg, "record"),
+            None
+        ));
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn a_nested_cpp_label_does_not_receive_outer_jumps() {
+    let src = b"int f(int i) { auto g = [](){ here: note(); }; if (i) goto here; return 1; here: done(); return 2; }";
+    let file = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
+    let body = file
+        .bodies
+        .iter()
+        .find(|b| {
+            b.graph
+                .node_indices()
+                .any(|i| b.graph[i].call.callee.as_deref() == Some("done"))
+        })
+        .unwrap();
+    assert!(petgraph::algo::has_path_connecting(
+        &body.graph,
+        body.entry,
+        call_named(&body.graph, "done"),
+        None
+    ));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_direct_jumps_retain_the_complete_structured_graph_outside_the_acyclic_subset() {
+    for source in [
+        "void f(int n) { if(n) goto done; while(n) n--; return; done: finish(); }",
+        "void f(int n) { for(int i=0;i<n;i++) { mark(); } if(n) goto done; return; done: finish(); }",
+        "void f(int n) { if(n) goto done; switch(n) { case 1: mark(); } return; done: finish(); }",
+        "void f(int n) { if(n) goto done;\n#if FEATURE\nmark();\n#endif\nreturn; done: finish(); }",
+        "#if FEATURE\nvoid f(int n) { if(n) goto done; return; done: finish(); }\n#endif",
+        "#define PASS(x) mark(x)\nvoid f(int n) { if(n) goto done; PASS(n); return; done: finish(); }",
+        "#define if(x) while(x)\nvoid f(int n) { if(n) goto done; return; done: finish(); }",
+    ] {
+        for (lang, grammar) in [
+            ("c", Language::from(tree_sitter_c::LANGUAGE)),
+            ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+        ] {
+            let (cfg, entry) = parse_and_build(source.as_bytes(), lang, grammar);
+            let dest = call_named(&cfg, "finish");
+            assert!(
+                !petgraph::algo::has_path_connecting(&cfg, entry, dest, None),
+                "{lang}: {source}"
+            );
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn local_c_macros_only_affect_later_uses_in_their_own_file() {
+    let body = "void f(int n) { check(n); if(n) goto done; return; done: finish(); }";
+    let definition = "#define check(x) mark(x)";
+    for (source, expected) in [
+        (format!("{body}\n{definition}\n"), true),
+        (
+            format!("void other(void) {{\n{definition}\n}}\n{body}"),
+            false,
+        ),
+        (format!("#include <string.h>\n{body}"), true),
+        (
+            format!(
+                "#include <assert.h>\n{}",
+                body.replace("check(n)", "assert(0)")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "#include <stddef.h>\n{}",
+                body.replace("check(n)", "unreachable()")
+            ),
+            false,
+        ),
+        (format!("#include \"local.h\"\n{body}"), false),
+        (format!("#include <package.h>\n{body}"), false),
+        (format!("#include HEADER\n{body}"), false),
+        (format!("%:define goto (void)\n{body}"), false),
+        (format!("#define go\\\nto (void)\n{body}"), false),
+        (format!("{body}\n#include \"later.h\""), true),
+        (body.to_owned(), true),
+    ] {
+        let file = parse_to_file_cfg(source.as_bytes(), "c", tree_sitter_c::LANGUAGE.into());
+        // A digraph directive can confuse the raw parser's function name.
+        // Locate the observable marker in the graph, independently of its name.
+        let (function, marker) = file
+            .bodies
+            .iter()
+            .find_map(|body| {
+                body.graph
+                    .node_indices()
+                    .find(|&i| body.graph[i].call.callee.as_deref() == Some("finish"))
+                    .map(|i| (body, i))
+            })
+            .expect("function containing the marker");
+        assert_eq!(
+            petgraph::algo::has_path_connecting(&function.graph, function.entry, marker, None),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn entering_a_detached_block_preserves_other_direct_jump_targets() {
+    let src =
+        b"void f(int n) { if (n) goto first; goto last; first: visit(); return; last: finish(); }";
+    let (cfg, entry) = parse_and_build(src, "c", tree_sitter_c::LANGUAGE.into());
+    for call in ["visit", "finish"] {
+        assert!(petgraph::algo::has_path_connecting(
+            &cfg,
+            entry,
+            call_named(&cfg, call),
+            None
+        ));
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn mixed_direction_c_jumps_keep_structured_lowering() {
+    let src =
+        b"void f(int n) { early: if (n) goto late; if (n) goto early; return; late: finish(); }";
+    let (cfg, entry) = parse_and_build(src, "c", tree_sitter_c::LANGUAGE.into());
+    assert!(!petgraph::algo::has_path_connecting(
+        &cfg,
+        entry,
+        call_named(&cfg, "finish"),
+        None
+    ));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn direct_jumps_do_not_detach_a_macro_target() {
+    let src = b"#define DONE(x) do { if (x) goto a; } while (0)
+void f(int x) { DONE(x); goto b; a: visit(); return; b: finish(); }";
+    let (cfg, entry) = parse_and_build(src, "c", tree_sitter_c::LANGUAGE.into());
+    assert!(petgraph::algo::has_path_connecting(
+        &cfg,
+        entry,
+        call_named(&cfg, "visit"),
+        None
+    ));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_and_cpp_address_of_a_projection_preserves_possible_owner_aliases() {
+    let src = b"void inspect(struct S *obj, int *arr, int i) { view(&obj->member, &arr[i], &obj, &*obj, &arr[0UL], &arr[1]); free(&obj->member); }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let (cfg, _) = parse_and_build(src, lang, grammar);
+        let view = call_named(&cfg, "view");
+        assert_eq!(cfg[view].call.arg_projection_mask, 0b100000, "{lang}");
+        assert_eq!(cfg[call_named(&cfg, "free")].call.arg_projection_mask, 0);
+        assert_eq!(cfg[view].call.out_param_names, ["obj"]);
     }
 }

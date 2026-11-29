@@ -13,7 +13,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::PathBuf;
 
 fn flow_lines(file: &str) -> Vec<usize> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dir = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("java_spring_sinks");

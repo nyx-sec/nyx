@@ -545,10 +545,10 @@ fn truncate(s: &str, max: usize) -> String {
 #[test]
 #[ignore]
 fn benchmark_evaluation() {
-    let benchmark_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/benchmark");
+    let benchmark_dir = PathBuf::from(env!("NYX_TEST_DATA_ROOT")).join("tests/benchmark");
     let corpus_root = benchmark_dir.join("corpus");
     let gt_path = benchmark_dir.join("ground_truth.json");
-    let results_dir = benchmark_dir.join("results");
+    let results_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/benchmark/results");
 
     // Load ground truth.
     let gt_bytes = std::fs::read(&gt_path).expect("read ground_truth.json");

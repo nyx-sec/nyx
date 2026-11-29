@@ -1,0 +1,24 @@
+{
+  "description": "The error branch only prints, so execution falls through to fopen.",
+  "tags": [
+    "cfg",
+    "c",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        13,
+        13
+      ],
+      "evidence_contains": [],
+      "notes": "no terminator in the branch",
+      "must_match": true
+    }
+  ]
+}

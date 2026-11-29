@@ -164,33 +164,71 @@ fn find_release_nodes(ctx: &AnalysisContext, release_patterns: &[&str]) -> Vec<N
             .iter()
             .any(|p| rules::callee_matches_at_boundary(&callee_lower, &p.to_ascii_lowercase()))
     };
-    ctx.cfg
-        .node_indices()
-        .filter(|&idx| {
-            let info = &ctx.cfg[idx];
-            if let Some(callee) = &info.call.callee
-                && info.kind == StmtKind::Call
-                && matches_release(callee)
-            {
-                return true;
-            }
-            // A release that is the condition of an `if` (`if (fclose(f))`)
-            // runs before either branch.
-            if info
-                .cond_call
-                .as_deref()
-                .is_some_and(|c| matches_release(&c.callee))
-            {
-                return true;
-            }
-            // Inner-call-release-in-arg: any kind, the close lives in an
-            // argument to the outer wrapper.
-            info.arg_callees
-                .iter()
-                .filter_map(|c| c.as_deref())
-                .any(matches_release)
-        })
-        .collect()
+    #[cfg(feature = "dynamic")]
+    {
+        ctx.cfg
+            .node_indices()
+            .filter(|&idx| {
+                let info = &ctx.cfg[idx];
+                if let Some(callee) = &info.call.callee
+                    && info.kind == StmtKind::Call
+                    && matches_release(callee)
+                {
+                    return true;
+                }
+                // A release that is the condition of an `if` (`if (fclose(f))`)
+                // runs before either branch.
+                if info
+                    .cond_call
+                    .as_deref()
+                    .is_some_and(|c| matches_release(&c.callee))
+                {
+                    return true;
+                }
+                // Inner-call-release-in-arg: any kind, the close lives in an
+                // argument to the outer wrapper.
+                info.arg_callees
+                    .iter()
+                    .filter_map(|c| c.as_deref())
+                    .any(matches_release)
+            })
+            .collect()
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        ctx.cfg
+            .node_indices()
+            .filter(|&idx| {
+                let info = &ctx.cfg[idx];
+                if let Some(callee) = &info.call.callee
+                    && info.kind == StmtKind::Call
+                    && (matches_release(callee)
+                        || rules::is_realloc_to_zero(
+                            &callee.to_ascii_lowercase(),
+                            info.call.arg_zero_literal_mask,
+                        ))
+                {
+                    return true;
+                }
+                // A release that is the condition of an `if` (`if (fclose(f))`)
+                // runs before either branch.
+                if info
+                    .cond_call
+                    .as_deref()
+                    .is_some_and(|c| matches_release(&c.callee))
+                {
+                    return true;
+                }
+                // Inner-call-release-in-arg: any kind, the close lives in an
+                // argument to the outer wrapper.
+                info.arg_callees
+                    .iter()
+                    .filter_map(|c| c.as_deref())
+                    .any(matches_release)
+            })
+            .collect()
+    }
 }
 
 /// Check if a release node is on all paths from acquire to every exit.
@@ -321,6 +359,24 @@ fn all_paths_pass_through(
         let err_redefined =
             err_redefined || (node != from && redefines_err_companion(info, extra_defines));
 
+        #[cfg(not(feature = "dynamic"))]
+        // Java: rebinding the variable before any release drops the only
+        // reference to the handle (`s = c.prepareStatement(a); ...
+        // s = c.prepareStatement(b);`), so a later release of the name
+        // releases the new handle, not this one.  Twin of the state engine's
+        // `OverwrittenOpen` event.  An accessor result (`getConnection()`)
+        // may be a handle its owner keeps, so rebinding drops nothing.
+        if !passed
+            && node != from
+            && ctx.lang == Lang::Java
+            && !rules::is_accessor_acquire(ctx.cfg[from].call.callee.as_deref())
+            && acquire_var.is_some_and(|v| {
+                info.taint.defines.as_deref() == Some(v) && !info.taint.uses.iter().any(|u| u == v)
+            })
+        {
+            return false;
+        }
+
         // Treat a Return-of-err-companion as a passing exit: in Go's
         // `f, err := os.Open(...); if err != nil { return err }` shape the
         // err-return path does not actually own a resource (acquire returned
@@ -366,6 +422,13 @@ fn all_paths_pass_through(
             {
                 continue;
             }
+            #[cfg(not(feature = "dynamic"))]
+            // An acquire that raises produced no handle, so the handler it
+            // raises into owes no release for it.
+            if node == from && *edge.weight() == EdgeKind::Exception {
+                continue;
+            }
+
             // Prune null-guard-false edges: those represent "var is null",
             // a path on which the resource was never actually acquired.
             if let Some(var) = acquire_var
@@ -890,6 +953,7 @@ impl CfgAnalysis for ResourceMisuse {
                         continue;
                     }
                 }
+                #[cfg(feature = "dynamic")]
                 if !release_on_all_exit_paths(
                     ctx,
                     acquire,
@@ -939,6 +1003,78 @@ impl CfgAnalysis for ResourceMisuse {
                         ),
                         evidence: vec![acquire],
                         score: None,
+                    });
+                }
+
+                #[cfg(not(feature = "dynamic"))]
+                // A node that both releases and acquires (`realloc(p, 0)`
+                // frees `p` and returns NULL or a fresh block) releases its
+                // operand, never its own result.
+                let other_releases: Vec<NodeIndex>;
+
+                #[cfg(not(feature = "dynamic"))]
+                let releases_for_acquire: &[NodeIndex] = if release_nodes.contains(&acquire) {
+                    other_releases = release_nodes
+                        .iter()
+                        .copied()
+                        .filter(|&r| r != acquire)
+                        .collect();
+                    &other_releases
+                } else {
+                    &release_nodes
+                };
+
+                #[cfg(not(feature = "dynamic"))]
+                if !release_on_all_exit_paths(
+                    ctx,
+                    acquire,
+                    releases_for_acquire,
+                    exit,
+                    post_doms.as_ref(),
+                ) && !is_ownership_transferred(ctx, acquire, &closeable_wrappers)
+                    && !is_consumed_by_owner(ctx, acquire)
+                {
+                    // For mutex pairs, require an explicit .acquire()/.lock() call
+                    if pair.resource_name == "mutex" && !has_explicit_lock_acquire(ctx, acquire) {
+                        continue;
+                    }
+                    // Suppress when a sibling closure / event handler in
+                    // this file releases the same variable.  Common JS/TS
+                    // shape: `const ws = new WebSocket(url);
+                    // socket.on("close", () => ws.close())`.  The release
+                    // node lives in a nested body the per-body CFG can't
+                    // see, so the structural "no release on this exit
+                    // path" check fires erroneously.  Match by acquired
+                    // variable name; closure captures share the binding
+                    // name with the outer handle.
+                    if let Some(acq_var) = ctx.cfg[acquire].taint.defines.as_deref()
+                        && ctx
+                            .closure_released_var_names
+                            .map(|s| s.contains(acq_var))
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let info = &ctx.cfg[acquire];
+                    let callee_desc = info.call.callee.as_deref().unwrap_or("(acquire)");
+
+                    findings.push(CfgFinding {
+                        rule_id: if pair.resource_name == "mutex" {
+                            "cfg-lock-not-released".to_string()
+                        } else {
+                            "cfg-resource-leak".to_string()
+                        },
+                        severity: Severity::Medium,
+                        confidence: Confidence::Medium,
+                        span: info.ast.span,
+                        message: format!(
+                            "`{callee_desc}` acquires {} but not all exit paths \
+                             release it",
+                            pair.resource_name
+                        ),
+                        evidence: vec![acquire],
+                        score: None,
+                        quality: false,
                     });
                 }
             }

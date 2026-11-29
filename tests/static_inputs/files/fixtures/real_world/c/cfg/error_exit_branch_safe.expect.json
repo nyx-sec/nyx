@@ -1,0 +1,24 @@
+{
+  "description": "The error branch ends in exit(1), whose fall-through edge the CFG drops, so it terminates.",
+  "tags": [
+    "cfg",
+    "c",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        1,
+        100000
+      ],
+      "evidence_contains": [],
+      "notes": "exit never returns",
+      "must_not_match": true
+    }
+  ]
+}

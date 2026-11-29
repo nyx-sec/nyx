@@ -416,6 +416,7 @@ impl Builder<'_> {
             // carries no Source label (see `java_stream_source_is_local`).
             let local_stream =
                 self.lang == "java" && super::java_stream_source_is_local(call, self.code);
+            #[cfg(feature = "dynamic")]
             for l in crate::labels::classify_all(self.lang, &callee, self.extra) {
                 if local_stream && matches!(l, DataLabel::Source(_)) {
                     continue;
@@ -427,6 +428,31 @@ impl Builder<'_> {
                     DataLabel::Sink(_) => label_sink = true,
                 }
             }
+
+            #[cfg(not(feature = "dynamic"))]
+            let mut labels = crate::labels::classify_all(self.lang, &callee, self.extra);
+
+            #[cfg(not(feature = "dynamic"))]
+            if self.lang == "php"
+                && !labels.is_empty()
+                && let Some(adjusted) = super::php_filter_call_labels(call, self.code)
+            {
+                labels = adjusted;
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            for l in labels {
+                if local_stream && matches!(l, DataLabel::Source(_)) {
+                    continue;
+                }
+                labelled = true;
+                match l {
+                    DataLabel::Source(bits) => label_source |= bits,
+                    DataLabel::Sanitizer(bits) => label_strip |= bits,
+                    DataLabel::Sink(_) => label_sink = true,
+                }
+            }
+
             label_sink |= !crate::labels::classify_gated_sink(
                 self.lang,
                 &callee,

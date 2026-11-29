@@ -19,8 +19,14 @@
 
 mod call_text;
 mod events;
+#[cfg(not(feature = "dynamic"))]
+mod field_flow;
+
 mod inline;
 mod operands;
+#[cfg(not(feature = "dynamic"))]
+mod public_address;
+
 mod state;
 mod summary_extract;
 
@@ -34,12 +40,23 @@ use inline::{CachedInlineShape, InlineResult, MAX_INLINE_BLOCKS, ReturnShape};
 pub use inline::{CalleeSsaBody, CrossFileNodeMeta, populate_node_meta, rebuild_body_graph};
 #[allow(unused_imports)] // retained for future shared-cache refactor / tests
 pub(crate) use inline::{inline_cache_clear_epoch, inline_cache_fingerprint};
+#[cfg(feature = "dynamic")]
 pub use state::{
     BindingKey, SsaTaintState, max_worklist_iterations, origins_truncation_count,
     reset_all_validated_spans, reset_origins_observability, reset_path_safe_suppressed_spans,
     reset_worklist_observability, seed_lookup, set_max_origins_override, set_worklist_cap_override,
     take_all_validated_spans, take_path_safe_suppressed_spans, worklist_cap_hit_count,
 };
+
+#[cfg(not(feature = "dynamic"))]
+pub use state::{
+    BindingKey, OperatorSinkFact, SsaTaintState, max_worklist_iterations, operator_sink_facts,
+    origins_truncation_count, reset_all_validated_spans, reset_origins_observability,
+    reset_path_safe_suppressed_spans, reset_worklist_observability, seed_lookup,
+    set_max_origins_override, set_worklist_cap_override, take_all_validated_spans,
+    take_path_safe_suppressed_spans, worklist_cap_hit_count,
+};
+
 use state::{
     MAX_WORKLIST_ITERATIONS, ORIGINS_TRUNCATION_COUNT, WORKLIST_CAP_HITS, effective_max_origins,
     effective_worklist_cap,
@@ -74,6 +91,7 @@ use std::sync::Arc;
 
 // ── SSA Taint Transfer ──────────────────────────────────────────────────
 
+#[cfg(feature = "dynamic")]
 /// Configuration for SSA taint analysis.
 pub struct SsaTaintTransfer<'a> {
     pub lang: Lang,
@@ -265,6 +283,205 @@ pub struct SsaTaintTransfer<'a> {
     /// `from_chain=true` and persist the chain hop.  Default: false.
     pub recording_summary: bool,
 }
+// ── SSA Taint Transfer ──────────────────────────────────────────────────
+
+#[cfg(not(feature = "dynamic"))]
+/// Configuration for SSA taint analysis.
+pub struct SsaTaintTransfer<'a> {
+    pub lang: Lang,
+    pub namespace: &'a str,
+    pub interner: &'a SymbolInterner,
+    pub local_summaries: &'a FuncSummaries,
+    pub global_summaries: Option<&'a GlobalSummaries>,
+    pub interop_edges: &'a [InteropEdge],
+    /// The [`BodyId`] of the body currently being analysed.  Used as the
+    /// owning scope when writing seed entries that leave this body
+    /// (e.g. [`extract_ssa_exit_state`]) and as the identity recorded on
+    /// engine notes.  Defaults to `BodyId(0)` (top-level) for inline
+    /// probes and unit tests that analyse a single synthetic body.
+    pub owner_body_id: BodyId,
+    /// The [`BodyId`] of this body's lexical parent, if any.  Drives the
+    /// `Param`-op reader's lookup into [`Self::global_seed`]: we read
+    /// from the parent's scope first (the seed entries produced by
+    /// [`extract_ssa_exit_state`] on the parent body), then fall back to
+    /// `BodyId(0)` to pick up JS/TS two-level re-keyed entries (see
+    /// [`filter_seed_to_toplevel`]).  `None` for the top-level body and
+    /// for probes with no surrounding scope.
+    pub parent_body_id: Option<BodyId>,
+    /// Taint from enclosing/parent body scope, keyed by [`BindingKey`].
+    /// Read-only fallback for `Param` ops representing captured or
+    /// module-scope variables.  Used in multi-body analysis for lexical
+    /// containment propagation (top-level → function → closure).
+    pub global_seed: Option<&'a HashMap<BindingKey, VarTaint>>,
+    /// Per-call-site parameter seed for context-sensitive inline
+    /// analysis.  Indexed by callee's formal [`SsaOp::Param`] index: a
+    /// `Some(taint)` at index `i` seeds the callee's formal param `i`
+    /// with the caller's argument taint.  Out-of-range indices (e.g.
+    /// synthetic capture params emitted by scoped lowering) fall back
+    /// to [`Self::global_seed`].
+    pub param_seed: Option<&'a [Option<VarTaint>]>,
+    /// Per-call-site receiver seed for context-sensitive inline
+    /// analysis.  Mirrors [`Self::param_seed`] for [`SsaOp::SelfParam`]
+    /// reads, seeds the callee's implicit `this` / `self` slot with
+    /// the caller's method-receiver taint.
+    pub receiver_seed: Option<&'a VarTaint>,
+    /// Per-SSA-value constant lattice from constant propagation.
+    /// Used for SSA-level literal suppression at sinks.
+    pub const_values: Option<&'a crate::ssa::const_prop::ConstValues>,
+    /// Type facts from type analysis.
+    /// Used for type-aware sink filtering (e.g., suppress SQL injection for int-typed values).
+    pub type_facts: Option<&'a crate::ssa::type_facts::TypeFactResult>,
+    /// XML-parser config facts. Used to suppress XXE bits at parse-class
+    /// sinks whose receiver was provably hardened
+    /// (`setFeature(FEATURE_SECURE_PROCESSING, true)`, etc.).  Strictly
+    /// additive: `None` falls back to the existing flat / gated XXE
+    /// classification.
+    pub xml_parser_config: Option<&'a crate::ssa::xml_config::XmlParserConfigResult>,
+    /// XPath-receiver config facts.  Used to suppress XPATH_INJECTION at
+    /// `evaluate` / `compile` sinks whose receiver was provably bound to
+    /// an `XPathVariableResolver` (parameterised-XPath shape).  Strictly
+    /// additive: `None` falls back to the existing flat / gated XPATH
+    /// classification.
+    pub xpath_config: Option<&'a crate::ssa::xpath_config::XPathConfigResult>,
+    /// Precise per-function SSA summaries for intra-file callee resolution.
+    /// Checked before legacy FuncSummary resolution.
+    ///
+    /// Keyed by canonical [`FuncKey`], never bare function name, so
+    /// same-name functions in the same file cannot silently overwrite one
+    /// another.
+    pub ssa_summaries: Option<&'a HashMap<FuncKey, crate::summary::ssa_summary::SsaFuncSummary>>,
+    /// Extra label rules from user config (custom sources/sanitizers/sinks).
+    /// Used as fallback when `resolve_callee` finds no summary for an inner
+    /// arg callee, so label-only sanitizers still reduce sink caps.
+    pub extra_labels: Option<&'a [RuntimeLabelRule]>,
+    /// Pre-lowered + optimized SSA bodies for intra-file functions.
+    /// When present, enables context-sensitive inline analysis at call sites.
+    ///
+    /// Keyed by canonical [`FuncKey`] (same identity model as `ssa_summaries`).
+    pub callee_bodies: Option<&'a HashMap<FuncKey, CalleeSsaBody>>,
+    /// Cache for context-sensitive inline results. Uses `RefCell` for interior
+    /// mutability (safe: k=1 depth limit prevents re-entrancy during borrow).
+    pub(crate) inline_cache: Option<&'a RefCell<InlineCache>>,
+    /// Base-variable alias groups for alias-aware sanitization propagation.
+    /// When present, sanitization of `alias.field` also sanitizes `base.field`
+    /// for all must-aliased base names.
+    pub base_aliases: Option<&'a crate::ssa::alias::BaseAliasResult>,
+    /// Current inline analysis depth (0 = top-level caller). When >= 1,
+    /// inline analysis falls back to summary resolution (k=1 bound).
+    pub context_depth: u8,
+    /// Callback bindings: maps callee parameter name → resolved callee
+    /// [`FuncKey`].
+    ///
+    /// Populated during inline analysis when the caller passes a function
+    /// reference as an argument.  The value is a full `FuncKey` so that when
+    /// the callee invokes the parameter the call resolves back to the exact
+    /// same definition without re-entering bare-name lookup.
+    pub callback_bindings: Option<&'a HashMap<String, FuncKey>>,
+    /// Points-to analysis result: per-SSA-value abstract heap object sets.
+    /// When present, container taint flows through heap objects instead of
+    /// being merged directly into SSA values.
+    pub points_to: Option<&'a PointsToResult>,
+    /// Dynamic points-to set: populated at call sites by inter-procedural
+    /// container identity propagation from `param_container_to_return` summaries.
+    /// Uses `RefCell` for interior mutability (same pattern as `inline_cache`).
+    pub dynamic_pts: Option<&'a RefCell<HashMap<SsaValue, PointsToSet>>>,
+    /// Import alias bindings: local alias → (original name, module path).
+    /// Used in `resolve_callee` to map aliased import names back to their
+    /// original exported symbol before summary lookup.
+    pub import_bindings: Option<&'a crate::cfg::ImportBindings>,
+    /// Promisify alias bindings: `const alias = util.promisify(wrapped)` for
+    /// JS/TS.  Used in `resolve_callee` so summary lookup for `alias(...)` falls
+    /// back to `wrapped`'s summary.  Label-based sink/source detection is
+    /// handled by a CFG post-pass that unions the wrapped callee's labels into
+    /// every matching call-site's `info.taint.labels`.
+    pub promisify_aliases: Option<&'a crate::cfg::PromisifyAliases>,
+    /// Module aliases from `require()` calls: SSA value → possible module names.
+    /// Used to resolve dynamic dispatch (e.g., `lib.request()` where
+    /// `lib = require("http")`) for sink label matching.
+    pub module_aliases: Option<&'a HashMap<SsaValue, smallvec::SmallVec<[String; 2]>>>,
+    /// Static-map analysis result: SSA values whose concrete string value is
+    /// provably bounded to a finite set of literals (e.g. the result of
+    /// `map.get(x).unwrap_or("fallback")` over an all-literal-insert map).
+    /// When present, seeded into [`AbstractState`] at entry so downstream sink
+    /// suppression can clear command-injection findings whose payload is
+    /// provably metacharacter-free.
+    pub static_map: Option<&'a crate::ssa::static_map::StaticMapResult>,
+    /// When `true`, JS/TS formal parameters whose names strongly imply user
+    /// input (see [`crate::labels::is_js_ts_handler_param_name`]) are
+    /// auto-seeded with a `UserInput` source on entry.  Defaults to `false`
+    /// so summary probes and non-JS/TS pipelines keep their existing
+    /// baseline-subtraction semantics; the findings pipeline flips this on
+    /// to detect handler-style flows that have no registered caller, and
+    /// leaves it off for bodies with a known caller, whose inbound taint
+    /// arrives through summaries and inlining instead.
+    pub auto_seed_handler_params: bool,
+    /// Cross-file callee bodies sourced from
+    /// [`GlobalSummaries`].  Populated in pass 2 to enable
+    /// context-sensitive inline re-analysis across file boundaries the
+    /// same way `callee_bodies` enables it intra-file.  `None` preserves
+    /// non-cross-file behaviour for unit tests and non-cross-file
+    /// construction sites.
+    pub cross_file_bodies: Option<&'a crate::summary::GlobalSummaries>,
+    /// per-body field-sensitive points-to facts.
+    /// Populated only when [`crate::pointer::is_enabled()`].  When
+    /// present, [`SsaOp::FieldProj`] reads consult
+    /// [`SsaTaintState::field_taint`] for each `loc ∈ pt(receiver)`,
+    /// unioning the field-cell taint into the projected value.  Field
+    /// writes (synthetic base-update [`SsaOp::Assign`] instructions
+    /// emitted by SSA lowering) likewise record argument taint into
+    /// the matching cells.  Strict-additive: `None` reproduces today's
+    /// pointer-unaware behaviour.
+    pub pointer_facts: Option<&'a crate::pointer::PointsToFacts>,
+    /// Phase-09 cross-package import lookup: maps the caller-file's local
+    /// binding name (e.g. `escapeHtml`) to the canonical [`FuncKey`] of
+    /// the imported function in its own package's namespace.
+    ///
+    /// Populated by [`crate::taint::build_cross_package_func_keys`] from
+    /// each file's [`crate::cfg::FileCfg::resolved_imports`] before pass-2
+    /// taint analysis. Consumed by `resolve_callee_full` at step 0.7 to
+    /// look up the cross-package callee's SSA summary directly via
+    /// [`crate::summary::GlobalSummaries::get_ssa`].
+    ///
+    /// `None` (or empty map) when the file has no resolver-resolved
+    /// imports (non-JS/TS, no `ModuleGraph`, no resolved package boundary).
+    /// In that case step 0.7 is a no-op and resolution falls through to
+    /// the existing flat-name paths.
+    pub cross_package_imports: Option<&'a HashMap<String, FuncKey>>,
+    /// Phase-10 Next.js entry-point classification for the body
+    /// currently under analysis.  When `Some(_)`, every formal
+    /// [`SsaOp::Param`] in the entry block is seeded with
+    /// `Cap::all()` taint and a `TaintOrigin` whose
+    /// [`SourceKind`] is derived from the entry kind, mirroring an
+    /// HTTP request handler's adversary-controlled inputs.  `None`
+    /// preserves today's per-callsite seeding (`global_seed`,
+    /// `param_seed`, `auto_seed_handler_params`).
+    pub entry_kind: Option<crate::entry_points::EntryKind>,
+    /// Per-formal "bound from the request" flag, indexed by
+    /// `SsaOp::Param.index` (see `BodyMeta::param_route_capture`).
+    /// Used by the entry-kind seeding pass for Flask, Sinatra, FastAPI,
+    /// Spring and JAX-RS to restrict `Source(UserInput)` painting to
+    /// formals that are path captures (Python, Ruby) or request-bound
+    /// (Java).  `None` preserves the "seed every Param" behaviour for entry
+    /// kinds without per-formal gating (Express, Gin, AppRoute, ...).
+    pub param_route_capture: Option<&'a [bool]>,
+    /// True when the transfer is driving a per-parameter probe inside
+    /// [`crate::taint::ssa_transfer::summary_extract::extract_ssa_func_summary`]
+    /// rather than the pass-2 emission path.  The probes record chain-hop
+    /// sites onto the function's [`crate::summary::ssa_summary::SsaFuncSummary`];
+    /// pass-2 emission gates the same sites against the
+    /// `from_chain || file_rel != caller_namespace` predicate so single-hop
+    /// intra-file helpers keep call-site emission.  Probes set this flag
+    /// so `pick_primary_sink_sites` always promotes a deeper-callee site
+    /// into `event.primary_sink_site`, regardless of file boundary, so
+    /// `crate::taint::ssa_transfer::summary_extract` can flip
+    /// `from_chain=true` and persist the chain hop.  Default: false.
+    pub recording_summary: bool,
+    /// Summary probes only: seed the accessor field cell of formal
+    /// `.0` for field `.1` with probe taint, so the probe sees where a
+    /// getter read of that field on the parameter object flows.  See
+    /// [`crate::summary::field_flow`].
+    pub field_seed: Option<(usize, &'a str)>,
+}
 
 /// Per-predecessor state tracking for path-sensitive phi evaluation.
 /// Maps (successor_block_idx, predecessor_block_idx) → predecessor's exit state.
@@ -360,6 +577,8 @@ fn run_ssa_taint_internal(
     // Callee resolutions are reused across the worklist visits and the event
     // replay of this run.
     let _resolve_memo = ResolveMemoScope::enter(transfer);
+    #[cfg(not(feature = "dynamic"))]
+    let _public_address_memo = public_address::ProofMemoScope::enter(transfer);
 
     // Path-confinement gates: computed once for the whole body so the per-call
     // confinement passes (and their string-grammar name checks) are skipped in
@@ -1488,6 +1707,7 @@ fn classify_branch_cond(cond_text: &str) -> BranchCondClass {
     use crate::taint::path_state::{SentinelPolarity, sentinel_comparison_polarity};
 
     let (mut kind, mut target_var) = classify_condition_with_target(cond_text);
+    #[cfg(feature = "dynamic")]
     // A predicate compared against a sentinel (`ALLOWED.includes(x) ===
     // false`, `isValid(x) == False`, `A.indexOf(x) === -1`,
     // `M[x] === undefined`) is classified by its inner atom; the comparison
@@ -1504,6 +1724,26 @@ fn classify_branch_cond(cond_text: &str) -> BranchCondClass {
             | PredicateKind::RedirectValidator
             | PredicateKind::HostDenylistRejected
     );
+
+    #[cfg(not(feature = "dynamic"))]
+    // A predicate compared against a sentinel (`ALLOWED.includes(x) ===
+    // false`, `isValid(x) == False`, `A.indexOf(x) === -1`,
+    // `M[x] === undefined`) is classified by its inner atom; the comparison
+    // decides which edge the atom holds on.
+    let predicate_kind = matches!(
+        kind,
+        PredicateKind::ValidationCall
+            | PredicateKind::AllowlistCheck
+            | PredicateKind::TypeCheck
+            | PredicateKind::RelativeUrlValidated
+            | PredicateKind::LeadingSlashCheck
+            | PredicateKind::ProtocolRelativeCheck
+            | PredicateKind::ShellMetaValidated
+            | PredicateKind::RedirectValidator
+            | PredicateKind::HostDenylistRejected
+            | PredicateKind::PublicAddressValidated
+    );
+
     let sentinel = if predicate_kind || kind == PredicateKind::Comparison {
         sentinel_comparison_polarity(cond_text)
     } else {
@@ -1740,6 +1980,27 @@ fn compute_succ_states(
                         *op_is_eq,
                         cond_info,
                         transfer.interner,
+                    );
+                }
+
+                #[cfg(not(feature = "dynamic"))]
+                // `filter_var($ip, FILTER_VALIDATE_IP, <public only>)`: on the
+                // edge where the call returned the address, the address and
+                // the host and URL it was resolved from are cleared of SSRF.
+                if kind == PredicateKind::PublicAddressValidated
+                    && transfer.lang == Lang::Php
+                    && let Some(target) = class
+                        .target_var
+                        .as_deref()
+                        .filter(|t| cond_info.condition_vars.iter().any(|v| v == t))
+                {
+                    let validated = if true_polarity {
+                        &mut true_state
+                    } else {
+                        &mut false_state
+                    };
+                    public_address::apply_public_address_narrowing(
+                        validated, target, *cond, ssa, cfg, transfer, block.id,
                     );
                 }
 
@@ -4327,6 +4588,36 @@ fn compute_callback_bindings(
     callback_bindings
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Whether `q` is written on the caller's own instance with a self keyword
+/// (`this.m(..)`, `self.m(..)`, `$this->m(..)`, `static::m(..)`) and the
+/// caller's class defines a function named `q.name` in this file.  A bare
+/// call is not counted (in JS, Python and PHP it never reaches a method),
+/// nor is a Go receiver variable, which any value of another type can
+/// spell the same way.
+fn own_class_defines(transfer: &SsaTaintTransfer, callee: &str, q: &CalleeQuery<'_>) -> bool {
+    let Some(cc) = q.caller_container.filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    // The whole receiver, not only its last segment: `this.repo.m(..)` is
+    // a call on a field.
+    let receiver = ["::", "->", "."]
+        .iter()
+        .filter_map(|sep| callee.rfind(sep).map(|i| &callee[..i]))
+        .max_by_key(|r| r.len());
+    if !receiver.is_some_and(|r| matches!(r, "this" | "self" | "$this" | "static" | "Self" | "cls"))
+    {
+        return false;
+    }
+    let defined = |keys: &[&FuncKey]| keys.iter().any(|k| k.container == cc);
+    with_indexed_local_candidates(q.name, transfer.lang, defined).unwrap_or_else(|| {
+        transfer
+            .local_summaries
+            .keys()
+            .any(|k| k.lang == transfer.lang && k.name == q.name && k.container == cc)
+    })
+}
+
 fn inline_analyse_callee_with_seeds(
     callee: &str,
     args: &[SmallVec<[SsaValue; 2]>],
@@ -4358,6 +4649,7 @@ fn inline_analyse_callee_with_seeds(
         Some(container_raw)
     };
 
+    #[cfg(feature = "dynamic")]
     let intra_key = transfer.callee_bodies.and_then(|_| {
         resolve_local_func_key(
             transfer.local_summaries,
@@ -4367,6 +4659,30 @@ fn inline_analyse_callee_with_seeds(
             container_hint,
         )
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // A Rust method call only inlines a method that takes `self`.
+    let rust_method_call =
+        transfer.lang == Lang::Rust && crate::summary::rust_method_call_syntax(callee);
+
+    #[cfg(not(feature = "dynamic"))]
+    let method_target_ok =
+        |key: &FuncKey| -> bool { !rust_method_call || rust_method_target(transfer, key) };
+
+    #[cfg(not(feature = "dynamic"))]
+    let intra_key = transfer
+        .callee_bodies
+        .and_then(|_| {
+            resolve_local_func_key(
+                transfer.local_summaries,
+                transfer.lang,
+                transfer.namespace,
+                normalized,
+                container_hint,
+            )
+        })
+        .filter(|k| method_target_ok(k));
+
     let intra_body = intra_key
         .as_ref()
         .and_then(|k| transfer.callee_bodies.and_then(|cb| cb.get(k)));
@@ -4395,7 +4711,10 @@ fn inline_analyse_callee_with_seeds(
         let caller_container_opt = caller_container_for(transfer, caller_func);
         let caller_container: Option<&str> = caller_container_opt.as_deref();
         let receiver_type = receiver_type_prefix(transfer, *receiver);
+        #[cfg(feature = "dynamic")]
         let arity_hint = Some(args.len());
+
+        #[cfg(feature = "dynamic")]
         let query = CalleeQuery {
             name: normalized,
             caller_lang: transfer.lang,
@@ -4406,7 +4725,61 @@ fn inline_analyse_callee_with_seeds(
             receiver_var,
             arity: arity_hint,
         };
+
+        #[cfg(feature = "dynamic")]
         let key = gs.resolve_callee_unique(&query)?;
+
+        #[cfg(not(feature = "dynamic"))]
+        // SSA `args` may carry an implicit trailing group (chained-call
+        // operands), so a Rust method call counts its positional arguments
+        // from the CFG call, as the summary resolver does, before adding
+        // the receiver formal.
+        let positional = if rust_method_call {
+            cfg.node_weight(call_inst.cfg_node).and_then(|info| {
+                let uses = &info.call.arg_uses;
+                (!uses.is_empty() || args.is_empty()).then_some(uses.len())
+            })
+        } else {
+            Some(args.len())
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let arity_hint = crate::summary::call_site_arity(transfer.lang, callee, positional);
+
+        #[cfg(not(feature = "dynamic"))]
+        let query = CalleeQuery {
+            name: normalized,
+            caller_lang: transfer.lang,
+            caller_namespace: transfer.namespace,
+            caller_container,
+            receiver_type,
+            namespace_qualifier,
+            receiver_var,
+            arity: arity_hint,
+            caller_name: (!caller_func.is_empty()).then_some(caller_func),
+            receiver_class: cfg
+                .node_weight(call_inst.cfg_node)
+                .and_then(|info| info.call.receiver_decl_class.as_deref()),
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        let key = gs
+            .resolve_callee_unique(&query)
+            .filter(|k| method_target_ok(k))?;
+
+        #[cfg(not(feature = "dynamic"))]
+        // A call written on the caller's own instance (`this.m(..)`,
+        // `self.m(..)`) whose class defines `m` in this file targets that
+        // method.  The lookup above may land on a different function of the
+        // same leaf name (a free `m(req, res)` handler in another file, which
+        // arity widening admits); that body is not the target, so nothing is
+        // inlined and the call keeps its summary resolution.
+        if key.container.as_str() != caller_container.unwrap_or("")
+            && own_class_defines(transfer, callee, &query)
+        {
+            return None;
+        }
+
         let xfile_bodies = transfer.cross_file_bodies?;
         let body = xfile_bodies.get_body_shape(&key)?;
         xfile_source = Some(xfile_bodies);
@@ -4575,6 +4948,7 @@ fn inline_analyse_callee_with_seeds(
     } else {
         Some(param_seed.as_slice())
     };
+    #[cfg(feature = "dynamic")]
     // INVARIANT (`inline_cache` correctness across JS/TS pass-2 rounds):
     // `global_seed` MUST remain `None` on the child transfer.  The
     // per-file [`InlineCache`] is reused across all iterations of the
@@ -4661,6 +5035,96 @@ fn inline_analyse_callee_with_seeds(
         entry_kind: None,
         param_route_capture: None,
         recording_summary: transfer.recording_summary,
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    // INVARIANT (`inline_cache` correctness across JS/TS pass-2 rounds):
+    // `global_seed` MUST remain `None` on the child transfer.  The
+    // per-file [`InlineCache`] is reused across all iterations of the
+    // pass-2 convergence loop in `taint::mod::analyse_multi_body`; the
+    // cache is keyed by `(FuncKey, ArgTaintSig)` only, so if the
+    // inlined callee could read from a caller's `global_seed`, which
+    // is refined each round, the same cache key could map to two
+    // different return shapes across rounds, producing a
+    // non-reproducible fixed point.
+    //
+    // Today the invariant is preserved here (global_seed: None) so
+    // cache reuse is safe without calling
+    // [`inline_cache_clear_epoch`].  If a future refactor threads
+    // `global_seed` into inline analysis, it MUST also clear the
+    // inline cache at pass-2 round boundaries.  The test
+    // `inline_analyse_callee_does_not_thread_global_seed` in
+    // `ssa_transfer/tests.rs` fails loudly if this invariant is
+    // broken.
+    let child_transfer = SsaTaintTransfer {
+        lang: transfer.lang,
+        namespace: transfer.namespace,
+        interner: transfer.interner,
+        local_summaries: transfer.local_summaries,
+        global_summaries: transfer.global_summaries,
+        interop_edges: transfer.interop_edges,
+        owner_body_id: BodyId(0),
+        parent_body_id: None,
+        global_seed: None,
+        param_seed: param_seed_slice,
+        receiver_seed: receiver_seed.as_ref(),
+        const_values: Some(&callee_body.opt.const_values),
+        type_facts: Some(&callee_body.opt.type_facts),
+        xml_parser_config: Some(&callee_body.opt.xml_parser_config),
+        xpath_config: Some(&callee_body.opt.xpath_config),
+        ssa_summaries: transfer.ssa_summaries,
+        extra_labels: transfer.extra_labels,
+        base_aliases: Some(&callee_body.opt.alias_result),
+        callee_bodies: None, // no recursion into further inline analysis
+        inline_cache: None,
+        context_depth: transfer.context_depth + 1,
+        callback_bindings: cb_ref,
+        points_to: Some(&callee_body.opt.points_to),
+        dynamic_pts: None, // no inter-procedural container propagation at k>1
+        import_bindings: transfer.import_bindings,
+        promisify_aliases: transfer.promisify_aliases,
+        module_aliases: None, // callee body has its own const_values; module aliases not propagated
+        static_map: None, // static-map seeding is caller-body local, not propagated to inlined callees
+        // A callee being inlined has a caller by definition, and its
+        // `param_seed` says what that caller passes: an empty slot is an
+        // untainted argument, which the JS/TS name-based seed would turn
+        // into a phantom source.  Turning the seed off here also keeps the
+        // shared inline cache independent of which body inlined first.
+        auto_seed_handler_params: transfer.auto_seed_handler_params
+            && !matches!(transfer.lang, Lang::JavaScript | Lang::TypeScript),
+        cross_file_bodies: transfer.cross_file_bodies,
+        // Inline analysis re-lowers the callee in its own body-local
+        // location space; pointer facts are body-relative, so we don't
+        // forward the caller's facts. `PointsToSummary` is the
+        // cross-call substitute.
+        pointer_facts: None,
+        // The inlined callee body lives in another file with its own
+        // import view; the caller's `cross_package_imports` would
+        // resolve the callee's local names against the wrong package
+        // boundary. Each `CalleeSsaBody` carries its own map populated
+        // at lowering time from the source file's
+        // [`crate::cfg::FileCfg::resolved_imports`], so we can forward
+        // the *callee's* view here for transitive Phase 09 step 0.7
+        // resolution. SQLite-cached bodies (loaded with `node_meta`
+        // populated and `body_graph: None`) carry an empty map; we then
+        // recover the callee's import view from
+        // [`crate::summary::GlobalSummaries::get_cross_package_imports`]
+        // (populated in pass 1 from each file's resolved imports), so
+        // indexed-mode scans see the same step 0.7 hits as in-memory
+        // scans for transitive cross-package IPA inside the inlined
+        // frame.
+        cross_package_imports: if !callee_body.cross_package_imports.is_empty() {
+            Some(callee_body.cross_package_imports.as_ref())
+        } else {
+            transfer
+                .global_summaries
+                .and_then(|gs| gs.get_cross_package_imports(&callee_key.namespace))
+                .map(|arc| arc.as_ref())
+        },
+        entry_kind: None,
+        param_route_capture: None,
+        recording_summary: transfer.recording_summary,
+        field_seed: None,
     };
 
     // Use the callee's own body graph for inline analysis (per-body CFGs
@@ -6289,9 +6753,19 @@ pub(super) fn transfer_inst(
             // getCmd()`, `foo(getenv("X"))`) have no SSA value of their own,
             // so they join the siblings here.
             let mut operand_split = operands::split_call_operands(info, ssa, args, *receiver);
+            #[cfg(feature = "dynamic")]
             let nested_ops = (operand_split.is_some() || operands::may_hold_nested_sources(info))
                 .then(|| operands::NestedOperands::new(info, transfer))
                 .flatten();
+
+            #[cfg(not(feature = "dynamic"))]
+            let nested_ops = (operand_split.is_some()
+                || operands::may_hold_nested_sources(info)
+                || (field_flow::has_accessor_cells(state) && info.call.nested_calls.is_some()))
+            .then(|| operands::NestedOperands::new(info, transfer))
+            .flatten()
+            .map(|ops| ops.with_values(inst, ssa, cfg));
+
             if !nested_ops
                 .as_ref()
                 .is_some_and(|ops| ops.anchor_separable(info, transfer.lang))
@@ -6637,6 +7111,7 @@ pub(super) fn transfer_inst(
             // validation below: `'... ' + sort + ' LIMIT ' + req.query.limit`
             // is not validated just because `sort` passed an allowlist.
             let mut fresh_source_applied = false;
+            #[cfg(feature = "dynamic")]
             for lbl in &info.taint.labels {
                 if let DataLabel::Source(bits) = lbl {
                     if url_is_hardcoded_safe {
@@ -6645,6 +7120,35 @@ pub(super) fn transfer_inst(
                         continue;
                     }
                     fresh_source_applied |= !bits.is_empty();
+                    return_bits |= *bits;
+                    let callee_str = info.call.callee.as_deref().unwrap_or("");
+                    let source_kind = crate::labels::infer_source_kind(*bits, callee_str);
+                    let origin = TaintOrigin {
+                        node: inst.cfg_node,
+                        source_kind,
+                        source_span: None,
+                    };
+                    if !return_origins.iter().any(|o| o.node == inst.cfg_node) {
+                        return_origins.push(origin);
+                    }
+                }
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            // Union of the caps this node's own Source labels put on the
+            // result.
+            let mut node_source_bits = Cap::empty();
+
+            #[cfg(not(feature = "dynamic"))]
+            for lbl in &info.taint.labels {
+                if let DataLabel::Source(bits) = lbl {
+                    if url_is_hardcoded_safe {
+                        // Skip Source propagation, see network-fetch
+                        // source suppression rationale above.
+                        continue;
+                    }
+                    fresh_source_applied |= !bits.is_empty();
+                    node_source_bits |= *bits;
                     return_bits |= *bits;
                     let callee_str = info.call.callee.as_deref().unwrap_or("");
                     let source_kind = crate::labels::infer_source_kind(*bits, callee_str);
@@ -6710,6 +7214,15 @@ pub(super) fn transfer_inst(
                                     forget_abstract_value(state, arg_v);
                                 }
                             }
+                        }
+                        #[cfg(not(feature = "dynamic"))]
+                        if crate::labels::output_param_source_returns_status(
+                            transfer.lang.as_str(),
+                            callee,
+                        ) {
+                            return_bits = Cap::empty();
+                            return_origins.clear();
+                            binder_error_return = true;
                         }
                     }
                 }
@@ -6836,14 +7349,30 @@ pub(super) fn transfer_inst(
             let callee_summary = if info.call.callee_nesting == CalleeNesting::Hoisted {
                 None
             } else {
-                resolve_callee_typed(
-                    transfer,
-                    callee,
-                    caller_func,
-                    info.call.call_ordinal,
-                    arity_hint,
-                    *receiver,
-                )
+                #[cfg(feature = "dynamic")]
+                {
+                    resolve_callee_typed(
+                        transfer,
+                        callee,
+                        caller_func,
+                        info.call.call_ordinal,
+                        arity_hint,
+                        *receiver,
+                    )
+                }
+
+                #[cfg(not(feature = "dynamic"))]
+                {
+                    resolve_callee_typed(
+                        transfer,
+                        callee,
+                        caller_func,
+                        info.call.call_ordinal,
+                        arity_hint,
+                        *receiver,
+                        info.call.receiver_decl_class.as_deref(),
+                    )
+                }
             };
 
             // Capture container fields and return type regardless of whether
@@ -6876,6 +7405,25 @@ pub(super) fn transfer_inst(
                         transfer.interner,
                     );
                 }
+
+                #[cfg(not(feature = "dynamic"))]
+                // Accessor fields: a setter stores its argument into the
+                // receiver's field cell, a getter reads the cell back, and a
+                // filter-forwarding wrapper returns what the caller's filter
+                // leaves of its input.
+                apply_call_field_flow(
+                    inst,
+                    info,
+                    ssa,
+                    cfg,
+                    transfer,
+                    &resolved.field_flow,
+                    resolved.forwarded_filter,
+                    args,
+                    state,
+                    &mut return_bits,
+                    &mut return_origins,
+                );
 
                 // Capture abstract return for post-transfer injection
                 callee_return_abstract = resolved.return_abstract.clone();
@@ -7016,6 +7564,71 @@ pub(super) fn transfer_inst(
                         }
                         resolved_container_store = resolved.param_to_container_store.clone();
                     }
+                }
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            // Accessor facts of a method call whose name several functions
+            // share: what every candidate agrees on.
+            if callee_summary.is_none()
+                && transfer.lang == Lang::Php
+                && info.call.receiver.is_some()
+                && let Some(ff) =
+                    field_flow::method_field_flow(transfer, inst, info, ssa, cfg, callee)
+            {
+                apply_call_field_flow(
+                    inst,
+                    info,
+                    ssa,
+                    cfg,
+                    transfer,
+                    &ff,
+                    None,
+                    args,
+                    state,
+                    &mut return_bits,
+                    &mut return_origins,
+                );
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            // A setter whose argument holds a classified source
+            // (`$o->setEmail($_POST['email'])`) has the source as its callee
+            // and itself as the outer callee.
+            if callee_summary
+                .as_ref()
+                .is_none_or(|r| r.field_flow.param_to_self_field.is_empty())
+                && let Some(oc) = info.call.outer_callee.as_ref()
+            {
+                let outer = match resolve_callee_hinted(
+                    transfer,
+                    oc,
+                    caller_func,
+                    info.call.call_ordinal,
+                    arity_hint,
+                ) {
+                    Some(r) => Some(r.field_flow.clone()),
+                    None if transfer.lang == Lang::Php => {
+                        field_flow::method_field_flow(transfer, inst, info, ssa, cfg, oc)
+                    }
+                    None => None,
+                };
+                if let Some(outer) = outer.filter(|f| !f.param_to_self_field.is_empty()) {
+                    let mut no_bits = Cap::empty();
+                    let mut no_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+                    apply_call_field_flow(
+                        inst,
+                        info,
+                        ssa,
+                        cfg,
+                        transfer,
+                        &outer,
+                        None,
+                        args,
+                        state,
+                        &mut no_bits,
+                        &mut no_origins,
+                    );
                 }
             }
 
@@ -7273,9 +7886,16 @@ pub(super) fn transfer_inst(
                     {
                         if java_builder_store_op(info, args, receiver, transfer, c, state).is_some()
                         {
+                            #[cfg(feature = "dynamic")]
                             try_container_propagation(
                                 inst, info, args, receiver, state, transfer, c, ssa,
                             );
+
+                            #[cfg(not(feature = "dynamic"))]
+                            try_container_propagation(
+                                inst, info, args, receiver, state, transfer, c, ssa, None,
+                            );
+
                             break;
                         }
                     }
@@ -7292,6 +7912,7 @@ pub(super) fn transfer_inst(
                     strip_cap_from_call_args(args, receiver, state, Cap::UNAUTHORIZED_ID);
                 }
             } else if !resolved_callee {
+                #[cfg(feature = "dynamic")]
                 // Container operation propagation (push/pop/get/set/etc.)
                 // Try the primary callee first, then fall back to outer_callee
                 // (set when find_classifiable_inner_call overrides the callee,
@@ -7300,6 +7921,8 @@ pub(super) fn transfer_inst(
                 let mut container_handled = try_container_propagation(
                     inst, info, args, receiver, state, transfer, callee, ssa,
                 );
+
+                #[cfg(feature = "dynamic")]
                 if !container_handled {
                     if let Some(ref oc) = info.call.outer_callee {
                         container_handled = try_container_propagation(
@@ -7307,6 +7930,8 @@ pub(super) fn transfer_inst(
                         );
                     }
                 }
+
+                #[cfg(feature = "dynamic")]
                 if container_handled {
                     // When this call node is also a Source (e.g. items.push(req.query.item)
                     // where req.query.item triggers a Source label on the call), merge
@@ -7422,6 +8047,264 @@ pub(super) fn transfer_inst(
                     if return_bits.is_empty() {
                         return_bits = use_caps;
                         return_origins = use_origins;
+                    }
+
+                    // Validated-flow propagation through unresolved external
+                    // calls.  When every tainted argument's symbol is already
+                    // in `validated_must` at the call site, the call result
+                    // is derived solely from validated values, so its symbol
+                    // inherits the same `validated_must` / `validated_may`
+                    // status.  Without this, helper-validated taint that
+                    // crosses an external boundary (`db.execute(sanitisedSql)`,
+                    // `fetch(safeUrl)`, …) re-emerges as unvalidated taint at
+                    // the next sink (`res.json(result)`), reproducing the
+                    // residual finding in the patched fixture for
+                    // CVE-2026-25544 even though the SQL injection itself is
+                    // suppressed.
+                    if !return_bits.is_empty() && !fresh_source_applied {
+                        let mut all_args_validated = true;
+                        let mut any_tainted_arg = false;
+                        let check_value = |v: SsaValue, state: &SsaTaintState| -> Option<bool> {
+                            // Returns Some(true) if validated_must, Some(false)
+                            // if tainted-but-not-validated, None if not tainted.
+                            let taint = state.get(v)?;
+                            if taint.caps.is_empty() {
+                                return None;
+                            }
+                            let name = ssa
+                                .value_defs
+                                .get(v.0 as usize)
+                                .and_then(|vd| vd.var_name.as_deref())?;
+                            let sym = transfer.interner.get(name)?;
+                            Some(state.validated_must.contains(sym))
+                        };
+                        for arg_group in args {
+                            for &v in arg_group {
+                                if let Some(is_validated) = check_value(v, state) {
+                                    any_tainted_arg = true;
+                                    if !is_validated {
+                                        all_args_validated = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !all_args_validated {
+                                break;
+                            }
+                        }
+                        if all_args_validated {
+                            if let Some(rv) = receiver {
+                                if let Some(is_validated) = check_value(*rv, state) {
+                                    any_tainted_arg = true;
+                                    if !is_validated {
+                                        all_args_validated = false;
+                                    }
+                                }
+                            }
+                        }
+                        if any_tainted_arg && all_args_validated {
+                            if let Some(name) = ssa
+                                .value_defs
+                                .get(inst.value.0 as usize)
+                                .and_then(|vd| vd.var_name.as_deref())
+                            {
+                                if let Some(sym) = transfer.interner.get(name) {
+                                    state.validated_must.insert(sym);
+                                    state.validated_may.insert(sym);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(not(feature = "dynamic"))]
+                // Container operation propagation (push/pop/get/set/etc.)
+                // Try the primary callee first, then fall back to outer_callee
+                // (set when find_classifiable_inner_call overrides the callee,
+                // e.g. `parts.add(req.getParameter("input"))`, callee is
+                // "req.getParameter" but outer_callee is "parts.add").
+                let inline_source =
+                    (!return_bits.is_empty()).then_some((return_bits, &return_origins));
+
+                #[cfg(not(feature = "dynamic"))]
+                let mut container_handled = try_container_propagation(
+                    inst,
+                    info,
+                    args,
+                    receiver,
+                    state,
+                    transfer,
+                    callee,
+                    ssa,
+                    inline_source,
+                );
+
+                #[cfg(not(feature = "dynamic"))]
+                if !container_handled {
+                    if let Some(ref oc) = info.call.outer_callee {
+                        container_handled = try_container_propagation(
+                            inst,
+                            info,
+                            args,
+                            receiver,
+                            state,
+                            transfer,
+                            oc,
+                            ssa,
+                            inline_source,
+                        );
+                    }
+                }
+
+                #[cfg(not(feature = "dynamic"))]
+                if container_handled {
+                    // Fall through to write return_bits to inst.value if non-empty
+                    if return_bits.is_empty() {
+                        // Container ELEM read counterpart fires for
+                        // container_handled calls with no source label
+                        // (e.g. `cmd := arr.shift()`) whose taint comes
+                        // from the cell rather than an inline source.
+                        apply_container_elem_read_w4(inst, ssa, transfer, state);
+                        apply_container_read_receiver_validation(inst, ssa, transfer, state);
+                        if let Some(sib) = &sibling
+                            && !sib.caps.is_empty()
+                        {
+                            merge_taint_into(state, inst.value, sib.caps, &sib.origins);
+                        }
+                        return;
+                    }
+                } else {
+                    // Curl special case: propagate URL taint to handle
+                    if try_curl_url_propagation(inst, info, args, state) {
+                        if let Some(sib) = &sibling
+                            && !sib.caps.is_empty()
+                        {
+                            merge_taint_into(state, inst.value, sib.caps, &sib.origins);
+                        }
+                        return;
+                    }
+
+                    // Arg-to-arg propagation for known C/C++ functions (e.g.,
+                    // inet_pton). When an input arg is tainted, propagate to
+                    // all SSA values in the output arg positions.
+                    if let Some(prop) =
+                        crate::labels::arg_propagation(transfer.lang.as_str(), callee)
+                    {
+                        let mut input_caps = Cap::empty();
+                        let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+                        // A call nested in an input argument
+                        // (`curl_easy_escape(c, q, 0)`) applies its own
+                        // sanitizer or summary to the operands it wraps.
+                        let nested = operands::NestedOperands::new(info, transfer);
+                        for &from_pos in prop.from_args {
+                            if let Some(arg_group) = args.get(from_pos) {
+                                for &v in arg_group {
+                                    if let Some(taint) = state.get(v) {
+                                        let caps = nested
+                                            .as_ref()
+                                            .and_then(|ops| {
+                                                ops.value_caps(v, taint.caps, ssa, state)
+                                            })
+                                            .unwrap_or(taint.caps);
+                                        if caps.is_empty() {
+                                            continue;
+                                        }
+                                        input_caps |= caps;
+                                        for orig in &taint.origins {
+                                            push_origin_bounded(&mut input_origins, *orig);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !input_caps.is_empty() {
+                            for &to_pos in prop.to_args {
+                                if let Some(arg_group) = args.get(to_pos) {
+                                    for &arg_v in arg_group {
+                                        state.set(
+                                            arg_v,
+                                            VarTaint {
+                                                caps: input_caps,
+                                                origins: input_origins.clone(),
+                                                uses_summary: false,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // No labels and no summary, default propagation (gen/kill).
+                    // A SQL query call that declares its payload positions
+                    // (the query text) returns rows, not the text: values
+                    // bound through the other positions do not flow into the
+                    // result, only the receiver and the query text do.
+                    let (use_caps, use_origins) = match sql_query_payload_positions(info) {
+                        Some(payload) => {
+                            let (mut caps, mut origins) = match sql_query_text_field_names(info) {
+                                // Config-object form
+                                // (`pool.query({ text, values })`): only the
+                                // SQL text fields of the object are the
+                                // query, `values` is bound.
+                                Some(names) => {
+                                    collect_named_args_taint(args, state, ssa, &payload, &names)
+                                }
+                                None => collect_args_taint(args, &None, state, &payload),
+                            };
+                            if let Some(taint) = receiver.as_ref().and_then(|rv| state.get(*rv)) {
+                                caps |= taint.caps;
+                                for orig in &taint.origins {
+                                    push_origin_bounded(&mut origins, *orig);
+                                }
+                            }
+                            (caps, origins)
+                        }
+                        None => collect_args_taint(args, receiver, state, &[]),
+                    };
+                    if return_bits.is_empty() {
+                        return_bits = use_caps;
+                        return_origins = use_origins;
+                    } else if fresh_source_applied
+                        && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
+                    {
+                        // An operator-config environment read stands for the
+                        // read alone, not for the rest of the statement:
+                        // `Paths.get(System.getenv("DIR"), name)` and
+                        // `ENV["DIR"] + "/" + name` still carry whatever
+                        // `name` carries.  The CFG builder keeps that label
+                        // only when no variable in the statement is spelled
+                        // like the read's own path (`cfg::env_reads`), so the
+                        // other operands are data.  Their origins go first,
+                        // so the flow is reported from the attacker source.
+                        if !use_caps.is_empty() {
+                            return_bits |= use_caps;
+                            let mut origins = use_origins;
+                            for o in return_origins.drain(..) {
+                                push_origin_bounded(&mut origins, o);
+                            }
+                            return_origins = origins;
+                        }
+                    } else if fresh_source_applied && !use_caps.difference(return_bits).is_empty() {
+                        // A source that covers only some caps (the output of
+                        // a child process is a source for SHELL_ESCAPE only)
+                        // adds to what the arguments carry instead of
+                        // replacing it: `execSync('whois ' + domain)` still
+                        // returns text derived from `domain`.  When the
+                        // arguments already carry every cap of the source,
+                        // the result is the argument taint and keeps its
+                        // origins and validation.  A source that covers
+                        // every cap the arguments carry is unchanged.
+                        if use_caps.contains(node_source_bits) {
+                            return_bits = use_caps;
+                            return_origins = use_origins;
+                            fresh_source_applied = false;
+                        } else {
+                            return_bits |= use_caps;
+                            for orig in &use_origins {
+                                push_origin_bounded(&mut return_origins, *orig);
+                            }
+                        }
                     }
 
                     // Validated-flow propagation through unresolved external
@@ -8298,6 +9181,15 @@ pub(super) fn transfer_inst(
         }
 
         SsaOp::Param { .. } | SsaOp::SelfParam => {
+            #[cfg(not(feature = "dynamic"))]
+            // Summary field probe: the probed field of the probed formal.
+            if let (Some((probe_idx, field)), SsaOp::Param { index }) =
+                (transfer.field_seed, &inst.op)
+                && *index == probe_idx
+            {
+                field_flow::seed_probe_field(state, inst, field);
+            }
+
             // Seeding order for inbound taint on this body's param:
             //   1. Per-call-site seed (inline analysis only).
             //      `param_seed[index]` for `Param { index }`, or
@@ -9924,6 +10816,13 @@ fn collect_block_events(
             continue;
         }
 
+        #[cfg(not(feature = "dynamic"))]
+        // Sinks the callee reaches through fields of an argument object
+        // whose accessor cells hold stored taint.
+        if field_flow::has_accessor_cells(&state) {
+            field_flow::emit_param_field_sinks(inst, info, ssa, cfg, transfer, &state, events);
+        }
+
         let sink_info = resolve_sink_info(info, transfer);
         let mut sink_caps = sink_info.caps;
 
@@ -10546,6 +11445,7 @@ fn collect_block_events(
                 }
             }
         }
+        #[cfg(feature = "dynamic")]
         // That strip is node-wide: one sanitizing wrapper anywhere in the
         // arguments clears its caps for every argument, including operands it
         // does not wrap (`res.send(escapeHtml(t) + bio)`,
@@ -10554,6 +11454,18 @@ fn collect_block_events(
         // are collected: each value then keeps the caps that survive the calls
         // actually wrapping it, sanitizers and callee summaries alike.
         let nested_operands = operands::NestedOperands::for_sink(info, transfer);
+
+        #[cfg(not(feature = "dynamic"))]
+        // That strip is node-wide: one sanitizing wrapper anywhere in the
+        // arguments clears its caps for every argument, including operands it
+        // does not wrap (`res.send(escapeHtml(t) + bio)`,
+        // `Fprintf(w, f, html.EscapeString(a), b)`).  When the node records
+        // its call nesting, defer to a per-value pass after the tainted values
+        // are collected: each value then keeps the caps that survive the calls
+        // actually wrapping it, sanitizers and callee summaries alike.
+        let nested_operands = operands::NestedOperands::for_sink(info, transfer)
+            .map(|ops| ops.with_values(inst, ssa, cfg));
+
         if nested_operands.is_none() {
             sink_caps &= !arg_callee_strip;
         }
@@ -10857,6 +11769,20 @@ fn collect_block_events(
                 }
             }
             if tainted.is_empty() {
+                #[cfg(not(feature = "dynamic"))]
+                note_operator_only_sink(
+                    inst,
+                    info,
+                    &state,
+                    filter_caps,
+                    ssa,
+                    cfg,
+                    transfer,
+                    &sink_info.param_to_sink,
+                    positions_override,
+                    destination_override,
+                );
+
                 continue;
             }
             // A summary-resolved call reports the caps of the parameters the
@@ -11955,6 +12881,7 @@ fn builder_operand_caps(
         .unwrap_or(caps)
 }
 
+#[cfg(feature = "dynamic")]
 /// Handle container operations: propagate taint between receiver and arguments.
 ///
 /// **Store** operations (push, append, set, add, insert, etc.):
@@ -12322,6 +13249,387 @@ fn try_container_propagation(
         }
     }
 }
+#[cfg(not(feature = "dynamic"))]
+/// Handle container operations: propagate taint between receiver and arguments.
+///
+/// **Store** operations (push, append, set, add, insert, etc.):
+///   Merge value-argument taint into receiver SSA value.
+///
+/// **Load** operations (pop, get, join, shift, values, etc.):
+///   Propagate receiver taint to the instruction's result value.
+///
+/// Returns `true` if the operation was handled and the caller should skip
+/// default propagation.
+fn try_container_propagation(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    args: &[SmallVec<[SsaValue; 2]>],
+    receiver: &Option<SsaValue>,
+    state: &mut SsaTaintState,
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    ssa: &SsaBody,
+    inline_source: Option<(Cap, &SmallVec<[TaintOrigin; 2]>)>,
+) -> bool {
+    let lang = transfer.lang;
+    use crate::ssa::pointsto::{ContainerOp, classify_container_op};
+
+    let mut is_builder_store = false;
+    let op = match classify_container_op(callee, lang) {
+        Some(op) => op,
+        None => match java_builder_store_op(info, args, receiver, transfer, callee, state) {
+            Some(op) => {
+                is_builder_store = true;
+                op
+            }
+            None => return false,
+        },
+    };
+
+    // A static call on a Java class (`Paths.get(p)`) is not a container
+    // operation.  Scoped lowering gives the free class name a synthetic
+    // Param, so it would read as a load from a container named `Paths` and
+    // drop the argument taint.  Plain lowering leaves that receiver unset;
+    // treat the class receiver the same way.
+    let receiver = &receiver.filter(|&r| !(lang == Lang::Java && is_java_class_receiver(ssa, r)));
+
+    // Resolve the container SSA value.
+    // Languages with `Kind::CallMethod` (Java, Ruby, PHP, Rust, etc.) set
+    // `receiver` explicitly. For languages like JS/TS where method calls are
+    // `Kind::CallFn`, the receiver is embedded in the args. We find it by
+    // looking for an SSA value whose var_name matches the receiver portion
+    // of the dotted callee (e.g. "items" from "items.push").
+    let resolve_container = |recv: &Option<SsaValue>| -> Option<SsaValue> {
+        if let Some(v) = *recv {
+            return Some(v);
+        }
+        // Go append: no receiver, arg 0 is the slice
+        if lang == Lang::Go {
+            return args.first().and_then(|a| a.first().copied());
+        }
+        // For dotted callees like "items.push", find the SSA value for "items"
+        let dot_pos = callee.rfind('.')?;
+        let receiver_name = &callee[..dot_pos];
+        // Search all arg groups for an SSA value with matching var_name
+        for arg_group in args {
+            for &v in arg_group {
+                if let Some(def) = ssa.value_defs.get(v.0 as usize) {
+                    if def.var_name.as_deref() == Some(receiver_name) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    match op {
+        ContainerOp::Store {
+            value_args,
+            index_arg,
+        } => {
+            let container_val = match resolve_container(receiver) {
+                Some(v) => v,
+                None => return false,
+            };
+
+            // For Go `append`, args[0] is the slice itself and value args
+            // follow at index 1.  For method-style container ops the receiver
+            // is a separate channel on `SsaOp::Call.receiver`, so `args`
+            // contains positional arguments only.
+            let arg_offset = if lang == Lang::Go && receiver.is_none() {
+                1usize
+            } else {
+                0
+            };
+
+            // Resolve index argument to HeapSlot (Index(n) or Elements).
+            let slot = resolve_op_slot(
+                index_arg,
+                arg_offset,
+                args,
+                &info.call.arg_string_literals,
+                ssa,
+                transfer,
+            );
+
+            // Collect taint from value argument(s).  A builder append is one
+            // node for the whole chain, so each value is narrowed by the
+            // calls that wrap it there.
+            let builder_nested = is_builder_store
+                .then(|| operands::NestedOperands::for_call_chain(info, transfer))
+                .flatten();
+            let mut val_caps = Cap::empty();
+            let mut val_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+            for &arg_idx in &value_args {
+                let effective_idx = arg_idx + arg_offset;
+                if let Some(arg_vals) = args.get(effective_idx) {
+                    for &v in arg_vals {
+                        if let Some(taint) = state.get(v) {
+                            let caps = if is_builder_store {
+                                builder_operand_caps(
+                                    builder_nested.as_ref(),
+                                    v,
+                                    taint.caps,
+                                    ssa,
+                                    transfer,
+                                    state,
+                                )
+                            } else {
+                                taint.caps
+                            };
+                            if caps.is_empty() {
+                                continue;
+                            }
+                            val_caps |= caps;
+                            for orig in &taint.origins {
+                                push_origin_bounded(&mut val_origins, *orig);
+                            }
+                        }
+                    }
+                }
+            }
+            // A store such as items.push(req.query.item) can carry its
+            // argument's Source label on the outer call. Loads carry the
+            // source on their result and never write it back to the receiver.
+            if let Some((caps, origins)) = inline_source {
+                if let Some(pts) = lookup_pts(transfer, container_val) {
+                    state
+                        .heap
+                        .store_set(&pts, HeapSlot::Elements, caps, origins);
+                }
+                merge_taint_into(state, container_val, caps, origins);
+            }
+
+            if val_caps.is_empty() {
+                return true; // Container op handled, but no taint to propagate
+            }
+
+            // When points-to info available, store through heap objects
+            if let Some(pts) = lookup_pts(transfer, container_val) {
+                state.heap.store_set(&pts, slot, val_caps, &val_origins);
+                // For Go append, result also points to same heap objects
+                if lang == Lang::Go && receiver.is_none() {
+                    if let Some(ht) = state.heap.load_set(&pts, HeapSlot::Elements) {
+                        state.set(
+                            inst.value,
+                            VarTaint {
+                                caps: ht.caps,
+                                origins: ht.origins,
+                                uses_summary: false,
+                            },
+                        );
+                    }
+                }
+                return true;
+            }
+            // Fallback: direct SSA value taint (no pts info for this container)
+            merge_taint_into(state, container_val, val_caps, &val_origins);
+
+            // For Go append, the result is the new slice, propagate merged taint
+            if lang == Lang::Go && receiver.is_none() {
+                if let Some(merged) = state.get(container_val) {
+                    state.set(inst.value, merged.clone());
+                }
+            }
+
+            true
+        }
+        ContainerOp::Load { index_arg } => {
+            let container_val = match resolve_container(receiver) {
+                Some(v) => v,
+                None => {
+                    // Java safe-lookup field fallback: when the receiver is a
+                    // free identifier (no SSA value to look up) and the
+                    // callee text is `<NAME>.get`, check whether `<NAME>`
+                    // is a class field whose initializer is a recognised
+                    // safe map (`final ... = Map.of(literal, literal,
+                    // ...)`).  In that case the lookup result is bounded
+                    // to the literal value set, so a tainted key cannot
+                    // taint the result; leave `inst.value` untainted and
+                    // claim the call as handled.
+                    if lang == Lang::Java && try_java_safe_field_lookup_load(callee) {
+                        return true;
+                    }
+                    return false;
+                }
+            };
+
+            // Resolve index argument to HeapSlot.
+            // For Go container ops, args[0] is the container itself (value args
+            // start at 1).  For method-style calls the receiver is a separate
+            // channel, so `args` holds positional arguments from index 0.
+            let arg_offset = if lang == Lang::Go && receiver.is_none() {
+                1usize
+            } else {
+                0
+            };
+            let slot = resolve_op_slot(
+                index_arg,
+                arg_offset,
+                args,
+                &info.call.arg_string_literals,
+                ssa,
+                transfer,
+            );
+
+            // When points-to info available, load from heap objects
+            if let Some(pts) = lookup_pts(transfer, container_val) {
+                if let Some(ht) = state.heap.load_set(&pts, slot) {
+                    state.set(
+                        inst.value,
+                        VarTaint {
+                            caps: ht.caps,
+                            origins: ht.origins,
+                            uses_summary: false,
+                        },
+                    );
+                }
+                return true;
+            }
+            // Fallback: direct SSA value taint
+            if let Some(taint) = state.get(container_val) {
+                state.set(inst.value, taint.clone());
+            }
+            true
+        }
+        ContainerOp::Writeback { dest_arg } => {
+            // Receiver carries the source taint (e.g.
+            // `json.NewDecoder(r.Body).Decode(&dest)`, the decoder's
+            // receiver chain is tainted by `r.Body`).  Propagate that taint
+            // into the call's destination argument so downstream sinks see
+            // the flow through the decoded struct.
+            //
+            // Go method calls lower to `Kind::CallFn` with the receiver
+            // implicit in the dotted callee text (`d.Decode`), there's no
+            // explicit `receiver` channel and no slice-as-arg-0 convention
+            // (unlike Go's `append`), so the existing `resolve_container`
+            // helper either returns the wrong value or `None` here.  Look
+            // up the receiver SSA value by var-name from the callee prefix.
+            // Detect a chained-call receiver shape (`a.b(c).d(e)`) where
+            // the receiver of the writeback method is itself a call
+            // expression, so its return value never gets a separate SSA
+            // value and there is no `var_name` to look up.
+            //
+            // For `json.NewDecoder(r.Body).Decode(emoji)` the callee text
+            // is `"json.NewDecoder(r.Body).Decode"`: parens appear inside
+            // the dotted prefix.  In that case we fall back to unioning
+            // the taint of every implicit-arg group (the synth-source
+            // bindings produced by `walk_chain_inner_call_args`) and
+            // treating that as the receiver taint.
+            let chain_shape = {
+                let dot_pos = callee.rfind('.');
+                match dot_pos {
+                    Some(p) => callee[..p].contains('('),
+                    None => false,
+                }
+            };
+            let recv_val = if let Some(v) = *receiver {
+                Some(v)
+            } else if !chain_shape && let Some(dot_pos) = callee.rfind('.') {
+                let recv_name = &callee[..dot_pos];
+                let mut found = None;
+                'outer: for arg_group in args {
+                    for &v in arg_group {
+                        if let Some(def) = ssa.value_defs.get(v.0 as usize) {
+                            if def.var_name.as_deref() == Some(recv_name) {
+                                found = Some(v);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                if found.is_none() {
+                    // Receiver isn't in args (Go CallFn).  Search the SSA
+                    // body for a value whose var_name matches the receiver.
+                    for (idx, def) in ssa.value_defs.iter().enumerate() {
+                        if def.var_name.as_deref() == Some(recv_name) {
+                            found = Some(SsaValue(idx as u32));
+                            break;
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let recv_taint = if let Some(v) = recv_val {
+                if let Some(t) = state.get(v) {
+                    t.clone()
+                } else if chain_shape {
+                    // Receiver SSA value found but carries no direct
+                    // taint, fall through to chain-shape arg union.
+                    let mut caps = Cap::empty();
+                    let mut origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+                    for (idx, arg_group) in args.iter().enumerate() {
+                        if idx == dest_arg {
+                            continue;
+                        }
+                        for &v in arg_group {
+                            if let Some(t) = state.get(v) {
+                                caps |= t.caps;
+                                for orig in &t.origins {
+                                    push_origin_bounded(&mut origins, *orig);
+                                }
+                            }
+                        }
+                    }
+                    if caps.is_empty() {
+                        return true;
+                    }
+                    VarTaint {
+                        caps,
+                        origins,
+                        uses_summary: false,
+                    }
+                } else {
+                    return true; // claimed but receiver carries no taint
+                }
+            } else if chain_shape {
+                // Sum taint across every arg group except the destination
+                // arg.  In the chained shape, synth-source bindings
+                // emitted by `walk_chain_inner_call_args` land in the
+                // implicit-arg slot (`info.taint.uses` → `args[N]`); the
+                // dest_arg itself is the writeback's destination, never
+                // a source.
+                let mut caps = Cap::empty();
+                let mut origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+                for (idx, arg_group) in args.iter().enumerate() {
+                    if idx == dest_arg {
+                        continue;
+                    }
+                    for &v in arg_group {
+                        if let Some(t) = state.get(v) {
+                            caps |= t.caps;
+                            for orig in &t.origins {
+                                push_origin_bounded(&mut origins, *orig);
+                            }
+                        }
+                    }
+                }
+                if caps.is_empty() {
+                    return true;
+                }
+                VarTaint {
+                    caps,
+                    origins,
+                    uses_summary: false,
+                }
+            } else {
+                if std::env::var("NYX_DEBUG_WRITEBACK").is_ok() {
+                    eprintln!("  writeback: no receiver SSA value for callee {callee:?}");
+                }
+                return false;
+            };
+            // For method-call form, the receiver is implicit in the callee
+            // string and `args` holds positional args starting at 0.
+            if let Some(arg_vals) = args.get(dest_arg) {
+                taint_writeback_dest(state, transfer, arg_vals, &recv_taint);
+            }
+            true
+        }
+    }
+}
 
 /// Taint the destination pointer of a decode-into call
 /// (`dec.Decode(&dest)`, `c.ShouldBindJSON(&dest)`) at three layers:
@@ -12367,6 +13675,7 @@ fn taint_writeback_dest(
     }
 }
 
+#[cfg(feature = "dynamic")]
 /// Find the container receiver SSA value for a container operation.
 /// Reuses the same logic as `try_container_propagation`'s resolve_container.
 fn find_container_receiver(
@@ -12441,6 +13750,106 @@ fn merge_taint_into(
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Accessor and filter-forwarding effects of a call whose callee resolved to
+/// `resolved` (see [`crate::summary::field_flow`]):
+///
+/// * setter calls store their arguments into the accessor cells of the
+///   object they run on, the op's own call and, through the node's
+///   nested-call record, the links of a fluent chain;
+/// * a getter call returns its field's cell;
+/// * a wrapper that forwards its filter parameter to PHP `filter_input` /
+///   `filter_var` returns what the filter named at this call site leaves of
+///   the request value or of its value argument.
+#[allow(clippy::too_many_arguments)]
+fn apply_call_field_flow(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    transfer: &SsaTaintTransfer,
+    field_flow: &crate::summary::field_flow::FieldFlowSummary,
+    forwarded_filter: Option<crate::summary::field_flow::ForwardedFilter>,
+    args: &[SmallVec<[SsaValue; 2]>],
+    state: &mut SsaTaintState,
+    return_bits: &mut Cap,
+    return_origins: &mut SmallVec<[TaintOrigin; 2]>,
+) {
+    if let Some(ff) = forwarded_filter {
+        let code = crate::summary::field_flow::php_filter_arg_code(
+            info.call.php_filter_args,
+            ff.filter_param as usize,
+        );
+        if let Some(effect) = crate::summary::field_flow::PhpFilterEffect::from_code(code) {
+            let keep = effect.surviving_caps();
+            match ff.value_param {
+                None if !keep.is_empty() => {
+                    *return_bits |= keep;
+                    if !return_origins.iter().any(|o| o.node == inst.cfg_node) {
+                        push_origin_bounded(
+                            return_origins,
+                            TaintOrigin {
+                                node: inst.cfg_node,
+                                source_kind: SourceKind::UserInput,
+                                source_span: None,
+                            },
+                        );
+                    }
+                }
+                None => {}
+                Some(value_param) => {
+                    for &v in args.get(value_param as usize).into_iter().flatten() {
+                        if let Some(t) = state.get(v) {
+                            let caps = t.caps & keep;
+                            if !caps.is_empty() {
+                                *return_bits |= caps;
+                                for o in &t.origins {
+                                    push_origin_bounded(return_origins, *o);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ff = field_flow;
+    if ff.is_empty() {
+        return;
+    }
+    let tree = info.call.nested_calls.as_deref();
+    if !ff.param_to_self_field.is_empty() || ff.returns_self {
+        match tree {
+            Some(_) => {
+                if let Some(ops) = operands::NestedOperands::for_call_chain(info, transfer)
+                    .map(|ops| ops.with_values(inst, ssa, cfg))
+                {
+                    ops.apply_setters(state);
+                }
+            }
+            None => field_flow::apply_direct_setter(inst, info, ssa, transfer, ff, state),
+        }
+    }
+    // A getter on a plain receiver (no chain below the op's own call).
+    let chained = tree.is_some_and(|t| {
+        t.anchor.is_some_and(|a| {
+            t.calls
+                .iter()
+                .any(|c| c.parent == Some(a) && c.slot == crate::cfg::CallSlot::Receiver)
+        })
+    });
+    if !chained
+        && field_flow::has_accessor_cells(state)
+        && let Some(t) = field_flow::direct_getter_taint(inst, info, ssa, ff, state)
+    {
+        *return_bits |= t.caps;
+        for o in &t.origins {
+            push_origin_bounded(return_origins, *o);
+        }
+    }
+}
+
 /// Resolve sink caps from labels or callee summary.
 /// Resolved sink information: aggregate caps plus optional per-parameter detail.
 struct SinkInfo {
@@ -12493,6 +13902,7 @@ fn resolve_sink_info(info: &NodeInfo, transfer: &SsaTaintTransfer) -> SinkInfo {
     } else {
         Some(info.call.arg_uses.len())
     };
+    #[cfg(feature = "dynamic")]
     let primary = info
         .call
         .callee
@@ -12501,6 +13911,31 @@ fn resolve_sink_info(info: &NodeInfo, transfer: &SsaTaintTransfer) -> SinkInfo {
         .and_then(|c| {
             resolve_callee_hinted(transfer, c, caller_func, info.call.call_ordinal, arity_hint)
         });
+
+    #[cfg(not(feature = "dynamic"))]
+    let primary = info
+        .call
+        .callee
+        .as_ref()
+        .filter(|_| info.call.callee_nesting != CalleeNesting::Hoisted)
+        .and_then(|c| {
+            resolve_callee_full(
+                transfer,
+                c,
+                caller_func,
+                info.call.call_ordinal,
+                arity_hint,
+                None,
+                ReceiverDecl {
+                    class: info.call.receiver_decl_class.as_deref(),
+                    // Only Java can dispatch without an explicit receiver class.
+                    // Other calls share the ordinary resolution memo entry.
+                    dispatch: transfer.global_summaries.is_some()
+                        && (transfer.lang == Lang::Java || info.call.receiver_decl_class.is_some()),
+                },
+            )
+        });
+
     if let Some(r) = primary.filter(|r| !r.sink_caps.is_empty()) {
         return SinkInfo {
             caps: r.sink_caps,
@@ -12594,6 +14029,546 @@ fn request_bound_formal(ssa: &SsaBody, transfer: &SsaTaintTransfer, name: &str) 
         }
         _ => false,
     })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// No attacker-capable taint reached this sink.  Record whether
+/// operator-config taint (`Cap::OPERATOR_CONFIG`, an environment read the
+/// CFG builder proved names operator config) does, in the payload positions
+/// [`collect_tainted_sink_values`] checks, and whether the payload is then
+/// proven to hold nothing but constants and such reads
+/// ([`state::OperatorSinkFact`]).  Only the body's own analysis records a
+/// fact: an inlined callee evaluated under one call site's arguments says
+/// nothing about other calls.
+#[allow(clippy::too_many_arguments)]
+fn note_operator_only_sink(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    state: &SsaTaintState,
+    sink_caps: Cap,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    transfer: &SsaTaintTransfer,
+    param_to_sink: &[(usize, Cap)],
+    positions_override: Option<&[usize]>,
+    destination_override: Option<&[String]>,
+) {
+    if transfer.context_depth > 0
+        || transfer.param_seed.is_some()
+        || sink_caps.intersects(Cap::OPERATOR_CONFIG)
+        || !inst_use_values(inst).iter().any(|v| {
+            state
+                .get(*v)
+                .is_some_and(|t| t.caps.intersects(Cap::OPERATOR_CONFIG))
+        })
+    {
+        return;
+    }
+    let operator_params: SmallVec<[(usize, Cap); 4]> = param_to_sink
+        .iter()
+        .map(|&(idx, _)| (idx, Cap::OPERATOR_CONFIG))
+        .collect();
+    let reached = collect_tainted_sink_values(
+        inst,
+        info,
+        state,
+        Cap::OPERATOR_CONFIG,
+        ssa,
+        cfg,
+        transfer,
+        &operator_params,
+        positions_override,
+        destination_override,
+    );
+    if !reached
+        .iter()
+        .any(|(_, caps, _)| caps.difference(Cap::OPERATOR_CONFIG).is_empty())
+    {
+        return;
+    }
+    let payload = sink_payload_values(
+        inst,
+        info,
+        ssa,
+        param_to_sink,
+        positions_override,
+        destination_override,
+    );
+    // A sink that is a function of this file passing its parameter on to
+    // the real sink (`def system(cmd): subprocess.call(cmd)`): the
+    // structural rule leaves this body's own formals in its payload to the
+    // callers (a literal beside a formal raises nothing there), so an
+    // operator read beside them does not either.  A direct sink keeps
+    // failing the proof on a formal.
+    let formals_ok = info.call.callee.as_deref().is_some_and(|c| {
+        let own = ["self.", "this.", "$this->"]
+            .iter()
+            .find_map(|p| c.strip_prefix(p))
+            .unwrap_or(c);
+        transfer.local_summaries.keys().any(|k| k.name == own)
+    });
+    let is_formal = |name: &str| {
+        formals_ok
+            && transfer.local_summaries.iter().any(|(k, s)| {
+                info.ast.enclosing_func.as_deref() == Some(k.name.as_str())
+                    && s.param_names.iter().any(|p| p == name)
+            })
+    };
+    // Lowering drops an argument identifier it has no SSA definition for (a
+    // global, a module-level binding, a formal some lowerings do not
+    // materialise).  Such a name is an input the proof cannot see, so it
+    // fails the proof, unless it is a formal the proof accepts anyway.
+    let idents_resolved = sink_payload_idents(
+        info,
+        param_to_sink,
+        positions_override,
+        destination_override,
+    )
+    .into_iter()
+    .all(|name| {
+        is_formal(name)
+            || payload
+                .iter()
+                .any(|v| ssa.def_of(*v).var_name.as_deref() == Some(name))
+    });
+    let operator_only = !payload.is_empty()
+        && idents_resolved
+        && payload_is_operator_config(&payload, ssa, cfg, state, transfer, formals_ok);
+    let roots: SmallVec<[SsaValue; 4]> = reached.iter().map(|(v, _, _)| *v).collect();
+    let unsanitized = !payload_args_sanitized(info, sink_caps, positions_override, transfer)
+        && operator_reaches_unsanitized(&roots, ssa, cfg, state, sink_caps);
+    state::record_operator_sink_fact(
+        info.ast.span,
+        OperatorSinkFact {
+            caps: sink_caps,
+            operator_only,
+            unsanitized,
+        },
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when every payload argument of the sink is wrapped in a call
+/// labelled as a sanitizer covering `sink_caps` (`system(escapeshellarg($x))`).
+/// The engine strips those caps at the sink, so a value read there through
+/// the wrappers produced no finding before environment reads stopped being
+/// attacker sources.
+fn payload_args_sanitized(
+    info: &NodeInfo,
+    sink_caps: Cap,
+    positions_override: Option<&[usize]>,
+    transfer: &SsaTaintTransfer,
+) -> bool {
+    let sanitizes = |i: usize| {
+        info.arg_callees
+            .get(i)
+            .and_then(|c| c.as_deref())
+            .is_some_and(|callee| {
+                crate::labels::classify_all(transfer.lang.as_str(), callee, transfer.extra_labels)
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Sanitizer(c) if sink_caps.difference(*c).is_empty()))
+            })
+    };
+    match positions_override.or(info.call.sink_payload_args.as_deref()) {
+        Some(positions) => !positions.is_empty() && positions.iter().all(|&p| sanitizes(p)),
+        None => !info.arg_callees.is_empty() && (0..info.arg_callees.len()).all(sanitizes),
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True unless every def chain from the operator-config values `roots`
+/// back to an environment read passes a sanitizer call covering
+/// `sink_caps` that takes the value as a positional argument
+/// (`safe = Shellwords.escape(tool)`).  Before environment reads stopped
+/// being attacker sources, such a chain produced a taint finding at the
+/// sink, which kept the AST pattern on its line.  A chain the walk cannot
+/// follow, or one past the budget, counts as unsanitized.
+fn operator_reaches_unsanitized(
+    roots: &[SsaValue],
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    state: &SsaTaintState,
+    sink_caps: Cap,
+) -> bool {
+    const BUDGET: usize = 64;
+    let operator = |v: SsaValue| {
+        state
+            .get(v)
+            .is_some_and(|t| t.caps.intersects(Cap::OPERATOR_CONFIG))
+    };
+    let mut seen: SmallVec<[SsaValue; 16]> = SmallVec::new();
+    let mut stack: SmallVec<[SsaValue; 16]> = SmallVec::from_slice(roots);
+    while let Some(v) = stack.pop() {
+        if seen.contains(&v) {
+            continue;
+        }
+        if seen.len() >= BUDGET {
+            return true;
+        }
+        seen.push(v);
+        let Some(def) = find_inst_for_value(v, ssa) else {
+            return true;
+        };
+        let tainted: SmallVec<[SsaValue; 4]> = def
+            .uses_iter()
+            .into_iter()
+            .filter(|u| operator(*u))
+            .collect();
+        if tainted.is_empty() {
+            // The operator-config value starts here.
+            return true;
+        }
+        if sanitizer_call_takes(def, &cfg[def.cfg_node], &tainted, sink_caps) {
+            continue;
+        }
+        stack.extend(tainted);
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `def` is a call labelled as a sanitizer covering `sink_caps`
+/// and each of `tainted` reaches it only as a positional argument, so the
+/// sanitizer's result is what the value becomes.  An operand that is the
+/// receiver, or that the statement uses outside the call's arguments
+/// (`escape(a) + b`), is not sanitized by it.
+fn sanitizer_call_takes(
+    def: &SsaInst,
+    node: &NodeInfo,
+    tainted: &[SsaValue],
+    sink_caps: Cap,
+) -> bool {
+    let covers = node
+        .taint
+        .labels
+        .iter()
+        .any(|l| matches!(l, DataLabel::Sanitizer(c) if sink_caps.difference(*c).is_empty()));
+    let SsaOp::Call { args, receiver, .. } = &def.op else {
+        return false;
+    };
+    let arity = node.call.arg_uses.len().min(args.len());
+    covers
+        && tainted.iter().all(|t| {
+            *receiver != Some(*t)
+                && args[..arity].iter().any(|g| g.contains(t))
+                && !args[arity..].iter().any(|g| g.contains(t))
+        })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The SSA values a sink reads as payload, chosen the way
+/// [`collect_tainted_sink_values`] chooses them: the gated payload positions
+/// when the sink has them, else the summary's sink parameters, else every
+/// value the instruction uses (receiver included).
+fn sink_payload_values(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    ssa: &SsaBody,
+    param_to_sink: &[(usize, Cap)],
+    positions_override: Option<&[usize]>,
+    destination_override: Option<&[String]>,
+) -> SmallVec<[SsaValue; 8]> {
+    let mut out: SmallVec<[SsaValue; 8]> = SmallVec::new();
+    let positions = positions_override.or(info.call.sink_payload_args.as_deref());
+    if let (Some(positions), SsaOp::Call { args, .. }) = (positions, &inst.op) {
+        let names = destination_override.or(info.call.destination_uses.as_deref());
+        for &pos in positions {
+            for &v in args.get(pos).into_iter().flatten() {
+                let keep = names.is_none_or(|names| {
+                    ssa.def_of(v)
+                        .var_name
+                        .as_deref()
+                        .is_some_and(|vn| names.iter().any(|n| n == vn))
+                });
+                if keep {
+                    out.push(v);
+                }
+            }
+        }
+        return out;
+    }
+    if let (false, SsaOp::Call { args, .. }) = (param_to_sink.is_empty(), &inst.op) {
+        for &(idx, _) in param_to_sink {
+            out.extend(args.get(idx).into_iter().flatten().copied());
+        }
+        return out;
+    }
+    out.extend(inst_use_values(inst));
+    out
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The CFG identifiers of the payload [`sink_payload_values`] reads, before
+/// lowering resolved them to SSA values: the identifiers of the payload
+/// argument positions (narrowed to the destination names when the sink
+/// gives them, as [`sink_payload_values`] narrows the values), or of every
+/// positional argument when the sink names no positions.
+fn sink_payload_idents<'i>(
+    info: &'i NodeInfo,
+    param_to_sink: &[(usize, Cap)],
+    positions_override: Option<&[usize]>,
+    destination_override: Option<&[String]>,
+) -> SmallVec<[&'i str; 8]> {
+    let arg_uses = &info.call.arg_uses;
+    let group = |i: usize| arg_uses.get(i).into_iter().flatten().map(String::as_str);
+    if let Some(positions) = positions_override.or(info.call.sink_payload_args.as_deref()) {
+        let names = destination_override.or(info.call.destination_uses.as_deref());
+        return positions
+            .iter()
+            .flat_map(|&p| group(p))
+            .filter(|u| names.is_none_or(|names| names.iter().any(|n| n.as_str() == *u)))
+            .collect();
+    }
+    if !param_to_sink.is_empty() {
+        return param_to_sink.iter().flat_map(|&(i, _)| group(i)).collect();
+    }
+    (0..arg_uses.len()).flat_map(group).collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when every value `roots` derive from is a constant or a proven
+/// operator-config read: a value defined at a CFG node whose only Source
+/// label is exactly `Cap::OPERATOR_CONFIG` (the CFG builder keeps that label
+/// only on an environment read naming a literal operator variable, see
+/// `cfg::env_reads`).  Copies, phis, concatenations and field reads are
+/// followed.  Anything else fails: a formal or free variable, a receiver, a
+/// catch binding, the result of any other call, a value with attacker caps,
+/// a container with points-to facts, or a trace past the budget.  A formal
+/// passes only when `formals_ok` (the sink is a wrapper of this file), and
+/// the output of a command run with constant arguments passes
+/// ([`is_constant_tool_query`]).
+fn payload_is_operator_config(
+    roots: &[SsaValue],
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    state: &SsaTaintState,
+    transfer: &SsaTaintTransfer,
+    formals_ok: bool,
+) -> bool {
+    const BUDGET: usize = 64;
+    let mut seen: SmallVec<[SsaValue; 16]> = SmallVec::new();
+    let mut stack: SmallVec<[SsaValue; 16]> = SmallVec::from_slice(roots);
+    while let Some(v) = stack.pop() {
+        if seen.contains(&v) {
+            continue;
+        }
+        if seen.len() >= BUDGET {
+            return false;
+        }
+        seen.push(v);
+        if state
+            .get(v)
+            .is_some_and(|t| !t.caps.difference(Cap::OPERATOR_CONFIG).is_empty())
+        {
+            return false;
+        }
+        let Some(def) = find_inst_for_value(v, ssa) else {
+            return false;
+        };
+        let node = &cfg[def.cfg_node];
+        let operator_read = node_is_operator_read(node);
+        // The statement's callee is the environment read itself
+        // (`os.Getenv`, `process.env.HOME`, `os.environ.get`), not some
+        // other call around it.
+        let read_path = node
+            .call
+            .callee
+            .as_deref()
+            .filter(|c| operator_read && callee_is_operator_read(c, transfer));
+        // A value with points-to facts other than the environment read's own
+        // result is a container whose elements this walk does not see.
+        if read_path.is_none()
+            && !matches!(def.op, SsaOp::Source)
+            && lookup_pts(transfer, v).is_some_and(|p| !p.is_empty())
+        {
+            return false;
+        }
+        match (&def.op, read_path) {
+            (SsaOp::Const(_) | SsaOp::Undef, _) => {}
+            (SsaOp::Source, _) if operator_read => {}
+            // The output of a command run with constant arguments
+            // (`read_pipe(["git", "var", "GIT_EDITOR"]).strip()`) beside an
+            // operator read: the program asking its own tool for the
+            // operator's configured value.
+            (SsaOp::Call { .. }, None) if is_constant_tool_query(def, node, ssa, transfer) => {}
+            (SsaOp::Param { .. } | SsaOp::SelfParam, _) if formals_ok => {}
+            // The environment read: its operands other than the read's own
+            // path segments (`os`, `Getenv`) are still inputs of the value.
+            (
+                SsaOp::Call { .. } | SsaOp::Assign(_) | SsaOp::FieldProj { .. } | SsaOp::Phi(_),
+                Some(path),
+            ) => {
+                stack.extend(
+                    def.uses_iter()
+                        .into_iter()
+                        .filter(|u| !names_read_path(*u, path, ssa)),
+                );
+            }
+            (SsaOp::Assign(_) | SsaOp::FieldProj { .. } | SsaOp::Phi(_), _) => {
+                stack.extend(def.uses_iter());
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `def` is a call whose arguments are all literals (its only
+/// operands are the free names of its own call chain), whose node carries
+/// no Source label, and one of the calls in its chain runs a command: a
+/// shell sink by label, or a function of this file that passes a parameter
+/// to one, directly or through up to two more such functions.
+fn is_constant_tool_query(
+    def: &SsaInst,
+    node: &NodeInfo,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+) -> bool {
+    let Some(callee) = node.call.callee.as_deref() else {
+        return false;
+    };
+    // The chain's names outside its argument lists (`read_pipe` and `strip`
+    // of `read_pipe([..]).strip`): an operand may only be one of these free
+    // names, never a variable inside the arguments.
+    let mut outside_args = String::new();
+    let mut depth = 0usize;
+    for ch in callee.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => outside_args.push(ch),
+            _ => {}
+        }
+    }
+    let path_names: SmallVec<[&str; 4]> = outside_args
+        .split(['.', ':'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    let operands_are_path = def.uses_iter().into_iter().all(|u| {
+        ssa.synthetic_externals.contains(&u)
+            && ssa
+                .def_of(u)
+                .var_name
+                .as_deref()
+                .is_some_and(|n| n == callee || path_names.contains(&n))
+    });
+    if !operands_are_path
+        || !node.call.arg_uses.iter().all(|g| g.is_empty())
+        || node
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Source(_)))
+    {
+        return false;
+    }
+    node.call
+        .callee
+        .as_deref()
+        .into_iter()
+        .chain(
+            node.call
+                .nested_calls
+                .iter()
+                .flat_map(|t| t.calls.iter().map(|c| c.callee.as_str())),
+        )
+        .any(|c| callee_runs_command(c, transfer, 3))
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when the call `callee` is a shell or process-spawn sink by label, or
+/// names a function of this file whose summary passes a parameter to a shell
+/// sink or calls such a function (`depth` bounds the chain).
+fn callee_runs_command(callee: &str, transfer: &SsaTaintTransfer, depth: u8) -> bool {
+    let lang = transfer.lang.as_str();
+    let is_shell = |l: &DataLabel| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE));
+    // A process spawn in argv form (`subprocess.Popen(c)` without
+    // `shell=True`) runs a command too: the gate is taken as active.
+    let shell_sink = crate::labels::classify_all(lang, callee, transfer.extra_labels)
+        .iter()
+        .any(is_shell)
+        || crate::labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| true)
+            .iter()
+            .any(|g| is_shell(&g.label));
+    if shell_sink {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let leaf = crate::callgraph::callee_leaf_name(callee);
+    transfer.local_summaries.iter().any(|(k, s)| {
+        k.name == leaf
+            && ((s.sink_caps.contains(Cap::SHELL_ESCAPE) && !s.tainted_sink_params.is_empty())
+                || s.callees.iter().any(|c| {
+                    crate::callgraph::callee_leaf_name(&c.name) != leaf
+                        && callee_runs_command(&c.name, transfer, depth - 1)
+                }))
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when the callee path `callee`, or a dotted prefix of it
+/// (`process.env` of `process.env.HOME`), classifies as an operator-config
+/// environment read.
+fn callee_is_operator_read(callee: &str, transfer: &SsaTaintTransfer) -> bool {
+    let mut candidate = callee;
+    loop {
+        if matches!(
+            crate::labels::classify(transfer.lang.as_str(), candidate, transfer.extra_labels),
+            Some(DataLabel::Source(caps)) if caps == Cap::OPERATOR_CONFIG
+        ) {
+            return true;
+        }
+        match candidate.rsplit_once('.') {
+            Some((prefix, _)) => candidate = prefix,
+            None => return false,
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when the CFG node carries a Source label and every one of them is
+/// exactly operator config.
+fn node_is_operator_read(node: &NodeInfo) -> bool {
+    let mut any = false;
+    for l in &node.taint.labels {
+        if let DataLabel::Source(c) = l {
+            if *c != Cap::OPERATOR_CONFIG {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `u` names the environment object an environment read with
+/// path `path` goes through, not data passed to it: a free name (a value
+/// lowering synthesised for an identifier with no definition in the body)
+/// that spells a segment of the path (`os` or `Getenv` in `os.Getenv`), or a
+/// dotted member chain the path extends (`process.env` of
+/// `process.env.HOME`), which no plain variable can spell.
+fn names_read_path(u: SsaValue, path: &str, ssa: &SsaBody) -> bool {
+    let Some(n) = ssa.def_of(u).var_name.as_deref().filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let extends = |n: &str| {
+        path.strip_prefix(n)
+            .is_some_and(|rest| rest.starts_with('.'))
+    };
+    if n.contains('.') {
+        return path == n || extends(n);
+    }
+    ssa.synthetic_externals.contains(&u)
+        && (path == n
+            || extends(n)
+            || path
+                .split(['.', ':'])
+                .filter(|seg| !seg.is_empty())
+                .any(|seg| seg == n))
 }
 
 /// Collect tainted SSA values at a sink instruction.
@@ -12760,7 +14735,7 @@ fn collect_tainted_sink_values(
 /// payload.  A tainted value occupying a DIFFERENT sub-position of the
 /// enclosing aggregate is a sibling that reaches the aggregate's returned
 /// value, not the sink's argument, so drop it.  Named values outside the set
-/// are dropped; unnamed temporaries are kept (conservative — the inner sink's
+/// are dropped; unnamed temporaries are kept (conservative - the inner sink's
 /// payload may be an unnamed sub-call).
 ///
 /// This runs on EVERY priority tier of [`collect_tainted_sink_values`], not
@@ -12768,7 +14743,7 @@ fn collect_tainted_sink_values(
 /// (`sink_payload_args = [0]`, e.g. the Rust `File::open` path-confinement
 /// gate) whose call is ALSO nested inside an `Ok(Struct { … })` aggregate hits
 /// Priority 1, whose `positions` restriction lands on the flattened
-/// aggregate's single `args[0]` — which lumps the path idents together with
+/// aggregate's single `args[0]` - which lumps the path idents together with
 /// every sibling struct field.  Without applying this retain there, the
 /// FileSystem-tainted siblings survive the early return and re-introduce the
 /// self-referential `file_system -> FILE_IO` flow the gate was meant to close
@@ -12869,7 +14844,7 @@ fn apply_arg_type_safe_suppression(
     // sink's use set with its original (string) taint.  `NodeInfo.numeric_
     // confined_uses` records, from an AST walk at CFG construction, the
     // value-use identifiers whose *every* occurrence in this node is consumed
-    // by a numeric / safe-string producer — i.e. the leaf reaches the sink
+    // by a numeric / safe-string producer - i.e. the leaf reaches the sink
     // only as a number.  Drop those tainted leaves here, the arg-level
     // analogue of the value-level `TypeKind::Int` suppression.  Confinement is
     // soundness-gated at extraction time (a single raw occurrence blocks it),
@@ -12904,9 +14879,9 @@ fn apply_arg_type_safe_suppression(
     for (pos, arg_vals) in args.iter().enumerate() {
         let arg_callee = info.arg_callees.get(pos).and_then(|c| c.as_deref());
         // Two arg shapes are provably non-payload-bearing:
-        //   1. A "safe-string" producer — numeric/boolean to-string conversion
+        //   1. A "safe-string" producer - numeric/boolean to-string conversion
         //      or a class-name accessor (`Integer.toString`, `Class.getName`).
-        //   2. A numeric-producing call chain — `Atoi(s)` / `parseInt(s)` /
+        //   2. A numeric-producing call chain - `Atoi(s)` / `parseInt(s)` /
         //      `int(s)` / `s.parse::<u16>().unwrap().to_string()`.  When the
         //      ENTIRE arg expression is such a chain its value is numeric (or a
         //      numeric stringified by an identity/to-string tail), which cannot
@@ -12916,7 +14891,7 @@ fn apply_arg_type_safe_suppression(
         //      `sink(s.parse::<u16>().unwrap().to_string())` never lowers the
         //      inner chain to its own SSA value (the outer call's arg list
         //      captures the tainted source leaf `s` directly), so there is no
-        //      intermediate value to carry the `Int` fact — the only place to
+        //      intermediate value to carry the `Int` fact - the only place to
         //      recover "this arg is a numeric producer" is the `arg_callees`
         //      text.  The let-bound form `let n = s.parse()…; sink(n)` is
         //      already suppressed because `n` materialises as an `Int`-typed
@@ -12968,7 +14943,13 @@ fn apply_field_aware_suppression(
     if result.is_empty() {
         return;
     }
+    #[cfg(feature = "dynamic")]
     let all_used = inst_use_values(inst);
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut fs = FieldSuppression::new(inst, info, state, sink_caps, ssa, cfg);
+
+    #[cfg(feature = "dynamic")]
     result.retain(|(v, _, _)| {
         let Some(base) = ssa.def_of(*v).var_name.as_deref() else {
             return true;
@@ -13050,8 +15031,267 @@ fn apply_field_aware_suppression(
             });
         !all_fields_clean
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    result.retain(|(v, _, _)| fs.keeps(*v));
 }
 
+#[cfg(not(feature = "dynamic"))]
+type DottedUses<'a> = SmallVec<[(SsaValue, &'a str); 4]>;
+
+#[cfg(not(feature = "dynamic"))]
+/// State for one [`apply_field_aware_suppression`] call.
+///
+/// The keep decision for a result value depends only on the value, so it is
+/// computed once per distinct value.  A single instruction can carry
+/// thousands of uses (a JS IIFE whose use list spans a whole bundled module)
+/// over an entry block with as many phantom `Param` defs, so the use, block
+/// and name lookups are indexed on first need instead of rescanned for every
+/// result entry.
+struct FieldSuppression<'a> {
+    inst: &'a SsaInst,
+    info: &'a NodeInfo,
+    state: &'a SsaTaintState,
+    sink_caps: Cap,
+    ssa: &'a SsaBody,
+    cfg: &'a Cfg,
+    defs: SsaDefIndex<'a>,
+    /// Distinct dotted uses of `inst`, keyed by the name before the first dot.
+    dotted_uses: Option<rustc_hash::FxHashMap<&'a str, DottedUses<'a>>>,
+    arg_callees: Option<rustc_hash::FxHashSet<&'a str>>,
+    /// Field candidates per base name, after the value-independent filters.
+    fields: rustc_hash::FxHashMap<&'a str, DottedUses<'a>>,
+    decided: rustc_hash::FxHashMap<SsaValue, bool>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl<'a> FieldSuppression<'a> {
+    fn new(
+        inst: &'a SsaInst,
+        info: &'a NodeInfo,
+        state: &'a SsaTaintState,
+        sink_caps: Cap,
+        ssa: &'a SsaBody,
+        cfg: &'a Cfg,
+    ) -> Self {
+        Self {
+            inst,
+            info,
+            state,
+            sink_caps,
+            ssa,
+            cfg,
+            defs: SsaDefIndex::new(ssa),
+            dotted_uses: None,
+            arg_callees: None,
+            fields: rustc_hash::FxHashMap::default(),
+            decided: rustc_hash::FxHashMap::default(),
+        }
+    }
+
+    fn keeps(&mut self, v: SsaValue) -> bool {
+        if let Some(&keep) = self.decided.get(&v) {
+            return keep;
+        }
+        let keep = self.decide(v);
+        self.decided.insert(v, keep);
+        keep
+    }
+
+    fn decide(&mut self, v: SsaValue) -> bool {
+        let ssa = self.ssa;
+        let Some(base) = ssa.def_of(v).var_name.as_deref() else {
+            return true;
+        };
+        // Only suppress plain idents (no dots)
+        if base.contains('.') {
+            return true;
+        }
+        let fields = self.field_candidates(base);
+        // Suppress base only if there ARE field values AND ALL of them
+        // are clean for the relevant sink caps.
+        let all_fields_clean = !fields.is_empty()
+            && fields.iter().all(|&(u, uname)| {
+                let untainted = match self.state.get(u) {
+                    None => true,
+                    Some(t) => (t.caps & self.sink_caps).is_empty(),
+                };
+                if !untainted {
+                    return false;
+                }
+                if !self.defs.is_phantom_param(u) {
+                    return true;
+                }
+                let path = &uname[base.len() + 1..];
+                phantom_field_provably_clean(
+                    v,
+                    path,
+                    self.sink_caps,
+                    self.state,
+                    ssa,
+                    self.cfg,
+                    &mut self.defs,
+                )
+            });
+        !all_fields_clean
+    }
+
+    /// The uses of `inst` named `base.X`, minus method-call expressions and
+    /// the callee itself.
+    ///
+    /// Phantom Param ops with dotted var_names (e.g. `u.String` for the
+    /// method ref in `u.String()`) represent free-identifier references
+    /// hoisted by SSA lowering, not real data field accesses.  Owncast
+    /// CVE-2023-3188 hit this: `http.DefaultClient.Get(u.String())`
+    /// includes both `u` (tainted) and `u.String` (untainted phantom)
+    /// as uses; treating `u.String` as a clean field of `u` suppressed
+    /// the SSRF.  The CFG distinguishes method refs from field reads via
+    /// `arg_callees`: when an argument expression is itself a call, its
+    /// callee text is recorded; pure member-access args leave the slot
+    /// `None`.  Skip phantoms whose var_name appears as an arg_callee.
+    ///
+    /// A plain-ident result value never has a dotted name, so it is never
+    /// one of its own candidates and the list is shared by every value with
+    /// the same base name.
+    fn field_candidates(&mut self, base: &'a str) -> DottedUses<'a> {
+        if let Some(found) = self.fields.get(base) {
+            return found.clone();
+        }
+        let ssa = self.ssa;
+        let inst = self.inst;
+        let dotted = self.dotted_uses.get_or_insert_with(|| {
+            let mut by_base: rustc_hash::FxHashMap<&'a str, DottedUses<'a>> =
+                rustc_hash::FxHashMap::default();
+            let mut seen: rustc_hash::FxHashSet<SsaValue> = rustc_hash::FxHashSet::default();
+            for u in inst_use_values(inst) {
+                if !seen.insert(u) {
+                    continue;
+                }
+                let Some(name) = ssa.def_of(u).var_name.as_deref() else {
+                    continue;
+                };
+                if let Some(dot) = name.find('.') {
+                    by_base.entry(&name[..dot]).or_default().push((u, name));
+                }
+            }
+            by_base
+        });
+        let callee_name = match &inst.op {
+            SsaOp::Call { callee, .. } => Some(callee.as_str()),
+            _ => None,
+        };
+        let mut kept: DottedUses<'a> = SmallVec::new();
+        for &(u, uname) in dotted.get(base).map(|d| d.as_slice()).unwrap_or(&[]) {
+            if callee_name.is_some_and(|cn| uname == cn) {
+                continue;
+            }
+            if is_likely_method_expression(uname) {
+                continue;
+            }
+            if self.defs.is_phantom_param(u) {
+                let info = self.info;
+                let arg_callees = self.arg_callees.get_or_insert_with(|| {
+                    info.arg_callees
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect()
+                });
+                if arg_callees.contains(uname) {
+                    continue;
+                }
+            }
+            kept.push((u, uname));
+        }
+        self.fields.insert(base, kept.clone());
+        kept
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Lazily built def lookups over one SSA body.
+///
+/// Each answer matches a linear scan of the body (first matching instruction
+/// wins), but a block is indexed once on first use, so repeated lookups cost
+/// O(1) instead of the block length.
+struct SsaDefIndex<'a> {
+    ssa: &'a SsaBody,
+    blocks: rustc_hash::FxHashMap<u32, BlockDefs<'a>>,
+    unique_by_name: std::cell::OnceCell<rustc_hash::FxHashMap<&'a str, Option<SsaValue>>>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[derive(Default)]
+struct BlockDefs<'a> {
+    /// First instruction defining a value, phis before body.
+    first: rustc_hash::FxHashMap<SsaValue, &'a SsaInst>,
+    /// First body instruction defining a value.
+    first_in_body: rustc_hash::FxHashMap<SsaValue, &'a SsaInst>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl<'a> SsaDefIndex<'a> {
+    fn new(ssa: &'a SsaBody) -> Self {
+        Self {
+            ssa,
+            blocks: rustc_hash::FxHashMap::default(),
+            unique_by_name: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn block(&mut self, v: SsaValue) -> &BlockDefs<'a> {
+        let ssa = self.ssa;
+        let block_id = ssa.def_of(v).block.0;
+        self.blocks.entry(block_id).or_insert_with(|| {
+            let block = &ssa.blocks[block_id as usize];
+            let mut defs = BlockDefs::default();
+            for inst in block.phis.iter().chain(block.body.iter()) {
+                defs.first.entry(inst.value).or_insert(inst);
+            }
+            for inst in &block.body {
+                defs.first_in_body.entry(inst.value).or_insert(inst);
+            }
+            defs
+        })
+    }
+
+    /// Whether `v` is defined by a phantom `Param` op (a free identifier like
+    /// `u.String` hoisted by SSA lowering, not a real positional parameter).
+    /// Used by field-aware suppression to skip method/function references
+    /// that share a base name with a tainted variable.
+    fn is_phantom_param(&mut self, v: SsaValue) -> bool {
+        self.block(v)
+            .first
+            .get(&v)
+            .is_some_and(|inst| matches!(inst.op, SsaOp::Param { .. } | SsaOp::SelfParam))
+    }
+
+    /// The body instruction of `v`'s def block that defines `v`.
+    fn body_def(&mut self, v: SsaValue) -> Option<&'a SsaInst> {
+        self.block(v).first_in_body.get(&v).copied()
+    }
+
+    /// The value of the only def named `name` in the body, or `None` when the
+    /// name has no def or more than one.
+    fn unique_def_named(&self, name: &str) -> Option<SsaValue> {
+        let by_name = self.unique_by_name.get_or_init(|| {
+            let mut by_name: rustc_hash::FxHashMap<&'a str, Option<SsaValue>> =
+                rustc_hash::FxHashMap::default();
+            for (idx, vd) in self.ssa.value_defs.iter().enumerate() {
+                if let Some(n) = vd.var_name.as_deref() {
+                    by_name
+                        .entry(n)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(SsaValue(idx as u32)));
+                }
+            }
+            by_name
+        });
+        by_name.get(name).copied().flatten()
+    }
+}
+
+#[cfg(feature = "dynamic")]
 /// True when reading the dotted property `path` (e.g. `auth.template`) off
 /// the object held by `base` provably yields no taint for `sink_caps`.
 ///
@@ -13114,7 +15354,69 @@ fn phantom_field_provably_clean(
     };
     object_literal_path_clean(lit, &segments, &ident_clean)
 }
+#[cfg(not(feature = "dynamic"))]
+/// True when reading the dotted property `path` (e.g. `auth.template`) off
+/// the object held by `base` provably yields no taint for `sink_caps`.
+///
+/// The read is a phantom: the body never writes that property, so the only
+/// evidence is how the object was built.  Walks synthetic `obj.f = rhs`
+/// updates back to the object's root def, which must be a single-binding
+/// object literal ([`crate::cfg::TaintMeta::rhs_object_literal`]).  Any other
+/// root (a source, a call result, a parameter, a copy, a phi) is opaque and
+/// the read is treated as carrying the object's own taint.
+fn phantom_field_provably_clean(
+    base: SsaValue,
+    path: &str,
+    sink_caps: Cap,
+    state: &SsaTaintState,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    defs: &mut SsaDefIndex<'_>,
+) -> bool {
+    let segments: SmallVec<[&str; 4]> = path.split('.').collect();
+    let Some(&first) = segments.first() else {
+        return false;
+    };
+    if first.is_empty() {
+        return false;
+    }
+    let mut root = base;
+    let mut hops = 0usize;
+    while let Some(&(recv, field)) = ssa.field_writes.get(&root) {
+        // A write to the read property would have given it a real def.
+        if ssa.field_name(field) == first || hops >= 64 {
+            return false;
+        }
+        root = recv;
+        hops += 1;
+    }
+    let def = ssa.def_of(root);
+    let Some(def_inst) = defs.body_def(root) else {
+        return false;
+    };
+    let Some(info) = cfg.node_weight(def.cfg_node) else {
+        return false;
+    };
+    if def.var_name.is_none() || info.taint.defines != def.var_name {
+        return false;
+    }
+    let Some(lit) = info.taint.rhs_object_literal.as_deref() else {
+        return false;
+    };
+    let defs = &*defs;
+    let ident_clean = |name: &str| -> bool {
+        let Some(u) = object_literal_ident_value(name, def_inst, ssa, defs) else {
+            return false;
+        };
+        match state.get(u) {
+            None => true,
+            Some(t) => (t.caps & sink_caps).is_empty(),
+        }
+    };
+    object_literal_path_clean(lit, &segments, &ident_clean)
+}
 
+#[cfg(feature = "dynamic")]
 /// The SSA value an identifier inside an object literal reads.  Prefers the
 /// operand of the literal's own `Assign`; otherwise accepts the name only
 /// when the body defines it exactly once.
@@ -13137,6 +15439,26 @@ fn object_literal_ident_value(name: &str, def_inst: &SsaInst, ssa: &SsaBody) -> 
         return None;
     }
     Some(SsaValue(idx as u32))
+}
+#[cfg(not(feature = "dynamic"))]
+/// The SSA value an identifier inside an object literal reads.  Prefers the
+/// operand of the literal's own `Assign`; otherwise accepts the name only
+/// when the body defines it exactly once.
+fn object_literal_ident_value(
+    name: &str,
+    def_inst: &SsaInst,
+    ssa: &SsaBody,
+    defs: &SsaDefIndex<'_>,
+) -> Option<SsaValue> {
+    if let SsaOp::Assign(uses) = &def_inst.op {
+        if let Some(&u) = uses
+            .iter()
+            .find(|&&u| ssa.def_of(u).var_name.as_deref() == Some(name))
+        {
+            return Some(u);
+        }
+    }
+    defs.unique_def_named(name)
 }
 
 fn object_literal_path_clean(
@@ -13183,6 +15505,7 @@ fn object_literal_all_clean(
             .all(|(_, slot)| object_slot_clean(slot, &[], ident_clean))
 }
 
+#[cfg(feature = "dynamic")]
 /// Check whether an SSA value is defined by a phantom `Param` op (a free
 /// identifier like `u.String` hoisted by SSA lowering, not a real positional
 /// parameter).  Used by field-aware suppression to skip method/function
@@ -13388,10 +15711,10 @@ fn ssa_canonical_var_name(v: SsaValue, ssa: &SsaBody) -> Option<String> {
 /// Return true when `url_v` traces (through up to a few Assign hops) to
 /// either of two equivalent SSA shapes that read a `*url.URL` accessor on
 /// the same request:
-///   1. Decomposed chain — `Call("String"|"RequestURI"|...)` whose
+///   1. Decomposed chain - `Call("String"|"RequestURI"|...)` whose
 ///      receiver is `FieldProj(req, "URL")` (chained-method shape, kicks
 ///      in for `r.URL.String()`-style method calls).
-///   2. Flat chain — `Call("<req>.URL.<accessor>", rcv=None)` (no
+///   2. Flat chain - `Call("<req>.URL.<accessor>", rcv=None)` (no
 ///      decomposition), used by SSA lowering for plain field reads
 ///      (`r.URL.Path`) and short method chains alike.
 ///
@@ -14328,10 +16651,10 @@ pub(crate) fn receiver_incompatible_sink_caps(
     // response-like receiver: each is a write-side rule that fires when
     // attacker data is rendered into / written onto the response stream
     // (`*.send` / `*.redirect` / `*.setHeader` / etc.).  Receivers proven
-    // to be a different class — directory-service connections (LDAP),
+    // to be a different class - directory-service connections (LDAP),
     // database connections, file handles, in-memory collections, query-
     // builder objects, URL values, HTTP clients (request-side), and so on
-    // — cannot host these sinks even when a same-named matcher
+    // - cannot host these sinks even when a same-named matcher
     // (`*.send`, `*.set`, `*.append`) attaches the label by suffix.
     let response_like_caps = Cap::HTML_ESCAPE | Cap::OPEN_REDIRECT | Cap::HEADER_INJECTION;
     if sink_caps.intersects(response_like_caps) {
@@ -14458,7 +16781,7 @@ fn is_abstract_safe_for_sink(
     // representation is always digits (with optional leading `-`), which
     // never contain HTML metacharacters (`<`, `>`, `"`, `'`, `&`, `/`,
     // `:`) nor path metacharacters (`/`, `\`, `.`).  Magnitude is
-    // irrelevant — a large value doesn't introduce metachars, so both
+    // irrelevant - a large value doesn't introduce metachars, so both
     // sink classes use a type-only leaf check rather than the SQL/SHELL
     // dual gate below.  Closes the sudo-rs RUSTSEC-2023-0069 patched FP
     // where `let uid: u32 = user.parse()?; path.push(uid.to_string())`
@@ -14759,7 +17082,7 @@ fn trace_single_leaf(
             // Int-producing conversion (`str.parse::<u32>()`, `Atoi`,
             // `parseInt`, ...).  Tracing past the Call would land on the
             // String-typed source and defeat the type-only HTML/FILE_IO
-            // suppression below — but the Call's *result* is unambiguously
+            // suppression below - but the Call's *result* is unambiguously
             // numeric, so the value itself is the right leaf.  Mirrors the
             // is_numeric_length_access stop-leaf at the top of this fn.
             leaves.push(v);
@@ -14862,8 +17185,8 @@ fn is_stringify_callee(callee: &str) -> bool {
 /// and the consumer references it via the bare field name (no `this.` /
 /// no SSA-resolved receiver) the receiver lookup in `try_container_
 /// propagation` fails, leaving the engine to fall back to default
-/// arg-to-result propagation.  This walks the callee text — required to
-/// be a single-segment `<FIELD>.get` — and consults the per-file
+/// arg-to-result propagation.  This walks the callee text - required to
+/// be a single-segment `<FIELD>.get` - and consults the per-file
 /// safe-lookup map populated by the build_cfg pre-pass.  Returns `true`
 /// when the lookup is safe to suppress.
 fn try_java_safe_field_lookup_load(callee: &str) -> bool {
@@ -15234,14 +17557,14 @@ pub(crate) fn split_qualifier(raw: &str) -> (Option<&str>, Option<&str>) {
 /// `local_summaries.keys()` filtering by `(name, lang)`.  With `C`
 /// call-sites and `F` functions per file that is `O(C·F)` ≈ `O(F²)`
 /// per file, and it runs once for *every* taint pass (summary
-/// extraction, the main analysis, child-sink augmentation — ~5×/body).
+/// extraction, the main analysis, child-sink augmentation - ~5×/body).
 /// On large source files (hundreds of methods per class) the quadratic
 /// dominates callee resolution.
 ///
 /// This index is built once per file from the same `local_summaries`
 /// and turns each lookup into an `O(1)` hash probe returning the
 /// handful of same-leaf-name candidates.  The single biggest payoff is
-/// the *no-match* case (the common one — most callees are external /
+/// the *no-match* case (the common one - most callees are external /
 /// stdlib functions with no local definition): the linear scan visited
 /// all `F` keys to discover "no candidate", whereas the index answers
 /// in `O(1)`.
@@ -15415,6 +17738,165 @@ pub(crate) fn resolve_local_func_key_query(
 /// Shared by the indexed (borrowed refs) and linear-scan fallback paths of
 /// [`resolve_local_func_key_query`] so neither clones the candidate list.
 fn resolve_lfk_query_from(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncKey> {
+    #[cfg(feature = "dynamic")]
+    if all.is_empty() {
+        return None;
+    }
+
+    #[cfg(feature = "dynamic")]
+    // Exact arity first.  When no candidate has the call's arity, tolerate
+    // under-application (`param_count >= call_arity`): the surplus parameters
+    // are default-valued or optional, a routine call shape in Python, JS/TS,
+    // PHP and Ruby.  Mirrors the global resolver's widening so a same-file
+    // callee with optional parameters resolves like a cross-file one.
+    let widened = q.caller_lang.allows_under_application()
+        && q.arity
+            .is_some_and(|a| !all.iter().any(|k| k.arity == Some(a)));
+
+    #[cfg(feature = "dynamic")]
+    let arity_matches = |k: &FuncKey| match q.arity {
+        Some(a) if widened => matches!(k.arity, Some(p) if p >= a),
+        Some(a) => k.arity == Some(a),
+        None => true,
+    };
+
+    #[cfg(feature = "dynamic")]
+    let pick_with_container = |container: &str| -> Option<FuncKey> {
+        if container.is_empty() {
+            return None;
+        }
+        let narrowed: Vec<&FuncKey> = all
+            .iter()
+            .copied()
+            .filter(|k| k.container == container)
+            .filter(|k| arity_matches(k))
+            .collect();
+        if narrowed.len() == 1 {
+            Some(narrowed[0].clone())
+        } else {
+            None
+        }
+    };
+
+    #[cfg(feature = "dynamic")]
+    if let Some(rt) = q.receiver_type {
+        if let Some(k) = pick_with_container(rt) {
+            return Some(k);
+        }
+        // Authoritative miss, do not silently pick a different container.
+        return None;
+    }
+
+    #[cfg(feature = "dynamic")]
+    if let Some(nq) = q.namespace_qualifier {
+        if let Some(k) = pick_with_container(nq) {
+            return Some(k);
+        }
+        // A `::`-qualified callee (`Type::method` / `module::func`) names a
+        // concrete type or module.  When no local definition has
+        // `container == <qualifier>`, the call is an external associated
+        // function (stdlib / third-party crate) or a module-path free
+        // function - never a same-leaf METHOD living in a different,
+        // unrelated container.  Refuse to fall through to the
+        // caller-container / arity-only / receiver-var heuristics below,
+        // which would otherwise bind the stdlib `File::open` to
+        // `impl V5Reader { fn open }` (caller-container self-collision) or
+        // `BufReader::new` to a unique-arity `UpdateFile::new` (arity-only
+        // leaf collision).  The one legitimate fall-through is a unique
+        // same-leaf FREE function (empty container, e.g.
+        // `crate::util::sanitize` → top-level `fn sanitize`).  `Self::` /
+        // `self::` is a genuine self-call and defers to caller_container.
+        if !matches!(nq, "Self" | "self") {
+            let free: Vec<&FuncKey> = all
+                .iter()
+                .copied()
+                .filter(|k| k.container.is_empty() && arity_matches(k))
+                .collect();
+            return if free.len() == 1 {
+                Some(free[0].clone())
+            } else {
+                None
+            };
+        }
+    }
+
+    #[cfg(feature = "dynamic")]
+    // Mirrors `GlobalSummaries::resolve_callee` step 3: only a call on the
+    // caller's own instance resolves through the caller's container.  A
+    // `super` / `parent` call targets a supertype, which this file-local
+    // index cannot see, so it is left to the global resolver.
+    match q.receiver() {
+        CallReceiver::Own => {
+            if let Some(cc) = q.caller_container
+                && let Some(k) = pick_with_container(cc)
+            {
+                return Some(k);
+            }
+        }
+        CallReceiver::Super => return None,
+        CallReceiver::Other => {}
+    }
+
+    #[cfg(feature = "dynamic")]
+    let arity_filtered: Vec<&FuncKey> = all.iter().copied().filter(|k| arity_matches(k)).collect();
+
+    #[cfg(feature = "dynamic")]
+    if arity_filtered.len() == 1 {
+        return Some(arity_filtered[0].clone());
+    }
+
+    #[cfg(feature = "dynamic")]
+    if let Some(rv) = q.receiver_var {
+        if let Some(k) = pick_with_container(rv) {
+            return Some(k);
+        }
+    }
+
+    #[cfg(feature = "dynamic")]
+    // Bare-call free-function preference, mirrors
+    // `GlobalSummaries::resolve_callee` step 5.5.  When the call is
+    // syntactically bare (no receiver, no namespace qualifier, no
+    // authoritative receiver type) and exactly one arity-matched local
+    // candidate is a free function (empty container), it is the
+    // unambiguous target: class methods cannot be invoked with
+    // bare-call syntax from outside their own class (self-calls are
+    // handled by the `caller_container` branch above).
+    if q.receiver_type.is_none() && q.namespace_qualifier.is_none() && q.receiver_var.is_none() {
+        let empty: Vec<&FuncKey> = arity_filtered
+            .iter()
+            .copied()
+            .filter(|k| k.container.is_empty())
+            .collect();
+        if empty.len() == 1 {
+            return Some(empty[0].clone());
+        }
+    }
+
+    #[cfg(feature = "dynamic")]
+    {
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let key = resolve_lfk_query_steps(all, q)?;
+
+    #[cfg(not(feature = "dynamic"))]
+    // A call on another object never resolves to the caller itself or to a
+    // function enclosing it (see `CalleeQuery::binds_to_caller`), mirroring
+    // `GlobalSummaries::resolve_callee`.
+    if q.binds_to_caller(&key, true, all.iter().copied()) {
+        return None;
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        Some(key)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The lookup steps behind [`resolve_lfk_query_from`].
+fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncKey> {
     if all.is_empty() {
         return None;
     }
@@ -15466,7 +17948,7 @@ fn resolve_lfk_query_from(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncK
         // concrete type or module.  When no local definition has
         // `container == <qualifier>`, the call is an external associated
         // function (stdlib / third-party crate) or a module-path free
-        // function — never a same-leaf METHOD living in a different,
+        // function - never a same-leaf METHOD living in a different,
         // unrelated container.  Refuse to fall through to the
         // caller-container / arity-only / receiver-var heuristics below,
         // which would otherwise bind the stdlib `File::open` to
@@ -15626,6 +18108,7 @@ fn resolve_lfk_from(all: &[&FuncKey], container_hint: Option<&str>) -> Option<Fu
 
 // ── Callee Resolution (mirrors TaintTransfer::resolve_callee) ───────────
 
+#[cfg(feature = "dynamic")]
 struct ResolvedSummary {
     source_caps: Cap,
     sanitizer_caps: Cap,
@@ -15667,7 +18150,7 @@ struct ResolvedSummary {
     /// Kept per-parameter so the call site can strip a param's sanitizer
     /// only from that param's own taint contribution, instead of unioning
     /// every param's StripBits into one aggregate (`sanitizer_caps`) and
-    /// applying it to the union of all propagating args — which bleeds one
+    /// applying it to the union of all propagating args - which bleeds one
     /// param's sanitizer onto an unsanitized sibling arg
     /// (`f(a,b){ return a + escape(b) }` would otherwise strip `a`'s caps).
     param_to_return_strip: Vec<(usize, Cap)>,
@@ -15733,6 +18216,161 @@ struct ResolvedSummary {
     /// express per-path predicate validation).
     validated_params_to_return: Vec<usize>,
 }
+// ── Callee Resolution (mirrors TaintTransfer::resolve_callee) ───────────
+
+#[cfg(not(feature = "dynamic"))]
+struct ResolvedSummary {
+    source_caps: Cap,
+    sanitizer_caps: Cap,
+    sink_caps: Cap,
+    /// Per-parameter sink caps: (param_index, caps). When non-empty, only
+    /// arguments at these positions flow to internal sinks, enables positional
+    /// and capability-aware filtering instead of aggregate-only detection.
+    param_to_sink: Vec<(usize, Cap)>,
+    /// Per-parameter [`SinkSite`] records mirroring `param_to_sink` by index.
+    /// Populated when the underlying summary carried source-coordinate
+    /// context (SSA and global `FuncSummary` paths).  Empty for label,
+    /// local-summary, and interop paths where no [`SinkSite`] was
+    /// retained; in that case `param_to_sink` alone still drives sink
+    /// detection.
+    param_to_sink_sites: Vec<(usize, SmallVec<[SinkSite; 1]>)>,
+    /// Per-parameter gate-filter cap masks lifted from the callee's
+    /// inner multi-gate sink call sites.  Mirrors
+    /// [`crate::summary::ssa_summary::SsaFuncSummary::param_to_gate_filters`].
+    ///
+    /// Each `(param_idx, label_caps)` entry says "this caller-side
+    /// parameter flows to a callee-internal gated sink whose narrowed
+    /// caps are `label_caps`".  When non-empty, the multi-gate dispatch
+    /// in [`collect_block_events`] expands one filter pass per entry so
+    /// the emitted event's `sink_caps` reflect the gate-specific cap
+    /// rather than the aggregate union, preserving SSRF-vs-DATA_EXFIL
+    /// (and similar) attribution through wrapper functions.
+    ///
+    /// Empty for label, local-summary, FuncSummary, and interop paths,
+    /// these forms do not retain per-gate cap detail.
+    param_to_gate_filters: Vec<(usize, Cap)>,
+    propagates_taint: bool,
+    propagating_params: Vec<usize>,
+    /// Per-parameter sanitizer strip-bits lifted from
+    /// `SsaFuncSummary::param_to_return`.  Each `(param_idx, bits)` entry
+    /// means "taint flowing through THIS parameter to the return value has
+    /// `bits` stripped" (a `StripBits` transform on that param).  Params with
+    /// an `Identity` transform contribute no entry.
+    ///
+    /// Kept per-parameter so the call site can strip a param's sanitizer
+    /// only from that param's own taint contribution, instead of unioning
+    /// every param's StripBits into one aggregate (`sanitizer_caps`) and
+    /// applying it to the union of all propagating args - which bleeds one
+    /// param's sanitizer onto an unsanitized sibling arg
+    /// (`f(a,b){ return a + escape(b) }` would otherwise strip `a`'s caps).
+    param_to_return_strip: Vec<(usize, Cap)>,
+    /// Parameter indices whose container identity flows to return value.
+    param_container_to_return: Vec<usize>,
+    /// (src_param, container_param) pairs: src taint stored into container.
+    param_to_container_store: Vec<(usize, usize)>,
+    /// Inferred return type from cross-file SSA summary.
+    return_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Abstract domain fact for the return value.
+    return_abstract: Option<crate::abstract_interp::AbstractValue>,
+    /// Internal source taint flows to a call of parameter N with these caps.
+    source_to_callback: Vec<(usize, Cap)>,
+    /// How receiver (`self`/`this`) taint flows to the return value.
+    /// Matches `SsaFuncSummary::receiver_to_return` semantics.
+    #[allow(dead_code)]
+    receiver_to_return: Option<crate::summary::ssa_summary::TaintTransform>,
+    /// Caps that receiver taint reaches at internal sinks.
+    #[allow(dead_code)]
+    receiver_to_sink: Cap,
+    /// Per-parameter abstract-domain transfer channels.
+    ///
+    /// Populated only when the callee was resolved via an SSA summary
+    /// (`convert_ssa_to_resolved`).  The label, local-summary, interop
+    /// and coarse `FuncSummary` paths carry `Vec::new()` because those
+    /// forms do not record abstract-domain behaviour.  Applied at the
+    /// call site to synthesise an abstract return value from the
+    /// caller's knowledge of each argument.
+    abstract_transfer: Vec<(usize, crate::abstract_interp::AbstractTransfer)>,
+    /// Per-parameter return-path decomposition.
+    ///
+    /// Populated only when the callee was resolved via an SSA summary
+    /// and the summary carries ≥2 distinct return-path predicate gates.
+    /// When present, summary application at the call site consults the
+    /// caller's [`SsaTaintState::predicates`] and applies only entries
+    /// whose predicate gate is consistent with the caller's validated
+    /// set, recovering callee-internal path splits that the aggregate
+    /// [`Self::sanitizer_caps`] / [`Self::propagating_params`] view
+    /// otherwise erases.  Empty for non-SSA resolution paths.
+    param_return_paths: Vec<(
+        usize,
+        smallvec::SmallVec<[crate::summary::ssa_summary::ReturnPathTransform; 2]>,
+    )>,
+    /// Parameter-granularity points-to summary.
+    ///
+    /// Populated only via `convert_ssa_to_resolved`; other resolution
+    /// paths leave it empty (they do not derive alias edges).  Empty /
+    /// default means "no aliasing beyond what param_to_container_store
+    /// already captures", the caller treats the call as a pure
+    /// taint-through-signature edge.
+    points_to: crate::summary::points_to::PointsToSummary,
+    /// Field-granularity per-parameter points-to summary. Populated
+    /// only via `convert_ssa_to_resolved` when the SSA summary carries
+    /// `field_points_to` records. Applied at the caller call site by
+    /// `apply_field_points_to_writes`.
+    field_points_to: crate::summary::points_to::FieldPointsToSummary,
+    /// Parameter indices whose taint flow to the return is fully
+    /// validated by a dominating predicate inside the callee on every
+    /// return path.  Mirrors
+    /// [`crate::summary::ssa_summary::SsaFuncSummary::validated_params_to_return`].
+    /// Populated only via `convert_ssa_to_resolved`; other resolution
+    /// paths leave it empty (label / coarse-FuncSummary forms cannot
+    /// express per-path predicate validation).
+    validated_params_to_return: Vec<usize>,
+    /// Accessor facts of the callee.  Mirrors
+    /// [`crate::summary::ssa_summary::SsaFuncSummary::field_flow`];
+    /// populated only via `convert_ssa_to_resolved`.
+    field_flow: crate::summary::field_flow::FieldFlowSummary,
+    /// Mirrors [`crate::summary::ssa_summary::SsaFuncSummary::forwarded_filter`].
+    forwarded_filter: Option<crate::summary::field_flow::ForwardedFilter>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Rebase a coarse summary built from a Rust method's full formal list
+/// (`self` first) onto the positional arguments of a method-call site, where
+/// `self` arrives as the receiver.  Entries for `self` itself are dropped:
+/// the receiver channel carries no per-formal detail in these summaries.
+/// Sink-site records are dropped too, since their indexing is not tied to
+/// the formal list; the finding is then attributed at the call site.
+/// [`crate::summary::rust_method_call_target`] for a candidate of a Rust
+/// method call, with the candidate's first formal taken from its file-local
+/// or global summary.
+fn rust_method_target(transfer: &SsaTaintTransfer, key: &FuncKey) -> bool {
+    let first = transfer
+        .local_summaries
+        .get(key)
+        .map(|ls| ls.param_names.first())
+        .or_else(|| {
+            transfer
+                .global_summaries
+                .and_then(|gs| gs.get(key))
+                .map(|fs| fs.param_names.first())
+        })
+        .flatten()
+        .map(String::as_str);
+    crate::summary::rust_method_call_target(key, first)
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn shift_self_formal(resolved: &mut ResolvedSummary) {
+    resolved.param_to_sink.retain(|(i, _)| *i > 0);
+    for (i, _) in resolved.param_to_sink.iter_mut() {
+        *i -= 1;
+    }
+    resolved.param_to_sink_sites.clear();
+    resolved.propagating_params.retain(|&i| i > 0);
+    for i in resolved.propagating_params.iter_mut() {
+        *i -= 1;
+    }
+}
 
 fn resolve_callee(
     transfer: &SsaTaintTransfer,
@@ -15757,16 +18395,33 @@ fn resolve_callee_hinted(
     call_ordinal: u32,
     arity_hint: Option<usize>,
 ) -> Option<Rc<ResolvedSummary>> {
-    resolve_callee_full(
-        transfer,
-        callee,
-        caller_func,
-        call_ordinal,
-        arity_hint,
-        None,
-    )
+    #[cfg(feature = "dynamic")]
+    {
+        resolve_callee_full(
+            transfer,
+            callee,
+            caller_func,
+            call_ordinal,
+            arity_hint,
+            None,
+        )
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        resolve_callee_full(
+            transfer,
+            callee,
+            caller_func,
+            call_ordinal,
+            arity_hint,
+            None,
+            ReceiverDecl::default(),
+        )
+    }
 }
 
+#[cfg(feature = "dynamic")]
 /// Like [`resolve_callee_hinted`] but accepts an authoritative
 /// `receiver_type` (class/impl name) derived from the SSA receiver
 /// value's [`TypeKind::label_prefix`].  When supplied, qualified
@@ -15791,6 +18446,57 @@ fn resolve_callee_typed(
         receiver_type,
     )
 }
+#[cfg(not(feature = "dynamic"))]
+/// Like [`resolve_callee_hinted`] but accepts an authoritative
+/// `receiver_type` (class/impl name) derived from the SSA receiver
+/// value's [`TypeKind::label_prefix`].  When supplied, qualified
+/// lookup uses this name first and refuses to fall through to a
+/// leaf-name collision on miss (see
+/// [`GlobalSummaries::resolve_callee`] step 1).
+///
+/// `receiver_class` is the receiver's declared class
+/// ([`crate::cfg::CallMeta::receiver_decl_class`]), which keeps a call on
+/// another object from binding to the caller (see
+/// [`CalleeQuery::binds_to_caller`]).  Declared-type dispatch is off here:
+/// it only feeds sink detection ([`resolve_sink_info`]), since an
+/// implementation's summary must not replace the default propagation of an
+/// unresolved call, which keeps receiver and container taint on the result.
+fn resolve_callee_typed(
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    caller_func: &str,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver: Option<SsaValue>,
+    receiver_class: Option<&str>,
+) -> Option<Rc<ResolvedSummary>> {
+    let receiver_type = receiver_type_prefix(transfer, receiver);
+    resolve_callee_full(
+        transfer,
+        callee,
+        caller_func,
+        call_ordinal,
+        arity_hint,
+        receiver_type,
+        ReceiverDecl {
+            class: receiver_class,
+            dispatch: false,
+        },
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What the call site knows about its receiver's declared type.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct ReceiverDecl<'a> {
+    /// The receiver's declared class, when the caller's file declares it
+    /// ([`crate::cfg::CallMeta::receiver_decl_class`]).
+    class: Option<&'a str>,
+    /// Whether a call that name lookup leaves unresolved may take the
+    /// summaries of the declared type's implementations
+    /// ([`resolve_declared_dispatch`]).
+    dispatch: bool,
+}
 
 /// Extract a qualified receiver-type name (e.g. `"HttpClient"`) for the
 /// SSA receiver value, when type facts can infer it.  Returns `None`
@@ -15807,6 +18513,7 @@ fn receiver_type_prefix(
 
 // ── Per-run callee resolution memo ──────────────────────────────────────
 
+#[cfg(feature = "dynamic")]
 /// One answer of [`resolve_callee_full`] together with the inputs that
 /// selected it.
 struct ResolveMemoEntry {
@@ -15817,8 +18524,24 @@ struct ResolveMemoEntry {
     receiver_type: Option<String>,
     result: Option<Rc<ResolvedSummary>>,
 }
+// ── Per-run callee resolution memo ──────────────────────────────────────
+
+#[cfg(not(feature = "dynamic"))]
+/// One answer of [`resolve_callee_full`] together with the inputs that
+/// selected it.
+struct ResolveMemoEntry {
+    callee: String,
+    caller_func: String,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver_type: Option<String>,
+    receiver_class: Option<String>,
+    dispatch: bool,
+    result: Option<Rc<ResolvedSummary>>,
+}
 
 impl ResolveMemoEntry {
+    #[cfg(feature = "dynamic")]
     fn matches(
         &self,
         callee: &str,
@@ -15830,6 +18553,24 @@ impl ResolveMemoEntry {
         self.call_ordinal == call_ordinal
             && self.arity_hint == arity_hint
             && self.receiver_type.as_deref() == receiver_type
+            && self.callee == callee
+            && self.caller_func == caller_func
+    }
+    #[cfg(not(feature = "dynamic"))]
+    fn matches(
+        &self,
+        callee: &str,
+        caller_func: &str,
+        call_ordinal: u32,
+        arity_hint: Option<usize>,
+        receiver_type: Option<&str>,
+        decl: ReceiverDecl<'_>,
+    ) -> bool {
+        self.call_ordinal == call_ordinal
+            && self.arity_hint == arity_hint
+            && self.receiver_type.as_deref() == receiver_type
+            && self.receiver_class.as_deref() == decl.class
+            && self.dispatch == decl.dispatch
             && self.callee == callee
             && self.caller_func == caller_func
     }
@@ -15899,6 +18640,7 @@ fn resolve_memo_disabled() -> bool {
     })
 }
 
+#[cfg(feature = "dynamic")]
 fn resolve_memo_key(
     callee: &str,
     caller_func: &str,
@@ -15915,7 +18657,27 @@ fn resolve_memo_key(
     receiver_type.hash(&mut h);
     h.finish()
 }
+#[cfg(not(feature = "dynamic"))]
+fn resolve_memo_key(
+    callee: &str,
+    caller_func: &str,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver_type: Option<&str>,
+    decl: ReceiverDecl<'_>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    callee.hash(&mut h);
+    caller_func.hash(&mut h);
+    call_ordinal.hash(&mut h);
+    arity_hint.hash(&mut h);
+    receiver_type.hash(&mut h);
+    decl.hash(&mut h);
+    h.finish()
+}
 
+#[cfg(feature = "dynamic")]
 fn resolve_callee_full(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -15975,7 +18737,117 @@ fn resolve_callee_full(
     });
     result
 }
+#[cfg(not(feature = "dynamic"))]
+fn resolve_callee_full(
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    caller_func: &str,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver_type: Option<&str>,
+    decl: ReceiverDecl<'_>,
+) -> Option<Rc<ResolvedSummary>> {
+    // A callee the language lists in its label EXCLUDES is a library API
+    // (Java `System.out.println`, Express `app.get`), never project code,
+    // so its leaf name must not bind to a same-named project function such
+    // as a `println(PrintWriter, String)` helper in another class.
+    let head = callee.split(['(', '<']).next().unwrap_or(callee).trim();
+    if crate::labels::is_excluded(transfer.lang.as_str(), head.as_bytes()) {
+        return None;
+    }
+    let owner = std::ptr::from_ref(transfer) as usize;
+    let key = resolve_memo_key(
+        callee,
+        caller_func,
+        call_ordinal,
+        arity_hint,
+        receiver_type,
+        decl,
+    );
+    let hit = RESOLVE_MEMO.with(|m| {
+        let frames = m.borrow();
+        let frame = frames.last().filter(|f| f.owner == owner)?;
+        let entry = frame.entries.get(&key)?.iter().find(|e| {
+            e.matches(
+                callee,
+                caller_func,
+                call_ordinal,
+                arity_hint,
+                receiver_type,
+                decl,
+            )
+        })?;
+        Some(entry.result.clone())
+    });
+    if let Some(result) = hit {
+        return result;
+    }
 
+    // The name-based result does not depend on `dispatch`.  A dispatching
+    // lookup (sink detection) takes it through the memo entry of the plain
+    // lookup of the same call, which the transfer of that call shares, so
+    // the call is not resolved a second time.
+    let named = if decl.dispatch {
+        resolve_callee_full(
+            transfer,
+            callee,
+            caller_func,
+            call_ordinal,
+            arity_hint,
+            receiver_type,
+            ReceiverDecl {
+                dispatch: false,
+                ..decl
+            },
+        )
+    } else {
+        resolve_callee_uncached(
+            transfer,
+            callee,
+            caller_func,
+            call_ordinal,
+            arity_hint,
+            receiver_type,
+            decl.class,
+        )
+    };
+    let result = named.or_else(|| {
+        // Name-based resolution found nothing; a declared receiver type can
+        // still name the implementations the call dispatches to.  An
+        // authoritative receiver type from type facts has already decided.
+        if receiver_type.is_some() {
+            return None;
+        }
+        if !decl.dispatch {
+            return None;
+        }
+        resolve_declared_dispatch(transfer, callee, caller_func, arity_hint, decl.class)
+            .map(Rc::new)
+    });
+
+    RESOLVE_MEMO.with(|m| {
+        let mut frames = m.borrow_mut();
+        if let Some(frame) = frames.last_mut().filter(|f| f.owner == owner) {
+            frame
+                .entries
+                .entry(key)
+                .or_default()
+                .push(ResolveMemoEntry {
+                    callee: callee.to_string(),
+                    caller_func: caller_func.to_string(),
+                    call_ordinal,
+                    arity_hint,
+                    receiver_type: receiver_type.map(str::to_string),
+                    receiver_class: decl.class.map(str::to_string),
+                    dispatch: decl.dispatch,
+                    result: result.clone(),
+                });
+        }
+    });
+    result
+}
+
+#[cfg(feature = "dynamic")]
 fn resolve_callee_uncached(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -16011,7 +18883,46 @@ fn resolve_callee_uncached(
     )
     .map(Rc::new)
 }
+#[cfg(not(feature = "dynamic"))]
+fn resolve_callee_uncached(
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    caller_func: &str,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver_type: Option<&str>,
+    receiver_class: Option<&str>,
+) -> Option<Rc<ResolvedSummary>> {
+    // -2) Import alias resolution: if the callee matches an aliased import
+    // (e.g. `fetchUserCmd` → `getInput` from `./source`), resolve using the
+    // original exported name instead.  This fires before all other resolution
+    // so that downstream steps see the canonical symbol name.
+    if let Some(bindings) = transfer.import_bindings {
+        if let Some(binding) = bindings.get(callee_leaf_name(callee)) {
+            // Recursively resolve using the original name, preserving the
+            // arity hint (the import alias does not change call arity).
+            return resolve_callee_hinted(
+                transfer,
+                &binding.original,
+                caller_func,
+                call_ordinal,
+                arity_hint,
+            );
+        }
+    }
+    resolve_callee_steps(
+        transfer,
+        callee,
+        caller_func,
+        call_ordinal,
+        arity_hint,
+        receiver_type,
+        receiver_class,
+    )
+    .map(Rc::new)
+}
 
+#[cfg(feature = "dynamic")]
 fn resolve_callee_steps(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -16111,7 +19022,7 @@ fn resolve_callee_steps(
                         sink_caps |= bits;
                         // Map the gate's payload_args to per-param sink entries
                         // so source-to-callback pairing can match by index.
-                        // Skip the dynamic-activation sentinel — without a
+                        // Skip the dynamic-activation sentinel - without a
                         // concrete arity we can't enumerate positions here.
                         if gm.payload_args != crate::labels::ALL_ARGS_PAYLOAD {
                             for &idx in gm.payload_args {
@@ -16528,6 +19439,640 @@ fn resolve_callee_steps(
 
     None
 }
+#[cfg(not(feature = "dynamic"))]
+fn resolve_callee_steps(
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    caller_func: &str,
+    call_ordinal: u32,
+    arity_hint: Option<usize>,
+    receiver_type: Option<&str>,
+    receiver_class: Option<&str>,
+) -> Option<ResolvedSummary> {
+    // Use leaf name for map/index lookups (FuncKey.name is always leaf).
+    let normalized = callee_leaf_name(callee);
+    // Split the raw callee into structured qualifier hints.  A `::`
+    // prefix is a namespace qualifier (authoritative-ish); a `.`
+    // prefix is the syntactic receiver variable, which we treat as a
+    // soft hint.
+    let (namespace_qualifier, receiver_var) = split_qualifier(callee);
+
+    // -1) Callback resolution: if the callee name matches a parameter that was
+    // bound to a specific function at the call site, resolve that function instead.
+    if let Some(cb) = transfer.callback_bindings {
+        if let Some(real_key) = cb.get(normalized) {
+            // Try to resolve the actual function via FuncKey-keyed SSA summaries
+            if let Some(ssa_sums) = transfer.ssa_summaries {
+                if let Some(ssa_sum) = ssa_sums.get(real_key) {
+                    return Some(convert_ssa_to_resolved_for_caller(
+                        ssa_sum,
+                        Some(transfer.namespace),
+                    ));
+                }
+            }
+            // Try local summaries (already FuncKey-keyed)
+            if let Some(ls) = transfer.local_summaries.get(real_key) {
+                return Some(ResolvedSummary {
+                    source_caps: ls.source_caps,
+                    sanitizer_caps: ls.sanitizer_caps,
+                    sink_caps: ls.sink_caps,
+                    param_to_sink: ls
+                        .tainted_sink_params
+                        .iter()
+                        .map(|&i| (i, ls.sink_caps))
+                        .collect(),
+                    param_to_sink_sites: vec![],
+                    propagates_taint: !ls.propagating_params.is_empty(),
+                    propagating_params: ls.propagating_params.clone(),
+                    param_to_return_strip: vec![],
+                    param_container_to_return: vec![],
+                    param_to_container_store: vec![],
+                    return_type: None,
+                    return_abstract: None,
+                    source_to_callback: vec![],
+
+                    receiver_to_return: None,
+
+                    receiver_to_sink: Cap::empty(),
+
+                    abstract_transfer: vec![],
+                    param_return_paths: vec![],
+                    points_to: Default::default(),
+                    field_points_to: Default::default(),
+                    param_to_gate_filters: vec![],
+                    validated_params_to_return: vec![],
+                    field_flow: Default::default(),
+                    forwarded_filter: None,
+                });
+            }
+            // Try label classification for the bound function (by leaf name).
+            // Consult both flat rules (`classify_all`) and gated sinks: a
+            // callback bound to a gated sink (e.g. passing
+            // `child_process.exec` directly as the callback) still needs to
+            // surface its `Sink` capability so the source/callback pairing
+            // logic can match `param_to_sink` against the caller's source.
+            // The gate's `payload_args` translate directly into
+            // `param_to_sink` index entries.
+            let labels = crate::labels::classify_all(
+                transfer.lang.as_str(),
+                &real_key.name,
+                transfer.extra_labels,
+            );
+            let gate_matches = crate::labels::classify_gated_sink(
+                transfer.lang.as_str(),
+                &real_key.name,
+                |_| None,
+                |_| None,
+                |_| false,
+            );
+            if !labels.is_empty() || !gate_matches.is_empty() {
+                let mut source_caps = Cap::empty();
+                let mut sanitizer_caps = Cap::empty();
+                let mut sink_caps = Cap::empty();
+                let mut param_to_sink: Vec<(usize, Cap)> = vec![];
+                for lbl in &labels {
+                    match lbl {
+                        // The variable name an environment read takes is not
+                        // visible through a bound callback, so the read keeps
+                        // the attacker caps (see `cfg::env_reads`).
+                        DataLabel::Source(bits) => {
+                            source_caps |= crate::labels::unproven_source_caps(*bits)
+                        }
+                        DataLabel::Sanitizer(bits) => sanitizer_caps |= *bits,
+                        DataLabel::Sink(bits) => sink_caps |= *bits,
+                    }
+                }
+                for gm in gate_matches.iter() {
+                    if let DataLabel::Sink(bits) = gm.label {
+                        sink_caps |= bits;
+                        // Map the gate's payload_args to per-param sink entries
+                        // so source-to-callback pairing can match by index.
+                        // Skip the dynamic-activation sentinel — without a
+                        // concrete arity we can't enumerate positions here.
+                        if gm.payload_args != crate::labels::ALL_ARGS_PAYLOAD {
+                            for &idx in gm.payload_args {
+                                param_to_sink.push((idx, bits));
+                            }
+                        }
+                    }
+                }
+                return Some(ResolvedSummary {
+                    source_caps,
+                    sanitizer_caps,
+                    sink_caps,
+                    param_to_sink,
+                    param_to_sink_sites: vec![],
+                    propagates_taint: false,
+                    propagating_params: vec![],
+                    param_to_return_strip: vec![],
+                    param_container_to_return: vec![],
+                    param_to_container_store: vec![],
+                    return_type: None,
+                    return_abstract: None,
+                    source_to_callback: vec![],
+
+                    receiver_to_return: None,
+
+                    receiver_to_sink: Cap::empty(),
+
+                    abstract_transfer: vec![],
+                    param_return_paths: vec![],
+                    points_to: Default::default(),
+                    field_points_to: Default::default(),
+                    param_to_gate_filters: vec![],
+                    validated_params_to_return: vec![],
+                    field_flow: Default::default(),
+                    forwarded_filter: None,
+                });
+            }
+        }
+    }
+
+    // Caller-container hint: when the caller lives inside a class/impl,
+    // its own container resolves bare self-calls correctly instead of
+    // collapsing into an unrelated same-leaf definition.
+    let caller_container_opt = caller_container_for(transfer, caller_func);
+    let caller_container: Option<&str> = caller_container_opt.as_deref();
+
+    // A Rust method call names its `self` formal through the receiver, so
+    // it matches a key one formal longer than its argument list, and the
+    // coarse summaries below (which index formals including `self`) are
+    // shifted back to positional argument indices.
+    let rust_method_call =
+        transfer.lang == Lang::Rust && crate::summary::rust_method_call_syntax(callee);
+    let query_arity = crate::summary::call_site_arity(transfer.lang, callee, arity_hint);
+    // The raised arity only fits a method that takes `self`: a same-name
+    // free function with one more formal is not a target of `recv.m(..)`.
+    let method_target_ok =
+        |key: &FuncKey| -> bool { !rust_method_call || rust_method_target(transfer, key) };
+
+    // Build the structured query once and reuse across the same-language
+    // resolution steps (0.5 and 2).
+    let query = CalleeQuery {
+        name: normalized,
+        caller_lang: transfer.lang,
+        caller_namespace: transfer.namespace,
+        caller_container,
+        receiver_type,
+        namespace_qualifier,
+        receiver_var,
+        arity: query_arity,
+        caller_name: (!caller_func.is_empty()).then_some(caller_func),
+        receiver_class,
+    };
+
+    // 0a) C `#if` / `#else` alternatives: two free functions of one name and
+    // arity in a file are the arms of a preprocessor group, and either arm can
+    // be the one compiled.  Union their summaries (any-impl) so a flow into
+    // the vulnerable arm is kept whichever arm comes first.
+    if let Some(ssa_sums) = transfer.ssa_summaries
+        && transfer.lang == Lang::C
+        && namespace_qualifier.is_none()
+        && receiver_var.is_none()
+        && receiver_type.is_none()
+    {
+        let alts = c_preproc_alternatives(transfer.local_summaries, normalized, arity_hint);
+        if alts.len() > 1 {
+            let mut accum: Option<ResolvedSummary> = None;
+            let mut covered = 0usize;
+            for key in &alts {
+                let found = ssa_sums.get(key).or_else(|| {
+                    ssa_sums
+                        .iter()
+                        .find(|(k, _)| {
+                            k.lang == key.lang
+                                && k.container == key.container
+                                && k.name == key.name
+                                && k.arity == key.arity
+                                && k.disambig == key.disambig
+                                && k.kind == key.kind
+                        })
+                        .map(|(_, v)| v)
+                });
+                if let Some(ssa_sum) = found {
+                    let r = convert_ssa_to_resolved(ssa_sum);
+                    accum = Some(match accum {
+                        None => r,
+                        Some(a) => merge_resolved_summaries_fanout(a, r),
+                    });
+                    covered += 1;
+                }
+            }
+            if covered == alts.len() {
+                return accum;
+            }
+        }
+    }
+
+    // 0) Precise SSA summaries (intra-file, per-parameter transforms).
+    //
+    // Resolve the callee string to a local `FuncKey` via the already-
+    // FuncKey-keyed `local_summaries` index, then consult `ssa_summaries` by
+    // the same key.  This preserves container/arity/disambig identity so two
+    // same-name definitions in the same file never share an SSA summary.
+    //
+    // Namespace fallback: `lower_all_functions_from_bodies` rewrites
+    // every SSA summary key's `namespace` to the caller-relative
+    // namespace (for cross-file consistency in `GlobalSummaries`),
+    // while `local_summaries` keys keep the raw file path that
+    // `build_cfg` wrote.  When the exact-key lookup misses, fall back
+    // to a namespace-tolerant scan that matches every other FuncKey
+    // field (lang/container/name/arity/disambig/kind), this recovers
+    // intra-file SSA summary lookups in single-file or non-indexed
+    // scans where the two namespaces disagree by construction.
+    let local_key = std::cell::LazyCell::new(|| {
+        resolve_local_func_key_query(transfer.local_summaries, &query)
+            .filter(|k| method_target_ok(k))
+    });
+    if let Some(ssa_sums) = transfer.ssa_summaries {
+        if let Some(key) = local_key.as_ref() {
+            if let Some(ssa_sum) = ssa_sums.get(key) {
+                return Some(convert_ssa_to_resolved(ssa_sum));
+            }
+            if let Some((_, ssa_sum)) = ssa_sums.iter().find(|(k, _)| {
+                k.lang == key.lang
+                    && k.container == key.container
+                    && k.name == key.name
+                    && k.arity == key.arity
+                    && k.disambig == key.disambig
+                    && k.kind == key.kind
+            }) {
+                return Some(convert_ssa_to_resolved(ssa_sum));
+            }
+        }
+    }
+
+    // 0.5) Cross-file SSA summaries (GlobalSummaries.ssa_by_key) with
+    // optional class-hierarchy fan-out.
+    //
+    // When the call has an authoritative receiver type AND
+    // `GlobalSummaries::install_hierarchy` has been called AND the
+    // type has recorded sub-types whose `method` overrides exist, the
+    // taint engine sees ALL implementers, not just the super-type's
+    // own definition.  This is the runtime counterpart of the
+    // call-graph builder's `resolve_with_hierarchy` step, without
+    // it, virtual dispatch through a super-type silently lost
+    // sub-type sources / sinks.
+    // Both summary stores use the same hierarchy and call-site constraints.
+    let global_targets = transfer.global_summaries.map(|gs| {
+        let mut widened = gs.resolve_callee_widened(&query);
+        widened.retain(|k| method_target_ok(k));
+        (gs, widened)
+    });
+    if let Some((gs, widened)) = &global_targets {
+        match widened.len() {
+            0 => {}
+            1 => {
+                if let Some(ssa_sum) = gs.get_ssa(&widened[0]) {
+                    return Some(convert_ssa_to_resolved_for_caller(
+                        ssa_sum,
+                        Some(transfer.namespace),
+                    ));
+                }
+            }
+            _ => {
+                // Hierarchy fan-out: union per-implementer SSA
+                // summaries with "any-impl" semantics so the caller
+                // sees taint from every reachable concrete target.
+                let mut accum: Option<ResolvedSummary> = None;
+                let mut covered: usize = 0;
+                for key in widened {
+                    if let Some(ssa_sum) = gs.get_ssa(key) {
+                        let r =
+                            convert_ssa_to_resolved_for_caller(ssa_sum, Some(transfer.namespace));
+                        accum = Some(match accum {
+                            None => r,
+                            Some(a) => merge_resolved_summaries_fanout(a, r),
+                        });
+                        covered += 1;
+                    }
+                }
+                if covered > 0 {
+                    tracing::debug!(
+                        callee = %callee,
+                        impls = covered,
+                        widened_total = widened.len(),
+                        "hierarchy fan-out: SSA summaries unioned at call site"
+                    );
+                    return accum;
+                }
+                // None of the widened keys had SSA summaries, fall
+                // through to step 2 (FuncSummary path) which may have
+                // hierarchy-widened FuncSummary entries.
+            }
+        }
+    }
+
+    // 0.7) Cross-package import resolution (Phase 09).
+    //
+    // When the callee leaf name matches an import binding the resolver
+    // resolved to a concrete `(file, exported_name)` pair, look up the
+    // canonical [`FuncKey`] in [`GlobalSummaries::ssa_by_key`].  This
+    // closes the recall gap on `import { foo } from '@scope/pkg'` shapes
+    // where `foo` lives in another package's namespace and the same-name
+    // narrowing in step 0.5 can't reach it (the caller's namespace ≠ the
+    // callee's namespace).
+    //
+    // The pre-built map carries the target's `(lang, namespace, name)`
+    // triple but leaves arity / container / disambig / kind unset because
+    // the resolver doesn't inspect the export's signature.  We narrow
+    // candidates by those three fields plus the call-site arity hint when
+    // available; if exactly one survives, claim resolution.  On miss or
+    // ambiguity we fall through to the existing flat paths.
+    if let (Some(map), Some(gs)) = (transfer.cross_package_imports, transfer.global_summaries) {
+        if let Some(target) = map.get(normalized) {
+            // Indexed candidate lookup: the
+            // `(lang, namespace, name)` triple narrows to the small
+            // set of SSA keys that share the import target's leaf
+            // name.  Replaces the prior `O(|ssa_by_key|)` scan over
+            // every persisted SSA key with a single hash probe plus
+            // an iteration over only the matching bucket.
+            let candidates = gs.ssa_keys_by_qualified(target.lang, &target.namespace, &target.name);
+            let mut hit: Option<&FuncKey> = None;
+            let mut ambiguous = false;
+            for k in candidates {
+                if !k.container.is_empty() {
+                    continue;
+                }
+                if let Some(want) = arity_hint
+                    && k.arity != Some(want)
+                {
+                    continue;
+                }
+                if hit.replace(k).is_some() {
+                    ambiguous = true;
+                    break;
+                }
+            }
+            if !ambiguous && let Some(k) = hit {
+                if let Some(ssa_sum) = gs.get_ssa(k) {
+                    tracing::debug!(
+                        callee = %callee,
+                        target_namespace = %target.namespace,
+                        target_name = %target.name,
+                        "cross-package SSA summary hit (step 0.7)"
+                    );
+                    return Some(convert_ssa_to_resolved_for_caller(
+                        ssa_sum,
+                        Some(transfer.namespace),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 1) Local (same-file), lookup via canonical FuncKey using the
+    // same qualified-first policy as the global resolver.
+    if let Some(key) = local_key.as_ref() {
+        if let Some(ls) = transfer.local_summaries.get(key) {
+            let mut resolved = ResolvedSummary {
+                source_caps: ls.source_caps,
+                sanitizer_caps: ls.sanitizer_caps,
+                sink_caps: ls.sink_caps,
+                param_to_sink: ls
+                    .tainted_sink_params
+                    .iter()
+                    .map(|&i| (i, ls.sink_caps))
+                    .collect(),
+                param_to_sink_sites: vec![],
+                propagates_taint: !ls.propagating_params.is_empty(),
+                propagating_params: ls.propagating_params.clone(),
+                param_to_return_strip: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                param_to_gate_filters: vec![],
+                validated_params_to_return: vec![],
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            };
+            if rust_method_call && ls.param_names.first().is_some_and(|n| n == "self") {
+                shift_self_formal(&mut resolved);
+            }
+            return Some(resolved);
+        }
+    } else {
+        // Multiple same-name local candidates with no disambiguating
+        // container hint: refuse to pick one rather than fall through to a
+        // less precise global summary that might be the wrong definition.
+        let ambiguous_local =
+            with_indexed_local_candidates(normalized, transfer.lang, |keys| keys.len() > 1)
+                .unwrap_or_else(|| {
+                    transfer
+                        .local_summaries
+                        .keys()
+                        .filter(|k| k.name == normalized && k.lang == transfer.lang)
+                        .count()
+                        > 1
+                });
+        if ambiguous_local {
+            return None;
+        }
+    }
+
+    // 2) Global same-language (FuncSummary path) with class-hierarchy
+    // fan-out.  Same semantics as step 0.5 but on coarse FuncSummary
+    // entries, the SSA path missed because no implementer had an SSA
+    // summary, so we widen the FuncSummary lookup symmetrically.
+    if let Some((gs, widened)) = &global_targets {
+        let convert = |fs: &crate::summary::FuncSummary| {
+            let mut resolved = func_summary_to_resolved(fs);
+            if rust_method_call && fs.param_names.first().is_some_and(|n| n == "self") {
+                shift_self_formal(&mut resolved);
+            }
+            resolved
+        };
+        match widened.len() {
+            0 => {}
+            1 => {
+                if let Some(fs) = gs.get(&widened[0]) {
+                    return Some(convert(fs));
+                }
+            }
+            _ => {
+                let mut accum: Option<ResolvedSummary> = None;
+                let mut covered: usize = 0;
+                for key in widened {
+                    if let Some(fs) = gs.get(key) {
+                        let r = convert(fs);
+                        accum = Some(match accum {
+                            None => r,
+                            Some(a) => merge_resolved_summaries_fanout(a, r),
+                        });
+                        covered += 1;
+                    }
+                }
+                if covered > 0 {
+                    tracing::debug!(
+                        callee = %callee,
+                        impls = covered,
+                        widened_total = widened.len(),
+                        "hierarchy fan-out: FuncSummaries unioned at call site"
+                    );
+                    return accum;
+                }
+            }
+        }
+    }
+
+    // 3) Interop edges
+    for edge in transfer.interop_edges {
+        if edge.from.caller_lang == transfer.lang
+            && edge.from.caller_namespace == transfer.namespace
+            && edge.from.callee_symbol == callee
+            && (edge.from.caller_func.is_empty() || edge.from.caller_func == caller_func)
+            && (edge.from.ordinal == 0 || edge.from.ordinal == call_ordinal)
+            && let Some(gs) = transfer.global_summaries
+            && let Some(fs) = gs.get_for_interop(&edge.to)
+        {
+            return Some(ResolvedSummary {
+                source_caps: fs.source_caps(),
+                sanitizer_caps: fs.sanitizer_caps(),
+                sink_caps: fs.sink_caps(),
+                param_to_sink: fs
+                    .tainted_sink_params
+                    .iter()
+                    .map(|&i| (i, fs.sink_caps()))
+                    .collect(),
+                param_to_sink_sites: fs.param_to_sink.clone(),
+                propagates_taint: fs.propagates_any(),
+                propagating_params: fs.propagating_params.clone(),
+                param_to_return_strip: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                param_to_gate_filters: vec![],
+                validated_params_to_return: vec![],
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A coarse [`crate::summary::FuncSummary`] as a call-site summary.
+fn func_summary_to_resolved(fs: &crate::summary::FuncSummary) -> ResolvedSummary {
+    ResolvedSummary {
+        source_caps: fs.source_caps(),
+        sanitizer_caps: fs.sanitizer_caps(),
+        sink_caps: fs.sink_caps(),
+        param_to_sink: fs
+            .tainted_sink_params
+            .iter()
+            .map(|&i| (i, fs.sink_caps()))
+            .collect(),
+        // Carry [`SinkSite`]s from the global FuncSummary
+        // so cross-file findings can attribute to the
+        // callee-internal dangerous instruction.
+        param_to_sink_sites: fs.param_to_sink.clone(),
+        propagates_taint: fs.propagates_any(),
+        propagating_params: fs.propagating_params.clone(),
+        param_to_return_strip: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+        receiver_to_return: None,
+        receiver_to_sink: Cap::empty(),
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        param_to_gate_filters: vec![],
+        validated_params_to_return: vec![],
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Summary of a call that name-based resolution leaves unresolved, taken
+/// from the project implementations of its receiver's declared type
+/// ([`crate::summary::GlobalSummaries::resolve_declared_dispatch`]).  Several
+/// implementations are unioned with any-impl semantics, as hierarchy fan-out
+/// does.  `None` when no implementation has a summary.  Used for sink
+/// detection only.  `declared_class` is the receiver's declared class,
+/// `None` when unknown; a call on the caller's own instance dispatches on
+/// the caller's class instead.
+fn resolve_declared_dispatch(
+    transfer: &SsaTaintTransfer,
+    callee: &str,
+    caller_func: &str,
+    arity_hint: Option<usize>,
+    declared_class: Option<&str>,
+) -> Option<ResolvedSummary> {
+    let gs = transfer.global_summaries?;
+    let (namespace_qualifier, receiver_var) = split_qualifier(callee);
+    // A `Type::m` path names its target syntactically.
+    if namespace_qualifier.is_some() {
+        return None;
+    }
+    let caller_container_opt = caller_container_for(transfer, caller_func);
+    // A call on the caller's own instance dispatches on the caller's class:
+    // a template method's call to an abstract method reaches the overrides
+    // in its subclasses.  Any other receiver dispatches on its declared type.
+    let (own, declared) = match receiver_var {
+        None | Some("this") if transfer.lang == Lang::Java => {
+            let cc = caller_container_opt.as_deref()?;
+            (true, cc.rsplit("::").next().unwrap_or(cc))
+        }
+        None | Some("this") => return None,
+        Some(_) => (false, declared_class.filter(|c| !c.is_empty())?),
+    };
+    let query = CalleeQuery {
+        name: callee_leaf_name(callee),
+        caller_lang: transfer.lang,
+        caller_namespace: transfer.namespace,
+        caller_container: caller_container_opt.as_deref(),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var,
+        arity: arity_hint,
+        caller_name: (!caller_func.is_empty()).then_some(caller_func),
+        receiver_class: (!own).then_some(declared),
+    };
+    let mut accum: Option<ResolvedSummary> = None;
+    for key in gs.dispatch_targets(&query, own, declared) {
+        let r = if let Some(ssa_sum) = gs.get_ssa(&key) {
+            convert_ssa_to_resolved_for_caller(ssa_sum, Some(transfer.namespace))
+        } else if let Some(fs) = gs.get(&key) {
+            func_summary_to_resolved(fs)
+        } else {
+            continue;
+        };
+        accum = Some(match accum {
+            None => r,
+            Some(a) => merge_resolved_summaries_fanout(a, r),
+        });
+    }
+    accum
+}
 
 /// Strip bits recorded for a single parameter (`param_to_return_strip`),
 /// or `Cap::empty()` when this parameter has no `StripBits` transform.
@@ -16731,28 +20276,73 @@ fn convert_ssa_to_resolved_for_caller(
         ssa_sum.param_to_sink.clone()
     };
 
-    ResolvedSummary {
-        source_caps: ssa_sum.source_caps,
-        sanitizer_caps,
-        sink_caps,
-        param_to_sink,
-        param_to_sink_sites,
-        propagates_taint: !propagating_params.is_empty(),
-        propagating_params,
-        param_to_return_strip,
-        param_container_to_return: ssa_sum.param_container_to_return.clone(),
-        param_to_container_store: ssa_sum.param_to_container_store.clone(),
-        return_type: ssa_sum.return_type.clone(),
-        return_abstract: ssa_sum.return_abstract.clone(),
-        source_to_callback: ssa_sum.source_to_callback.clone(),
-        receiver_to_return: ssa_sum.receiver_to_return.clone(),
-        receiver_to_sink: ssa_sum.receiver_to_sink,
-        abstract_transfer: ssa_sum.abstract_transfer.clone(),
-        param_return_paths: ssa_sum.param_return_paths.clone(),
-        points_to: ssa_sum.points_to.clone(),
-        field_points_to: ssa_sum.field_points_to.clone(),
-        param_to_gate_filters: ssa_sum.param_to_gate_filters.clone(),
-        validated_params_to_return: ssa_sum.validated_params_to_return.to_vec(),
+    #[cfg(feature = "dynamic")]
+    {
+        ResolvedSummary {
+            source_caps: ssa_sum.source_caps,
+            sanitizer_caps,
+            sink_caps,
+            param_to_sink,
+            param_to_sink_sites,
+            propagates_taint: !propagating_params.is_empty(),
+            propagating_params,
+            param_to_return_strip,
+            param_container_to_return: ssa_sum.param_container_to_return.clone(),
+            param_to_container_store: ssa_sum.param_to_container_store.clone(),
+            return_type: ssa_sum.return_type.clone(),
+            return_abstract: ssa_sum.return_abstract.clone(),
+            source_to_callback: ssa_sum.source_to_callback.clone(),
+            receiver_to_return: ssa_sum.receiver_to_return.clone(),
+            receiver_to_sink: ssa_sum.receiver_to_sink,
+            abstract_transfer: ssa_sum.abstract_transfer.clone(),
+            param_return_paths: ssa_sum.param_return_paths.clone(),
+            points_to: ssa_sum.points_to.clone(),
+            field_points_to: ssa_sum.field_points_to.clone(),
+            param_to_gate_filters: ssa_sum.param_to_gate_filters.clone(),
+            validated_params_to_return: ssa_sum.validated_params_to_return.to_vec(),
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // Field-sink sites follow the same same-file rule as `param_to_sink`.
+    let mut field_flow = (*ssa_sum.field_flow).clone();
+
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(caller_ns) = caller_namespace {
+        for entry in &mut field_flow.param_field_to_sink {
+            entry
+                .sites
+                .retain(|s| s.from_chain || s.file_rel.is_empty() || s.file_rel != caller_ns);
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        ResolvedSummary {
+            source_caps: ssa_sum.source_caps,
+            sanitizer_caps,
+            sink_caps,
+            param_to_sink,
+            param_to_sink_sites,
+            propagates_taint: !propagating_params.is_empty(),
+            propagating_params,
+            param_to_return_strip,
+            param_container_to_return: ssa_sum.param_container_to_return.clone(),
+            param_to_container_store: ssa_sum.param_to_container_store.clone(),
+            return_type: ssa_sum.return_type.clone(),
+            return_abstract: ssa_sum.return_abstract.clone(),
+            source_to_callback: ssa_sum.source_to_callback.clone(),
+            receiver_to_return: ssa_sum.receiver_to_return.clone(),
+            receiver_to_sink: ssa_sum.receiver_to_sink,
+            abstract_transfer: ssa_sum.abstract_transfer.clone(),
+            param_return_paths: ssa_sum.param_return_paths.clone(),
+            points_to: ssa_sum.points_to.clone(),
+            field_points_to: ssa_sum.field_points_to.clone(),
+            param_to_gate_filters: ssa_sum.param_to_gate_filters.clone(),
+            validated_params_to_return: ssa_sum.validated_params_to_return.to_vec(),
+            field_flow,
+            forwarded_filter: ssa_sum.forwarded_filter,
+        }
     }
 }
 
@@ -16798,6 +20388,13 @@ fn merge_resolved_summaries_fanout(
     acc.sink_caps |= r.sink_caps;
     acc.propagates_taint |= r.propagates_taint;
     acc.receiver_to_sink |= r.receiver_to_sink;
+    #[cfg(not(feature = "dynamic"))]
+    acc.field_flow.merge(&r.field_flow);
+
+    #[cfg(not(feature = "dynamic"))]
+    if acc.forwarded_filter != r.forwarded_filter {
+        acc.forwarded_filter = None;
+    }
 
     // param_to_sink: union per-parameter caps
     for (idx, caps) in r.param_to_sink {
@@ -17051,15 +20648,34 @@ mod namespace_qualifier_authority_tests {
         qualifier: Option<&'a str>,
         caller_container: Option<&'a str>,
     ) -> CalleeQuery<'a> {
-        CalleeQuery {
-            name,
-            caller_lang: Lang::Rust,
-            caller_namespace: "mod.rs",
-            caller_container,
-            receiver_type: None,
-            namespace_qualifier: qualifier,
-            receiver_var: None,
-            arity: Some(1),
+        #[cfg(feature = "dynamic")]
+        {
+            CalleeQuery {
+                name,
+                caller_lang: Lang::Rust,
+                caller_namespace: "mod.rs",
+                caller_container,
+                receiver_type: None,
+                namespace_qualifier: qualifier,
+                receiver_var: None,
+                arity: Some(1),
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            CalleeQuery {
+                name,
+                caller_lang: Lang::Rust,
+                caller_namespace: "mod.rs",
+                caller_container,
+                receiver_type: None,
+                namespace_qualifier: qualifier,
+                receiver_var: None,
+                arity: Some(1),
+                caller_name: None,
+                receiver_class: None,
+            }
         }
     }
 

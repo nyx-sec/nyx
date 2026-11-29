@@ -1,0 +1,37 @@
+{
+  "description": "The editor command is the operator's: an environment variable, falling back to the output of a command run with constant arguments (git var GIT_EDITOR). No structural finding at the editor call.",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "env"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "phi of an operator env read and a constant-argv tool query",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        30,
+        30
+      ],
+      "evidence_contains": [],
+      "notes": "operator env read beside a formal, like a literal editor name",
+      "must_not_match": true
+    }
+  ]
+}

@@ -20,7 +20,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
 
 fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join(name)
@@ -85,6 +85,7 @@ fn two_call_sites_get_distinct_source_attributions() {
     let exec_src = source_line_of(exec_finding).expect("exec finding missing source line");
     let write_src = source_line_of(write_finding).expect("write finding missing source line");
 
+    #[cfg(feature = "dynamic")]
     // Lines come from app.js:
     //   16: const sourceA = process.env.USER_INPUT;   (call site 1 source)
     //   21: const sourceB = process.env.OTHER_INPUT;  (call site 2 source)
@@ -101,14 +102,50 @@ fn two_call_sites_get_distinct_source_attributions() {
          write finding: {:#?}",
         exec_src, exec_finding, write_finding
     );
+
+    #[cfg(not(feature = "dynamic"))]
+    // Lines come from app.js:
+    //   16: const sourceA = req.query.USER_INPUT;   (call site 1 source)
+    //   21: const sourceB = req.query.OTHER_INPUT;  (call site 2 source)
+    //
+    // The critical assertion is inequality, a naive cache would report
+    // the FIRST-cached caller's source line on both findings (baking in
+    // `VarTaint.origins` from whichever call fired first during
+    // traversal).  We also pin the exact expected lines so a silent
+    // shift in attribution logic doesn't quietly pass.
+    assert_ne!(
+        exec_src, write_src,
+        "origin attribution was conflated: both findings point to the same source line {}.\n\
+         exec  finding: {:#?}\n\
+         write finding: {:#?}",
+        exec_src, exec_finding, write_finding
+    );
+
+    #[cfg(feature = "dynamic")]
     assert_eq!(
         exec_src, 16,
         "expected exec call site source at line 16 (process.env.USER_INPUT); got {}",
         exec_src
     );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_eq!(
+        exec_src, 16,
+        "expected exec call site source at line 16 (req.query.USER_INPUT); got {}",
+        exec_src
+    );
+
+    #[cfg(feature = "dynamic")]
     assert_eq!(
         write_src, 21,
         "expected write call site source at line 21 (process.env.OTHER_INPUT); got {}",
+        write_src
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    assert_eq!(
+        write_src, 21,
+        "expected write call site source at line 21 (req.query.OTHER_INPUT); got {}",
         write_src
     );
 }

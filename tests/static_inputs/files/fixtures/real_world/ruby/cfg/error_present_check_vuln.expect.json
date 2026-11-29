@@ -1,0 +1,24 @@
+{
+  "description": "`error.present?` tests the validation error, logs, and falls through to the SQL query.",
+  "tags": [
+    "cfg",
+    "ruby",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        4,
+        4
+      ],
+      "evidence_contains": [],
+      "notes": "error branch falls through",
+      "must_match": true
+    }
+  ]
+}

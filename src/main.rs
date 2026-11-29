@@ -45,7 +45,14 @@ fn main() -> NyxResult<()> {
     let config_dir = proj_dirs.config_dir();
     fs::create_dir_all(config_dir)?;
 
-    let database_dir = proj_dirs.data_local_dir();
+    // Static dataflow summaries have their own index and target registry.
+    // Both builds still read the user's ordinary Nyx configuration.
+    #[cfg(not(feature = "dynamic"))]
+    let index_dirs =
+        ProjectDirs::from("", "", "nyx-static").ok_or("Unable to determine index directory")?;
+    #[cfg(feature = "dynamic")]
+    let index_dirs = &proj_dirs;
+    let database_dir = index_dirs.data_local_dir();
     fs::create_dir_all(database_dir)?;
 
     let (mut config, config_note) = Config::load(config_dir)?;

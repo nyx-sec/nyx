@@ -342,6 +342,7 @@ pub mod index {
         Ok(())
     }
 
+    #[cfg(feature = "dynamic")]
     /// On-disk schema version for cached analysis data.
     ///
     /// Bumped independently of `ENGINE_VERSION` whenever the serialized
@@ -386,6 +387,56 @@ pub mod index {
     ///   fingerprints and are rebuilt, and cached pass-2 units are dropped
     ///   with them.
     pub const SCHEMA_VERSION: &str = "7";
+    #[cfg(not(feature = "dynamic"))]
+    /// On-disk schema version for cached analysis data.
+    ///
+    /// Bumped independently of `ENGINE_VERSION` whenever the serialized
+    /// layout or identity of a cached artefact changes in an incompatible
+    /// way, e.g. a `FuncKey` field semantic change that would cause old
+    /// summaries to misbehave when rehydrated.
+    ///
+    /// History:
+    /// * `"1"`, initial.
+    /// * `"2"`, 0.5.0: `FuncKey.disambig` changed from the function-node
+    ///   byte offset to a depth-first structural index.  Pre-0.5.0 caches
+    ///   store byte-offset disambigs and would fail to match bodies built
+    ///   by the new engine, so they are silently rebuilt on open.
+    /// * `"3"`, `ssa_function_bodies.body` changed from JSON TEXT to
+    ///   bincode BLOB.  Old JSON payloads cannot be deserialised by the
+    ///   new engine, so they are silently rebuilt on open.
+    /// * `"4"`, `Cap` widened from u16 to u32 to accommodate cap bits
+    ///   ≥ 14 (LDAP_INJECTION, XPATH_INJECTION, HEADER_INJECTION,
+    ///   OPEN_REDIRECT, SSTI, XXE, PROTOTYPE_POLLUTION).  The `Cap`
+    ///   deserialiser accepts both u16- and u32-width JSON values, so
+    ///   pre-bump caches load without crashing, but the cached
+    ///   `source_caps` / `sanitizer_caps` / `sink_caps` blobs were
+    ///   produced before any of these caps could appear and would
+    ///   underreport rules that emit them.  Bumping forces a rescan so
+    ///   newly-emitted gates and sinks land in the cache with the wider
+    ///   footprint.
+    ///
+    /// * `5` - added the `caller_scope_edges` and `router_facts` tables so
+    ///   the cross-file authorization fact sets survive into the indexed
+    ///   scan path.  The bump is what makes the new tables actually fill:
+    ///   creating them is not enough, because on an existing DB every file
+    ///   hash still matches, indexed pass 1 skips extraction wholesale, and
+    ///   the tables would stay empty forever.  Only the schema-version wipe
+    ///   clears `files` and forces the one full re-extract that populates
+    ///   them.
+    /// * `6`, `ConditionExpr::BoolTest` gained a `negated` field so `if !x`
+    ///   keeps its negation.  Cached `ssa_function_bodies` are bincode, which
+    ///   cannot fill a missing field, so pre-bump bodies are rebuilt.
+    /// * `7`, `ssa_function_bodies` stores each body's parameter count,
+    ///   block count and fingerprints beside the encoding, so an indexed
+    ///   scan can hold bodies undecoded.  Pre-bump rows have no
+    ///   fingerprints and are rebuilt, and cached pass-2 units are dropped
+    ///   with them.
+    /// * `8`, `FuncSummary` gained `input_call_leaves` (calls made with a
+    ///   value by functions that read attacker input or by top-level code)
+    ///   and `reads_input`.  Like `5`, the fields only fill on a full
+    ///   re-extract: unchanged files skip pass 1, so
+    ///   without the bump their summaries would keep them empty.
+    pub const SCHEMA_VERSION: &str = "8";
 
     /// A single issue row, ready for insertion.
     #[derive(Debug, Clone)]
@@ -655,6 +706,58 @@ pub mod index {
     /// SQLite database files start with this 16-byte ASCII magic.
     const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
+    // SQLite stores the application ID in the database itself, including
+    // when a caller supplies a custom filename or connection pool.
+    const STATIC_INDEX: i32 = i32::from_be_bytes(*b"NyxS");
+    const CANONICAL_INDEX: i32 = i32::from_be_bytes(*b"NyxC");
+    const BUILD_INDEX: i32 = if cfg!(feature = "dynamic") {
+        CANONICAL_INDEX
+    } else {
+        STATIC_INDEX
+    };
+
+    /// An unmarked, populated database predates the private static index.
+    /// Keep treating it as canonical without rewriting its header.
+    fn index_owner(conn: &Connection) -> NyxResult<Option<i32>> {
+        // Keep both reads in one SQLite snapshot when checking a borrowed pool.
+        let mut stmt = conn.prepare_cached(
+            "SELECT CASE WHEN application_id != 0 THEN application_id
+                         WHEN EXISTS(SELECT 1 FROM main.sqlite_schema) THEN ?1
+                    END FROM pragma_application_id",
+        )?;
+        Ok(stmt.query_row([CANONICAL_INDEX], |row| row.get(0))?)
+    }
+
+    fn require_index_owner(owner: Option<i32>, expected: i32) -> NyxResult<()> {
+        if owner == Some(expected) {
+            Ok(())
+        } else {
+            Err(
+                "Incompatible Nyx index. Use a separate SQLite file for this analysis build."
+                    .into(),
+            )
+        }
+    }
+
+    fn open_index_for_build(conn: &mut Connection, expected: i32) -> NyxResult<()> {
+        // Serialize first use of an explicitly supplied empty path. The other
+        // build must observe the owner's marker before either initializes tables.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        match index_owner(&tx)? {
+            Some(owner) => require_index_owner(Some(owner), expected)?,
+            None => tx.pragma_update(None, "application_id", expected)?,
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_empty_index_fixture(path: &Path) -> Connection {
+        let mut conn = Connection::open(path).unwrap();
+        open_index_for_build(&mut conn, BUILD_INDEX).unwrap();
+        conn
+    }
+
     /// Reject obviously non-SQLite files before handing them to the
     /// connection pool, where the same rejection costs minutes instead of
     /// microseconds on some corruption shapes.
@@ -716,7 +819,8 @@ pub mod index {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             {
-                let conn = Self::open_configured_connection(database_path, flags)?;
+                let mut conn = Self::open_configured_connection(database_path, flags)?;
+                open_index_for_build(&mut conn, BUILD_INDEX)?;
                 conn.pragma_update(None, "journal_mode", "WAL")?;
                 conn.execute_batch(SCHEMA)?;
 
@@ -1068,6 +1172,7 @@ pub mod index {
         /// even for a freshly created database.
         pub fn write_engine_version(pool: &Pool<SqliteConnectionManager>) -> NyxResult<()> {
             let conn = pool.get()?;
+            require_index_owner(index_owner(&conn)?, BUILD_INDEX)?;
             conn.execute(
                 "INSERT OR REPLACE INTO nyx_metadata (key, value) VALUES ('engine_version', ?1)",
                 params![ENGINE_VERSION],
@@ -1131,6 +1236,7 @@ pub mod index {
 
         pub fn from_pool(project: &str, pool: &Pool<SqliteConnectionManager>) -> NyxResult<Self> {
             let conn = pool.get()?;
+            require_index_owner(index_owner(&conn)?, BUILD_INDEX)?;
             Ok(Self {
                 conn,
                 project: project.to_owned(),
@@ -3275,6 +3381,87 @@ pub mod index {
             hasher.finalize().as_bytes().to_vec()
         }
     }
+
+    #[cfg(test)]
+    mod index_ownership_tests {
+        use super::*;
+
+        #[test]
+        fn custom_path_has_one_owner_across_simultaneous_first_opens() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("chosen-by-caller.db");
+            let start = std::sync::Barrier::new(2);
+            let open = |owner| {
+                let mut conn = Connection::open(&path).unwrap();
+                conn.busy_timeout(SQLITE_BUSY_TIMEOUT).unwrap();
+                start.wait();
+                open_index_for_build(&mut conn, owner).is_ok()
+            };
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| open(CANONICAL_INDEX));
+                let accepted_static = open(STATIC_INDEX);
+                assert_ne!(first.join().unwrap(), accepted_static);
+                let conn = Connection::open(&path).unwrap();
+                let winner = if accepted_static {
+                    STATIC_INDEX
+                } else {
+                    CANONICAL_INDEX
+                };
+                assert_eq!(index_owner(&conn).unwrap(), Some(winner));
+            });
+        }
+
+        #[test]
+        fn unmarked_legacy_data_stays_canonical() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES(42)")
+                .unwrap();
+            assert!(open_index_for_build(&mut conn, STATIC_INDEX).is_err());
+            open_index_for_build(&mut conn, CANONICAL_INDEX).unwrap();
+            let id: i32 = conn
+                .pragma_query_value(None, "application_id", |r| r.get(0))
+                .unwrap();
+            assert_eq!(id, 0);
+            assert_eq!(
+                conn.query_row("SELECT value FROM saved", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                42
+            );
+        }
+
+        #[test]
+        fn foreign_index_is_rejected_before_migrations_or_pool_access() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("renamed.db");
+            let other = if BUILD_INDEX == STATIC_INDEX {
+                CANONICAL_INDEX
+            } else {
+                STATIC_INDEX
+            };
+            let mut conn = Connection::open(&path).unwrap();
+            open_index_for_build(&mut conn, other).unwrap();
+            conn.execute_batch("CREATE TABLE saved(value); INSERT INTO saved VALUES(42)")
+                .unwrap();
+            assert!(Indexer::init(&path).is_err());
+            let pool = Pool::builder()
+                .max_size(1)
+                .build(SqliteConnectionManager::file(&path))
+                .unwrap();
+            assert!(Indexer::from_pool("project", &pool).is_err());
+            assert!(Indexer::write_engine_version(&pool).is_err());
+            assert_eq!(
+                conn.query_row("SELECT value FROM saved", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                42
+            );
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                    .get::<_, i32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
 }
 
 #[test]
@@ -3479,6 +3666,7 @@ fn ssa_summaries_round_trip() {
     let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
 
     let hash = index::Indexer::digest_bytes(b"def process(data): return data");
+    #[cfg(feature = "dynamic")]
     let summaries = vec![
         (
             "process".to_string(),
@@ -3559,6 +3747,97 @@ fn ssa_summaries_round_trip() {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        ),
+    ];
+
+    #[cfg(not(feature = "dynamic"))]
+    let summaries = vec![
+        (
+            "process".to_string(),
+            1_usize,
+            "python".to_string(),
+            "app.py".to_string(),
+            String::new(),
+            None,
+            crate::symbol::FuncKind::Function,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                typed_call_receivers: vec![],
+                declared_call_receivers: Vec::new(),
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        ),
+        (
+            "sanitize".to_string(),
+            1_usize,
+            "python".to_string(),
+            "app.py".to_string(),
+            String::new(),
+            None,
+            crate::symbol::FuncKind::Function,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                param_to_sink: vec![(
+                    0,
+                    smallvec::smallvec![crate::summary::SinkSite::cap_only(Cap::SQL_QUERY)],
+                )],
+                source_caps: Cap::ENV_VAR,
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                typed_call_receivers: vec![],
+                declared_call_receivers: Vec::new(),
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         ),
     ];
@@ -3702,6 +3981,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
     let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
 
     let hash_v1 = index::Indexer::digest_bytes(b"v1");
+    #[cfg(feature = "dynamic")]
     let sums_v1 = vec![(
         "old_func".to_string(),
         1_usize,
@@ -3741,11 +4021,57 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             entry_kind: None,
         },
     )];
+
+    #[cfg(not(feature = "dynamic"))]
+    let sums_v1 = vec![(
+        "old_func".to_string(),
+        1_usize,
+        "python".to_string(),
+        "lib.py".to_string(),
+        String::new(),
+        None,
+        crate::symbol::FuncKind::Function,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            declared_call_receivers: Vec::new(),
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        },
+    )];
+
     idx.replace_ssa_summaries_for_file(&f, &hash_v1, &sums_v1)
         .unwrap();
 
     // Simulate file change: different function, different hash
     let hash_v2 = index::Indexer::digest_bytes(b"v2");
+    #[cfg(feature = "dynamic")]
     let sums_v2 = vec![(
         "new_func".to_string(),
         2_usize,
@@ -3785,6 +4111,51 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             entry_kind: None,
         },
     )];
+
+    #[cfg(not(feature = "dynamic"))]
+    let sums_v2 = vec![(
+        "new_func".to_string(),
+        2_usize,
+        "python".to_string(),
+        "lib.py".to_string(),
+        String::new(),
+        None,
+        crate::symbol::FuncKind::Function,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::StripBits(Cap::SHELL_ESCAPE))],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            declared_call_receivers: Vec::new(),
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        },
+    )];
+
     idx.replace_ssa_summaries_for_file(&f, &hash_v2, &sums_v2)
         .unwrap();
 
@@ -3816,6 +4187,7 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
     let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
 
     let hash_v1 = index::Indexer::digest_bytes(b"v1");
+    #[cfg(feature = "dynamic")]
     let ssa_sums = vec![(
         "old_func".to_string(),
         1_usize,
@@ -3850,6 +4222,47 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
             confines_path_return: false,
             param_to_gate_filters: vec![],
             entry_kind: None,
+        },
+    )];
+
+    #[cfg(not(feature = "dynamic"))]
+    let ssa_sums = vec![(
+        "old_func".to_string(),
+        1_usize,
+        "python".to_string(),
+        "lib.py".to_string(),
+        String::new(),
+        None,
+        crate::symbol::FuncKind::Function,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+            receiver_to_return: None,
+            receiver_to_sink: Cap::empty(),
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            declared_call_receivers: Vec::new(),
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
         },
     )];
 
@@ -3891,6 +4304,7 @@ fn clear_drops_ssa_summaries_table() {
     let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
 
     let hash = index::Indexer::digest_bytes(b"x");
+    #[cfg(feature = "dynamic")]
     let sums = vec![(
         "f".to_string(),
         1_usize,
@@ -3930,6 +4344,51 @@ fn clear_drops_ssa_summaries_table() {
             entry_kind: None,
         },
     )];
+
+    #[cfg(not(feature = "dynamic"))]
+    let sums = vec![(
+        "f".to_string(),
+        1_usize,
+        "python".to_string(),
+        "test.py".to_string(),
+        String::new(),
+        None,
+        crate::symbol::FuncKind::Function,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            declared_call_receivers: Vec::new(),
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        },
+    )];
+
     idx.replace_ssa_summaries_for_file(&f, &hash, &sums)
         .unwrap();
     assert_eq!(idx.load_all_ssa_summaries().unwrap().len(), 1);
@@ -4424,35 +4883,75 @@ fn ssa_bodies_removed_on_file_delete() {
 fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSummary {
     use crate::labels::Cap;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
-    SsaFuncSummary {
-        param_to_return: vec![(0, TaintTransform::Identity)],
-        param_to_sink: vec![],
-        source_caps: Cap::empty(),
-        param_to_sink_param: vec![],
-        param_container_to_return: vec![],
-        param_to_container_store: vec![],
-        return_type: None,
-        return_abstract: None,
-        source_to_callback: vec![],
+    #[cfg(feature = "dynamic")]
+    {
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
 
-        receiver_to_return: None,
+            receiver_to_return: None,
 
-        receiver_to_sink: Cap::empty(),
+            receiver_to_sink: Cap::empty(),
 
-        abstract_transfer: vec![],
-        param_return_paths: vec![],
-        points_to: Default::default(),
-        field_points_to: Default::default(),
-        return_path_facts: smallvec::SmallVec::new(),
-        typed_call_receivers: vec![],
-        validated_params_to_return: smallvec::SmallVec::new(),
-        confines_path_params: smallvec::SmallVec::new(),
-        asserts_path_confined_params: Default::default(),
-        result_reject_guard_params: Default::default(),
-        sanitizes_open_redirect_return: false,
-        confines_path_return: false,
-        param_to_gate_filters: vec![],
-        entry_kind: None,
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            typed_call_receivers: vec![],
+            declared_call_receivers: Vec::new(),
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        }
     }
 }
 
@@ -4839,7 +5338,7 @@ fn missing_ssa_namespace_column_triggers_recreate() {
 
     // Create DB with an outdated SSA table (no namespace column)
     {
-        let conn = rusqlite::Connection::open(&db).unwrap();
+        let conn = index::open_empty_index_fixture(&db);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4904,7 +5403,7 @@ fn entry_kind_column_added_in_place_without_data_loss() {
 
     // Hand-build a pre-Phase-10 schema (no `entry_kind` column).
     {
-        let conn = rusqlite::Connection::open(&db).unwrap();
+        let conn = index::open_empty_index_fixture(&db);
         conn.execute_batch(
             "CREATE TABLE files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

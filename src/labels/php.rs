@@ -5,6 +5,7 @@ use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     // Note: PHP `$` prefix is stripped by collect_idents, so match without `$`.
     LabelRule {
@@ -25,6 +26,33 @@ pub static RULES: &[LabelRule] = &[
             "_ENV",
         ],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    // Note: PHP `$` prefix is stripped by collect_idents, so match without `$`.
+    LabelRule {
+        matchers: &[
+            "$_GET",
+            "_GET",
+            "$_POST",
+            "_POST",
+            "$_REQUEST",
+            "_REQUEST",
+            "$_COOKIE",
+            "_COOKIE",
+            "$_FILES",
+            "_FILES",
+            "$_SERVER",
+            "_SERVER",
+        ],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &["$_ENV", "_ENV"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     LabelRule {
@@ -142,6 +170,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::URL_ENCODE),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     // ─────────── Sinks ─────────────
     LabelRule {
         matchers: &[
@@ -151,6 +180,23 @@ pub static RULES: &[LabelRule] = &[
             "shell_exec",
             "proc_open",
             "popen",
+        ],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sinks ─────────────
+    LabelRule {
+        matchers: &[
+            "system",
+            "exec",
+            "passthru",
+            "shell_exec",
+            "proc_open",
+            "popen",
+            // `pcntl_exec($path, $args)` replaces the process with the
+            // program at `$path`: no shell, but the caller picks the binary.
+            "pcntl_exec",
         ],
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
@@ -179,6 +225,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     // Filesystem operations on a path.  Bare-name matches only (`=`): a
     // method of the same name (`$request->file('f')`, `$model->touch()`,
     // `$storage->rename(..)`) is not the PHP builtin.
@@ -193,6 +240,30 @@ pub static RULES: &[LabelRule] = &[
             "=readfile",
             "=file",
             "=scandir",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        // Case-sensitive so `new File($x)` / `new Touch($x)` (class
+        // constructors) are not read as the lowercase builtins.
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Filesystem operations on a path.  Bare-name matches only (`=`): a
+    // method of the same name (`$request->file('f')`, `$model->touch()`,
+    // `$storage->rename(..)`) is not the PHP builtin.
+    LabelRule {
+        matchers: &[
+            "=unlink",
+            "=rename",
+            "=mkdir",
+            "=rmdir",
+            "=touch",
+            "=chmod",
+            "=readfile",
+            "=file",
+            "=scandir",
+            // Both print the named file (syntax highlighted) to the response.
+            "=highlight_file",
+            "=show_source",
         ],
         label: DataLabel::Sink(Cap::FILE_IO),
         // Case-sensitive so `new File($x)` / `new Touch($x)` (class
@@ -223,6 +294,29 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["mysqli_query", "pg_query", "pg_execute", "query"],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Multi-statement and asynchronous query entry points of the native
+    // drivers take the SQL text the same way `mysqli_query` / `pg_query`
+    // do; the link or connection argument is never tainted text.
+    LabelRule {
+        matchers: &["mysqli_multi_query", "multi_query", "pg_send_query"],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // WordPress `$wpdb` read helpers run their first argument as SQL
+    // (`$wpdb->query` is covered by the bare `query` rule above).
+    // `$wpdb->prepare(..)` is the parameterising sanitizer (`prepare`).
+    LabelRule {
+        matchers: &[
+            "wpdb.get_results",
+            "wpdb.get_row",
+            "wpdb.get_var",
+            "wpdb.get_col",
+        ],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
     },
     // PDO and MySQLi OOP: exec/prepare+execute patterns.
     LabelRule {
@@ -706,6 +800,28 @@ pub static GATED_SINKS: &[SinkGate] = &[
     SinkGate::payload_positions("=readfile", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
     SinkGate::payload_positions("=file", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
     SinkGate::payload_positions("=scandir", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    // arg 1 is the `$return` flag, not a path.
+    SinkGate::payload_positions("=highlight_file", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("=show_source", DataLabel::Sink(Cap::FILE_IO), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    // `fopen($path, 'w+')`: a writing mode creates or truncates a local file
+    // (the `http://` wrapper is read-only), so arg 0 is a path.  A reading
+    // `fopen` stays the SSRF sink above: its argument is as often a URL.
+    // Only a literal mode activates the gate.
+    SinkGate {
+        callee_matcher: "=fopen",
+        arg_index: 1,
+        dangerous_values: &[],
+        dangerous_prefixes: &["w", "a", "x", "c", "r+", "rb+", "rt+"],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: true,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::LiteralOnly,
+    },
     // dbFacile helpers: the SQL text is arg 0; the parameter array in arg 1
     // is the safe channel and must not be taint-checked.
     SinkGate::payload_positions("=dbFetchRows", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
@@ -845,6 +961,43 @@ mod tests {
         assert_eq!(payload("file_put_contents"), Some(vec![0]));
         assert_eq!(payload("copy"), Some(vec![0, 1]));
         assert_eq!(payload("move_uploaded_file"), Some(vec![1]));
+        #[cfg(not(feature = "dynamic"))]
+        // A writing `fopen` names a local path; a reading or unknown mode
+        // does not activate the path gate.
+        let fopen_mode = |mode: Option<&str>| {
+            classify_gated_sink(
+                "php",
+                "fopen",
+                |i| {
+                    if i == 1 {
+                        mode.map(str::to_string)
+                    } else {
+                        None
+                    }
+                },
+                |_| None,
+                |_| false,
+            )
+            .iter()
+            .find(|g| g.label == DataLabel::Sink(Cap::FILE_IO))
+            .map(|g| g.payload_args.to_vec())
+        };
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("w+")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("ab")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("r+")), Some(vec![0]));
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(Some("rb")), None);
+
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(fopen_mode(None), None);
+
         // `fwrite($fh, $data)` takes a handle and content, never a path.
         assert!(
             !classify_all("php", "fwrite", None)

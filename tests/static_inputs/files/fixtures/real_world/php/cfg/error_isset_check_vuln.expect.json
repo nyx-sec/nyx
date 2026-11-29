@@ -1,0 +1,24 @@
+{
+  "description": "`isset($error)` tests the validation error, echoes, and falls through to the query.",
+  "tags": [
+    "cfg",
+    "php",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        10,
+        10
+      ],
+      "evidence_contains": [],
+      "notes": "error branch falls through",
+      "must_match": true
+    }
+  ]
+}

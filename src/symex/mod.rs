@@ -21,6 +21,10 @@ pub mod state;
 pub mod strings;
 pub mod transfer;
 pub mod value;
+#[cfg(feature = "dynamic")]
+pub mod witness;
+#[cfg(not(feature = "dynamic"))]
+#[path = "static_witness.rs"]
 pub mod witness;
 
 pub use state::{PathConstraint, SymbolicState};

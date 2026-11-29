@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 fn state_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("state")
@@ -1976,4 +1976,307 @@ fn c_preproc_group_contents_raise_no_reliability_findings() {
         .map(|d| d.id.as_str())
         .collect();
     assert!(hits.is_empty(), "unexpected findings: {hits:?}");
+}
+
+#[cfg(not(feature = "dynamic"))]
+// ── Cursor aliases, realloc hand-off, non-owning lock objects ──────────────
+#[test]
+fn c_cursor_alias_is_released_through_the_original_name() {
+    // `pos = out` walks the buffer; `free(out)` / `return out` still release
+    // or hand off the one block.  A realloc takes the old block on success
+    // and the failure branch frees it; jemalloc `sdallocx` is a free.
+    assert_no_leaks("c_alias_cursor_release_clean.c");
+    assert_no_state_findings("c_alias_cursor_release_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_cursor_alias_and_failed_realloc_still_leak() {
+    let lines: Vec<usize> = state_diags_for("c_alias_cursor_leak.c")
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&5),
+        "a cursor over a never-freed buffer leaks; got lines {lines:?}"
+    );
+    assert!(
+        lines.contains(&18),
+        "a failed realloc leaves the old block unfreed; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_block_form_open_inside_an_argument_is_closed_by_the_block() {
+    assert!(leak_ids_for("rb_block_open_in_argument_clean.rb").is_empty());
+    let lines: Vec<usize> = diags_with_prefix("rb_open_in_argument_leak.rb", "cfg-resource-leak")
+        .iter()
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&3) && lines.contains(&7),
+        "an open without a block inside an argument still leaks; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn python_lock_object_is_not_a_held_resource() {
+    assert_no_state_findings("py_lock_object_clean.py");
+    assert!(
+        !diags_with_prefix("py_lock_held_leak.py", "cfg-lock-not-released").is_empty(),
+        "an acquired lock that is never released is still reported"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_alias_root_rebound_to_a_new_resource_still_leaks() {
+    // `in = fp; ... in = fopen(..)`: `fclose(fp)` releases the first stream,
+    // not the one `in` holds now.  The same for buffers and descriptors.
+    let lines: Vec<usize> = state_diags_for("c_alias_root_rebound_leak.c")
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect();
+    // `load_config` closes `in` (the first stream, through `fp`) on its
+    // error return, so the report there is the path-sensitive one, anchored
+    // at the first acquisition after the join.
+    assert!(
+        lines.contains(&12) || lines.contains(&21),
+        "the override stream is never closed; got lines {lines:?}"
+    );
+    for want in [44, 70, 89, 107] {
+        assert!(
+            lines.contains(&want),
+            "the resource bound at line {want} is never released; got lines {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_alias_root_rebound_with_both_released_is_clean() {
+    assert_no_leaks("c_alias_root_rebound_clean.c");
+    assert_no_state_findings("c_alias_root_rebound_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_freed_name_rebound_from_itself_is_still_reported() {
+    // `free(p); p = f(p); free(p);` reads the freed block at the rebinding
+    // call; the name keeps its released state.
+    let lines: Vec<usize> = state_diags_for("c_free_then_rebind_self.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close" || d.id == "state-use-after-close")
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.iter().any(|l| (12..=14).contains(l)),
+        "free(p); p = normalize(p); free(p) is reported; got lines {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| (24..=27).contains(l)),
+        "free(name); name = strdup(name) is reported; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_freed_name_rebound_from_another_value_is_clean() {
+    assert_no_state_findings("c_free_then_rebind_other_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_wrapper_to_zero_is_not_a_release() {
+    // Only the C library `realloc` frees on size 0; a project wrapper may
+    // return a fresh block.
+    assert!(
+        !leak_ids_for("c_realloc_zero_wrapper_leak.c").is_empty(),
+        "p = xrealloc(p, 0) still leaks"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_to_zero_result_is_still_an_acquire() {
+    // `realloc(p, 0)` frees `p` but may return a fresh minimum-size block
+    // (jemalloc's default, macOS, the BSDs).  A dropped or unreleased result
+    // leaks; `p = realloc(p, 0); free(p);` stays clean (see
+    // c_free_then_rebind_other_clean.c).
+    let lines: Vec<usize> = scan_all_fixtures()
+        .iter()
+        .filter(|d| {
+            d.path.contains("c_realloc_zero_result_leak.c") && d.id.contains("resource-leak")
+        })
+        .map(|d| d.line)
+        .collect();
+    for (what, range) in [
+        ("realloc(p, 0) with the result dropped", 12..=14),
+        ("r = realloc(buf, 0) never freed", 21..=24),
+        ("ptr = realloc(ptr, 0) never freed", 32..=33),
+    ] {
+        assert!(
+            lines.iter().any(|l| range.contains(l)),
+            "{what} leaks; got lines {lines:?}"
+        );
+    }
+    // `shrink_in_place` rebinds `ptr`, so its state leak may name the first
+    // acquire line; the two other functions keep distinct names.
+    assert!(
+        !lines.iter().any(|l| [8, 18].contains(l)),
+        "the block realloc(p, 0) frees is released; got lines {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_blockless_open_beside_a_block_open_still_leaks() {
+    let lines: Vec<usize> =
+        diags_with_prefix("rb_open_two_args_one_block_leak.rb", "cfg-resource-leak")
+            .iter()
+            .map(|d| d.line)
+            .collect();
+    assert!(
+        lines.contains(&3),
+        "File.open(dst, 'w') has no block and leaks; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_store_through_alias_root_keeps_the_handle() {
+    assert_no_state_findings("c_alias_root_store_through_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_offset_alias_root_rebound_adds_no_double_close() {
+    let ids = state_ids_for("c_alias_offset_root_rebound_clean.c");
+    assert!(
+        !ids.iter().any(|i| i == "state-double-close"),
+        "freeing a member and then the node is one release each; got {ids:?}"
+    );
+}
+
+// ── Aliases across joins, unproven realloc success, walkers ────────────────
+
+#[cfg(not(feature = "dynamic"))]
+fn state_leak_lines(filename: &str) -> Vec<usize> {
+    state_diags_for(filename)
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .map(|d| d.line)
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_branch_allocation_joined_with_a_copy_still_leaks() {
+    // `data = raw` on one path and `data = malloc(n)` on the other: after the
+    // join `free(raw)` releases the raw buffer, not the copy.
+    let lines = state_leak_lines("c_alias_join_branch_alloc_leak.c");
+    for (name, from, to) in [
+        ("store_lower", 12, 34),
+        ("store_converted", 37, 58),
+        ("normalize", 62, 81),
+        ("run_config", 85, 103),
+    ] {
+        assert!(
+            lines.iter().any(|l| (from..=to).contains(l)),
+            "{name}: the branch-local resource is never released; got lines {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_branch_allocation_released_when_not_the_original_is_clean() {
+    // `if (data != raw) free(data); free(raw);` releases both handles: on the
+    // edge where the names are equal they are one handle.
+    assert_no_leaks("c_alias_join_branch_alloc_clean.c");
+    assert_no_state_findings("c_alias_join_branch_alloc_clean.c");
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_realloc_failure_test_the_pass_cannot_read_adds_no_double_close() {
+    // The null test goes through a branch-hint macro or a flag; until the
+    // result is proven non-null, freeing the old block is not a second
+    // release.
+    let ids = state_ids_for("c_realloc_success_unproven_no_double_close.c");
+    assert!(
+        !ids.iter()
+            .any(|i| i == "state-double-close" || i == "state-use-after-close"),
+        "freeing the old block on the realloc failure path is its one release; got {ids:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_old_block_freed_after_a_proven_realloc_is_a_double_close() {
+    let lines: Vec<usize> = state_diags_for("c_realloc_old_block_freed_after_success.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        lines.contains(&19),
+        "free(buf) after a non-null realloc result frees the block twice; got {lines:?}"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn c_list_walker_moving_on_adds_no_finding_and_keeps_the_leak() {
+    // `cur = head; ... cur = cur->next;` walks to other nodes: the copy entry
+    // ends there, `free(head)` is one release, and an array nobody frees is
+    // still reported.
+    assert_no_leaks("c_alias_list_walk_clean.c");
+    assert_no_state_findings("c_alias_list_walk_clean.c");
+    assert!(
+        !leak_ids_for("c_alias_list_walk_leak.c").is_empty(),
+        "the array is never freed"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn ruby_block_open_beside_another_acquire_still_leaks() {
+    let lines: Vec<usize> = diags_with_prefix(
+        "rb_block_open_beside_other_acquire_leak.rb",
+        "cfg-resource-leak",
+    )
+    .iter()
+    .map(|d| d.line)
+    .collect();
+    for want in [4, 8, 12] {
+        assert!(
+            lines.contains(&want),
+            "the handle without a block at line {want} is never closed; got {lines:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn java_calls_before_protecting_try_leak_on_exception() {
+    let findings = state_diags_for("java_calls_before_protecting_try.java");
+    let leaks: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id.starts_with("state-resource-leak"))
+        .collect();
+    for var in ["exposed", "nestedExposed"] {
+        assert!(
+            leaks.iter().any(|d| d.id == "state-resource-leak-possible"
+                && d.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(&format!("`{var}`")))),
+            "{var}: {leaks:?}"
+        );
+    }
+    assert_eq!(leaks.len(), 2, "{leaks:?}");
 }

@@ -2294,7 +2294,7 @@ mod tests {
     #[test]
     fn corpus_bodies_match_reference() {
         use crate::utils::config::Config;
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/benchmark/corpus");
+        let root = std::path::Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/benchmark/corpus");
         let mut files = Vec::new();
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {

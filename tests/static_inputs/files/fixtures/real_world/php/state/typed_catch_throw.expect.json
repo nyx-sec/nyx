@@ -1,0 +1,49 @@
+{
+  "description": "A throw that no catch clause is known to receive leaves the function with the handle open; catch (\\Throwable) receives it",
+  "tags": [
+    "state",
+    "resource-leak",
+    "exception-path",
+    "catch"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        4,
+        17
+      ],
+      "evidence_contains": [],
+      "notes": "read_header_typed: catch (RuntimeException) may not receive the InvalidArgumentException"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        20,
+        33
+      ],
+      "evidence_contains": [],
+      "notes": "read_header_catch_all: catch (\\Throwable) receives the throw and closes $fh",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        20,
+        33
+      ],
+      "evidence_contains": [],
+      "notes": "read_header_catch_all: catch (\\Throwable) receives the throw and closes $fh",
+      "must_not_match": true
+    }
+  ]
+}

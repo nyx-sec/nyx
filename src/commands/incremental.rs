@@ -36,8 +36,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "dynamic")]
 /// Bump when the payload layout or the meaning of a cached unit changes.
 const PAYLOAD_VERSION: u32 = 2;
+#[cfg(not(feature = "dynamic"))]
+/// Bump when the payload layout or the meaning of a cached unit changes.
+const PAYLOAD_VERSION: u32 = 3;
 
 /// `nyx_metadata` key holding [`cache_key`] of the stored units.
 const CACHE_KEY_META: &str = "pass2_cache_key";
@@ -91,7 +95,12 @@ impl GsOp {
         match self {
             GsOp::Func(k, s) => gs.insert(k, s),
             GsOp::Ssa(k, s) => gs.insert_ssa(k, s),
+            #[cfg(feature = "dynamic")]
             GsOp::Body(k, b) => gs.insert_body(k, b),
+
+            #[cfg(not(feature = "dynamic"))]
+            GsOp::Body(k, b) => gs.insert_scan_body(k, b),
+
             GsOp::Auth(k, a) => gs.insert_auth(k, a),
         }
     }
