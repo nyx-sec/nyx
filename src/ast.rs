@@ -1252,6 +1252,9 @@ fn downgrade_severity(s: Severity) -> Severity {
 
 //  ParsedSource + ParsedFile: shared parse/CFG pipeline
 
+#[doc(hidden)]
+pub mod benchmark;
+
 /// Level 1: parsed tree + lang info. No CFG construction.
 struct ParsedSource<'a> {
     tree: tree_sitter::Tree,
@@ -2885,72 +2888,8 @@ pub fn perf_stage_breakdown_fused(
     global_summaries: Option<&crate::summary::GlobalSummaries>,
     scan_root: Option<&Path>,
 ) -> Option<([u128; 8], [u128; 7])> {
-    use std::time::Instant;
-    let s_parse = Instant::now();
-    let source = ParsedSource::try_new(bytes, path, scan_root).ok()??;
-    let parsed = ParsedFile::from_source(source, cfg);
-    let t_parse_cfg = s_parse.elapsed().as_micros();
-
-    crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
-    crate::taint::ssa_transfer::reset_all_validated_spans();
-    crate::taint::perf_lower_timings_start();
-
-    let s_lower = Instant::now();
-    let (lowered_summaries, lowered_bodies) =
-        parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
-    let t_lower = s_lower.elapsed().as_micros();
-    let lower_breakdown = crate::taint::perf_lower_timings_take().unwrap_or([0; 7]);
-
-    let s_taint = Instant::now();
-    let taint_diags = parsed.run_cfg_analyses_with_lowered(
-        cfg,
-        global_summaries,
-        scan_root,
-        &lowered_summaries,
-        &lowered_bodies,
-    );
-    let t_taint_flow = s_taint.elapsed().as_micros();
-
-    let s_eligible = Instant::now();
-    let _ = crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies);
-    let t_eligible = s_eligible.elapsed().as_micros();
-
-    let s_ast = Instant::now();
-    let ast_findings = parsed.source.run_ast_queries(cfg);
-    let t_ast = s_ast.elapsed().as_micros();
-
-    let s_suppr = Instant::now();
-    let suppression = TaintSuppressionCtx::build(&parsed, &taint_diags);
-    let _filtered: Vec<_> = ast_findings
-        .into_iter()
-        .filter(|d| {
-            !suppression.should_suppress(&d.id, d.line)
-                && !suppression.is_redundant_ast_pattern(&d.id, d.line)
-        })
-        .collect();
-    let t_suppr = s_suppr.elapsed().as_micros();
-
-    let s_auth = Instant::now();
-    let _ = parsed.run_auth_analyses(cfg, global_summaries, scan_root);
-    let t_auth = s_auth.elapsed().as_micros();
-
-    // 8th slot reserved (state-analysis breakdown if needed later);
-    // currently included in t_taint_flow.
-    let t_state = 0u128;
-
-    Some((
-        [
-            t_parse_cfg,
-            t_lower,
-            t_taint_flow,
-            t_eligible,
-            t_ast,
-            t_suppr,
-            t_auth,
-            t_state,
-        ],
-        lower_breakdown,
-    ))
+    let (stages, lower) = benchmark::fused_stages(bytes, path, cfg, global_summaries, scan_root)?;
+    Some((stages.map(|time| time.as_micros()), lower))
 }
 
 /// Diagnostic stage-timing helper for the perf audit.

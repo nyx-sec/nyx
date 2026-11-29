@@ -1,38 +1,75 @@
 #!/usr/bin/env python3
-"""Collect criterion results into report.json, or render report.json as markdown."""
+"""Collect phase and scan medians into report.json, or render the report as markdown."""
 
 import argparse
 import html
 import json
-import math
 import pathlib
 import re
 import sys
 
 MARKER = '<!-- nyx-performance -->'
 NOISE_FLOOR = 5.0
-STATUSES = {'ok', 'build-failed'}
+STATUSES = {'ok', 'build-failed', 'run-failed'}
+
+
+def valid_median(value):
+    return type(value) in (int, float) and 0 < value <= sys.float_info.max
+
+
+def read_round(directory, phase_list=None):
+    medians = {}
+    for path in sorted(directory.rglob('new/benchmark.json')):
+        name = json.loads(path.read_text())['full_id']
+        estimates = json.loads((path.parent / 'estimates.json').read_text())
+        if name in medians:
+            raise ValueError(f'duplicate benchmark: {name}')
+        medians[name] = estimates['median']['point_estimate']
+    if not medians:
+        raise ValueError('no Criterion measurements')
+    if phase_list is not None:
+        from performance_scans import CLI_CASES
+
+        phases = {line.removesuffix(': benchmark') for line in phase_list.read_text().splitlines()
+                  if line.endswith(': benchmark')}
+        if medians.keys() != phases:
+            raise ValueError(f'Criterion results differ from selected phases: {sorted(phases ^ medians.keys())}')
+        scans = json.loads((directory / 'scans.json').read_text())
+        if not isinstance(scans, dict) or set(scans) != set(CLI_CASES):
+            raise ValueError('incomplete Express CLI measurements')
+        if medians.keys() & scans.keys():
+            raise ValueError('duplicate scan measurement')
+        medians.update(scans)
+    if not all(valid_median(value) for value in medians.values()):
+        raise ValueError('expected positive, finite timings in nanoseconds')
+    return medians
 
 
 def collect(args):
-    def runs(role):
-        result = []
+    arms = {}
+    for role, status in [('base', args.base_status), ('head', args.head_status)]:
+        runs = []
         for round_ in range(1, args.rounds + 1):
-            medians = {}
-            for path in sorted((args.raw / f'{role}-{round_}').rglob('new/benchmark.json')):
-                try:
-                    name = json.loads(path.read_text())['full_id']
-                    estimates = json.loads((path.parent / 'estimates.json').read_text())
-                    medians[name] = estimates['median']['point_estimate']
-                except (OSError, ValueError, KeyError):
-                    continue
-            result.append(medians)
-        return result
-
-    report = dict(base=args.base, head=args.head, bench=args.bench, harness=args.harness,
-                  arms=dict(base=dict(status=args.base_status, runs=runs('base')),
-                            head=dict(status=args.head_status, runs=runs('head'))))
+            directory = args.raw / f'{role}-{round_}'
+            try:
+                phase_list = args.raw / f'{role}-phases.txt' if args.bench == 'pipeline' else None
+                medians = read_round(directory, phase_list)
+                if runs and medians.keys() != runs[0].keys():
+                    raise ValueError('benchmark set changed between rounds')
+                runs.append(medians)
+            except (OSError, KeyError, ValueError, TypeError) as error:
+                print(f'{directory}: {error}', file=sys.stderr)
+                status = 'run-failed'
+        arms[role] = dict(status=status, runs=runs)
+    if args.harness == 'shared' and all(arm['status'] == 'ok' for arm in arms.values()):
+        base, head = arms['base']['runs'], arms['head']['runs']
+        if not base or not head or base[0].keys() != head[0].keys():
+            print('shared benchmark sets are empty or differ across revisions', file=sys.stderr)
+            for arm in arms.values():
+                arm['status'] = 'run-failed'
+    report = dict(base=args.base, head=args.head, bench=args.bench, harness=args.harness, arms=arms)
     args.output.write_text(json.dumps(report, indent=1, allow_nan=False))
+    return all(arm['status'] == 'ok' for arm in arms.values())
 
 
 def load(path, base, head):
@@ -51,8 +88,8 @@ def load(path, base, head):
             if arm['status'] not in STATUSES or not isinstance(arm['runs'], list):
                 return None
             for run in arm['runs']:
-                if not all(isinstance(name, str) and len(name) <= 200 and isinstance(value, (int, float))
-                           and math.isfinite(value) and value > 0 for name, value in run.items()):
+                if not all(isinstance(name, str) and len(name) <= 200 and valid_median(value)
+                           for name, value in run.items()):
                     return None
         return report
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -109,10 +146,14 @@ def render(args):
         lines.append(f'No usable benchmark results.{run}')
         return lines
     base, head = report['base'][:7], report['head'][:7]
-    failed = [label for label, arm in (('base', report['arms']['base']), ('PR', report['arms']['head']))
-              if arm['status'] != 'ok']
-    if failed:
-        lines.append(f'Benchmarks did not build for {" and ".join(failed)}.{run}')
+    failures = []
+    for status, message in [('build-failed', 'did not build'), ('run-failed', 'did not finish')]:
+        failed = [label for role, label in [('base', 'base'), ('head', 'PR')]
+                  if report['arms'][role]['status'] == status]
+        if failed:
+            failures.append(f'Benchmarks {message} for {" and ".join(failed)}.')
+    if failures:
+        lines.append(' '.join(failures) + run)
         return lines
 
     lines += [f'| Benchmark | Base {base} | PR {head} | Measured change |', '|---|---:|---:|---|']
@@ -156,7 +197,7 @@ def main():
 
     args = parser.parse_args()
     if args.command == 'collect':
-        collect(args)
+        sys.exit(0 if collect(args) else 1)
     else:
         print('\n'.join(render(args)))
 
