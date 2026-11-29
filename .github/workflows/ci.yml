@@ -207,9 +207,13 @@ jobs:
       - name: Compile check at MSRV
         run: cargo check --all-features --tests
 
-  rust-stable-test-linux-without-docker:
-    name: rust-stable-test / linux-without-docker
+  stable-linux-test-shards:
+    name: Stable Linux tests (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v6
 
@@ -217,12 +221,25 @@ jobs:
         with:
           toolchain: stable
           cache-shared-key: all-features-test
-          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && matrix.shard == 1 }}
 
       - uses: taiki-e/install-action@nextest
 
-      - name: Rust tests (stable, no docker)
-        run: cargo nextest run --no-fail-fast --all-features
+      - name: Build and run this shard's tests
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }}
+
+  rust-stable-test-linux-without-docker:
+    name: rust-stable-test / linux-without-docker
+    needs: stable-linux-test-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all test shards to pass
+        env:
+          SHARD_RESULT: ${{ needs.stable-linux-test-shards.result }}
+        run: |
+          echo "Stable Linux test shards: $SHARD_RESULT"
+          test "$SHARD_RESULT" = success
 
   rust-stable-test-linux-with-docker:
     name: rust-stable-test / linux-with-docker
