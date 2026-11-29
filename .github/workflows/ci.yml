@@ -335,7 +335,7 @@ jobs:
     name: rust-stable-test / linux-without-docker
     needs: stable-linux-test-shards
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: &require-linux-shards
       - name: Require all test shards to pass
         env:
@@ -440,7 +440,7 @@ jobs:
     name: cross-platform-smoke (macos-latest)
     needs: macos-build
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: &platform-gate
       - name: Require release build and debug smoke tests
         env:
@@ -451,7 +451,7 @@ jobs:
     name: cross-platform-smoke (windows-latest)
     needs: windows-build
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: *platform-gate
 
   beta-linux-test-shards:
@@ -468,7 +468,7 @@ jobs:
     name: rust-beta-test
     needs: beta-linux-test-shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: *require-linux-shards
 
   cargo-package:

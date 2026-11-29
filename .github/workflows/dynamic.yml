@@ -166,7 +166,7 @@ jobs:
     name: dynamic / linux-process-only
     needs: linux-process-only-shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: &require-shards
       - name: Require all test shards to pass
         env:
@@ -177,12 +177,12 @@ jobs:
     name: dynamic / linux-with-docker
     needs: linux-with-docker-shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: *require-shards
 
   macos:
     name: dynamic / macos
     needs: macos-shards
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps: *require-shards

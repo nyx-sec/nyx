@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -9,6 +10,7 @@ import unittest
 
 
 REPORT = Path(__file__).with_name('performance-report.py')
+COMMENT_RENDERER = Path(os.environ.get('PERF_COMMENT_RENDERER', REPORT))
 PHASES = ('Phase/AST parsing', 'Phase/CFG construction')
 SCANS = ('Index/Express/Build',) + tuple('Scan/Express/' + case for case in (
     'Unindexed', 'Empty index', 'Prebuilt index', 'Warm unchanged', 'Warm one-file edit',
@@ -44,6 +46,10 @@ class PerformanceReportTest(unittest.TestCase):
     def test_complete_shared_results(self):
         code, arms = self.collect()
         self.assertEqual(code, 0)
+        comment = subprocess.check_output(
+            [sys.executable, '-B', COMMENT_RENDERER, 'render', self.report, '--comment'], text=True)
+        self.assertIn('Phase/AST parsing', comment)
+        self.assertIn('🟢', comment)
         for role, timing in [('base', 200), ('head', 100)]:
             self.assertEqual(arms[role], {'status': 'ok', 'runs': [dict.fromkeys(PHASES + SCANS, timing)]})
 
@@ -118,7 +124,7 @@ class PerformanceReportTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertTrue(arms['head']['runs'])
         comment = subprocess.check_output(
-            [sys.executable, '-B', REPORT, 'render', self.report, '--comment'], text=True)
+            [sys.executable, '-B', COMMENT_RENDERER, 'render', self.report, '--comment'], text=True)
         self.assertIn('did not finish for PR', comment)
         self.assertNotIn('AST parsing', comment)
         self.assertNotIn('50.0%', comment)

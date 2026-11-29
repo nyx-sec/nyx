@@ -1,79 +1,113 @@
 name: Performance
 
 on:
+  # Create a rerunnable PR-context run even when its first attempt skips benchmarks.
   pull_request:
     branches: [master]
-    paths:
-      - 'src/**'
-      - 'benches/**'
-      - 'tests/dynamic_fixtures/chain_composer/python/flask_eval/app.py'
-      - 'build.rs'
-      - 'default-nyx.conf'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/performance.yml'
-      - '.github/scripts/performance*'
-  # Fork PRs get a read-only token, so run those by hand after reviewing the diff.
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number
+        description: Reviewed pull request number
         required: true
         type: number
+      reviewed-head:
+        description: Reviewed full commit SHA (required for fork PRs)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: performance-${{ github.event.pull_request.number || inputs.pr }}
-  cancel-in-progress: true
+  group: performance-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PERF_ROUNDS: 2
-  PERF_DRIVER: ${{ github.event_name == 'workflow_dispatch' && '.performance-driver/.github/scripts' || '.github/scripts' }}
 
 jobs:
+  request:
+    name: Run reviewed benchmarks
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Dispatch may be launched on a topic ref. Only load the coordinator from master.
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/github-script@v9
+        env:
+          PR: ${{ inputs.pr }}
+          REVIEWED_HEAD: ${{ inputs.reviewed-head }}
+        with:
+          retries: 3
+          script: |
+            const {request} = require('./.github/scripts/performance-request.cjs');
+            await request({github, context, core, prNumber: Number(process.env.PR), reviewedHead: process.env.REVIEWED_HEAD});
+
   revisions:
     name: Benchmark revisions
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name == github.repository || github.run_attempt != '1')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      enabled: ${{ steps.revisions.outputs.enabled }}
       base: ${{ steps.revisions.outputs.base }}
       head: ${{ steps.revisions.outputs.head }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || format('refs/pull/{0}/head', inputs.pr) }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          sparse-checkout: .github/scripts
           persist-credentials: false
 
       - id: revisions
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          head=$(git rev-parse HEAD)
-          base=$(git merge-base "${PR_BASE:-origin/master}" "$head")
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "head=$head" >> "$GITHUB_OUTPUT"
-
-      # A dispatched PR may predate this workflow's driver and artifact format.
-      - &checkout-dispatch-driver
-        name: Check out workflow driver
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: .github/scripts
-          path: .performance-driver
-          persist-credentials: false
+          head=$(git rev-parse --verify "$PR_HEAD^{commit}")
+          base=$(git merge-base "$PR_BASE" "$head")
+          enabled=true
+          if [[ $GITHUB_RUN_ATTEMPT == 1 ]] &&
+             git diff --quiet --no-renames "$base" "$head" -- src benches build.rs default-nyx.conf Cargo.toml Cargo.lock \
+               tests/dynamic_fixtures/chain_composer/python/flask_eval/app.py \
+               '.github/workflows/performance*.yml' '.github/scripts/performance*'; then
+            enabled=false
+          fi
+          {
+            echo "enabled=$enabled"
+            echo "base=$base"
+            echo "head=$head"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Test benchmark reporting
-        run: python3 -B "$PERF_DRIVER/performance-report-test.py"
+        if: steps.revisions.outputs.enabled == 'true'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The write-enabled publisher always uses the trusted base's report format.
+          mkdir "$RUNNER_TEMP/comment-driver"
+          git archive "$PR_BASE" .github/scripts | tar -x -C "$RUNNER_TEMP/comment-driver"
+          PERF_COMMENT_RENDERER="$RUNNER_TEMP/comment-driver/.github/scripts/performance-report.py" \
+            python3 -B .github/scripts/performance-report-test.py
+          node --test .github/scripts/performance-request-test.cjs
 
   build:
     name: Build benchmark (${{ matrix.role }})
     needs: revisions
+    if: needs.revisions.result == 'success' && needs.revisions.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -88,11 +122,9 @@ jobs:
       - &checkout-sources
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.revisions.outputs.head }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - *checkout-dispatch-driver
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -103,7 +135,7 @@ jobs:
 
       - name: Build benchmark and scanner
         run: |
-          bash "$PERF_DRIVER/performance-measure.sh" --build "$ROLE" "$BASE" "$HEAD" bundle
+          bash .github/scripts/performance-measure.sh --build "$ROLE" "$BASE" "$HEAD" bundle
           strip --strip-debug "bundle/$ROLE.bin" "bundle/$ROLE.cli"
 
       - uses: actions/upload-artifact@v7
@@ -117,7 +149,7 @@ jobs:
   sample:
     name: Benchmark (${{ matrix.worker }})
     needs: [revisions, build]
-    if: "!cancelled() && needs.revisions.result == 'success'"
+    if: "!cancelled() && needs.revisions.result == 'success' && needs.revisions.outputs.enabled == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -131,7 +163,6 @@ jobs:
       PERF_BUILDS: builds
     steps:
       - *checkout-sources
-      - *checkout-dispatch-driver
 
       - uses: actions/download-artifact@v8
         with:
@@ -149,7 +180,7 @@ jobs:
           persist-credentials: false
 
       - name: Measure alternating base and PR rounds
-        run: bash "$PERF_DRIVER/performance-measure.sh" "$BASE" "$HEAD" results .performance-corpus/express
+        run: bash .github/scripts/performance-measure.sh "$BASE" "$HEAD" results .performance-corpus/express
 
       - uses: actions/upload-artifact@v7
         if: '!cancelled()'
@@ -162,7 +193,7 @@ jobs:
   measure:
     name: Measure
     needs: [revisions, build, sample]
-    if: "!cancelled() && needs.revisions.result == 'success'"
+    if: "!cancelled() && needs.revisions.result == 'success' && needs.revisions.outputs.enabled == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -173,7 +204,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.revisions.outputs.head }}
+          ref: ${{ github.sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
 
@@ -215,49 +246,17 @@ jobs:
   comment:
     name: PR comment
     needs: [revisions, measure]
-    if: always() && !cancelled() && needs.measure.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    if: >-
+      !cancelled() && needs.revisions.result == 'success' && needs.measure.result != 'skipped' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
+      actions: read
       pull-requests: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          # This job has a write token. Manual runs may target fork PRs, so use master's scripts.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || needs.revisions.outputs.head }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - uses: actions/download-artifact@v8
-        if: needs.measure.outputs.report-id != ''
-        continue-on-error: true
-        with:
-          artifact-ids: ${{ needs.measure.outputs.report-id }}
-          merge-multiple: true
-          path: results
-
-      - name: Render comment
-        env:
-          BASE: ${{ needs.revisions.outputs.base }}
-          HEAD: ${{ needs.revisions.outputs.head }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          python3 .github/scripts/performance-report.py render results/report.json \
-            --comment --base "$BASE" --head "$HEAD" --run-url "$RUN_URL" > comment.md
-
-      - uses: actions/github-script@v9
-        env:
-          HEAD: ${{ needs.revisions.outputs.head }}
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
-        with:
-          script: |
-            const body = require('fs').readFileSync('comment.md', 'utf8');
-            const marker = body.split('\n')[0];
-            const number = Number(process.env.PR);
-            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
-            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD) return;
-            const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: number});
-            const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.startsWith(marker));
-            if (existing) await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
-            else await github.rest.issues.createComment({...context.repo, issue_number: number, body});
+    uses: ./.github/workflows/performance-comment.yml
+    with:
+      pr: ${{ github.event.pull_request.number }}
+      base: ${{ needs.revisions.outputs.base }}
+      head: ${{ needs.revisions.outputs.head }}
+      run-id: ${{ github.run_id }}
+      report-id: ${{ needs.measure.outputs.report-id }}
