@@ -14,6 +14,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Warm dependency caches on master so sibling PRs can restore them. Each shared
+# key has one writer per OS and Rust toolchain, both included by rust-cache.
 jobs:
   frontend:
     name: frontend
@@ -65,7 +67,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt
-          cache: true
+          cache: false
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -80,7 +82,8 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-          cache: true
+          cache-shared-key: all-features-check
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Lint (Clippy)
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -94,7 +97,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: registry
+          cache-targets: false
+          cache-save-if: false
 
       - uses: taiki-e/install-action@cargo-deny
 
@@ -118,7 +123,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: registry
+          cache-targets: false
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@v2
         with:
@@ -142,7 +149,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Regenerate rule reference
         run: cargo run --features docgen --bin nyx-docgen
@@ -163,7 +170,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: all-features-check
+          cache-save-if: false
 
       - name: Check rustdoc links
         env:
@@ -179,7 +187,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: beta
-          cache: true
+          cache-shared-key: all-features-test
+          cache-save-if: false
 
       - name: Beta compile compatibility check
         run: cargo check --all-features --tests
@@ -193,7 +202,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: "1.89"
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Compile check at MSRV
         run: cargo check --all-features --tests
@@ -207,7 +216,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: all-features-test
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -223,7 +233,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: all-features-test
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -253,7 +264,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: all-features-test
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -278,7 +290,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -297,7 +309,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: beta
-          cache: true
+          cache-shared-key: all-features-test
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -319,7 +332,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build frontend
         working-directory: frontend
@@ -348,21 +361,27 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-key: benchmark-gate-release
 
       - uses: taiki-e/install-action@nextest
 
       - name: Build benchmark + perf test binaries
-        run: cargo nextest run --release --all-features --test benchmark_test --test perf_tests --no-run
+        run: |
+          cargo nextest list --release --all-features --test benchmark_test --test perf_tests \
+            --list-type binaries-only --message-format json > "$RUNNER_TEMP/benchmark-binaries.json"
 
       - name: Accuracy regression gate (P/R/F1)
-        run: cargo nextest run --no-fail-fast --release --all-features --test benchmark_test --run-ignored only --no-capture benchmark_evaluation
+        run: |
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/benchmark-binaries.json" \
+            -E 'binary(=benchmark_test)' --run-ignored only --no-fail-fast --no-capture benchmark_evaluation
 
       - name: Performance regression gate
         env:
           NYX_CI_BENCH: "1"
-        run: cargo nextest run --no-fail-fast --release --all-features --test perf_tests --no-capture
+        run: |
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/benchmark-binaries.json" \
+            -E 'binary(=perf_tests)' --no-fail-fast --no-capture
 
       - name: Upload benchmark results
         if: always()
@@ -391,7 +410,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: default-features-test
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 

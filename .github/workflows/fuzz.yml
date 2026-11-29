@@ -3,12 +3,6 @@ name: Fuzz
 on:
   pull_request:
     branches: ["master"]
-    paths:
-      - "src/**"
-      - "fuzz/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/fuzz.yml"
   schedule:
     # Long-form weekly run, Sundays at 06:00 UTC.
     - cron: "0 6 * * 0"
@@ -22,14 +16,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fuzz:
-    name: fuzz-${{ matrix.target }}
+  changes:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/pr-paths.yml
+    with:
+      paths: |-
+        src/
+        fuzz/
+        Cargo.toml
+        Cargo.lock
+        .github/workflows/fuzz.yml
+        .github/workflows/pr-paths.yml
+
+  scan-bytes:
+    name: fuzz-scan_bytes
+    needs: changes
+    if: &run-target ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [scan_bytes, extract_summaries, cross_file_taint]
-    steps:
+    env:
+      FUZZ_TARGET: scan_bytes
+    steps: &fuzz-steps
       - uses: actions/checkout@v6
 
       # cargo-fuzz needs nightly for the libFuzzer codegen flags.
@@ -37,6 +43,7 @@ jobs:
         with:
           toolchain: nightly
           cache: true
+          cache-shared-key: fuzz
           cache-workspaces: |
             .
             fuzz
@@ -60,10 +67,10 @@ jobs:
       - name: Restore fuzz corpus
         uses: actions/cache@v5
         with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.sha }}
+          path: fuzz/corpus/${{ env.FUZZ_TARGET }}
+          key: fuzz-corpus-${{ env.FUZZ_TARGET }}-${{ github.sha }}
           restore-keys: |
-            fuzz-corpus-${{ matrix.target }}-
+            fuzz-corpus-${{ env.FUZZ_TARGET }}-
 
       # The harness reads inputs as <lang_idx_byte><source>, so we prefix
       # each seed with its language index here at stage time. Files in
@@ -72,7 +79,7 @@ jobs:
       - name: Layer seed corpus
         run: |
           set -euo pipefail
-          target=${{ matrix.target }}
+          target=${{ env.FUZZ_TARGET }}
           dest="fuzz/corpus/$target"
           mkdir -p "$dest"
           ext_to_idx() {
@@ -132,7 +139,7 @@ jobs:
 
       - name: Run fuzz target
         run: |
-          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- \
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ env.FUZZ_TARGET }} -- \
             -max_total_time=${{ steps.budget.outputs.seconds }} \
             -max_len=65536 \
             -timeout=60 \
@@ -143,10 +150,28 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.target }}-${{ github.run_id }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          name: fuzz-artifacts-${{ env.FUZZ_TARGET }}-${{ github.run_id }}
+          path: fuzz/artifacts/${{ env.FUZZ_TARGET }}/
           if-no-files-found: ignore
           retention-days: 14
+
+  extract-summaries:
+    name: fuzz-extract_summaries
+    needs: changes
+    if: *run-target
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_TARGET: extract_summaries
+    steps: *fuzz-steps
+
+  cross-file-taint:
+    name: fuzz-cross_file_taint
+    needs: changes
+    if: *run-target
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_TARGET: cross_file_taint
+    steps: *fuzz-steps
 
   harness-fuzz:
     name: harness-fuzz-${{ matrix.cap }}

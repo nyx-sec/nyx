@@ -40,6 +40,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The process-only job seeds the Linux dependency cache for both backends
+  # and CI's corpus-marker-audit on pushes to master.
   linux-process-only:
     name: dynamic / linux-process-only
     runs-on: ubuntu-latest
@@ -53,7 +55,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: default-features-test
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -86,7 +89,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: default-features-test
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -126,7 +130,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: default-features-test
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@nextest
 

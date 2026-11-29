@@ -1,0 +1,52 @@
+name: Check pull request paths
+
+on:
+  workflow_call:
+    inputs:
+      paths:
+        description: Git pathspecs, one per line
+        type: string
+        required: true
+    outputs:
+      changed:
+        description: Run checks unless the PR diff proves these paths are unchanged
+        value: ${{ jobs.changes.outputs.changed }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+        id: checkout
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+          sparse-checkout: /.github/workflows/pr-paths.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - id: paths
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WATCHED_PATHS: ${{ inputs.paths }}
+        run: |
+          paths=()
+          while IFS= read -r path; do
+            paths+=("$path")
+          done <<< "$WATCHED_PATHS"
+          changed=true
+          if [[ "$CHECKOUT" == success ]] &&
+             merge_base=$(git merge-base --all "$BASE_SHA" "$HEAD_SHA") &&
+             [[ "$merge_base" != *$'\n'* ]] &&
+             git diff --quiet --no-renames "$merge_base" "$HEAD_SHA" -- "${paths[@]}"; then
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
