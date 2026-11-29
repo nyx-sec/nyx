@@ -1696,3 +1696,78 @@ fn fp_guard_cfg_utf8_long_condition() {
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
 }
+
+/// Categories of every `rule_id` finding of a cold scan of one benchmark
+/// corpus file, scanned alone in a temporary directory.
+#[cfg(not(feature = "dynamic"))]
+fn corpus_rule_categories(rel: &str, rule_id: &str) -> Vec<nyx_scanner::patterns::FindingCategory> {
+    let src = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
+        .join("tests/benchmark/corpus")
+        .join(rel);
+    let tmp = tempfile::TempDir::with_prefix("nyx_category_").expect("tempdir");
+    std::fs::copy(&src, tmp.path().join(src.file_name().unwrap())).expect("copy corpus file");
+    scan_fixture_dir(tmp.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == rule_id)
+        .map(|d| d.category)
+        .collect()
+}
+
+/// Pins the category of the security rules reported as Quality, and of the
+/// same-named rules that stay Security, on a cold scan.  The warm path is
+/// pinned by `database::reported_as_quality_rules_keep_their_category_warm`.
+#[test]
+#[cfg(not(feature = "dynamic"))]
+fn reported_as_quality_rules_keep_their_category_cold() {
+    use nyx_scanner::patterns::FindingCategory::{Quality, Security};
+    let cases = [
+        (
+            "rust/auth/actix_scoped_write_missing.rs",
+            "rs.auth.missing_ownership_check",
+            Security,
+        ),
+        (
+            "go/auth/vuln_repo_findbyid_no_auth.go",
+            "go.auth.missing_ownership_check",
+            Security,
+        ),
+        (
+            "javascript/auth/vuln_commonjs_controller_exports.js",
+            "js.auth.missing_ownership_check",
+            Security,
+        ),
+        (
+            "typescript/auth/vuln_next_server_component.tsx",
+            "js.auth.missing_ownership_check",
+            Security,
+        ),
+        (
+            "rust/memory/narrow_cast_len.rs",
+            "rs.memory.narrow_cast",
+            Quality,
+        ),
+        (
+            "java/code_injection/ReflectionInvokeComputedName.java",
+            "java.reflection.method_invoke",
+            Quality,
+        ),
+        (
+            "python/auth/vuln_user_id_param_no_auth.py",
+            "py.auth.missing_ownership_check",
+            Security,
+        ),
+        (
+            "ruby/auth/auth_missing_post_fetch_check.rb",
+            "rb.auth.missing_ownership_check",
+            Security,
+        ),
+    ];
+    for (rel, rule_id, want) in cases {
+        let got = corpus_rule_categories(rel, rule_id);
+        assert!(!got.is_empty(), "{rel}: expected a {rule_id} finding");
+        assert!(
+            got.iter().all(|c| *c == want),
+            "{rel}: {rule_id} must be {want}, got {got:?}"
+        );
+    }
+}

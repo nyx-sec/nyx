@@ -79,6 +79,8 @@ Each language ships a tree-sitter pattern registry. Structural match on the patt
 
 The tables below are generated from `src/patterns/<lang>.rs` by [`tools/docgen`](https://github.com/nyx-sec/nyx/tree/master/tools/docgen). Run `cargo run --features docgen --bin nyx-docgen` after changing the registry to refresh them.
 
+In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow_cast` and `java.reflection.method_invoke`.
+
 <!-- BEGIN AUTOGEN rules-by-language -->
 
 ### C: 8 patterns
