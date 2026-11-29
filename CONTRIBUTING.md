@@ -73,10 +73,19 @@ cargo fmt -- --check                                       # Check formatting wi
 ### Benchmarks
 
 ```bash
+cargo bench --bench pipeline
 cargo bench --bench scan_bench
 ```
 
-Benchmark fixtures live in `benches/fixtures/`. Criterion produces HTML reports in `target/criterion/`.
+The Performance PR check runs the `pipeline` phase benchmarks and times full static CLI scans of Express at the commit pinned in `.github/workflows/performance.yml`. It measures an unindexed scan, a first scan with an empty index, a first scan after `nyx index build`, an unchanged rescan, and a rescan after editing one source file. Index build time gets its own row. Cold and warm refer to the Nyx index. Each scan starts a new process. Phase timings include both individual stages and whole passes, so they overlap.
+
+To compare two committed Nyx revisions locally, point the driver at a checkout of the pinned Express commit.
+
+```bash
+bash .github/scripts/performance-measure.sh origin/master HEAD results /path/to/express
+```
+
+The driver archives Express at its checkout's HEAD. By default it takes three samples per scan scenario in each of two rounds and reverses which Nyx revision runs first. Set `PERF_SCAN_SAMPLES` and `PERF_ROUNDS` to shorten a local run. The separate `scan_bench` target retains the focused regression benchmarks.
 
 ---
 
