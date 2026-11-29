@@ -3254,7 +3254,7 @@
   },
   "benchmark/ground_truth.json": {
     "before": "91ff229869d07b1e",
-    "after": "5f8eccd58df7043d",
+    "after": "599a8b2c505d142b",
     "hunks": [
       {
         "start": 5,
@@ -12253,8 +12253,7 @@
           "        \"literal-name\",\n",
           "        \"invoke-argument\"\n",
           "      ],\n",
-          "      \"disabled\": true,\n",
-          "      \"disabled_reason\": \"java.reflection.method_invoke reports a known false positive. The lookup selects the fixed private method ReportService.runReport, which only returns its argument.\",\n",
+          "      \"disabled\": false,\n",
           "      \"notes\": \"The request parameter supplies a filter to ReportService.runReport, which returns it unchanged.\"\n",
           "    },\n",
           "    {\n",
