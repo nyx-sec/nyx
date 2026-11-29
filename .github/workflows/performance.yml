@@ -32,24 +32,37 @@ jobs:
   measure:
     name: Measure
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
       base: ${{ steps.revisions.outputs.base }}
       head: ${{ steps.revisions.outputs.head }}
     steps:
+      - name: Resolve pull request revisions
+        if: github.event_name == 'workflow_dispatch'
+        id: pull
+        env:
+          PR: ${{ inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" \
+            --jq '"base=\(.base.sha)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || format('refs/pull/{0}/head', inputs.pr) }}
+          ref: ${{ github.event.pull_request.head.sha || steps.pull.outputs.head }}
           fetch-depth: 0
           persist-credentials: false
 
       - id: revisions
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || steps.pull.outputs.base }}
         run: |
           head=$(git rev-parse HEAD)
-          base=$(git merge-base "${PR_BASE:-origin/master}" "$head")
+          base=$(git merge-base "$PR_BASE" "$head")
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
 
@@ -131,7 +144,7 @@ jobs:
             const marker = body.split('\n')[0];
             const number = Number(process.env.PR);
             const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
-            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD) return;
+            if (pr.head.sha !== process.env.HEAD || (pr.state !== 'open' && !pr.merged)) return;
             const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: number});
             const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.startsWith(marker));
             if (existing) await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
