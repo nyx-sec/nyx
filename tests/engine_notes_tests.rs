@@ -23,7 +23,7 @@ use std::sync::Mutex;
 static CAP_GUARD: Mutex<()> = Mutex::new(());
 
 fn fixture(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests/fixtures")
         .join(name)
 }

@@ -424,6 +424,106 @@ pub enum DataLabel {
     Sink(Cap),
 }
 
+#[cfg(not(feature = "dynamic"))]
+impl DataLabel {
+    /// True for a source whose value an attacker can choose: one that can
+    /// reach some sink other than a leak sink.  A [`Cap::OPERATOR_CONFIG`]
+    /// source is an environment read the CFG builder proved names a
+    /// variable whoever runs the program sets, so it is not evidence of
+    /// untrusted data for structural rules.
+    #[inline]
+    pub fn is_attacker_source(&self) -> bool {
+        matches!(self, DataLabel::Source(caps) if !caps.difference(Cap::OPERATOR_CONFIG).is_empty())
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Source caps for a label matched by name alone, where the variable an
+/// environment read takes cannot be seen.  The environment rules label
+/// reads [`Cap::OPERATOR_CONFIG`]; that holds only once the CFG builder has
+/// checked the name (`cfg::env_reads`), so without it the read keeps the
+/// attacker caps.
+#[inline]
+pub fn unproven_source_caps(caps: Cap) -> Cap {
+    if caps.contains(Cap::OPERATOR_CONFIG) && caps != Cap::all() {
+        Cap::all()
+    } else {
+        caps
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when the environment variable `name` holds input a remote party
+/// chose, so a read of it stays an attacker source rather than operator
+/// config.  These are variables a server or CI runner fills from what it
+/// received before it starts the program:
+///
+/// * CGI request meta-variables (RFC 3875 section 4.1) and the request
+///   variables common servers add (`REQUEST_URI`, `SCRIPT_URL`,
+///   `DOCUMENT_URI`, Apache's `REDIRECT_` copies, the `HTTP_` request
+///   headers and the `SSL_CLIENT_` certificate fields).
+/// * `SSH_ORIGINAL_COMMAND` (the command an OpenSSH client asked a forced
+///   command to run), git push options, and the ucspi-tcp remote names.
+/// * Change-request metadata CI runners copy from a pull request or commit:
+///   branch names, titles and messages.
+///
+/// Names compare ASCII case-insensitively (the Windows environment ignores
+/// case).
+pub fn env_var_holds_remote_input(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        // RFC 3875 request meta-variables.
+        "QUERY_STRING",
+        "PATH_INFO",
+        "PATH_TRANSLATED",
+        "REQUEST_METHOD",
+        "CONTENT_TYPE",
+        "CONTENT_LENGTH",
+        "REMOTE_USER",
+        "REMOTE_IDENT",
+        "REMOTE_HOST",
+        "AUTH_TYPE",
+        "SERVER_NAME",
+        // Request variables servers add.
+        "REQUEST_URI",
+        "SCRIPT_URL",
+        "SCRIPT_URI",
+        "DOCUMENT_URI",
+        // OpenSSH forced commands, ucspi-tcp.
+        "SSH_ORIGINAL_COMMAND",
+        "TCPREMOTEHOST",
+        "TCPREMOTEINFO",
+        // Change-request metadata set by CI runners.
+        "GITHUB_HEAD_REF",
+        "CI_MERGE_REQUEST_TITLE",
+        "CI_MERGE_REQUEST_DESCRIPTION",
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME",
+        "CI_EXTERNAL_PULL_REQUEST_SOURCE_BRANCH_NAME",
+        "CI_COMMIT_MESSAGE",
+        "CI_COMMIT_TITLE",
+        "CI_COMMIT_DESCRIPTION",
+        "CI_COMMIT_TAG_MESSAGE",
+        "CI_COMMIT_BRANCH",
+        "CI_COMMIT_REF_NAME",
+        "CHANGE_TITLE",
+        "CHANGE_BRANCH",
+        "SYSTEM_PULLREQUEST_SOURCEBRANCH",
+        "BUILD_SOURCEVERSIONMESSAGE",
+        "CIRCLE_BRANCH",
+        "TRAVIS_PULL_REQUEST_BRANCH",
+        "TRAVIS_COMMIT_MESSAGE",
+        "BITBUCKET_BRANCH",
+        "BUILDKITE_BRANCH",
+        "BUILDKITE_MESSAGE",
+    ];
+    const PREFIXES: &[&str] = &["HTTP_", "REDIRECT_", "SSL_CLIENT_", "GIT_PUSH_OPTION_"];
+    EXACT.iter().any(|e| e.eq_ignore_ascii_case(name))
+        || PREFIXES.iter().any(|p| {
+            name.len() > p.len()
+                && name.is_char_boundary(p.len())
+                && name[..p.len()].eq_ignore_ascii_case(p)
+        })
+}
+
 /// Configuration for extracting parameter names from function AST nodes.
 pub struct ParamConfig {
     /// Field name on the function node that holds the parameter list
@@ -463,6 +563,18 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         "rust" | "rs" => rust::OUTPUT_PARAM_SOURCES,
         _ => return None,
     };
+    #[cfg(not(feature = "dynamic"))]
+    // A short-circuit operand node is named by its whole text.  Only the
+    // status-return sources, whose input arrives through the output argument
+    // alone, are looked up by the operand's call name: the other C readers
+    // (`fgets`, `sscanf`, `read`) also return the input or a count, and their
+    // operand form keeps its previous return-value-only treatment.
+    let callee = if matches!(lang, "c" | "cpp") && is_status_return_output_source(callee) {
+        c_condition_operand_callee(callee)
+    } else {
+        callee
+    };
+
     let normalized = callee
         .rsplit("::")
         .next()
@@ -476,13 +588,57 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         .map(|(_, positions)| *positions)
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// True when an output-parameter source returns only a status code, so its
+/// return value stays clean (`archive_read_next_header(a, &entry)`).
+pub fn output_param_source_returns_status(lang: &str, callee: &str) -> bool {
+    matches!(lang, "c" | "cpp") && is_status_return_output_source(callee)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Callee-only form of [`output_param_source_returns_status`], for code that
+/// holds a CFG node of a C or C++ body but not its language.
+pub fn is_status_return_output_source(callee: &str) -> bool {
+    let callee = c_condition_operand_callee(callee);
+    let normalized = callee.rsplit("::").next().unwrap_or(callee);
+    c::STATUS_RETURN_OUTPUT_SOURCES.contains(&normalized)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The callee a C / C++ short-circuit condition operand names.  The CFG
+/// lowers each operand of `a && f(x, &y) == OK` as a node of its own whose
+/// callee is the operand text (`f(x, &y) == OK`), classified, like any call
+/// text, by the name before the first `(`.  This returns that name (`f`), so
+/// the per-callee tables see the same call they would in statement position.
+/// A plain callee comes back unchanged.
+fn c_condition_operand_callee(callee: &str) -> &str {
+    let Some(open) = callee.find('(') else {
+        return callee;
+    };
+    let head = callee[..open].trim_end();
+    let start = head
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .map_or(0, |i| i + 1);
+    &head[start..]
+}
+
 /// Look up arg-to-arg propagation rules for known C/C++ functions.
 pub fn arg_propagation(lang: &str, callee: &str) -> Option<&'static ArgPropagation> {
+    #[cfg(feature = "dynamic")]
     let registry: &[ArgPropagation] = match lang {
         "c" => c::ARG_PROPAGATIONS,
         "cpp" => cpp::ARG_PROPAGATIONS,
         _ => return None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    // C++ calls the C string and buffer builders by the same names
+    // (`snprintf`, `strncat`, `std::memcpy`), so it shares C's table.
+    let registry: &[ArgPropagation] = match lang {
+        "c" | "cpp" => c::ARG_PROPAGATIONS,
+        _ => return None,
+    };
+
     let normalized = callee
         .rsplit("::")
         .next()
@@ -822,6 +978,40 @@ static GATED_LABEL_REGISTRY: Lazy<HashMap<&'static str, &'static [GatedLabelRule
         m
     });
 
+#[cfg(not(feature = "dynamic"))]
+/// The method segment (text after the last `.`, lowercased, without an `=`
+/// exact-match sigil) of every built-in sink matcher for `lang`: plain,
+/// argument-gated and import-gated sink rules.
+pub(crate) fn builtin_sink_method_names(lang: &str) -> std::collections::HashSet<String> {
+    let leaf = |m: &str| {
+        let m = m.trim_start_matches('=');
+        m.rsplit('.').next().unwrap_or(m).to_ascii_lowercase()
+    };
+    let mut out = std::collections::HashSet::new();
+    if let Some(rules) = REGISTRY.get(lang) {
+        for r in rules.iter() {
+            if matches!(r.label, DataLabel::Sink(_)) {
+                out.extend(r.matchers.iter().map(|m| leaf(m)));
+            }
+        }
+    }
+    if let Some(set) = GATED_REGISTRY.get(lang) {
+        for g in set.gates {
+            if matches!(g.label, DataLabel::Sink(_)) {
+                out.insert(leaf(g.callee_matcher));
+            }
+        }
+    }
+    if let Some(rules) = GATED_LABEL_REGISTRY.get(lang) {
+        for r in rules.iter() {
+            if matches!(r.label, DataLabel::Sink(_)) {
+                out.extend(r.matchers.iter().map(|m| leaf(m)));
+            }
+        }
+    }
+    out
+}
+
 /// Feature flag for the Python prototype-pollution gates.  Disabled by
 /// default; set `NYX_PYTHON_PROTO_POLLUTION=1` (or `true`) to enable
 /// `dict.update` / `__dict__.update` proto-pollution detection.
@@ -1142,6 +1332,17 @@ pub enum Sensitivity {
 }
 
 impl Cap {
+    #[cfg(not(feature = "dynamic"))]
+    /// Capabilities of a value the operator controls: an environment
+    /// variable read by a literal name that no server or CI runner fills
+    /// from remote input.  Whoever runs the program sets it, so it cannot
+    /// inject into a path, query, command, URL or template.  It can still
+    /// hold a secret, so sending it out of the process stays live.  The
+    /// `ENV_VAR` bit, which no sink checks, marks the label as an
+    /// environment read so a user rule's plain `DATA_EXFIL` source is not
+    /// mistaken for one.
+    pub const OPERATOR_CONFIG: Cap = Cap::DATA_EXFIL.union(Cap::ENV_VAR);
+
     /// Capabilities a caught exception value can carry.
     ///
     /// An exception's message and stack text can embed attacker input, so
@@ -1204,6 +1405,13 @@ pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
     if cl.contains("cookie") || cl.contains("session") {
         return SourceKind::Cookie;
     }
+    #[cfg(not(feature = "dynamic"))]
+    // libarchive entry headers are the contents of the archive the program
+    // was handed, not an HTTP header.
+    if is_status_return_output_source(callee) {
+        return SourceKind::UserInput;
+    }
+
     // Go `*http.Request` header accessors (`r.Referer()`, `r.UserAgent()`)
     // read a header without naming it.
     if cl.contains("header") || cl.contains("referer") || cl.contains("useragent") {
@@ -1523,6 +1731,16 @@ fn match_name_suffix(text: &[u8], tail: &[u8], case_sensitive: bool) -> bool {
         && !text.contains(&b':')
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Whether two views are the same bytes in memory.  A callee text with no
+/// call group and no padding is its own head and its own normalized form,
+/// and then the second suffix check of each candidate would only repeat the
+/// first: skipping it keeps a miss at one check per candidate.
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    std::ptr::eq(a, b)
+}
+
 /// Word-boundary suffix match with configurable case sensitivity.
 // Always inline: this runs once per candidate matcher of every
 // classification, and an out-of-line call here cost ~15% of the Go sweep
@@ -1733,20 +1951,77 @@ fn classify_aliased(
     text: &str,
     extra: Option<&[RuntimeLabelRule]>,
 ) -> Option<DataLabel> {
-    classify_text(lang, text, extra)
-        .filter(|label| {
-            !(lang == "go"
-                && matches!(label, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE))
-                && go::name_rule_sink_contradicts_declared_type(text, receiver_alias_prefix))
-        })
-        .or_else(|| {
-            aliased_receiver_text(text).and_then(|aliased| classify_text(lang, &aliased, extra))
-        })
+    #[cfg(feature = "dynamic")]
+    {
+        classify_text(lang, text, extra)
+            .filter(|label| {
+                !(lang == "go"
+                    && matches!(label, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE))
+                    && go::name_rule_sink_contradicts_declared_type(text, receiver_alias_prefix))
+            })
+            .or_else(|| {
+                aliased_receiver_text(text).and_then(|aliased| classify_text(lang, &aliased, extra))
+            })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let view = CalleeView::of(lang, text);
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        classify_callee_view(lang, &view, extra)
+            .filter(|label| {
+                !(lang == "go"
+                    && matches!(label, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE))
+                    && go::name_rule_sink_contradicts_declared_type(text, receiver_alias_prefix))
+            })
+            .or_else(|| {
+                receiver_typed_text(lang, text, view.may_hold_paren())
+                    .and_then(|aliased| classify_text(lang, &aliased, extra))
+            })
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The text with its receiver rewritten to a type prefix: a typed formal
+/// (`aliased_receiver_text`), or for Rust a builder chain rooted at a known
+/// constructor (`rust::builder_chain_text`).  `may_hold_paren` is false only
+/// when `text` has no `(`: a builder chain always holds the one of `::new(`,
+/// and callers pass what their head scan already found, so a miss never
+/// scans the text again.
+#[inline]
+fn receiver_typed_text(lang: &str, text: &str, may_hold_paren: bool) -> Option<String> {
+    aliased_receiver_text(text).or_else(|| {
+        if may_hold_paren && lang == "rust" {
+            rust::builder_chain_text(text)
+        } else {
+            None
+        }
+    })
 }
 
 fn classify_text(lang: &str, text: &str, extra: Option<&[RuntimeLabelRule]>) -> Option<DataLabel> {
+    #[cfg(feature = "dynamic")]
     let view = CalleeView::of(lang, text);
-    classify_view(lang, &view, extra).or(view.polymorphic_decode.then_some(POLYMORPHIC_DECODE))
+
+    #[cfg(feature = "dynamic")]
+    {
+        classify_view(lang, &view, extra).or(view.polymorphic_decode.then_some(POLYMORPHIC_DECODE))
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        classify_callee_view(lang, &CalleeView::of(lang, text), extra)
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn classify_callee_view(
+    lang: &str,
+    view: &CalleeView<'_>,
+    extra: Option<&[RuntimeLabelRule]>,
+) -> Option<DataLabel> {
+    classify_view(lang, view, extra).or(view.polymorphic_decode.then_some(POLYMORPHIC_DECODE))
 }
 
 fn classify_view(
@@ -1806,10 +2081,13 @@ fn classify_view(
     let tlb = trimmed.last().map(u8::to_ascii_lowercase);
     let nlb = full_norm_bytes.last().map(u8::to_ascii_lowercase);
 
+    #[cfg(feature = "dynamic")]
     // Pass 1: exact / suffix matches (high confidence). Only matchers whose
     // last byte matches `text`'s last byte can suffix-match, so the last-byte
     // buckets visit just those candidates in registry order.
     let mut hit: Option<DataLabel> = None;
+
+    #[cfg(feature = "dynamic")]
     index.for_each_suffix_candidate(tlb, nlb, label_index_bucketed(), |e| {
         if match_suffix_cs(trimmed, e.matcher, e.case_sensitive)
             || match_suffix_cs(full_norm_bytes, e.matcher, e.case_sensitive)
@@ -1820,6 +2098,28 @@ fn classify_view(
             false
         }
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Pass 1: exact / suffix matches (high confidence). Only matchers whose
+    // last byte matches `text`'s last byte can suffix-match, so the last-byte
+    // buckets visit just those candidates in registry order.
+    let one_form = same_bytes(trimmed, full_norm_bytes);
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut hit: Option<DataLabel> = None;
+
+    #[cfg(not(feature = "dynamic"))]
+    index.for_each_suffix_candidate(tlb, nlb, label_index_bucketed(), |e| {
+        if match_suffix_cs(trimmed, e.matcher, e.case_sensitive)
+            || (!one_form && match_suffix_cs(full_norm_bytes, e.matcher, e.case_sensitive))
+        {
+            hit = Some(e.label);
+            true
+        } else {
+            false
+        }
+    });
+
     if hit.is_some() {
         return hit;
     }
@@ -1875,6 +2175,7 @@ fn classify_all_aliased(
     {
         out.retain(|l| !matches!(l, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE)));
     }
+    #[cfg(feature = "dynamic")]
     if let Some(aliased) = aliased_receiver_text(text) {
         for label in classify_all_text(lang, &aliased, extra) {
             if !out.contains(&label) {
@@ -1882,6 +2183,16 @@ fn classify_all_aliased(
             }
         }
     }
+
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(aliased) = receiver_typed_text(lang, text, head_end(text) < text.len()) {
+        for label in classify_all_text(lang, &aliased, extra) {
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+    }
+
     out
 }
 
@@ -1963,10 +2274,25 @@ fn classify_all_view(
         let tlb = trimmed.last().map(u8::to_ascii_lowercase);
         let nlb = full_norm_bytes.last().map(u8::to_ascii_lowercase);
 
+        #[cfg(feature = "dynamic")]
         // Pass 1: exact / suffix matches (high confidence)
         index.for_each_suffix_candidate(tlb, nlb, label_index_bucketed(), |e| {
             if match_suffix_cs(trimmed, e.matcher, e.case_sensitive)
                 || match_suffix_cs(full_norm_bytes, e.matcher, e.case_sensitive)
+            {
+                push_dedup(&mut out, e.label);
+            }
+            false
+        });
+
+        #[cfg(not(feature = "dynamic"))]
+        // Pass 1: exact / suffix matches (high confidence)
+        let one_form = same_bytes(trimmed, full_norm_bytes);
+
+        #[cfg(not(feature = "dynamic"))]
+        index.for_each_suffix_candidate(tlb, nlb, label_index_bucketed(), |e| {
+            if match_suffix_cs(trimmed, e.matcher, e.case_sensitive)
+                || (!one_form && match_suffix_cs(full_norm_bytes, e.matcher, e.case_sensitive))
             {
                 push_dedup(&mut out, e.label);
             }
@@ -2359,9 +2685,25 @@ fn gated_sink_matches(
     if !out.is_empty() {
         return out;
     }
+    #[cfg(feature = "dynamic")]
     // A receiver formal with a declared type (`c *http.Client`) also matches
     // the gates keyed on its canonical prefix (`HttpClient.Get`).
     match aliased_receiver_text(callee_text) {
+        Some(aliased) => classify_gated_sink_text(
+            lang,
+            &aliased,
+            &const_arg_at,
+            &const_keyword_arg,
+            &kwarg_present,
+            &arg_present,
+        ),
+        None => out,
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // A receiver formal with a declared type (`c *http.Client`) also matches
+    // the gates keyed on its canonical prefix (`HttpClient.Get`).
+    match receiver_typed_text(lang, callee_text, head_end(callee_text) < callee_text.len()) {
         Some(aliased) => classify_gated_sink_text(
             lang,
             &aliased,
@@ -2735,6 +3077,15 @@ impl<'a> CalleeView<'a> {
     #[inline]
     fn head(&self) -> &str {
         &self.text[..self.head_end]
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    /// False only when the source text holds no `(`: the head scan stops at
+    /// the first `(` or `<`, so a head that spans the whole, unrewritten text
+    /// rules one out.
+    #[inline]
+    fn may_hold_paren(&self) -> bool {
+        matches!(self.text, std::borrow::Cow::Owned(_)) || self.head_end < self.text.len()
     }
 }
 

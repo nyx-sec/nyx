@@ -18,7 +18,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
 
 fn go_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("go")
@@ -203,7 +203,7 @@ fn cross_file_go_data_exfil_split() {
     // `body` flows through NewRequest → Do's DATA_EXFIL gate).  Each
     // caller taints exactly one parameter and must surface only the cap
     // class corresponding to that parameter's gate.
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("cross_file_go_data_exfil");

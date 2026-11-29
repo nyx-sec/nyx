@@ -31,7 +31,7 @@ struct Project {
 
 impl Project {
     fn from_fixture(name: &str) -> Self {
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let src = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
             .join("tests/fixtures")
             .join(name);
         let p = Self::empty();

@@ -523,6 +523,7 @@ use super::ssa_summary::{SsaFuncSummary, TaintTransform};
 
 #[test]
 fn ssa_summary_serde_round_trip_identity() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -553,6 +554,42 @@ fn ssa_summary_serde_round_trip_identity() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -560,6 +597,7 @@ fn ssa_summary_serde_round_trip_identity() {
 
 #[test]
 fn ssa_summary_serde_round_trip_strip_bits() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(
             0,
@@ -593,6 +631,45 @@ fn ssa_summary_serde_round_trip_strip_bits() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(
+            0,
+            TaintTransform::StripBits(Cap::HTML_ESCAPE | Cap::URL_ENCODE),
+        )],
+        param_to_sink: vec![(1, cap_sites(Cap::SQL_QUERY))],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -600,6 +677,7 @@ fn ssa_summary_serde_round_trip_strip_bits() {
 
 #[test]
 fn ssa_summary_serde_round_trip_add_bits() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(2, TaintTransform::AddBits(Cap::CODE_EXEC))],
         param_to_sink: vec![],
@@ -630,6 +708,42 @@ fn ssa_summary_serde_round_trip_add_bits() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(2, TaintTransform::AddBits(Cap::CODE_EXEC))],
+        param_to_sink: vec![],
+        source_caps: Cap::ENV_VAR | Cap::FILE_IO,
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -637,6 +751,7 @@ fn ssa_summary_serde_round_trip_add_bits() {
 
 #[test]
 fn ssa_summary_serde_round_trip_all_variants() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![
             (0, TaintTransform::Identity),
@@ -674,6 +789,49 @@ fn ssa_summary_serde_round_trip_all_variants() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![
+            (0, TaintTransform::Identity),
+            (1, TaintTransform::StripBits(Cap::SHELL_ESCAPE)),
+            (2, TaintTransform::AddBits(Cap::SSRF)),
+        ],
+        param_to_sink: vec![
+            (0, cap_sites(Cap::SQL_QUERY)),
+            (1, cap_sites(Cap::CODE_EXEC | Cap::CRYPTO)),
+        ],
+        source_caps: Cap::all(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -692,6 +850,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         FuncKind::Function,
     );
 
+    #[cfg(feature = "dynamic")]
     let v1 = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -722,9 +881,46 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let v1 = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     gs.insert_ssa(key.clone(), v1.clone());
     assert_eq!(gs.get_ssa(&key), Some(&v1));
 
+    #[cfg(feature = "dynamic")]
     // Replace with a different summary, exact replacement, not union
     let v2 = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
@@ -756,6 +952,43 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    // Replace with a different summary, exact replacement, not union
+    let v2 = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+        param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
+        source_caps: Cap::ENV_VAR,
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     gs.insert_ssa(key.clone(), v2.clone());
     assert_eq!(gs.get_ssa(&key), Some(&v2));
 }
@@ -784,6 +1017,7 @@ fn global_summaries_merge_with_ssa_entries() {
         FuncKind::Function,
     );
 
+    #[cfg(feature = "dynamic")]
     let sum_a = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -814,6 +1048,43 @@ fn global_summaries_merge_with_ssa_entries() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let sum_a = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
+    #[cfg(feature = "dynamic")]
     let sum_b = SsaFuncSummary {
         param_to_return: vec![],
         param_to_sink: vec![(0, cap_sites(Cap::CODE_EXEC))],
@@ -845,6 +1116,41 @@ fn global_summaries_merge_with_ssa_entries() {
         entry_kind: None,
     };
 
+    #[cfg(not(feature = "dynamic"))]
+    let sum_b = SsaFuncSummary {
+        param_to_return: vec![],
+        param_to_sink: vec![(0, cap_sites(Cap::CODE_EXEC))],
+        source_caps: Cap::ENV_VAR,
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     gs1.insert_ssa(key_a.clone(), sum_a.clone());
     gs2.insert_ssa(key_b.clone(), sum_b.clone());
 
@@ -868,6 +1174,7 @@ fn global_summaries_is_empty_considers_ssa() {
         None,
         FuncKind::Function,
     );
+    #[cfg(feature = "dynamic")]
     gs.insert_ssa(
         key,
         SsaFuncSummary {
@@ -902,11 +1209,50 @@ fn global_summaries_is_empty_considers_ssa() {
         },
     );
 
+    #[cfg(not(feature = "dynamic"))]
+    gs.insert_ssa(
+        key,
+        SsaFuncSummary {
+            param_to_return: vec![(0, TaintTransform::Identity)],
+            param_to_sink: vec![],
+            source_caps: Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            declared_call_receivers: Vec::new(),
+            typed_call_receivers: vec![],
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        },
+    );
+
     assert!(!gs.is_empty());
 }
 
 #[test]
 fn ssa_summary_serde_round_trip_param_to_sink_param() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
@@ -937,6 +1283,42 @@ fn ssa_summary_serde_round_trip_param_to_sink_param() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![(0, cap_sites(Cap::SQL_QUERY))],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![(0, 0, Cap::SQL_QUERY), (1, 0, Cap::CODE_EXEC)],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -959,6 +1341,7 @@ fn ssa_summary_backward_compat_missing_param_to_sink_param() {
 
 #[test]
 fn ssa_summary_serde_round_trip_container_fields() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -989,6 +1372,42 @@ fn ssa_summary_serde_round_trip_container_fields() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![0],
+        param_to_container_store: vec![(1, 0)],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -1013,6 +1432,7 @@ fn ssa_summary_backward_compat_missing_container_fields() {
 fn ssa_summary_serde_round_trip_return_abstract() {
     use crate::abstract_interp::{AbstractValue, BitFact, IntervalFact, PathFact, StringFact};
 
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -1051,6 +1471,50 @@ fn ssa_summary_serde_round_trip_return_abstract() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: Some(AbstractValue {
+            interval: IntervalFact {
+                lo: Some(-2_147_483_648),
+                hi: Some(2_147_483_647),
+            },
+            string: StringFact::top(),
+            bits: BitFact::top(),
+            path: PathFact::top(),
+        }),
+        source_to_callback: vec![],
+
+        receiver_to_return: None,
+
+        receiver_to_sink: Cap::empty(),
+
+        abstract_transfer: vec![],
+        param_return_paths: vec![],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -1637,6 +2101,7 @@ fn global_summaries_resolve_body_requires_body_present() {
         FuncKind::Function,
     );
     gs.insert(key.clone(), make("helper", 0, 0, 0));
+    #[cfg(feature = "dynamic")]
     gs.insert_ssa(
         key.clone(),
         SsaFuncSummary {
@@ -1670,6 +2135,45 @@ fn global_summaries_resolve_body_requires_body_present() {
             entry_kind: None,
         },
     );
+
+    #[cfg(not(feature = "dynamic"))]
+    gs.insert_ssa(
+        key.clone(),
+        SsaFuncSummary {
+            param_to_return: vec![],
+            param_to_sink: vec![],
+            source_caps: crate::labels::Cap::empty(),
+            param_to_sink_param: vec![],
+            param_container_to_return: vec![],
+            param_to_container_store: vec![],
+            return_type: None,
+            return_abstract: None,
+            source_to_callback: vec![],
+
+            receiver_to_return: None,
+
+            receiver_to_sink: Cap::empty(),
+
+            abstract_transfer: vec![],
+            param_return_paths: vec![],
+            points_to: Default::default(),
+            field_points_to: Default::default(),
+            return_path_facts: smallvec::SmallVec::new(),
+            declared_call_receivers: Vec::new(),
+            typed_call_receivers: vec![],
+            validated_params_to_return: smallvec::SmallVec::new(),
+            confines_path_params: smallvec::SmallVec::new(),
+            asserts_path_confined_params: Default::default(),
+            result_reject_guard_params: Default::default(),
+            sanitizes_open_redirect_return: false,
+            confines_path_return: false,
+            param_to_gate_filters: vec![],
+            entry_kind: None,
+            field_flow: Default::default(),
+            forwarded_filter: None,
+        },
+    );
+
     // Don't insert body
 
     // Resolution finds the key but no body
@@ -2428,6 +2932,7 @@ fn query_prefers_receiver_type_over_leaf_collision() {
     gs.insert(k_queue.clone(), s_queue);
     gs.insert(k_free.clone(), s_free);
 
+    #[cfg(feature = "dynamic")]
     // With `receiver_type = HttpClient`, resolution MUST land on the
     // HttpClient method even though `MessageQueue::send/1` and the free
     // function `send/1` would both match the leaf name.
@@ -2441,8 +2946,27 @@ fn query_prefers_receiver_type_over_leaf_collision() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // With `receiver_type = HttpClient`, resolution MUST land on the
+    // HttpClient method even though `MessageQueue::send/1` and the free
+    // function `send/1` would both match the leaf name.
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "send",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: Some("HttpClient"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved, CalleeResolution::Resolved(k_http.clone()));
 
+    #[cfg(feature = "dynamic")]
     // Old behaviour-parity regression: `resolve_callee_key_with_container`
     // (now a thin wrapper) used to treat `MessageQueue` as an authoritative
     // qualifier that *only* picked on exact match.  The new resolver must
@@ -2457,6 +2981,25 @@ fn query_prefers_receiver_type_over_leaf_collision() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Old behaviour-parity regression: `resolve_callee_key_with_container`
+    // (now a thin wrapper) used to treat `MessageQueue` as an authoritative
+    // qualifier that *only* picked on exact match.  The new resolver must
+    // still do that, swap to `MessageQueue` and we get its method back.
+    let resolved_queue = gs.resolve_callee(&CalleeQuery {
+        name: "send",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: Some("MessageQueue"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved_queue, CalleeResolution::Resolved(k_queue));
     // And the leaf-name index *does* know about the free function: no
     // hint → ambiguous (not a silent mis-resolve).
@@ -2483,6 +3026,7 @@ fn query_authoritative_receiver_miss_does_not_fall_through_to_leaf() {
     gs.insert(k_queue.clone(), s_queue);
     gs.insert(k_free.clone(), s_free);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "send",
         caller_lang: Lang::Java,
@@ -2493,6 +3037,21 @@ fn query_authoritative_receiver_miss_does_not_fall_through_to_leaf() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "send",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: Some("HttpClient"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match resolved {
         CalleeResolution::Ambiguous(cands) => {
             // Candidates list reports the leaf-name matches so callers
@@ -2561,6 +3120,7 @@ fn query_namespace_qualifier_resolves_env_var_style_call() {
     gs.insert(k_env.clone(), s_env);
     gs.insert(k_other.clone(), s_other);
 
+    #[cfg(feature = "dynamic")]
     // `env::var` → namespace_qualifier = "env" → env::var wins.
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "var",
@@ -2572,8 +3132,25 @@ fn query_namespace_qualifier_resolves_env_var_style_call() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // `env::var` → namespace_qualifier = "env" → env::var wins.
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "var",
+        caller_lang: Lang::Rust,
+        caller_namespace: "src/consumer.rs",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: Some("env"),
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved, CalleeResolution::Resolved(k_env.clone()));
 
+    #[cfg(feature = "dynamic")]
     // `config::var` → namespace_qualifier = "config" → config::var wins.
     let resolved_cfg = gs.resolve_callee(&CalleeQuery {
         name: "var",
@@ -2585,6 +3162,22 @@ fn query_namespace_qualifier_resolves_env_var_style_call() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // `config::var` → namespace_qualifier = "config" → config::var wins.
+    let resolved_cfg = gs.resolve_callee(&CalleeQuery {
+        name: "var",
+        caller_lang: Lang::Rust,
+        caller_namespace: "src/consumer.rs",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: Some("config"),
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved_cfg, CalleeResolution::Resolved(k_other));
 
     // Bare `var(...)` call (no qualifier) across namespaces → Ambiguous.
@@ -2603,6 +3196,7 @@ fn query_caller_container_resolves_self_call() {
     gs.insert(k_order.clone(), s_order);
     gs.insert(k_user.clone(), s_user);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "helper",
         caller_lang: Lang::Java,
@@ -2613,8 +3207,24 @@ fn query_caller_container_resolves_self_call() {
         receiver_var: None,
         arity: Some(0),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "helper",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/order.java",
+        caller_container: Some("OrderService"),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(0),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved, CalleeResolution::Resolved(k_order.clone()));
 
+    #[cfg(feature = "dynamic")]
     // Swap the caller to `UserService` and we should land on its helper.
     let resolved_user = gs.resolve_callee(&CalleeQuery {
         name: "helper",
@@ -2626,8 +3236,25 @@ fn query_caller_container_resolves_self_call() {
         receiver_var: None,
         arity: Some(0),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Swap the caller to `UserService` and we should land on its helper.
+    let resolved_user = gs.resolve_callee(&CalleeQuery {
+        name: "helper",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/user.java",
+        caller_container: Some("UserService"),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(0),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved_user, CalleeResolution::Resolved(k_user));
 
+    #[cfg(feature = "dynamic")]
     // With no caller-container hint (free call from module-level code),
     // the resolver must not pick either class's helper blindly.
     let no_hint = gs.resolve_callee(&CalleeQuery {
@@ -2640,6 +3267,23 @@ fn query_caller_container_resolves_self_call() {
         receiver_var: None,
         arity: Some(0),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // With no caller-container hint (free call from module-level code),
+    // the resolver must not pick either class's helper blindly.
+    let no_hint = gs.resolve_callee(&CalleeQuery {
+        name: "helper",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/main.java",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(0),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert!(matches!(no_hint, CalleeResolution::Ambiguous(_)));
 }
 
@@ -2655,6 +3299,7 @@ fn query_leaf_same_namespace_still_resolves_intra_file_calls() {
     gs.insert(k_a.clone(), s_a);
     gs.insert(k_b.clone(), s_b);
 
+    #[cfg(feature = "dynamic")]
     // Caller in a.js → resolves to a.js::helper.
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "helper",
@@ -2666,8 +3311,25 @@ fn query_leaf_same_namespace_still_resolves_intra_file_calls() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Caller in a.js → resolves to a.js::helper.
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "helper",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/a.js",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(resolved, CalleeResolution::Resolved(k_a));
 
+    #[cfg(feature = "dynamic")]
     // Caller in a third file → ambiguous (we refuse to guess).
     let cross = gs.resolve_callee(&CalleeQuery {
         name: "helper",
@@ -2679,6 +3341,22 @@ fn query_leaf_same_namespace_still_resolves_intra_file_calls() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Caller in a third file → ambiguous (we refuse to guess).
+    let cross = gs.resolve_callee(&CalleeQuery {
+        name: "helper",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/c.js",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match cross {
         CalleeResolution::Ambiguous(cands) => {
             assert_eq!(cands.len(), 2);
@@ -2698,6 +3376,7 @@ fn query_arity_filter_is_hard() {
     gs.insert(k_1arg.clone(), s_1arg);
     gs.insert(k_2arg.clone(), s_2arg);
 
+    #[cfg(feature = "dynamic")]
     let one = gs.resolve_callee(&CalleeQuery {
         name: "render",
         caller_lang: Lang::Java,
@@ -2708,8 +3387,24 @@ fn query_arity_filter_is_hard() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let one = gs.resolve_callee(&CalleeQuery {
+        name: "render",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/caller.py",
+        caller_container: None,
+        receiver_type: Some("Svc"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(one, CalleeResolution::Resolved(k_1arg));
 
+    #[cfg(feature = "dynamic")]
     let two = gs.resolve_callee(&CalleeQuery {
         name: "render",
         caller_lang: Lang::Java,
@@ -2720,8 +3415,24 @@ fn query_arity_filter_is_hard() {
         receiver_var: None,
         arity: Some(2),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let two = gs.resolve_callee(&CalleeQuery {
+        name: "render",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/caller.py",
+        caller_container: None,
+        receiver_type: Some("Svc"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(2),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(two, CalleeResolution::Resolved(k_2arg));
 
+    #[cfg(feature = "dynamic")]
     // With a non-existent arity, arity filter prunes everything and we
     // get NotFound, not a "closest match" guess.
     let mismatched = gs.resolve_callee(&CalleeQuery {
@@ -2734,6 +3445,23 @@ fn query_arity_filter_is_hard() {
         receiver_var: None,
         arity: Some(5),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // With a non-existent arity, arity filter prunes everything and we
+    // get NotFound, not a "closest match" guess.
+    let mismatched = gs.resolve_callee(&CalleeQuery {
+        name: "render",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/caller.py",
+        caller_container: None,
+        receiver_type: Some("Svc"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(5),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match mismatched {
         CalleeResolution::NotFound | CalleeResolution::Ambiguous(_) => {}
         CalleeResolution::Resolved(k) => {
@@ -2756,6 +3484,7 @@ fn query_receiver_var_is_soft_tiebreak_not_primary() {
     gs.insert(k_same_ns.clone(), s_same_ns);
     gs.insert(k_other_class.clone(), s_other_class);
 
+    #[cfg(feature = "dynamic")]
     // Caller lives in app.js → intra-file unique-leaf wins, regardless
     // of the variable-named `obj` coincidence in other.js.
     let intra = gs.resolve_callee(&CalleeQuery {
@@ -2768,8 +3497,26 @@ fn query_receiver_var_is_soft_tiebreak_not_primary() {
         receiver_var: Some("obj"),
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Caller lives in app.js → intra-file unique-leaf wins, regardless
+    // of the variable-named `obj` coincidence in other.js.
+    let intra = gs.resolve_callee(&CalleeQuery {
+        name: "method",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.js",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: Some("obj"),
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(intra, CalleeResolution::Resolved(k_same_ns));
 
+    #[cfg(feature = "dynamic")]
     // Caller in a third file where no same-namespace match exists →
     // receiver_var tie-break fires and picks `obj::method`.
     let cross = gs.resolve_callee(&CalleeQuery {
@@ -2782,6 +3529,23 @@ fn query_receiver_var_is_soft_tiebreak_not_primary() {
         receiver_var: Some("obj"),
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Caller in a third file where no same-namespace match exists →
+    // receiver_var tie-break fires and picks `obj::method`.
+    let cross = gs.resolve_callee(&CalleeQuery {
+        name: "method",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/elsewhere.js",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: Some("obj"),
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(cross, CalleeResolution::Resolved(k_other_class));
 }
 
@@ -2797,6 +3561,7 @@ fn query_qualifier_miss_refuses_to_guess_leaf() {
     gs.insert(k_a.clone(), s_a);
     gs.insert(k_b.clone(), s_b);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "run",
         caller_lang: Lang::Java,
@@ -2807,6 +3572,21 @@ fn query_qualifier_miss_refuses_to_guess_leaf() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "run",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/caller.go",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: Some("Missing"),
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match resolved {
         CalleeResolution::Ambiguous(cands) => {
             assert_eq!(cands.len(), 2);
@@ -2872,6 +3652,7 @@ fn same_file_two_classes_same_method_typed_receiver_picks_exact() {
     gs.insert(k_safe.clone(), s_safe);
     gs.insert(k_unsafe.clone(), s_unsafe);
 
+    #[cfg(feature = "dynamic")]
     let unsafe_call = gs.resolve_callee(&CalleeQuery {
         name: "run",
         caller_lang: Lang::Java,
@@ -2882,12 +3663,28 @@ fn same_file_two_classes_same_method_typed_receiver_picks_exact() {
         receiver_var: Some("u"),
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let unsafe_call = gs.resolve_callee(&CalleeQuery {
+        name: "run",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: Some("Unsafe"),
+        namespace_qualifier: None,
+        receiver_var: Some("u"),
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         unsafe_call,
         CalleeResolution::Resolved(k_unsafe.clone()),
         "typed receiver `Unsafe` MUST land on Unsafe::run, not Safe::run"
     );
 
+    #[cfg(feature = "dynamic")]
     let safe_call = gs.resolve_callee(&CalleeQuery {
         name: "run",
         caller_lang: Lang::Java,
@@ -2898,6 +3695,21 @@ fn same_file_two_classes_same_method_typed_receiver_picks_exact() {
         receiver_var: Some("s"),
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let safe_call = gs.resolve_callee(&CalleeQuery {
+        name: "run",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: Some("Safe"),
+        namespace_qualifier: None,
+        receiver_var: Some("s"),
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         safe_call,
         CalleeResolution::Resolved(k_safe.clone()),
@@ -2928,6 +3740,7 @@ fn same_file_two_classes_same_method_untyped_receiver_is_ambiguous_not_wrong() {
     gs.insert(k_safe.clone(), s_safe);
     gs.insert(k_unsafe.clone(), s_unsafe);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "run",
         caller_lang: Lang::Java,
@@ -2938,6 +3751,21 @@ fn same_file_two_classes_same_method_untyped_receiver_is_ambiguous_not_wrong() {
         receiver_var: Some("u"),
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "run",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: Some("u"),
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match resolved {
         CalleeResolution::Ambiguous(cands) => {
             assert!(cands.contains(&k_safe));
@@ -2972,6 +3800,7 @@ fn same_file_free_function_and_method_bare_call_prefers_free_function() {
     gs.insert(k_free.clone(), s_free);
     gs.insert(k_method.clone(), s_method);
 
+    #[cfg(feature = "dynamic")]
     // Caller is a top-level free function (caller_container = None).
     let bare = gs.resolve_callee(&CalleeQuery {
         name: "process",
@@ -2983,6 +3812,22 @@ fn same_file_free_function_and_method_bare_call_prefers_free_function() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Caller is a top-level free function (caller_container = None).
+    let bare = gs.resolve_callee(&CalleeQuery {
+        name: "process",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: None,
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         bare,
         CalleeResolution::Resolved(k_free.clone()),
@@ -3015,6 +3860,7 @@ fn same_file_method_calling_sibling_free_function_resolves_to_free() {
     gs.insert(k_method.clone(), s_method);
     gs.insert(k_kick, s_kick);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "process",
         caller_lang: Lang::Java,
@@ -3025,6 +3871,21 @@ fn same_file_method_calling_sibling_free_function_resolves_to_free() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "process",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: Some("Runner"),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     match resolved {
         CalleeResolution::Resolved(k) => {
             assert_eq!(
@@ -3057,6 +3918,7 @@ fn same_file_method_calling_own_container_sibling_prefers_self_class() {
     gs.insert(k_free.clone(), s_free);
     gs.insert(k_method.clone(), s_method);
 
+    #[cfg(feature = "dynamic")]
     let resolved = gs.resolve_callee(&CalleeQuery {
         name: "process",
         caller_lang: Lang::Java,
@@ -3067,6 +3929,21 @@ fn same_file_method_calling_own_container_sibling_prefers_self_class() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    let resolved = gs.resolve_callee(&CalleeQuery {
+        name: "process",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/app.java",
+        caller_container: Some("Worker"),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         resolved,
         CalleeResolution::Resolved(k_method),
@@ -3088,6 +3965,7 @@ fn same_file_nested_container_same_method_disambiguates_by_container() {
     gs.insert(k_outer.clone(), s_outer);
     gs.insert(k_inner.clone(), s_inner);
 
+    #[cfg(feature = "dynamic")]
     // Exact qualified hint "Outer::Inner" must land on the inner one.
     let inner = gs.resolve_callee(&CalleeQuery {
         name: "foo",
@@ -3099,6 +3977,22 @@ fn same_file_nested_container_same_method_disambiguates_by_container() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Exact qualified hint "Outer::Inner" must land on the inner one.
+    let inner = gs.resolve_callee(&CalleeQuery {
+        name: "foo",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/nested.java",
+        caller_container: None,
+        receiver_type: Some("Outer::Inner"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         inner,
         CalleeResolution::Resolved(k_inner.clone()),
@@ -3106,6 +4000,7 @@ fn same_file_nested_container_same_method_disambiguates_by_container() {
          wrong-summary pickup driven by prefix collapse"
     );
 
+    #[cfg(feature = "dynamic")]
     // Exact qualified hint "Outer" must land on the outer one, not the
     // nested one (nested container starts with "Outer::" but is not
     // equal to "Outer").
@@ -3119,6 +4014,24 @@ fn same_file_nested_container_same_method_disambiguates_by_container() {
         receiver_var: None,
         arity: Some(1),
     });
+
+    #[cfg(not(feature = "dynamic"))]
+    // Exact qualified hint "Outer" must land on the outer one, not the
+    // nested one (nested container starts with "Outer::" but is not
+    // equal to "Outer").
+    let outer = gs.resolve_callee(&CalleeQuery {
+        name: "foo",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/nested.java",
+        caller_container: None,
+        receiver_type: Some("Outer"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(1),
+        caller_name: None,
+        receiver_class: None,
+    });
+
     assert_eq!(
         outer,
         CalleeResolution::Resolved(k_outer),
@@ -3170,6 +4083,7 @@ fn same_file_same_name_different_security_behaviour_no_cap_leak() {
 
     // Each `receiver_type` hint must land on its OWN container.
     for (hint, expected) in [("HtmlGuard", &k_html), ("ShellRunner", &k_shell)] {
+        #[cfg(feature = "dynamic")]
         let r = gs.resolve_callee(&CalleeQuery {
             name: "validate",
             caller_lang: Lang::Java,
@@ -3180,6 +4094,21 @@ fn same_file_same_name_different_security_behaviour_no_cap_leak() {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let r = gs.resolve_callee(&CalleeQuery {
+            name: "validate",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/val.py",
+            caller_container: None,
+            receiver_type: Some(hint),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(
             r,
             CalleeResolution::Resolved(expected.clone()),
@@ -3803,6 +4732,7 @@ fn rpt(transform: TaintTransform, hash: u64, kt: u8, kf: u8) -> ReturnPathTransf
 
 #[test]
 fn cf4_return_path_transform_serde_round_trip() {
+    #[cfg(feature = "dynamic")]
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],
         param_to_sink: vec![],
@@ -3841,6 +4771,50 @@ fn cf4_return_path_transform_serde_round_trip() {
         param_to_gate_filters: vec![],
         entry_kind: None,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let summary = SsaFuncSummary {
+        param_to_return: vec![(0, TaintTransform::Identity)],
+        param_to_sink: vec![],
+        source_caps: Cap::empty(),
+        param_to_sink_param: vec![],
+        param_container_to_return: vec![],
+        param_to_container_store: vec![],
+        return_type: None,
+        return_abstract: None,
+        source_to_callback: vec![],
+        receiver_to_return: None,
+        receiver_to_sink: Cap::empty(),
+        abstract_transfer: vec![],
+        param_return_paths: vec![(
+            0,
+            smallvec![
+                rpt(TaintTransform::Identity, 0x1234, 0b001, 0),
+                rpt(
+                    TaintTransform::StripBits(Cap::HTML_ESCAPE),
+                    0x5678,
+                    0,
+                    0b010
+                ),
+            ],
+        )],
+        points_to: Default::default(),
+        field_points_to: Default::default(),
+        return_path_facts: smallvec::SmallVec::new(),
+        declared_call_receivers: Vec::new(),
+        typed_call_receivers: vec![],
+        validated_params_to_return: smallvec::SmallVec::new(),
+        confines_path_params: smallvec::SmallVec::new(),
+        asserts_path_confined_params: Default::default(),
+        result_reject_guard_params: Default::default(),
+        sanitizes_open_redirect_return: false,
+        confines_path_return: false,
+        param_to_gate_filters: vec![],
+        entry_kind: None,
+        field_flow: Default::default(),
+        forwarded_filter: None,
+    };
+
     let json = serde_json::to_string(&summary).unwrap();
     let back: SsaFuncSummary = serde_json::from_str(&json).unwrap();
     assert_eq!(summary, back);
@@ -4469,6 +5443,7 @@ mod hierarchy_widened_tests {
         let (k, s) = java_method("src/http.java", "HttpClient", "send", 1, 0x01, vec![]);
         gs.insert(k.clone(), s);
 
+        #[cfg(feature = "dynamic")]
         // Hierarchy is intentionally NOT installed.
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "send",
@@ -4480,6 +5455,22 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        // Hierarchy is intentionally NOT installed.
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "send",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("HttpClient"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened, vec![k]);
     }
 
@@ -4492,6 +5483,7 @@ mod hierarchy_widened_tests {
         gs.insert(k.clone(), s);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "send",
             caller_lang: Lang::Java,
@@ -4502,6 +5494,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "send",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("HttpClient"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened, vec![k]);
     }
 
@@ -4525,6 +5532,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_impl.clone(), s_impl);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "log",
             caller_lang: Lang::Java,
@@ -4535,6 +5543,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "log",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("ILogger"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(
             widened.len(),
             2,
@@ -4574,6 +5597,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_std.clone(), s_std);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "log",
             caller_lang: Lang::Java,
@@ -4584,6 +5608,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "log",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("ILogger"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened.len(), 3, "expected three impls, got {widened:?}");
         assert!(widened.contains(&k_file));
         assert!(widened.contains(&k_net));
@@ -4606,6 +5645,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_two.clone(), s_two);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "do_it",
             caller_lang: Lang::Java,
@@ -4616,6 +5656,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(1),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "do_it",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("IBase"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(1),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened, vec![k_one], "arity-2 impl must be filtered out");
     }
 
@@ -4653,6 +5708,7 @@ mod hierarchy_widened_tests {
         }
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "run",
             caller_lang: Lang::Java,
@@ -4663,6 +5719,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "run",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("IBase"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(
             widened.len(),
             cap,
@@ -4693,6 +5764,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_free, s_free);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "something",
             caller_lang: Lang::Java,
@@ -4703,6 +5775,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "something",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("IUnused"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert!(
             widened.is_empty(),
             "receiver_type IUnused with no matching method must NOT silently \
@@ -4722,6 +5809,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_free.clone(), s_free);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         // No receiver_type → first branch of `resolve_callee_widened`
         // is the single-result fallback path.
         let widened = gs.resolve_callee_widened(&CalleeQuery {
@@ -4734,6 +5822,23 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        // No receiver_type → first branch of `resolve_callee_widened`
+        // is the single-result fallback path.
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "helper",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened, vec![k_free]);
     }
 
@@ -4746,6 +5851,7 @@ mod hierarchy_widened_tests {
         gs.insert(k_free.clone(), s_free);
         gs.install_hierarchy();
 
+        #[cfg(feature = "dynamic")]
         let widened = gs.resolve_callee_widened(&CalleeQuery {
             name: "helper",
             caller_lang: Lang::Java,
@@ -4756,6 +5862,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let widened = gs.resolve_callee_widened(&CalleeQuery {
+            name: "helper",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(widened, vec![k_free]);
     }
 
@@ -4773,6 +5894,7 @@ mod hierarchy_widened_tests {
         gs_a.insert(k_super.clone(), s_super);
         gs_a.insert(k_sub.clone(), s_sub);
         gs_a.install_hierarchy();
+        #[cfg(feature = "dynamic")]
         // Before merge: fan-out works.
         let pre_merge = gs_a.resolve_callee_widened(&CalleeQuery {
             name: "m",
@@ -4784,6 +5906,22 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        // Before merge: fan-out works.
+        let pre_merge = gs_a.resolve_callee_widened(&CalleeQuery {
+            name: "m",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("Super"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(pre_merge.len(), 2);
 
         // Merge in an empty `gs_b`, should invalidate the cached
@@ -4794,6 +5932,7 @@ mod hierarchy_widened_tests {
             "merge() must clear the cached hierarchy"
         );
 
+        #[cfg(feature = "dynamic")]
         // After merge, before reinstall: the resolver must fall back
         // to single-result behaviour (no fan-out).
         let post_merge_no_install = gs_a.resolve_callee_widened(&CalleeQuery {
@@ -4806,11 +5945,29 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        // After merge, before reinstall: the resolver must fall back
+        // to single-result behaviour (no fan-out).
+        let post_merge_no_install = gs_a.resolve_callee_widened(&CalleeQuery {
+            name: "m",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("Super"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(post_merge_no_install.len(), 1);
         assert_eq!(post_merge_no_install[0], k_super);
 
         // After reinstall: fan-out is restored.
         gs_a.install_hierarchy();
+        #[cfg(feature = "dynamic")]
         let post_merge_reinstalled = gs_a.resolve_callee_widened(&CalleeQuery {
             name: "m",
             caller_lang: Lang::Java,
@@ -4821,6 +5978,21 @@ mod hierarchy_widened_tests {
             receiver_var: None,
             arity: Some(0),
         });
+
+        #[cfg(not(feature = "dynamic"))]
+        let post_merge_reinstalled = gs_a.resolve_callee_widened(&CalleeQuery {
+            name: "m",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/app.java",
+            caller_container: None,
+            receiver_type: Some("Super"),
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        });
+
         assert_eq!(post_merge_reinstalled.len(), 2);
         assert!(post_merge_reinstalled.contains(&k_super));
         assert!(post_merge_reinstalled.contains(&k_sub));
@@ -5129,15 +6301,34 @@ fn query_with<'a>(
     receiver_var: Option<&'a str>,
     arity: usize,
 ) -> CalleeQuery<'a> {
-    CalleeQuery {
-        name,
-        caller_lang: Lang::Java,
-        caller_namespace,
-        caller_container,
-        receiver_type: None,
-        namespace_qualifier: None,
-        receiver_var,
-        arity: Some(arity),
+    #[cfg(feature = "dynamic")]
+    {
+        CalleeQuery {
+            name,
+            caller_lang: Lang::Java,
+            caller_namespace,
+            caller_container,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var,
+            arity: Some(arity),
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        CalleeQuery {
+            name,
+            caller_lang: Lang::Java,
+            caller_namespace,
+            caller_container,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var,
+            arity: Some(arity),
+            caller_name: None,
+            receiver_class: None,
+        }
     }
 }
 
@@ -5518,6 +6709,7 @@ mod resolve_callee_oracle_tests {
                                     [None, Some("this"), Some("super"), Some("A"), Some("other")]
                                 {
                                     for arity in [None, Some(0), Some(1), Some(3)] {
+                                        #[cfg(feature = "dynamic")]
                                         let q = CalleeQuery {
                                             name,
                                             caller_lang: lang,
@@ -5528,6 +6720,21 @@ mod resolve_callee_oracle_tests {
                                             receiver_var,
                                             arity,
                                         };
+
+                                        #[cfg(not(feature = "dynamic"))]
+                                        let q = CalleeQuery {
+                                            name,
+                                            caller_lang: lang,
+                                            caller_namespace,
+                                            caller_container,
+                                            receiver_type,
+                                            namespace_qualifier,
+                                            receiver_var,
+                                            arity,
+                                            caller_name: None,
+                                            receiver_class: None,
+                                        };
+
                                         let got = gs.resolve_callee(&q);
                                         let want = reference_resolve_callee(&gs, &q);
                                         assert_eq!(got, want, "{q:?}");
@@ -5578,6 +6785,7 @@ mod resolve_callee_oracle_tests {
         }
         let (k_free, s_free) = free_summary("src/Caller.java", "getId", 0, 0);
         gs.insert(k_free.clone(), s_free);
+        #[cfg(feature = "dynamic")]
         let q = CalleeQuery {
             name: "getId",
             caller_lang: Lang::Java,
@@ -5588,6 +6796,21 @@ mod resolve_callee_oracle_tests {
             receiver_var: None,
             arity: Some(0),
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let q = CalleeQuery {
+            name: "getId",
+            caller_lang: Lang::Java,
+            caller_namespace: "src/Caller.java",
+            caller_container: None,
+            receiver_type: None,
+            namespace_qualifier: None,
+            receiver_var: None,
+            arity: Some(0),
+            caller_name: None,
+            receiver_class: None,
+        };
+
         // Bare call, one free function in the caller's namespace: it wins.
         assert_eq!(gs.resolve_callee_unique(&q), Some(k_free));
         // A call on some object cannot pick among 301 candidates.
@@ -5663,6 +6886,7 @@ fn resolution_read_depends_on_its_outcome_only() {
     let mut gs = GlobalSummaries::new();
     gs.insert(go_key("io.go", "File", "Close"), make("Close", 0, 0, 0));
     gs.insert(go_key("net.go", "Conn", "Close"), make("Close", 0, 0, 0));
+    #[cfg(feature = "dynamic")]
     let typed = CalleeQuery {
         name: "Close",
         caller_lang: Lang::Go,
@@ -5673,6 +6897,21 @@ fn resolution_read_depends_on_its_outcome_only() {
         receiver_var: None,
         arity: Some(0),
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    let typed = CalleeQuery {
+        name: "Close",
+        caller_lang: Lang::Go,
+        caller_namespace: "main.go",
+        caller_container: None,
+        receiver_type: Some("File"),
+        namespace_qualifier: None,
+        receiver_var: None,
+        arity: Some(0),
+        caller_name: None,
+        receiver_class: None,
+    };
+
     let bare = CalleeQuery {
         receiver_type: None,
         caller_namespace: "util.go",
@@ -5701,5 +6940,331 @@ fn resolution_read_depends_on_its_outcome_only() {
     assert!(
         !trace.holds(&gs),
         "a resolution the new function changes is invalidated"
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn rust_method_call_site_counts_the_receiver_formal() {
+    use crate::summary::{call_site_arity, rust_method_call_syntax};
+    assert!(rust_method_call_syntax("handle.update_config"));
+    assert!(rust_method_call_syntax("self.open_it"));
+    assert!(rust_method_call_syntax("req.headers().get"));
+    assert!(rust_method_call_syntax("Store::new().load"));
+    assert!(!rust_method_call_syntax("Store::load"));
+    assert!(!rust_method_call_syntax("std::fs::read"));
+    assert!(!rust_method_call_syntax("helper"));
+    assert_eq!(call_site_arity(Lang::Rust, "store.load", Some(1)), Some(2));
+    assert_eq!(call_site_arity(Lang::Rust, "Store::load", Some(1)), Some(1));
+    assert_eq!(call_site_arity(Lang::Rust, "store.load", None), None);
+    // Languages whose method keys leave the receiver out keep the count.
+    assert_eq!(call_site_arity(Lang::Java, "store.load", Some(1)), Some(1));
+    assert_eq!(
+        call_site_arity(Lang::Python, "store.load", Some(1)),
+        Some(1)
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn rust_method_call_targets_take_self() {
+    use crate::summary::rust_method_call_target;
+    let key = |container: &str, kind: FuncKind| {
+        FuncKey::from_parts(
+            Lang::Rust,
+            "src/lib.rs",
+            container,
+            "run",
+            Some(2),
+            None,
+            kind,
+        )
+    };
+    // A method that takes `self` is a target.
+    assert!(rust_method_call_target(
+        &key("Runner", FuncKind::Method),
+        Some("self")
+    ));
+    assert!(rust_method_call_target(
+        &key("Runner", FuncKind::Method),
+        None
+    ));
+    // A free function or closure of the same name and arity is not.
+    assert!(!rust_method_call_target(&key("", FuncKind::Function), None));
+    assert!(!rust_method_call_target(
+        &key("", FuncKind::Function),
+        Some("cmd")
+    ));
+    assert!(!rust_method_call_target(&key("", FuncKind::Closure), None));
+    // Nor is an associated function without a `self` formal.
+    assert!(!rust_method_call_target(
+        &key("Runner", FuncKind::Method),
+        Some("cmd")
+    ));
+    // Other languages are left alone.
+    let mut py = key("", FuncKind::Function);
+    py.lang = Lang::Python;
+    py.recompute_hash();
+    assert!(rust_method_call_target(&py, None));
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn java_query<'a>(
+    caller_name: &'a str,
+    caller_container: &'a str,
+    receiver_var: Option<&'a str>,
+) -> CalleeQuery<'a> {
+    CalleeQuery {
+        name: "getFile",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/LogResource.java",
+        caller_container: Some(caller_container),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var,
+        arity: Some(2),
+        caller_name: Some(caller_name),
+        // `logServer` is a field declared `LogServer`.
+        receiver_class: receiver_var.filter(|v| *v != "this").map(|_| "LogServer"),
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn call_on_another_object_does_not_resolve_to_the_caller() {
+    // `LogResource.getFile(a, f)` calls `logServer.getFile(a, f)`.  The
+    // only other `getFile/2` lives in `LocalLogServer`; the caller is the
+    // one in its own file.
+    let mut gs = GlobalSummaries::new();
+    let (k_self, s_self) = method_summary("src/LogResource.java", "LogResource", "getFile", 2, 0);
+    gs.insert(k_self.clone(), s_self);
+
+    // The caller is the only `getFile/2`: the method is outside the project.
+    let other = java_query("getFile", "LogResource", Some("logServer"));
+    assert_eq!(gs.resolve_callee(&other), CalleeResolution::NotFound);
+
+    // With another definition the name is shared, and leaf lookup does not
+    // guess between them.
+    let (k_impl, s_impl) = method_summary(
+        "src/LocalLogServer.java",
+        "LocalLogServer",
+        "getFile",
+        2,
+        0x08,
+    );
+    gs.insert(k_impl.clone(), s_impl);
+    assert!(matches!(
+        gs.resolve_callee(&other),
+        CalleeResolution::Ambiguous(_)
+    ));
+
+    // Inside a lambda in `getFile` the caller's container runs through it.
+    let lambda = java_query("<anon#3>", "LogResource::getFile", Some("logServer"));
+    assert!(lambda.binds_to_caller(&k_self, false, [&k_self, &k_impl]));
+    // A bare call and a `this.` call are the caller's own: recursion stays.
+    let own = java_query("getFile", "LogResource", Some("this"));
+    assert_eq!(
+        gs.resolve_callee(&own),
+        CalleeResolution::Resolved(k_self.clone())
+    );
+    assert!(!java_query("getFile", "LogResource", None).binds_to_caller(&k_self, false, [&k_self]));
+
+    // Without a declared receiver class nothing proves the receiver is
+    // another object (it may be another `LogResource`), and a receiver
+    // declared as the caller's own class is recursion on another instance:
+    // both keep the leaf binding.
+    let undeclared = CalleeQuery {
+        receiver_class: None,
+        ..other
+    };
+    assert!(!undeclared.binds_to_caller(&k_self, false, [&k_self, &k_impl]));
+    let same_class = CalleeQuery {
+        receiver_class: Some("LogResource"),
+        ..other
+    };
+    assert!(!same_class.binds_to_caller(&k_self, false, [&k_self, &k_impl]));
+    let mut only_self = GlobalSummaries::new();
+    let (_, s_self) = method_summary("src/LogResource.java", "LogResource", "getFile", 2, 0);
+    only_self.insert(k_self.clone(), s_self);
+    assert_eq!(
+        only_self.resolve_callee(&undeclared),
+        CalleeResolution::Resolved(k_self.clone())
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn overload_on_another_receiver_is_not_the_caller() {
+    // `static run(String c) { return INSTANCE.run(c, 30); }` next to the
+    // instance overload `run(String, int)`: the container defines two `run`,
+    // so the name does not identify the caller and the overload resolves.
+    let mut gs = GlobalSummaries::new();
+    let (k_one, s_one) = method_summary("src/CommandRunner.java", "CommandRunner", "run", 1, 0);
+    let (k_two, s_two) = method_summary("src/CommandRunner.java", "CommandRunner", "run", 2, 0x08);
+    gs.insert(k_one.clone(), s_one);
+    gs.insert(k_two.clone(), s_two);
+    let q = CalleeQuery {
+        name: "run",
+        caller_lang: Lang::Java,
+        caller_namespace: "src/CommandRunner.java",
+        caller_container: Some("CommandRunner"),
+        receiver_type: None,
+        namespace_qualifier: None,
+        receiver_var: Some("INSTANCE"),
+        arity: Some(2),
+        caller_name: Some("run"),
+        receiver_class: Some("CommandRunner"),
+    };
+    assert!(!q.binds_to_caller(&k_two, false, [&k_one, &k_two]));
+    assert_eq!(gs.resolve_callee(&q), CalleeResolution::Resolved(k_two));
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn declared_type_dispatches_along_project_hierarchy_edges() {
+    let q = java_query("download", "LogResource", Some("logServer"));
+    let mut gs = GlobalSummaries::new();
+    // LogServer <- AbstractFileLogServer <- LocalFileLogServer, plus a nested
+    // `NullLogServerFactory::NullLogServer implements LogServer`.
+    let (k_abs, mut s_abs) = method_summary(
+        "src/AbstractFileLogServer.java",
+        "AbstractFileLogServer",
+        "getFile",
+        2,
+        0x08,
+    );
+    s_abs.hierarchy_edges = vec![("AbstractFileLogServer".into(), "LogServer".into())];
+    let (k_local, mut s_local) = method_summary(
+        "src/LocalFileLogServer.java",
+        "LocalFileLogServer",
+        "getFile",
+        2,
+        0x08,
+    );
+    s_local.hierarchy_edges = vec![("LocalFileLogServer".into(), "AbstractFileLogServer".into())];
+    let (k_null, mut s_null) = method_summary(
+        "src/NullLogServerFactory.java",
+        "NullLogServerFactory::NullLogServer",
+        "getFile",
+        2,
+        0,
+    );
+    s_null.hierarchy_edges = vec![("NullLogServer".into(), "LogServer".into())];
+    // A project subclass of a JDK collection and an unrelated class.
+    let (k_map, mut s_map) = method_summary("src/HeaderMap.java", "HeaderMap", "getFile", 2, 0);
+    s_map.hierarchy_edges = vec![("HeaderMap".into(), "LinkedHashMap".into())];
+    let (k_plain, s_plain) = method_summary("src/Plain.java", "Plain", "getFile", 2, 0);
+    gs.insert(k_abs.clone(), s_abs);
+    gs.insert(k_local.clone(), s_local);
+    gs.insert(k_null.clone(), s_null);
+    gs.insert(k_map, s_map);
+    gs.insert(k_plain, s_plain);
+    gs.install_hierarchy();
+
+    // Name lookup alone is ambiguous.
+    assert!(matches!(
+        gs.resolve_callee(&q),
+        CalleeResolution::Ambiguous(_)
+    ));
+    let mut got = gs.resolve_declared_dispatch(&q, "LogServer");
+    got.sort_by(|a, b| a.container.cmp(&b.container));
+    assert_eq!(got, vec![k_abs, k_local.clone(), k_null]);
+    assert_eq!(
+        gs.resolve_declared_dispatch(&q, "LocalFileLogServer"),
+        vec![k_local]
+    );
+    // A library type reaches a project class only through a direct edge:
+    // `Map` is not `LinkedHashMap`, and a name is never matched by shape.
+    assert!(gs.resolve_declared_dispatch(&q, "Map").is_empty());
+    assert!(gs.resolve_declared_dispatch(&q, "BlobStore").is_empty());
+
+    // An implementation in a test source is not a target of production
+    // code, but stays one for a caller in another test.
+    let (k_test, mut s_test) = method_summary(
+        "src/test/java/FakeLogServerTest.java",
+        "FakeLogServerTest::FakeLogServer",
+        "getFile",
+        2,
+        0x08,
+    );
+    s_test.hierarchy_edges = vec![("FakeLogServer".into(), "LogServer".into())];
+    gs.insert(k_test.clone(), s_test);
+    gs.install_hierarchy();
+    assert!(
+        !gs.resolve_declared_dispatch(&q, "LogServer")
+            .contains(&k_test)
+    );
+    let from_test = CalleeQuery {
+        caller_namespace: "src/test/java/LogResourceTest.java",
+        ..q
+    };
+    assert!(
+        gs.resolve_declared_dispatch(&from_test, "LogServer")
+            .contains(&k_test)
+    );
+
+    // Dispatch is gated: a call that does not collide with its caller is
+    // left to name lookup ...
+    assert!(gs.dispatch_targets(&q, false, "LogServer").is_empty());
+    // ... while `logServer.getFile` inside `LogResource.getFile` dispatches.
+    let (k_self, s_self) = method_summary("src/LogResource.java", "LogResource", "getFile", 2, 0);
+    gs.insert(k_self, s_self);
+    gs.install_hierarchy();
+    let delegate = java_query("getFile", "LogResource", Some("logServer"));
+    assert_eq!(gs.dispatch_targets(&delegate, false, "LogServer").len(), 3);
+    // A call on the caller's own instance dispatches only when the caller's
+    // class and its supertypes define no body for the method.
+    let own = java_query("getFile", "AbstractFileLogServer", None);
+    assert!(
+        gs.dispatch_targets(&own, true, "AbstractFileLogServer")
+            .is_empty()
+    );
+    assert!(
+        gs.dispatch_targets(&own, true, "LocalFileLogServer")
+            .is_empty()
+    );
+    assert_eq!(gs.dispatch_targets(&own, true, "LogServer").len(), 3);
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn input_call_leaves_index_answers_and_replays() {
+    use deps::DepOracle;
+    let a = FuncSummary {
+        input_call_leaves: vec!["runFilter".into(), "toString".into()],
+        ..make("orders", 0x01, 0x00, 0x00)
+    };
+    // A second summary for the same function (cross-file collision) unions
+    // its leaves into the stored one.
+    let b = FuncSummary {
+        input_call_leaves: vec!["audit".into()],
+        ..make("orders", 0x01, 0x00, 0x00)
+    };
+    let gs = merge_summaries(vec![a, b, make("job", 0x00, 0x00, 0x00)], None);
+    assert!(gs.has_input_caller(Lang::Rust, "runFilter"));
+    assert!(gs.has_input_caller(Lang::Rust, "audit"));
+    assert!(!gs.has_input_caller(Lang::Rust, "runReport"));
+    assert!(!gs.has_input_caller(Lang::Java, "runFilter"));
+    let key = FuncKey::from_parts(
+        Lang::Rust,
+        "test.rs",
+        String::new(),
+        "orders",
+        Some(0),
+        None,
+        FuncKind::Function,
+    );
+    assert_eq!(
+        gs.get(&key).unwrap().input_call_leaves,
+        vec!["audit".to_string(), "runFilter".into(), "toString".into()]
+    );
+    // The dependency oracle answers a recorded read the way the lookup did.
+    assert_eq!(
+        gs.named_fp(&NamedRead::InputCaller(Lang::Rust, "runFilter".into())),
+        deps::fp_bool(true)
+    );
+    assert_eq!(
+        gs.named_fp(&NamedRead::InputCaller(Lang::Rust, "runReport".into())),
+        deps::fp_bool(false)
     );
 }

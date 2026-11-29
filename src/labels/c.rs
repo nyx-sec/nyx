@@ -2,10 +2,18 @@ use crate::labels::{Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    LabelRule {
+        matchers: &["getenv"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     LabelRule {
@@ -18,6 +26,27 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["recv", "recvfrom"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // cjose JOSE header accessors.  A header is read to pick the key that
+    // verifies the token (`kid`, `jku`, `x5u`), so it is attacker text from
+    // the incoming JWT, before any signature check (CVE-2026-54430).
+    LabelRule {
+        matchers: &["cjose_header_get", "cjose_header_get_raw"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // libarchive entry headers.  The author of the archive picks each
+    // entry's path name and link targets; the header lands in the entry
+    // argument (see `OUTPUT_PARAM_SOURCES`).  Only FILE_IO: a name shown in
+    // a listing or a log line is not this weakness.  A reader the function
+    // opens on the local file system (`archive_read_disk_new`) is dropped
+    // by the CFG builder (`cfg::libarchive`).
+    LabelRule {
+        matchers: &["archive_read_next_header", "archive_read_next_header2"],
+        label: DataLabel::Source(Cap::FILE_IO),
+        case_sensitive: true,
     },
     // ───────── Sanitizers ──────────
     // Generic `sanitize_*` prefix: clears the full cap mask.  A function
@@ -38,6 +67,14 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["atoi", "atol", "strtol", "strtoul"],
         label: DataLabel::Sanitizer(Cap::all()),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // libcurl percent-encoding: the result is one opaque path or query
+    // component, so it cannot change the host or path structure of a URL.
+    LabelRule {
+        matchers: &["curl_easy_escape", "curl_escape"],
+        label: DataLabel::Sanitizer(Cap::SSRF.union(Cap::URL_ENCODE)),
+        case_sensitive: true,
     },
     // ─────────── Sinks ─────────────
     LabelRule {
@@ -281,6 +318,7 @@ pub static PARAM_CONFIG: ParamConfig = ParamConfig {
     ident_fields: &["declarator", "name"],
 };
 
+#[cfg(feature = "dynamic")]
 /// Benchmark-driven output-parameter source positions for known C APIs.
 /// Maps callee name → argument positions that receive Source taint.
 pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
@@ -298,6 +336,34 @@ pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
     ("fscanf", &[2, 3, 4, 5, 6, 7, 8]),   // fscanf(stream, "%s", buf, ...) , outputs at arg 2+
     ("sscanf", &[2, 3, 4, 5, 6, 7, 8]),   // sscanf(src, "%s", buf, ...) , outputs at arg 2+
 ];
+#[cfg(not(feature = "dynamic"))]
+/// Benchmark-driven output-parameter source positions for known C APIs.
+/// Maps callee name → argument positions that receive Source taint.
+pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
+    ("fgets", &[0]),    // fgets(buf, size, stream), buf receives input
+    ("gets", &[0]),     // gets(buf), buf receives input
+    ("recv", &[1]),     // recv(fd, buf, len, flags)
+    ("recvfrom", &[1]), // recvfrom(fd, buf, len, flags, ...)
+    ("read", &[1]),     // read(fd, buf, len), buf receives attacker bytes
+    // `scanf`/`fscanf`/`sscanf` return a match count; the attacker-controlled
+    // bytes land in the variadic output pointers after the format string.
+    // OUTPUT_PARAM_SOURCES stores a fixed position list, so we enumerate a
+    // conservative span of trailing argument positions to cover the common
+    // single- and multi-conversion forms.
+    ("scanf", &[1, 2, 3, 4, 5, 6, 7, 8]), // scanf("%s", buf, ...) , outputs start at arg 1
+    ("fscanf", &[2, 3, 4, 5, 6, 7, 8]),   // fscanf(stream, "%s", buf, ...) , outputs at arg 2+
+    ("sscanf", &[2, 3, 4, 5, 6, 7, 8]),   // sscanf(src, "%s", buf, ...) , outputs at arg 2+
+    // archive_read_next_header(a, &entry) / archive_read_next_header2(a, entry)
+    ("archive_read_next_header", &[1]),
+    ("archive_read_next_header2", &[1]),
+];
+
+#[cfg(not(feature = "dynamic"))]
+/// Output-parameter sources whose return value is only a status code
+/// (`ARCHIVE_OK`, `ARCHIVE_EOF`, ...): the input lands in the output
+/// argument and the returned integer carries none of it.  Shared by C++.
+pub static STATUS_RETURN_OUTPUT_SOURCES: &[&str] =
+    &["archive_read_next_header", "archive_read_next_header2"];
 
 /// Arg-to-arg taint propagation for known C functions.
 ///
@@ -434,6 +500,63 @@ mod tests {
         let rp = arg_propagation("c", "realpath").expect("realpath propagation");
         assert_eq!(rp.from_args, &[0]);
         assert_eq!(rp.to_args, &[1]);
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn cpp_shares_the_c_string_builder_propagations() {
+        for callee in [
+            "snprintf",
+            "std::snprintf",
+            "strncat",
+            "std::memcpy",
+            "realpath",
+        ] {
+            let c = arg_propagation("c", callee).expect("c propagation");
+            let cpp = arg_propagation("cpp", callee)
+                .unwrap_or_else(|| panic!("{callee} should propagate in C++"));
+            assert!(std::ptr::eq(c, cpp), "{callee}");
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn libarchive_entry_readers_fill_the_entry_argument() {
+        use crate::labels::{infer_source_kind, output_param_source_returns_status};
+        for lang in ["c", "cpp"] {
+            assert_eq!(
+                output_param_source_positions(lang, "archive_read_next_header"),
+                Some(&[1][..])
+            );
+            // A short-circuit operand node is named by its whole text.
+            assert_eq!(
+                output_param_source_positions(
+                    lang,
+                    "archive_read_next_header2(a, e) == ARCHIVE_OK"
+                ),
+                Some(&[1][..])
+            );
+            assert!(output_param_source_returns_status(
+                lang,
+                "archive_read_next_header"
+            ));
+        }
+        // Readers that also return the input keep the operand text as is.
+        assert_eq!(
+            output_param_source_positions("c", "sscanf(out, \"%d\", &n) < 1"),
+            None
+        );
+        assert_eq!(output_param_source_positions("c", "fgets"), Some(&[0][..]));
+        assert_eq!(output_param_source_positions("c", "(*cmp)"), None);
+        assert!(!output_param_source_returns_status("c", "fgets"));
+        assert!(!output_param_source_returns_status(
+            "go",
+            "archive_read_next_header"
+        ));
+        assert_eq!(
+            infer_source_kind(crate::labels::Cap::FILE_IO, "archive_read_next_header"),
+            crate::labels::SourceKind::UserInput
+        );
     }
 
     #[test]

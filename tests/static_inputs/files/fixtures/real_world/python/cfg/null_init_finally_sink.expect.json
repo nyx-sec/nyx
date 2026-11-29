@@ -1,0 +1,36 @@
+{
+  "description": "A None initialiser of a connection closed in a finally clause does not make a parameter-built sink operand read as a constant reassignment",
+  "tags": [
+    "cfg-unguarded",
+    "sqli",
+    "finally"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "find_user: SQL text concatenated from the parameter"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        23,
+        36
+      ],
+      "evidence_contains": [],
+      "notes": "count_users: constant SQL text"
+    }
+  ]
+}

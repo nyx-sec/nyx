@@ -30,6 +30,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT)),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     LabelRule {
         matchers: &[
             "document.location",
@@ -51,6 +52,35 @@ pub static RULES: &[LabelRule] = &[
             "location.hash",
         ],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &[
+            "document.location",
+            "window.location",
+            "req.body",
+            "req.query",
+            "req.params",
+            "req.headers",
+            "req.cookies",
+            "req.hostname",
+            "req.ip",
+            "req.path",
+            "req.protocol",
+            "req.url",
+            "req.get",
+            "req.header",
+            "location.search",
+            "location.hash",
+        ],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &["process.env"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     // Phase 10 — Web `Request` receiver-method reads.  Triggered when
@@ -297,6 +327,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     // Node.js file-system sinks
     LabelRule {
         matchers: &[
@@ -332,6 +363,83 @@ pub static RULES: &[LabelRule] = &[
             "fs.appendFile",
             "fs.appendFileSync",
             // Phase 05 — `node:fs/promises` member-access forms covered
+            // here. Bare-name forms (`readFile`, `open`, ...) and
+            // `fsp.readFile` namespace-import forms ride the gated
+            // matcher in `GATED_LABEL_RULES`. Receiver-type fallback
+            // synthesises `FileSystemPromisesNs.<method>` (handled
+            // below).
+            "fs.promises.readFile",
+            "fs.promises.writeFile",
+            "fs.promises.unlink",
+            "fs.promises.open",
+            "fs.promises.stat",
+            "fs.promises.readdir",
+            "fs.promises.mkdir",
+            "fs.promises.rmdir",
+            "fs.promises.rm",
+            "fs.promises.appendFile",
+            "fs.promises.copyFile",
+            "fs.promises.rename",
+            "fs.promises.truncate",
+            "fs.promises.chmod",
+            "FileSystemPromisesNs.readFile",
+            "FileSystemPromisesNs.writeFile",
+            "FileSystemPromisesNs.unlink",
+            "FileSystemPromisesNs.open",
+            "FileSystemPromisesNs.stat",
+            "FileSystemPromisesNs.readdir",
+            "FileSystemPromisesNs.mkdir",
+            "FileSystemPromisesNs.rmdir",
+            "FileSystemPromisesNs.rm",
+            "FileSystemPromisesNs.appendFile",
+            "FileSystemPromisesNs.copyFile",
+            "FileSystemPromisesNs.rename",
+            "FileSystemPromisesNs.truncate",
+            "FileSystemPromisesNs.chmod",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Node.js file-system sinks
+    LabelRule {
+        matchers: &[
+            "fs.writeFile",
+            "fs.writeFileSync",
+            "fs.readFile",
+            "fs.readFileSync",
+            "fs.createReadStream",
+            "fs.createWriteStream",
+            "fs.access",
+            "fs.stat",
+            "fs.statSync",
+            "fs.unlink",
+            "fs.unlinkSync",
+            "fs.readdir",
+            "fs.readdirSync",
+            "fs.accessSync",
+            "fs.open",
+            "fs.openSync",
+            "fs.mkdir",
+            "fs.mkdirSync",
+            "fs.rm",
+            "fs.rmSync",
+            "fs.rmdir",
+            "fs.rmdirSync",
+            // Recursive delete helpers exposed on an `fs` namespace
+            // (`fs.rimraf` in @appium/support and similar wrappers).
+            "fs.rimraf",
+            "fs.rimrafSync",
+            // Two-path forms: both the source and the destination are paths.
+            "fs.rename",
+            "fs.renameSync",
+            "fs.copyFile",
+            "fs.copyFileSync",
+            // Arg 1 is the appended data, not a path; the `GATED_SINKS`
+            // entries restrict these to arg 0.
+            "fs.appendFile",
+            "fs.appendFileSync",
+            // Phase 05 - `node:fs/promises` member-access forms covered
             // here. Bare-name forms (`readFile`, `open`, ...) and
             // `fsp.readFile` namespace-import forms ride the gated
             // matcher in `GATED_LABEL_RULES`. Receiver-type fallback
@@ -615,6 +723,19 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::SSTI),
         case_sensitive: false,
     },
+    #[cfg(not(feature = "dynamic"))]
+    // EJS and Pug (formerly Jade) `render` / `compile` are gated sinks only
+    // (arg 0, the template source), like `nunjucks.renderString`: see
+    // GATED_SINKS.  A flat label would take over an enclosing response call
+    // (`res.send(ejs.render(src, data))`) and hide its own flow.
+    // `node-serialize` `unserialize(str)` evaluates `_$$ND_FUNC$$_` function
+    // bodies in the payload (CVE-2017-5941).  The module is conventionally
+    // bound as `serialize`.
+    LabelRule {
+        matchers: &["serialize.unserialize"],
+        label: DataLabel::Sink(Cap::DESERIALIZE),
+        case_sensitive: true,
+    },
     // ─── XXE sinks ───
     //
     // libxmljs `parseXmlString` / `parseXml` resolve external entities by
@@ -875,6 +996,18 @@ pub(crate) const FS_IMPORT_PATH_RULE: GatedLabelRule = GatedLabelRule {
     payload_args: &[0],
 };
 
+#[cfg(not(feature = "dynamic"))]
+/// The npm `rimraf` package through an import binding
+/// (`const rimraf = require('rimraf')`, `import { rimraf } from 'rimraf'`):
+/// a recursive delete of the path in arg 0.
+pub(crate) const RIMRAF_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["rimraf", "rimrafSync", "rimraf.sync"],
+    label: DataLabel::Sink(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["rimraf"]),
+    payload_args: &[0],
+};
+
 /// Two-path `fs` APIs through an import binding: both the source and the
 /// destination are paths.
 pub(crate) const FS_IMPORT_PATH_PAIR_RULE: GatedLabelRule = GatedLabelRule {
@@ -937,6 +1070,8 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
     VM_IMPORT_RULE,
     FS_IMPORT_PATH_RULE,
     FS_IMPORT_PATH_PAIR_RULE,
+    #[cfg(not(feature = "dynamic"))]
+    RIMRAF_IMPORT_RULE,
     // Phase 07 — Knex bare-name raw-SQL escape hatches. The receiver in
     // `db.whereRaw(sql)` shape is an arbitrary local binding (`db`, `qb`,
     // `users`, ...) so leading-identifier gating cannot witness the
@@ -1688,6 +1823,20 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    #[cfg(not(feature = "dynamic"))]
+    // EJS, Pug and Jade `render` / `compile` take the same (source, data)
+    // arguments.
+    SinkGate::payload_positions("ejs.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("ejs.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("pug.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("pug.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("jade.render", DataLabel::Sink(Cap::SSTI), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("jade.compile", DataLabel::Sink(Cap::SSTI), true, &[0]),
     // ── Prototype pollution gates ────────────────────────────────────────
     //
     // Library-mediated recursive merge / deep-assign helpers.  Argument-

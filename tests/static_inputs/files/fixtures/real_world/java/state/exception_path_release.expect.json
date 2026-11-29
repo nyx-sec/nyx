@@ -1,0 +1,132 @@
+{
+  "description": "Exception paths run the finally clause of the try they leave; an acquire that throws binds nothing; a close skipped when a call throws still leaks",
+  "tags": [
+    "state",
+    "resource-leak",
+    "exception-path"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        59,
+        70
+      ],
+      "evidence_contains": [],
+      "notes": "run: executeUpdate throws, the handler rethrows, ps is never closed"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        13,
+        29
+      ],
+      "evidence_contains": [],
+      "notes": "count: the inner finally closes ps before the outer handler"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        13,
+        29
+      ],
+      "evidence_contains": [],
+      "notes": "count: the inner finally closes ps before the outer handler"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        31,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "save: the rethrowing handler runs the finally clause"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        31,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "save: the rethrowing handler runs the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        49,
+        57
+      ],
+      "evidence_contains": [],
+      "notes": "touch: a prepareStatement that throws binds nothing"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        49,
+        57
+      ],
+      "evidence_contains": [],
+      "notes": "touch: a prepareStatement that throws binds nothing"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        13,
+        29
+      ],
+      "evidence_contains": [],
+      "notes": "count: no path leaves the handle open"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        31,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "save: no path leaves the handle open"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        49,
+        57
+      ],
+      "evidence_contains": [],
+      "notes": "touch: no path leaves the handle open"
+    }
+  ]
+}

@@ -23,7 +23,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
 
 fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("symex")
@@ -47,6 +47,7 @@ fn scan_isolated(fixture: &Path) -> Vec<Diag> {
 /// artifact (e.g. a percent-escape) appears in place of the original
 /// characters. Both prove the new transform classifier is wired through
 /// to witness generation.
+#[cfg(feature = "dynamic")]
 fn find_witness_with_any<'a>(diags: &'a [Diag], tokens: &[&str]) -> Option<&'a Diag> {
     diags.iter().find(|d| {
         d.evidence
@@ -57,7 +58,7 @@ fn find_witness_with_any<'a>(diags: &'a [Diag], tokens: &[&str]) -> Option<&'a D
     })
 }
 
-fn assert_renderable_witness(diags: &[Diag], lang: &str, tokens: &[&str]) {
+fn assert_transform_finding(diags: &[Diag], lang: &str, tokens: &[&str]) {
     let taint_diags: Vec<&Diag> = diags
         .iter()
         .filter(|d| d.id.starts_with("taint-"))
@@ -71,25 +72,58 @@ fn assert_renderable_witness(diags: &[Diag], lang: &str, tokens: &[&str]) {
             .collect::<Vec<_>>()
     );
 
-    let with_witness = find_witness_with_any(diags, tokens);
-    assert!(
-        with_witness.is_some(),
-        "[{lang}] expected ≥1 taint finding whose evidence.symbolic.witness \
-         contains any of {:?}, got none.\n  witness summaries = {:#?}",
-        tokens,
-        taint_diags
+    #[cfg(not(feature = "dynamic"))]
+    {
+        let paths: Vec<_> = taint_diags
             .iter()
-            .map(|d| {
-                let w = d
-                    .evidence
-                    .as_ref()
-                    .and_then(|e| e.symbolic.as_ref())
-                    .and_then(|s| s.witness.as_deref())
-                    .unwrap_or("<none>");
-                format!("{}:{} [{}] witness = {:?}", d.path, d.line, d.id, w)
-            })
-            .collect::<Vec<_>>()
-    );
+            .filter_map(|d| d.evidence.as_ref()?.symbolic.as_ref())
+            .collect();
+        assert!(
+            !paths.is_empty(),
+            "[{lang}] expected symbolic path evidence"
+        );
+        assert!(
+            paths.iter().all(|path| path.witness.is_none()),
+            "[{lang}] expected abstract symbolic evidence"
+        );
+        let note_prefix = format!(
+            "[transform note: {} does not match sink neutralization class (",
+            tokens[0]
+        );
+        assert!(
+            taint_diags
+                .iter()
+                .filter_map(|d| d.evidence.as_ref())
+                .any(|ev| {
+                    ev.symbolic.is_some()
+                        && ev.notes.iter().any(|note| note.starts_with(&note_prefix))
+                }),
+            "[{lang}] expected an abstract mismatch note for {}",
+            tokens[0],
+        );
+    }
+    #[cfg(feature = "dynamic")]
+    {
+        let with_witness = find_witness_with_any(diags, tokens);
+        assert!(
+            with_witness.is_some(),
+            "[{lang}] expected ≥1 taint finding whose evidence.symbolic.witness \
+         contains any of {:?}, got none.\n  witness summaries = {:#?}",
+            tokens,
+            taint_diags
+                .iter()
+                .map(|d| {
+                    let w = d
+                        .evidence
+                        .as_ref()
+                        .and_then(|e| e.symbolic.as_ref())
+                        .and_then(|s| s.witness.as_deref())
+                        .unwrap_or("<none>");
+                    format!("{}:{} [{}] witness = {:?}", d.path, d.line, d.id, w)
+                })
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 // Each test accepts the transform display name (`urlEncode`) OR a
@@ -107,21 +141,21 @@ fn assert_renderable_witness(diags: &[Diag], lang: &str, tokens: &[&str]) {
 fn symex_url_encoder_java_witness() {
     let path = fixture_path("symex_url_encoder_java.java");
     let diags = scan_isolated(&path);
-    assert_renderable_witness(&diags, "java_url_encoder", &["urlEncode"]);
+    assert_transform_finding(&diags, "java_url_encoder", &["urlEncode"]);
 }
 
 #[test]
 fn symex_query_escape_go_witness() {
     let path = fixture_path("symex_query_escape_go.go");
     let diags = scan_isolated(&path);
-    assert_renderable_witness(&diags, "go_query_escape", &["urlEncode"]);
+    assert_transform_finding(&diags, "go_query_escape", &["urlEncode"]);
 }
 
 #[test]
 fn symex_cgi_escape_ruby_witness() {
     let path = fixture_path("symex_cgi_escape_ruby.rb");
     let diags = scan_isolated(&path);
-    assert_renderable_witness(
+    assert_transform_finding(
         &diags,
         "ruby_cgi_escape",
         &["urlEncode", "%20", "%28", "%29", "%3D", "%26"],

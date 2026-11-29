@@ -405,6 +405,7 @@ pub(crate) fn callee_matches_at_boundary(callee_lower: &str, pattern_lower: &str
     }
 }
 
+#[cfg(feature = "dynamic")]
 static C_RESOURCES: &[ResourcePair] = &[
     ResourcePair {
         acquire: &["malloc", "calloc", "realloc"],
@@ -435,12 +436,86 @@ static C_RESOURCES: &[ResourcePair] = &[
         use_patterns: &[],
     },
 ];
+#[cfg(not(feature = "dynamic"))]
+static C_RESOURCES: &[ResourcePair] = &[
+    ResourcePair {
+        acquire: &["malloc", "calloc", "realloc"],
+        // `dallocx` / `sdallocx`: jemalloc's flagged and sized frees.
+        release: &["free", "dallocx", "sdallocx"],
+        exclude_acquire: &[],
+        resource_name: "memory",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["fopen", "fdopen", "curlx_fopen", "curlx_fdopen"],
+        release: &["fclose", "curlx_fclose"],
+        exclude_acquire: &["freopen", "curlx_freopen"],
+        resource_name: "file handle",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["open"],
+        release: &["close"],
+        exclude_acquire: &["freopen", "curlx_freopen"],
+        resource_name: "file descriptor",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["pthread_mutex_lock"],
+        release: &["pthread_mutex_unlock"],
+        exclude_acquire: &[],
+        resource_name: "mutex",
+        use_patterns: &[],
+    },
+];
 
+#[cfg(feature = "dynamic")]
 static CPP_RESOURCES: &[ResourcePair] = &[
     // Inherited from C
     ResourcePair {
         acquire: &["malloc", "calloc", "realloc"],
         release: &["free"],
+        exclude_acquire: &[],
+        resource_name: "memory",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["fopen", "fdopen", "curlx_fopen", "curlx_fdopen"],
+        release: &["fclose", "curlx_fclose"],
+        exclude_acquire: &["freopen", "curlx_freopen"],
+        resource_name: "file handle",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["open"],
+        release: &["close"],
+        exclude_acquire: &["freopen", "curlx_freopen"],
+        resource_name: "file descriptor",
+        use_patterns: &[],
+    },
+    ResourcePair {
+        acquire: &["pthread_mutex_lock"],
+        release: &["pthread_mutex_unlock"],
+        exclude_acquire: &[],
+        resource_name: "mutex",
+        use_patterns: &[],
+    },
+    // C++ new/delete (callee normalized to "new"/"delete" in cfg.rs)
+    ResourcePair {
+        acquire: &["new"],
+        release: &["delete"],
+        exclude_acquire: &[],
+        resource_name: "heap object",
+        use_patterns: &[],
+    },
+];
+#[cfg(not(feature = "dynamic"))]
+static CPP_RESOURCES: &[ResourcePair] = &[
+    // Inherited from C
+    ResourcePair {
+        acquire: &["malloc", "calloc", "realloc"],
+        // `dallocx` / `sdallocx`: jemalloc's flagged and sized frees.
+        release: &["free", "dallocx", "sdallocx"],
         exclude_acquire: &[],
         resource_name: "memory",
         use_patterns: &[],
@@ -846,6 +921,26 @@ static JS_RESOURCES: &[ResourcePair] = &[
     },
 ];
 
+#[cfg(not(feature = "dynamic"))]
+/// `realloc(p, 0)`: frees `p` rather than acquiring a block.  `callee_lower`
+/// is the lowercased callee; `zero_args` is `CallMeta::arg_zero_literal_mask`,
+/// which only C and C++ nodes set.  Only the C library `realloc` itself
+/// (`std::realloc`, `::realloc`): project wrappers such as `xrealloc` or
+/// `av_realloc` may hand back a fresh minimal block for size 0.
+pub(crate) fn is_realloc_to_zero(callee_lower: &str, zero_args: u64) -> bool {
+    zero_args & 0b10 != 0 && is_libc_realloc(callee_lower)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The C library `realloc` (`realloc`, `std::realloc`, `::realloc`), from
+/// the lowercased callee.  Project wrappers (`xrealloc`, `av_realloc`) have
+/// their own contracts for failure and for size 0.
+pub(crate) fn is_libc_realloc(callee_lower: &str) -> bool {
+    callee_lower
+        .strip_suffix("realloc")
+        .is_some_and(|head| head.is_empty() || head == "::" || head == "std::")
+}
+
 pub fn resource_pairs(lang: Lang) -> &'static [ResourcePair] {
     match lang {
         Lang::C => C_RESOURCES,
@@ -858,6 +953,46 @@ pub fn resource_pairs(lang: Lang) -> &'static [ResourcePair] {
         Lang::Php => PHP_RESOURCES,
         Lang::JavaScript | Lang::TypeScript => JS_RESOURCES,
     }
+}
+
+// ── JDBC derivation-edge helpers ───────────────────────────────────────
+//
+// A JDBC `Statement` / `PreparedStatement` / `CallableStatement` is a
+// resource *derived* from the `Connection` that produced it: per the JDBC
+// contract, closing a `Connection` closes every `Statement` it opened.  So a
+// `Statement` whose owning `Connection` is itself a resource this body
+// already accounts for (acquired locally - whether closed, borrowed/managed,
+// or itself leaking) is never a *unique* true positive:
+//   * connection closed in-body        → statement transitively closed (FP);
+//   * connection borrowed / managed     → framework closes it → statement
+//                                         transitively closed (FP);
+//   * connection itself leaks locally   → the connection leak is the single
+//                                         actionable root; the derived
+//                                         statement is redundant.
+// A `Statement` opened on a *long-lived* connection this body does NOT track
+// (a field / method parameter / pooled handle held elsewhere) genuinely
+// accumulates and stays a leak.  These two helpers implement the derivation
+// edge (`ps -> con`) so both the `state::facts` and `cfg_analysis::resources`
+// leak passes can apply the same suppression.  Sibling of
+// `state::facts::is_jdbc_resultset_acquire` (the leaf `ResultSet` case).
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `callee` is an accessor (`getConnection`, `getInputStream`,
+/// `get_cursor`): a getter can hand out a handle its owner keeps and
+/// returns again on the next call, so binding its result proves no fresh
+/// handle.  Rebinding the variable that held it then drops nothing.
+pub(crate) fn is_accessor_acquire(callee: Option<&str>) -> bool {
+    let Some(c) = callee else { return false };
+    let leaf = c.rsplit(['.', ':', '>']).next().unwrap_or(c);
+    let Some(rest) = leaf
+        .strip_prefix("get")
+        .or_else(|| leaf.strip_prefix("Get"))
+    else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_uppercase() || ch == '_')
 }
 
 // ── JDBC derivation-edge helpers ───────────────────────────────────────
@@ -881,6 +1016,17 @@ pub fn resource_pairs(lang: Lang) -> &'static [ResourcePair] {
 // leak passes can apply the same suppression.  Sibling of
 // `state::facts::is_jdbc_resultset_acquire` (the leaf `ResultSet` case).
 
+#[cfg(feature = "dynamic")]
+/// Whether `callee` acquires a JDBC `Connection` (`getConnection`).  A
+/// borrowed connection (`session.getConnection()`) is still a `getConnection`
+/// acquire - the borrowed-vs-owned distinction lives on the acquire node's
+/// `borrowed_resource` flag, not here.
+pub(crate) fn is_jdbc_connection_acquire(callee: Option<&str>) -> bool {
+    let Some(c) = callee else { return false };
+    let c = c.to_ascii_lowercase();
+    c == "getconnection" || c.ends_with(".getconnection")
+}
+#[cfg(not(feature = "dynamic"))]
 /// Whether `callee` acquires a JDBC `Connection` (`getConnection`).  A
 /// borrowed connection (`session.getConnection()`) is still a `getConnection`
 /// acquire — the borrowed-vs-owned distinction lives on the acquire node's
@@ -966,10 +1112,29 @@ pub(crate) fn is_owning_connection_acquire(lang: Lang, callee: Option<&str>) -> 
 
 #[cfg(test)]
 mod jdbc_derivation_tests {
+    #[cfg(feature = "dynamic")]
     use super::{
         is_jdbc_connection_acquire, is_python_connection_acquire, jdbc_statement_owning_connection,
         python_cursor_owning_connection,
     };
+
+    #[cfg(not(feature = "dynamic"))]
+    use super::{
+        is_accessor_acquire, is_jdbc_connection_acquire, is_python_connection_acquire,
+        jdbc_statement_owning_connection, python_cursor_owning_connection,
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn accessor_acquires() {
+        assert!(is_accessor_acquire(Some("pool.getConnection")));
+        assert!(is_accessor_acquire(Some("getInputStream")));
+        assert!(is_accessor_acquire(Some("self.get_cursor")));
+        assert!(!is_accessor_acquire(Some("c.prepareStatement")));
+        assert!(!is_accessor_acquire(Some("FileInputStream")));
+        assert!(!is_accessor_acquire(Some("getaway")));
+        assert!(!is_accessor_acquire(None));
+    }
 
     #[test]
     fn python_cursor_derivation() {

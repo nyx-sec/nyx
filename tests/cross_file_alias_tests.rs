@@ -36,7 +36,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
 
 fn fixture_path(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join(name)

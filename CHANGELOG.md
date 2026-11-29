@@ -8,6 +8,13 @@ The accuracy and speed release. Pass 2 now analyses files in parallel, so large 
 
 Security findings on 23 open-source repos drop by more than a third, almost all of them false positives, and every language gets recall fixes. The benchmark corpus grows from 674 to 1279 cases, including 23 new CVE pairs, and scores TP 655, FP 0, FN 0, TN 610.
 
+### Static-only builds
+
+- Nyx treats proven operator environment values and the project's own configuration and build inputs as trusted for injection analysis. Request-derived environment values, standard input, command-line arguments and unknown or mixed sources remain eligible for reporting.
+- Structural `cfg-unguarded-sink` findings based only on a formal parameter move to Quality when the call chain supplies no evidence of external input. PHP `filter_var` now clears only the risks its selected filter addresses.
+- Method resolution follows more production call paths, while test files create no new dispatch edges. Go archive and SSH request data and Rust receiver methods have expanded flow coverage. C alias and Java exception handling more accurately track resource ownership.
+- The static index uses schema version 8 and a separate default cache directory. When supplying a custom database path, choose one dedicated to the same build.
+
 ### Behaviour changes
 
 - **Rust 1.89 is the minimum supported version** (was 1.88).

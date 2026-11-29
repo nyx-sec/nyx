@@ -70,6 +70,7 @@ pub enum MapId {
     CallerScope,
 }
 
+#[cfg(feature = "dynamic")]
 /// Every other read, keyed by its lookup arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NamedRead {
@@ -107,7 +108,52 @@ pub enum NamedRead {
     /// only invalidates the analyses whose resolution it changes.
     Resolve(ResolveRead),
 }
+#[cfg(not(feature = "dynamic"))]
+/// Every other read, keyed by its lookup arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NamedRead {
+    /// Keys indexed under a bare name.
+    LangName(Lang, String),
+    /// Keys indexed under `Container::name`.
+    Qualified(Lang, String),
+    /// Rust keys indexed under `(module_path, name)`.
+    RustModule(String, String),
+    /// SSA keys indexed under `(lang, namespace, name)`.
+    SsaTriple(Lang, String, String),
+    /// Cross-file caller-scope accumulator of a callee leaf.
+    CallerScope(Lang, String),
+    /// Cross-package import map of a file namespace.
+    CrossPackageImports(String),
+    /// Direct supertypes of a container.
+    Supers(Lang, String),
+    /// Direct subtypes of a container.
+    Subs(Lang, String),
+    /// Result of `resolve_cross_file_router_deps` for a child module.
+    RouterDeps(String),
+    /// Result of the backwards-analysis body pick for a leaf name.
+    BodyByLeaf(Lang, String, usize),
+    /// Number of entries in a map.
+    MapLen(MapId),
+    /// Whether a map has any entries.
+    MapNonEmpty(MapId),
+    /// SSA summaries of every function with this exact name.
+    SsaByName(String),
+    /// Whether a path is a regular file.
+    IsFile(String),
+    /// Outcome of one callee resolution (`GlobalSummaries::resolve_callee`
+    /// and its variants).  Recorded instead of the name-index reads the
+    /// resolver makes, so a new function that shares a name with the callee
+    /// only invalidates the analyses whose resolution it changes.
+    Resolve(ResolveRead),
+    /// Whether a function that reads attacker input calls this leaf name
+    /// with a value (`GlobalSummaries::has_input_caller`).
+    InputCaller(Lang, String),
+    /// The callers of a leaf name, grouped by their own leaf name
+    /// (`GlobalSummaries::leaf_callers`).
+    LeafCallers(Lang, String),
+}
 
+#[cfg(feature = "dynamic")]
 /// The inputs of one callee resolution, owned so the resolution can be
 /// replayed against a later state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,6 +166,27 @@ pub struct ResolveRead {
     pub namespace_qualifier: Option<String>,
     pub receiver_var: Option<String>,
     pub arity: Option<usize>,
+    pub mode: ResolveMode,
+}
+#[cfg(not(feature = "dynamic"))]
+/// The inputs of one callee resolution, owned so the resolution can be
+/// replayed against a later state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ResolveRead {
+    pub lang: Lang,
+    pub name: String,
+    pub namespace: String,
+    pub container: Option<String>,
+    pub receiver_type: Option<String>,
+    pub namespace_qualifier: Option<String>,
+    pub receiver_var: Option<String>,
+    pub arity: Option<usize>,
+    /// Name of the calling function, see `CalleeQuery::caller_name`.
+    #[serde(default)]
+    pub caller_name: Option<String>,
+    /// Declared receiver class, see `CalleeQuery::receiver_class`.
+    #[serde(default)]
+    pub receiver_class: Option<String>,
     pub mode: ResolveMode,
 }
 

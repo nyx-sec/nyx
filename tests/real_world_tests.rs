@@ -125,7 +125,7 @@ struct Fixture {
 }
 
 fn discover_fixtures() -> Vec<Fixture> {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_world");
+    let base = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/real_world");
     let mut fixtures = Vec::new();
 
     let langs = [

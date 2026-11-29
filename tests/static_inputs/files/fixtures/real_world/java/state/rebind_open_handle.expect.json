@@ -1,0 +1,96 @@
+{
+  "description": "Rebinding a variable that still holds an open statement leaks the first statement; closing first, or a result set owned by its statement, does not",
+  "tags": [
+    "state",
+    "resource-leak",
+    "rebind"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "insertBothLeak: the statement acquired at line 12 is still open when ps is rebound at line 14"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        22,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "insertBoth: closed before the rebind"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        22,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "insertBoth: closed before the rebind"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        39,
+        46
+      ],
+      "evidence_contains": [],
+      "notes": "total: a ResultSet rebound by re-executing a statement is closed by it"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        39,
+        46
+      ],
+      "evidence_contains": [],
+      "notes": "total: a ResultSet rebound by re-executing a statement is closed by it"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        22,
+        37
+      ],
+      "evidence_contains": [],
+      "notes": "insertBoth: no handle leaks"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        39,
+        46
+      ],
+      "evidence_contains": [],
+      "notes": "total: no handle leaks"
+    }
+  ]
+}

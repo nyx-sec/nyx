@@ -16,7 +16,7 @@ fn scan_fixture() -> &'static Vec<Diag> {
     static DIAGS: OnceLock<Vec<Diag>> = OnceLock::new();
     DIAGS.get_or_init(|| {
         let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taint_termination");
+            Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/taint_termination");
         let cfg = Config::default();
         nyx_scanner::scan_no_index(&fixture, &cfg).expect("scan should succeed")
     })
@@ -53,7 +53,7 @@ fn taint_bfs_produces_findings_after_bailout() {
 /// exact code path that hung: `scan_filesystem` → `par_iter().fold().reduce()`.
 #[test]
 fn scan_no_index_completes() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taint_termination");
+    let fixture = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/taint_termination");
     let cfg = Config::default();
 
     let start = Instant::now();
@@ -75,7 +75,7 @@ fn scan_with_index_completes() {
     use nyx_scanner::database::index::Indexer;
     use std::sync::Arc;
 
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/taint_termination");
+    let fixture = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/taint_termination");
     let td = tempfile::tempdir().unwrap();
     let db_path = td.path().join("test.sqlite");
     let cfg = Config::default();

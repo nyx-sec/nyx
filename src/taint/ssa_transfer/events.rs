@@ -234,6 +234,30 @@ pub(super) fn reconstruct_flow_path(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // A source that reports only a status and fills an output argument
+    // (`archive_read_next_header(a, &entry)`) taints the argument's existing
+    // value, whose definition is the uninitialised declaration, so the walk
+    // above stops without reaching the call.  The call is where the data
+    // enters: name it as the source step.
+    if steps
+        .last()
+        .is_some_and(|s| !matches!(s.op_kind, FlowStepKind::Source))
+        && !steps.iter().any(|s| s.cfg_node == origin.node)
+        && let Some(info) = cfg.node_weight(origin.node)
+        && info
+            .call
+            .callee
+            .as_deref()
+            .is_some_and(crate::labels::is_status_return_output_source)
+    {
+        steps.push(FlowStepRaw {
+            cfg_node: origin.node,
+            var_name: info.call.callee.clone(),
+            op_kind: FlowStepKind::Source,
+        });
+    }
+
     // 3. Reverse: was built sink→source, need source→sink
     steps.reverse();
     steps

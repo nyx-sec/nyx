@@ -5,10 +5,18 @@ use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["os.Getenv", "os.LookupEnv", "os.Environ"],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    LabelRule {
+        matchers: &["os.Getenv", "os.LookupEnv", "os.Environ"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     LabelRule {
@@ -118,6 +126,33 @@ pub static RULES: &[LabelRule] = &[
     // manifest detection.
     LabelRule {
         matchers: &["mux.Vars", "chi.URLParam", "chi.URLParamFromCtx"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Archive entry names.  The author of a zip or tar file picks each
+    // entry's name and link target, so `filepath.Join(dst, f.Name)` can
+    // point outside `dst` (zip slip).  The receiver prefixes come from
+    // `cfg::go_peer_values`, which binds them only to values proven to be an
+    // `archive/zip` entry or an `archive/tar` header.  Only FILE_IO: a name
+    // shown in a log line or a listing is not this weakness.
+    LabelRule {
+        matchers: &[
+            "ZipEntry.Name",
+            "ZipEntry.FileHeader.Name",
+            "TarHeader.Name",
+            "TarHeader.Linkname",
+        ],
+        label: DataLabel::Source(Cap::FILE_IO),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // golang.org/x/crypto/ssh requests delivered on a server channel: the
+    // payload of an `exec`, `subsystem` or `env` request is whatever the SSH
+    // client sent.  Bound through `cfg::go_peer_values` like the archive
+    // prefixes above.
+    LabelRule {
+        matchers: &["SshRequest.Payload"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: true,
     },

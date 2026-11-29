@@ -1566,6 +1566,7 @@ pub fn extract_ssa_func_summary_full(
         param_validated_must: bool,
     }
 
+    #[cfg(feature = "dynamic")]
     // Helper: run a taint probe with a given global_seed and return
     // the aggregate return caps, sink events, joined return abstract,
     // and the per-return-block observation list used to derive
@@ -1802,11 +1803,283 @@ pub fn extract_ssa_func_summary_full(
         (return_caps, events, return_abstract, per_return)
     };
 
+    #[cfg(feature = "dynamic")]
     // Probe with no params tainted → detect source_caps + return abstract.
     // Abstract values don't depend on taint seeding, so the baseline probe
     // captures the function's intrinsic abstract return value.
     let (baseline_return_caps, _baseline_events, return_abstract, baseline_obs) =
         run_probe(HashMap::new(), None);
+
+    #[cfg(not(feature = "dynamic"))]
+    // Helper: run a taint probe with a given global_seed and return
+    // the aggregate return caps, sink events, joined return abstract,
+    // and the per-return-block observation list used to derive
+    // per-return-path transforms.
+    //
+    // `probe_param_names` lists the seeded parameter's `var_name`
+    // plus any destructured-binding siblings sharing the slot
+    // (`None` for the baseline source-caps probe).  When non-empty,
+    // each return-block observation records whether ANY of those
+    // names is in the exit state's `validated_must`, which feeds
+    // `validated_params_to_return` summary extraction below.  The
+    // any-name semantics matches the slot-wide model: a destructured
+    // formal `({ a, b, c })` represents one call-site slot, and any
+    // sibling reaching `validated_must` proves the slot's caps were
+    // narrowed before reaching the return.
+    //
+    // `field_seed` seeds one accessor field of one formal instead (see
+    // [`crate::summary::field_flow`]); `discover_getters` asks the probe to
+    // also report the getter fields the body reads on its formals.
+    //
+    // Returns the return caps, the sink events, the joined return abstract
+    // value, the per-return-block observations and the discovered getter
+    // fields.
+    type ProbeOutput = (
+        Cap,
+        Vec<SsaTaintEvent>,
+        Option<crate::abstract_interp::AbstractValue>,
+        Vec<ReturnBlockObs>,
+        Vec<(usize, String)>,
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    let run_probe = |seed: HashMap<BindingKey, VarTaint>,
+                     probe_param_names: Option<&[&str]>,
+                     field_seed: Option<(usize, &str)>,
+                     discover_getters: bool|
+     -> ProbeOutput {
+        let seed_ref = if seed.is_empty() { None } else { Some(&seed) };
+        let dynamic_pts = std::cell::RefCell::new(std::collections::HashMap::new());
+        let transfer = SsaTaintTransfer {
+            lang,
+            namespace,
+            interner,
+            local_summaries,
+            global_summaries,
+            interop_edges: &[],
+            owner_body_id: BodyId(0),
+            parent_body_id: None,
+            global_seed: seed_ref,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: Some(&probe_const_values),
+            type_facts: local_type_facts_ref,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries,
+            extra_labels: None,
+            base_aliases,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: Some(&probe_points_to),
+            dynamic_pts: Some(&dynamic_pts),
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: true,
+            field_seed,
+        };
+
+        let getter_reads = if discover_getters {
+            super::field_flow::param_getter_reads(ssa, cfg, &transfer)
+        } else {
+            Vec::new()
+        };
+        let (events, block_states) = run_ssa_taint_full(ssa, cfg, &transfer);
+
+        // Collect surviving caps at return blocks.
+        // Separate param values from derived values: derived values give
+        // more precise transforms (they reflect function-internal sanitization).
+        // If only param values reach return → pure passthrough (Identity).
+        let mut total_derived_caps = Cap::empty();
+        let mut total_param_caps = Cap::empty();
+        // Extract abstract value of the return SSA value.
+        let mut return_abstract: Option<crate::abstract_interp::AbstractValue> = None;
+        // Cleared when any reached return path yields no abstract fact (a
+        // pass-through `return p` is Top).  The join over the remaining paths
+        // would then describe only some returns, so the summary claims none.
+        let mut every_return_has_abstract = true;
+        // Per-return-block observations for per-path transforms.
+        let mut per_return: Vec<ReturnBlockObs> = Vec::with_capacity(return_blocks.len());
+        let confinement = crate::taint::ssa_transfer::compute_confinement_gates(&transfer);
+        for &bid in &return_blocks {
+            if let Some(entry) = &block_states[bid] {
+                let empty_induction = HashSet::new();
+                let exit = transfer_block(
+                    &ssa.blocks[bid],
+                    cfg,
+                    ssa,
+                    &transfer,
+                    entry.clone(),
+                    &empty_induction,
+                    None,
+                    confinement,
+                );
+
+                let ret_val = match &ssa.blocks[bid].terminator {
+                    Terminator::Return(rv) => rv.as_ref().copied(),
+                    _ => None,
+                };
+
+                let mut block_derived_caps = Cap::empty();
+                let mut block_param_caps = Cap::empty();
+
+                if let Some(rv) = ret_val {
+                    // Explicit return value: use only its taint for derived_caps.
+                    // If rv has no taint entry, this block contributes no derived caps.
+                    if let Some(taint) = exit.get(rv) {
+                        if all_param_values.contains(&rv) {
+                            block_param_caps |= taint.caps;
+                        } else {
+                            block_derived_caps |= taint.caps;
+                        }
+                    }
+                    // When rv is not a param value, also collect the caps of
+                    // the parameters it depends on, tainted or not.  The SSA
+                    // can lack an edge for a side effect the function really
+                    // has (`lst.push(x); return lst`), so a parameter in rv's
+                    // def-use closure keeps its caps.  A parameter outside it
+                    // (`first(a, b) { return a }` probed for `b`) or one cut
+                    // off by a sanitizer call (`return parseInt(s)`)
+                    // contributes nothing.  When the closure walk ran out of
+                    // budget, fall back to every live parameter, minus
+                    // returns that trace only to constants.
+                    match reach_by_block.get(&bid).map(|r| &r.direct) {
+                        Some(Some(reaching)) => {
+                            for (val, taint) in &exit.values {
+                                if reaching.contains(val) {
+                                    block_param_caps |= taint.caps;
+                                }
+                            }
+                        }
+                        Some(None)
+                            if !rv_traces_to_constant(ssa, rv, &all_param_values, 0, &mut 256) =>
+                        {
+                            for (val, taint) in &exit.values {
+                                if all_param_values.contains(val) {
+                                    block_param_caps |= taint.caps;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Return(None): implicit return, fall back to all live values.
+                    for (val, taint) in &exit.values {
+                        if all_param_values.contains(val) {
+                            block_param_caps |= taint.caps;
+                        } else {
+                            block_derived_caps |= taint.caps;
+                        }
+                    }
+                }
+
+                total_derived_caps |= block_derived_caps;
+                total_param_caps |= block_param_caps;
+
+                // Abstract return: use terminator's return value when available,
+                // fall back to last instruction heuristic for Return(None).
+                let mut block_abs: Option<crate::abstract_interp::AbstractValue> = None;
+                let mut block_path_fact = crate::abstract_interp::PathFact::top();
+                let mut block_variant_inner: Option<crate::abstract_interp::PathFact> = None;
+                if let Some(ref abs) = exit.abstract_state {
+                    let abs_rv = ret_val.or_else(|| {
+                        ssa.blocks[bid]
+                            .body
+                            .last()
+                            .or_else(|| ssa.blocks[bid].phis.last())
+                            .map(|inst| inst.value)
+                    });
+                    if let Some(rv) = abs_rv {
+                        let av = abs.get(rv);
+                        block_path_fact = av.path.clone();
+                        if !av.is_top() {
+                            block_abs = Some(av.clone());
+                            return_abstract = Some(match return_abstract {
+                                None => av,
+                                Some(prev) => prev.join(&av),
+                            });
+                        } else if return_carries_input(
+                            ssa,
+                            rv,
+                            &all_param_values,
+                            block_derived_caps,
+                        ) {
+                            // A return that can hold caller data has no fact,
+                            // so the join over the other returns would not
+                            // describe it.
+                            every_return_has_abstract = false;
+                        }
+                        block_variant_inner = detect_variant_inner_fact(rv, ssa, &exit);
+                    } else {
+                        every_return_has_abstract = false;
+                    }
+                } else {
+                    every_return_has_abstract = false;
+                }
+
+                // Derive a predicate hash + known-true/false
+                // intersection across tracked variables at this return.
+                // The hash is stable across runs for a given predicate
+                // shape so call sites can compare paths deterministically.
+                let (predicate_hash, known_true, known_false) = summarise_return_predicates(&exit);
+                let param_validated_must = match probe_param_names {
+                    Some(names) => names.iter().any(|name| match interner.get(name) {
+                        Some(sym) => exit.validated_must.contains(sym),
+                        None => false,
+                    }),
+                    None => false,
+                };
+                per_return.push(ReturnBlockObs {
+                    derived_caps: block_derived_caps,
+                    param_caps: block_param_caps,
+                    predicate_hash,
+                    known_true,
+                    known_false,
+                    abstract_value: block_abs,
+                    path_fact: block_path_fact,
+                    variant_inner_fact: block_variant_inner,
+                    param_validated_must,
+                });
+            }
+        }
+
+        // Prefer derived caps; fall back to param caps for passthrough functions
+        let return_caps = if !total_derived_caps.is_empty() {
+            total_derived_caps
+        } else {
+            total_param_caps
+        };
+
+        // Drop return_abstract if it joined to Top, or if some return path
+        // contributed nothing to the join.
+        let return_abstract = return_abstract.filter(|v| every_return_has_abstract && !v.is_top());
+
+        (
+            return_caps,
+            events,
+            return_abstract,
+            per_return,
+            getter_reads,
+        )
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    // Probe with no params tainted → detect source_caps + return abstract.
+    // Abstract values don't depend on taint seeding, so the baseline probe
+    // captures the function's intrinsic abstract return value.
+    let (baseline_return_caps, _baseline_events, return_abstract, baseline_obs, getter_reads) =
+        run_probe(HashMap::new(), None, None, lang == Lang::Php);
+
     let source_caps = baseline_return_caps;
 
     // Per-return-path PathFact decomposition derived from the baseline
@@ -1846,6 +2119,34 @@ pub fn extract_ssa_func_summary_full(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // Sink location an event records in a summary.  When
+    // `event.primary_sink_site` is populated, the upstream resolver already
+    // pierced through a callee summary to the dangerous instruction's
+    // coordinates; promoting it here means a grandparent caller of this
+    // function sees `line N` of the innermost helper rather than `line M` of
+    // *this* function's call site to its child.  Mark `from_chain = true` so
+    // pass-2 emission can distinguish multi-hop chain markers (always promote
+    // into `Finding.primary_location`) from this body's own locator-resolved
+    // sink (only promote across file boundaries).  Falls back to
+    // locator-based call-site attribution when the event is
+    // intra-procedural.
+    let event_sink_site = |event: &SsaTaintEvent| -> SinkSite {
+        match event.primary_sink_site.as_ref() {
+            Some(s) => {
+                let mut s = s.clone();
+                s.from_chain = true;
+                s
+            }
+            None => match locator {
+                Some(loc) => {
+                    loc.site_for_span(cfg[event.sink_node].classification_span(), event.sink_caps)
+                }
+                None => SinkSite::cap_only(event.sink_caps),
+            },
+        }
+    };
+
     // Probe each param
     let mut param_to_return = Vec::new();
     let mut param_to_sink: Vec<(usize, SmallVec<[SinkSite; 1]>)> = Vec::new();
@@ -1873,6 +2174,318 @@ pub fn extract_ssa_func_summary_full(
     // var_name.  Empty when no parameter is validated.
     let mut validated_params_to_return: SmallVec<[usize; 2]> = SmallVec::new();
 
+    #[cfg(feature = "dynamic")]
+    for &(idx, ref var_name, param_val) in &param_info {
+        let mut seed = HashMap::new();
+        let origin = TaintOrigin {
+            node: NodeIndex::new(0), // synthetic origin for probing
+            source_kind: SourceKind::UserInput,
+            source_span: None,
+        };
+        let probe_taint = VarTaint {
+            caps: Cap::all(),
+            origins: SmallVec::from_elem(origin, 1),
+            uses_summary: false,
+        };
+        seed.insert(
+            BindingKey::new(var_name.as_str(), BodyId(0)),
+            probe_taint.clone(),
+        );
+
+        // Destructured-arg sibling expansion.  When the formal at slot
+        // `idx` destructures an object pattern (`({ column, operator,
+        // value })`), the SSA body emits a separate [`SsaOp::Param`]
+        // for every destructured binding (sequential indices > slot
+        // count, since the closure-capture pass treats them as
+        // free-identifier reads).  The call-site only passes ONE arg
+        // for the slot, so the engine never seeds the sibling Param
+        // ops at runtime - but the per-parameter SUMMARY probe must
+        // model "if this slot is tainted then every binding it
+        // produced is tainted too".  Seed each sibling's `var_name`
+        // with the same caps the primary received.  The probe-level
+        // `validated_must` check below treats the slot as validated
+        // when ANY sibling lands in `validated_must` on a return path.
+        //
+        // Closes the residual gap behind CVE-2026-25544 (PayloadCMS
+        // `@payloadcms/drizzle` SQLi via `createJSONQuery({ value })`):
+        // the validator helper `sanitizeValue(value, operator)` lives
+        // inside the body and the probe needs to see `value` flow
+        // through the `validated_params_to_return` channel before
+        // suppressing the caller's sink.
+        let slot_siblings: &[String] = formal_destructured_fields
+            .and_then(|d| d.get(idx))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        for sib in slot_siblings {
+            seed.insert(
+                BindingKey::new(sib.as_str(), BodyId(0)),
+                probe_taint.clone(),
+            );
+        }
+
+        // Phantom-Param prefix seeding.  SSA lowering of arrow / nested
+        // function bodies often exposes free-identifier member-access
+        // expressions (e.g. `file._source.uri`) as their own
+        // [`SsaOp::Param`] ops with composite `var_name`s like
+        // `"file._source.uri"`.  These phantom Params are the values
+        // actually used as call arguments, not the formal-param SSA
+        // value the seed targets.  Without this, the per-param probe
+        // misses cross-call sinks because the call's arg SSA value is
+        // a phantom Param with no seed entry, so `transfer_inst::Param`
+        // leaves it untainted and `collect_tainted_sink_values`
+        // observes empty caps despite the formal param being seeded.
+        //
+        // Seed every phantom Param whose `var_name` begins with
+        // `formal_var_name + "."` with the same caps the formal param
+        // received: semantically "if `file` is tainted, then every
+        // observable field path on `file` is tainted too".  Bounded
+        // by SSA size; cap-equivalent to direct seeding.  Mirror this
+        // for each destructured sibling (`value.foo` / `column.name`
+        // member-projections inside the body).
+        let prefixes: Vec<String> = std::iter::once(var_name.clone())
+            .chain(slot_siblings.iter().cloned())
+            .map(|n| format!("{}.", n))
+            .collect();
+        for block in &ssa.blocks {
+            for inst in block.phis.iter().chain(block.body.iter()) {
+                if let SsaOp::Param { .. } = &inst.op {
+                    if let Some(name) = inst.var_name.as_ref() {
+                        if prefixes.iter().any(|p| name.starts_with(p)) {
+                            seed.insert(
+                                BindingKey::new(name.as_str(), BodyId(0)),
+                                probe_taint.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build slot-wide name list for the validated_must check.
+        // Primary first, then siblings, then heap-allocated owned
+        // copies - `run_probe` only borrows for its inner loop.
+        let mut slot_names: Vec<&str> = Vec::with_capacity(1 + slot_siblings.len());
+        slot_names.push(var_name.as_str());
+        for sib in slot_siblings {
+            slot_names.push(sib.as_str());
+        }
+        let (return_caps, events, _, per_return_obs) = run_probe(seed, Some(slot_names.as_slice()));
+
+        // Subtract baseline source_caps, we only want param-contributed caps
+        let param_return_caps = return_caps & !source_caps;
+
+        if !param_return_caps.is_empty() {
+            let stripped = Cap::all() & !param_return_caps;
+            let transform = if stripped.is_empty() {
+                TaintTransform::Identity
+            } else {
+                TaintTransform::StripBits(stripped)
+            };
+            param_to_return.push((idx, transform));
+        } else if reaches_return_only_through_sanitizers(param_val, &reach_by_block) {
+            // `return parseInt(s)`: the parameter does flow to the return, and
+            // a full sanitizer clears it.  Say so, rather than leave the edge
+            // out, so a caller that passes the call's source inline
+            // (`wrap(req.query.x)`) sees a sanitizing wrapper and not an
+            // unrelated one.
+            param_to_return.push((idx, TaintTransform::StripBits(Cap::all())));
+        }
+
+        // Validated-param-to-return detection.
+        //
+        // When the per-param probe shows that the parameter's
+        // `var_name` is in `validated_must` on every return path that
+        // *carries the parameter's contributed caps*, record the
+        // parameter as validated.  The caller will mark each tainted
+        // argument passed to this position - and the call's own
+        // return value - as `validated_must` / `validated_may`, the
+        // same way an inline `if (!regex.test(x)) throw` would
+        // validate the surviving branch.
+        //
+        // Conservative gating:
+        //   * Skip when the param contributes no caps to the return,
+        //     a degenerate "validated but irrelevant" record.
+        //   * Skip when no return block was observed (probes that
+        //     diverged or hit `MAX_PROBE_PARAMS`).
+        //   * Require validation on every return path that *carries
+        //     param caps to the return*.  Branches that return
+        //     constants (e.g. `if (x === null) return 'NULL'`) carry
+        //     no param taint and don't need a validation predicate.
+        //   * Require ≥1 path that actually validates the param.
+        if !param_return_caps.is_empty() && !per_return_obs.is_empty() {
+            let mut any_carrying_path = false;
+            let all_carrying_validated = per_return_obs.iter().all(|obs| {
+                let carries = !(obs.derived_caps & !source_caps).is_empty()
+                    || !(obs.param_caps & !source_caps).is_empty();
+                if carries {
+                    any_carrying_path = true;
+                    obs.param_validated_must
+                } else {
+                    true
+                }
+            });
+            if any_carrying_path && all_carrying_validated {
+                validated_params_to_return.push(idx);
+            }
+            if std::env::var("NYX_DBG_VPR2").is_ok() {
+                eprintln!(
+                    "VPR2 fp={:?} idx={} name={} any_carry={} all_validated={}",
+                    formal_param_names, idx, var_name, any_carrying_path, all_carrying_validated
+                );
+                for (i, obs) in per_return_obs.iter().enumerate() {
+                    eprintln!(
+                        "  ret[{}] derived={:?} param={:?} validated_must={}",
+                        i, obs.derived_caps, obs.param_caps, obs.param_validated_must
+                    );
+                }
+            }
+        }
+
+        // Derive per-return-path decomposition.  For each
+        // observed return block, derive a `ReturnPathTransform` mirroring
+        // the aggregate logic (prefer derived caps, fall back to param
+        // caps, strip baseline source caps).  Only emit when ≥2 distinct
+        // predicate hashes are present, a single-hash summary adds no
+        // signal over the aggregate `param_to_return`.
+        if per_return_obs.len() >= 2 {
+            let mut per_path: SmallVec<[crate::summary::ssa_summary::ReturnPathTransform; 2]> =
+                SmallVec::new();
+            for obs in &per_return_obs {
+                let block_return_caps = if !obs.derived_caps.is_empty() {
+                    obs.derived_caps
+                } else {
+                    obs.param_caps
+                };
+                let block_contributed = block_return_caps & !source_caps;
+                let transform_kind = if block_contributed.is_empty() {
+                    // No caps on this path, param does not reach return
+                    // under this predicate.  A `StripBits(all)` records
+                    // "all bits cleared" so downstream join preserves the
+                    // disparity with other paths.
+                    TaintTransform::StripBits(Cap::all())
+                } else {
+                    let stripped = Cap::all() & !block_contributed;
+                    if stripped.is_empty() {
+                        TaintTransform::Identity
+                    } else {
+                        TaintTransform::StripBits(stripped)
+                    }
+                };
+                crate::summary::ssa_summary::merge_return_paths(
+                    &mut per_path,
+                    &[crate::summary::ssa_summary::ReturnPathTransform {
+                        transform: transform_kind,
+                        path_predicate_hash: obs.predicate_hash,
+                        known_true: obs.known_true,
+                        known_false: obs.known_false,
+                        abstract_contribution: obs.abstract_value.clone(),
+                    }],
+                );
+            }
+            // Only record when ≥2 distinct predicate gates survived
+            // the dedup (a single-entry vector is no finer than the
+            // aggregate `param_to_return` and wastes bytes on disk).
+            let distinct_hashes = per_path
+                .iter()
+                .map(|e| e.path_predicate_hash)
+                .collect::<std::collections::HashSet<_>>();
+            if distinct_hashes.len() >= 2 {
+                param_return_paths.push((idx, per_path));
+            }
+        }
+
+        // Collect sink caps + primary-location sites from events + per-arg-position detail.
+        //
+        // Skip events flagged `all_validated`: every tainted SSA value
+        // that reached the sink was already proved validated by a
+        // dominating predicate (AllowlistCheck / TypeCheck /
+        // ValidationCall, including the indirect-validator branch
+        // narrowing for `validate*` / `is_valid*` callees).  Those
+        // events would have been dropped by `ssa_events_to_findings` at
+        // the per-file finding step; carrying them into
+        // `param_to_sink` / `param_to_sink_param` re-publishes a sink
+        // attribution callers can no longer suppress, because the
+        // caller can't see the validator that lives inside the
+        // callee body.
+        //
+        // Strict-additive: `all_validated` is set only when every
+        // tainted operand at the sink has its `var_name` in
+        // `state.validated_may`, single-path single-validator helpers
+        // cleanly skip; mixed-tainted-with-some-unvalidated events
+        // still propagate.  Closes the helper-summary precision gap
+        // surfaced by Novu CVE GHSA-4x48-cgf9-q33f.
+        let mut param_sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
+        for event in &events {
+            if event.all_validated {
+                continue;
+            }
+            for pos in extract_sink_arg_positions(event, ssa) {
+                param_to_sink_param.push((idx, pos, event.sink_caps));
+            }
+            // Per-position gate-filter cap lifting.
+            //
+            // When the sink callee carries multiple gate filters (e.g. `fetch`
+            // is both an SSRF gate on the URL arg and a `DATA_EXFIL` gate on
+            // the body arg), the multi-gate dispatch has already filtered
+            // `event.sink_caps` down to the specific gate's `label_caps` for
+            // this probe.  Recording `(idx, event.sink_caps)` preserves that
+            // narrowing across the function-summary boundary so a caller of
+            // the wrapper splits SSRF from DATA_EXFIL findings instead of
+            // joining them under a single union.
+            //
+            // Single-gate / no-gate sinks are skipped, the existing
+            // `param_to_sink` machinery already records those without
+            // per-position cap conflict.
+            if !event.sink_caps.is_empty()
+                && cfg[event.sink_node].call.gate_filters.len() > 1
+                && !param_to_gate_filters
+                    .iter()
+                    .any(|&(i, c)| i == idx && c == event.sink_caps)
+            {
+                param_to_gate_filters.push((idx, event.sink_caps));
+            }
+            if event.sink_caps.is_empty() {
+                continue;
+            }
+            // Preserve the deepest sink attribution across multi-hop summaries.
+            // When `event.primary_sink_site` is populated, the upstream
+            // resolver already pierced through a callee summary to the
+            // dangerous instruction's coordinates; promoting it here means a
+            // grandparent caller of this function sees `line N` of the
+            // innermost helper rather than `line M` of *this* function's
+            // call site to its child.  Mark `from_chain = true` so pass-2
+            // emission can distinguish multi-hop chain markers (always
+            // promote into `Finding.primary_location`) from this body's own
+            // locator-resolved sink (only promote across file boundaries).
+            // Falls back to locator-based call-site attribution when the
+            // event is intra-procedural.
+            let site = match event.primary_sink_site.as_ref() {
+                Some(s) => {
+                    let mut s = s.clone();
+                    s.from_chain = true;
+                    s
+                }
+                None => match locator {
+                    Some(loc) => loc
+                        .site_for_span(cfg[event.sink_node].classification_span(), event.sink_caps),
+                    None => SinkSite::cap_only(event.sink_caps),
+                },
+            };
+            let key = site.dedup_key();
+            if let Some(existing) = param_sites.iter_mut().find(|s| s.dedup_key() == key) {
+                if site.from_chain && !existing.from_chain {
+                    existing.from_chain = true;
+                }
+            } else {
+                param_sites.push(site);
+            }
+        }
+        if !param_sites.is_empty() {
+            param_to_sink.push((idx, param_sites));
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
     for &(idx, ref var_name, param_val) in &param_info {
         let mut seed = HashMap::new();
         let origin = TaintOrigin {
@@ -1967,7 +2580,8 @@ pub fn extract_ssa_func_summary_full(
         for sib in slot_siblings {
             slot_names.push(sib.as_str());
         }
-        let (return_caps, events, _, per_return_obs) = run_probe(seed, Some(slot_names.as_slice()));
+        let (return_caps, events, _, per_return_obs, _) =
+            run_probe(seed, Some(slot_names.as_slice()), None, false);
 
         // Subtract baseline source_caps, we only want param-contributed caps
         let param_return_caps = return_caps & !source_caps;
@@ -2157,18 +2771,7 @@ pub fn extract_ssa_func_summary_full(
             // locator-resolved sink (only promote across file boundaries).
             // Falls back to locator-based call-site attribution when the
             // event is intra-procedural.
-            let site = match event.primary_sink_site.as_ref() {
-                Some(s) => {
-                    let mut s = s.clone();
-                    s.from_chain = true;
-                    s
-                }
-                None => match locator {
-                    Some(loc) => loc
-                        .site_for_span(cfg[event.sink_node].classification_span(), event.sink_caps),
-                    None => SinkSite::cap_only(event.sink_caps),
-                },
-            };
+            let site = event_sink_site(event);
             let key = site.dedup_key();
             if let Some(existing) = param_sites.iter_mut().find(|s| s.dedup_key() == key) {
                 if site.from_chain && !existing.from_chain {
@@ -2182,6 +2785,54 @@ pub fn extract_ssa_func_summary_full(
             param_to_sink.push((idx, param_sites));
         }
     }
+
+    #[cfg(not(feature = "dynamic"))]
+    // Field probes: for each field a getter reads on a formal object, seed
+    // only that field's accessor cell and record the sinks it reaches.
+    let mut field_flow = crate::summary::field_flow::FieldFlowSummary::default();
+
+    #[cfg(not(feature = "dynamic"))]
+    for (idx, field) in &getter_reads {
+        let (_, events, _, _, _) =
+            run_probe(HashMap::new(), None, Some((*idx, field.as_str())), false);
+        let mut caps = Cap::empty();
+        let mut sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
+        for event in &events {
+            if event.all_validated || event.sink_caps.is_empty() {
+                continue;
+            }
+            let from_field = event
+                .tainted_values
+                .iter()
+                .any(|(_, _, origins)| origins.iter().any(super::field_flow::is_probe_origin));
+            if !from_field {
+                continue;
+            }
+            caps |= event.sink_caps;
+            let site = event_sink_site(event);
+            if !sites.iter().any(|s| s.dedup_key() == site.dedup_key()) {
+                sites.push(site);
+            }
+        }
+        if !caps.is_empty() {
+            field_flow
+                .param_field_to_sink
+                .push(crate::summary::field_flow::ParamFieldSink {
+                    param: *idx as u32,
+                    field: field.clone(),
+                    caps,
+                    sites,
+                    param_class: None,
+                });
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let forwarded_filter = if lang == Lang::Php {
+        detect_forwarded_filter(ssa, cfg, &param_info)
+    } else {
+        None
+    };
 
     let (param_container_to_return, param_to_container_store) =
         extract_container_flow_summary(ssa, lang, effective_params);
@@ -2202,6 +2853,7 @@ pub fn extract_ssa_func_summary_full(
     // parameter functions (e.g., `fn apply(f) { let x = source(); f(x); }`).
     // Re-runs the baseline probe internally to get accurate taint state.
     let source_to_callback = if !source_caps.is_empty() && !param_info.is_empty() {
+        #[cfg(feature = "dynamic")]
         let baseline_transfer = SsaTaintTransfer {
             lang,
             namespace,
@@ -2239,6 +2891,47 @@ pub fn extract_ssa_func_summary_full(
             param_route_capture: None,
             recording_summary: true,
         };
+
+        #[cfg(not(feature = "dynamic"))]
+        let baseline_transfer = SsaTaintTransfer {
+            lang,
+            namespace,
+            interner,
+            local_summaries,
+            global_summaries,
+            interop_edges: &[],
+            owner_body_id: BodyId(0),
+            parent_body_id: None,
+            global_seed: None,
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: local_type_facts_ref,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries,
+            extra_labels: None,
+            base_aliases,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: true,
+            field_seed: None,
+        };
+
         detect_source_to_callback_from_states(
             ssa,
             cfg,
@@ -2325,45 +3018,181 @@ pub fn extract_ssa_func_summary_full(
         }
     }
 
-    SsaFuncSummary {
-        param_to_return,
-        param_to_sink,
-        source_caps,
-        param_to_sink_param,
-        param_to_gate_filters,
-        param_container_to_return,
-        param_to_container_store,
-        return_type,
-        return_abstract,
-        source_to_callback,
-        receiver_to_return: None,
-        receiver_to_sink: Cap::empty(),
-        abstract_transfer,
-        param_return_paths,
-        return_path_facts,
-        points_to,
-        // extension, empty until the field-granularity
-        // extractor is wired (`NYX_POINTER_ANALYSIS=1` only).  Default
-        // path stays bit-identical to today.
-        field_points_to: crate::summary::points_to::FieldPointsToSummary::empty(),
-        // Populated post-extraction in
-        // `taint::lower_all_functions_from_bodies` once SSA optimisation
-        // has computed `opt.type_facts`.  Empty here means the
-        // extractor itself doesn't carry receiver-type info, the
-        // caller patches it in.
-        typed_call_receivers: Vec::new(),
-        validated_params_to_return,
-        confines_path_params,
-        asserts_path_confined_params,
-        result_reject_guard_params,
-        sanitizes_open_redirect_return,
-        confines_path_return,
-        // Phase-10 entry-point classification is attached post-extraction
-        // by `taint::lower_all_functions_from_bodies` (which has access
-        // to `FileCfg::entry_kinds`).  Empty here means the extractor
-        // itself does not carry the tag.
-        entry_kind: None,
+    #[cfg(feature = "dynamic")]
+    {
+        SsaFuncSummary {
+            param_to_return,
+            param_to_sink,
+            source_caps,
+            param_to_sink_param,
+            param_to_gate_filters,
+            param_container_to_return,
+            param_to_container_store,
+            return_type,
+            return_abstract,
+            source_to_callback,
+            receiver_to_return: None,
+            receiver_to_sink: Cap::empty(),
+            abstract_transfer,
+            param_return_paths,
+            return_path_facts,
+            points_to,
+            // extension, empty until the field-granularity
+            // extractor is wired (`NYX_POINTER_ANALYSIS=1` only).  Default
+            // path stays bit-identical to today.
+            field_points_to: crate::summary::points_to::FieldPointsToSummary::empty(),
+            // Populated post-extraction in
+            // `taint::lower_all_functions_from_bodies` once SSA optimisation
+            // has computed `opt.type_facts`.  Empty here means the
+            // extractor itself doesn't carry receiver-type info, the
+            // caller patches it in.
+            typed_call_receivers: Vec::new(),
+            validated_params_to_return,
+            confines_path_params,
+            asserts_path_confined_params,
+            result_reject_guard_params,
+            sanitizes_open_redirect_return,
+            confines_path_return,
+            // Phase-10 entry-point classification is attached post-extraction
+            // by `taint::lower_all_functions_from_bodies` (which has access
+            // to `FileCfg::entry_kinds`).  Empty here means the extractor
+            // itself does not carry the tag.
+            entry_kind: None,
+        }
     }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        SsaFuncSummary {
+            param_to_return,
+            param_to_sink,
+            source_caps,
+            param_to_sink_param,
+            param_to_gate_filters,
+            param_container_to_return,
+            param_to_container_store,
+            return_type,
+            return_abstract,
+            source_to_callback,
+            receiver_to_return: None,
+            receiver_to_sink: Cap::empty(),
+            abstract_transfer,
+            param_return_paths,
+            return_path_facts,
+            points_to,
+            // extension, empty until the field-granularity
+            // extractor is wired (`NYX_POINTER_ANALYSIS=1` only).  Default
+            // path stays bit-identical to today.
+            field_points_to: crate::summary::points_to::FieldPointsToSummary::empty(),
+            // Populated post-extraction in
+            // `taint::lower_all_functions_from_bodies` once SSA optimisation
+            // has computed `opt.type_facts`.  Empty here means the
+            // extractor itself doesn't carry receiver-type info, the
+            // caller patches it in.
+            declared_call_receivers: Vec::new(),
+            typed_call_receivers: Vec::new(),
+            validated_params_to_return,
+            confines_path_params,
+            asserts_path_confined_params,
+            result_reject_guard_params,
+            sanitizes_open_redirect_return,
+            confines_path_return,
+            // Phase-10 entry-point classification is attached post-extraction
+            // by `taint::lower_all_functions_from_bodies` (which has access
+            // to `FileCfg::entry_kinds`).  Empty here means the extractor
+            // itself does not carry the tag.
+            entry_kind: None,
+            field_flow: Box::new(field_flow),
+            forwarded_filter,
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A PHP function returning `filter_input` / `filter_var` applied with one of
+/// its own formals as the filter id (`function filterInput($type, $name,
+/// $filter) { return filter_input($type, $name, $filter); }`).  The CFG
+/// keeps the flat `Sanitizer(all)` label on such a call because the filter
+/// is unknown inside the body; the summary hands the filter to the call
+/// site, which names it.  For `filter_var` the value argument must be a
+/// formal too.  The call's value must reach a return through copies and
+/// joins only.
+fn detect_forwarded_filter(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    param_info: &[(usize, String, SsaValue)],
+) -> Option<crate::summary::field_flow::ForwardedFilter> {
+    use crate::summary::field_flow::{ForwardedFilter, php_filter_arg_code};
+    let formal = |info: &crate::cfg::NodeInfo, pos: usize| -> Option<u32> {
+        if pos >= 64 || info.call.arg_bare_names & (1u64 << pos) == 0 {
+            return None;
+        }
+        let [name] = info.call.arg_uses.get(pos)?.as_slice() else {
+            return None;
+        };
+        param_info
+            .iter()
+            .find(|(_, n, _)| n == name)
+            .map(|(i, _, _)| *i as u32)
+    };
+    // Values that reach a return through Assign / Phi only.
+    let mut returned: HashSet<SsaValue> = HashSet::new();
+    let mut work: Vec<SsaValue> = ssa
+        .blocks
+        .iter()
+        .filter_map(|b| match b.terminator {
+            Terminator::Return(Some(v)) => Some(v),
+            _ => None,
+        })
+        .collect();
+    let defs: HashMap<SsaValue, &SsaOp> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+        .map(|i| (i.value, &i.op))
+        .collect();
+    while let Some(v) = work.pop() {
+        if !returned.insert(v) || returned.len() > 256 {
+            continue;
+        }
+        match defs.get(&v) {
+            Some(SsaOp::Assign(uses)) => work.extend(uses.iter().copied()),
+            Some(SsaOp::Phi(ops)) => work.extend(ops.iter().map(|(_, u)| *u)),
+            _ => {}
+        }
+    }
+    for block in &ssa.blocks {
+        for inst in &block.body {
+            let SsaOp::Call { callee, .. } = &inst.op else {
+                continue;
+            };
+            if !returned.contains(&inst.value) {
+                continue;
+            }
+            let name = callee.trim_start_matches('\\');
+            let info = &cfg[inst.cfg_node];
+            let (filter_pos, value_param) = if name.eq_ignore_ascii_case("filter_input") {
+                (2, None)
+            } else if name.eq_ignore_ascii_case("filter_var") {
+                match formal(info, 0) {
+                    Some(value) => (1, Some(value)),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            if php_filter_arg_code(info.call.php_filter_args, filter_pos) != 0 {
+                continue;
+            }
+            if let Some(filter_param) = formal(info, filter_pos) {
+                return Some(ForwardedFilter {
+                    filter_param,
+                    value_param,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Derive a deterministic predicate-hash + known-true/false intersection

@@ -448,6 +448,35 @@ fn many_small_functions_do_not_explode() {
     });
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Bundled JS (webpack/UMD runtimes) wraps every module function in one
+/// IIFE, so the wrapper call carries every identifier and field read of the
+/// nested code as uses, over an entry block with as many phantom params.
+/// Field-aware sink suppression on that call used to rescan all uses and the
+/// entry block once per tainted result entry, which grew about cubically
+/// with the bundle and kept a 1.6 MB CKEditor build from finishing.
+#[test]
+fn bundled_iife_field_reads_scan_in_bounded_time() {
+    run_on_prod_stack(|| {
+        let mut s = String::from("function W(e, n) {\n  (function () {\n    eval(n);\n");
+        for i in 0..400 {
+            s.push_str(&format!("    function f{i}(t) {{ return [t"));
+            for j in 0..10 {
+                s.push_str(&format!(", e.p{i}_{j}, n"));
+            }
+            s.push_str("]; }\n");
+        }
+        s.push_str("  })();\n}\n");
+
+        let path = Path::new("bundle_iife.js");
+        let cfg = hostile_cfg();
+        let _ = with_time_budget(Duration::from_secs(60), "bundled IIFE scan", || {
+            run_rules_on_bytes(s.as_bytes(), path, &cfg, None, None)
+                .expect("bundled IIFE file should scan")
+        });
+    });
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 //  End-to-end: hostile directory scan
 // ───────────────────────────────────────────────────────────────────────────
@@ -610,5 +639,92 @@ fn mutual_symlink_loop_does_not_hang() {
 
     let _diags = with_time_budget(Duration::from_secs(10), "mutual symlink loop", || {
         scan_no_index(root, &cfg).expect("scan must terminate on mutual symlink cycle")
+    });
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `ClassLoader` locals assigned from themselves or from each other (a
+/// save/restore of the context loader) once sent the Java reflection
+/// pattern layer's ambient-loader check into unbounded recursion, which
+/// aborted the whole scan.  The scan must finish and, since such a loader
+/// is not proven ambient, keep the `method_invoke` alert.
+#[test]
+fn java_cyclic_class_loader_locals_do_not_stack_overflow() {
+    const CASES: &[(&str, &str)] = &[
+        (
+            "PluginInit.java",
+            r#"import java.lang.reflect.Method;
+
+public class PluginInit {
+    public void init() throws Exception {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (cl == null) {
+            cl = getClass().getClassLoader();
+        }
+        cl = cl;
+        Class<?> k = Class.forName("com.example.Plugin", true, cl);
+        Method m = k.getMethod("start");
+        m.invoke(this);
+    }
+}
+"#,
+        ),
+        (
+            "ContextSwap.java",
+            r#"import java.lang.reflect.Method;
+
+public class ContextSwap {
+    public void run() throws Exception {
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        ClassLoader current = previous;
+        try {
+            Class<?> k = Class.forName("com.example.Hook", true, current);
+            k.getMethod("fire").invoke(this);
+        } finally {
+            previous = current;
+            current = previous;
+        }
+    }
+}
+"#,
+        ),
+        (
+            "Loader.java",
+            r#"import java.lang.reflect.Method;
+
+public class Loader {
+    public Object load(ClassLoader override) throws Exception {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        ClassLoader saved = cl;
+        try {
+            if (override != null) {
+                cl = getClass().getClassLoader();
+            }
+            Class<?> k = cl.loadClass("com.example.Init");
+            Method m = k.getMethod("setup");
+            return m.invoke(this);
+        } finally {
+            cl = saved;
+        }
+    }
+}
+"#,
+        ),
+    ];
+    run_on_prod_stack(|| {
+        let cfg = hostile_cfg();
+        for (name, src) in CASES {
+            let diags = with_time_budget(Duration::from_secs(10), name, || {
+                run_rules_on_bytes(src.as_bytes(), Path::new(name), &cfg, None, None)
+                    .expect("cyclic loader locals should scan")
+            });
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.id == "java.reflection.method_invoke"),
+                "{name}: method_invoke alert missing: {:?}",
+                diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+            );
+        }
     });
 }
