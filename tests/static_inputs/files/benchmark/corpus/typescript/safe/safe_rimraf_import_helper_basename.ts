@@ -4,9 +4,10 @@ import { rimraf } from 'rimraf';
 
 const app = express();
 
-// Only the last segment of the caller's name is resolved under the root.
 async function removeItem(root: string, name: string): Promise<void> {
-  const target = path.resolve(root, path.basename(name));
+  const base = path.resolve(root);
+  const target = path.resolve(base, path.basename(name));
+  if (target === base || path.dirname(target) !== base) return;
   await rimraf(target);
 }
 

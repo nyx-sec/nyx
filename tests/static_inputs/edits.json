@@ -3254,7 +3254,7 @@
   },
   "benchmark/ground_truth.json": {
     "before": "91ff229869d07b1e",
-    "after": "17ba0b767389191f",
+    "after": "a5ecd87cdbc68fa5",
     "hunks": [
       {
         "start": 5,
@@ -6791,11 +6791,11 @@
           "      \"expected_sink_lines\": null,\n",
           "      \"expected_source_lines\": null,\n",
           "      \"tags\": [\n",
-          "        \"env-var\",\n",
+          "        \"request-header\",\n",
           "        \"formal-receiver-store\"\n",
           "      ],\n",
           "      \"disabled\": false,\n",
-          "      \"notes\": \"Twin of rs-path-param-push-001: the env value is pushed onto a different formal, and the formal that is read only receives a constant segment.\"\n",
+          "      \"notes\": \"The page request header is pushed onto trail. The separate root formal receives only index.html before the file read.\"\n",
           "    },\n",
           "    {\n",
           "      \"case_id\": \"rs-path-method-typed-self-001\",\n",
@@ -7429,7 +7429,7 @@
           "        \"negative\"\n",
           "      ],\n",
           "      \"disabled\": false,\n",
-          "      \"notes\": \"Twin of the rimraf helper: path.basename keeps only the final segment\"\n",
+          "      \"notes\": \"The helper takes the basename and calls rimraf only when the resolved target is a direct child of the resolved root.\"\n",
           "    },\n",
           "    {\n",
           "      \"case_id\": \"js-cmdi-require-member-alias-chain\",\n",
