@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from shared_z3 import cargo_config
 
 # On #134 the two longest cases in this binary each took 10–13 minutes.
 LONG_BINARY = "rust_frameworks_corpus"
@@ -26,11 +27,14 @@ def test_targets(metadata):
                 yield package["name"], "lib" if kind in LIB_KINDS else kind, target["name"]
 
 
-def run_shard(shard, total, features):
+def run_shard(shard, total, features, shared_z3=None):
     nextest = ["cargo", "nextest"]
     metadata = json.loads(subprocess.check_output([
         "cargo", "metadata", "--format-version", "1", *features,
     ]))
+    config = cargo_config(shared_z3, metadata) if shared_z3 and features == ["--all-features"] else []
+    if config:
+        print("Reusing the shared bundled Z3 library.", flush=True)
     targets = list(test_targets(metadata))
     long_target = ("nyx-scanner", "test", LONG_BINARY)
     separate_long = total > 1 and long_target in targets
@@ -62,7 +66,7 @@ def run_shard(shard, total, features):
                 selectors.append(name)
             if split_cases:
                 split_names.append(name)
-        build = [*features, "--package", package, *selectors]
+        build = [*config, *features, "--package", package, *selectors]
         run = [*nextest, "run", "--no-fail-fast"]
         if not split_names or workers == 1:
             status = subprocess.run([*run, *build]).returncode
@@ -90,6 +94,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shard", type=int)
     parser.add_argument("total", type=int)
+    parser.add_argument("--shared-z3", type=Path, help="directory containing the CI native Z3 build")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--all-features", action="store_true")
     mode.add_argument("--features")
@@ -97,4 +102,5 @@ if __name__ == "__main__":
     if not 1 <= args.shard <= args.total:
         parser.error("shard must be between 1 and total")
     raise SystemExit(run_shard(args.shard, args.total,
-                               ["--all-features"] if args.all_features else ["--features", args.features]))
+                               ["--all-features"] if args.all_features else ["--features", args.features],
+                               args.shared_z3))

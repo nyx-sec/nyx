@@ -224,8 +224,72 @@ jobs:
         if: github.ref == 'refs/heads/master'
         run: python3 .github/scripts/compact-z3-cache.py
 
+  linux-test-dependency:
+    name: Prepare Linux test dependency (Z3)
+    runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      source: ${{ steps.lookup.outputs.cache-hit == 'true' && 'cache' || steps.share.outcome == 'success' && 'artifact' || '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: false
+
+      - id: key
+        run: |
+          key=$(python3 .github/scripts/shared_z3.py key)
+          echo "key=linux-test-z3-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Look for the native library built on master
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/shared-z3
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - name: Reuse Cargo dependencies on a cold native-cache run
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1, same as setup-rust-toolchain
+        with:
+          shared-key: clippy-stable
+          save-if: false
+
+      - name: Build bundled Z3 for both Linux test toolchains
+        if: steps.lookup.outputs.cache-hit != 'true'
+        id: native
+        run: |
+          python3 .github/scripts/shared_z3.py build "$RUNNER_TEMP/shared-z3"
+          if [[ -f "$RUNNER_TEMP/shared-z3/manifest.json" ]]; then
+            echo 'built=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Share the native library with this run
+        if: steps.native.outputs.built == 'true'
+        id: share
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-test-z3
+          path: ${{ runner.temp }}/shared-z3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Save the native library for future PRs
+        if: github.ref == 'refs/heads/master' && steps.native.outputs.built == 'true'
+        uses: actions/cache/save@v5
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ runner.temp }}/shared-z3
+
   stable-linux-test-shards:
     name: Stable Linux tests (shard ${{ matrix.shard }})
+    needs: linux-test-dependency
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       CHANNEL: stable
@@ -244,8 +308,24 @@ jobs:
 
       - uses: taiki-e/install-action@nextest
 
+      - name: Restore bundled Z3
+        if: needs.linux-test-dependency.outputs.source == 'cache'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ needs.linux-test-dependency.outputs.key }}
+          path: ${{ runner.temp }}/shared-z3
+
+      - name: Download bundled Z3
+        if: needs.linux-test-dependency.outputs.source == 'artifact'
+        # Failed-job retries can outlive an artifact. Cargo can always build Z3 itself.
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-test-z3
+          path: ${{ runner.temp }}/shared-z3
+
       - name: Build and run this shard's tests
-        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --all-features
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --all-features --shared-z3 "$RUNNER_TEMP/shared-z3"
 
       - name: Compact Z3 dependency cache
         if: github.ref == 'refs/heads/master' && matrix.shard == 1
@@ -323,30 +403,31 @@ jobs:
     strategy: &platform-profiles
       fail-fast: false
       matrix:
-        profile: [release, debug]
+        # Master warms both profiles in the cache that parallel PR builds restore.
+        profile: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/master' && '["both"]' || '["release", "debug"]') }}
     steps: &platform-steps
       - uses: actions/checkout@v6
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache-shared-key: cross-platform-${{ matrix.profile }}
-          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-shared-key: cross-platform-smoke
+          cache-save-if: ${{ matrix.profile == 'both' }}
           cache-on-failure: false
 
       - uses: taiki-e/install-action@nextest
-        if: matrix.profile == 'debug'
+        if: matrix.profile != 'release'
 
       - name: Release build
-        if: matrix.profile == 'release'
+        if: matrix.profile != 'debug'
         run: cargo build --release --all-features
 
       - name: Debug smoke tests
-        if: matrix.profile == 'debug'
+        if: matrix.profile != 'release'
         run: cargo nextest run --no-fail-fast --all-features --test integration_tests --test pattern_tests --test cli_validation_tests
 
       - name: Compact Z3 dependency cache
-        if: github.ref == 'refs/heads/master'
+        if: matrix.profile == 'both'
         run: python3 .github/scripts/compact-z3-cache.py
 
   windows-build:
@@ -375,6 +456,8 @@ jobs:
 
   beta-linux-test-shards:
     name: Beta Linux tests (shard ${{ matrix.shard }})
+    needs: linux-test-dependency
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       CHANNEL: beta
