@@ -2,39 +2,44 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
-## [0.9.0] - 2026-11-22
+## [0.9.0] - 2026-11-30
 
-The accuracy and speed release. Pass 2 now analyses files in parallel, so large repos scan in a fraction of the time: keycloak goes from 660 s to about 30 s, Ghost from 304 s to about 20 s and strapi from 140 s to about 15 s, and gogs and roundcube no longer time out. Indexed rescans re-analyse only what changed, so rescanning strapi after a one-file edit takes about 3 s.
+Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)
 
-Security findings on 23 open-source repos drop by more than a third, almost all of them false positives, and every language gets recall fixes. The benchmark corpus grows from 674 to 1279 cases, including 23 new CVE pairs, and scores TP 655, FP 0, FN 0, TN 610.
+Indexed scans also reuse work between runs. On Strapi, a rescan with no edits took 1.6 seconds, down from 12.1 seconds. After a one-file edit it took 1.8 to 2.1 seconds. [Indexed rescan measurements](https://github.com/nyx-sec/nyx/pull/131)
+
+Across 23 repositories, the accuracy changes reduced reported Security findings from 4,220 to 2,714 (35.7%). Nyx recognizes more parameterized SQL calls and follows request data through FastAPI models and NestJS decorators. [Accuracy comparison](https://github.com/nyx-sec/nyx/pull/127)
 
 ### Static-only builds
 
-- The generic Rust narrowing-cast and Java reflective-invocation rules now report as Quality. Their individual findings remain available with `--all`.
+These changes apply to builds compiled without the `dynamic` Cargo feature. The published binaries use the default features. In those binaries, `--no-verify` skips runtime verification for a scan.
 
-- Nyx treats proven operator environment values and the project's own configuration and build inputs as trusted for injection analysis. Request-derived environment values, standard input, command-line arguments and unknown or mixed sources remain eligible for reporting.
-- Structural `cfg-unguarded-sink` findings based only on a formal parameter move to Quality when the call chain supplies no evidence of external input. PHP `filter_var` now clears only the risks its selected filter addresses.
-- Method resolution follows more production call paths, while test files create no new dispatch edges. Go archive and SSH request data and Rust receiver methods have expanded flow coverage. C alias and Java exception handling more accurately track resource ownership.
-- The static index uses schema version 8 and a separate default cache directory. When supplying a custom database path, choose one dedicated to the same build.
+- Generic Rust narrowing casts (`rs.memory.narrow_cast`) and Java reflective calls (`java.reflection.method_invoke`) now appear under Quality. Use `--all` to include them. On the 23 development repositories this moved 134 findings to Quality. All 21 previously detected development CVEs still had a non-Quality finding at the registered sites. [Category changes](https://github.com/nyx-sec/nyx/pull/136)
+- Injection checks distinguish environment values set by the operator and the project’s own build settings from external input. Request data, standard input, and modeled command-line inputs such as Python’s `sys.argv` can still reach a finding.
+- A `cfg-unguarded-sink` finding based only on a formal parameter moves to Quality when its callers supply no evidence of external input. PHP `filter_var` clears only the risks covered by the selected filter.
+- Weak hashes used only for ETags or memoization keys, and weak random numbers used only for timer jitter, no longer trigger security findings.
+- Method resolution follows more production calls. Test files add no new dispatch edges. Nyx follows Go archive and SSH request data, more Rust receiver methods, C resource aliases, and Java exception cleanup paths.
+- Symbolic analysis still reports whether a path is feasible. Findings in this build omit concrete input examples.
+- Static-only builds now keep their indexes and target registry in the `nyx-static` data directory (index schema 8). If you specify a database path, use a separate one for each build.
 
 ### Behaviour changes
 
-- **Rust 1.89 is the minimum supported version** (was 1.88).
+- **Building Nyx from source requires Rust 1.89** (previously 1.88).
 - **JSON responses are not XSS sinks.** Express `res.json(..)` and a Koa `ctx.body` set to an object or array literal are sent as `application/json`, so they no longer report as HTML injection. A `res.json` in a handler that sets a `text/html` content type, `res.send`, and a string `ctx.body` still do.
 - **Test mocks no longer report on production code.** A mock request built in a test file (`req.query = {..}`) that reaches a sink in a production file is no longer reported; the production flow is reported from the production file's own sources. `--keep-nonprod-severity` (alias `--include-nonprod`) keeps these findings.
 - **Test and non-production paths are classified relative to the scan root.** A checkout under `/opt/build` or `~/test` is no longer downgraded as a whole, and `_test.go`, `_spec.rb`, RSpec and JS `spec/` trees and Cucumber step definitions now count as test code wherever they live.
 - **`.mjs`, `.cjs`, `.mts` and `.cts` files are scanned.**
-- **Inline `nyx:ignore` works everywhere.** It now applies in `.jsx` and C++ header files, on Rust lines that contain a lifetime, and in `nyx serve` and library scans, not only the CLI.
+- **Inline `nyx:ignore` covers more files and entry points.** It now applies in `.jsx` and C++ headers, on Rust lines containing a lifetime, and in `nyx serve` and library scans.
 - **Findings come out in a stable order.** Output order, which duplicate flow survives and `max_results` truncation no longer depend on the run's call-graph batch order.
-- **Indexed scans drop cached summaries when analysis settings change.** Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
+- **Existing default indexes rebuild their cached summaries on upgrade.** The default build uses schema 7. Indexed scans also drop cached summaries when analysis settings change. Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
+- **Finding chains now have distinct IDs for distinct sinks.** If two chains share the same findings but end at different sinks, both are reported. Saved chain IDs from 0.8.0 can change.
 
 ### Performance
 
-- **Parallel pass 2.** Files are analysed by dependency level instead of one at a time, SCC batches converge cheaply, and false self-recursion no longer forces extra rounds.
-- **Incremental rescans.** An indexed rescan reuses the pass-2 result of every file whose contents are unchanged and whose cross-file lookups still return the same summaries. Only edited files and the callers whose inputs they changed are analysed again, and findings match a full `--index off` scan. A rescan with no edits drops from 9.7 s to 1.2 s on gitea and from 12.1 s to 1.6 s on strapi, and a one-file edit takes 1.2 to 1.8 s on gitea and 1.8 to 2.1 s on strapi. Cross-file callee bodies are stored with their fingerprints and stay encoded in memory until an analysed file reads one. An edit that leaves a function's summary unchanged, such as a comment, re-analyses only that file. So does an edit that only moves functions down their file, unless a caller's finding points inside one of them, and a new function whose name other functions already use, unless it changes what an existing call resolves to. The first indexed scan no longer runs a separate index build, and surface-map probes are cached by file hash. The index database grows by 10 to 45% to hold the cache. `NYX_INCREMENTAL_VERIFY=1` re-analyses every reused file and logs any difference from the cached result, and `NYX_INCREMENTAL_EXPLAIN=1` logs which lookups changed for each file analysed again.
-- **Less time on one core.** The surface-map build probes files in parallel, pass-2 files start largest first so one huge file no longer runs alone at the end, analysis options are read lock-free, long chained callee texts are normalised once, the Express route witness is computed once per file, canonicalised paths are cached in the module graph, data-store and external-service rules are matched through a prebuilt index instead of lowercasing every rule for every callee, and a file's package is found by walking up its folders instead of testing every package root.
-- **Per-node work.** Constant propagation runs over per-instruction use lists, post-dominators are built once per body without copying the CFG, callee resolution reuses candidate lists and callee facts across a run, engine option scalars are resolved once instead of per call, and closure children a parameter never reaches are skipped.
-- **Tree-sitter calls.** The CFG builder reads node kinds and their classes from a per-file table indexed by `kind_id()` instead of converting the grammar's C string on every call, walks call-argument nesting with one top-down cursor descent instead of `parent()`, and the label suffix matcher is always inlined.
+- **Full scans.** Independent files are checked in parallel once their callees have been analyzed. Mutually recursive files are analyzed together.
+- **Indexed rescans.** Nyx builds the index during the first scan. On later scans it can reuse findings when a file and the cross-file information it used are unchanged. Appending a comment to a helper can leave all its callers reusable. If the helper’s behavior changes, Nyx rechecks the callers that depend on that change. Mutually recursive files share a cache entry. On Gitea, a rescan with no edits went from 9.7 seconds to 1.2 seconds. Scans after a one-file edit took 1.2 to 1.8 seconds.
+- **CPU time.** Nyx schedules larger files first, reuses cross-file lookups, and decodes cached function bodies only when a file needs them. Static scans also spend less time parsing syntax nodes and propagating constants.
+- **Index size.** In the measured repositories the extra cached data increased the index size by 10% to 45%. `NYX_INCREMENTAL_EXPLAIN=1` logs which cross-file lookups triggered a recheck. `NYX_INCREMENTAL_VERIFY=1` checks reused results against a fresh analysis.
 
 ### Fewer false positives
 
@@ -44,7 +49,7 @@ Security findings on 23 open-source repos drop by more than a third, almost all 
 - **Path containment.** A string prefix check only proves containment when the root ends in a separator, since `/srv/data` also admits `/srv/data-x`. `Path.startsWith`, `Path::starts_with` and `is_relative_to` compare components, so any root works. The check has to hold after `..` is normalised away.
 - **SSRF and redirects.** Origin locks have to hold on every path to the sink, and now follow URL builders and more fixed-host string shapes. A same-host check on a parsed URL clears both redirect and SSRF taint. Open redirect needs a protocol-relative rejection (`//evil.com`) before it is cleared. Host denylists and `IsHostnameInternal` / `safe_for_redirect` style helpers count as guards.
 - **Authorization ownership.** These now count as owned: ids read off a row the handler already loaded or just inserted, gitea `ctx.Repo`, session user ids, the signed-in user, Redmine `Model.visible` scopes, querysets scoped to the caller, and owner checks on a fetched or parent row.
-- **Authorization frameworks.** Rust `is_admin(..)?` gates, axum and actix-web layers, Spring security annotations (including role alternatives), Rails `only:` / `except:` filter lists, CanCanCan class macros, Django view decorators and DRF class views without a `urls.py`. Django migrations, private helpers, Mirage mock servers and JS/TS test files no longer report.
+- **Authorization frameworks.** Rust `is_admin(..)?` gates, axum and actix-web layers, Spring security annotations (including role alternatives), Rails `only:` / `except:` filter lists, CanCanCan class macros, Django view decorators and DRF class views without a `urls.py`. Route-level authorization middleware is recognized in Express, Koa, Fastify, Gin and Echo. A React frontend in the same repository no longer hides Python or Go authorization checks. Django migrations, private helpers, Mirage mock servers and JS/TS test files no longer report.
 - **Resource leaks.** Null and error branches are pruned. A handle that is returned, stored, wrapped or added to a collection counts as handed off. Releases inside `if` conditions count. Python cursors are treated like JDBC statements. Same-file close wrappers, sub-object aliases, cast views and `pipe` hand-offs are followed. Use after close only reports the handle that was closed.
 - **`cfg-unguarded-sink`.** Ruby ActiveRecord chains are checked as a whole statement, so `reorder(nil)`, Arel, `select(1)` and table-name-only SQL stay quiet. So do project methods named `eval`, Go `db.Exec(ctx, sql, ..)`, constant collections in interpolation, constant `Sequelize.literal` calls, PHP numeric casts, Ruby `shellescape` and writes to a declared file stream.
 - **Control flow.** `finally` and `ensure` run on return paths. `match`, `select`, `case` and arrow `switch` are exclusive branches. `x += 1` and `x++` read `x` before writing it. Framework abort helpers end the request. `err == nil` is a success check in `cfg-error-fallthrough`.
@@ -56,20 +61,27 @@ Security findings on 23 open-source repos drop by more than a third, almost all 
 - **PHP.** `echo` / `print` / `<?=` of a direct superglobal (`echo $_GET['q']`) now reports, as do ternary `echo` operands. FILE_IO builtins (`unlink`, `rename`, `mkdir`, `readfile`, `file`, `scandir` and more), dbFacile SQL helpers with the parameter array as the safe channel, and `$x = !call(..)` are modelled.
 - **C/C++.** Pointer-returning function declarators (`char *f(char *x)`) keep their parameters, a call assigned inside a condition (`if ((x = getenv(..)) == NULL)`) is lowered, functions inside `#if` groups are analysed, arity-suffixed wrapper macros keep their argument layout, and calls through local function pointers no longer resolve to unrelated globals.
 - **Java.** Statement-form `StringBuilder.append`, Spring handlers that return HTML, Netty file sinks, path-view `startsWith` chains, path taint through `File` and `String` constructors, and `Paths.get` as a static call.
-- **JS/TS.** Member paths longer than three segments (`event.node.req.url`), Koa `this.redirect` and prototype handlers, Astro sources, `$fetch` sinks, missing Node sinks, browser redirects as open redirects, and header setters as header injection.
+- **JS/TS.** Decorated request parameters such as NestJS `@Body()` and `@Query()` are tracked as input. Member paths longer than three segments (`event.node.req.url`), Koa `this.redirect` and prototype handlers, Astro sources, `$fetch` sinks, missing Node sinks, browser redirects as open redirects, and header setters as header injection.
 - **Python and Ruby.** `Popen` shell arrays and shell kwargs, FastAPI query parameters, default markers and Pydantic bodies as sources, Ruby optional and keyword parameters bound by name, ActiveRecord `connection.execute` chains, and bare zero-arity calls as sink arguments. Ruby argv-form `system` is not a shell.
 - **Go and Rust.** Origin locks through `strings.Trim`, `ReplaceAll` and `Sprintf`, struct fields declared as requests, missing Go sinks, Rust reads from an open `File` as a source, `toml` / `ron` decode into a `dyn` target through a `let` annotation, rusqlite handles in struct fields and `Arc<Mutex<Connection>>`, and every path spelling of the unsafe memory primitives.
 - **Mongoose.** An actor id in the update document of `findOneAndUpdate` / `updateOne` no longer suppresses the missing ownership check on the filter.
 
-### CVE corpus and ground truth
+### Benchmark and CVE coverage
 
-- 23 new vulnerable/patched pairs built from upstream fix commits: CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, CVE-2025-15379, CVE-2025-53623, CVE-2025-54314, CVE-2025-58179, CVE-2025-6023, CVE-2025-62595, CVE-2025-66645, CVE-2025-71405, CVE-2025-8129, CVE-2026-112049, CVE-2026-25554, CVE-2026-28415, CVE-2026-34375, CVE-2026-41058, CVE-2026-46671, CVE-2026-8274, CVE-2026-85396, CVE-2026-85439.
-- Previously disabled cases that now pass: `ruby-sqli-raw-001`, `cve-go-2023-3188-patched`, `cve-go-2024-37896-patched`, `cve-ruby-2026-40295-vulnerable`.
-- Two former safe cases (`py-safe-022`, `js-safe-021`) were real sibling-prefix bugs and are now vulnerable cases with separator-terminated safe twins.
-- 14 cases stay disabled, each with the missing capability named in `ground_truth.json`.
+- The default corpus grew from 674 to 1,279 cases (14 disabled). Of the 1,265 enabled cases, 655 were correctly flagged and 610 correctly stayed quiet at both file and rule level. [Benchmark results](https://github.com/nyx-sec/nyx/actions/runs/46314990388/job/141509741024)
+- The static-only corpus has 1,572 cases (15 disabled). All 1,557 enabled cases passed at file and rule level (824 positives and 733 negatives). Three location-level misses remain. [Static-only results](https://github.com/nyx-sec/nyx/pull/136)
+- The corpus adds 23 pairs of vulnerable and patched revisions drawn from upstream CVE fixes. Nyx detected 19 of the 23 vulnerable revisions in the accuracy comparison. [CVE results](https://github.com/nyx-sec/nyx/pull/127)
+
+<details>
+<summary>CVEs covered by the new pairs</summary>
+
+CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, CVE-2025-15379, CVE-2025-53623, CVE-2025-54314, CVE-2025-58179, CVE-2025-6023, CVE-2025-62595, CVE-2025-66645, CVE-2025-71405, CVE-2025-8129, CVE-2026-112049, CVE-2026-25554, CVE-2026-28415, CVE-2026-34375, CVE-2026-41058, CVE-2026-46671, CVE-2026-8274, CVE-2026-85396, CVE-2026-85439.
+
+</details>
 
 ### Fixes
 
+- Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
 - A PHP file with a long chain of `@`, unary operator or parenthesis wrappers no longer hangs the scan. The call search visited each level of the chain once per path to it, so the time grew exponentially with its length.
 - `nyx scan <file>` no longer fails with "triage sync failed: scan root is not a directory". A single-file scan reads the triage file of the enclosing project (nearest `.nyx/triage.json`, stopping at the repository root).
@@ -80,7 +92,7 @@ Security findings on 23 open-source repos drop by more than a third, almost all 
 
 ### Known limitations
 
-- argv and `ARGV` are not taint sources; CLI trust is a separate policy decision.
+- Command-line coverage varies by language. Nyx models Python’s `sys.argv`. C and C++ `main` arguments and Ruby’s `ARGV` still lack equivalent coverage.
 - Path containment reasoning assumes POSIX separators.
 - Known false positives: `describe` / `it` closure flows in express tests, mastodon `redirect_to streaming_api_url`, redmine `order(options[:order])` on caller-supplied options, and `window.location.origin + pathname`.
 
