@@ -1,15 +1,17 @@
 use crate::database::index::Indexer;
 use crate::server::app::AppState;
 use crate::server::models::{FindingScope, lang_for_finding_path};
-use crate::server::routes::findings::{load_latest_findings, load_latest_for_root};
+use crate::server::routes::findings::load_latest_for_root;
 use crate::utils::path::{RepoPathError, resolve_repo_dir, resolve_repo_path};
+use crate::utils::project::get_project_info;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 use crate::patterns::Severity;
 
@@ -131,7 +133,7 @@ async fn get_tree(
     let canonical = resolved.canonical;
 
     // Load findings and pre-compute per-file and per-directory aggregates
-    let findings = load_latest_findings(&state);
+    let findings = load_latest_for_root(&state, &scan_root).findings;
     let canonical_root = resolved.root;
     let root_str = canonical_root.to_string_lossy();
 
@@ -248,45 +250,54 @@ async fn get_symbols(
     let scan_root = state.active_scan_root();
     let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
 
-    let pool = match state.active_db_pool() {
+    let pool = match state.db_pool_for(&resolved.root) {
         Some(p) => p,
         None => return Ok(Json(vec![])),
     };
 
-    let idx = Indexer::from_pool("_scans", &pool).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (project, _) = get_project_info(&resolved.root, &state.database_dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Two roots with the same basename can share a database and project key.
+    // Indexed paths are absolute, so only the resolved file belongs here.
+    let symbols = Indexer::from_pool(&project, &pool)
+        .and_then(|idx| idx.load_ssa_summaries_for_file(&resolved.canonical.to_string_lossy()))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if symbols.is_empty() {
+        return Ok(Json(vec![]));
+    }
 
-    // Build absolute path for DB lookup (DB stores absolute paths)
-    let canonical_root = resolved.root;
-    let abs_path = resolved.canonical;
-    let abs_path_str = abs_path.to_string_lossy();
-    let root_str = canonical_root.to_string_lossy();
-
-    // Load findings for function-level finding count
-    let findings = load_latest_findings(&state);
-    let mut func_finding_counts: HashMap<String, usize> = HashMap::new();
+    let findings = load_latest_for_root(&state, &resolved.root).findings;
+    let is_selected_file = |path: &str| {
+        let path = Path::new(path);
+        path == resolved.canonical
+            || path.strip_prefix(".").unwrap_or(path) == Path::new(&resolved.relative)
+    };
+    // Flow steps identify the enclosing function by name only. Duplicate
+    // declarations (e.g. methods on different types) cannot be distinguished.
+    let mut counts = HashMap::new();
+    for (name, ..) in &symbols {
+        counts
+            .entry(name.clone())
+            .and_modify(|n| *n = None)
+            .or_insert(Some(0));
+    }
+    let mut seen = HashSet::new();
     for d in findings.iter() {
-        let rel = relativize_path(&d.path, &root_str);
-        if rel != resolved.relative {
+        if !is_selected_file(&d.path) {
             continue;
         }
-        // Try to get function name from evidence flow steps
         if let Some(ref ev) = d.evidence {
+            seen.clear();
             for step in &ev.flow_steps {
-                if let Some(ref func) = step.function {
-                    *func_finding_counts.entry(func.clone()).or_insert(0) += 1;
+                if let Some(name) = step.function.as_deref()
+                    && is_selected_file(&step.file)
+                    && seen.insert(name)
+                    && let Some(Some(count)) = counts.get_mut(name)
+                {
+                    *count += 1;
                 }
             }
         }
-    }
-
-    // Try absolute path first (production), then relative (tests)
-    let mut symbols = idx
-        .load_ssa_summaries_for_file(&abs_path_str)
-        .unwrap_or_default();
-    if symbols.is_empty() {
-        symbols = idx
-            .load_ssa_summaries_for_file(&query.path)
-            .unwrap_or_default();
     }
 
     let entries: Vec<SymbolEntry> = symbols
@@ -300,7 +311,7 @@ async fn get_symbols(
                 "method" | "ctor" | "getter" | "setter" => "method".to_string(),
                 _ => "function".to_string(),
             };
-            let finding_count = func_finding_counts.get(&name).copied().unwrap_or(0);
+            let finding_count = counts.remove(&name).flatten().unwrap_or(0);
             SymbolEntry {
                 name,
                 kind,

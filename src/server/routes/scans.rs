@@ -283,7 +283,7 @@ async fn list_scans(State(state): State<AppState>) -> Json<Vec<ScanView>> {
     // Merge historical scans from DB (deduplicate by ID)
     if let Some(pool) = state.db_pool_for(&scan_root) {
         if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(records) = idx.list_scans_for_root(&scan_root, 100) {
+            if let Ok(records) = idx.list_scan_metadata_for_root(&scan_root, 100) {
                 let in_memory_ids: HashSet<String> = views.iter().map(|v| v.id.clone()).collect();
                 for record in records {
                     if !in_memory_ids.contains(&record.id) {

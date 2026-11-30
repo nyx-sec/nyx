@@ -1,9 +1,9 @@
-import { useQuery } from '@tanstack/react-query';
+import { queryOptions, useQuery } from '@tanstack/react-query';
 import { apiGet } from '../client';
 import type { TreeEntry, SymbolEntry, ExplorerFinding } from '../types';
 
-export function useExplorerTree(path?: string) {
-  return useQuery({
+export function explorerTreeQuery(path?: string) {
+  return queryOptions({
     queryKey: ['explorer', 'tree', path ?? ''],
     queryFn: ({ signal }) => {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';

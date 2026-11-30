@@ -240,14 +240,6 @@ export function ScannerQualityPanel({
     (s, v) => s + v,
     0,
   );
-  const totalFiles = quality.files_scanned + quality.files_skipped;
-  const filesValue = totalFiles.toLocaleString();
-  const filesDetail =
-    quality.files_skipped > 0
-      ? `${quality.files_scanned.toLocaleString()} fresh · ${quality.files_skipped.toLocaleString()} from cache`
-      : quality.files_scanned > 0
-        ? `${quality.files_scanned.toLocaleString()} freshly indexed`
-        : undefined;
   const dynamic = quality.dynamic_verification ?? {
     total: 0,
     confirmed: 0,
@@ -270,8 +262,10 @@ export function ScannerQualityPanel({
     {
       label: 'Files',
       hint: 'Files the scanner saw on this run.',
-      value: filesValue,
-      detail: filesDetail,
+      value: quality.files_scanned.toLocaleString(),
+      detail: quality.files_skipped
+        ? `${quality.files_skipped.toLocaleString()} with cached summaries`
+        : undefined,
     },
     {
       label: 'Functions analyzed',

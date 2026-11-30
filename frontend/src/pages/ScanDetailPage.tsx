@@ -366,7 +366,7 @@ function LogsTab({ scanId }: { scanId: string }) {
 // ── Metrics Tab ──────────────────────────────────────────────────────────────
 
 function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
-  const { data: fetchedMetrics } = useScanMetrics(scanId);
+  const { data: fetchedMetrics } = useScanMetrics(scanId, !scan.metrics);
   const metrics: ScanMetricsSnapshot | undefined =
     scan.metrics || fetchedMetrics || undefined;
 
@@ -378,10 +378,12 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
     );
   }
 
+  const { pass2_units_reused: reused, pass2_units_analyzed: analyzed } =
+    metrics;
   return (
     <div className="metric-grid">
       <div className="metric-card">
-        <div className="metric-card-label">CFG Nodes</div>
+        <div className="metric-card-label">CFG nodes built for index</div>
         <div className="metric-card-value">{fmtNum(metrics.cfg_nodes)}</div>
       </div>
       <div className="metric-card">
@@ -395,7 +397,7 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
         </div>
       </div>
       <div className="metric-card">
-        <div className="metric-card-label">Summaries Reused</div>
+        <div className="metric-card-label">Files with reused summaries</div>
         <div className="metric-card-value">
           {fmtNum(metrics.summaries_reused)}
         </div>
@@ -406,6 +408,25 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
           {fmtNum(metrics.unresolved_calls)}
         </div>
       </div>
+      {reused != null && analyzed != null && (
+        <div
+          className="metric-card"
+          role="img"
+          aria-labelledby="pass2-groups-label pass2-groups-counts"
+          title="A group can contain one file or several mutually dependent files."
+        >
+          <div className="metric-card-label" id="pass2-groups-label">
+            Pass 2 analysis groups
+          </div>
+          <div className="pass2-group-bar">
+            <span style={{ flexGrow: reused }} />
+            <span style={{ flexGrow: analyzed }} />
+          </div>
+          <div className="pass2-group-counts" id="pass2-groups-counts">
+            {fmtNum(reused)} reused · {fmtNum(analyzed)} analyzed
+          </div>
+        </div>
+      )}
     </div>
   );
 }

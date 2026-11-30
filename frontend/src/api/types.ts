@@ -188,6 +188,8 @@ export interface ScanMetricsSnapshot {
   functions_analyzed: number;
   summaries_reused: number;
   unresolved_calls: number;
+  pass2_units_reused?: number;
+  pass2_units_analyzed?: number;
 }
 
 export interface ScanView {

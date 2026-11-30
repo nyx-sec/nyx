@@ -267,6 +267,51 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
+    #[tokio::test]
+    async fn explorer_symbols_use_the_index_for_the_resolved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "first/app");
+        let other = project_root(dir.path(), "second/app");
+        let state = test_state(root.clone(), 9700);
+        let file = root.join("example.rs");
+        let other_file = other.join("example.rs");
+        std::fs::write(&file, "fn indexed() {}").unwrap();
+        std::fs::write(&other_file, "").unwrap();
+        let pool = state.db_pool_for(&root).unwrap();
+        let mut idx = Indexer::from_pool("app", &pool).unwrap();
+        for (path, name) in [
+            (file.as_path(), "indexed"),
+            (std::path::Path::new("example.rs"), "unscoped"),
+        ] {
+            idx.replace_ssa_summaries_for_file(
+                path,
+                b"hash",
+                &[(
+                    name.into(),
+                    0,
+                    "rust".into(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    crate::symbol::FuncKind::Function,
+                    Default::default(),
+                )],
+            )
+            .unwrap();
+        }
+        drop(idx);
+        let app = build_router(state.clone());
+        let uri = "/api/explorer/symbols?path=example.rs";
+        let (status, symbols) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(symbols.as_array().unwrap().len(), 1);
+        assert_eq!(symbols[0]["name"], "indexed");
+        state.set_active_scan_root(other);
+        let (status, symbols) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(symbols, serde_json::json!([]));
+    }
+
     fn finding(rule: &str, note: &str) -> Diag {
         Diag {
             path: "example.rs".into(),
@@ -278,6 +323,69 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn explorer_counts_each_finding_once_for_an_unambiguous_local_symbol() {
+        use crate::evidence::{FlowStep, FlowStepKind};
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "app");
+        let state = test_state(root.clone(), 9700);
+        let file = root.join("example.rs");
+        std::fs::write(&file, "").unwrap();
+        let rows = [("unique", ""), ("remote", ""), ("same", "A"), ("same", "B")].map(
+            |(name, container)| {
+                (
+                    name.into(),
+                    0,
+                    "rust".into(),
+                    String::new(),
+                    container.into(),
+                    None,
+                    crate::symbol::FuncKind::Method,
+                    Default::default(),
+                )
+            },
+        );
+        let pool = state.db_pool_for(&root).unwrap();
+        Indexer::from_pool("app", &pool)
+            .unwrap()
+            .replace_ssa_summaries_for_file(&file, b"hash", &rows)
+            .unwrap();
+        let step = |path: &str, function: &str| FlowStep {
+            step: 1,
+            kind: FlowStepKind::Call,
+            file: path.into(),
+            line: 1,
+            col: 0,
+            snippet: None,
+            variable: None,
+            callee: None,
+            function: Some(function.into()),
+            is_cross_file: false,
+        };
+        let mut first = finding("first", "");
+        first.evidence.as_mut().unwrap().flow_steps = vec![
+            step(&file.to_string_lossy(), "unique"),
+            step("example.rs", "unique"),
+            step("other/example.rs", "remote"),
+            step("example.rs", "same"),
+        ];
+        let mut second = finding("second", "");
+        second.evidence.as_mut().unwrap().flow_steps = vec![step("./example.rs", "unique")];
+        store_snapshot(&state, &root, "scan", "1", &[first, second]);
+        let (status, symbols) = get_json(
+            &build_router(state),
+            "/api/explorer/symbols?path=example.rs",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let symbols = symbols.as_array().unwrap();
+        assert_eq!(symbols.len(), 4);
+        for symbol in symbols {
+            let expected = if symbol["name"] == "unique" { 2 } else { 0 };
+            assert_eq!(symbol["finding_count"], expected, "{symbol}");
         }
     }
 

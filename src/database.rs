@@ -194,7 +194,9 @@ pub mod index {
             call_edges INTEGER,
             functions_analyzed INTEGER,
             summaries_reused INTEGER,
-            unresolved_calls INTEGER
+            unresolved_calls INTEGER,
+            pass2_units_reused INTEGER,
+            pass2_units_analyzed INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS scan_logs (
@@ -322,6 +324,7 @@ pub mod index {
     /// `nyx_metadata` key holding the [`crate::utils::Config::analysis_cache_key`]
     /// the cached per-file results were produced under.
     const ANALYSIS_CACHE_KEY: &str = "analysis_cache_key";
+    pub(crate) const UI_RESOLVER_SOURCES: &str = "ui_resolver_sources";
 
     /// Delete every cached per-file analysis result and file hash, so the
     /// next scan re-extracts each file.
@@ -909,6 +912,11 @@ pub mod index {
                 // NULL when the function is not an entry point.
                 Self::ensure_column(&conn, "function_summaries", "entry_kind", "TEXT")?;
                 Self::ensure_column(&conn, "ssa_function_summaries", "entry_kind", "TEXT")?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                Self::ensure_column(&tx, "scan_metrics", "pass2_units_reused", "INTEGER")?;
+                Self::ensure_column(&tx, "scan_metrics", "pass2_units_analyzed", "INTEGER")?;
+                tx.commit()?;
 
                 // Ensure the auth_check_summaries table exists for DBs
                 // created before this column set was introduced.  The
@@ -1164,6 +1172,19 @@ pub mod index {
             wipe_analysis_cache(self.c())?;
             self.set_metadata(ANALYSIS_CACHE_KEY, key)?;
             Ok(true)
+        }
+
+        /// Only a completed UI scan vouches for the indexed imports for this
+        /// source inventory. A CLI scan or interrupted refresh clears that claim.
+        pub(crate) fn begin_resolver_scan(&self, ui_sources: Option<&str>) -> NyxResult<()> {
+            let previous = self.get_metadata(UI_RESOLVER_SOURCES)?;
+            if previous.is_some() {
+                self.delete_metadata(UI_RESOLVER_SOURCES)?;
+            }
+            if ui_sources.is_some() && previous.as_deref() != ui_sources {
+                wipe_analysis_cache(self.c())?;
+            }
+            Ok(())
         }
 
         /// Persist the current engine version into metadata.
@@ -2819,11 +2840,20 @@ pub mod index {
 
         /// List scan records, most recent first, up to `limit`.
         pub fn list_scans(&self, limit: i64) -> NyxResult<Vec<ScanRecord>> {
-            self.list_scans_matching(None, None, limit)
+            self.list_scans_matching(None, None, limit, true)
         }
 
         pub fn list_scans_for_root(&self, root: &Path, limit: i64) -> NyxResult<Vec<ScanRecord>> {
-            self.list_scans_matching(Some(root), None, limit)
+            self.list_scans_matching(Some(root), None, limit, true)
+        }
+
+        /// Scan lists only need metadata. Leave the saved evidence in SQLite.
+        pub fn list_scan_metadata_for_root(
+            &self,
+            root: &Path,
+            limit: i64,
+        ) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), None, limit, false)
         }
 
         pub fn list_completed_scans_for_root(
@@ -2831,7 +2861,7 @@ pub mod index {
             root: &Path,
             limit: i64,
         ) -> NyxResult<Vec<ScanRecord>> {
-            self.list_scans_matching(Some(root), Some("completed"), limit)
+            self.list_scans_matching(Some(root), Some("completed"), limit, true)
         }
 
         fn list_scans_matching(
@@ -2839,11 +2869,12 @@ pub mod index {
             root: Option<&Path>,
             status: Option<&str>,
             limit: i64,
+            include_findings: bool,
         ) -> NyxResult<Vec<ScanRecord>> {
             let mut stmt = self.c().prepare(
                 "SELECT id, status, scan_root, started_at, finished_at, duration_secs,
                  engine_version, languages, files_scanned, files_skipped, finding_count,
-                 findings_json, timing_json, error
+                 CASE WHEN ?4 THEN findings_json END, timing_json, error
                  FROM scans WHERE (?2 IS NULL OR scan_root = ?2) AND (?3 IS NULL OR status = ?3)
                  ORDER BY started_at DESC, rowid DESC LIMIT ?1",
             )?;
@@ -2852,7 +2883,8 @@ pub mod index {
                     params![
                         limit,
                         root.map(|path| path.to_string_lossy().into_owned()),
-                        status
+                        status,
+                        include_findings
                     ],
                     |row| {
                         Ok(ScanRecord {
@@ -2894,8 +2926,9 @@ pub mod index {
         ) -> NyxResult<()> {
             self.c().execute(
                 "INSERT OR REPLACE INTO scan_metrics (scan_id, cfg_nodes, call_edges,
-                 functions_analyzed, summaries_reused, unresolved_calls)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 functions_analyzed, summaries_reused, unresolved_calls,
+                 pass2_units_reused, pass2_units_analyzed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     scan_id,
                     metrics.cfg_nodes as i64,
@@ -2903,6 +2936,8 @@ pub mod index {
                     metrics.functions_analyzed as i64,
                     metrics.summaries_reused as i64,
                     metrics.unresolved_calls as i64,
+                    metrics.pass2_units_reused.map(|n| n as i64),
+                    metrics.pass2_units_analyzed.map(|n| n as i64),
                 ],
             )?;
             Ok(())
@@ -2917,7 +2952,7 @@ pub mod index {
                 .c()
                 .query_row(
                     "SELECT cfg_nodes, call_edges, functions_analyzed,
-                     summaries_reused, unresolved_calls
+                     summaries_reused, unresolved_calls, pass2_units_reused, pass2_units_analyzed
                      FROM scan_metrics WHERE scan_id = ?1",
                     params![scan_id],
                     |row| {
@@ -2927,6 +2962,8 @@ pub mod index {
                             functions_analyzed: row.get::<_, i64>(2)? as u64,
                             summaries_reused: row.get::<_, i64>(3)? as u64,
                             unresolved_calls: row.get::<_, i64>(4)? as u64,
+                            pass2_units_reused: row.get::<_, Option<i64>>(5)?.map(|n| n as u64),
+                            pass2_units_analyzed: row.get::<_, Option<i64>>(6)?.map(|n| n as u64),
                         })
                     },
                 )
@@ -3392,6 +3429,7 @@ pub mod index {
 
         // Maintenance utilities
         pub fn clear(&self) -> NyxResult<()> {
+            self.delete_metadata(UI_RESOLVER_SOURCES)?;
             self.c().execute_batch(
                 r#"
         PRAGMA foreign_keys = OFF;
@@ -3725,6 +3763,49 @@ fn clear_and_vacuum_reset_tables() {
 }
 
 #[test]
+fn pass2_metrics_migrate_old_runs_and_round_trip_new_counts() {
+    use crate::commands::incremental::Pass2Stats;
+    use crate::server::progress::ScanMetrics;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scans.sqlite");
+    {
+        let pool = index::Indexer::init(&path).unwrap();
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE scan_metrics DROP COLUMN pass2_units_reused;
+             ALTER TABLE scan_metrics DROP COLUMN pass2_units_analyzed;
+             INSERT INTO scans(id, status, scan_root) VALUES ('old', 'completed', '.'),
+                                                             ('new', 'completed', '.');
+             INSERT INTO scan_metrics VALUES ('old', 0, 0, 0, 7, 0);",
+            )
+            .unwrap();
+    }
+
+    let pool = index::Indexer::init(&path).unwrap();
+    let idx = index::Indexer::from_pool("_scans", &pool).unwrap();
+    let old = idx.get_scan_metrics("old").unwrap().unwrap();
+    assert_eq!(old.summaries_reused, 7);
+    assert_eq!(old.pass2_units_reused, None);
+    assert_eq!(old.pass2_units_analyzed, None);
+
+    let metrics = ScanMetrics::new();
+    metrics
+        .pass2
+        .set(Pass2Stats {
+            units_reused: 4,
+            units_analysed: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    idx.insert_scan_metrics("new", &metrics.snapshot()).unwrap();
+    let saved = idx.get_scan_metrics("new").unwrap().unwrap();
+    assert_eq!(saved.pass2_units_reused, Some(4));
+    assert_eq!(saved.pass2_units_analyzed, Some(0));
+}
+
+#[test]
 fn clear_preserves_scan_history_tables() {
     let td = tempfile::tempdir().unwrap();
     let db = td.path().join("nyx.sqlite");
@@ -3751,6 +3832,13 @@ fn clear_preserves_scan_history_tables() {
 
     let proj_idx = index::Indexer::from_pool("proj", &pool).unwrap();
     proj_idx.clear().unwrap();
+
+    let summaries = idx.list_scan_metadata_for_root(td.path(), 10).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].finding_count, Some(0));
+    assert!(summaries[0].findings_json.is_none());
+    let snapshots = idx.list_scans_for_root(td.path(), 10).unwrap();
+    assert_eq!(snapshots[0].findings_json.as_deref(), Some("[]"));
 
     let loaded = idx
         .get_scan("scan-1")

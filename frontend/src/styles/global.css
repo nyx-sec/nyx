@@ -3230,6 +3230,24 @@ button.flow-step:not(:disabled):hover {
   color: var(--text);
   font-family: var(--font-mono);
 }
+.pass2-group-bar {
+  display: flex;
+  height: 6px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--line);
+  margin: var(--space-2) 0;
+}
+.pass2-group-bar span:first-child {
+  background: var(--success);
+}
+.pass2-group-bar span:last-child {
+  background: var(--muted);
+}
+.pass2-group-counts {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ── Scan List Enhancements ───────────────────────────────────────── */
 .lang-badge {

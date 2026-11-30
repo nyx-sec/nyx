@@ -203,13 +203,13 @@ export function ExplorerPage() {
     handleSelectFile,
   } = useFileTree(selectedFile, handleFileSelect);
 
-  const { data: functions, isLoading: functionsLoading } =
-    useDebugFunctions(selectedFile);
+  const { data: functions, isLoading: functionsLoading } = useDebugFunctions(
+    currentViewConfig.supportsFunction || rawFunction ? selectedFile : null,
+  );
   const selectedFunction =
     rawFunction && functions?.some((fn) => fn.name === rawFunction)
       ? rawFunction
       : null;
-  const hasFunctionOptions = (functions?.length ?? 0) > 0;
 
   useEffect(() => {
     if (!rawFunction) {

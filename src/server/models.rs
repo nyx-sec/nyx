@@ -906,6 +906,10 @@ pub struct ScanSummary {
     pub started_at: Option<String>,
     pub duration_secs: Option<f64>,
     pub finding_count: Option<i64>,
+    #[serde(skip)]
+    pub files_scanned: u64,
+    #[serde(skip)]
+    pub files_with_cached_summaries: u64,
 }
 
 /// An actionable insight for the overview page.

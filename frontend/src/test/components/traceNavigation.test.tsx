@@ -97,6 +97,12 @@ beforeEach(() => {
         return Promise.resolve(
           Response.json(path === 'output/shared.py' ? [finding] : []),
         );
+      if (pathname === '/api/explorer/symbols')
+        return Promise.resolve(
+          Response.json([
+            { name: 'loadInput', kind: 'function', func_kind: 'fn' },
+          ]),
+        );
       if (pathname === '/api/files') {
         expect(searchParams.get('target_id')).toBe('project');
         const lines = [1, 2, 3].map((number) => ({
@@ -114,6 +120,28 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it('shows code and indexed symbols before requesting function analysis', async () => {
+  setup('/explorer?view=code&file=input/shared.py');
+  await screen.findByText('input/shared.py line 1');
+  await screen.findByText('loadInput');
+  fireEvent.click(screen.getByRole('button', { name: 'Symbols' }));
+  expect(screen.getAllByText('loadInput')).toHaveLength(2);
+  const debugRequests = () =>
+    vi
+      .mocked(fetch)
+      .mock.calls.map(([url]) => String(url))
+      .filter((url) => url.startsWith('/api/debug/'));
+  expect(debugRequests()).toEqual([]);
+
+  fireEvent.click(screen.getByRole('button', { name: 'CFG' }));
+  await screen.findByText(
+    'This file does not expose any functions for function-scoped analysis.',
+  );
+  expect(debugRequests()).toEqual([
+    '/api/debug/functions?file=input%2Fshared.py',
+  ]);
 });
 
 it('opens both endpoints and an intermediate step in their target working tree', async () => {

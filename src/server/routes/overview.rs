@@ -104,8 +104,7 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     let hot_sinks = compute_hot_sinks(findings, 5);
     let owasp_buckets = owasp::bucket_findings(&summary.by_rule);
     let issue_categories = owasp::issue_categories(&summary.by_rule);
-    let scanner_quality =
-        compute_scanner_quality(idx, findings, latest_completed.map(|s| s.id.as_str()));
+    let scanner_quality = compute_scanner_quality(idx, findings, latest_completed);
     let language_health = compute_language_health(findings);
     let suppression_hygiene = Some(compute_suppression_hygiene(idx, findings));
     let backlog = Some(compute_backlog(idx, findings, &history));
@@ -259,6 +258,11 @@ impl From<&ScanJob> for ScanSummary {
             started_at: job.started_at.map(crate::utils::time::rfc3339),
             duration_secs: job.duration_secs,
             finding_count: job.findings.as_ref().map(|f| f.len() as i64),
+            files_scanned: job.files_scanned.unwrap_or(0),
+            files_with_cached_summaries: job.metrics.as_ref().map_or(0, |m| {
+                m.summaries_reused
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }),
         }
     }
 }
@@ -271,6 +275,8 @@ impl From<&ScanRecord> for ScanSummary {
             started_at: record.started_at.clone(),
             duration_secs: record.duration_secs,
             finding_count: record.finding_count,
+            files_scanned: record.files_scanned.unwrap_or(0).max(0) as u64,
+            files_with_cached_summaries: record.files_skipped.unwrap_or(0).max(0) as u64,
         }
     }
 }
@@ -446,7 +452,7 @@ fn collect_recent_scans(
 
     // DB fallback
     if let Some(idx) = idx
-        && let Ok(records) = idx.list_scans_for_root(scan_root, limit as i64)
+        && let Ok(records) = idx.list_scan_metadata_for_root(scan_root, limit as i64)
     {
         for r in records {
             if seen.insert(r.id.clone()) {
@@ -769,18 +775,11 @@ fn extract_callee_from_snippet(s: &str) -> String {
 fn compute_scanner_quality(
     idx: Option<&Indexer>,
     findings: &[Diag],
-    latest_scan_id: Option<&str>,
+    latest: Option<&ScanSummary>,
 ) -> Option<ScannerQuality> {
     let idx = idx?;
-
-    let mut files_scanned = 0u64;
-    let mut files_skipped = 0u64;
-    if let Some(scan_id) = latest_scan_id {
-        if let Ok(Some(rec)) = idx.get_scan(scan_id) {
-            files_scanned = rec.files_scanned.unwrap_or(0).max(0) as u64;
-            files_skipped = rec.files_skipped.unwrap_or(0).max(0) as u64;
-        }
-    }
+    let files_scanned = latest.map_or(0, |s| s.files_scanned);
+    let files_skipped = latest.map_or(0, |s| s.files_with_cached_summaries);
 
     let parse_success_rate = if files_scanned + files_skipped > 0 {
         files_scanned as f64 / (files_scanned + files_skipped) as f64
@@ -789,8 +788,8 @@ fn compute_scanner_quality(
     };
 
     // Engine metrics from scan_metrics table (if available via Indexer).
-    let (functions_analyzed, call_edges, unresolved_calls) = latest_scan_id
-        .and_then(|id| idx.get_scan_metrics(id).ok().flatten())
+    let (functions_analyzed, call_edges, unresolved_calls) = latest
+        .and_then(|s| idx.get_scan_metrics(&s.id).ok().flatten())
         .map(|m| (m.functions_analyzed, m.call_edges, m.unresolved_calls))
         .unwrap_or((0, 0, 0));
 

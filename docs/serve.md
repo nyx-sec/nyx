@@ -128,7 +128,7 @@ It carries decisions across machines so a teammate's local scan reflects yours. 
 
 ### Explorer
 
-A file tree with per-file finding counts, syntax-highlighted source, and a right rail with the file's symbols and findings. Useful for "what's wrong with this module" rather than "what's wrong with this finding".
+Explorer shows source from the working tree and symbols from the project's scan index. Folder counts, symbols, and findings refresh when a scan completes. Graph views load their function data on demand.
 
 <p align="center"><img src="assets/screenshots/docs/serve-explorer.png" alt="Nyx explorer: file tree with per-file finding counts, syntax-highlighted Python source with red sink marker on the os.system line, file-summary right rail with findings" width="900"/></p>
 
@@ -141,6 +141,10 @@ Past runs are persisted when `[runs].persist = true` (off by default to avoid di
 <p align="center"><img src="assets/screenshots/docs/serve-scans.png" alt="Nyx scans list: completed scan run with root, duration, finding count, languages, and started timestamp" width="900"/></p>
 
 Each run drills into a detail page with files scanned, findings count, duration, languages, and a per-pass timing breakdown.
+
+Full, CFG, and taint scans started from the UI build the index on first use and reuse it on later runs. In **Metrics**, “Files with reused summaries” counts files that skipped summary extraction. “Pass 2 analysis groups” shows how much analysis was reused or run again. Mutually dependent files can form one group. Older scans show the counters they recorded.
+
+The next UI scan refreshes the index after a CLI scan or an interrupted index update. Adding or removing JavaScript or TypeScript files can also trigger a refresh because it can change which file an import resolves to. AST-only scans rebuild their summaries each time.
 
 <p align="center"><img src="assets/screenshots/docs/serve-scan-detail.png" alt="Nyx scan detail: Summary tab with files scanned, findings, duration, languages; Details panel with Scan ID, Root, Engine version, started/finished timestamps; Timing breakdown bar showing Walk/Pass 1/Call Graph/Pass 2/Post" width="900"/></p>
 

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useExplorerTree } from '../api/queries/explorer';
+import { useQueries, useQuery } from '@tanstack/react-query';
+import { explorerTreeQuery } from '../api/queries/explorer';
 import type { TreeEntry } from '../api/types';
 
 export interface UseFileTreeReturn {
@@ -20,14 +21,19 @@ export function useFileTree(
   const [selectedPath, setSelectedPath] = useState<string | null>(
     initialPath ?? null,
   );
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
-  const [loadedChildren, setLoadedChildren] = useState<
-    Map<string, TreeEntry[]>
-  >(new Map());
-  const [expandQueue, setExpandQueue] = useState<string | null>(null);
-
-  const { data: rootEntries, isLoading } = useExplorerTree();
-  const { data: childEntries } = useExplorerTree(expandQueue || undefined);
+  // Retain visited folders for Hotspots, which includes files from collapsed
+  // branches. Each folder observes its tree query so updated badges reach it.
+  const [folders, setFolders] = useState(new Map<string, boolean>());
+  const paths = Array.from(folders.keys());
+  const { data: rootEntries, isLoading } = useQuery(explorerTreeQuery());
+  const childQueries = useQueries({ queries: paths.map(explorerTreeQuery) });
+  const expandedPaths = new Set<string>();
+  const loadedChildren = new Map<string, TreeEntry[]>();
+  paths.forEach((path, index) => {
+    if (folders.get(path)) expandedPaths.add(path);
+    const entries = childQueries[index].data;
+    if (entries) loadedChildren.set(path, entries);
+  });
 
   // Sync external path changes (e.g. back/forward navigation).
   useEffect(() => {
@@ -47,55 +53,19 @@ export function useFileTree(
       return;
     }
 
-    setExpandedPaths((prev) => {
-      const next = new Set(prev);
-      let changed = false;
+    setFolders((prev) => {
+      if (ancestors.every((path) => prev.get(path))) return prev;
+      const next = new Map(prev);
       for (const ancestor of ancestors) {
-        if (!next.has(ancestor)) {
-          next.add(ancestor);
-          changed = true;
-        }
+        next.set(ancestor, true);
       }
-      return changed ? next : prev;
+      return next;
     });
+  }, [initialPath]);
 
-    const nextToLoad = ancestors.find(
-      (ancestor) => !loadedChildren.has(ancestor),
-    );
-    if (nextToLoad && expandQueue !== nextToLoad) {
-      setExpandQueue(nextToLoad);
-    }
-  }, [expandQueue, initialPath, loadedChildren]);
-
-  // Store child entries when they arrive for an expanded directory.
-  useEffect(() => {
-    if (expandQueue && childEntries) {
-      setLoadedChildren((prev) => {
-        const next = new Map(prev);
-        next.set(expandQueue, childEntries);
-        return next;
-      });
-      setExpandQueue(null);
-    }
-  }, [expandQueue, childEntries]);
-
-  const handleToggleExpand = useCallback(
-    (path: string) => {
-      setExpandedPaths((prev) => {
-        const next = new Set(prev);
-        if (next.has(path)) {
-          next.delete(path);
-        } else {
-          next.add(path);
-          if (!loadedChildren.has(path)) {
-            setExpandQueue(path);
-          }
-        }
-        return next;
-      });
-    },
-    [loadedChildren],
-  );
+  const handleToggleExpand = useCallback((path: string) => {
+    setFolders((prev) => new Map(prev).set(path, !prev.get(path)));
+  }, []);
 
   const handleSelectFile = useCallback(
     (path: string) => {
