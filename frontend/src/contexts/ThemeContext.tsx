@@ -9,11 +9,7 @@ import {
 import { usePersistedState } from '../hooks/usePersistedState';
 
 export type ThemePreference =
-  | 'light'
-  | 'dark'
-  | 'system'
-  | 'hc-light'
-  | 'hc-dark';
+  'light' | 'dark' | 'system' | 'hc-light' | 'hc-dark';
 export type ResolvedTheme = 'light' | 'dark' | 'hc-light' | 'hc-dark';
 
 interface ThemeContextValue {
