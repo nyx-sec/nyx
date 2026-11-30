@@ -1,0 +1,109 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+// Exercise the published viewer and its sandbox using the exact deployment payload.
+async function main() {
+  const payload = fs.readFileSync(process.argv[2], 'utf8');
+  const local = process.argv[3];
+  const data = local ? JSON.parse(payload) : JSON.parse(payload).sample;
+  const expected = data['/findings'].findings;
+  assert.ok(expected.length >= 2);
+  assert.ok(data['/scans'].length >= 2);
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.route('https://preview.test/**', (route) =>
+      route.fulfill({
+        contentType: 'text/html',
+        path: path.join(__dirname, 'viewer.html'),
+      }),
+    );
+    await page.route('https://api.github.com/**', (route) =>
+      route.fulfill({
+        contentType: 'application/json',
+        body: payload,
+      }),
+    );
+    await page.goto(local || 'https://preview.test/?pr=1', {
+      waitUntil: 'domcontentloaded',
+    });
+    const app = local ? page : page.frameLocator('iframe');
+    await app.locator('aside a[href="/findings"]').click();
+    const flowFinding = expected
+      .map((f) => data['/findings/' + f.index])
+      .find(
+        (f) => new Set(f.evidence?.flow_steps?.map((s) => s.file)).size > 1,
+      );
+    assert.ok(flowFinding, 'The fixture must contain a cross-file finding');
+    await app
+      .locator('a.finding-title[href$="/findings/' + flowFinding.index + '"]')
+      .click();
+    const status = app.locator('.status-control');
+    await status.waitFor();
+    assert.equal(
+      await status.getAttribute('data-fingerprint'),
+      flowFinding.fingerprint,
+    );
+    const step = flowFinding.evidence.flow_steps.find(
+      (s) => s.file !== flowFinding.path,
+    );
+    const file = path.basename(step.file);
+    await app
+      .locator('button.flow-step')
+      .filter({ hasText: file + ':' + step.line + ':' })
+      .first()
+      .click();
+    await app.locator('.code-modal .code-line').first().waitFor();
+    assert.ok(
+      (await app.locator('.code-modal-title').innerText()).includes(
+        file + ':' + step.line + ':',
+      ),
+    );
+    await page.keyboard.press('Escape');
+    const note = 'Checked against the source.';
+    await app.locator('.status-note-toggle').click();
+    await app.locator('.status-note-input textarea').fill(note);
+    await app.getByRole('button', { name: 'Save note' }).click();
+    await app.getByText(note, { exact: false }).first().waitFor();
+    await app.locator('.status-trigger').click();
+    await app
+      .locator('.status-group')
+      .getByText('Investigating', { exact: true })
+      .click();
+    await app.locator('.status-trigger-investigating').waitFor();
+    assert.ok((await status.innerText()).includes(note));
+    await app.locator('aside a[href="/scans"]').click();
+    await app.locator('main tbody tr').last().click();
+    await app
+      .locator('.scan-detail-tabs')
+      .getByText('Findings', { exact: true })
+      .click();
+    const oldScan = data['/scans'].at(-1);
+    const olderRows = data['/scans/' + oldScan.id + '/findings'].findings;
+    const oldPosition = olderRows.findIndex(
+      (f) => !expected.some((current) => current.fingerprint === f.fingerprint),
+    );
+    assert.ok(
+      oldPosition >= 0,
+      'The fixture must contain a resolved historical finding',
+    );
+    const firstOldRow = olderRows[oldPosition];
+    await app.locator('main tbody tr').nth(oldPosition).click();
+    await status.waitFor();
+    assert.equal(
+      await status.getAttribute('data-fingerprint'),
+      firstOldRow.fingerprint,
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Nyx · Preview UI</title>
+<style>
+  html,body,iframe{height:100%;width:100%;margin:0;border:0}body{font:15px system-ui;color:#173d2b;background:#f9f8f4}
+  #status{position:absolute;inset:0;display:grid;place-items:center}iframe{display:block}
+</style>
+<div id="status" role="status">Opening preview…</div>
+<script type="module">
+  const status = document.querySelector("#status");
+  const pr = new URLSearchParams(location.search).get("pr");
+  try {
+    if (!/^[1-9]\d{0,8}$/.test(pr ?? "")) throw Error("Choose a preview from its pull request.");
+    const url = new URL("https://api.github.com/repos/nyx-sec/nyx/contents/site.json");
+    url.searchParams.set("ref", "ui-preview/pr-" + pr);
+    const response = await fetch(url, {headers: {Accept: "application/vnd.github.raw+json"}, credentials: "omit", cache: "no-store"});
+    if (!response.ok) throw Error("Preview unavailable. Check the status on the pull request.");
+    const {script, style, runtime, sample} = await response.json();
+    // PR code only runs in an opaque origin. No shared storage or access to the docs.
+    const frame = document.createElement("iframe");
+    frame.title = "Nyx sample project";
+    frame.sandbox = "allow-scripts";
+    frame.referrerPolicy = "no-referrer";
+    const js = (source) => "data:text/javascript;charset=utf-8," + encodeURIComponent(source).replace(/'/g,"%27");
+    const css = "data:text/css;charset=utf-8," + encodeURIComponent(style).replace(/'/g,"%27");
+    const setup = "window.nyxSample=" + JSON.stringify(sample) + ";\n" + runtime;
+    frame.srcdoc = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src data:; style-src data: 'unsafe-inline'; img-src data: blob:; worker-src blob:; font-src data:; base-uri 'none'; form-action 'none'"><link rel="stylesheet" href="${css}"><div id="root"></div><script src="${js(setup)}"><\/script><script type="module" src="${js(script)}"><\/script></html>`;
+    document.body.replaceChildren(frame);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+</script>
+</html>

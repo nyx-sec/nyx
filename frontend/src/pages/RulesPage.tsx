@@ -1,5 +1,5 @@
 import { useState, useMemo, useCallback, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useRules } from '../api/queries/rules';
 import { useToggleRule, useCloneRule } from '../api/mutations/rules';
 import { LoadingState } from '../components/ui/LoadingState';
@@ -202,14 +202,13 @@ function RulesTable({
 
 export function RulesPage() {
   usePageTitle('Rules');
+  const navigate = useNavigate();
   const params = useParams<{ id?: string }>();
   const { data: rules, isLoading, error } = useRules();
   const toggleRule = useToggleRule();
   const cloneRule = useCloneRule();
 
-  const [selectedId, setSelectedId] = useState<string | null>(
-    params.id || null,
-  );
+  const selectedId = params.id ?? null;
   const [langFilter, setLangFilter] = useState('');
   const [kindFilter, setKindFilter] = useState('');
   const [customOnly, setCustomOnly] = useState(false);
@@ -246,14 +245,14 @@ export function RulesPage() {
     [selectedId, rules],
   );
 
-  const handleSelect = useCallback((id: string) => {
-    setSelectedId(id);
-    history.replaceState(
-      null,
-      '',
-      id ? '/rules/' + encodeURIComponent(id) : '/rules',
-    );
-  }, []);
+  const handleSelect = useCallback(
+    (id: string) => {
+      navigate(id ? '/rules/' + encodeURIComponent(id) : '/rules', {
+        replace: true,
+      });
+    },
+    [navigate],
+  );
 
   const handleToggle = useCallback(
     (id: string) => {

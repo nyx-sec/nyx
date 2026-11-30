@@ -1,0 +1,129 @@
+name: UI preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - 'frontend/**'
+      - 'src/server/**'
+      - 'src/commands/serve.rs'
+      - 'tests/fixtures/cross_file_ts_ssrf/*.ts'
+      - 'tests/fixtures/realistic/path_traversal/path_traversal*.py'
+      - 'tests/fixtures/realistic/fs_promises/path_traversal_fs_promises_require.ts'
+      - '.github/ui-preview/**'
+      - '.github/workflows/ui-preview.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PREVIEW_VIEWER: https://nyx-sec.github.io/nyx-ui-previews/
+
+jobs:
+  status:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/ui-preview
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        with:
+          script: await require('./.github/ui-preview/comment.cjs')({github, context}, 'building')
+
+  build:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NODE_PATH: ${{ github.workspace }}/marketing/pipeline-demo/node_modules
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-key: ui-preview
+      - name: Build PR frontend and API
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+          cargo build --locked --no-default-features --features serve --bin nyx
+      - name: Install preview browser
+        run: |
+          npm ci --prefix marketing/pipeline-demo --ignore-scripts
+          marketing/pipeline-demo/node_modules/.bin/playwright install --with-deps chromium
+      - name: Record two sample scans and exercise the loopback UI
+        run: |
+          python3 .github/ui-preview/capture.py target/debug/nyx "$RUNNER_TEMP/sample.json" --browser-check
+          npm run build --prefix frontend -- --mode pr-preview
+          python3 .github/ui-preview/pack.py src/server/assets/dist "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/site.json"
+      - name: Open sample findings in Chromium
+        run: node .github/ui-preview/smoke.cjs "$RUNNER_TEMP/site.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ui-preview
+          path: ${{ runner.temp }}/site.json
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: [status, build]
+    if: always() && !cancelled() && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/ui-preview
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
+        with:
+          name: ui-preview
+          path: ${{ runner.temp }}/nyx-site
+      - name: Publish the preview payload
+        if: needs.build.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/ui-preview/publish.sh
+      - uses: actions/github-script@v9
+        if: always() && !cancelled()
+        env:
+          READY: ${{ needs.build.result == 'success' && job.status == 'success' }}
+        with:
+          script: |
+            await require('./.github/ui-preview/comment.cjs')({github, context}, process.env.READY === 'true' ? 'ready' : 'failed')
+
+  cleanup:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const pr = context.payload.pull_request.number;
+            if ((await github.rest.pulls.get({owner, repo, pull_number: pr})).data.state !== 'closed') return;
+            try { await github.rest.git.deleteRef({owner, repo, ref: 'heads/ui-preview/pr-' + pr}); }
+            catch (err) { if (err.status !== 422 && err.status !== 404) throw err; }

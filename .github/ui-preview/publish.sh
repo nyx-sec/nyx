@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+payload="$RUNNER_TEMP/nyx-site/site.json"
+[[ -f "$payload" && ! -L "$payload" ]]
+[[ $(wc -c < "$payload") -le 20000000 ]]
+current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.head.sha + " " + .state')
+if [[ "$current" != "$HEAD_SHA open" ]]; then exit 0; fi
+
+# Keep only a single inert JSON payload on the dedicated, replaceable ref.
+publish_dir=$(mktemp -d "$RUNNER_TEMP/nyx-publish.XXXXXXXX")
+cd "$publish_dir"
+cp -- "$payload" site.json
+git init -q
+git add -- site.json
+git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "Preview #$PR at $HEAD_SHA"
+gh auth setup-git
+remote="https://github.com/$GITHUB_REPOSITORY.git"
+ref="refs/heads/ui-preview/pr-$PR"
+previous=$(git ls-remote "$remote" "$ref" | cut -f1)
+git push --force-with-lease="$ref:$previous" "$remote" "HEAD:$ref"
