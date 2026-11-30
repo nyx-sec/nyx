@@ -76,11 +76,19 @@ async function main() {
       ),
     );
     await page.keyboard.press('Escape');
+    async function saveNote(text) {
+      await status.locator('.status-note-toggle').click();
+      await status.getByRole('textbox', { name: 'Triage note' }).fill(text);
+      await status.getByRole('button', { name: 'Save note' }).click();
+      if (text)
+        await status
+          .locator('.status-current-note')
+          .filter({ hasText: text })
+          .waitFor();
+      else await status.getByRole('button', { name: 'Add note' }).waitFor();
+    }
     const note = 'Checked against the source.';
-    await app.locator('.status-note-toggle').click();
-    await app.locator('.status-note-input textarea').fill(note);
-    await app.getByRole('button', { name: 'Save note' }).click();
-    await app.getByText(note, { exact: false }).first().waitFor();
+    await saveNote(note);
     await app.locator('.status-trigger').click();
     await app
       .locator('.status-group')
@@ -110,6 +118,9 @@ async function main() {
       await status.getAttribute('data-fingerprint'),
       firstOldRow.fingerprint,
     );
+    await saveNote('Reviewed the removed finding.');
+    await saveNote('');
+    assert.equal(await status.locator('.status-current-note').count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

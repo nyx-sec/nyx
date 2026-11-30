@@ -3,7 +3,8 @@
   const routes = window.nyxSample;
   const edits = new Map();
   const audit = [];
-  const root = routes['/targets'].find((target) => target.active).path;
+  const target = routes['/targets'].find((target) => target.active);
+  const root = target.path;
   const offline = (message, status) =>
     Response.json({ error: message }, { status });
   function reviewed(finding) {
@@ -81,12 +82,27 @@
     const method = (init.method || input?.method || 'GET').toUpperCase();
     if (method === 'POST' && path === '/triage') {
       const body = JSON.parse(init.body);
-      for (const fp of body.fingerprints) {
-        const previous = reviewed(
-          routes['/findings'].findings.find((f) => f.fingerprint === fp),
-        );
-        if (!previous) continue;
-        const note = body.note ?? previous.triage_note;
+      if (body.target_id != null && body.target_id !== target.id)
+        return offline('Target not found.', 404);
+      const scoped = body.scan_id != null;
+      const scanPath = scoped ? `/scans/${body.scan_id}/findings` : '/findings';
+      const rows = routes[scanPath]?.findings;
+      if (!rows) return offline('Scan not found.', 404);
+      if (!body.fingerprints?.length)
+        return offline('Fingerprints must not be empty.', 400);
+      const selected = body.fingerprints.map((fp) =>
+        rows.find((row) => row.fingerprint === fp),
+      );
+      if (selected.some((row) => !row))
+        return offline('A selected finding is absent from this scan.', 404);
+
+      for (const row of selected) {
+        const fp = row.fingerprint;
+        const detail = scoped
+          ? `/targets/${target.id}/scans/${body.scan_id}/findings/${row.index}`
+          : `/findings/${row.index}`;
+        const previous = reviewed(routes[detail] ?? row);
+        const note = body.note ?? previous.triage_note ?? '';
         edits.set(fp, { triage_state: body.state, triage_note: note });
         audit.unshift({
           id: -audit.length - 1,
@@ -98,7 +114,7 @@
           timestamp: new Date().toISOString(),
         });
       }
-      return Response.json({ updated: body.fingerprints.length });
+      return Response.json({ updated: selected.length, state: body.state });
     }
     if (method !== 'GET')
       return offline('This action requires a local Nyx server.', 405);
