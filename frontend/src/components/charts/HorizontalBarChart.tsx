@@ -1,13 +1,6 @@
-import { Link } from 'react-router-dom';
-
-export interface BarItem {
-  id?: string;
+interface BarItem {
   label: string;
   value: number;
-  valueLabel?: string;
-  title?: string;
-  color?: string;
-  to?: string;
 }
 
 export function HorizontalBarChart({ items }: { items: BarItem[] }) {
@@ -15,26 +8,17 @@ export function HorizontalBarChart({ items }: { items: BarItem[] }) {
   return (
     <ul className="overview-bar-chart">
       {items.map((item) => (
-        <li key={item.id ?? item.label}>
-          <span className="overview-bar-label">
-            {item.to ? (
-              <Link to={item.to} title={item.title}>
-                {item.label}
-              </Link>
-            ) : (
-              item.label
-            )}
-          </span>
+        <li key={item.label}>
+          <span className="overview-bar-label">{item.label}</span>
           <span className="overview-bar-track" aria-hidden="true">
             <span
               style={{
                 width: `${max ? (item.value / max) * 100 : 0}%`,
-                background: item.color,
               }}
             />
           </span>
           <span className="overview-bar-value">
-            {item.valueLabel ?? item.value.toLocaleString()}
+            {item.value.toLocaleString()}
           </span>
         </li>
       ))}

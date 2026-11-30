@@ -26,13 +26,20 @@ it('shows running factor scores, opens score details, and links queue rows and c
       ],
     },
     latest_scan_id: 'new',
+    latest_scan_duration_secs: 0.046,
     previous_scan_id: 'old',
     new_since_last: 2,
     fixed_since_last: 1,
     posture: { reintroduced_count: 1 },
     top_rules: [],
     top_directories: [],
-    recent_scans: [],
+    recent_scans: [
+      { id: 'new', status: 'completed', duration_secs: 0.046 },
+      { id: 'old', status: 'completed', duration_secs: 0.624 },
+    ],
+    language_health: [
+      { language: 'JavaScript', findings: 2, high: 1, medium: 0, low: 1 },
+    ],
     insights: [],
   };
   vi.stubGlobal('fetch', async (input: string) => {
@@ -79,6 +86,15 @@ it('shows running factor scores, opens score details, and links queue rows and c
     await screen.findByRole('link', { name: 'lint-rule' }),
   ).toHaveAttribute('href', '/targets/example/scans/new/findings/9');
   expect(screen.getByText('src/app.js:12')).toBeInTheDocument();
+  expect(
+    screen.getByRole('heading', { name: 'Findings by language' }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole('heading', { name: 'Scan duration' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('columnheader', { name: 'Duration' }),
+  ).not.toBeInTheDocument();
   expect(screen.getByRole('link', { name: '2 findings' })).toHaveAttribute(
     'href',
     '/findings',

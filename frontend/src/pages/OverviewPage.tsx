@@ -70,32 +70,7 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
   const categoryItems = (overview.issue_categories ?? [])
     .filter((bucket) => bucket.count > 0)
     .slice(0, 8)
-    .map((b) => ({ label: b.label, value: b.count, color: 'var(--accent)' }));
-  const durations = overview.recent_scans
-    .filter((scan) => scan.status === 'completed')
-    .flatMap((scan, index) => {
-      const seconds = scan.duration_secs;
-      if (seconds == null || !Number.isFinite(seconds) || seconds < 0)
-        return [];
-      const date = scan.started_at ? new Date(scan.started_at) : undefined;
-      return [
-        {
-          id: scan.id,
-          label:
-            ['Latest', 'Previous'][index] ??
-            date?.toLocaleDateString(undefined, {
-              month: 'short',
-              day: 'numeric',
-            }) ??
-            scan.id.slice(0, 8),
-          title: date?.toLocaleString(),
-          value: seconds,
-          valueLabel: formatDuration(seconds),
-          to: `/scans/${encodeURIComponent(scan.id)}`,
-        },
-      ];
-    })
-    .slice(0, 5);
+    .map((bucket) => ({ label: bucket.label, value: bucket.count }));
   const confidence = overview.confidence_distribution;
   const showConfidence =
     confidence &&
@@ -143,9 +118,6 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
                 scanned
               </span>
             )}
-            {overview.latest_scan_duration_secs != null && (
-              <span>{formatDuration(overview.latest_scan_duration_secs)}</span>
-            )}
           </div>
           {compareUrl && (
             <Link to={compareUrl} className="overview-comparison">
@@ -164,10 +136,10 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
         </div>
       )}
       <div className="overview-data-grid">
-        {durations.length > 1 && (
+        {languages.length > 0 && (
           <section className="card">
-            <h2 className="card-header">Scan duration</h2>
-            <HorizontalBarChart items={durations} />
+            <h2 className="card-header">Findings by language</h2>
+            <LanguageHealthTable rows={languages} />
           </section>
         )}
         {categoryItems.length > 0 && (
@@ -182,10 +154,10 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
             <OwaspChart buckets={owasp} />
           </section>
         )}
-        {languages.length > 0 && (
+        {topFiles.length > 0 && (
           <section className="card">
-            <h2 className="card-header">Findings by language</h2>
-            <LanguageHealthTable rows={languages} />
+            <h2 className="card-header">Top affected files</h2>
+            <WeightedTopFiles files={topFiles} scanRoot={health?.scan_root} />
           </section>
         )}
         {showConfidence && (
@@ -195,12 +167,6 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
           </section>
         )}
         {overview.total_findings > 0 && <OpenFindingsCard />}
-        {topFiles.length > 0 && (
-          <section className="card">
-            <h2 className="card-header">Top affected files</h2>
-            <WeightedTopFiles files={topFiles} scanRoot={health?.scan_root} />
-          </section>
-        )}
         {overview.top_rules.length > 0 && (
           <section className="card">
             <h2 className="card-header">Top rules</h2>
@@ -279,12 +245,6 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
       )}
     </div>
   );
-}
-
-function formatDuration(seconds: number) {
-  return seconds < 1
-    ? `${Math.round(seconds * 1000)} ms`
-    : `${seconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} s`;
 }
 
 function OpenFindingsCard() {
@@ -439,9 +399,8 @@ function RecentScansTable({
       <thead>
         <tr>
           <th>Status</th>
-          <th>Duration</th>
           <th>Findings</th>
-          <th>Time</th>
+          <th>Started</th>
           <th></th>
         </tr>
       </thead>
@@ -463,11 +422,6 @@ function RecentScansTable({
                 >
                   <span className={`status-dot ${scan.status}`} /> {scan.status}
                 </Link>
-              </td>
-              <td>
-                {scan.duration_secs != null
-                  ? formatDuration(scan.duration_secs)
-                  : '-'}
               </td>
               <td>{scan.finding_count ?? '-'}</td>
               <td>
