@@ -1043,6 +1043,7 @@ fn is_container_running(name: &str) -> bool {
 /// Container options:
 /// - `--rm`: auto-remove on stop (no manual cleanup required).
 /// - `--cap-drop=ALL`: drop all Linux capabilities.
+/// - `--pids-limit=256`: cap the total tasks across all execs in the container.
 /// - `--security-opt no-new-privileges:true`: block privilege escalation.
 /// - Network: derived from [`NetworkPolicy`] —
 ///   - [`NetworkPolicy::None`] ⇒ `--network none` (no egress).
@@ -1111,6 +1112,7 @@ fn build_container_run_args(
         "--name".into(),
         name.into(),
         "--cap-drop=ALL".into(),
+        "--pids-limit=256".into(),
         "--security-opt".into(),
         "no-new-privileges:true".into(),
         "--read-only".into(),
@@ -2209,7 +2211,7 @@ mod tests {
     }
 
     #[test]
-    fn docker_run_args_keep_root_read_only_and_tmp_unmounted() {
+    fn docker_run_args_limit_tasks_and_restrict_writes() {
         let args = build_container_run_args(
             "nyx-test",
             std::path::Path::new("/tmp/nyx-harness/abc123"),
@@ -2218,6 +2220,12 @@ mod tests {
             &[],
         );
 
+        let image_pos = args.iter().position(|arg| arg == "python:3-slim").unwrap();
+        assert!(
+            args[..image_pos]
+                .iter()
+                .any(|arg| arg == "--pids-limit=256")
+        );
         assert!(args.iter().any(|arg| arg == "--read-only"));
         assert!(
             args.windows(2)
