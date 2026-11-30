@@ -44,6 +44,7 @@ async function main() {
       assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts');
     }
     const app = local ? page : page.frameLocator('iframe');
+    await app.locator('aside img[alt="Nyx"]').evaluate((img) => img.decode());
     const banner = app.locator('.overview-health');
     const health = data['/overview'].health;
     assert.equal(
