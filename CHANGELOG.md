@@ -2,6 +2,10 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
+## [Unreleased]
+
+- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
+
 ## [0.9.0] - 2026-11-22
 
 The accuracy and speed release. Pass 2 now analyses files in parallel, so large repos scan in a fraction of the time: keycloak goes from 660 s to about 30 s, Ghost from 304 s to about 20 s and strapi from 140 s to about 15 s, and gogs and roundcube no longer time out. Indexed rescans re-analyse only what changed, so rescanning strapi after a one-file edit takes about 3 s.
