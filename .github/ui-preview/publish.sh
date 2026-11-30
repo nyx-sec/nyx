@@ -18,3 +18,7 @@ remote="https://github.com/$GITHUB_REPOSITORY.git"
 ref="refs/heads/ui-preview/pr-$PR"
 previous=$(git ls-remote "$remote" "$ref" | cut -f1)
 git push --force-with-lease="$ref:$previous" "$remote" "HEAD:$ref"
+# A published payload alone is not yet a clickable preview.
+curl --fail --silent --show-error --location --retry 3 --max-time 20 \
+  "${PREVIEW_VIEWER}?pr=${PR}" --output "$publish_dir/viewer-response.html"
+grep -Fq 'Nyx · Preview UI' "$publish_dir/viewer-response.html"
