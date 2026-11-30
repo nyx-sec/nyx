@@ -39,53 +39,49 @@ mod hardening_tests {
 
     // ── Probe build ───────────────────────────────────────────────────────────
 
-    /// Path to the freshly-built probe binary, shared across every test.
-    static PROBE_BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-    fn probe_path() -> Option<&'static Path> {
-        PROBE_BINARY.get_or_init(build_probe_once).as_deref()
+    struct ProbeBinary {
+        bytes: Vec<u8>,
+        is_static: bool,
     }
 
-    fn build_probe_once() -> Option<PathBuf> {
+    fn probe_binary() -> Option<&'static ProbeBinary> {
+        static PROBE_BINARY: OnceLock<Option<ProbeBinary>> = OnceLock::new();
+        PROBE_BINARY.get_or_init(build_probe_once).as_ref()
+    }
+
+    fn build_probe_once() -> Option<ProbeBinary> {
         let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/dynamic_fixtures/hardening/probe.c");
-        let out_dir = std::env::temp_dir().join("nyx-hardening-probe");
-        let _ = std::fs::create_dir_all(&out_dir);
-        let out_bin = out_dir.join("probe");
+        // nextest can run several copies of this test binary concurrently.
+        let out_dir = tempfile::tempdir().expect("create private probe build directory");
+        let out_bin = out_dir.path().join("probe");
+        let compile = |flags: &[&str]| {
+            Command::new(&cc)
+                .args(flags)
+                .args(["-O2", "-o"])
+                .arg(&out_bin)
+                .arg(&src)
+                .status()
+        };
 
-        // Try a static link first (works under glibc-dev with libc.a, or
-        // musl-cross).  Fall back to dynamic if that fails — the probe
-        // still functions before chroot but the chroot test will skip.
-        let static_status = Command::new(&cc)
-            .args(["-static", "-O2", "-o"])
-            .arg(&out_bin)
-            .arg(&src)
-            .status();
-        if matches!(&static_status, Ok(s) if s.success()) {
-            return Some(out_bin);
+        let static_status = compile(&["-static"]);
+        let is_static = matches!(&static_status, Ok(s) if s.success());
+        if !is_static {
+            let dyn_status = compile(&[]);
+            if !matches!(&dyn_status, Ok(s) if s.success()) {
+                eprintln!(
+                    "SKIP: could not build hardening probe with {cc:?} (static={static_status:?}, \
+                     dyn={dyn_status:?})"
+                );
+                return None;
+            }
         }
 
-        let dyn_status = Command::new(&cc)
-            .args(["-O2", "-o"])
-            .arg(&out_bin)
-            .arg(&src)
-            .status();
-        if matches!(&dyn_status, Ok(s) if s.success()) {
-            // Mark via env so the chroot test can branch.
-            unsafe { std::env::set_var("NYX_PROBE_DYNAMIC", "1") };
-            return Some(out_bin);
-        }
-
-        eprintln!(
-            "SKIP: could not build hardening probe with {cc:?} (static={static_status:?}, \
-             dyn={dyn_status:?})"
-        );
-        None
-    }
-
-    fn probe_is_static() -> bool {
-        std::env::var_os("NYX_PROBE_DYNAMIC").is_none()
+        Some(ProbeBinary {
+            bytes: std::fs::read(out_bin).expect("read compiled hardening probe"),
+            is_static,
+        })
     }
 
     // ── Sandbox helpers ───────────────────────────────────────────────────────
@@ -116,17 +112,18 @@ mod hardening_tests {
         }
     }
 
-    fn build_harness_with_probe(workdir: &Path, args: &[&str]) -> BuiltHarness {
+    fn build_harness_with_probe(
+        probe: &ProbeBinary,
+        workdir: &Path,
+        args: &[&str],
+    ) -> BuiltHarness {
         // Stage the probe inside the workdir so `chroot(workdir)` doesn't
         // leave the binary unreachable mid-exec.
-        let probe_src = probe_path().expect("probe must be built").to_path_buf();
         let probe_dst = workdir.join("probe");
-        std::fs::copy(&probe_src, &probe_dst).expect("copy probe into workdir");
-        // Ensure it's executable (cc preserves +x but be explicit).
+        std::fs::write(&probe_dst, &probe.bytes).expect("stage compiled hardening probe");
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&probe_dst).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&probe_dst, perms).unwrap();
+        std::fs::set_permissions(&probe_dst, std::fs::Permissions::from_mode(0o755))
+            .expect("make staged probe executable");
 
         let mut command: Vec<String> = vec![probe_dst.to_string_lossy().into_owned()];
         for a in args {
@@ -186,7 +183,7 @@ mod hardening_tests {
     /// (exit-zero) baseline.  All other tests presume this passes.
     #[test]
     fn probe_runs_under_strict_profile() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let opts = strict_opts();
         // The probe streams its stdout unbuffered (see probe.c `setvbuf`), so a
         // clean run always lands the sentinel.  On a locked-down CI host the
@@ -202,7 +199,7 @@ mod hardening_tests {
         let mut sandbox_engaged = false;
         for attempt in 0..4 {
             let tmp = workdir();
-            let harness = build_harness_with_probe(tmp.path(), &[]);
+            let harness = build_harness_with_probe(probe, tmp.path(), &[]);
             let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
             let stdout = stdout_string(&result);
             eprintln!("probe stdout under strict (attempt {attempt}):\n{stdout}");
@@ -236,9 +233,9 @@ mod hardening_tests {
 
     #[test]
     fn no_new_privs_set_under_strict() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -276,9 +273,9 @@ mod hardening_tests {
 
     #[test]
     fn rlimit_cpu_capped_under_strict() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -314,9 +311,9 @@ mod hardening_tests {
 
     #[test]
     fn rlimit_nofile_capped_under_strict() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -347,9 +344,9 @@ mod hardening_tests {
 
     #[test]
     fn rlimit_as_capped_under_strict() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -386,9 +383,9 @@ mod hardening_tests {
     /// outcome decays to `Partial` instead of failing the run.
     #[test]
     fn unshare_namespaces_when_kernel_allows() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -400,14 +397,33 @@ mod hardening_tests {
 
         match outcome.unshare {
             PrimitiveStatus::Applied => {
-                let probe_user_ns_line = stdout
+                let child = stdout
                     .lines()
-                    .find(|l| l.starts_with("ns_user:"))
-                    .expect("ns_user: line in stdout");
+                    .find_map(|line| line.strip_prefix("ns_user:"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "probe did not report its user namespace: exit={:?}, timed_out={}, \
+                             hardening={outcome:?}\nstdout:\n{stdout}\nstderr:\n{}",
+                            result.exit_code,
+                            result.timed_out,
+                            String::from_utf8_lossy(&result.stderr)
+                        )
+                    });
+                if child == "err" && matches!(outcome.chroot, PrimitiveStatus::Applied) {
+                    eprintln!("SKIP: chrooted probe could not read /proc/self/ns/user");
+                    return;
+                }
+                assert!(
+                    child
+                        .strip_prefix("user:[")
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(|s| s.parse::<u64>().is_ok()),
+                    "probe returned an invalid user namespace: {child:?}"
+                );
                 if let Ok(parent) = parent_user_ns {
-                    assert!(
-                        !probe_user_ns_line.contains(parent.as_str()),
-                        "child user ns identical to parent — unshare reported Applied but ns inode unchanged"
+                    assert_ne!(
+                        child, parent,
+                        "unshare reported Applied but user namespace was unchanged"
                     );
                 }
             }
@@ -431,15 +447,15 @@ mod hardening_tests {
     /// `chroot:blocked`.
     #[test]
     fn chroot_blocks_etc_passwd() {
-        let Some(_) = probe_path() else { return };
-        if !probe_is_static() {
+        let Some(probe) = probe_binary() else { return };
+        if !probe.is_static {
             eprintln!(
                 "SKIP: probe is dynamically linked — chroot would block its loader before main()"
             );
             return;
         }
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -471,13 +487,13 @@ mod hardening_tests {
     /// prints `chroot blocked` for the test to assert on.
     #[test]
     fn path_traversal_returns_not_confirmed_when_chroot_holds() {
-        let Some(_) = probe_path() else { return };
-        if !probe_is_static() {
+        let Some(probe) = probe_binary() else { return };
+        if !probe.is_static {
             eprintln!("SKIP: probe is dynamically linked — chroot test requires static link");
             return;
         }
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &["traverse"]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &["traverse"]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -516,9 +532,9 @@ mod hardening_tests {
     /// (filter mode) when the prctl call succeeds.
     #[test]
     fn seccomp_filter_installed_under_strict() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = strict_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
@@ -597,9 +613,9 @@ mod hardening_tests {
     /// (no chroot) and the seccomp counter stays at 0.
     #[test]
     fn standard_profile_skips_chroot_and_seccomp() {
-        let Some(_) = probe_path() else { return };
+        let Some(probe) = probe_binary() else { return };
         let tmp = workdir();
-        let harness = build_harness_with_probe(tmp.path(), &[]);
+        let harness = build_harness_with_probe(probe, tmp.path(), &[]);
         let opts = standard_opts();
         let result = sandbox::run(&harness, b"", &opts).expect("sandbox::run");
         let stdout = stdout_string(&result);
