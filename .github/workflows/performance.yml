@@ -36,7 +36,7 @@ jobs:
       pull-requests: read
       actions: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           # Dispatch may be launched on a topic ref. Only load the coordinator from master.
           ref: ${{ github.event.repository.default_branch }}
@@ -65,7 +65,7 @@ jobs:
       base: ${{ steps.revisions.outputs.base }}
       head: ${{ steps.revisions.outputs.head }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -120,7 +120,7 @@ jobs:
       ROLE: ${{ matrix.role }}
     steps:
       - &checkout-sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -172,7 +172,7 @@ jobs:
 
       - name: Check out Express workload
         if: matrix.worker == 'scans'
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: expressjs/express
           ref: 6340c1eaaedc0ddcae8be8df2cdb1d2e961cbf2f
@@ -202,7 +202,7 @@ jobs:
       BASE: ${{ needs.revisions.outputs.base }}
       HEAD: ${{ needs.revisions.outputs.head }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           sparse-checkout: .github/scripts
