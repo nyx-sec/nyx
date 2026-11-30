@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
+import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -36,23 +37,20 @@ function CompareRow({
   rowCls: string;
   showChanges: boolean;
 }) {
-  const navigate = useNavigate();
   // Both ComparedFinding and ChangedFinding extend FindingView directly
   const severity = f.severity || '';
   const ruleId = f.rule_id || '';
   const path = f.path || '';
   const line = f.line || '-';
   const confidence = f.confidence;
-  const index = f.index;
 
   const changes =
     showChanges && 'changes' in f ? (f as ChangedFinding).changes : [];
 
   return (
-    <div
+    <Link
       className={`compare-finding-row ${rowCls}`}
-      onClick={() => index != null && navigate(`/findings/${index}`)}
-      style={{ cursor: 'pointer' }}
+      to={findingPath(f.index, f)}
     >
       <span className={`badge badge-${severity.toLowerCase()}`}>
         {severity}
@@ -79,7 +77,7 @@ function CompareRow({
             {c.new_value}
           </span>
         ))}
-    </div>
+    </Link>
   );
 }
 
@@ -132,7 +130,7 @@ function CompareByStatus({ data }: { data: CompareResponse }) {
     },
     {
       key: 'fixed',
-      label: 'Fixed Findings',
+      label: 'No longer reported',
       badge: 'compare-badge--fixed',
       rowCls: 'compare-finding-row--fixed',
       items: data.fixed_findings,
@@ -350,8 +348,9 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
             }
           >
             {items.map((e, i) => (
-              <div
+              <Link
                 key={i}
+                to={findingPath(e.index, e)}
                 className={`compare-finding-row ${TRANSITION_ROW_CLS[t]}`}
                 style={{
                   fontFamily: 'var(--font-mono)',
@@ -373,7 +372,7 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
                     <span>{e.current_status}</span>
                   </>
                 )}
-              </div>
+              </Link>
             ))}
           </CollapsibleSection>
         );
@@ -455,7 +454,7 @@ export function ScanComparePage() {
           <div className="compare-card-value">{data.summary.new_count}</div>
         </div>
         <div className="compare-card compare-card--fixed">
-          <div className="compare-card-label">Fixed</div>
+          <div className="compare-card-label">No longer reported</div>
           <div className="compare-card-value">{data.summary.fixed_count}</div>
         </div>
         <div className="compare-card compare-card--changed">

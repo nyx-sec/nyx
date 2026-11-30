@@ -2,6 +2,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiPost, apiDelete } from '../client';
 
 export interface BulkTriageBody {
+  target_id?: string;
+  scan_id?: string;
   fingerprints: string[];
   state: string;
   note?: string;
@@ -13,6 +15,7 @@ export interface UpdateFindingTriageBody {
 }
 
 export interface AddSuppressionBody {
+  target_id?: string;
   by: string;
   value: string;
   note?: string;
@@ -22,11 +25,12 @@ export function useBulkTriage() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: BulkTriageBody) => apiPost<void>('/triage', body),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['findings'] });
-      qc.invalidateQueries({ queryKey: ['triage'] });
-      qc.invalidateQueries({ queryKey: ['overview'] });
-    },
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['findings'] }),
+        qc.invalidateQueries({ queryKey: ['triage'] }),
+        qc.invalidateQueries({ queryKey: ['overview'] }),
+      ]),
   });
 }
 

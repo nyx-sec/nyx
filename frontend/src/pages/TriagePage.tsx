@@ -5,8 +5,8 @@ import {
   useEffect,
   type ReactNode,
 } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useFindings } from '../api/queries/findings';
+import { Link } from 'react-router-dom';
+import { findingPath, useFindings } from '../api/queries/findings';
 import {
   useTriageAudit,
   useSuppressions,
@@ -264,7 +264,7 @@ interface FindingRowProps {
   expanded: boolean;
   onToggleSelect: () => void;
   onToggleExpand: () => void;
-  onTriage: (fingerprint: string, state: string) => void;
+  onTriage: (finding: FindingView, state: string) => void;
 }
 
 function FindingRow({
@@ -275,7 +275,6 @@ function FindingRow({
   onToggleExpand,
   onTriage,
 }: FindingRowProps) {
-  const navigate = useNavigate();
   const ts = f.triage_state || 'open';
   const sev = (f.severity || 'low').toLowerCase();
   const conf = f.confidence?.toLowerCase();
@@ -286,10 +285,6 @@ function FindingRow({
     const tgt = e.target as HTMLElement;
     if (tgt.closest('button, input, a, [role="menu"]')) return;
     onToggleExpand();
-  };
-
-  const handleInvestigate = () => {
-    navigate(`/findings/${f.index}`);
   };
 
   return (
@@ -333,13 +328,12 @@ function FindingRow({
           </div>
         </div>
         <div className="finding-row-actions">
-          <button
-            type="button"
+          <Link
+            to={findingPath(f.index, f)}
             className="btn btn-sm btn-primary finding-row-investigate"
-            onClick={handleInvestigate}
           >
             Investigate
-          </button>
+          </Link>
           <Dropdown
             align="right"
             trigger={() => (
@@ -357,7 +351,7 @@ function FindingRow({
                 {!terminal && (
                   <DropdownItem
                     onClick={() => {
-                      onTriage(f.fingerprint, 'investigating');
+                      onTriage(f, 'investigating');
                       close();
                     }}
                   >
@@ -367,7 +361,7 @@ function FindingRow({
                 <DropdownItem
                   tone="warning"
                   onClick={() => {
-                    onTriage(f.fingerprint, 'false_positive');
+                    onTriage(f, 'false_positive');
                     close();
                   }}
                 >
@@ -376,7 +370,7 @@ function FindingRow({
                 <DropdownItem
                   tone="warning"
                   onClick={() => {
-                    onTriage(f.fingerprint, 'suppressed');
+                    onTriage(f, 'suppressed');
                     close();
                   }}
                 >
@@ -385,7 +379,7 @@ function FindingRow({
                 <DropdownItem
                   tone="warning"
                   onClick={() => {
-                    onTriage(f.fingerprint, 'accepted_risk');
+                    onTriage(f, 'accepted_risk');
                     close();
                   }}
                 >
@@ -394,7 +388,7 @@ function FindingRow({
                 {ts === 'investigating' && (
                   <DropdownItem
                     onClick={() => {
-                      onTriage(f.fingerprint, 'fixed');
+                      onTriage(f, 'fixed');
                       close();
                     }}
                   >
@@ -404,7 +398,7 @@ function FindingRow({
                 {terminal && (
                   <DropdownItem
                     onClick={() => {
-                      onTriage(f.fingerprint, 'open');
+                      onTriage(f, 'open');
                       close();
                     }}
                   >
@@ -465,7 +459,7 @@ function FindingRowDetails({ finding: f }: { finding: FindingView }) {
         <div className="finding-row-details-item">
           <div className="finding-row-details-label">Details</div>
           <div className="finding-row-details-actions">
-            <Link to={`/findings/${f.index}`} className="btn btn-sm">
+            <Link to={findingPath(f.index, f)} className="btn btn-sm">
               Open full investigation
             </Link>
           </div>
@@ -597,10 +591,10 @@ function buildGroups(findings: FindingView[], mode: GroupMode): Group[] {
 interface FindingsListProps {
   findings: FindingView[];
   groupMode: GroupMode;
-  selected: Set<number>;
-  onToggleSelect: (index: number) => void;
-  onToggleSelectMany: (indices: number[], select: boolean) => void;
-  onTriage: (fingerprint: string, state: string) => void;
+  selected: Set<string>;
+  onToggleSelect: (id: string) => void;
+  onToggleSelectMany: (ids: string[], select: boolean) => void;
+  onTriage: (finding: FindingView, state: string) => void;
 }
 
 function FindingsList({
@@ -642,9 +636,9 @@ function FindingsList({
   for (const g of groups) {
     if (shown >= showCount) break;
     const collapsed = collapsedGroups.has(g.key);
-    const indices = g.findings.map((f) => f.index);
-    const allSel = indices.length > 0 && indices.every((i) => selected.has(i));
-    const someSel = indices.some((i) => selected.has(i));
+    const ids = g.findings.map((f) => findingPath(f.index, f));
+    const allSel = ids.length > 0 && ids.every((id) => selected.has(id));
+    const someSel = ids.some((id) => selected.has(id));
 
     rendered.push(
       <div key={`g-${g.key}`} className="finding-group">
@@ -664,7 +658,7 @@ function FindingsList({
             }}
             allSelected={allSel}
             someSelected={someSel}
-            onToggleAll={() => onToggleSelectMany(indices, !allSel)}
+            onToggleAll={() => onToggleSelectMany(ids, !allSel)}
           />
         )}
         {!collapsed && (
@@ -672,14 +666,14 @@ function FindingsList({
             {g.findings.map((f) => {
               if (shown >= showCount) return null;
               shown += 1;
-              const key = `${f.fingerprint}-${f.index}`;
+              const key = findingPath(f.index, f);
               return (
                 <FindingRow
                   key={key}
                   finding={f}
-                  selected={selected.has(f.index)}
+                  selected={selected.has(key)}
                   expanded={expanded.has(key)}
-                  onToggleSelect={() => onToggleSelect(f.index)}
+                  onToggleSelect={() => onToggleSelect(key)}
                   onToggleExpand={() => {
                     setExpanded((prev) => {
                       const next = new Set(prev);
@@ -924,7 +918,7 @@ export function TriagePage() {
   const [selectedRules, setSelectedRules] = useState<Set<string>>(new Set());
   const [groupMode, setGroupMode] = useState<GroupMode>('none');
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
 
   const {
     data: findingsPage,
@@ -1011,34 +1005,41 @@ export function TriagePage() {
     });
   }, [findings, triageFilter, selectedRules, search]);
 
-  // Clear selection when filter changes meaningfully
+  // Row indices belong to a single scan.
+  const targetId = findings[0]?.target_id;
+  const scanId = findings[0]?.scan_id;
   useEffect(() => {
     setSelected(new Set());
-  }, [triageFilter, selectedRules, search, groupMode]);
+  }, [triageFilter, selectedRules, search, groupMode, targetId, scanId]);
 
   const handleTriage = useCallback(
-    (fingerprint: string, state: string) => {
-      bulkTriage.mutate({ fingerprints: [fingerprint], state, note: '' });
+    (finding: FindingView, state: string) => {
+      bulkTriage.mutate({
+        fingerprints: [finding.fingerprint],
+        target_id: finding.target_id,
+        scan_id: finding.scan_id,
+        state,
+      });
     },
     [bulkTriage],
   );
 
-  const handleToggleSelect = useCallback((index: number) => {
+  const handleToggleSelect = useCallback((id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   }, []);
 
   const handleToggleSelectMany = useCallback(
-    (indices: number[], select: boolean) => {
+    (ids: string[], select: boolean) => {
       setSelected((prev) => {
         const next = new Set(prev);
-        for (const i of indices) {
-          if (select) next.add(i);
-          else next.delete(i);
+        for (const id of ids) {
+          if (select) next.add(id);
+          else next.delete(id);
         }
         return next;
       });
@@ -1049,12 +1050,17 @@ export function TriagePage() {
   const handleBulkAction = useCallback(
     (state: string) => {
       if (selected.size === 0) return;
-      const fingerprints = filtered
-        .filter((f) => selected.has(f.index))
-        .map((f) => f.fingerprint);
-      if (fingerprints.length === 0) return;
+      const selectedFindings = filtered.filter((f) =>
+        selected.has(findingPath(f.index, f)),
+      );
+      if (selectedFindings.length === 0) return;
       bulkTriage.mutate(
-        { fingerprints, state, note: '' },
+        {
+          fingerprints: selectedFindings.map((f) => f.fingerprint),
+          target_id: selectedFindings[0].target_id,
+          scan_id: selectedFindings[0].scan_id,
+          state,
+        },
         { onSuccess: () => setSelected(new Set()) },
       );
     },
@@ -1276,6 +1282,8 @@ export function TriagePage() {
             onToggle={handleToggleRule}
             onClear={handleClearRules}
           />
+
+          {bulkTriage.isError && <p role="alert">{bulkTriage.error.message}</p>}
 
           <TriageBulkBar
             selectedCount={selected.size}

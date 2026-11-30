@@ -1,6 +1,6 @@
-import { useState, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { useFinding } from '../api/queries/findings';
+import { Fragment, useState } from 'react';
+import { Link, Navigate, useParams } from 'react-router-dom';
+import { findingPath, useFinding } from '../api/queries/findings';
 import { useBulkTriage } from '../api/mutations/triage';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { truncPath } from '../utils/truncPath';
@@ -10,13 +10,15 @@ import { findingToMarkdown } from '../utils/findingMarkdown';
 import { CopyMarkdownButton } from '../components/CopyMarkdownButton';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
+import { FlowTimeline } from '../components/data-display/FlowTimeline';
+import { sourcePath, type SourceLocation } from '../utils/sourceLocation';
 import { CodeViewerModal } from '../modals/CodeViewerModal';
 import type {
   FindingView,
   Evidence,
-  FlowStep,
   SpanEvidence,
   RelatedFindingView,
+  FindingScope,
   VerifyResult,
 } from '../api/types';
 
@@ -415,125 +417,24 @@ function buildContextNote(
   return parts.length ? parts.join(' ') : null;
 }
 
-// ── Taint Flow Timeline ─────────────────────────────────────────────────────
-
-const FLOW_KIND_COLORS: Record<string, string> = {
-  source: 'var(--success)',
-  assignment: 'var(--accent)',
-  call: 'var(--sev-medium)',
-  phi: 'var(--text-tertiary)',
-  sink: 'var(--sev-high)',
-};
-
-const FLOW_KIND_LABELS: Record<string, string> = {
-  source: 'Source',
-  assignment: 'Assign',
-  call: 'Call',
-  phi: 'Phi',
-  sink: 'Sink',
-};
-
-const FLOW_COLLAPSE_THRESHOLD = 5;
-
-function FlowTimeline({ steps }: { steps: FlowStep[] }) {
-  const [expanded, setExpanded] = useState(
-    steps.length <= FLOW_COLLAPSE_THRESHOLD,
-  );
-
-  if (steps.length === 0) return null;
-
-  const isLong = steps.length > FLOW_COLLAPSE_THRESHOLD;
-  const visibleSteps: FlowStep[] = (() => {
-    if (!isLong || expanded) return steps;
-    const firstIdx = steps.findIndex((s) => s.kind === 'source');
-    const lastSinkIdx = [...steps]
-      .map((s, i) => ({ s, i }))
-      .reverse()
-      .find(({ s }) => s.kind === 'sink')?.i;
-    const picked = new Set<number>();
-    if (firstIdx >= 0) picked.add(firstIdx);
-    if (lastSinkIdx != null) picked.add(lastSinkIdx);
-    picked.add(0);
-    picked.add(steps.length - 1);
-    return [...picked].sort((a, b) => a - b).map((i) => steps[i]);
-  })();
-
-  return (
-    <div className="flow-timeline">
-      {visibleSteps.map((s, i) => {
-        const color = FLOW_KIND_COLORS[s.kind] || 'var(--text-secondary)';
-        const label = FLOW_KIND_LABELS[s.kind] || s.kind;
-        const isLast = i === visibleSteps.length - 1;
-        const isEndpoint = s.kind === 'source' || s.kind === 'sink';
-
-        return (
-          <div
-            key={`${s.step}-${i}`}
-            className={[
-              'flow-step',
-              s.is_cross_file ? 'flow-step-cross-file' : '',
-              isEndpoint ? `flow-step-endpoint flow-step-${s.kind}` : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <div className="flow-step-connector">
-              <div className="flow-step-dot" style={{ background: color }} />
-              {!isLast && <div className="flow-step-line" />}
-            </div>
-            <div className="flow-step-card">
-              <div className="flow-step-header">
-                <span className="flow-step-badge" style={{ color }}>
-                  {label}
-                </span>
-                <span className="flow-step-num">#{s.step}</span>
-                {s.variable && (
-                  <span className="flow-step-var">{s.variable}</span>
-                )}
-                {s.callee && (
-                  <span className="flow-step-callee">{s.callee}</span>
-                )}
-              </div>
-              <div className="flow-step-loc">
-                {s.file}:{s.line}:{s.col}
-                {s.function ? ` in ${s.function}` : ''}
-              </div>
-              {s.snippet && (
-                <div className="flow-step-snippet">{s.snippet}</div>
-              )}
-            </div>
-          </div>
-        );
-      })}
-      {isLong && (
-        <button
-          type="button"
-          className="flow-expand-toggle"
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded
-            ? `Collapse (${steps.length} steps)`
-            : `Show all ${steps.length} steps`}
-        </button>
-      )}
-    </div>
-  );
-}
-
 // ── Related Findings ────────────────────────────────────────────────────────
 
-function RelatedFindings({ findings }: { findings: RelatedFindingView[] }) {
-  const navigate = useNavigate();
-
+function RelatedFindings({
+  findings,
+  scope,
+}: {
+  findings: RelatedFindingView[];
+  scope: FindingScope;
+}) {
   if (findings.length === 0) return null;
 
   return (
     <>
       {findings.map((r) => (
-        <div
+        <Link
           key={r.index}
           className="related-row"
-          onClick={() => navigate(`/findings/${r.index}`)}
+          to={findingPath(r.index, scope)}
         >
           <span className={`badge badge-${r.severity.toLowerCase()}`}>
             {r.severity.charAt(0)}
@@ -545,7 +446,7 @@ function RelatedFindings({ findings }: { findings: RelatedFindingView[] }) {
           >
             {truncPath(r.path, 30)}:{r.line}
           </span>
-        </div>
+        </Link>
       ))}
     </>
   );
@@ -806,28 +707,20 @@ export function DynamicVerdictSection({ verdict }: { verdict: VerifyResult }) {
 
 // ── Status Control ──────────────────────────────────────────────────────────
 
-function StatusControl({
-  finding,
-  onTriage,
-  isPending,
-}: {
-  finding: FindingView;
-  onTriage: (state: string, note: string) => void;
-  isPending: boolean;
-}) {
-  const [noteDraft, setNoteDraft] = useState('');
-  const [noteOpen, setNoteOpen] = useState(false);
-
+function StatusControl({ finding }: { finding: FindingView }) {
+  const triage = useBulkTriage();
+  const [noteDraft, setNoteDraft] = useState<string | null>(null);
   const currentState = finding.triage_state || 'open';
+  const identity = {
+    target_id: finding.target_id,
+    scan_id: finding.scan_id,
+    fingerprints: [finding.fingerprint],
+  };
 
   const chooseStatus = (state: string, close: () => void) => {
-    if (state === currentState) {
-      close();
-      return;
+    if (state !== currentState && !triage.isPending) {
+      triage.mutate({ ...identity, state });
     }
-    onTriage(state, noteDraft.trim());
-    setNoteDraft('');
-    setNoteOpen(false);
     close();
   };
 
@@ -840,7 +733,7 @@ function StatusControl({
             <button
               type="button"
               className={`status-trigger status-trigger-${currentState}`}
-              disabled={isPending}
+              disabled={triage.isPending}
             >
               <span className={`status-dot status-dot-${currentState}`} />
               <span className="status-value">
@@ -869,37 +762,45 @@ function StatusControl({
             </>
           )}
         </Dropdown>
-        {!noteOpen && (
+        {noteDraft === null && (
           <button
             type="button"
             className="status-note-toggle"
-            onClick={() => setNoteOpen(true)}
+            onClick={() => setNoteDraft(finding.triage_note ?? '')}
           >
             {finding.triage_note ? 'Edit note' : 'Add note'}
           </button>
         )}
       </div>
-      {finding.triage_note && !noteOpen && (
+      {finding.triage_note && noteDraft === null && (
         <div className="status-current-note">
           <strong>Note:</strong> {finding.triage_note}
         </div>
       )}
-      {noteOpen && (
+      {noteDraft !== null && (
         <div className="status-note-input">
           <textarea
+            aria-label="Triage note"
             placeholder="Context for the next person reading this…"
             rows={2}
-            value={noteDraft || finding.triage_note || ''}
+            disabled={triage.isPending}
+            value={noteDraft}
             onChange={(e) => setNoteDraft(e.target.value)}
             autoFocus
           />
           <div className="status-note-actions">
             <button
               className="btn btn-sm btn-primary"
-              disabled={isPending}
+              disabled={triage.isPending}
               onClick={() => {
-                onTriage(currentState, noteDraft.trim());
-                setNoteOpen(false);
+                if (noteDraft === (finding.triage_note ?? '')) {
+                  setNoteDraft(null);
+                  return;
+                }
+                triage.mutate(
+                  { ...identity, state: currentState, note: noteDraft.trim() },
+                  { onSuccess: () => setNoteDraft(null) },
+                );
               }}
             >
               Save note
@@ -907,16 +808,15 @@ function StatusControl({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => {
-                setNoteOpen(false);
-                setNoteDraft('');
-              }}
+              disabled={triage.isPending}
+              onClick={() => setNoteDraft(null)}
             >
               Cancel
             </button>
           </div>
         </div>
       )}
+      {triage.isError && <p role="alert">{triage.error.message}</p>}
     </div>
   );
 }
@@ -924,31 +824,24 @@ function StatusControl({
 // ── Main Component ──────────────────────────────────────────────────────────
 
 export function FindingDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id, targetId, scanId } = useParams();
 
-  const { data: finding, isLoading, isError, error } = useFinding(id ?? '');
+  const {
+    data: finding,
+    isFetching,
+    isLoading,
+    isError,
+    error,
+  } = useFinding(id ?? '', { target_id: targetId, scan_id: scanId });
   usePageTitle(
     finding
       ? `${finding.rule_id} · ${finding.path}:${finding.line}`
       : 'Finding',
   );
 
-  const bulkTriage = useBulkTriage();
-  const [codeModalOpen, setCodeModalOpen] = useState(false);
+  const [codeLocation, setCodeLocation] = useState<SourceLocation | null>(null);
 
-  const handleTriage = useCallback(
-    (state: string, note: string) => {
-      if (!finding) return;
-      bulkTriage.mutate({
-        fingerprints: [finding.fingerprint],
-        state,
-        note,
-      });
-    },
-    [finding, bulkTriage],
-  );
-
-  if (isLoading) {
+  if (isLoading || (!targetId && isFetching)) {
     return <div className="loading">Loading finding...</div>;
   }
 
@@ -960,6 +853,10 @@ export function FindingDetailPage() {
         <p>{msg}</p>
       </div>
     );
+  }
+
+  if (!targetId && finding.target_id && finding.scan_id) {
+    return <Navigate to={findingPath(finding.index, finding)} replace />;
   }
 
   const f = finding;
@@ -982,13 +879,6 @@ export function FindingDetailPage() {
   const hasRelated = f.related_findings && f.related_findings.length > 0;
   const hasLabels = f.labels && f.labels.length > 0;
   const hasCode = !!f.code_context;
-  const sourcePath = evidence?.source
-    ? `${evidence.source.path}:${evidence.source.line}:${evidence.source.col}`
-    : null;
-  const sinkPath = evidence?.sink
-    ? `${evidence.sink.path}:${evidence.sink.line}:${evidence.sink.col}`
-    : null;
-
   const metaParts: string[] = [];
   if (f.category) metaParts.push(f.category);
   if (f.language) metaParts.push(f.language);
@@ -1021,16 +911,13 @@ export function FindingDetailPage() {
         />
       </div>
 
-      <a
-        href="#"
+      <button
+        type="button"
         className="file-location"
-        onClick={(e) => {
-          e.preventDefault();
-          setCodeModalOpen(true);
-        }}
+        onClick={() => setCodeLocation(f)}
       >
-        {f.path}:{f.line}:{f.col}
-      </a>
+        {sourcePath(f.path, f.scan_root)}:{f.line}:{f.col}
+      </button>
 
       <div className="finding-meta">
         {metaParts.map((p, i) => (
@@ -1041,26 +928,40 @@ export function FindingDetailPage() {
         ))}
       </div>
 
-      {(sourcePath || sinkPath) && (
+      {(evidence?.source || evidence?.sink) && (
         <div className="path-trace" aria-label="Source to sink path">
-          <div className="path-trace-card">
-            <span className="path-trace-label">Source</span>
-            <code className="path-trace-path">{sourcePath || 'Unknown'}</code>
-          </div>
-          <div className="path-trace-arrow" aria-hidden>
-            &rarr;
-          </div>
-          <div className="path-trace-card">
-            <span className="path-trace-label">Sink</span>
-            <code className="path-trace-path">{sinkPath || 'Unknown'}</code>
-          </div>
+          {(['source', 'sink'] as const).map((kind) => {
+            const span = evidence[kind];
+            const label = kind === 'source' ? 'Source' : 'Sink';
+            const location = span
+              ? `${sourcePath(span.path, f.scan_root)}:${span.line}:${span.col}`
+              : 'Unknown';
+            return (
+              <Fragment key={kind}>
+                {kind === 'sink' && (
+                  <div className="path-trace-arrow" aria-hidden>
+                    &rarr;
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="path-trace-card"
+                  disabled={!span?.path || !span.line}
+                  aria-label={`Open ${kind} at ${location}`}
+                  onClick={() => span && setCodeLocation(span)}
+                >
+                  <span className="path-trace-label">{label}</span>
+                  <code className="path-trace-path">{location}</code>
+                </button>
+              </Fragment>
+            );
+          })}
         </div>
       )}
 
       <StatusControl
+        key={JSON.stringify([f.target_id, f.scan_id, f.index, f.fingerprint])}
         finding={f}
-        onTriage={handleTriage}
-        isPending={bulkTriage.isPending}
       />
 
       {/* Why Nyx Reported This */}
@@ -1091,7 +992,11 @@ export function FindingDetailPage() {
       {/* Taint Flow */}
       {hasFlow && (
         <CollapsibleSection title="Taint Flow">
-          <FlowTimeline steps={evidence!.flow_steps} />
+          <FlowTimeline
+            steps={evidence!.flow_steps}
+            scanRoot={f.scan_root}
+            onOpenLocation={setCodeLocation}
+          />
         </CollapsibleSection>
       )}
 
@@ -1117,7 +1022,7 @@ export function FindingDetailPage() {
       {/* Related Findings */}
       {hasRelated && (
         <CollapsibleSection title="Related Findings">
-          <RelatedFindings findings={f.related_findings} />
+          <RelatedFindings findings={f.related_findings} scope={f} />
         </CollapsibleSection>
       )}
 
@@ -1130,7 +1035,7 @@ export function FindingDetailPage() {
 
       {/* Code Preview */}
       {hasCode && (
-        <CollapsibleSection title="Code Preview" defaultOpen={false}>
+        <CollapsibleSection title="Working Tree Preview" defaultOpen={false}>
           <CodePreview
             lines={f.code_context!.lines}
             startLine={f.code_context!.start_line}
@@ -1139,11 +1044,13 @@ export function FindingDetailPage() {
           />
         </CollapsibleSection>
       )}
-      <CodeViewerModal
-        open={codeModalOpen}
-        onClose={() => setCodeModalOpen(false)}
-        finding={f}
-      />
+      {codeLocation && (
+        <CodeViewerModal
+          location={codeLocation}
+          onClose={() => setCodeLocation(null)}
+          finding={f}
+        />
+      )}
     </div>
   );
 }

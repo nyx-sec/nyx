@@ -49,7 +49,7 @@ If you forward the port over SSH or expose it through a reverse proxy, the host-
 |---|---|
 | `/` | Overview |
 | `/findings` | Findings list |
-| `/findings/:id` | Finding detail |
+| `/targets/:targetId/scans/:scanId/findings/:id` | Finding in a specific project and scan |
 | `/triage` | Triage |
 | `/explorer` | Explorer |
 | `/scans` | Scans |
@@ -58,11 +58,11 @@ If you forward the port over SSH or expose it through a reverse proxy, the host-
 | `/rules/:id` | Rule detail |
 | `/config` | Config |
 
-The numeric `:id` for finding URLs is the position index in the current scan, not a stable fingerprint. Bookmarks across scans aren't reliable; rely on file path + line.
+Links from findings, scan history, and comparisons retain the project and scan. A bookmark opens the original evidence while that run is available. Older `/findings/:id` links resolve against the active project’s latest results. Selecting a source location opens the current working tree at the recorded file and line.
 
 ### Overview and Health Score
 
-The overview is the landing page after a scan. Severity counts, top affected files, OWASP coverage, and a 0 to 100 Health Score with a letter grade.
+Overview opens with the review queue. Select a severity to see its open findings. Top affected files, recent runs, and changes since the previous scan sit below the queue. Expand **Scan analytics** for the Health Score and OWASP breakdown.
 
 #### How the Health Score is calculated
 

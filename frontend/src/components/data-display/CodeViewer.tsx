@@ -8,14 +8,16 @@ interface LineHighlights {
   sourceLine?: number;
   sinkLine?: number;
   findingLine?: number;
+  flowLines?: Set<number>;
 }
 
 interface CodeViewerProps {
   filePath: string;
+  targetId?: string;
   findings?: ExplorerFinding[];
   highlights?: LineHighlights;
   highlightLine?: number;
-  flowLines?: Set<number>;
+  scrollRequestKey?: string;
   language?: string;
   className?: string;
   initialScrollTop?: number;
@@ -24,10 +26,11 @@ interface CodeViewerProps {
 
 export function CodeViewer({
   filePath,
+  targetId,
   findings,
   highlights,
   highlightLine,
-  flowLines,
+  scrollRequestKey,
   language,
   className,
   initialScrollTop,
@@ -40,12 +43,12 @@ export function CodeViewer({
     isLoading,
     error,
   } = useQuery({
-    queryKey: ['files', filePath],
-    queryFn: ({ signal }) =>
-      apiGet<FileResponse>(
-        `/files?path=${encodeURIComponent(filePath)}`,
-        signal,
-      ),
+    queryKey: ['files', targetId, filePath],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ path: filePath });
+      if (targetId) params.set('target_id', targetId);
+      return apiGet<FileResponse>(`/files?${params}`, signal);
+    },
     enabled: !!filePath,
     staleTime: 5 * 60_000,
   });
@@ -62,7 +65,7 @@ export function CodeViewer({
         target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
     return () => cancelAnimationFrame(timer);
-  }, [fileData, scrollTarget]);
+  }, [filePath, fileData, scrollTarget, scrollRequestKey]);
 
   useEffect(() => {
     if (
@@ -98,7 +101,7 @@ export function CodeViewer({
     }
   }
 
-  const lang = (language || '').toLowerCase();
+  const lang = (fileData?.language || language || '').toLowerCase();
 
   if (isLoading) {
     return (
@@ -131,22 +134,32 @@ export function CodeViewer({
         onScrollPositionChange?.(event.currentTarget.scrollTop)
       }
     >
+      {scrollTarget != null && scrollTarget > fileData.total_lines && (
+        <div className="explorer-inline-notice">
+          Line {scrollTarget} is outside the current file (
+          {fileData.total_lines} lines).
+        </div>
+      )}
       {fileData.lines.map((l) => {
         let cls = 'code-line';
-        if (highlights) {
-          if (l.number === highlights.sourceLine) cls += ' highlight-source';
-          else if (l.number === highlights.sinkLine) cls += ' highlight-sink';
-          else if (l.number === highlights.findingLine)
-            cls += ' highlight-finding';
-          else if (flowLines?.has(l.number)) cls += ' highlight-flow';
-        } else if (highlightLine && l.number === highlightLine) {
+        if (l.number === highlights?.sourceLine) cls += ' highlight-source';
+        else if (l.number === highlights?.sinkLine) cls += ' highlight-sink';
+        else if (
+          l.number === highlights?.findingLine ||
+          l.number === highlightLine
+        )
           cls += ' highlight-finding';
-        }
+        else if (highlights?.flowLines?.has(l.number)) cls += ' highlight-flow';
 
         const gutterFinding = findingsByLine.get(l.number);
 
         return (
-          <div key={l.number} className={cls} data-line={l.number}>
+          <div
+            key={l.number}
+            className={cls}
+            data-line={l.number}
+            aria-current={l.number === scrollTarget ? 'location' : undefined}
+          >
             <span className="line-gutter">
               {gutterFinding ? (
                 <span

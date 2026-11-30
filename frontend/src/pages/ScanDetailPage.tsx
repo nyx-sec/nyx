@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import {
   useScan,
   useScans,
@@ -7,7 +7,9 @@ import {
   useScanLogs,
   useScanMetrics,
 } from '../api/queries/scans';
+import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
+import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
 import type { ScanView, ScanLogEntry, ScanMetricsSnapshot } from '../api/types';
@@ -218,7 +220,12 @@ function SummaryTab({ scan }: { scan: ScanView }) {
 
 function FindingsTab({ scanId }: { scanId: string }) {
   const navigate = useNavigate();
-  const { data, isLoading, error } = useScanFindings(scanId);
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = useState(50);
+  const { data, isLoading, error } = useScanFindings(scanId, {
+    page,
+    per_page: perPage,
+  });
 
   if (isLoading) return <LoadingState message="Loading findings..." />;
   if (error) return <ErrorState message={error.message} />;
@@ -249,14 +256,19 @@ function FindingsTab({ scanId }: { scanId: string }) {
               <tr
                 key={f.index}
                 className="clickable"
-                onClick={() => navigate(`/findings/${f.index}`)}
+                onClick={(event) => {
+                  if (!(event.target as Element).closest('a'))
+                    navigate(findingPath(f.index, f));
+                }}
               >
                 <td>
                   <span className={`badge badge-${f.severity.toLowerCase()}`}>
                     {f.severity}
                   </span>
                 </td>
-                <td>{f.rule_id}</td>
+                <td>
+                  <Link to={findingPath(f.index, f)}>{f.rule_id}</Link>
+                </td>
                 <td className="cell-path" title={f.path}>
                   {truncPath(f.path)}
                 </td>
@@ -277,15 +289,18 @@ function FindingsTab({ scanId }: { scanId: string }) {
           </tbody>
         </table>
       </div>
-      <div
-        style={{
-          marginTop: 'var(--space-2)',
-          fontSize: 'var(--text-sm)',
-          color: 'var(--text-secondary)',
-        }}
-      >
-        Showing {data.findings.length} of {data.total} findings
-      </div>
+      {data.total > 25 && (
+        <Pagination
+          page={page}
+          perPage={perPage}
+          total={data.total}
+          onPageChange={setPage}
+          onPerPageChange={(size) => {
+            setPage(1);
+            setPerPage(size);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -471,7 +486,7 @@ export function ScanDetailPage() {
 
       <div id="scan-tab-content">
         {activeTab === 'summary' && <SummaryTab scan={scan} />}
-        {activeTab === 'findings' && <FindingsTab scanId={id!} />}
+        {activeTab === 'findings' && <FindingsTab key={id} scanId={id!} />}
         {activeTab === 'logs' && <LogsTab scanId={id!} />}
         {activeTab === 'metrics' && <MetricsTab scanId={id!} scan={scan} />}
       </div>

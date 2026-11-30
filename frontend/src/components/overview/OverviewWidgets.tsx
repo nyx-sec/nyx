@@ -1,5 +1,5 @@
 import React from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import type {
   HealthScore,
   PostureSummary,
@@ -14,6 +14,7 @@ import type {
   WeightedFile,
   OverviewCount,
 } from '../../api/types';
+import { sourcePath } from '../../utils/sourceLocation';
 import { truncPath } from '../../utils/truncPath';
 
 // ── HealthScoreCard ─────────────────────────────────────────────────────────
@@ -54,26 +55,32 @@ export function HealthScoreCard({
           )}
         </div>
         <div className="health-components">
-          {health.components.map((c) => {
-            const barColor =
-              c.score >= 70
-                ? 'var(--green)'
-                : c.score >= 40
-                  ? 'var(--amber)'
-                  : 'var(--red)';
-            return (
-              <div className="health-component" key={c.label} title={c.detail}>
-                <div className="health-component-label">{c.label}</div>
-                <div className="health-component-bar-track">
-                  <div
-                    className="health-component-fill"
-                    style={{ width: `${c.score}%`, background: barColor }}
-                  />
+          {health.components
+            .filter((c) => c.label !== 'Trend' || c.weight > 0)
+            .map((c) => {
+              const barColor =
+                c.score >= 70
+                  ? 'var(--green)'
+                  : c.score >= 40
+                    ? 'var(--amber)'
+                    : 'var(--red)';
+              return (
+                <div
+                  className="health-component"
+                  key={c.label}
+                  title={c.detail}
+                >
+                  <div className="health-component-label">{c.label}</div>
+                  <div className="health-component-bar-track">
+                    <div
+                      className="health-component-fill"
+                      style={{ width: `${c.score}%`, background: barColor }}
+                    />
+                  </div>
+                  <div className="health-component-score">{c.score}</div>
                 </div>
-                <div className="health-component-score">{c.score}</div>
-              </div>
-            );
-          })}
+              );
+            })}
         </div>
       </div>
     </div>
@@ -391,10 +398,10 @@ export function OwaspChart({ buckets }: { buckets: OwaspBucket[] }) {
 
 export function WeightedTopFiles({
   files,
-  onRowClick,
+  scanRoot,
 }: {
   files: WeightedFile[];
-  onRowClick?: (name: string) => void;
+  scanRoot?: string;
 }) {
   if (!files.length) {
     return (
@@ -414,13 +421,12 @@ export function WeightedTopFiles({
       </thead>
       <tbody>
         {files.map((f) => (
-          <tr
-            key={f.name}
-            title={f.name}
-            className={onRowClick ? 'clickable' : undefined}
-            onClick={onRowClick ? () => onRowClick(f.name) : undefined}
-          >
-            <td>{truncPath(f.name, 45)}</td>
+          <tr key={f.name} title={f.name}>
+            <td className="review-file-path">
+              <Link to={`/findings?search=${encodeURIComponent(f.name)}`}>
+                {sourcePath(f.name, scanRoot)}
+              </Link>
+            </td>
             <td>
               <SeverityStack high={f.high} medium={f.medium} low={f.low} />
             </td>

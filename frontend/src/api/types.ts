@@ -106,7 +106,8 @@ export type VerdictTransition =
   | 'FlippedConfirmed'
   | 'FlippedNotConfirmed';
 
-export interface VerdictDiffEntry {
+export interface VerdictDiffEntry extends FindingScope {
+  index: number;
   stable_hash: number;
   path: string;
   line: number;
@@ -116,7 +117,13 @@ export interface VerdictDiffEntry {
   transition: VerdictTransition;
 }
 
-export interface FindingView {
+export interface FindingScope {
+  target_id?: string;
+  scan_id?: string;
+}
+
+export interface FindingView extends FindingScope {
+  scan_root?: string;
   index: number;
   fingerprint: string;
   portable_fingerprint?: string;
@@ -287,6 +294,8 @@ export interface TrendPoint {
 }
 
 export interface OverviewResponse {
+  open_by_severity: Record<string, number>;
+  previous_scan_id?: string;
   state: string;
   total_findings: number;
   new_since_last: number;
@@ -479,6 +488,7 @@ export interface HealthResponse {
 
 // Paginated response wrappers
 export interface PaginatedFindings {
+  scan_root?: string;
   findings: FindingView[];
   total: number;
   page: number;
@@ -538,6 +548,7 @@ export interface SyncStatus {
 // File viewer
 export interface FileResponse {
   path: string;
+  language?: string;
   lines: { number: number; content: string }[];
   total_lines: number;
 }
@@ -569,7 +580,7 @@ export interface SymbolEntry {
   arity?: number;
 }
 
-export interface ExplorerFinding {
+export interface ExplorerFinding extends FindingScope {
   index: number;
   line: number;
   col: number;

@@ -1,7 +1,7 @@
 use crate::database::index::Indexer;
 use crate::server::app::AppState;
-use crate::server::models::lang_for_finding_path;
-use crate::server::routes::findings::load_latest_findings;
+use crate::server::models::{FindingScope, lang_for_finding_path};
+use crate::server::routes::findings::{load_latest_findings, load_latest_for_root};
 use crate::utils::path::{RepoPathError, resolve_repo_dir, resolve_repo_path};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -73,6 +73,8 @@ struct SymbolEntry {
 
 #[derive(Debug, Serialize)]
 struct ExplorerFinding {
+    #[serde(flatten)]
+    scope: Option<FindingScope>,
     index: usize,
     line: usize,
     col: usize,
@@ -332,10 +334,11 @@ async fn get_findings(
     let scan_root = state.active_scan_root();
     let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
 
-    let findings = load_latest_findings(&state);
+    let snapshot = load_latest_for_root(&state, &scan_root);
     let root_str = resolved.root.to_string_lossy();
 
-    let mut results: Vec<ExplorerFinding> = findings
+    let mut results: Vec<ExplorerFinding> = snapshot
+        .findings
         .iter()
         .enumerate()
         .filter(|(_, d)| {
@@ -343,6 +346,7 @@ async fn get_findings(
             rel == resolved.relative
         })
         .map(|(i, d)| ExplorerFinding {
+            scope: snapshot.scope.clone(),
             index: i,
             line: d.line,
             col: d.col,

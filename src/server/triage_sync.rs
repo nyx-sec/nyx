@@ -336,9 +336,8 @@ pub fn export_triage(
     for d in findings {
         let local_fp = crate::server::models::compute_fingerprint(d);
         if let Some((state, note, _)) = triage_map.get(&local_fp) {
-            if state == "open" {
-                continue; // Don't export default state
-            }
+            // An explicit open decision can reopen a finding or clear a previously
+            // synced note. Keep it so imports also apply those edits.
             let portable_fp = compute_portable_fingerprint(d, scan_root);
             let rel_path = d
                 .path
@@ -401,7 +400,8 @@ pub fn import_triage(
     for decision in &file.decisions {
         validate_triage_state(&decision.state)?;
         if let Some(local_fp) = portable_to_local.get(&decision.fingerprint) {
-            let _ = idx.set_triage_state(local_fp, &decision.state, &decision.note, "import");
+            idx.set_triage_state(local_fp, &decision.state, &decision.note, "import")
+                .map_err(|e| e.to_string())?;
             applied += 1;
         }
     }
@@ -409,7 +409,8 @@ pub fn import_triage(
     // Import suppression rules
     for rule in &file.suppression_rules {
         validate_triage_state(&rule.state)?;
-        let _ = idx.add_suppression_rule(&rule.by, &rule.value, &rule.state, &rule.note);
+        idx.add_suppression_rule(&rule.by, &rule.value, &rule.state, &rule.note)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(applied)
@@ -450,6 +451,111 @@ mod tests {
             col: 2,
             ..Diag::default()
         }
+    }
+
+    #[test]
+    fn triage_updates_preserve_notes_in_audit_and_portable_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = Indexer::init_for_test(&root.path().join("triage.db")).unwrap();
+        let idx = Indexer::from_pool("_triage", &pool).unwrap();
+        let findings = [
+            test_diag(root.path(), "one.rs", "one"),
+            test_diag(root.path(), "two.rs", "two"),
+        ];
+        let [first, second] = findings.each_ref().map(compute_fingerprint);
+        idx.set_triage_state(&first, "investigating", "saved note", "set_state")
+            .unwrap();
+        idx.update_triage_states(
+            [
+                (first.as_str(), "stale note"),
+                (second.as_str(), "inherited note"),
+            ],
+            "open",
+            None,
+            "bulk_set_state",
+        )
+        .unwrap();
+
+        let (audit, _) = idx.get_audit_log(None, 10, 0).unwrap();
+        for (fp, expected_note) in [(&first, "saved note"), (&second, "inherited note")] {
+            let entry = audit
+                .iter()
+                .find(|entry| entry.fingerprint == *fp && entry.action == "bulk_set_state")
+                .unwrap();
+            assert_eq!(entry.note, expected_note);
+            assert_eq!(entry.new_state, "open");
+        }
+
+        let export = export_triage(&pool, &findings, root.path()).unwrap();
+        assert_eq!(export.decisions.len(), 2);
+        assert_eq!(export.decisions[0].note, "saved note");
+        assert_eq!(export.decisions[1].note, "inherited note");
+        idx.update_triage_states(
+            [(first.as_str(), "old note")],
+            "open",
+            Some(""),
+            "set_state",
+        )
+        .unwrap();
+        let cleared = export_triage(&pool, &findings, root.path()).unwrap();
+        assert_eq!(cleared.decisions[0].state, "open");
+        assert!(cleared.decisions[0].note.is_empty());
+        idx.update_triage_states([(first.as_str(), "old note")], "fixed", None, "set_state")
+            .unwrap();
+        assert_eq!(idx.get_triage_state(&first).unwrap().unwrap().1, "");
+
+        import_triage(&pool, &findings, root.path(), &export).unwrap();
+        assert_eq!(
+            idx.get_triage_state(&first).unwrap().unwrap().1,
+            "saved note"
+        );
+        import_triage(&pool, &findings, root.path(), &cleared).unwrap();
+        assert!(idx.get_triage_state(&first).unwrap().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn triage_updates_preserve_reapplied_suppression_rule_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = Indexer::init_for_test(&root.path().join("triage.db")).unwrap();
+        let idx = Indexer::from_pool("_triage", &pool).unwrap();
+        idx.add_suppression_rule("rule", "example", "suppressed", "review context")
+            .unwrap();
+        idx.upsert_suppression_rule("rule", "example", "suppressed", None)
+            .unwrap();
+        assert_eq!(
+            idx.get_suppression_rules().unwrap()[0].note,
+            "review context"
+        );
+    }
+
+    #[test]
+    fn triage_updates_preserve_batch_atomicity_on_audit_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let pool = Indexer::init_for_test(&root.path().join("triage.db")).unwrap();
+        let idx = Indexer::from_pool("_triage", &pool).unwrap();
+        idx.set_triage_state("first", "investigating", "saved", "set_state")
+            .unwrap();
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_audit BEFORE INSERT ON triage_audit_log
+             WHEN NEW.fingerprint = 'second' BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+            )
+            .unwrap();
+
+        assert!(
+            idx.update_triage_states(
+                [("first", ""), ("second", "")],
+                "fixed",
+                None,
+                "bulk_set_state"
+            )
+            .is_err()
+        );
+        let (state, note, _) = idx.get_triage_state("first").unwrap().unwrap();
+        assert_eq!((state.as_str(), note.as_str()), ("investigating", "saved"));
+        assert!(idx.get_triage_state("second").unwrap().is_none());
+        assert_eq!(idx.get_audit_log(None, 10, 0).unwrap().1, 1);
     }
 
     #[test]

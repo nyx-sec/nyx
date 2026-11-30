@@ -44,6 +44,9 @@ export function useDeleteScan() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['scans'] });
       qc.invalidateQueries({ queryKey: ['overview'] });
+      qc.invalidateQueries({ queryKey: ['findings'] });
+      qc.invalidateQueries({ queryKey: ['explorer', 'findings'] });
+      qc.invalidateQueries({ queryKey: ['triage'] });
     },
   });
 }

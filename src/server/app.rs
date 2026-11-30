@@ -1,5 +1,5 @@
 use crate::server::jobs::JobManager;
-use crate::server::models::{FilterValues, FindingSummary, FindingView};
+use crate::server::models::{FilterValues, FindingScope, FindingSummary, FindingView};
 use crate::server::observability;
 use crate::server::progress::TimingBreakdown;
 use crate::server::routes;
@@ -53,11 +53,11 @@ pub enum ServerEvent {
 /// Built once per completed scan and reused across `/findings`,
 /// `/findings/summary`, `/findings/filters`, and `/overview` requests so we
 /// don't re-walk the diag list (or re-deserialize from SQLite) on every hit.
-/// The `job_id` lets readers detect a stale entry without holding a write
+/// The scope lets readers detect a stale entry without holding a write
 /// lock on hot paths.
 #[derive(Debug, Clone)]
 pub struct CachedFindings {
-    pub job_id: String,
+    pub scope: Option<FindingScope>,
     pub views: Arc<Vec<FindingView>>,
     pub summary: Arc<FindingSummary>,
     pub filters: Arc<FilterValues>,
@@ -176,6 +176,11 @@ pub fn build_router(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::scan::Diag;
+    use crate::database::index::{Indexer, ScanRecord};
+    use crate::evidence::Evidence;
+    use crate::utils::targets::{TargetTouch, remember_target};
+
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
     #[cfg(unix)]
@@ -212,6 +217,351 @@ mod tests {
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         payload["csrf_token"].as_str().unwrap().to_string()
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", "localhost:9700")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn post_json(
+        app: &Router,
+        token: &str,
+        uri: &str,
+        data: serde_json::Value,
+    ) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("host", "localhost:9700")
+                    .header("x-nyx-csrf", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(data.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn project_root(base: &std::path::Path, path: &str) -> PathBuf {
+        let root = base.join(path);
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    fn finding(rule: &str, note: &str) -> Diag {
+        Diag {
+            path: "example.rs".into(),
+            id: rule.into(),
+            line: 1,
+            stable_hash: rule.as_bytes()[0] as u64,
+            evidence: Some(Evidence {
+                notes: vec![note.into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn store_snapshot(
+        state: &AppState,
+        root: &std::path::Path,
+        id: &str,
+        started_at: &str,
+        diags: &[Diag],
+    ) {
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(root).unwrap()).unwrap();
+        idx.insert_scan(&ScanRecord {
+            id: id.into(),
+            status: "completed".into(),
+            scan_root: root.display().to_string(),
+            started_at: Some(started_at.into()),
+            finished_at: None,
+            duration_secs: None,
+            engine_version: None,
+            languages: None,
+            files_scanned: None,
+            files_skipped: None,
+            finding_count: Some(diags.len() as i64),
+            findings_json: Some(serde_json::to_string(diags).unwrap()),
+            timing_json: None,
+            error: None,
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn finding_links_preserve_project_scan_and_original_index() {
+        let dir = tempfile::tempdir().unwrap();
+        // Identical basenames exercise legacy shared database files.
+        let root = project_root(dir.path(), "first/app");
+        let other = project_root(dir.path(), "second/app");
+        let state = test_state(root.clone(), 9700);
+        let project = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let second_project =
+            remember_target(&state.database_dir, &other, TargetTouch::Seen).unwrap();
+        store_snapshot(
+            &state,
+            &root,
+            "old",
+            "1",
+            &[
+                finding("shared", "first run"),
+                finding("removed", "old evidence"),
+            ],
+        );
+        store_snapshot(
+            &state,
+            &root,
+            "new",
+            "2",
+            &[
+                finding("added", "new evidence"),
+                finding("shared", "second run"),
+            ],
+        );
+        store_snapshot(
+            &state,
+            &other,
+            "separate",
+            "3",
+            &[finding("other", "different project")],
+        );
+        std::fs::write(root.join("example.rs"), "first project").unwrap();
+        std::fs::write(other.join("example.rs"), "other project").unwrap();
+
+        let app = build_router(state.clone());
+        let (_, current) = get_json(&app, "/api/findings").await;
+        assert_eq!(current["findings"][0]["scan_id"], "new");
+        assert_eq!(current["findings"][0]["target_id"], project.id);
+        let (_, history) = get_json(&app, "/api/scans/old/findings?search=removed").await;
+        assert_eq!(history["findings"][0]["index"], 1);
+        assert_eq!(history["findings"][0]["scan_id"], "old");
+        let (_, diff) = get_json(&app, "/api/scans/compare?left=old&right=new").await;
+        for (section, scan, index) in [
+            ("fixed_findings", "old", 1),
+            ("new_findings", "new", 0),
+            ("unchanged_findings", "new", 1),
+        ] {
+            assert_eq!(diff[section][0]["target_id"], project.id);
+            assert_eq!(diff[section][0]["scan_id"], scan);
+            assert_eq!(diff[section][0]["index"], index);
+        }
+
+        let verdicts = diff["verdict_diff"].as_array().unwrap();
+        assert_eq!(verdicts.len(), 3);
+        let resolved = verdicts
+            .iter()
+            .find(|row| row["transition"] == "Resolved")
+            .unwrap();
+        assert_eq!(resolved["scan_id"], "old");
+        assert_eq!(resolved["index"], 1);
+        assert_eq!(resolved["line"], 1);
+
+        state.set_active_scan_root(other.clone());
+        let (_, current) = get_json(&app, "/api/findings/0").await;
+        assert_eq!(current["rule_id"], "other");
+        let prefix = format!("/api/targets/{}/scans", project.id);
+        let (status, detail) = get_json(&app, &format!("{prefix}/old/findings/1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["rule_id"], "removed");
+        assert_eq!(detail["evidence"]["notes"][0], "old evidence");
+        assert_eq!(detail["related_findings"][0]["index"], 0);
+        assert_eq!(detail["related_findings"][0]["rule_id"], "shared");
+        assert_eq!(detail["code_context"]["lines"][0], "first project");
+        let (_, live_file) = get_json(
+            &app,
+            &format!("/api/files?path=example.rs&target_id={}", project.id),
+        )
+        .await;
+        assert_eq!(live_file["lines"][0]["content"], "first project");
+        for invalid in [
+            format!("{prefix}/missing/findings/0"),
+            format!("{prefix}/old/findings/2"),
+            format!("/api/targets/{}/scans/old/findings/0", second_project.id),
+        ] {
+            assert_eq!(get_json(&app, &invalid).await.0, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(state.active_scan_root(), other);
+    }
+
+    #[tokio::test]
+    async fn overview_queue_and_delta_match_the_linked_finding_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let high = |rule| Diag {
+            severity: crate::patterns::Severity::High,
+            ..finding(rule, "evidence")
+        };
+        store_snapshot(
+            &state,
+            &root,
+            "before",
+            "2025-01-01",
+            &[high("duplicate"), high("removed"), high("removed")],
+        );
+        store_snapshot(
+            &state,
+            &root,
+            "after",
+            "2025-02-01",
+            &[
+                high("duplicate"),
+                high("duplicate"),
+                high("duplicate"),
+                Diag {
+                    suppressed: true,
+                    ..high("silent")
+                },
+                high("reviewed"),
+                high("rule-suppressed"),
+            ],
+        );
+        let idx = Indexer::from_pool("_triage", &state.db_pool_for(&root).unwrap()).unwrap();
+        idx.set_triage_state(
+            &crate::server::models::compute_fingerprint(&high("reviewed")),
+            "fixed",
+            "",
+            "set_state",
+        )
+        .unwrap();
+        idx.add_suppression_rule("rule", "rule-suppressed", "suppressed", "")
+            .unwrap();
+        let app = build_router(state.clone());
+        let (_, overview) = get_json(&app, "/api/overview").await;
+        assert_eq!(overview["previous_scan_id"], "before");
+        assert_eq!(overview["latest_scan_id"], "after");
+        let (_, diff) = get_json(&app, "/api/scans/compare?left=before&right=after").await;
+        assert_eq!(overview["new_since_last"], 5);
+        assert_eq!(overview["fixed_since_last"], 2);
+        assert_eq!(overview["new_since_last"], diff["summary"]["new_count"]);
+        assert_eq!(overview["fixed_since_last"], diff["summary"]["fixed_count"]);
+        let (_, queue) = get_json(&app, "/api/findings?severity=HIGH&status=open").await;
+        assert_eq!(overview["open_by_severity"]["HIGH"], 3);
+        assert_eq!(overview["open_by_severity"]["HIGH"], queue["total"]);
+        let (_, trends) = get_json(&app, "/api/overview/trends").await;
+        assert_eq!(trends[0]["total"], 3);
+        assert_eq!(trends[1]["total"], 6);
+
+        // A live job may finish before its scan record is written.
+        let id = state
+            .job_manager
+            .start_scan(
+                root.clone(),
+                Config::default(),
+                state.event_tx.clone(),
+                None,
+                state.database_dir.clone(),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.job_manager.get_job(&id).unwrap().status
+                == crate::server::jobs::JobStatus::Running
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, live) = get_json(&app, "/api/overview").await;
+        assert_eq!(live["latest_scan_id"], id);
+        assert_eq!(live["previous_scan_id"], "after");
+        let (_, compare) =
+            get_json(&app, &format!("/api/scans/compare?left=after&right={id}")).await;
+        assert_eq!(live["fixed_since_last"], compare["summary"]["fixed_count"]);
+        let (_, trends) = get_json(&app, "/api/overview/trends").await;
+        assert_eq!(trends[2]["scan_id"], id);
+        assert_eq!(trends.as_array().unwrap().len(), 3);
+
+        // Another server process can persist a newer snapshot than this process's job.
+        store_snapshot(
+            &state,
+            &root,
+            "external",
+            "2100-01-01",
+            &[high("persisted")],
+        );
+        let (_, external) = get_json(&app, "/api/overview").await;
+        let (_, queue) = get_json(&app, "/api/findings?status=open").await;
+        assert_eq!(external["previous_scan_id"], id);
+        assert_eq!(external["latest_scan_id"], "external");
+        assert_eq!(queue["findings"][0]["scan_id"], external["latest_scan_id"]);
+    }
+
+    #[tokio::test]
+    async fn scoped_triage_requires_an_unambiguous_project_and_matching_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = project_root(dir.path(), "second/app");
+        let root = project_root(dir.path(), "first/app");
+        let independent = project_root(dir.path(), "independent");
+        let state = test_state(other.clone(), 9700);
+        let project = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let row = finding("removed", "saved evidence");
+        let fp = crate::server::models::compute_fingerprint(&row);
+        store_snapshot(&state, &root, "old", "1", std::slice::from_ref(&row));
+        store_snapshot(&state, &other, "other-run", "2", std::slice::from_ref(&row));
+        let app = build_router(state.clone());
+        let token = session_token(&state).await;
+        let idx = Indexer::from_pool("_triage", &state.db_pool_for(&root).unwrap()).unwrap();
+        for (uri, body) in [
+            (
+                "/api/triage",
+                serde_json::json!({"target_id": project.id, "scan_id": "old", "fingerprints": [fp], "state": "fixed", "note": "reviewed"}),
+            ),
+            (
+                "/api/triage/suppress",
+                serde_json::json!({"target_id": project.id, "by": "rule", "value": "removed"}),
+            ),
+        ] {
+            assert_eq!(
+                post_json(&app, &token, uri, body).await,
+                StatusCode::CONFLICT
+            );
+        }
+        assert!(idx.get_triage_state(&fp).unwrap().is_none());
+        assert!(idx.get_suppression_rules().unwrap().is_empty());
+        let independent_target =
+            remember_target(&state.database_dir, &independent, TargetTouch::Seen).unwrap();
+        store_snapshot(&state, &independent, "independent-run", "4", &[row]);
+        for (scan, requested, expected) in [
+            ("missing", fp.as_str(), StatusCode::NOT_FOUND),
+            (
+                "independent-run",
+                "missing-fingerprint",
+                StatusCode::NOT_FOUND,
+            ),
+            ("independent-run", fp.as_str(), StatusCode::OK),
+        ] {
+            let body = serde_json::json!({"target_id": independent_target.id, "scan_id": scan, "fingerprints": [requested], "state": "investigating", "note": "reviewed"});
+            assert_eq!(post_json(&app, &token, "/api/triage", body).await, expected);
+        }
+        let independent_db =
+            Indexer::from_pool("_triage", &state.db_pool_for(&independent).unwrap()).unwrap();
+        assert_eq!(
+            independent_db.get_triage_state(&fp).unwrap().unwrap().1,
+            "reviewed"
+        );
+        assert!(idx.get_triage_state(&fp).unwrap().is_none());
+        assert_eq!(state.active_scan_root(), other);
     }
 
     #[tokio::test]

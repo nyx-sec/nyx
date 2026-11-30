@@ -9,6 +9,7 @@ import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import { useChordNavigation } from '../../hooks/useChordNavigation';
 import { OverviewPage } from '../../pages/OverviewPage';
 import { FindingsPage } from '../../pages/FindingsPage';
+import { scopedFindingRoute } from '../../api/queries/findings';
 import { FindingDetailPage } from '../../pages/FindingDetailPage';
 import { ScansPage } from '../../pages/ScansPage';
 import { ScanDetailPage } from '../../pages/ScanDetailPage';
@@ -134,8 +135,12 @@ export function AppLayout() {
         />
         <main className="content">
           <Routes>
-            <Route path="/" element={<OverviewPage />} />
+            <Route
+              path="/"
+              element={<OverviewPage onStartScan={handleStartScan} />}
+            />
             <Route path="/findings" element={<FindingsPage />} />
+            <Route path={scopedFindingRoute} element={<FindingDetailPage />} />
             <Route path="/findings/:id" element={<FindingDetailPage />} />
             <Route path="/scans" element={<ScansPage />} />
             <Route

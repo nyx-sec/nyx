@@ -2788,33 +2788,91 @@ pub mod index {
             Ok(result)
         }
 
+        /// Triage and suppression rows in a legacy database have no project column.
+        pub fn has_scans_outside_root(&self, root: &Path) -> NyxResult<bool> {
+            Ok(self.c().query_row(
+                "SELECT EXISTS(SELECT 1 FROM scans WHERE scan_root <> ?1)",
+                params![root.to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )?)
+        }
+
+        /// Most recent completed snapshot for this root. Multiple roots with
+        /// the same directory name can share a legacy database.
+        pub fn latest_scan_findings(
+            &self,
+            root: &Path,
+            newer_than: Option<&str>,
+        ) -> NyxResult<Option<(String, String)>> {
+            Ok(self
+                .c()
+                .query_row(
+                    "SELECT id, findings_json FROM scans
+                 WHERE scan_root = ?1 AND status = 'completed' AND findings_json IS NOT NULL
+                   AND (?2 IS NULL OR started_at > ?2)
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    params![root.to_string_lossy().as_ref(), newer_than],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        }
+
         /// List scan records, most recent first, up to `limit`.
         pub fn list_scans(&self, limit: i64) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(None, None, limit)
+        }
+
+        pub fn list_scans_for_root(&self, root: &Path, limit: i64) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), None, limit)
+        }
+
+        pub fn list_completed_scans_for_root(
+            &self,
+            root: &Path,
+            limit: i64,
+        ) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), Some("completed"), limit)
+        }
+
+        fn list_scans_matching(
+            &self,
+            root: Option<&Path>,
+            status: Option<&str>,
+            limit: i64,
+        ) -> NyxResult<Vec<ScanRecord>> {
             let mut stmt = self.c().prepare(
                 "SELECT id, status, scan_root, started_at, finished_at, duration_secs,
                  engine_version, languages, files_scanned, files_skipped, finding_count,
                  findings_json, timing_json, error
-                 FROM scans ORDER BY started_at DESC LIMIT ?1",
+                 FROM scans WHERE (?2 IS NULL OR scan_root = ?2) AND (?3 IS NULL OR status = ?3)
+                 ORDER BY started_at DESC, rowid DESC LIMIT ?1",
             )?;
             let rows = stmt
-                .query_map(params![limit], |row| {
-                    Ok(ScanRecord {
-                        id: row.get(0)?,
-                        status: row.get(1)?,
-                        scan_root: row.get(2)?,
-                        started_at: row.get(3)?,
-                        finished_at: row.get(4)?,
-                        duration_secs: row.get(5)?,
-                        engine_version: row.get(6)?,
-                        languages: row.get(7)?,
-                        files_scanned: row.get(8)?,
-                        files_skipped: row.get(9)?,
-                        finding_count: row.get(10)?,
-                        findings_json: row.get(11)?,
-                        timing_json: row.get(12)?,
-                        error: row.get(13)?,
-                    })
-                })?
+                .query_map(
+                    params![
+                        limit,
+                        root.map(|path| path.to_string_lossy().into_owned()),
+                        status
+                    ],
+                    |row| {
+                        Ok(ScanRecord {
+                            id: row.get(0)?,
+                            status: row.get(1)?,
+                            scan_root: row.get(2)?,
+                            started_at: row.get(3)?,
+                            finished_at: row.get(4)?,
+                            duration_secs: row.get(5)?,
+                            engine_version: row.get(6)?,
+                            languages: row.get(7)?,
+                            files_scanned: row.get(8)?,
+                            files_skipped: row.get(9)?,
+                            finding_count: row.get(10)?,
+                            findings_json: row.get(11)?,
+                            timing_json: row.get(12)?,
+                            error: row.get(13)?,
+                        })
+                    },
+                )?
                 .filter_map(Result::ok)
                 .collect();
             Ok(rows)
@@ -2982,35 +3040,12 @@ pub mod index {
             note: &str,
             action: &str,
         ) -> NyxResult<String> {
-            let now = crate::utils::time::now_rfc3339();
-            let prev: String = self
-                .c()
-                .query_row(
-                    "SELECT state FROM triage_states WHERE fingerprint = ?1",
-                    params![fingerprint],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_else(|| "open".to_string());
-
-            self.c().execute(
-                "INSERT INTO triage_states (fingerprint, state, note, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(fingerprint) DO UPDATE
-                 SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
-                params![fingerprint, state, note, now],
-            )?;
-
-            self.c().execute(
-                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![fingerprint, action, prev, state, note, now],
-            )?;
-
-            Ok(prev)
+            let mut previous =
+                self.update_triage_states([(fingerprint, "")], state, Some(note), action)?;
+            Ok(previous.remove(0).1)
         }
 
-        /// Bulk set triage state. Returns vec of (fingerprint, previous_state).
+        /// Bulk set triage state and replace each note. Returns (fingerprint, previous_state).
         pub fn set_triage_states_bulk(
             &self,
             fingerprints: &[String],
@@ -3018,44 +3053,55 @@ pub mod index {
             note: &str,
             action: &str,
         ) -> NyxResult<Vec<(String, String)>> {
+            self.update_triage_states(
+                fingerprints.iter().map(|fp| (fp.as_str(), "")),
+                state,
+                Some(note),
+                action,
+            )
+        }
+
+        /// Apply decisions and their audit entries in one transaction. When the
+        /// note is omitted, preserve each stored note. A finding without a row
+        /// yet inherits its note from the scan or suppression rule.
+        pub(crate) fn update_triage_states<'a>(
+            &self,
+            findings: impl IntoIterator<Item = (&'a str, &'a str)>,
+            state: &str,
+            note: Option<&str>,
+            action: &str,
+        ) -> NyxResult<Vec<(String, String)>> {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.c(),
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
             let now = crate::utils::time::now_rfc3339();
-            let mut results = Vec::with_capacity(fingerprints.len());
-
-            // Read all previous states first
-            let mut prev_stmt = self
-                .c()
-                .prepare("SELECT state FROM triage_states WHERE fingerprint = ?1")?;
-
-            for fp in fingerprints {
-                let prev: String = prev_stmt
-                    .query_row(params![fp], |row| row.get(0))
-                    .optional()?
-                    .unwrap_or_else(|| "open".to_string());
-                results.push((fp.clone(), prev));
+            let mut results = Vec::new();
+            {
+                let mut previous =
+                    tx.prepare("SELECT state, note FROM triage_states WHERE fingerprint = ?1")?;
+                let mut upsert = tx.prepare(
+                    "INSERT INTO triage_states (fingerprint, state, note, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(fingerprint) DO UPDATE
+                     SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
+                )?;
+                let mut audit = tx.prepare(
+                    "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (fp, inherited_note) in findings {
+                    let (prev_state, prev_note): (String, String) = previous
+                        .query_row([fp], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?
+                        .unwrap_or_else(|| ("open".into(), inherited_note.to_owned()));
+                    let next_note = note.unwrap_or(&prev_note);
+                    upsert.execute(params![fp, state, next_note, now])?;
+                    audit.execute(params![fp, action, prev_state, state, next_note, now])?;
+                    results.push((fp.to_owned(), prev_state));
+                }
             }
-            drop(prev_stmt);
-
-            // Upsert all states
-            let mut upsert_stmt = self.c().prepare(
-                "INSERT INTO triage_states (fingerprint, state, note, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(fingerprint) DO UPDATE
-                 SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
-            )?;
-            for fp in fingerprints {
-                upsert_stmt.execute(params![fp, state, note, now])?;
-            }
-            drop(upsert_stmt);
-
-            // Insert audit log entries
-            let mut audit_stmt = self.c().prepare(
-                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (fp, prev) in &results {
-                audit_stmt.execute(params![fp, action, prev, state, note, now])?;
-            }
-
+            tx.commit()?;
             Ok(results)
         }
 
@@ -3195,11 +3241,22 @@ pub mod index {
             state: &str,
             note: &str,
         ) -> NyxResult<i64> {
+            self.upsert_suppression_rule(suppress_by, match_value, state, Some(note))
+        }
+
+        pub(crate) fn upsert_suppression_rule(
+            &self,
+            suppress_by: &str,
+            match_value: &str,
+            state: &str,
+            note: Option<&str>,
+        ) -> NyxResult<i64> {
             let now = crate::utils::time::now_rfc3339();
             self.c().execute(
                 "INSERT OR REPLACE INTO triage_suppression_rules
                  (suppress_by, match_value, state, note, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, COALESCE(?4, (SELECT note FROM triage_suppression_rules
+                        WHERE suppress_by = ?1 AND match_value = ?2), ''), ?5)",
                 params![suppress_by, match_value, state, note, now],
             )?;
             Ok(self.c().last_insert_rowid())

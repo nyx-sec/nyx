@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import {
   useExplorerSymbols,
   useExplorerFindings,
 } from '../api/queries/explorer';
-import { useFinding } from '../api/queries/findings';
+import { findingPath, useFinding } from '../api/queries/findings';
+import { useTargets } from '../api/queries/targets';
+import { FlowTimeline } from '../components/data-display/FlowTimeline';
+import { highlightsForFile } from '../utils/sourceLocation';
 import { useDebugFunctions } from '../api/queries/debug';
 import { ApiError } from '../api/client';
 import { FileTree } from '../components/data-display/FileTree';
@@ -24,7 +27,7 @@ import { SymexAnalysisPanel } from './debug/SymexPage';
 import { PointerAnalysisPanel } from './debug/PointerViewerPage';
 import { TypeFactsAnalysisPanel } from './debug/TypeFactsPage';
 import { AuthAnalysisPanel } from './debug/AuthAnalysisPage';
-import type { TreeEntry, FlowStep, FindingView } from '../api/types';
+import type { TreeEntry, FindingView, ExplorerFinding } from '../api/types';
 
 type ExplorerMode = 'tree' | 'symbols' | 'hotspots';
 type ExplorerView =
@@ -38,22 +41,6 @@ type ExplorerView =
   | 'pointer'
   | 'type-facts'
   | 'auth';
-
-const FLOW_KIND_COLORS: Record<string, string> = {
-  source: 'var(--success)',
-  assignment: 'var(--accent)',
-  call: 'var(--sev-medium)',
-  phi: 'var(--text-tertiary)',
-  sink: 'var(--sev-high)',
-};
-
-const FLOW_KIND_LABELS: Record<string, string> = {
-  source: 'Source',
-  assignment: 'Assign',
-  call: 'Call',
-  phi: 'Phi',
-  sink: 'Sink',
-};
 
 const VIEW_CONFIG: Array<{
   id: ExplorerView;
@@ -103,27 +90,46 @@ const VIEW_CONFIG_BY_ID = new Map(VIEW_CONFIG.map((view) => [view.id, view]));
 export function ExplorerPage() {
   usePageTitle('Explorer');
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const [explorerMode, setExplorerMode] = useState<ExplorerMode>('tree');
   const [showClosures, setShowClosures] = useState(false);
-  const [highlightLine, setHighlightLine] = useState<number | undefined>();
-  const [selectedFindingIndex, setSelectedFindingIndex] = useState<
-    number | null
-  >(null);
   const [invalidFunctionNotice, setInvalidFunctionNotice] = useState<
     string | null
   >(null);
   const codeScrollPositionsRef = useRef<Record<string, number>>({});
 
   const rawView = params.get('view');
-  const rawFile = params.get('file') || null;
   const rawFunction = params.get('function') || null;
+  const selectedIndex = params.get('finding');
+  const scope = {
+    target_id: params.get('target_id') || undefined,
+    scan_id: params.get('scan_id') || undefined,
+  };
+  const { data: targets, isLoading: loadingTargets } = useTargets();
+  const activeTarget = targets?.find((target) => target.active);
+  const sameTarget = !scope.target_id || activeTarget?.id === scope.target_id;
+  const rawFile = sameTarget ? params.get('file') : null;
+  const line = Number(params.get('line'));
+  const highlightLine =
+    sameTarget && Number.isSafeInteger(line) && line > 0 ? line : undefined;
   const currentView: ExplorerView = isExplorerView(rawView) ? rawView : 'code';
   const currentViewConfig = VIEW_CONFIG_BY_ID.get(currentView)!;
   const isCodeView = currentView === 'code';
 
   const updateExplorerParams = useCallback(
     (
-      updates: Partial<Record<'file' | 'view' | 'function', string | null>>,
+      updates: Partial<
+        Record<
+          | 'file'
+          | 'view'
+          | 'function'
+          | 'line'
+          | 'finding'
+          | 'target_id'
+          | 'scan_id',
+          string | null
+        >
+      >,
       replace = false,
     ) => {
       setParams(
@@ -174,10 +180,15 @@ export function ExplorerPage() {
 
   const handleFileSelect = useCallback(
     (path: string) => {
-      setHighlightLine(undefined);
-      setSelectedFindingIndex(null);
       setInvalidFunctionNotice(null);
-      updateExplorerParams({ file: path, function: null });
+      updateExplorerParams({
+        file: path,
+        function: null,
+        finding: null,
+        target_id: null,
+        scan_id: null,
+        line: null,
+      });
     },
     [updateExplorerParams],
   );
@@ -226,12 +237,19 @@ export function ExplorerPage() {
   }, [functions, rawFunction, selectedFile, updateExplorerParams]);
 
   const { data: findings } = useExplorerFindings(selectedFile);
-  const { data: fullFinding } = useFinding(selectedFindingIndex ?? '');
+  const { data: fullFinding } = useFinding(
+    sameTarget ? (selectedIndex ?? '') : '',
+    scope,
+  );
 
-  const handleSelectFinding = useCallback((index: number, line: number) => {
-    setSelectedFindingIndex(index);
-    setHighlightLine(line);
-  }, []);
+  function handleSelectFinding(row: ExplorerFinding) {
+    updateExplorerParams({
+      finding: String(row.index),
+      target_id: row.target_id || null,
+      scan_id: row.scan_id || null,
+      line: String(row.line),
+    });
+  }
 
   const handleViewSelect = useCallback(
     (view: ExplorerView) => {
@@ -273,22 +291,9 @@ export function ExplorerPage() {
     fullFinding?.rule_id.startsWith('state-') && evidence?.state;
 
   const codeHighlights =
-    selectedFindingIndex != null && evidence
-      ? {
-          sourceLine: evidence.source?.line,
-          sinkLine: evidence.sink?.line,
-          findingLine: fullFinding?.line,
-        }
+    fullFinding && selectedFile
+      ? highlightsForFile(fullFinding, selectedFile)
       : undefined;
-
-  const flowLineSet = new Set<number>();
-  if (hasFlow) {
-    for (const step of flowSteps) {
-      if (step.line) {
-        flowLineSet.add(step.line);
-      }
-    }
-  }
 
   const analysisContent = renderAnalysisContent({
     currentView,
@@ -459,6 +464,12 @@ export function ExplorerPage() {
               </button>
             ))}
           </div>
+          {!sameTarget && !loadingTargets && selectedIndex && (
+            <div className="explorer-inline-notice">
+              This trace belongs to another project.{' '}
+              <Link to={findingPath(selectedIndex, scope)}>Open finding</Link>
+            </div>
+          )}
           {hasInvalidFile && rawFile && (
             <div className="explorer-inline-notice">
               The requested file <code>{rawFile}</code> could not be found.
@@ -496,7 +507,8 @@ export function ExplorerPage() {
                   findings={findings || undefined}
                   highlights={codeHighlights}
                   highlightLine={highlightLine}
-                  flowLines={flowLineSet.size > 0 ? flowLineSet : undefined}
+                  scrollRequestKey={location.key}
+                  targetId={activeTarget?.id}
                   language={language}
                   initialScrollTop={
                     codeScrollPositionsRef.current[selectedFile]
@@ -593,12 +605,11 @@ export function ExplorerPage() {
                 )}
                 <div className="explorer-findings-list">
                   {findings?.map((finding) => (
-                    <div
-                      key={`${finding.line}-${finding.rule_id}`}
-                      className={`explorer-finding-item${selectedFindingIndex === finding.index ? ' active' : ''}`}
-                      onClick={() =>
-                        handleSelectFinding(finding.index, finding.line)
-                      }
+                    <button
+                      type="button"
+                      key={finding.index}
+                      className={`explorer-finding-item${sameTarget && selectedIndex === String(finding.index) && scope.scan_id === finding.scan_id ? ' active' : ''}`}
+                      onClick={() => handleSelectFinding(finding)}
                     >
                       <span
                         className={`finding-sev-dot sev-${finding.severity.toLowerCase()}`}
@@ -610,25 +621,40 @@ export function ExplorerPage() {
                           {finding.message}
                         </span>
                       )}
-                    </div>
+                    </button>
                   ))}
                 </div>
               </div>
-
-              {hasFlow && (
-                <div className="explorer-right-section">
-                  <h3>Taint Flow</h3>
-                  <ExplorerFlowTimeline
-                    steps={flowSteps}
-                    onStepClick={(line) => setHighlightLine(line)}
-                  />
-                </div>
-              )}
-
-              {hasStateEvidence && fullFinding && (
-                <ExplorerStateDetail finding={fullFinding} />
-              )}
             </>
+          )}
+          {fullFinding && (
+            <div className="explorer-right-section">
+              <Link to={findingPath(fullFinding.index, fullFinding)}>
+                View finding · {fullFinding.rule_id}
+              </Link>
+            </div>
+          )}
+
+          {hasFlow && (
+            <div className="explorer-right-section">
+              <h3>Taint Flow</h3>
+              <FlowTimeline
+                steps={flowSteps}
+                scanRoot={fullFinding?.scan_root}
+                compact
+                onOpenLocation={({ path, line }) =>
+                  updateExplorerParams({
+                    file: path,
+                    line: String(line),
+                    function: null,
+                  })
+                }
+              />
+            </div>
+          )}
+
+          {hasStateEvidence && fullFinding && (
+            <ExplorerStateDetail finding={fullFinding} />
           )}
         </div>
       )}
@@ -787,57 +813,6 @@ function AnalysisEmptyState({
         </button>
       )}
     </EmptyState>
-  );
-}
-
-function ExplorerFlowTimeline({
-  steps,
-  onStepClick,
-}: {
-  steps: FlowStep[];
-  onStepClick: (line: number) => void;
-}) {
-  return (
-    <div className="flow-timeline explorer-flow">
-      {steps.map((step, index) => {
-        const color = FLOW_KIND_COLORS[step.kind] || 'var(--text-secondary)';
-        const label = FLOW_KIND_LABELS[step.kind] || step.kind;
-        const isLast = index === steps.length - 1;
-
-        return (
-          <div
-            key={index}
-            className={`flow-step${step.is_cross_file ? ' flow-step-cross-file' : ''}`}
-            onClick={() => step.line && onStepClick(step.line)}
-          >
-            <div className="flow-step-connector">
-              <div className="flow-step-dot" style={{ background: color }} />
-              {!isLast && <div className="flow-step-line" />}
-            </div>
-            <div className="flow-step-card">
-              <div className="flow-step-header">
-                <span className="flow-step-badge" style={{ color }}>
-                  {label}
-                </span>
-                {step.variable && (
-                  <span className="flow-step-var">{step.variable}</span>
-                )}
-                {step.callee && (
-                  <span className="flow-step-callee">{step.callee}</span>
-                )}
-              </div>
-              <div className="flow-step-loc">
-                L{step.line}:{step.col}
-                {step.function ? ` in ${step.function}` : ''}
-              </div>
-              {step.snippet && (
-                <div className="flow-step-snippet">{step.snippet}</div>
-              )}
-            </div>
-          </div>
-        );
-      })}
-    </div>
   );
 }
 

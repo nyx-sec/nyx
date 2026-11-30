@@ -40,9 +40,29 @@ pub fn is_valid_triage_state(s: &str) -> bool {
     VALID_TRIAGE_STATES.contains(&s)
 }
 
+/// Identifies the immutable diagnostic array that contains a finding index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FindingScope {
+    pub target_id: String,
+    pub scan_id: String,
+}
+
+impl FindingScope {
+    pub fn new(root: &Path, scan_id: &str) -> Self {
+        Self {
+            target_id: crate::utils::targets::target_id_for_path(root),
+            scan_id: scan_id.to_owned(),
+        }
+    }
+}
+
 /// Serializable API representation of a Diag finding.
 #[derive(Debug, Clone, Serialize)]
 pub struct FindingView {
+    #[serde(flatten)]
+    pub scope: Option<FindingScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_root: Option<String>,
     pub index: usize,
     pub fingerprint: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -237,7 +257,7 @@ pub fn collect_filter_values(findings: &[Diag]) -> FilterValues {
             languages.insert(lang);
         }
         rules.insert(d.id.clone());
-        statuses.insert(status_for_diag(d));
+        statuses.insert(status_for_diag(d).to_owned());
         verification_statuses.insert(
             dynamic_status_for_diag(d)
                 .unwrap_or("Unverified")
@@ -283,15 +303,15 @@ pub fn lang_for_finding_path(path: &str) -> Option<String> {
 }
 
 /// Compute the status string for a diagnostic.
-fn status_for_diag(d: &Diag) -> String {
+pub(crate) fn status_for_diag(d: &Diag) -> &str {
     if !crate::commands::scan::is_default_triage_state(&d.triage_state) {
-        d.triage_state.clone()
+        &d.triage_state
     } else if d.suppressed {
-        "suppressed".to_string()
+        "suppressed"
     } else if d.path_validated {
-        "validated".to_string()
+        "validated"
     } else {
-        "open".to_string()
+        "open"
     }
 }
 
@@ -321,6 +341,8 @@ pub(crate) fn is_zero_u64(v: &u64) -> bool {
 /// Convert a Diag to a FindingView at a given index.
 pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
     FindingView {
+        scope: None,
+        scan_root: None,
         index,
         fingerprint: compute_fingerprint(d),
         portable_fingerprint: String::new(), // set by caller with scan_root
@@ -338,7 +360,7 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
         path_validated: d.path_validated,
         suppressed: d.suppressed,
         language: lang_for_finding_path(&d.path),
-        status: status_for_diag(d),
+        status: status_for_diag(d).into(),
         triage_state: d.triage_state.clone(),
         triage_note: d.triage_note.clone(),
         code_context: None,
@@ -370,6 +392,8 @@ pub fn finding_from_diag_with_detail(
     all_findings: &[Diag],
 ) -> FindingView {
     let mut view = finding_from_diag_with_context(index, d, scan_root);
+
+    view.scan_root = Some(scan_root.to_string_lossy().into_owned());
 
     // Evidence (pass through the core type directly)
     view.evidence = d.evidence.clone();
@@ -458,7 +482,16 @@ pub struct CompareResponse {
     /// Verdict-level diff entries (M6.5). Populated when findings in both
     /// scans carry `stable_hash` values.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub verdict_diff: Vec<crate::baseline::VerdictDiffEntry>,
+    pub verdict_diff: Vec<ComparedVerdict>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComparedVerdict {
+    #[serde(flatten)]
+    pub entry: crate::baseline::VerdictDiffEntry,
+    #[serde(flatten)]
+    pub scope: FindingScope,
+    pub index: usize,
 }
 
 /// Minimal scan metadata for comparison headers.
@@ -543,32 +576,46 @@ pub fn overlay_triage_states(
     triage_map: &std::collections::HashMap<String, (String, String, String)>,
     suppression_rules: &[crate::database::index::SuppressionRule],
 ) {
-    for view in views.iter_mut() {
-        if let Some((state, note, _)) = triage_map.get(&view.fingerprint) {
-            view.triage_state = state.clone();
-            view.triage_note = note.clone();
-            view.status = state.clone();
-        } else {
-            for rule in suppression_rules {
-                let matches = match rule.suppress_by.as_str() {
-                    "fingerprint" => view.fingerprint == rule.match_value,
-                    "rule" => view.rule_id == rule.match_value,
-                    "rule_in_file" => {
-                        let key = format!("{}:{}", view.rule_id, view.path);
-                        key == rule.match_value
-                    }
-                    "file" => view.path == rule.match_value,
-                    _ => false,
-                };
-                if matches {
-                    view.triage_state = rule.state.clone();
-                    view.triage_note = rule.note.clone();
-                    view.status = rule.state.clone();
-                    break;
-                }
-            }
+    for view in views {
+        if let Some((status, note)) = triage_override(
+            &view.fingerprint,
+            &view.rule_id,
+            &view.path,
+            triage_map,
+            suppression_rules,
+        ) {
+            view.triage_state = status.to_owned();
+            view.triage_note = note.to_owned();
+            view.status = status.to_owned();
         }
     }
+}
+
+pub(crate) fn triage_override<'a>(
+    fingerprint: &str,
+    rule_id: &str,
+    path: &str,
+    triage_map: &'a std::collections::HashMap<String, (String, String, String)>,
+    rules: &'a [crate::database::index::SuppressionRule],
+) -> Option<(&'a str, &'a str)> {
+    if let Some((state, note, _)) = triage_map.get(fingerprint) {
+        return Some((state, note));
+    }
+    rules
+        .iter()
+        .find(|rule| match rule.suppress_by.as_str() {
+            "fingerprint" => fingerprint == rule.match_value,
+            "rule" => rule_id == rule.match_value,
+            "rule_in_file" => {
+                rule.match_value
+                    .strip_prefix(rule_id)
+                    .and_then(|s| s.strip_prefix(':'))
+                    == Some(path)
+            }
+            "file" => path == rule.match_value,
+            _ => false,
+        })
+        .map(|rule| (rule.state.as_str(), rule.note.as_str()))
 }
 
 /// Compute a portable fingerprint using a path relative to scan_root.
@@ -631,6 +678,8 @@ pub fn summarize_findings(findings: &[Diag]) -> FindingSummary {
 /// Full response for GET /api/overview.
 #[derive(Debug, Clone, Serialize)]
 pub struct OverviewResponse {
+    pub open_by_severity: HashMap<String, usize>,
+    pub previous_scan_id: Option<String>,
     pub state: String,
     pub total_findings: usize,
     pub new_since_last: usize,

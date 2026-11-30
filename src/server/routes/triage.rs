@@ -1,12 +1,16 @@
-use crate::database::index::Indexer;
+use crate::commands::scan::Diag;
+use crate::database::index::{Indexer, SuppressionRule};
 use crate::server::app::AppState;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::models::{compute_fingerprint, finding_from_diag, is_valid_triage_state};
-use crate::server::routes::findings::load_latest_findings;
+use crate::server::routes::findings::load_latest_for_root;
+use crate::server::routes::targets::resolve_target_root;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -29,38 +33,62 @@ pub fn routes() -> Router<AppState> {
 struct SetTriageRequest {
     fingerprints: Vec<String>,
     state: String,
-    #[serde(default)]
-    note: String,
+    note: Option<String>,
+    target_id: Option<String>,
+    scan_id: Option<String>,
+}
+
+/// Scoped requests must not write to a legacy triage table shared between
+/// multiple targets. Its fingerprints, rules and audit entries have no owner.
+fn ensure_exclusive_triage_target(
+    state: &AppState,
+    idx: &Indexer,
+    root: &std::path::Path,
+    target_id: Option<&str>,
+) -> ApiResult<()> {
+    let Some(target_id) = target_id else {
+        return Ok(());
+    };
+    let (_, db_path) = crate::utils::project::get_project_info(root, &state.database_dir)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let targets = crate::utils::targets::load_targets(&state.database_dir)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let shared = targets
+        .iter()
+        .any(|target| target.id != target_id && std::path::Path::new(&target.db_path) == db_path);
+    if shared
+        || idx
+            .has_scans_outside_root(root)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::conflict(
+            "Multiple projects share this legacy triage database. The decision cannot be saved for just this project.",
+        ));
+    }
+    Ok(())
 }
 
 async fn set_triage(
     State(state): State<AppState>,
     Json(body): Json<SetTriageRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> ApiResult<Json<serde_json::Value>> {
     if !is_valid_triage_state(&body.state) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("invalid state: {}", body.state) })),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "invalid state: {}",
+            body.state
+        )));
     }
     if body.fingerprints.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "fingerprints must not be empty" })),
-        ));
+        return Err(ApiError::bad_request("fingerprints must not be empty"));
     }
 
-    let pool = state.active_db_pool().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "error": "database not available" })),
-    ))?;
-
-    let idx = Indexer::from_pool("_triage", &pool).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let scan_root = resolve_target_root(&state, body.target_id.as_deref())?;
+    let pool = state
+        .db_pool_for(&scan_root)
+        .ok_or_else(|| ApiError::service_unavailable("database not available"))?;
+    let idx =
+        Indexer::from_pool("_triage", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
+    ensure_exclusive_triage_target(&state, &idx, &scan_root, body.target_id.as_deref())?;
 
     let action = if body.fingerprints.len() > 1 {
         "bulk_set_state"
@@ -68,22 +96,96 @@ async fn set_triage(
         "set_state"
     };
 
-    let results = idx
-        .set_triage_states_bulk(&body.fingerprints, &body.state, &body.note, action)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
+    let snapshot = if let Some(scan_id) = body.scan_id.as_deref() {
+        let findings = super::scans::load_scan_findings(&state, &scan_root, scan_id)?;
+        let mut missing: std::collections::HashSet<_> =
+            body.fingerprints.iter().map(String::as_str).collect();
+        for diag in findings.iter() {
+            missing.remove(compute_fingerprint(diag).as_str());
+            if missing.is_empty() {
+                break;
+            }
+        }
+        if !missing.is_empty() {
+            return Err(ApiError::not_found(
+                "A selected finding is absent from this scan.",
+            ));
+        }
+        Some(findings)
+    } else {
+        None
+    };
 
-    // Auto-sync to .nyx/triage.json
-    auto_sync_to_file(&state);
+    let inherited = if body.note.is_none() {
+        let findings =
+            snapshot.unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
+        let rules = idx
+            .get_suppression_rules()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        inherited_notes(&findings, &rules)
+    } else {
+        HashMap::new()
+    };
+
+    apply_decisions(
+        &idx,
+        &body.fingerprints,
+        &inherited,
+        &body.state,
+        body.note.as_deref(),
+        action,
+    )?;
+
+    drop(idx);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({
-        "updated": results.len(),
+        "updated": body.fingerprints.len(),
         "state": body.state,
     })))
+}
+
+/// The note shown before a finding receives its first explicit triage decision.
+fn inherited_notes(findings: &[Diag], rules: &[SuppressionRule]) -> HashMap<String, String> {
+    let no_explicit_states = HashMap::new();
+    let mut notes = HashMap::new();
+    for diag in findings {
+        if rules.is_empty() && diag.triage_note.is_empty() {
+            continue;
+        }
+        let fp = compute_fingerprint(diag);
+        let note = crate::server::models::triage_override(
+            &fp,
+            &diag.id,
+            &diag.path,
+            &no_explicit_states,
+            rules,
+        )
+        .map_or(diag.triage_note.as_str(), |(_, note)| note);
+        if !note.is_empty() {
+            notes.insert(fp, note.to_owned());
+        }
+    }
+    notes
+}
+
+fn apply_decisions(
+    idx: &Indexer,
+    fingerprints: &[String],
+    inherited: &HashMap<String, String>,
+    state: &str,
+    note: Option<&str>,
+    action: &str,
+) -> ApiResult<()> {
+    let findings = fingerprints.iter().map(|fp| {
+        (
+            fp.as_str(),
+            inherited.get(fp).map(String::as_str).unwrap_or_default(),
+        )
+    });
+    idx.update_triage_states(findings, state, note, action)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(())
 }
 
 // ── GET /api/triage ─────────────────────────────────────────────────────────
@@ -99,8 +201,9 @@ async fn list_triage(
     State(state): State<AppState>,
     Query(query): Query<ListTriageQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let scan_root = state.active_scan_root();
     let pool = state
-        .active_db_pool()
+        .db_pool_for(&scan_root)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let idx =
         Indexer::from_pool("_triage", &pool).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -114,7 +217,8 @@ async fn list_triage(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Enrich with finding data if available
-    let findings = load_latest_findings(&state);
+    let snapshot = load_latest_for_root(&state, &scan_root);
+    let findings = &snapshot.findings;
     let mut enriched_views = Vec::new();
     // Build fingerprint → diag index for lookup
     let fp_map: std::collections::HashMap<String, usize> = findings
@@ -128,6 +232,8 @@ async fn list_triage(
             let d = &findings[i];
             serde_json::json!({
                 "index": i,
+                "target_id": snapshot.scope.as_ref().map(|s| &s.target_id),
+                "scan_id": snapshot.scope.as_ref().map(|s| &s.scan_id),
                 "rule_id": d.id,
                 "path": d.path,
                 "line": d.line,
@@ -194,45 +300,42 @@ async fn get_audit_log(
 struct AddSuppressionRequest {
     by: String,
     value: String,
-    #[serde(default)]
-    note: String,
+    note: Option<String>,
+    target_id: Option<String>,
 }
 
 async fn add_suppression(
     State(state): State<AppState>,
     Json(body): Json<AddSuppressionRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> ApiResult<Json<serde_json::Value>> {
     let valid_by = ["fingerprint", "rule", "rule_in_file", "file"];
     if !valid_by.contains(&body.by.as_str()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("invalid 'by' value: {}", body.by) })),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "invalid 'by' value: {}",
+            body.by
+        )));
     }
 
-    let pool = state.active_db_pool().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "error": "database not available" })),
-    ))?;
+    let scan_root = resolve_target_root(&state, body.target_id.as_deref())?;
+    let pool = state
+        .db_pool_for(&scan_root)
+        .ok_or_else(|| ApiError::service_unavailable("database not available"))?;
+    let idx =
+        Indexer::from_pool("_triage", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
+    ensure_exclusive_triage_target(&state, &idx, &scan_root, body.target_id.as_deref())?;
 
-    let idx = Indexer::from_pool("_triage", &pool).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
-
+    let findings = load_latest_for_root(&state, &scan_root).findings;
+    let inherited = if body.note.is_none() {
+        let rules = idx
+            .get_suppression_rules()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        inherited_notes(&findings, &rules)
+    } else {
+        HashMap::new()
+    };
     let rule_id = idx
-        .add_suppression_rule(&body.by, &body.value, "suppressed", &body.note)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-
-    // Apply to current findings
-    let findings = load_latest_findings(&state);
+        .upsert_suppression_rule(&body.by, &body.value, "suppressed", body.note.as_deref())
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let views: Vec<_> = findings
         .iter()
         .enumerate()
@@ -257,13 +360,20 @@ async fn add_suppression(
 
     let affected = matching_fps.len();
     if !matching_fps.is_empty() {
-        let _ =
-            idx.set_triage_states_bulk(&matching_fps, "suppressed", &body.note, "suppress_pattern");
+        apply_decisions(
+            &idx,
+            &matching_fps,
+            &inherited,
+            "suppressed",
+            body.note.as_deref(),
+            "suppress_pattern",
+        )?;
     }
     drop(views);
 
     // Auto-sync to .nyx/triage.json
-    auto_sync_to_file(&state);
+    drop(idx);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({
         "rule_id": rule_id,
@@ -300,8 +410,9 @@ async fn remove_suppression(
     State(state): State<AppState>,
     Query(query): Query<DeleteSuppressionQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let scan_root = state.active_scan_root();
     let pool = state
-        .active_db_pool()
+        .db_pool_for(&scan_root)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let idx =
         Indexer::from_pool("_triage", &pool).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -311,22 +422,22 @@ async fn remove_suppression(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     // Auto-sync to .nyx/triage.json
-    auto_sync_to_file(&state);
+    drop(idx);
+    auto_sync_to_file(&state, &scan_root);
 
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
 // ── Auto-sync helper ────────────────────────────────────────────────────────
 
-fn auto_sync_to_file(state: &AppState) {
+fn auto_sync_to_file(state: &AppState, scan_root: &std::path::Path) {
     let sync_enabled = state.config.read().server.triage_sync;
     if !sync_enabled {
         return;
     }
-    if let Some(pool) = state.active_db_pool() {
-        let scan_root = state.active_scan_root();
-        let findings = load_latest_findings(state);
-        let _ = crate::server::triage_sync::sync_to_file(&pool, &findings, &scan_root);
+    if let Some(pool) = state.db_pool_for(scan_root) {
+        let findings = load_latest_for_root(state, scan_root).findings;
+        let _ = crate::server::triage_sync::sync_to_file(&pool, &findings, scan_root);
     }
 }
 
@@ -335,13 +446,13 @@ fn auto_sync_to_file(state: &AppState) {
 async fn export_triage_file(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.active_db_pool().ok_or((
+    let scan_root = state.active_scan_root();
+    let pool = state.db_pool_for(&scan_root).ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({ "error": "database not available" })),
     ))?;
 
-    let findings = load_latest_findings(&state);
-    let scan_root = state.active_scan_root();
+    let findings = load_latest_for_root(&state, &scan_root).findings;
     let file =
         crate::server::triage_sync::export_triage(&pool, &findings, &scan_root).map_err(|e| {
             (
@@ -375,12 +486,12 @@ async fn export_triage_file(
 async fn import_triage_file(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.active_db_pool().ok_or((
+    let scan_root = state.active_scan_root();
+    let pool = state.db_pool_for(&scan_root).ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         Json(serde_json::json!({ "error": "database not available" })),
     ))?;
 
-    let scan_root = state.active_scan_root();
     let file = crate::server::triage_sync::load_triage_file_checked(&scan_root)
         .map_err(|e| {
             (
@@ -393,7 +504,7 @@ async fn import_triage_file(
             Json(serde_json::json!({ "error": ".nyx/triage.json not found" })),
         ))?;
 
-    let findings = load_latest_findings(&state);
+    let findings = load_latest_for_root(&state, &scan_root).findings;
     let applied = crate::server::triage_sync::import_triage(&pool, &findings, &scan_root, &file)
         .map_err(|e| {
             (

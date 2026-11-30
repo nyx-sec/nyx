@@ -1,4 +1,7 @@
-import { Link, useLocation } from 'react-router-dom';
+import { Link, matchPath, useLocation } from 'react-router-dom';
+import { scopedFindingRoute } from '../../api/queries/findings';
+import { useTargets } from '../../api/queries/targets';
+import type { TargetView } from '../../api/types';
 import { CommandIcon } from '../icons/Icons';
 
 const SECTION_TITLES: Record<string, string> = {
@@ -26,7 +29,25 @@ function pathToSection(pathname: string): string {
   return first || 'overview';
 }
 
-function buildBreadcrumbs(pathname: string) {
+interface Crumb {
+  label: string;
+  path?: string;
+  title?: string;
+}
+
+function buildBreadcrumbs(pathname: string, targets?: TargetView[]): Crumb[] {
+  const finding = matchPath(scopedFindingRoute, pathname);
+  if (finding) {
+    const target = targets?.find(
+      (entry) => entry.id === finding.params.targetId,
+    );
+    return [
+      { label: 'Findings', path: '/findings' },
+      { label: target?.name ?? finding.params.targetId!, title: target?.path },
+      { label: `Scan ${finding.params.scanId?.slice(0, 8)}` },
+      { label: `Finding ${finding.params.id}` },
+    ];
+  }
   const section = pathToSection(pathname);
   const sectionTitle = SECTION_TITLES[section] ?? section;
   const crumbs: Array<{ label: string; path?: string }> = [];
@@ -59,7 +80,8 @@ const PALETTE_HINT =
 
 export function HeaderBar({ onStartScan, onOpenPalette }: HeaderBarProps) {
   const { pathname } = useLocation();
-  const crumbs = buildBreadcrumbs(pathname);
+  const { data: targets } = useTargets();
+  const crumbs = buildBreadcrumbs(pathname, targets);
 
   return (
     <header className="header-bar">
@@ -77,6 +99,7 @@ export function HeaderBar({ onStartScan, onOpenPalette }: HeaderBarProps) {
                 {isLast || !crumb.path ? (
                   <span
                     className="breadcrumb-current"
+                    title={crumb.title}
                     aria-current={isLast ? 'page' : undefined}
                   >
                     {crumb.label}
@@ -101,7 +124,7 @@ export function HeaderBar({ onStartScan, onOpenPalette }: HeaderBarProps) {
             title={`Command palette (${PALETTE_HINT})`}
           >
             <CommandIcon size={12} />
-            <span>Search</span>
+            <span>Commands</span>
             <kbd>{PALETTE_HINT}</kbd>
           </button>
         )}
