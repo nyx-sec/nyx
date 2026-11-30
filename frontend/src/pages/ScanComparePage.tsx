@@ -1,5 +1,10 @@
 import { useState, useMemo } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
+import {
+  Link,
+  useParams,
+  useNavigate,
+  useSearchParams,
+} from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
@@ -403,7 +408,8 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
   );
 }
 
-type CompareTab = 'status' | 'rule' | 'file' | 'verdict' | 'trace';
+const compareTabs = ['status', 'rule', 'file', 'verdict', 'trace'] as const;
+type CompareTab = (typeof compareTabs)[number];
 
 export function ScanComparePage() {
   usePageTitle('Compare scans');
@@ -413,7 +419,18 @@ export function ScanComparePage() {
     left || '',
     right || '',
   );
-  const [activeTab, setActiveTab] = useState<CompareTab>('status');
+  const [params, setParams] = useSearchParams();
+  const activeTab =
+    compareTabs.find((tab) => tab === params.get('tab')) ?? 'status';
+  const setActiveTab = (tab: CompareTab) => {
+    if (tab === activeTab) return;
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      if (tab === 'status') next.delete('tab');
+      else next.set('tab', tab);
+      return next;
+    });
+  };
 
   const [selection, setSelection] = useState<{
     baseline: string;

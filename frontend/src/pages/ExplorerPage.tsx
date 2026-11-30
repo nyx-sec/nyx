@@ -607,7 +607,7 @@ export function ExplorerPage() {
                   </div>
                 )}
               <div className="explorer-right-section">
-                <h3>Symbols</h3>
+                <h3>Function inputs</h3>
                 {symbolEntries && symbolEntries.length === 0 && (
                   <div className="explorer-hint">No indexed symbols</div>
                 )}

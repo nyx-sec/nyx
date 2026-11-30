@@ -273,78 +273,102 @@ export function ScannerQualityPanel({
       ? `${dynamic.total.toLocaleString()} verdicts · ${dynamic.partially_confirmed.toLocaleString()} partially confirmed · ${dynamic.not_confirmed.toLocaleString()} not confirmed · ${dynamic.inconclusive.toLocaleString()} inconclusive · ${dynamic.unsupported.toLocaleString()} unsupported`
       : 'no dynamic verdicts in latest scan';
 
-  const rows: Array<{
-    label: string;
-    hint: string;
-    value: string;
-    detail?: string;
-  }> = [
+  const groups = [
     {
-      label: 'Files',
-      hint: 'Files the scanner saw on this run.',
-      value: quality.files_scanned.toLocaleString(),
-      detail: quality.files_skipped
-        ? `${quality.files_skipped.toLocaleString()} with cached summaries`
-        : undefined,
+      title: 'Scan scope',
+      metrics: [
+        {
+          label: 'Files',
+          hint: 'Files the scanner saw on this run.',
+          value: quality.files_scanned.toLocaleString(),
+          detail: quality.files_skipped
+            ? `${quality.files_skipped.toLocaleString()} with cached summaries`
+            : undefined,
+        },
+        {
+          label: 'Functions analyzed',
+          hint: 'Function bodies the call graph saw.',
+          value: quality.functions_analyzed.toLocaleString(),
+          detail: quality.functions_analyzed > 0 && (
+            <Link to="/explorer">
+              Browse functions <span aria-hidden="true">→</span>
+            </Link>
+          ),
+        },
+      ],
     },
     {
-      label: 'Functions analyzed',
-      hint: 'Function bodies the call graph saw.',
-      value: quality.functions_analyzed.toLocaleString(),
+      title: 'Flow analysis',
+      metrics: [
+        {
+          label: 'Call edges resolved',
+          hint: 'Share of call sites that the scanner resolved to a known callee. The remainder are typically external/library calls.',
+          value: `${(quality.call_resolution_rate * 100).toFixed(1)}%`,
+          detail:
+            quality.unresolved_calls > 0
+              ? `${quality.unresolved_calls.toLocaleString()} unresolved`
+              : undefined,
+        },
+        {
+          label: 'Cross-file flows',
+          hint: 'Findings whose taint path crosses a file boundary.',
+          value:
+            crossFileRatio != null
+              ? `${(crossFileRatio * 100).toFixed(1)}%`
+              : '0%',
+          detail: 'of findings',
+        },
+      ],
     },
     {
-      label: 'Call edges resolved',
-      hint: 'Share of call sites that the scanner resolved to a known callee. The remainder are typically external/library calls.',
-      value: `${(quality.call_resolution_rate * 100).toFixed(1)}%`,
-      detail:
-        quality.unresolved_calls > 0
-          ? `${quality.unresolved_calls.toLocaleString()} unresolved`
-          : undefined,
-    },
-    {
-      label: 'Cross-file flows',
-      hint: 'Findings whose taint path crosses a file boundary.',
-      value:
-        crossFileRatio != null ? `${(crossFileRatio * 100).toFixed(1)}%` : '0%',
-      detail: 'of findings',
-    },
-    {
-      label: 'Symbolic verification',
-      hint: 'Taint findings the symbolic engine attempted to verify (confirmed, infeasible, or inconclusive).',
-      value:
-        symexTotal > 0
-          ? `${(quality.symex_verified_rate * 100).toFixed(1)}%`
-          : 'n/a',
-      detail:
-        symexTotal > 0
-          ? `${symexAttempted} of ${symexTotal} taint findings`
-          : 'no taint findings',
-    },
-    {
-      label: 'Dynamic verification',
-      hint: 'Findings re-run in generated harnesses against the dynamic payload corpus.',
-      value:
-        dynamic.total > 0
-          ? `${dynamic.confirmed.toLocaleString()} confirmed`
-          : 'not run',
-      detail: dynamicDetail,
+      title: 'Verification',
+      metrics: [
+        {
+          label: 'Symbolic verification',
+          hint: 'Taint findings the symbolic engine attempted to verify (confirmed, infeasible, or inconclusive).',
+          value:
+            symexTotal > 0
+              ? `${(quality.symex_verified_rate * 100).toFixed(1)}%`
+              : 'n/a',
+          detail:
+            symexTotal > 0
+              ? `${symexAttempted} of ${symexTotal} taint findings`
+              : 'no taint findings',
+        },
+        {
+          label: 'Dynamic verification',
+          hint: 'Findings re-run in generated harnesses against the dynamic payload corpus.',
+          value:
+            dynamic.total > 0
+              ? `${dynamic.confirmed.toLocaleString()} confirmed`
+              : 'not run',
+          detail: dynamicDetail,
+        },
+      ],
     },
   ];
 
   return (
-    <dl className="kv-list">
-      {rows.map((r) => (
-        <div className="kv-row" key={r.label}>
-          <dt className="kv-label" title={r.hint}>
-            {r.label}
-          </dt>
-          <dd className="kv-value">
-            <div className="kv-number">{r.value}</div>
-            {r.detail && <div className="kv-detail">{r.detail}</div>}
-          </dd>
+    <div className="coverage-groups">
+      {groups.map(({ title, metrics }) => (
+        <div className="coverage-group" key={title}>
+          <h3>{title}</h3>
+          <dl>
+            {metrics.map(({ label, hint, value, detail }) => (
+              <div key={label}>
+                <dt className="kv-label" title={hint}>
+                  {label}
+                </dt>
+                <dd className="kv-value">
+                  <span className="kv-number">{value}</span>
+                  {detail && <span className="kv-detail">{detail}</span>}
+                </dd>
+              </div>
+            ))}
+          </dl>
         </div>
       ))}
-    </dl>
+    </div>
   );
 }
 

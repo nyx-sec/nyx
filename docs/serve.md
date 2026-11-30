@@ -64,6 +64,8 @@ Links from findings, scan history, and comparisons retain the project and scan. 
 
 Overview opens with the latest scan’s grade. Each bar shows the score after one step in the calculation. Expand **Score details** for the arithmetic, or select the finding count to see every result. The charts show where findings cluster across files, languages, and categories. The short table links directly to the evidence for each open finding.
 
+**Trace diff** beside **Compare scans** opens the saved traces for the latest pair. In **Analysis coverage**, **Browse functions** opens Explorer. Choose a file, then a function under **Function inputs** to see what reaches its return value.
+
 #### How the Health Score is calculated
 
 The grade uses the findings and file count from the latest completed scan. The score starts at 100. A scan that covered at least one file and reported no findings earns an A. A scan with no findings and a zero or unknown file count has no grade. Older scans with findings can still be graded when their file count is missing.

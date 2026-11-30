@@ -3,7 +3,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OverviewPage } from '@/pages/OverviewPage';
-import { HealthScoreCard } from '@/components/overview/OverviewWidgets';
+import {
+  HealthScoreCard,
+  ScannerQualityPanel,
+} from '@/components/overview/OverviewWidgets';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -135,6 +138,52 @@ it('shows the completed scan when there are no recorded files to grade', () => {
     screen.queryByRole('group', { name: 'Score after each factor' }),
   ).not.toBeInTheDocument();
   expect(screen.queryByText('Score details')).not.toBeInTheDocument();
+});
+
+it('links to the function explorer only when the scan analyzed functions', () => {
+  const quality = {
+    files_scanned: 4,
+    files_skipped: 2,
+    parse_success_rate: 1,
+    functions_analyzed: 3,
+    call_edges: 5,
+    unresolved_calls: 1,
+    call_resolution_rate: 0.8,
+    symex_verified_rate: 0.5,
+    symex_breakdown: { confirmed: 1, not_attempted: 1 },
+    dynamic_verification: {
+      total: 2,
+      confirmed: 1,
+      partially_confirmed: 0,
+      not_confirmed: 1,
+      inconclusive: 0,
+      unsupported: 0,
+    },
+  };
+  const { rerender } = render(
+    <MemoryRouter>
+      <ScannerQualityPanel quality={quality} crossFileRatio={0.25} />
+    </MemoryRouter>,
+  );
+  const functions = within(
+    screen.getByText('Functions analyzed').parentElement!,
+  );
+  expect(
+    functions.getByRole('link', { name: 'Browse functions' }),
+  ).toHaveAttribute('href', '/explorer');
+  expect(screen.getByText('2 with cached summaries')).toBeVisible();
+  expect(screen.getByText('1 unresolved')).toBeVisible();
+  expect(screen.getByText('25.0%')).toBeVisible();
+  expect(screen.getByText('1 of 2 taint findings')).toBeVisible();
+  expect(screen.getByText('1 confirmed')).toBeVisible();
+
+  rerender(
+    <MemoryRouter>
+      <ScannerQualityPanel quality={{ ...quality, functions_analyzed: 0 }} />
+    </MemoryRouter>,
+  );
+  expect(screen.queryByRole('link', { name: 'Browse functions' })).toBeNull();
+  expect(functions.getByText('0')).toBeVisible();
 });
 
 it('keeps historical grades without presenting legacy weights as additive factors', () => {

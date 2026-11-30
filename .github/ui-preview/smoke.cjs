@@ -23,8 +23,7 @@ async function checkTraceDiff(app, page, data) {
     'The two scans should contain the renamed local in a matched trace',
   );
   await app.locator('aside a[href="/"]').click();
-  await app.locator('.overview-comparison').click();
-  await app.getByRole('button', { name: 'Trace Diff', exact: true }).click();
+  await app.getByRole('link', { name: 'Trace diff', exact: true }).click();
   const picker = app.getByRole('combobox', { name: 'Matched finding' });
   assert.equal(await picker.inputValue(), '');
   assert.equal(await app.locator('.trace-diff').count(), 0);
@@ -121,8 +120,30 @@ async function checkReturnInputs(app, page) {
   await app.locator('aside a[href="/config"]').click();
   await app.getByLabel('Theme', { exact: true }).selectOption('dark');
   await app.locator('html[data-theme="dark"]').waitFor();
-  await app.locator('aside a[href="/explorer"]').click();
+  await app.locator('aside a[href="/"]').click();
+  const coverage = app.getByRole('region', { name: 'Analysis coverage' });
+  const banner = app.locator('.overview-health');
+  for (const width of [1280, 820, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const card = await coverage.boundingBox();
+    const full = await banner.boundingBox();
+    assert.ok(
+      card &&
+        full &&
+        Math.abs(card.x - full.x) < 2 &&
+        Math.abs(card.width - full.width) < 2,
+      'Coverage should span the dashboard at ' + width + 'px',
+    );
+    assert.ok(
+      await coverage.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    );
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await coverage.getByRole('link', { name: 'Browse functions' }).click();
   await app.getByText('labels.py', { exact: true }).first().click();
+  await app
+    .getByRole('heading', { name: 'Function inputs', exact: true })
+    .waitFor();
   const symbol = app
     .getByRole('button', { name: /^format_label\(2\)/ })
     .first();

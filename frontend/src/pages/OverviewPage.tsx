@@ -120,7 +120,7 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
             )}
           </div>
           {compareUrl && (
-            <Link to={compareUrl} className="overview-comparison">
+            <div className="overview-comparison">
               <span>
                 {overview.new_since_last} new
                 {overview.posture?.reintroduced_count
@@ -128,10 +128,13 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
                   : ''}{' '}
                 · {overview.fixed_since_last} no longer reported
               </span>
-              <strong>
+              <Link to={compareUrl}>
                 Compare scans <span aria-hidden="true">→</span>
-              </strong>
-            </Link>
+              </Link>
+              <Link to={compareUrl + '?tab=trace'}>
+                Trace diff <span aria-hidden="true">→</span>
+              </Link>
+            </div>
           )}
         </div>
       )}
@@ -204,19 +207,24 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
             <HotSinksList sinks={sinks} />
           </section>
         )}
-        {overview.scanner_quality && (
-          <section className="card">
-            <h2 className="card-header">Analysis coverage</h2>
-            <ScannerQualityPanel
-              quality={overview.scanner_quality}
-              crossFileRatio={overview.cross_file_ratio}
-            />
-          </section>
-        )}
         {showHygiene && (
           <section className="card">
             <h2 className="card-header">Suppressions</h2>
             <SuppressionHygieneCard hygiene={hygiene} />
+          </section>
+        )}
+        {overview.scanner_quality && (
+          <section
+            className="card overview-coverage"
+            aria-labelledby="coverage-title"
+          >
+            <h2 className="card-header" id="coverage-title">
+              Analysis coverage
+            </h2>
+            <ScannerQualityPanel
+              quality={overview.scanner_quality}
+              crossFileRatio={overview.cross_file_ratio}
+            />
           </section>
         )}
       </div>
