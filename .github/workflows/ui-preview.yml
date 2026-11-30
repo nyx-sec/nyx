@@ -36,7 +36,8 @@ jobs:
 
   build:
     if: github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    # Playwright 1.60 ships Chromium dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
       offline-artifact-id: ${{ steps.offline.outputs.artifact-id }}
