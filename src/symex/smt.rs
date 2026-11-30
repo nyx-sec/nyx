@@ -79,7 +79,7 @@ pub enum SmtResult {
 /// for that finding. A fresh `Solver` is created per `check_path_feasibility()`
 /// call (reset-and-replay strategy).
 ///
-/// The z3 0.19 crate uses a thread-local context model via `with_z3_config`.
+/// The z3 crate uses a thread-local context model via `with_z3_config`.
 /// We store the `Config` and create a scoped context per query.
 pub struct SmtContext {
     cfg: Config,
@@ -189,7 +189,9 @@ impl SmtContext {
 
             let mut params = Params::new();
             params.set_u32("timeout", effective_timeout);
-            solver.set_params(&params);
+            if solver.set_params(&params).is_err() {
+                return SmtResult::Unknown;
+            }
 
             // Check satisfiability.
             match solver.check() {

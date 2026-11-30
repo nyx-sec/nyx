@@ -53,8 +53,8 @@ Optional features:
 
 | Flag | Adds |
 |---|---|
-| `--features smt` | Bundles Z3 for stronger path-constraint solving. MIT-licensed; distributors should include Z3's license in their attribution |
-| `--features smt-system-z3` | Links against a system-installed Z3 instead of bundling |
+| `--features smt` | Builds vendored Z3 with CMake 3.26+ and a C++20 compiler for path-constraint solving. Distributors should include Z3's MIT license in their attribution. |
+| `--features smt-system-z3` | Links against a system-installed Z3 4.13.3 or newer |
 
 ## Upgrading
 

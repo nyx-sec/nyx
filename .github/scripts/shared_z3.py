@@ -9,6 +9,15 @@ import shutil
 import subprocess
 
 
+# The locked z3-src 504.1.0 builds native 5.4.1; z3-sys 0.14.2 supports 4.13.3+.
+# Accept only the metadata verified for this pair. A new version uses Cargo's
+# regular build until its build-script contract has been reviewed.
+VERSION_METADATA = {
+    "version_major": "5", "version_minor": "4", "version_patch": "1",
+    "min_supported_major": "4", "min_supported_minor": "13", "min_supported_patch": "3",
+}
+
+
 def output(*command):
     return subprocess.check_output(command, text=True).strip()
 
@@ -53,16 +62,17 @@ def package_id(metadata):
         return None
     for package in metadata["packages"]:
         if (package["name"], package["version"], package["links"], package["source"]) == (
-            "z3-sys", "0.11.0", "z3", "registry+https://github.com/rust-lang/crates.io-index"
+            "z3-sys", "0.14.2", "z3", "registry+https://github.com/rust-lang/crates.io-index"
         ):
             node = next(n for n in metadata["resolve"]["nodes"] if n["id"] == package["id"])
-            if set(node["features"]) == {"bundled", "vendored"}:
+            if set(node["features"]) == {"vendored"}:
                 return package["id"]
     return None
 
 
 def native_build(metadata):
     return (not os.environ.get("Z3_SRC_SOURCE_DIR")
+            and not os.environ.get("Z3_SYS_Z3_VERSION")
             and (not os.environ.get("CARGO_BUILD_TARGET") or os.environ["CARGO_BUILD_TARGET"] == host())
             and package_id(metadata))
 
@@ -74,6 +84,23 @@ def digest(archive):
 
 def supported_libs(libs):
     return libs in (["static=z3", "stdc++"], ["static=z3", "c++"], ["static=z3"])
+
+
+def version_metadata(out):
+    # Cargo's JSON build-script-executed event omits links metadata. Read the
+    # saved stdout from the same build that produced the archive.
+    try:
+        lines = (out.parent / "output").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    fields = {}
+    for line in lines:
+        if line.startswith(("cargo:version_", "cargo:min_supported_")):
+            key, _, value = line.removeprefix("cargo:").partition("=")
+            if key in fields:
+                return None
+            fields[key] = value
+    return fields if fields == VERSION_METADATA else None
 
 
 def build(directory):
@@ -100,16 +127,17 @@ def build(directory):
             raise SystemExit("Cargo failed while building the bundled Z3 library")
     if instructions and not instructions["cfgs"] and not instructions["env"]:
         out = Path(instructions["out_dir"])
+        versions = version_metadata(out)
         for libdir in (out / "lib", out / "lib64"):
             library = libdir / archive.name
             if instructions["linked_paths"] == [f"native={libdir}"] and library.is_file():
                 libs = instructions["linked_libs"]
-                if supported_libs(libs):
+                if supported_libs(libs) and versions:
                     try:
                         os.link(library, archive)
                     except OSError:
                         shutil.copyfile(library, archive)
-                    manifest.write_text(json.dumps({"key": fingerprint(), "libs": libs,
+                    manifest.write_text(json.dumps({"key": fingerprint(), "libs": libs, "versions": versions,
                                                     "sha256": digest(archive)}))
                     return
     print("Unrecognized Z3 build output; shards will build normally.")
@@ -120,11 +148,15 @@ def cargo_config(directory, metadata):
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
         archive = (directory / "libz3.a").resolve()
-        if (native_build(metadata) and supported_libs(manifest["libs"]) and manifest["key"] == fingerprint()
+        if (native_build(metadata) and supported_libs(manifest["libs"]) and manifest["versions"] == VERSION_METADATA
+                and manifest["key"] == fingerprint()
                 and manifest["sha256"] == digest(archive)):
             section = f"target.{host()}.z3"
-            return ["--config", f"{section}.rustc-link-lib={json.dumps(manifest['libs'])}",
-                    "--config", f"{section}.rustc-link-search={json.dumps(['native=' + str(archive.parent)])}"]
+            config = ["--config", f"{section}.rustc-link-lib={json.dumps(manifest['libs'])}",
+                      "--config", f"{section}.rustc-link-search={json.dumps(['native=' + str(archive.parent)])}"]
+            for key, value in manifest["versions"].items():
+                config.extend(["--config", f"{section}.{key}={json.dumps(value)}"])
+            return config
     except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Shared Z3 unavailable: {error}", flush=True)
     print("Using Cargo's normal bundled Z3 build.", flush=True)
