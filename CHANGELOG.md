@@ -7,7 +7,6 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 - The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
 - Overview leads with the open review queue. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
 - Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
-- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 
 ## [0.9.0] - 2026-11-30
 
@@ -88,6 +87,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Fixes
 
+- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 - Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
 - A PHP file with a long chain of `@`, unary operator or parenthesis wrappers no longer hangs the scan. The call search visited each level of the chain once per path to it, so the time grew exponentially with its length.
