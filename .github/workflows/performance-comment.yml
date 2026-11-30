@@ -1,0 +1,112 @@
+name: Publish performance report
+
+on:
+  workflow_run:
+    workflows: [Performance]
+    types: [completed]
+  workflow_call:
+    inputs:
+      pr:
+        type: number
+        required: true
+      base:
+        type: string
+        required: true
+      head:
+        type: string
+        required: true
+      run-id:
+        type: string
+        required: true
+      report-id:
+        type: string
+        required: true
+
+jobs:
+  report:
+    name: Resolve reviewed fork report
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.id != github.event.repository.id &&
+      github.event.workflow_run.run_attempt > 1 && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      pr: ${{ steps.source.outputs.pr }}
+      base: ${{ steps.source.outputs.base }}
+      head: ${{ steps.source.outputs.head }}
+      report-id: ${{ steps.source.outputs.report-id }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - id: source
+        uses: actions/github-script@v9
+        with:
+          retries: 3
+          script: |
+            const {forkReport} = require('./.github/scripts/performance-request.cjs');
+            await forkReport({github, context, core});
+
+  comment:
+    needs: report
+    if: >-
+      !cancelled() && ((github.event_name == 'pull_request' && inputs.pr > 0) ||
+      (needs.report.result == 'success' && needs.report.outputs.pr != ''))
+    env:
+      PR: ${{ inputs.pr || needs.report.outputs.pr }}
+      BASE: ${{ inputs.base || needs.report.outputs.base }}
+      HEAD: ${{ inputs.head || needs.report.outputs.head }}
+      RUN_ID: ${{ inputs.run-id || github.event.workflow_run.id }}
+      REPORT_ID: ${{ inputs.report-id || needs.report.outputs.report-id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Render JSON using the trusted PR base or the reporter's default-branch commit.
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        if: env.REPORT_ID != ''
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ env.REPORT_ID }}
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: results
+
+      - name: Render comment
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ env.RUN_ID }}
+        run: |
+          python3 .github/scripts/performance-report.py render results/report.json \
+            --comment --base "$BASE" --head "$HEAD" --run-url "$RUN_URL" > comment.md
+
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const body = require('fs').readFileSync('comment.md', 'utf8');
+            const marker = body.split('\n')[0];
+            const number = Number(process.env.PR);
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD) return;
+            const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: number});
+            const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            if (existing?.body === body) return;
+            if (existing) await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
+            else await github.rest.issues.createComment({...context.repo, issue_number: number, body});

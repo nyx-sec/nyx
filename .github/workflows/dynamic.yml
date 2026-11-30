@@ -40,8 +40,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-process-only:
-    name: dynamic / linux-process-only
+  # The process-only job seeds the Linux dependency cache for both backends
+  # and CI's corpus-marker-audit on pushes to master.
+  linux-process-only-shards:
+    name: linux-process-only (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     env:
       # Force the process backend even when callers default to Auto so
@@ -53,7 +59,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: linux-process-only
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && matrix.shard == 1 }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -75,10 +82,14 @@ jobs:
           php --version || true
 
       - name: Dynamic suite (process backend only)
-        run: cargo nextest run --no-fail-fast --features dynamic
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --features dynamic
 
-  linux-with-docker:
-    name: dynamic / linux-with-docker
+  linux-with-docker-shards:
+    name: linux-with-docker (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -86,7 +97,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: linux-process-only
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -110,10 +122,14 @@ jobs:
           docker run --rm php:8-cli php --version
 
       - name: Dynamic suite (process + docker backends)
-        run: cargo nextest run --no-fail-fast --features dynamic
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --features dynamic
 
-  macos:
-    name: dynamic / macos
+  macos-shards:
+    name: macos (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: macos-latest
     env:
       # macOS runners ship without docker; force process backend so the
@@ -126,7 +142,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: macos
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && matrix.shard == 1 }}
 
       - uses: taiki-e/install-action@nextest
 
@@ -143,4 +160,29 @@ jobs:
       # Phase 29 acceptance literal: "cargo nextest run --features
       # dynamic is green on macOS without docker (process-only row)."
       - name: Dynamic suite (macOS, process backend)
-        run: cargo nextest run --no-fail-fast --features dynamic
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --features dynamic
+
+  linux-process-only:
+    name: dynamic / linux-process-only
+    needs: linux-process-only-shards
+    if: always()
+    runs-on: ubuntu-slim
+    steps: &require-shards
+      - name: Require all test shards to pass
+        env:
+          RESULT: ${{ join(needs.*.result) }}
+        run: test "$RESULT" = success
+
+  linux-with-docker:
+    name: dynamic / linux-with-docker
+    needs: linux-with-docker-shards
+    if: always()
+    runs-on: ubuntu-slim
+    steps: *require-shards
+
+  macos:
+    name: dynamic / macos
+    needs: macos-shards
+    if: always()
+    runs-on: ubuntu-slim
+    steps: *require-shards

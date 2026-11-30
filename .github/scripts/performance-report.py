@@ -17,7 +17,43 @@ def valid_median(value):
     return type(value) in (int, float) and 0 < value <= sys.float_info.max
 
 
-def read_round(directory, phase_list=None):
+def phase_names(path):
+    return {line.removesuffix(': benchmark') for line in path.read_text().splitlines()
+            if line.endswith(': benchmark')}
+
+
+def phase_partition(phases, worker):
+    # Stable ordering keeps each benchmark on the same runner for all four samples.
+    offset = 0 if worker == 'phases-a' else 1
+    return sorted(phases)[offset::2]
+
+
+def phase_filter(path, worker):
+    phases = phase_partition(phase_names(path), worker)
+    # Escape only Rust regex metacharacters. Python's re.escape also escapes spaces.
+    escaped = [re.sub(r'([\\.^$|?*+()\[\]{}])', r'\\\1', phase) for phase in phases]
+    return '^(' + '|'.join(escaped) + ')$' if escaped else 'a^'
+
+
+def worker_statuses(args):
+    # A worker may fail after writing some samples or before uploading its artifact.
+    statuses = {'base': [], 'head': []}
+    for worker in ('phases-a', 'phases-b', 'scans'):
+        path = args.raw / f'{worker}.status'
+        try:
+            base, head, base_status, head_status = path.read_text().split()
+            if (base, head) != (args.base, args.head) or {base_status, head_status} - STATUSES:
+                raise ValueError('mismatched worker result')
+        except (OSError, ValueError) as error:
+            print(f'{path}: {error}', file=sys.stderr)
+            base_status = head_status = 'run-failed'
+        statuses['base'].append(base_status)
+        statuses['head'].append(head_status)
+    return {role: next((s for s in ('build-failed', 'run-failed') if s in values), 'ok')
+            for role, values in statuses.items()}
+
+
+def criterion_medians(directory):
     medians = {}
     for path in sorted(directory.rglob('new/benchmark.json')):
         name = json.loads(path.read_text())['full_id']
@@ -25,13 +61,29 @@ def read_round(directory, phase_list=None):
         if name in medians:
             raise ValueError(f'duplicate benchmark: {name}')
         medians[name] = estimates['median']['point_estimate']
+    return medians
+
+
+def read_round(directory, phase_list=None, workers=False):
+    if workers:
+        phases = phase_names(phase_list)
+        other_listing = phase_list.with_name(phase_list.stem + '-b.txt')
+        if phases != phase_names(other_listing):
+            raise ValueError('phase discovery differs across workers')
+        medians = {}
+        for worker in ('phases-a', 'phases-b'):
+            values = criterion_medians(directory / worker)
+            if values.keys() != set(phase_partition(phases, worker)):
+                raise ValueError(f'incomplete or misplaced Criterion results from {worker}')
+            medians.update(values)
+    else:
+        medians = criterion_medians(directory)
     if not medians:
         raise ValueError('no Criterion measurements')
     if phase_list is not None:
         from performance_scans import CLI_CASES
 
-        phases = {line.removesuffix(': benchmark') for line in phase_list.read_text().splitlines()
-                  if line.endswith(': benchmark')}
+        phases = phase_names(phase_list)
         if medians.keys() != phases:
             raise ValueError(f'Criterion results differ from selected phases: {sorted(phases ^ medians.keys())}')
         scans = json.loads((directory / 'scans.json').read_text())
@@ -47,13 +99,15 @@ def read_round(directory, phase_list=None):
 
 def collect(args):
     arms = {}
-    for role, status in [('base', args.base_status), ('head', args.head_status)]:
+    statuses = worker_statuses(args) if args.workers else {'base': args.base_status, 'head': args.head_status}
+    rounds = 0 if 'build-failed' in statuses.values() else args.rounds
+    for role, status in statuses.items():
         runs = []
-        for round_ in range(1, args.rounds + 1):
+        for round_ in range(1, rounds + 1):
             directory = args.raw / f'{role}-{round_}'
             try:
                 phase_list = args.raw / f'{role}-phases.txt' if args.bench == 'pipeline' else None
-                medians = read_round(directory, phase_list)
+                medians = read_round(directory, phase_list, args.workers)
                 if runs and medians.keys() != runs[0].keys():
                     raise ValueError('benchmark set changed between rounds')
                 runs.append(medians)
@@ -165,7 +219,7 @@ def render(args):
             counts[verdict] += 1
     rounds = len(report['arms']['head']['runs'])
     note = (f'{counts["slower"]} slower, {counts["faster"]} faster, {counts["same"]} unchanged. '
-            f'Median time per iteration, best of {rounds} alternating runs on one GitHub-hosted runner. '
+            f'Median time per iteration, best of {rounds} alternating runs per benchmark on the same runner. '
             f'⚪ means the change is under {NOISE_FLOOR:g}% or under the gap between runs of the same revision.')
     if report['harness'] == 'own':
         note += " The PR's benches/ didn't build against base, so each side ran its own."
@@ -177,6 +231,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
 
+    f = commands.add_parser('phase-filter', help='select alternating sorted Criterion phase IDs')
+    f.add_argument('listing', type=pathlib.Path)
+    f.add_argument('worker', choices=('phases-a', 'phases-b'))
+
     c = commands.add_parser('collect')
     c.add_argument('--raw', type=pathlib.Path, required=True)
     c.add_argument('--output', type=pathlib.Path, required=True)
@@ -185,8 +243,9 @@ def main():
     c.add_argument('--bench', required=True)
     c.add_argument('--harness', choices=('shared', 'own'), required=True)
     c.add_argument('--rounds', type=int, required=True)
-    c.add_argument('--base-status', choices=sorted(STATUSES), required=True)
-    c.add_argument('--head-status', choices=sorted(STATUSES), required=True)
+    c.add_argument('--workers', action='store_true')
+    c.add_argument('--base-status', choices=sorted(STATUSES), default='ok')
+    c.add_argument('--head-status', choices=sorted(STATUSES), default='ok')
 
     r = commands.add_parser('render')
     r.add_argument('report', type=pathlib.Path)
@@ -196,7 +255,9 @@ def main():
     r.add_argument('--run-url', default='')
 
     args = parser.parse_args()
-    if args.command == 'collect':
+    if args.command == 'phase-filter':
+        print(phase_filter(args.listing, args.worker))
+    elif args.command == 'collect':
         sys.exit(0 if collect(args) else 1)
     else:
         print('\n'.join(render(args)))
