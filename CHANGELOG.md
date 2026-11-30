@@ -2,10 +2,6 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
-## [Unreleased]
-
-- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
-
 ## [0.9.0] - 2026-11-30
 
 Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)
@@ -85,6 +81,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Fixes
 
+- Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 - Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
 - A PHP file with a long chain of `@`, unary operator or parenthesis wrappers no longer hangs the scan. The call search visited each level of the chain once per path to it, so the time grew exponentially with its length.
