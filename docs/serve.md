@@ -114,6 +114,8 @@ Engine notes call out when precision was bounded for that finding (`OriginsTrunc
 
 Each finding carries a triage state: `open`, `investigating`, `false_positive`, `accepted_risk`, `suppressed`, or `fixed`. The triage page bulk-updates them and shows the audit trail.
 
+Changing status keeps each finding’s note, including during bulk updates. Clear the note in its editor to remove it. If two project paths share a legacy triage database, Nyx blocks project-specific edits because those records have no project identifier.
+
 <p align="center"><img src="assets/screenshots/docs/serve-triage.png" alt="Nyx triage page: 13 findings need attention, severity breakdown, Findings/Suppression rules/Audit log tabs, rule chips, Investigate buttons" width="900"/></p>
 
 State writes are persisted to SQLite immediately, and (when `[server].triage_sync = true`, default on) mirrored to `.nyx/triage.json` in the project root. Commit that file:

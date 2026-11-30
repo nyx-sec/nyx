@@ -1883,9 +1883,6 @@ tr.selected td {
   position: relative;
   display: inline-block;
 }
-.dropdown-trigger {
-  display: inline-block;
-}
 .dropdown-menu {
   position: absolute;
   top: calc(100% + 4px);
@@ -7543,6 +7540,7 @@ button.flow-step:disabled {
   }
   .sidebar > .nav-list .nav-label {
     display: inline;
+    text-align: center;
   }
   .sidebar > .nav-list .nav-icon,
   .sidebar .nav-section-header {

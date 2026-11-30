@@ -3,12 +3,19 @@ import {
   useEffect,
   useRef,
   useState,
+  type ButtonHTMLAttributes,
   type ReactNode,
 } from 'react';
 import { CheckIcon } from '../icons/Icons';
 
 interface DropdownProps {
-  trigger: (opts: { open: boolean }) => ReactNode;
+  trigger: (opts: {
+    open: boolean;
+    buttonProps: Pick<
+      ButtonHTMLAttributes<HTMLButtonElement>,
+      'onClick' | 'aria-haspopup' | 'aria-expanded'
+    >;
+  }) => ReactNode;
   children: (opts: { close: () => void }) => ReactNode;
   align?: 'left' | 'right';
   className?: string;
@@ -49,20 +56,14 @@ export function Dropdown({
       ref={rootRef}
       className={`dropdown${open ? ' dropdown--open' : ''}${className ? ` ${className}` : ''}`}
     >
-      <div
-        className="dropdown-trigger"
-        onClick={() => setOpen((v) => !v)}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            setOpen((v) => !v);
-          }
-        }}
-      >
-        {trigger({ open })}
-      </div>
+      {trigger({
+        open,
+        buttonProps: {
+          'aria-haspopup': 'menu',
+          'aria-expanded': open,
+          onClick: () => setOpen((v) => !v),
+        },
+      })}
       {open && (
         <div className={`dropdown-menu dropdown-menu--${align}`} role="menu">
           {children({ close })}

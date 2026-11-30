@@ -729,8 +729,9 @@ function StatusControl({ finding }: { finding: FindingView }) {
       <div className="status-control-row">
         <label className="status-label">Status</label>
         <Dropdown
-          trigger={({ open }) => (
+          trigger={({ open, buttonProps }) => (
             <button
+              {...buttonProps}
               type="button"
               className={`status-trigger status-trigger-${currentState}`}
               disabled={triage.isPending}

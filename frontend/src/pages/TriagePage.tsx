@@ -336,8 +336,9 @@ function FindingRow({
           </Link>
           <Dropdown
             align="right"
-            trigger={() => (
+            trigger={({ buttonProps }) => (
               <button
+                {...buttonProps}
                 type="button"
                 className="btn btn-sm finding-row-kebab"
                 aria-label="More actions"
@@ -1209,8 +1210,12 @@ export function TriagePage() {
           <div className="triage-controls">
             <Dropdown
               align="left"
-              trigger={({ open }) => (
-                <button type="button" className="btn btn-sm triage-control-btn">
+              trigger={({ open, buttonProps }) => (
+                <button
+                  {...buttonProps}
+                  type="button"
+                  className="btn btn-sm triage-control-btn"
+                >
                   State: <strong>{currentStateLabel}</strong>
                   <span
                     className={`bulk-caret${open ? ' bulk-caret--open' : ''}`}
@@ -1237,8 +1242,12 @@ export function TriagePage() {
             </Dropdown>
             <Dropdown
               align="left"
-              trigger={({ open }) => (
-                <button type="button" className="btn btn-sm triage-control-btn">
+              trigger={({ open, buttonProps }) => (
+                <button
+                  {...buttonProps}
+                  type="button"
+                  className="btn btn-sm triage-control-btn"
+                >
                   Group by: <strong>{currentGroupLabel}</strong>
                   <span
                     className={`bulk-caret${open ? ' bulk-caret--open' : ''}`}

@@ -109,8 +109,9 @@ function BulkActionBar({
       <div className="bulk-actions">
         <Dropdown
           align="right"
-          trigger={({ open }) => (
+          trigger={({ open, buttonProps }) => (
             <button
+              {...buttonProps}
               type="button"
               className="btn btn-sm bulk-menu-btn"
               disabled={disabled}
@@ -140,8 +141,9 @@ function BulkActionBar({
 
         <Dropdown
           align="right"
-          trigger={({ open }) => (
+          trigger={({ open, buttonProps }) => (
             <button
+              {...buttonProps}
               type="button"
               className="btn btn-sm bulk-menu-btn bulk-menu-btn--warning"
               disabled={disabled}
