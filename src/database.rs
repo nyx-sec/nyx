@@ -1427,7 +1427,7 @@ pub mod index {
                     "ruby",
                 ] {
                     for p in crate::patterns::load(lang) {
-                        m.insert(p.id.to_string(), p.category.finding_category());
+                        m.insert(p.id.to_string(), p.reporting_category());
                     }
                 }
                 m
@@ -3598,6 +3598,56 @@ fn get_issues_from_file_recomputes_category_from_rule_id() {
          demote it back to Reliability"
     );
     assert_eq!(cat("taint-sql-injection"), FindingCategory::Security);
+}
+
+#[test]
+#[cfg(not(feature = "dynamic"))]
+fn reported_as_quality_rules_keep_their_category_warm() {
+    // Warm scans rebuild the category from the rule id; it must match the
+    // cold path for the security rules reported as Quality and for the
+    // same-named rules that stay Security.
+    use crate::patterns::FindingCategory::{Quality, Security};
+
+    let cases = [
+        ("js.auth.missing_ownership_check", Security),
+        ("go.auth.missing_ownership_check", Security),
+        ("rs.auth.missing_ownership_check", Security),
+        ("rs.auth.missing_ownership_check.taint", Security),
+        ("py.auth.missing_ownership_check", Security),
+        ("rb.auth.missing_ownership_check", Security),
+        ("rs.memory.narrow_cast", Quality),
+        ("rs.memory.transmute", Security),
+        ("java.reflection.method_invoke", Quality),
+        ("java.reflection.class_forname", Security),
+    ];
+
+    let td = tempfile::tempdir().unwrap();
+    let db = td.path().join("nyx.sqlite");
+    let file = td.path().join("lib.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let pool = index::Indexer::init(&db).unwrap();
+    let mut idx = index::Indexer::from_pool("proj", &pool).unwrap();
+    let fid = idx.upsert_file(&file).unwrap();
+    let issues: Vec<index::IssueRow> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (rule_id, _))| index::IssueRow {
+            rule_id,
+            severity: "High",
+            line: i as i64 + 1,
+            col: 1,
+        })
+        .collect();
+    idx.replace_issues(fid, issues).unwrap();
+
+    let stored = idx.get_issues_from_file(&file).unwrap();
+    for (rule_id, want) in cases {
+        let d = stored
+            .iter()
+            .find(|d| d.id == rule_id)
+            .unwrap_or_else(|| panic!("missing {rule_id}"));
+        assert_eq!(d.category, want, "{rule_id}");
+    }
 }
 
 #[test]

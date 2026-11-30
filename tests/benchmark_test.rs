@@ -15,7 +15,9 @@ mod common;
 use common::test_config;
 use nyx_scanner::commands::scan::Diag;
 use nyx_scanner::evidence::Confidence;
+use nyx_scanner::labels::CAP_RULE_REGISTRY;
 use nyx_scanner::patterns::FindingCategory;
+use nyx_scanner::suppress::canonical_rule_id;
 use nyx_scanner::utils::config::AnalysisMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,7 +64,6 @@ struct Case {
     forbidden_rule_ids: Vec<String>,
     #[allow(dead_code)]
     expected_severity: Option<String>,
-    #[allow(dead_code)]
     expected_category: Option<String>,
     expected_sink_lines: Option<Vec<[usize; 2]>>,
     #[allow(dead_code)]
@@ -258,7 +259,60 @@ fn is_security(d: &Diag) -> bool {
     d.category == FindingCategory::Security
 }
 
-fn rule_matches(finding_id: &str, expected_id: &str) -> bool {
+// Standalone ownership checks always emit Security. These are the prefixes
+// used by auth_analysis::config::auth_finding_prefix (JavaScript and TypeScript share one).
+fn is_ownership_rule_id(id: &str) -> bool {
+    matches!(
+        id.strip_suffix(".auth.missing_ownership_check"),
+        Some("rs" | "js" | "py" | "rb" | "go" | "java")
+    )
+}
+
+fn forbidden_on_safe_case(case: &Case, d: &Diag) -> bool {
+    if case.forbidden_rule_ids.contains(&d.id)
+        && (FindingCategory::is_static_quality_advisory(&d.id)
+            || is_ownership_rule_id(&d.id)
+            || case
+                .expected_category
+                .as_deref()
+                .is_some_and(|expected| expected == d.category.to_string()))
+    {
+        return true;
+    }
+
+    // The taint emitter always reports Security and can append a source span.
+    // Structural findings, by contrast, can change category with the evidence.
+    let id = canonical_rule_id(&d.id);
+    case.forbidden_rule_ids
+        .iter()
+        .any(|forbidden| forbidden == id)
+        && (id == "taint-unsanitised-flow"
+            || CAP_RULE_REGISTRY
+                .iter()
+                .any(|meta| meta.emission_active && meta.rule_id == id))
+}
+
+/// Exact, allowlisted Quality findings can satisfy an explicitly named expectation.
+fn counts(case: &Case, d: &Diag) -> bool {
+    if is_security(d) || (!case.is_vulnerable && forbidden_on_safe_case(case, d)) {
+        return true;
+    }
+    if d.category != FindingCategory::Quality || !FindingCategory::is_static_quality_advisory(&d.id)
+    {
+        return false;
+    }
+    let forbidden = case.forbidden_rule_ids.contains(&d.id);
+    case.expected_category.as_deref() == Some("Quality")
+        && (forbidden
+            || case.expected_rule_ids.contains(&d.id)
+            || case.allowed_alternative_rule_ids.contains(&d.id))
+}
+
+fn rule_matches(d: &Diag, expected_id: &str) -> bool {
+    let finding_id = d.id.as_str();
+    if d.category == FindingCategory::Quality {
+        return finding_id == expected_id;
+    }
     if finding_id == expected_id {
         return true;
     }
@@ -266,9 +320,41 @@ fn rule_matches(finding_id: &str, expected_id: &str) -> bool {
     finding_id.contains(expected_id)
 }
 
+fn matches_expected_rule(case: &Case, d: &Diag) -> bool {
+    let mut acceptable = case
+        .expected_rule_ids
+        .iter()
+        .chain(&case.allowed_alternative_rule_ids);
+    match case.expected_category.as_deref() {
+        Some("Quality") => {
+            // A mixed case can name both the advisory and a separate Security
+            // finding (e.g. a taint flow). Either list can contain the advisory.
+            let rule_id = if is_security(d) {
+                canonical_rule_id(&d.id)
+            } else {
+                d.id.as_str()
+            };
+            if !acceptable.clone().any(|id| id == rule_id) {
+                return false;
+            }
+            if FindingCategory::is_static_quality_advisory(rule_id) {
+                return d.category == FindingCategory::Quality;
+            }
+            is_security(d) && acceptable.any(|id| FindingCategory::is_static_quality_advisory(id))
+        }
+        Some("Security") | None => is_security(d) && acceptable.any(|id| rule_matches(d, id)),
+        _ => false,
+    }
+}
+
 fn score_file_level(case: &Case, diags: &[Diag]) -> Outcome {
-    let has_security = diags.iter().any(is_security);
-    match (case.is_vulnerable, has_security) {
+    let has_finding = if case.is_vulnerable && case.expected_category.as_deref() == Some("Quality")
+    {
+        diags.iter().any(|d| matches_expected_rule(case, d))
+    } else {
+        diags.iter().any(|d| counts(case, d))
+    };
+    match (case.is_vulnerable, has_finding) {
         (true, true) => Outcome::TP,
         (true, false) => Outcome::FN,
         (false, true) => Outcome::FP,
@@ -276,17 +362,20 @@ fn score_file_level(case: &Case, diags: &[Diag]) -> Outcome {
     }
 }
 
-fn score_rule_level(case: &Case, diags: &[Diag]) -> (Outcome, Vec<String>, Vec<String>) {
-    let security_diags: Vec<&Diag> = diags.iter().filter(|d| is_security(d)).collect();
+fn score_rule_level<'a>(
+    case: &Case,
+    diags: impl IntoIterator<Item = &'a Diag>,
+) -> (Outcome, Vec<String>, Vec<String>) {
+    let scored: Vec<&Diag> = diags.into_iter().filter(|d| counts(case, d)).collect();
 
     // Check forbidden rules.
     if case.is_vulnerable {
-        for d in &security_diags {
+        for d in &scored {
             for forbidden in &case.forbidden_rule_ids {
-                if rule_matches(&d.id, forbidden) {
+                if rule_matches(d, forbidden) {
                     // Wrong-reason detection counts as FP.
                     let matched = vec![];
-                    let unexpected = security_diags.iter().map(|d| d.id.clone()).collect();
+                    let unexpected = scored.iter().map(|d| d.id.clone()).collect();
                     return (Outcome::FP, matched, unexpected);
                 }
             }
@@ -294,28 +383,19 @@ fn score_rule_level(case: &Case, diags: &[Diag]) -> (Outcome, Vec<String>, Vec<S
     }
 
     if !case.is_vulnerable {
-        if security_diags.is_empty() {
+        if scored.is_empty() {
             return (Outcome::TN, vec![], vec![]);
         } else {
-            let unexpected = security_diags.iter().map(|d| d.id.clone()).collect();
+            let unexpected = scored.iter().map(|d| d.id.clone()).collect();
             return (Outcome::FP, vec![], unexpected);
         }
     }
 
-    // Positive case: check expected + alternative rule matches.
-    let all_acceptable: Vec<&str> = case
-        .expected_rule_ids
-        .iter()
-        .chain(case.allowed_alternative_rule_ids.iter())
-        .map(|s| s.as_str())
-        .collect();
-
     let mut matched = Vec::new();
     let mut unexpected = Vec::new();
 
-    for d in &security_diags {
-        let is_expected = all_acceptable.iter().any(|exp| rule_matches(&d.id, exp));
-        if is_expected {
+    for d in &scored {
+        if matches_expected_rule(case, d) {
             matched.push(d.id.clone());
         } else {
             unexpected.push(d.id.clone());
@@ -340,33 +420,19 @@ fn score_location_level(
     }
 
     if !case.is_vulnerable {
-        let has_security = diags.iter().any(is_security);
-        return Some(if has_security {
+        let has_finding = diags.iter().any(|d| counts(case, d));
+        return Some(if has_finding {
             Outcome::FP
         } else {
             Outcome::TN
         });
     }
 
-    // Check if any matched finding has a line within tolerance of expected sinks.
-    let all_acceptable: Vec<&str> = case
-        .expected_rule_ids
-        .iter()
-        .chain(case.allowed_alternative_rule_ids.iter())
-        .map(|s| s.as_str())
-        .collect();
-
-    let security_diags: Vec<&Diag> = diags.iter().filter(|d| is_security(d)).collect();
-
     if matched_rule_ids.is_empty() {
         return Some(Outcome::FN);
     }
 
-    for d in &security_diags {
-        let is_expected = all_acceptable.iter().any(|exp| rule_matches(&d.id, exp));
-        if !is_expected {
-            continue;
-        }
+    for d in diags.iter().filter(|d| matches_expected_rule(case, d)) {
         let primary_ok = expected_sinks.iter().any(|r| {
             let lo = r[0].saturating_sub(2);
             let hi = r[1] + 2;
@@ -612,6 +678,9 @@ fn benchmark_evaluation() {
         });
     }
 
+    // Score confidence thresholds while each diagnostic set is paired with its case.
+    let by_confidence = score_by_confidence(&outcomes, &cases_to_run);
+
     // Sort outcomes by case_id for deterministic output.
     outcomes.sort_by(|a, b| a.case_id.cmp(&b.case_id));
 
@@ -623,9 +692,6 @@ fn benchmark_evaluation() {
     let agg_rule = aggregate(&outcomes, "rule");
     let by_language = aggregate_by_key(&outcomes, |o| &o.language);
     let by_class = aggregate_by_key(&outcomes, |o| &o.vuln_class);
-
-    // Score at each confidence threshold.
-    let by_confidence = score_by_confidence(&outcomes, &cases_to_run);
 
     // Print summary.
     println!("\n=== Aggregate Metrics ===");
@@ -746,12 +812,12 @@ fn score_by_confidence(outcomes: &[CaseOutcome], cases: &[&Case]) -> BTreeMap<St
     ] {
         let (mut tp, mut fp, mut fn_, mut tn) = (0, 0, 0, 0);
         for (outcome, case) in outcomes.iter().zip(cases.iter()) {
-            let filtered: Vec<&Diag> = outcome
+            assert_eq!(outcome.case_id, case.case_id);
+            let filtered = outcome
                 .diags
                 .iter()
-                .filter(|d| d.confidence.is_some_and(|c| c >= min_conf))
-                .collect();
-            let (rule_outcome, _, _) = score_rule_level_with_diags(case, &filtered);
+                .filter(|d| d.confidence.is_some_and(|c| c >= min_conf));
+            let (rule_outcome, _, _) = score_rule_level(case, filtered);
             match rule_outcome {
                 Outcome::TP => tp += 1,
                 Outcome::FP => fp += 1,
@@ -762,64 +828,6 @@ fn score_by_confidence(outcomes: &[CaseOutcome], cases: &[&Case]) -> BTreeMap<St
         result.insert(label.to_string(), Metrics::compute(tp, fp, fn_, tn));
     }
     result
-}
-
-fn score_rule_level_with_diags(
-    case: &Case,
-    security_diags: &[&Diag],
-) -> (Outcome, Vec<String>, Vec<String>) {
-    if case.is_vulnerable {
-        for d in security_diags {
-            if !is_security(d) {
-                continue;
-            }
-            for forbidden in &case.forbidden_rule_ids {
-                if rule_matches(&d.id, forbidden) {
-                    let unexpected = security_diags
-                        .iter()
-                        .filter(|d| is_security(d))
-                        .map(|d| d.id.clone())
-                        .collect();
-                    return (Outcome::FP, vec![], unexpected);
-                }
-            }
-        }
-    }
-
-    let sec_diags: Vec<&&Diag> = security_diags.iter().filter(|d| is_security(d)).collect();
-
-    if !case.is_vulnerable {
-        if sec_diags.is_empty() {
-            return (Outcome::TN, vec![], vec![]);
-        } else {
-            let unexpected = sec_diags.iter().map(|d| d.id.clone()).collect();
-            return (Outcome::FP, vec![], unexpected);
-        }
-    }
-
-    let all_acceptable: Vec<&str> = case
-        .expected_rule_ids
-        .iter()
-        .chain(case.allowed_alternative_rule_ids.iter())
-        .map(|s| s.as_str())
-        .collect();
-
-    let mut matched = Vec::new();
-    let mut unexpected = Vec::new();
-    for d in &sec_diags {
-        let is_expected = all_acceptable.iter().any(|exp| rule_matches(&d.id, exp));
-        if is_expected {
-            matched.push(d.id.clone());
-        } else {
-            unexpected.push(d.id.clone());
-        }
-    }
-
-    if matched.is_empty() {
-        (Outcome::FN, matched, unexpected)
-    } else {
-        (Outcome::TP, matched, unexpected)
-    }
 }
 
 // ── Utilities ────────────────────────────────────────────────────────
@@ -846,4 +854,248 @@ fn chrono_now() -> String {
         .output()
         .expect("date");
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[cfg(not(feature = "dynamic"))]
+mod scorer_tests {
+    use super::*;
+
+    fn case(vulnerable: bool, category: &str, expected: &[&str], forbidden: &[&str]) -> Case {
+        serde_json::from_value(serde_json::json!({
+            "case_id": "t-001",
+            "file": "x/y.rs",
+            "language": "rust",
+            "is_vulnerable": vulnerable,
+            "vuln_class": "auth",
+            "cwe": "CWE-639",
+            "provenance": "synthetic",
+            "equivalence_tier": "exact",
+            "match_mode": "rule_match",
+            "expected_rule_ids": expected,
+            "allowed_alternative_rule_ids": [],
+            "forbidden_rule_ids": forbidden,
+            "expected_severity": null,
+            "expected_category": category,
+            "expected_sink_lines": [[5, 5]],
+            "expected_source_lines": null,
+            "tags": [],
+            "notes": ""
+        }))
+        .expect("case")
+    }
+
+    fn diag(id: &str, category: FindingCategory) -> Diag {
+        serde_json::from_value(serde_json::json!({
+            "path": "y.rs",
+            "line": 5,
+            "col": 1,
+            "severity": nyx_scanner::patterns::Severity::High,
+            "id": id,
+            "category": category,
+        }))
+        .expect("diag")
+    }
+
+    const RULE: &str = "rs.memory.narrow_cast";
+
+    fn rule_outcome(c: &Case, diags: &[Diag]) -> String {
+        format!("{}", score_rule_level(c, diags).0)
+    }
+
+    fn assert_levels(case: &Case, diags: &[Diag], expected: &str) {
+        let file = score_file_level(case, diags);
+        let (rule, matched, _) = score_rule_level(case, diags);
+        let location = score_location_level(case, diags, &matched).expect("sink range");
+        assert_eq!(file.to_string(), expected, "file");
+        assert_eq!(rule.to_string(), expected, "rule");
+        assert_eq!(location.to_string(), expected, "location");
+    }
+
+    #[test]
+    fn named_quality_rule_requires_a_quality_diagnostic() {
+        let case = case(true, "Quality", &[RULE], &[]);
+        assert_levels(&case, &[diag(RULE, FindingCategory::Quality)], "TP");
+        assert_levels(&case, &[diag(RULE, FindingCategory::Security)], "FN");
+        assert_levels(
+            &case,
+            &[diag("taint-unsanitised-flow", FindingCategory::Security)],
+            "FN",
+        );
+
+        // A correct ID and category elsewhere must not validate the wrong
+        // category at the expected sink.
+        let mut elsewhere = diag(RULE, FindingCategory::Quality);
+        elsewhere.line = 20;
+        let diags = [diag(RULE, FindingCategory::Security), elsewhere];
+        let (outcome, matched, _) = score_rule_level(&case, &diags);
+        assert!(matches!(outcome, Outcome::TP));
+        assert!(matches!(
+            score_location_level(&case, &diags, &matched),
+            Some(Outcome::FN)
+        ));
+    }
+
+    #[test]
+    fn declaring_quality_cannot_give_a_security_rule_credit() {
+        let protected = "rs.auth.missing_ownership_check.taint";
+        let diags = [diag(protected, FindingCategory::Security)];
+        assert_levels(&case(true, "Security", &[protected], &[]), &diags, "TP");
+        assert_levels(&case(true, "Quality", &[protected], &[]), &diags, "FN");
+    }
+
+    #[test]
+    fn forbidden_safe_rules_with_fixed_categories_reject_misclassified_findings() {
+        let ownership = "rs.auth.missing_ownership_check.taint";
+        let javascript_ownership = "js.auth.missing_ownership_check";
+        let mut safe = case(
+            false,
+            "Security",
+            &[],
+            &[
+                RULE,
+                "java.reflection.method_invoke",
+                ownership,
+                javascript_ownership,
+                "taint-unsanitised-flow",
+            ],
+        );
+        for expected in [None, Some("Security"), Some("Quality"), Some("Reliability")] {
+            safe.expected_category = expected.map(str::to_owned);
+            for category in [
+                FindingCategory::Security,
+                FindingCategory::Quality,
+                FindingCategory::Reliability,
+            ] {
+                for id in [
+                    RULE,
+                    "java.reflection.method_invoke",
+                    ownership,
+                    javascript_ownership,
+                    "taint-unsanitised-flow (source 8:25)",
+                ] {
+                    assert_levels(&safe, &[diag(id, category)], "FP");
+                }
+            }
+        }
+        for id in [
+            "other-taint-unsanitised-flow (source 8:25)",
+            "js.auth.missing_ownership_check.extra",
+            "rs.memory.narrow_cast (source 8:25)",
+        ] {
+            assert_levels(&safe, &[diag(id, FindingCategory::Quality)], "TN");
+        }
+    }
+
+    #[test]
+    fn category_dependent_safe_rule_respects_the_forbidden_category() {
+        let id = "cfg-unguarded-sink";
+        let mut safe = case(false, "Security", &[], &[id]);
+        assert_levels(&safe, &[diag(id, FindingCategory::Quality)], "TN");
+        assert_levels(&safe, &[diag(id, FindingCategory::Security)], "FP");
+        safe.expected_category = Some("Quality".to_owned());
+        assert_levels(&safe, &[diag(id, FindingCategory::Quality)], "FP");
+    }
+
+    #[test]
+    fn reflection_accepts_an_independent_security_taint_finding() {
+        let reflection = "java.reflection.method_invoke";
+        let taint = "taint-unsanitised-flow";
+        // Both orderings occur in the Java corpus.
+        for (primary, alternative) in [(reflection, taint), (taint, reflection)] {
+            let mut case = case(true, "Quality", &[primary], &[]);
+            case.allowed_alternative_rule_ids
+                .push(alternative.to_owned());
+            for (id, category) in [
+                (reflection, FindingCategory::Quality),
+                (taint, FindingCategory::Security),
+                (
+                    "taint-unsanitised-flow (source 8:25)",
+                    FindingCategory::Security,
+                ),
+            ] {
+                assert_levels(&case, &[diag(id, category)], "TP");
+            }
+            for (id, category) in [
+                (taint, FindingCategory::Quality),
+                (reflection, FindingCategory::Security),
+                (
+                    "other-taint-unsanitised-flow (source 8:25)",
+                    FindingCategory::Security,
+                ),
+                (
+                    "java.reflection.method_invoke (source 8:25)",
+                    FindingCategory::Security,
+                ),
+                (
+                    "java.reflection.method_invoke (source 8:25)",
+                    FindingCategory::Quality,
+                ),
+            ] {
+                assert_levels(&case, &[diag(id, category)], "FN");
+            }
+        }
+    }
+
+    #[test]
+    fn quality_case_scores_its_quality_findings_like_security_ones() {
+        let quality = [diag(RULE, FindingCategory::Quality)];
+        let other_quality = [diag("rs.quality.unwrap", FindingCategory::Quality)];
+
+        // Vulnerable case: detected by the Quality finding of its rule, at
+        // the file, rule and location level.
+        let vuln = case(true, "Quality", &[RULE], &[]);
+        assert_eq!(rule_outcome(&vuln, &quality), "TP");
+        assert_eq!(format!("{}", score_file_level(&vuln, &quality)), "TP");
+        let matched = score_rule_level(&vuln, &quality).1;
+        let loc = score_location_level(&vuln, &quality, &matched).expect("loc");
+        assert_eq!(format!("{loc}"), "TP");
+        // A Quality finding of a rule the case does not name is ignored.
+        assert_eq!(rule_outcome(&vuln, &other_quality), "FN");
+        assert_eq!(format!("{}", score_file_level(&vuln, &other_quality)), "FN");
+
+        // A fixture cannot whitelist a spurious category or a substring by itself.
+        let protected = "rs.auth.missing_ownership_check.taint";
+        let protected_case = case(true, "Quality", &[protected], &[]);
+        assert_eq!(
+            rule_outcome(
+                &protected_case,
+                &[diag(protected, FindingCategory::Quality)]
+            ),
+            "FN"
+        );
+        let partial_case = case(true, "Quality", &["narrow_cast"], &[]);
+        assert_eq!(rule_outcome(&partial_case, &quality), "FN");
+
+        // Safe twin: still fails when the forbidden rule fires as Quality.
+        let safe = case(false, "Quality", &[], &[RULE]);
+        assert_levels(&safe, &quality, "FP");
+        assert_levels(&safe, &[diag(RULE, FindingCategory::Security)], "FP");
+        assert_eq!(rule_outcome(&safe, &other_quality), "TN");
+        assert_eq!(rule_outcome(&safe, &[]), "TN");
+
+        // Security findings keep counting in a Quality case.
+        let sec = [diag("taint-unsanitised-flow", FindingCategory::Security)];
+        assert_eq!(rule_outcome(&safe, &sec), "FP");
+
+        // A positive case must declare Quality. An exact forbidden rule
+        // still rejects a safe twin with a stale or missing declaration.
+        let vuln_sec = case(true, "Security", &[RULE], &[]);
+        assert_eq!(rule_outcome(&vuln_sec, &quality), "FN");
+        let safe_sec = case(false, "Security", &[], &[RULE]);
+        assert_levels(&safe_sec, &quality, "FP");
+        assert_eq!(rule_outcome(&safe_sec, &other_quality), "TN");
+        let mut safe_unspecified = case(false, "Security", &[], &[RULE]);
+        safe_unspecified.expected_category = None;
+        assert_levels(&safe_unspecified, &quality, "FP");
+
+        let mut alternative = case(true, "Quality", &[], &[]);
+        alternative
+            .allowed_alternative_rule_ids
+            .push(RULE.to_owned());
+        assert_eq!(rule_outcome(&alternative, &quality), "TP");
+        alternative
+            .forbidden_rule_ids
+            .push("narrow_cast".to_owned());
+        assert_eq!(rule_outcome(&alternative, &quality), "TP");
+    }
 }

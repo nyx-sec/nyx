@@ -10,6 +10,8 @@ Security findings on 23 open-source repos drop by more than a third, almost all 
 
 ### Static-only builds
 
+- The generic Rust narrowing-cast and Java reflective-invocation rules now report as Quality. Their individual findings remain available with `--all`.
+
 - Nyx treats proven operator environment values and the project's own configuration and build inputs as trusted for injection analysis. Request-derived environment values, standard input, command-line arguments and unknown or mixed sources remain eligible for reporting.
 - Structural `cfg-unguarded-sink` findings based only on a formal parameter move to Quality when the call chain supplies no evidence of external input. PHP `filter_var` now clears only the risks its selected filter addresses.
 - Method resolution follows more production call paths, while test files create no new dispatch edges. Go archive and SSH request data and Rust receiver methods have expanded flow coverage. C alias and Java exception handling more accurately track resource ownership.

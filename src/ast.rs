@@ -1972,7 +1972,7 @@ impl<'a> ParsedSource<'a> {
             col: point.column + 1,
             severity: meta.severity,
             id: meta.id.to_owned(),
-            category: meta.category.finding_category(),
+            category: meta.reporting_category(),
             path_validated: false,
             guard_kind: None,
             message: Some(meta.description.to_owned()),

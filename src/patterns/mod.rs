@@ -225,6 +225,15 @@ impl std::fmt::Display for FindingCategory {
 }
 
 impl FindingCategory {
+    /// AST advisories included in the static benchmark's Quality scoring policy.
+    pub fn is_static_quality_advisory(rule_id: &str) -> bool {
+        cfg!(not(feature = "dynamic"))
+            && matches!(
+                rule_id,
+                "rs.memory.narrow_cast" | "java.reflection.method_invoke"
+            )
+    }
+
     /// Category for a structural / state-machine finding identified by its
     /// rule id.
     ///
@@ -310,6 +319,17 @@ pub struct Pattern {
     pub category: PatternCategory,
     /// Confidence level for findings produced by this pattern.
     pub confidence: Confidence,
+}
+
+impl Pattern {
+    /// Category used when reporting a match, including when restoring it from the index.
+    pub fn reporting_category(&self) -> FindingCategory {
+        if FindingCategory::is_static_quality_advisory(self.id) {
+            FindingCategory::Quality
+        } else {
+            self.category.finding_category()
+        }
+    }
 }
 
 /// Global, lazily-initialised registry: lang-name → pattern slice

@@ -3254,7 +3254,7 @@
   },
   "benchmark/ground_truth.json": {
     "before": "91ff229869d07b1e",
-    "after": "35b8027bb519bd9e",
+    "after": "599a8b2c505d142b",
     "hunks": [
       {
         "start": 5,
@@ -4600,6 +4600,20 @@
         ]
       },
       {
+        "start": 27405,
+        "removed": 1,
+        "insert": [
+          "      \"expected_category\": \"Quality\",\n"
+        ]
+      },
+      {
+        "start": 27576,
+        "removed": 1,
+        "insert": [
+          "      \"expected_category\": \"Quality\",\n"
+        ]
+      },
+      {
         "start": 28682,
         "removed": 1,
         "insert": [
@@ -4725,6 +4739,13 @@
         "insert": [
           "        \"negative\",\n",
           "        \"source-migrated-from-env\"\n"
+        ]
+      },
+      {
+        "start": 31344,
+        "removed": 1,
+        "insert": [
+          "      \"expected_category\": \"Quality\",\n"
         ]
       },
       {
@@ -11757,7 +11778,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          6,\n",
@@ -11789,7 +11810,7 @@
           "        \"java.reflection.method_invoke\"\n",
           "      ],\n",
           "      \"expected_severity\": null,\n",
-          "      \"expected_category\": null,\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [],\n",
           "      \"expected_source_lines\": [],\n",
           "      \"tags\": [\n",
@@ -11921,7 +11942,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          7,\n",
@@ -11955,7 +11976,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          10,\n",
@@ -11987,7 +12008,7 @@
           "        \"java.reflection.method_invoke\"\n",
           "      ],\n",
           "      \"expected_severity\": null,\n",
-          "      \"expected_category\": null,\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [],\n",
           "      \"expected_source_lines\": [],\n",
           "      \"tags\": [\n",
@@ -12052,7 +12073,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          8,\n",
@@ -12086,7 +12107,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          13,\n",
@@ -12121,7 +12142,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          12,\n",
@@ -12156,7 +12177,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          18,\n",
@@ -12192,7 +12213,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          8,\n",
@@ -12232,8 +12253,7 @@
           "        \"literal-name\",\n",
           "        \"invoke-argument\"\n",
           "      ],\n",
-          "      \"disabled\": true,\n",
-          "      \"disabled_reason\": \"java.reflection.method_invoke reports a known false positive. The lookup selects the fixed private method ReportService.runReport, which only returns its argument.\",\n",
+          "      \"disabled\": false,\n",
           "      \"notes\": \"The request parameter supplies a filter to ReportService.runReport, which returns it unchanged.\"\n",
           "    },\n",
           "    {\n",
@@ -12252,7 +12272,7 @@
           "        \"java.reflection.method_invoke\"\n",
           "      ],\n",
           "      \"expected_severity\": null,\n",
-          "      \"expected_category\": null,\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [],\n",
           "      \"expected_source_lines\": [],\n",
           "      \"tags\": [\n",
@@ -12282,7 +12302,7 @@
           "      ],\n",
           "      \"forbidden_rule_ids\": [],\n",
           "      \"expected_severity\": \"MEDIUM\",\n",
-          "      \"expected_category\": \"Security\",\n",
+          "      \"expected_category\": \"Quality\",\n",
           "      \"expected_sink_lines\": [\n",
           "        [\n",
           "          7,\n",
