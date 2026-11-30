@@ -21,7 +21,7 @@ jobs:
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         id: checkout
         if: github.event_name == 'pull_request'
         continue-on-error: true

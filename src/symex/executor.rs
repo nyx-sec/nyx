@@ -314,7 +314,7 @@ pub(super) fn explore_finding(finding: &Finding, ctx: &SymexContext) -> Explorat
     let interproc_ctx_ref = interproc_ctx.as_ref();
 
     // Create SMT context for cross-variable constraint solving.
-    #[cfg(feature = "smt")]
+    #[cfg(feature = "smt-system-z3")]
     let mut smt_ctx = if super::smt_enabled() {
         Some(super::smt::SmtContext::new())
     } else {
@@ -354,7 +354,7 @@ pub(super) fn explore_finding(finding: &Finding, ctx: &SymexContext) -> Explorat
             summary_ctx_ref,
             heap_ctx_ref,
             interproc_ctx_ref,
-            #[cfg(feature = "smt")]
+            #[cfg(feature = "smt-system-z3")]
             &mut smt_ctx,
         );
 
@@ -395,7 +395,7 @@ fn run_path(
     summary_ctx: Option<&SymexSummaryCtx>,
     heap_ctx: Option<&SymexHeapCtx>,
     interproc_ctx: Option<&super::interproc::InterprocCtx>,
-    #[cfg(feature = "smt")] smt_ctx: &mut Option<super::smt::SmtContext>,
+    #[cfg(feature = "smt-system-z3")] smt_ctx: &mut Option<super::smt::SmtContext>,
 ) -> Option<PathOutcome> {
     loop {
         // Global step budget
@@ -561,7 +561,7 @@ fn run_path(
                             *cond,
                             condition,
                             true,
-                            #[cfg(feature = "smt")]
+                            #[cfg(feature = "smt-system-z3")]
                             smt_ctx,
                         ) {
                             return Some(outcome);
@@ -580,7 +580,7 @@ fn run_path(
                             *cond,
                             condition,
                             false,
-                            #[cfg(feature = "smt")]
+                            #[cfg(feature = "smt-system-z3")]
                             smt_ctx,
                         ) {
                             return Some(outcome);
@@ -608,7 +608,7 @@ fn run_path(
                                 *false_blk,
                                 work_queue,
                                 outcomes,
-                                #[cfg(feature = "smt")]
+                                #[cfg(feature = "smt-system-z3")]
                                 smt_ctx,
                             );
                         } else {
@@ -635,7 +635,7 @@ fn run_path(
                                 *cond,
                                 condition,
                                 preferred_polarity,
-                                #[cfg(feature = "smt")]
+                                #[cfg(feature = "smt-system-z3")]
                                 smt_ctx,
                             ) {
                                 return Some(outcome);
@@ -903,7 +903,7 @@ fn apply_branch_constraint(
     cond: petgraph::graph::NodeIndex,
     pre_lowered: &Option<Box<constraint::ConditionExpr>>,
     polarity: bool,
-    #[cfg(feature = "smt")] smt_ctx: &mut Option<super::smt::SmtContext>,
+    #[cfg(feature = "smt-system-z3")] smt_ctx: &mut Option<super::smt::SmtContext>,
 ) -> Option<PathOutcome> {
     let cond_expr = if let Some(pre) = pre_lowered {
         (**pre).clone()
@@ -935,7 +935,7 @@ fn apply_branch_constraint(
 
     // SMT escalation, check with Z3 when PathEnv says SAT but
     // accumulated constraints have cross-variable shape.
-    #[cfg(feature = "smt")]
+    #[cfg(feature = "smt-system-z3")]
     if let Some(smt) = smt_ctx {
         if super::smt::should_escalate(state.sym_state.path_constraints()) && smt.has_budget() {
             if let super::smt::SmtResult::Unsat = smt.check_path_feasibility(
@@ -972,7 +972,7 @@ fn fork_at_branch(
     false_blk: BlockId,
     work_queue: &mut VecDeque<ExplorationState>,
     outcomes: &mut Vec<PathOutcome>,
-    #[cfg(feature = "smt")] smt_ctx: &mut Option<super::smt::SmtContext>,
+    #[cfg(feature = "smt-system-z3")] smt_ctx: &mut Option<super::smt::SmtContext>,
 ) -> Option<PathOutcome> {
     let cond_expr = if let Some(pre) = pre_lowered {
         (**pre).clone()
@@ -1031,11 +1031,11 @@ fn fork_at_branch(
     // Enqueue feasible branches; record infeasible immediately.
     // Also check SMT for cross-variable infeasibility.
     let true_infeasible = true_state.env.is_unsat() || {
-        #[cfg(feature = "smt")]
+        #[cfg(feature = "smt-system-z3")]
         {
             smt_check_infeasible(smt_ctx, &true_state)
         }
-        #[cfg(not(feature = "smt"))]
+        #[cfg(not(feature = "smt-system-z3"))]
         false
     };
 
@@ -1050,11 +1050,11 @@ fn fork_at_branch(
     }
 
     let false_infeasible = false_state.env.is_unsat() || {
-        #[cfg(feature = "smt")]
+        #[cfg(feature = "smt-system-z3")]
         {
             smt_check_infeasible(smt_ctx, &false_state)
         }
-        #[cfg(not(feature = "smt"))]
+        #[cfg(not(feature = "smt-system-z3"))]
         false
     };
 
@@ -1076,7 +1076,7 @@ fn fork_at_branch(
 ///
 /// Only invoked when the `smt` feature is enabled and the escalation
 /// predicate fires (cross-variable constraints detected).
-#[cfg(feature = "smt")]
+#[cfg(feature = "smt-system-z3")]
 fn smt_check_infeasible(
     smt_ctx: &mut Option<super::smt::SmtContext>,
     state: &ExplorationState,

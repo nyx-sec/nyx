@@ -963,28 +963,13 @@ export type SurfaceFramework =
   | 'next_server_action';
 
 export type SurfaceHttpMethod =
-  | 'GET'
-  | 'HEAD'
-  | 'POST'
-  | 'PUT'
-  | 'PATCH'
-  | 'DELETE'
-  | 'OPTIONS';
+  'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
 
 export type SurfaceDataStoreKind =
-  | 'sql'
-  | 'key_value'
-  | 'document'
-  | 'blob_store'
-  | 'filesystem'
-  | 'unknown';
+  'sql' | 'key_value' | 'document' | 'blob_store' | 'filesystem' | 'unknown';
 
 export type SurfaceExternalKind =
-  | 'http_api'
-  | 'message_broker'
-  | 'search_index'
-  | 'auth_provider'
-  | 'unknown';
+  'http_api' | 'message_broker' | 'search_index' | 'auth_provider' | 'unknown';
 
 export type SurfaceEdgeKind =
   | 'calls'

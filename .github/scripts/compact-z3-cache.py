@@ -16,8 +16,8 @@ def main():
             scratch = out / "build"
             if not (scratch / "CMakeCache.txt").is_file():
                 continue
-            for installed in out.glob("lib*/libz3.*"):
-                if installed.name not in ("libz3.a", "libz3.lib") or not installed.is_file():
+            for installed in out.glob("lib*/libz3*"):
+                if installed.name not in ("libz3.a", "libz3.lib", "libz3-static.lib") or not installed.is_file():
                     continue
                 # Multi-config generators put one archive in each configuration subdirectory.
                 for archive in (scratch / installed.name, *scratch.glob(f"*/{installed.name}")):
