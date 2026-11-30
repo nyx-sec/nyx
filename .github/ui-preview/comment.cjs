@@ -25,9 +25,12 @@ module.exports = async (
   const logs = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.payload.workflow_run?.id ?? context.runId}`;
   const link = `**[Preview UI](${url})**`;
   const label = old?.body.includes(link) ? link : 'Preview UI';
+  const id = process.env.OFFLINE_ARTIFACT_ID;
+  const download = /^[0-9]+$/.test(id ?? '') ? `${logs}/artifacts/${id}` : logs;
   const text = {
     building: `🟡 ${label} · Building \`${sha}\``,
     ready: `🟢 ${link} · Ready · \`${sha}\``,
+    offline: `🟢 **[Download preview](${download})** · Unzip and open \`index.html\` · \`${sha}\``,
     failed: `🔴 ${label} · [Build failed](${logs}) · \`${sha}\``,
   }[state];
   const body = marker + '\n' + text;

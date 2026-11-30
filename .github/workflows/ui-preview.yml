@@ -38,8 +38,10 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      offline-artifact-id: ${{ steps.offline.outputs.artifact-id }}
     env:
-      NODE_PATH: ${{ github.workspace }}/marketing/pipeline-demo/node_modules
+      NODE_PATH: ${{ github.workspace }}/.github/ui-preview/node_modules
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,7 +51,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            .github/ui-preview/package-lock.json
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache-key: ui-preview
@@ -60,8 +64,8 @@ jobs:
           cargo build --locked --no-default-features --features serve --bin nyx
       - name: Install preview browser
         run: |
-          npm ci --prefix marketing/pipeline-demo --ignore-scripts
-          marketing/pipeline-demo/node_modules/.bin/playwright install --with-deps chromium
+          npm ci --prefix .github/ui-preview --ignore-scripts
+          .github/ui-preview/node_modules/.bin/playwright install --with-deps chromium
       - name: Record two sample scans and exercise the loopback UI
         run: |
           python3 .github/ui-preview/capture.py target/debug/nyx "$RUNNER_TEMP/sample.json" --browser-check
@@ -69,6 +73,19 @@ jobs:
           python3 .github/ui-preview/pack.py src/server/assets/dist "$RUNNER_TEMP/sample.json" "$RUNNER_TEMP/site.json"
       - name: Open sample findings in Chromium
         run: node .github/ui-preview/smoke.cjs "$RUNNER_TEMP/site.json"
+      - name: Build and test the downloadable preview
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          python3 .github/ui-preview/offline.py "$RUNNER_TEMP/site.json" "$RUNNER_TEMP/offline/index.html"
+          node .github/ui-preview/smoke.cjs "$RUNNER_TEMP/site.json" --offline "$RUNNER_TEMP/offline/index.html"
+      - uses: actions/upload-artifact@v7
+        id: offline
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: ui-preview-offline
+          path: ${{ runner.temp }}/offline/index.html
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v7
         with:
           name: ui-preview
@@ -94,8 +111,10 @@ jobs:
           name: ui-preview
           path: ${{ runner.temp }}/nyx-site
       - name: Publish the preview payload
+        id: publish
         if: needs.build.result == 'success'
         env:
+          OFFLINE_ARTIFACT_ID: ${{ needs.build.outputs.offline-artifact-id }}
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -103,10 +122,12 @@ jobs:
       - uses: actions/github-script@v9
         if: always() && !cancelled()
         env:
-          READY: ${{ needs.build.result == 'success' && job.status == 'success' }}
+          OFFLINE_ARTIFACT_ID: ${{ needs.build.outputs.offline-artifact-id }}
+          READY: ${{ needs.build.result == 'success' && job.status == 'success' && steps.publish.outputs.viewer_ready == 'true' }}
         with:
           script: |
-            await require('./.github/ui-preview/comment.cjs')({github, context}, process.env.READY === 'true' ? 'ready' : 'failed')
+            const state = process.env.READY === 'true' ? 'ready' : process.env.OFFLINE_ARTIFACT_ID ? 'offline' : 'failed';
+            await require('./.github/ui-preview/comment.cjs')({github, context}, state)
 
   cleanup:
     if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository

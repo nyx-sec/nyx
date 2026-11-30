@@ -19,6 +19,12 @@ ref="refs/heads/ui-preview/pr-$PR"
 previous=$(git ls-remote "$remote" "$ref" | cut -f1)
 git push --force-with-lease="$ref:$previous" "$remote" "HEAD:$ref"
 # A published payload alone is not yet a clickable preview.
-curl --fail --silent --show-error --location --retry 3 --max-time 20 \
-  "${PREVIEW_VIEWER}?pr=${PR}" --output "$publish_dir/viewer-response.html"
-grep -Fq 'Nyx · Preview UI' "$publish_dir/viewer-response.html"
+if curl --fail --silent --show-error --location --retry 3 --max-time 20 \
+  "${PREVIEW_VIEWER}?pr=${PR}" --output "$publish_dir/viewer-response.html" &&
+  grep -Fq 'Nyx · Preview UI' "$publish_dir/viewer-response.html"; then
+  echo 'viewer_ready=true' >> "$GITHUB_OUTPUT"
+elif [[ ${OFFLINE_ARTIFACT_ID:-} =~ ^[0-9]+$ ]]; then
+  echo 'viewer_ready=false' >> "$GITHUB_OUTPUT"
+else
+  exit 1
+fi

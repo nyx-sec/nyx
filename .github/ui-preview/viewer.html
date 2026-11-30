@@ -9,16 +9,22 @@
   #status{position:absolute;inset:0;display:grid;place-items:center}iframe{display:block}
 </style>
 <div id="status" role="status">Opening preview…</div>
+<!-- offline-payload -->
 <script type="module">
   const status = document.querySelector("#status");
-  const pr = new URLSearchParams(location.search).get("pr");
-  try {
+  async function loadPreview() {
+    const embedded = document.getElementById("preview-data");
+    if (embedded) return JSON.parse(embedded.textContent);
+    const pr = new URLSearchParams(location.search).get("pr");
     if (!/^[1-9]\d{0,8}$/.test(pr ?? "")) throw Error("Choose a preview from its pull request.");
     const url = new URL("https://api.github.com/repos/nyx-sec/nyx/contents/site.json");
     url.searchParams.set("ref", "ui-preview/pr-" + pr);
     const response = await fetch(url, {headers: {Accept: "application/vnd.github.raw+json"}, credentials: "omit", cache: "no-store"});
     if (!response.ok) throw Error("Preview unavailable. Check the status on the pull request.");
-    const {script, style, runtime, sample} = await response.json();
+    return response.json();
+  }
+  try {
+    const {script, style, runtime, sample} = await loadPreview();
     // PR code only runs in an opaque origin. No shared storage or access to the docs.
     const frame = document.createElement("iframe");
     frame.title = "Nyx sample project";

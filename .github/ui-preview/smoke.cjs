@@ -1,12 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
 // Exercise the published viewer and its sandbox using the exact deployment payload.
 async function main() {
   const payload = fs.readFileSync(process.argv[2], 'utf8');
-  const local = process.argv[3];
+  const offline = process.argv[3] === '--offline';
+  const local = offline ? undefined : process.argv[3];
   const data = local ? JSON.parse(payload) : JSON.parse(payload).sample;
   const expected = data['/findings'].findings;
   assert.ok(expected.length >= 2);
@@ -16,21 +18,31 @@ async function main() {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    await page.route('https://preview.test/**', (route) =>
-      route.fulfill({
-        contentType: 'text/html',
-        path: path.join(__dirname, 'viewer.html'),
-      }),
-    );
-    await page.route('https://api.github.com/**', (route) =>
-      route.fulfill({
-        contentType: 'application/json',
-        body: payload,
-      }),
-    );
-    await page.goto(local || 'https://preview.test/?pr=1', {
-      waitUntil: 'domcontentloaded',
-    });
+    if (offline) {
+      await page.context().setOffline(true);
+      await page.goto(pathToFileURL(path.resolve(process.argv[4])).href);
+    } else {
+      await page.route('https://preview.test/**', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          path: path.join(__dirname, 'viewer.html'),
+        }),
+      );
+      await page.route('https://api.github.com/**', (route) =>
+        route.fulfill({
+          contentType: 'application/json',
+          body: payload,
+        }),
+      );
+      await page.goto(local || 'https://preview.test/?pr=1', {
+        waitUntil: 'domcontentloaded',
+      });
+    }
+    if (!local) {
+      const frame = page.locator('iframe');
+      await frame.waitFor();
+      assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts');
+    }
     const app = local ? page : page.frameLocator('iframe');
     if (local) await app.locator('aside a[href="/findings"]').click();
     const flowFinding = expected
