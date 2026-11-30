@@ -7,11 +7,6 @@ on:
       - 'frontend/**'
       - 'src/server/**'
       - 'src/commands/serve.rs'
-      - 'tests/fixtures/cross_file_ts_ssrf/*.ts'
-      - 'tests/fixtures/realistic/path_traversal/path_traversal*.py'
-      - 'tests/fixtures/realistic/fs_promises/path_traversal_fs_promises_require.ts'
-      - '.github/ui-preview/**'
-      - '.github/workflows/ui-preview.yml'
 
 permissions:
   contents: read

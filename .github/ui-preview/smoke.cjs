@@ -32,7 +32,7 @@ async function main() {
       waitUntil: 'domcontentloaded',
     });
     const app = local ? page : page.frameLocator('iframe');
-    await app.locator('aside a[href="/findings"]').click();
+    if (local) await app.locator('aside a[href="/findings"]').click();
     const flowFinding = expected
       .map((f) => data['/findings/' + f.index])
       .find(
