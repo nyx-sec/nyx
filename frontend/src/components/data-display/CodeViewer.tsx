@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiGet } from '../../api/client';
-import { highlightSyntax, escapeHtml } from '../../utils/syntaxHighlight';
+import { highlightSyntax } from '../../utils/syntaxHighlight';
 import type { FileResponse, ExplorerFinding } from '../../api/types';
 
 interface LineHighlights {
@@ -174,7 +174,7 @@ export function CodeViewer({
             <span
               className="line-content"
               dangerouslySetInnerHTML={{
-                __html: highlightSyntax(escapeHtml(l.content), lang),
+                __html: highlightSyntax(l.content, lang),
               }}
             />
           </div>

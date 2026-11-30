@@ -55,7 +55,7 @@ export function AppLayout() {
       {
         id: 'go-surface',
         group: 'Navigate',
-        label: 'Attack surface',
+        label: 'Surface map',
         to: '/surface',
       },
       {

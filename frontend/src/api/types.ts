@@ -340,6 +340,7 @@ export interface OverviewResponse {
 export interface HealthComponent {
   label: string;
   score: number;
+  adjustment?: number;
   weight: number;
   detail: string;
 }

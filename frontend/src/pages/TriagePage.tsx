@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from 'react';
 import { Link } from 'react-router-dom';
+import { useToast } from '../contexts/ToastContext';
 import { findingPath, useFindings } from '../api/queries/findings';
 import {
   useTriageAudit,
@@ -934,6 +935,7 @@ export function TriagePage() {
   const deleteSuppression = useDeleteSuppression();
   const triageExport = useTriageExport();
   const triageImport = useTriageImport();
+  const toast = useToast();
 
   const findings = useMemo(() => findingsPage?.findings ?? [], [findingsPage]);
   const auditEntries = useMemo(() => auditData?.entries ?? [], [auditData]);
@@ -1088,31 +1090,23 @@ export function TriagePage() {
 
   const handleExport = useCallback(() => {
     triageExport.mutate(undefined, {
-      onSuccess: (result) => {
-        const r = result as { exported?: number; suppression_rules?: number };
-        alert(
-          `Exported ${r.exported ?? 0} decisions and ${r.suppression_rules ?? 0} suppression rules to .nyx/triage.json\n\nCommit this file to share triage decisions with your team.`,
-        );
-      },
-      onError: (err) => {
-        alert('Export failed: ' + err.message);
-      },
+      onSuccess: () => toast.success('Saved to .nyx/triage.json'),
+      onError: (err) => toast.error(err.message, 'Export failed'),
     });
-  }, [triageExport]);
+  }, [toast, triageExport]);
 
   const handleImport = useCallback(() => {
     triageImport.mutate(undefined, {
-      onSuccess: (result) => {
-        const r = result as { imported?: number; total_in_file?: number };
-        alert(
-          `Imported ${r.imported ?? 0} of ${r.total_in_file ?? 0} decisions from .nyx/triage.json`,
-        );
+      onSuccess: ({ imported, total_in_file, suppression_rules }) => {
+        const decisions = `${imported} of ${total_in_file} ${total_in_file === 1 ? 'decision' : 'decisions'}`;
+        const rules = suppression_rules
+          ? ` and ${suppression_rules} suppression ${suppression_rules === 1 ? 'rule' : 'rules'}`
+          : '';
+        toast.success(`Imported ${decisions}${rules}`);
       },
-      onError: (err) => {
-        alert('Import failed: ' + err.message);
-      },
+      onError: (err) => toast.error(err.message, 'Import failed'),
     });
-  }, [triageImport]);
+  }, [toast, triageImport]);
 
   if (findingsLoading) return <LoadingState message="Loading triage data..." />;
   if (findingsError) {
@@ -1194,11 +1188,19 @@ export function TriagePage() {
               </span>
             )
           ) : null}
-          <button className="btn btn-sm" onClick={handleExport}>
+          <button
+            className="btn btn-sm"
+            onClick={handleExport}
+            disabled={triageExport.isPending || triageImport.isPending}
+          >
             Export
           </button>
           {syncStatus?.file_exists && (
-            <button className="btn btn-sm" onClick={handleImport}>
+            <button
+              className="btn btn-sm"
+              onClick={handleImport}
+              disabled={triageExport.isPending || triageImport.isPending}
+            >
               Import
             </button>
           )}

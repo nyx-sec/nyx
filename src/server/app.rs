@@ -512,6 +512,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overview_grade_depends_on_the_current_completed_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let app = build_router(state.clone());
+        let (_, empty) = get_json(&app, "/api/overview").await;
+        assert!(empty.get("health").is_none());
+
+        let findings = vec![finding("current", "evidence"); 24];
+        store_snapshot(&state, &root, "current", "2025-02-01", &findings);
+        let (_, first) = get_json(&app, "/api/overview").await;
+        assert!(first["health"]["score"].is_number());
+        assert!(first.get("posture").is_none());
+
+        store_snapshot(&state, &root, "older", "2025-01-01", &[]);
+        let idx = Indexer::from_pool("_triage", &state.db_pool_for(&root).unwrap()).unwrap();
+        idx.set_triage_state(
+            &crate::server::models::compute_fingerprint(&findings[0]),
+            "false_positive",
+            "Reviewed",
+            "set_state",
+        )
+        .unwrap();
+        let (_, reviewed) = get_json(&app, "/api/overview").await;
+        assert_ne!(first["triage_coverage"], reviewed["triage_coverage"]);
+        assert_ne!(first["new_since_last"], reviewed["new_since_last"]);
+        assert_eq!(first["health"], reviewed["health"]);
+
+        store_snapshot(&state, &root, "clean", "2025-03-01", &[]);
+        let mut record = idx.get_scan("clean").unwrap().unwrap();
+        // Legacy snapshots may omit the file count. Neither those nor an
+        // explicit zero establish coverage in the absence of findings.
+        for count in [None, Some(0)] {
+            record.files_scanned = count;
+            idx.insert_scan(&record).unwrap();
+            let (_, ungraded) = get_json(&app, "/api/overview").await;
+            assert_eq!(ungraded["latest_scan_id"], "clean");
+            assert!(ungraded.get("health").is_none());
+        }
+        record.files_scanned = Some(12);
+        record.files_skipped = Some(12);
+        idx.insert_scan(&record).unwrap();
+        let (_, clean) = get_json(&app, "/api/overview").await;
+        assert_eq!(clean["health"]["score"], 100);
+        assert_eq!(clean["health"]["grade"], "A");
+    }
+
+    #[tokio::test]
     async fn overview_queue_and_delta_match_the_linked_finding_lists() {
         let dir = tempfile::tempdir().unwrap();
         let root = project_root(dir.path(), "project");

@@ -1,11 +1,12 @@
 import { Link, useNavigate } from 'react-router-dom';
 import { useHealth } from '../api/queries/health';
-import { useOverview, useOverviewTrends } from '../api/queries/overview';
+import { useOverview } from '../api/queries/overview';
+import { findingPath, useFindings } from '../api/queries/findings';
 import { usePinBaseline, useUnpinBaseline } from '../api/mutations/baseline';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { HorizontalBarChart } from '../components/charts/HorizontalBarChart';
-import { LineChart } from '../components/charts/LineChart';
+import { sourcePath } from '../utils/sourceLocation';
 import { OverviewIcon } from '../components/icons/Icons';
 import { truncPath } from '../utils/truncPath';
 import {
@@ -20,14 +21,13 @@ import {
   SuppressionHygieneCard,
   BaselinePinControl,
 } from '../components/overview/OverviewWidgets';
-import type { OverviewCount, ScanSummary, Insight } from '../api/types';
+import type { OverviewCount, ScanSummary } from '../api/types';
 import { usePageTitle } from '../hooks/usePageTitle';
 
 export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
   usePageTitle('Overview');
   const navigate = useNavigate();
   const { data: overview, isLoading, error, refetch } = useOverview();
-  const { data: trends } = useOverviewTrends();
   const { data: health } = useHealth();
   const pinBaseline = usePinBaseline();
   const unpinBaseline = useUnpinBaseline();
@@ -63,262 +63,238 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
     );
   }
 
-  const openSeverities = (['HIGH', 'MEDIUM', 'LOW'] as const)
-    .map((level) => ({ level, count: overview.open_by_severity[level] ?? 0 }))
-    .filter(({ count }) => count > 0);
-  const openCount = openSeverities.reduce((sum, item) => sum + item.count, 0);
-  const firstLevel = openSeverities[0]?.level;
-  const queueUrl = (level: string) => `/findings?severity=${level}&status=open`;
   const compareUrl =
     overview.previous_scan_id && overview.latest_scan_id
-      ? `/scans/compare/${overview.previous_scan_id}/${overview.latest_scan_id}`
+      ? `/scans/compare/${encodeURIComponent(overview.previous_scan_id)}/${encodeURIComponent(overview.latest_scan_id)}`
       : undefined;
-
-  const categoryItems = (overview.issue_categories || [])
+  const categoryItems = (overview.issue_categories ?? [])
     .slice(0, 8)
     .map((b) => ({ label: b.label, value: b.count, color: 'var(--accent)' }));
-
-  const trendData = (trends || []).map((t) => ({
-    label: t.timestamp,
-    value: t.total,
-  }));
-
-  const hotSinks = overview.hot_sinks || [];
+  const confidence = overview.confidence_distribution;
+  const showConfidence =
+    confidence &&
+    confidence.high + confidence.medium + confidence.low + confidence.none > 0;
+  const owasp = (overview.owasp_buckets ?? []).filter(
+    (bucket) => bucket.count > 0,
+  );
   const topFiles = overview.weighted_top_files ?? [];
+  const languages = overview.language_health ?? [];
+  const sinks = overview.hot_sinks ?? [];
+  const hygiene = overview.suppression_hygiene;
+  const showHygiene =
+    hygiene &&
+    hygiene.fingerprint_level +
+      hygiene.file_level +
+      hygiene.rule_level +
+      hygiene.rule_in_file_level >
+      0;
 
   return (
     <div className="overview-page page-shell">
-      <section className="overview-queue" aria-labelledby="queue-heading">
-        <div>
-          {overview.latest_scan_id && (
-            <Link
-              className="queue-scan"
-              to={`/scans/${overview.latest_scan_id}`}
-            >
-              Latest scan
-              {overview.latest_scan_at && (
-                <>
-                  {' '}
-                  ·{' '}
-                  <time dateTime={overview.latest_scan_at}>
-                    {new Date(overview.latest_scan_at).toLocaleString(
-                      undefined,
-                      {
-                        month: 'short',
-                        day: 'numeric',
-                        hour: 'numeric',
-                        minute: '2-digit',
-                      },
-                    )}
-                  </time>
-                </>
-              )}
-            </Link>
-          )}
-          <h1 id="queue-heading">
-            {openCount.toLocaleString()} open{' '}
-            {openCount === 1 ? 'finding' : 'findings'}
-          </h1>
-        </div>
-        {openSeverities.length > 1 && (
-          <div className="queue-distribution">
-            <div className="queue-meter" aria-hidden="true">
-              {openSeverities.map(({ level, count }) => (
-                <span
-                  className={`severity-${level.toLowerCase()}`}
-                  key={level}
-                  style={{ flexGrow: count }}
-                />
-              ))}
-            </div>
-            <div className="queue-legend">
-              {openSeverities.map(({ level, count }) => (
-                <Link to={queueUrl(level)} key={level}>
-                  <i
-                    aria-hidden="true"
-                    className={`severity-${level.toLowerCase()}`}
-                  />
-                  {count} {level.toLowerCase()}
-                </Link>
-              ))}
-            </div>
-          </div>
-        )}
-        {firstLevel ? (
-          <Link className="btn btn-primary" to={queueUrl(firstLevel)}>
-            Review {firstLevel.toLowerCase()} severity{' '}
-            <span aria-hidden="true">→</span>
-          </Link>
-        ) : (
-          <Link className="btn btn-sm" to="/findings">
-            All findings <span aria-hidden="true">→</span>
-          </Link>
-        )}
-      </section>
+      <HealthScoreCard
+        health={overview.health}
+        total={overview.total_findings}
+        openBySeverity={overview.open_by_severity}
+        latestScanId={overview.latest_scan_id}
+        latestScanAt={overview.latest_scan_at}
+      />
       {compareUrl && (
         <Link to={compareUrl} className="queue-comparison">
           <span>Since previous scan</span>
-          <strong>{overview.new_since_last} new</strong>
+          <strong>
+            {overview.new_since_last} new
+            {overview.posture?.reintroduced_count
+              ? ` (${overview.posture.reintroduced_count} returned)`
+              : ''}
+          </strong>
           <strong>{overview.fixed_since_last} no longer reported</strong>
           <span className="compare-link">
             Compare <span aria-hidden="true">→</span>
           </span>
         </Link>
       )}
-      <div className="overview-table-grid review-tables">
+      <div className="overview-evidence-grid">
+        <OpenFindingsCard />
+        {(categoryItems.length > 0 || showConfidence || owasp.length > 0) && (
+          <div className="overview-signal-grid">
+            {(categoryItems.length > 0 || showConfidence) && (
+              <div className="overview-signal-stack">
+                {categoryItems.length > 0 && (
+                  <section className="card">
+                    <h2 className="card-header">Issue categories</h2>
+                    <HorizontalBarChart items={categoryItems} width={285} />
+                  </section>
+                )}
+                {showConfidence && (
+                  <section className="card">
+                    <h2 className="card-header">Confidence distribution</h2>
+                    <ConfidenceDistributionChart dist={confidence} />
+                  </section>
+                )}
+              </div>
+            )}
+            {owasp.length > 0 && (
+              <section className="card">
+                <h2 className="card-header">OWASP Top 10 (2021)</h2>
+                <OwaspChart buckets={owasp} />
+              </section>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="overview-table-grid overview-support-grid">
+        {languages.length > 0 && (
+          <section className="card">
+            <h2 className="card-header">Findings by language</h2>
+            <LanguageHealthTable rows={languages} />
+          </section>
+        )}
         {topFiles.length > 0 && (
           <section className="card">
             <h2 className="card-header">Top affected files</h2>
             <WeightedTopFiles files={topFiles} scanRoot={health?.scan_root} />
           </section>
         )}
-        {trendData.length >= 2 && (
+        {overview.top_rules.length > 0 && (
           <section className="card">
-            <h2 className="card-header">Findings over time</h2>
-            <LineChart points={trendData} height={160} />
-          </section>
-        )}
-      </div>
-      <section className="card overview-runs">
-        <h2 className="card-header">Recent scans</h2>
-        <RecentScansTable
-          scans={overview.recent_scans}
-          currentBaselineId={overview.baseline?.scan_id}
-          onRowClick={(scan) => navigate(`/scans/${scan.id}`)}
-          onPinBaseline={(id) => pinBaseline.mutate(id)}
-        />
-        {overview.baseline && (
-          <BaselinePinControl
-            baseline={overview.baseline}
-            latestScanId={overview.latest_scan_id}
-            onPin={(id) => pinBaseline.mutate(id)}
-            onUnpin={() => unpinBaseline.mutate()}
-            isPending={pinBaseline.isPending || unpinBaseline.isPending}
-          />
-        )}
-      </section>
-      <details className="overview-analytics">
-        <summary>Scan analytics</summary>
-        {overview.health && (
-          <HealthScoreCard
-            health={overview.health}
-            posture={overview.posture}
-          />
-        )}
-        <div className="overview-distributions">
-          <div className="card">
-            <div className="card-header">Issue Categories</div>
-            <HorizontalBarChart items={categoryItems} />
-          </div>
-          <div className="card">
-            <div className="card-header">Confidence Distribution</div>
-            {overview.confidence_distribution ? (
-              <ConfidenceDistributionChart
-                dist={overview.confidence_distribution}
-              />
-            ) : (
-              <div className="empty-state" style={{ padding: 16 }}>
-                <p>No data</p>
-              </div>
-            )}
-          </div>
-          <div className="card">
-            <div className="card-header">OWASP Top 10 (2021)</div>
-            {overview.owasp_buckets && overview.owasp_buckets.length > 0 ? (
-              <OwaspChart buckets={overview.owasp_buckets} />
-            ) : (
-              <div className="empty-state" style={{ padding: 16 }}>
-                <p>No OWASP-mapped findings.</p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Per-language + Top Files */}
-        <div className="overview-table-grid">
-          <div className="card">
-            <div className="card-header">Per-Language Posture</div>
-            <LanguageHealthTable rows={overview.language_health || []} />
-          </div>
-        </div>
-
-        {/* Top Rules + Top Directories (or Hot Sinks when taint findings exist) */}
-        <div className="overview-table-grid">
-          <div className="card">
-            <div className="card-header">Top Rules Triggered</div>
+            <h2 className="card-header">Top rules</h2>
             <CompactTable
               items={overview.top_rules}
               nameLabel="Rule"
               countLabel="Findings"
+              linkFor={(rule) =>
+                `/findings?rule_id=${encodeURIComponent(rule.name)}`
+              }
             />
-          </div>
-          <div className="card">
-            <div className="card-header">Top Directories</div>
+          </section>
+        )}
+        {overview.top_directories.length > 0 && (
+          <section className="card">
+            <h2 className="card-header">Top directories</h2>
             <CompactTable
               items={overview.top_directories}
               nameLabel="Directory"
               countLabel="Findings"
               truncate
             />
-          </div>
-        </div>
-
-        {hotSinks.length > 0 && (
-          <div className="overview-table-grid">
-            <div className="card card-full">
-              <div className="card-header">Hot Sinks (taint flow)</div>
-              <HotSinksList sinks={hotSinks} />
-            </div>
-          </div>
+          </section>
         )}
-
-        {overview.backlog && <BacklogCard backlog={overview.backlog} />}
-
-        {/* Scanner Quality + Hygiene */}
-        <div className="overview-table-grid">
-          <div className="card">
-            <div className="card-header">Scanner Quality</div>
-            {overview.scanner_quality ? (
-              <ScannerQualityPanel
-                quality={overview.scanner_quality}
-                crossFileRatio={overview.cross_file_ratio}
-              />
-            ) : (
-              <div className="empty-state" style={{ padding: 16 }}>
-                <p>No engine metrics available</p>
-              </div>
-            )}
-          </div>
-          <div className="card">
-            <div className="card-header">Suppression Hygiene</div>
-            {overview.suppression_hygiene ? (
-              <SuppressionHygieneCard hygiene={overview.suppression_hygiene} />
-            ) : (
-              <div className="empty-state" style={{ padding: 16 }}>
-                <p>No suppressions</p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="overview-table-grid">
-          <div className="card">
-            <div className="card-header">Insights</div>
-            {overview.insights.length > 0 ? (
-              <div className="insight-list">
-                {overview.insights.map((insight, i) => (
-                  <InsightCard key={i} insight={insight} />
-                ))}
-              </div>
-            ) : (
-              <div className="empty-state" style={{ padding: 16 }}>
-                <p>Nothing to flag.</p>
-              </div>
-            )}
-          </div>
-        </div>
-      </details>
+        {sinks.length > 0 && (
+          <section className="card">
+            <h2 className="card-header">Frequent sink calls</h2>
+            <HotSinksList sinks={sinks} />
+          </section>
+        )}
+        {overview.scanner_quality && (
+          <section className="card">
+            <h2 className="card-header">Analysis coverage</h2>
+            <ScannerQualityPanel
+              quality={overview.scanner_quality}
+              crossFileRatio={overview.cross_file_ratio}
+            />
+          </section>
+        )}
+        {showHygiene && (
+          <section className="card">
+            <h2 className="card-header">Suppressions</h2>
+            <SuppressionHygieneCard hygiene={hygiene} />
+          </section>
+        )}
+      </div>
+      {overview.backlog && <BacklogCard backlog={overview.backlog} />}
+      {overview.recent_scans.length > 0 && (
+        <section className="card overview-runs">
+          <h2 className="card-header">Recent scans</h2>
+          <RecentScansTable
+            scans={overview.recent_scans}
+            currentBaselineId={overview.baseline?.scan_id}
+            onRowClick={(scan) => navigate(`/scans/${scan.id}`)}
+            onPinBaseline={(id) => pinBaseline.mutate(id)}
+          />
+          {overview.baseline && (
+            <BaselinePinControl
+              baseline={overview.baseline}
+              latestScanId={overview.latest_scan_id}
+              onPin={(id) => pinBaseline.mutate(id)}
+              onUnpin={() => unpinBaseline.mutate()}
+              isPending={pinBaseline.isPending || unpinBaseline.isPending}
+            />
+          )}
+        </section>
+      )}
     </div>
+  );
+}
+
+function OpenFindingsCard() {
+  const { data, isLoading, error, refetch } = useFindings({
+    status: 'open',
+    sort_by: 'severity',
+    sort_dir: 'asc',
+    per_page: 5,
+  });
+  return (
+    <section className="card overview-findings-card">
+      <header className="overview-card-heading">
+        <h2 className="card-header">Open findings</h2>
+        <Link to="/findings?status=open&sort_by=severity&sort_dir=asc">
+          View all <span aria-hidden="true">→</span>
+        </Link>
+      </header>
+      {isLoading ? (
+        <LoadingState message="Loading findings…" />
+      ) : error ? (
+        <ErrorState
+          title="Could not load findings"
+          error={error}
+          onRetry={() => refetch()}
+        />
+      ) : data?.findings.length ? (
+        <table className="overview-finding-table">
+          <thead>
+            <tr>
+              <th>Finding</th>
+              <th>Severity</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.findings.map((finding) => {
+              const title = finding.message?.trim() || finding.rule_id;
+              return (
+                <tr key={findingPath(finding.index, finding)}>
+                  <td>
+                    <Link
+                      className="finding-title"
+                      title={title}
+                      to={findingPath(finding.index, finding)}
+                    >
+                      {title}
+                    </Link>
+                    <code className="finding-location" title={finding.path}>
+                      {sourcePath(
+                        finding.path,
+                        finding.scan_root ?? data.scan_root,
+                      )}
+                      :{finding.line}
+                    </code>
+                  </td>
+                  <td>
+                    <span
+                      className={`badge badge-${finding.severity.toLowerCase()}`}
+                    >
+                      {finding.severity}
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : (
+        <p className="overview-queue-empty">No open findings.</p>
+      )}
+    </section>
   );
 }
 
@@ -329,7 +305,7 @@ interface CompactTableProps {
   nameLabel: string;
   countLabel: string;
   truncate?: boolean;
-  onRowClick?: (item: OverviewCount) => void;
+  linkFor?: (item: OverviewCount) => string;
 }
 
 function CompactTable({
@@ -337,7 +313,7 @@ function CompactTable({
   nameLabel,
   countLabel,
   truncate,
-  onRowClick,
+  linkFor,
 }: CompactTableProps) {
   if (!items || items.length === 0) {
     return (
@@ -359,13 +335,14 @@ function CompactTable({
         {items.map((item) => {
           const displayName = truncate ? truncPath(item.name, 45) : item.name;
           return (
-            <tr
-              key={item.name}
-              className={onRowClick ? 'clickable' : undefined}
-              onClick={onRowClick ? () => onRowClick(item) : undefined}
-              title={item.name}
-            >
-              <td>{displayName}</td>
+            <tr key={item.name} title={item.name}>
+              <td>
+                {linkFor ? (
+                  <Link to={linkFor(item)}>{displayName}</Link>
+                ) : (
+                  displayName
+                )}
+              </td>
               <td>{item.count}</td>
             </tr>
           );
@@ -455,31 +432,5 @@ function RecentScansTable({
         })}
       </tbody>
     </table>
-  );
-}
-
-interface InsightCardProps {
-  insight: Insight;
-}
-
-function InsightCard({ insight }: InsightCardProps) {
-  const navigate = useNavigate();
-
-  return (
-    <div className={`insight-card insight-${insight.severity}`}>
-      <span>{insight.message}</span>
-      {insight.action_url && (
-        <a
-          href={insight.action_url}
-          className="nav-link-internal"
-          onClick={(e) => {
-            e.preventDefault();
-            navigate(insight.action_url!);
-          }}
-        >
-          View &rarr;
-        </a>
-      )}
-    </div>
   );
 }

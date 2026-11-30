@@ -4,7 +4,7 @@ import { findingPath, useFinding } from '../api/queries/findings';
 import { useBulkTriage } from '../api/mutations/triage';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { truncPath } from '../utils/truncPath';
-import { escapeHtml, highlightSyntax } from '../utils/syntaxHighlight';
+import { highlightSyntax } from '../utils/syntaxHighlight';
 import { parseNoteText } from '../utils/parseNote';
 import { findingToMarkdown } from '../utils/findingMarkdown';
 import { CopyMarkdownButton } from '../components/CopyMarkdownButton';
@@ -481,7 +481,7 @@ function CodePreview({
             <span
               className="line-content"
               dangerouslySetInnerHTML={{
-                __html: highlightSyntax(escapeHtml(line), lang),
+                __html: highlightSyntax(line, lang),
               }}
             />
           </div>

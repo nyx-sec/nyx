@@ -14,7 +14,6 @@
   }
   function list(result, params) {
     const fields = {
-      status: 'triage_state',
       verification: 'dynamic_verdict',
       file: 'path',
     };
@@ -48,7 +47,10 @@
       );
     const sort = params.get('sort_by');
     if (sort) {
-      const levels = { low: 1, medium: 2, high: 3 };
+      const levels =
+        sort === 'severity'
+          ? { high: 0, medium: 1, low: 2 }
+          : { low: 1, medium: 2, high: 3 };
       const key = (f) => {
         if (sort === 'severity' || sort === 'confidence')
           return levels[f[sort]?.toLowerCase()] ?? 0;
@@ -66,6 +68,7 @@
     const page = Math.max(1, Number(params.get('page') || 1));
     const perPage = Math.max(1, Number(params.get('per_page') || 50));
     return {
+      scan_root: result.scan_root,
       page,
       per_page: perPage,
       total: findings.length,
@@ -103,7 +106,11 @@
           : `/findings/${row.index}`;
         const previous = reviewed(routes[detail] ?? row);
         const note = body.note ?? previous.triage_note ?? '';
-        edits.set(fp, { triage_state: body.state, triage_note: note });
+        edits.set(fp, {
+          status: body.state,
+          triage_state: body.state,
+          triage_note: note,
+        });
         audit.unshift({
           id: -audit.length - 1,
           fingerprint: fp,
@@ -128,8 +135,7 @@
       const findings = routes['/findings'].findings.map(reviewed);
       const open = {};
       for (const f of findings) {
-        if (f.triage_state === 'open')
-          open[f.severity] = (open[f.severity] ?? 0) + 1;
+        if (f.status === 'open') open[f.severity] = (open[f.severity] ?? 0) + 1;
       }
       return Response.json({
         ...routes[path],

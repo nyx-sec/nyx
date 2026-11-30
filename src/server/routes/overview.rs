@@ -109,36 +109,17 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     let suppression_hygiene = Some(compute_suppression_hygiene(idx, findings));
     let backlog = Some(compute_backlog(idx, findings, &history));
     let baseline = compute_baseline_info(idx, &root, findings);
-    let posture = Some(build_posture(
-        new_since_last,
-        fixed_since_last,
-        reintroduced_count,
-        &history,
-        summary.total,
-    ));
-    let health = Some(crate::server::health::compute(
-        &crate::server::health::HealthInputs {
-            summary: &summary,
-            findings,
-            triage_coverage,
+    let posture = previous_scan_id.as_ref().map(|_| {
+        build_posture(
             new_since_last,
             fixed_since_last,
-            reintroduced: reintroduced_count,
-            // Files-scanned proxy for repo size, used for size-aware
-            // severity dampening in `health::compute`.
-            repo_files: scanner_quality
-                .as_ref()
-                .map(|q| q.files_scanned)
-                .filter(|&f| f > 0),
-            backlog: backlog.as_ref(),
-            // Trend is meaningless without ≥2 completed scans ,
-            // matches the first-scan check `compare_to_current` uses.
-            has_history: history.scans.len() >= 2,
-            // Suppression-hygiene modifier, populated when the
-            // suppression panel was computable for this scan.
-            blanket_suppression_rate: suppression_hygiene.as_ref().map(|s| s.blanket_rate),
-        },
-    ));
+            reintroduced_count,
+            &history,
+        )
+    });
+    let health = latest_completed
+        .filter(|scan| scan.files_scanned > 0 || !findings.is_empty())
+        .map(|scan| crate::server::health::score_scan(findings, Some(scan.files_scanned), &root));
 
     Json(OverviewResponse {
         open_by_severity,
@@ -1050,22 +1031,7 @@ fn build_posture(
     fixed_since_last: usize,
     reintroduced: usize,
     history: &ScanHistory,
-    current_total: usize,
 ) -> PostureSummary {
-    // First-scan case: no prior data to diff against. Saying "stable / no change"
-    // is misleading, we genuinely don't know yet.
-    if history.scans.len() <= 1 {
-        return PostureSummary {
-            trend: "unknown".into(),
-            severity: "info".into(),
-            message: format!(
-                "First scan: {current_total} finding{} detected. Re-scan to compare.",
-                plural(current_total)
-            ),
-            reintroduced_count: 0,
-        };
-    }
-
     let net = fixed_since_last as i64 - new_since_last as i64;
     let trend_slope = history.trend_slope();
 

@@ -1,8 +1,6 @@
-import React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type {
   HealthScore,
-  PostureSummary,
   BacklogStats,
   ConfidenceDistribution,
   ScannerQuality,
@@ -21,80 +19,143 @@ import { truncPath } from '../../utils/truncPath';
 
 export function HealthScoreCard({
   health,
-  posture,
+  total,
+  openBySeverity,
+  latestScanId,
+  latestScanAt,
 }: {
-  health: HealthScore;
-  posture?: PostureSummary;
+  health?: HealthScore;
+  total: number;
+  openBySeverity: Record<string, number>;
+  latestScanId?: string;
+  latestScanAt?: string;
 }) {
-  const gradeClass = `grade-${health.grade.toLowerCase()}`;
-  const gradeAccent =
-    health.grade === 'A' || health.grade === 'B'
-      ? 'var(--green)'
-      : health.grade === 'C'
-        ? 'var(--amber)'
-        : 'var(--red)';
+  const severities = ['HIGH', 'MEDIUM', 'LOW'] as const;
+  const open = severities.reduce(
+    (sum, level) => sum + (openBySeverity[level] ?? 0),
+    0,
+  );
+  const grade = health?.grade.toLowerCase();
+  const hasAdjustments =
+    health &&
+    health.components.length > 0 &&
+    health.components.every((factor) => typeof factor.adjustment === 'number');
   return (
-    <div
-      className="card health-card"
-      style={{ '--health-accent': gradeAccent } as React.CSSProperties}
+    <section
+      className="card health-card overview-health"
+      aria-labelledby="health-title"
+      data-grade={grade}
     >
-      <div className="health-eyebrow">Health Score</div>
-      <div className="health-headline">
-        <div className={`health-grade-block ${gradeClass}`}>
-          <span className="health-grade-letter">{health.grade}</span>
-        </div>
-        <div className="health-headline-text">
-          <div className="health-summary">
-            <span className="health-number">{health.score}</span>
-            <span className="health-of">/ 100</span>
-          </div>
-          {posture && (
-            <div className={`health-posture posture-${posture.severity}`}>
-              {posture.message}
+      <header className="overview-health-header">
+        <h1 id="health-title" className="health-eyebrow">
+          Health score
+        </h1>
+        {latestScanId && (
+          <Link
+            className="queue-scan"
+            to={`/scans/${encodeURIComponent(latestScanId)}`}
+          >
+            Latest scan
+            {latestScanAt && (
+              <>
+                {' '}
+                ·{' '}
+                <time dateTime={latestScanAt}>
+                  {new Date(latestScanAt).toLocaleString(undefined, {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })}
+                </time>
+              </>
+            )}
+          </Link>
+        )}
+      </header>
+      <div className="overview-health-body">
+        <div className="overview-health-score">
+          {health && (
+            <div
+              className={`health-grade-block grade-${grade}`}
+              aria-label={`Grade ${health.grade}`}
+            >
+              <span className="health-grade-letter">{health.grade}</span>
             </div>
           )}
+          <div className="health-headline-text">
+            {health ? (
+              <div className="health-summary">
+                <span className="health-number">{health.score}</span>
+                <span className="health-of">/ 100</span>
+              </div>
+            ) : (
+              <span className="health-no-score">
+                {total === 0
+                  ? 'No scanned files recorded'
+                  : 'Score unavailable'}
+              </span>
+            )}
+            <Link to="/findings" className="health-finding-count">
+              {total.toLocaleString()} {total === 1 ? 'finding' : 'findings'}
+            </Link>
+          </div>
         </div>
-        <div className="health-components">
-          {health.components
-            .filter((c) => c.label !== 'Trend' || c.weight > 0)
-            .map((c) => {
-              const barColor =
-                c.score >= 70
-                  ? 'var(--green)'
-                  : c.score >= 40
-                    ? 'var(--amber)'
-                    : 'var(--red)';
-              return (
-                <div
-                  className="health-component"
-                  key={c.label}
-                  title={c.detail}
-                >
-                  <div className="health-component-label">{c.label}</div>
-                  <div className="health-component-bar-track">
-                    <div
-                      className="health-component-fill"
-                      style={{ width: `${c.score}%`, background: barColor }}
-                    />
-                  </div>
-                  <div className="health-component-score">{c.score}</div>
-                </div>
-              );
-            })}
+        <div className="overview-severities">
+          <h2 className="health-eyebrow">Open by severity</h2>
+          {severities.map((level) => {
+            const count = openBySeverity[level] ?? 0;
+            return (
+              <Link
+                key={level}
+                className="overview-severity-row"
+                aria-label={`${count} open ${level.toLowerCase()} severity ${count === 1 ? 'finding' : 'findings'}`}
+                to={`/findings?severity=${level}&status=open`}
+              >
+                <span>{level.toLowerCase()}</span>
+                <span className="overview-severity-track" aria-hidden="true">
+                  <span
+                    style={{
+                      width: `${open ? (100 * count) / open : 0}%`,
+                      background: `var(--sev-${level.toLowerCase()})`,
+                    }}
+                  />
+                </span>
+                <strong>{count.toLocaleString()}</strong>
+              </Link>
+            );
+          })}
         </div>
       </div>
-    </div>
-  );
-}
-
-// ── PostureBanner ──────────────────────────────────────────────────────────
-
-export function PostureBanner({ posture }: { posture: PostureSummary }) {
-  return (
-    <div className={`posture-banner posture-${posture.severity}`}>
-      <span className="posture-dot" aria-hidden />
-      <span className="posture-message">{posture.message}</span>
-    </div>
+      {hasAdjustments && (
+        <details className="overview-score-details">
+          <summary>Score details</summary>
+          <dl>
+            <div>
+              <dt>Starting score</dt>
+              <dd>100</dd>
+            </div>
+            {health.components.map((factor) => (
+              <div key={factor.label}>
+                <dt>
+                  {factor.label}
+                  <small>{factor.detail}</small>
+                </dt>
+                <dd>
+                  {(factor.adjustment ?? 0).toLocaleString(undefined, {
+                    signDisplay: 'exceptZero',
+                  })}
+                </dd>
+              </div>
+            ))}
+            <div>
+              <dt>Health score</dt>
+              <dd>{health.score}</dd>
+            </div>
+          </dl>
+        </details>
+      )}
+    </section>
   );
 }
 

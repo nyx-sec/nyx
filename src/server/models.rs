@@ -746,11 +746,13 @@ pub struct HealthScore {
 /// Single line item in the health-score breakdown.
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthComponent {
-    /// Human label (e.g. "Severity pressure", "Trend", "Triage").
+    /// Name of the calculation step.
     pub label: String,
-    /// 0–100, already inverted so higher = healthier.
+    /// Score remaining after this step, starting from 100.
     pub score: u8,
-    /// Weight applied when blending into the final score (0.0–1.0).
+    /// Signed point change from the previous step.
+    pub adjustment: i16,
+    /// Retained for clients that display component weights. Each step applies in full.
     pub weight: f64,
     /// Short rationale shown in tooltip.
     pub detail: String,

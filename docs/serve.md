@@ -62,41 +62,39 @@ Links from findings, scan history, and comparisons retain the project and scan. 
 
 ### Overview and Health Score
 
-Overview opens with the review queue. Select a severity to see its open findings. Top affected files, recent runs, and changes since the previous scan sit below the queue. Expand **Scan analytics** for the Health Score and OWASP breakdown.
+Overview opens with the latest scan’s grade. Select the finding count to see every finding, or a severity bar to see open findings at that level. The open findings table links directly to each finding’s evidence. The charts below show where findings cluster across files, languages, and categories.
 
 #### How the Health Score is calculated
 
-Two things drive the score. The density of risk in the codebase, and hard guardrails that decide what the grade can mean.
+The grade uses the findings and file count from the latest completed scan. The score starts at 100. A scan that covered at least one file and reported no findings earns an A. A scan with no findings and a zero or unknown file count has no grade. Older scans with findings can still be graded when their file count is missing.
 
-Each finding contributes weight = `severity_base × confidence_factor × verdict_factor × context_factor`:
+**Finding density** counts security and reliability findings. Each contributes its severity weight multiplied by its credibility. Credibility combines confidence, symbolic evidence and source context, capped at 1.2 per finding.
 
-- Severity base: HIGH 10, MEDIUM 3, LOW (security) 0.5
-- Confidence: High 1.0, Medium 0.6, Low 0.3
-- Symex verdict: Confirmed 1.2, NotAttempted 1.0, Inconclusive 0.7, Infeasible 0.1
-- Context: cross-file taint flow 1.15, intra-file flow 1.0, AST-only or no flow 0.75, test path 0.3
-
-Quality lints (rule IDs containing `.quality.`) skip the per-finding weight and instead apply a saturating drag, capped at 15 points (so 1000 unwrap lints don't grade worse than 300 do). Total weight gets divided by `sqrt(files / 100)`, clamped between 1 and roughly 22, so a 100-file repo and a 50000-file repo see different denominators but a monorepo can't dilute its way out of a real HIGH.
-
-The result feeds a log curve into a 0 to 100 base, minus the quality drag. Then HIGH guardrails apply, keyed on the *credibility-adjusted* HIGH count rather than the raw count:
-
-| effective HIGH | ceiling |
+| Factor | Weights |
 |---|---|
-| 0 | 100 |
-| 1 | 85 |
-| 2 | 78 |
-| 3 to 5 | 68 |
-| 6 to 10 | 58 |
-| 11+ | 45 |
+| Severity | High 10, medium 3, low 0.5 |
+| Confidence | High 1, medium 0.6, low 0.3, unspecified 0.5 |
+| Symbolic evidence | Confirmed 1.2, unattempted or absent 1, inconclusive 0.7, infeasible 0.1 |
+| Source context | Cross-file flow 1.15, same-file flow 1, no recorded flow 0.75. A recognized test path uses 0.3. |
 
-A repo with zero effective HIGHs never grades below C 70. That floor is the structural promise that the score isn't an automated F-machine for projects that have lots of LOW noise but no critical issues.
+Divide the weighted sum by `sqrt(scanned files / 100)`, using a file count between 100 and 50,000. A missing file count uses a divisor of 1. Scanned files include files whose analysis was reused. The density score is `100 − 22 × log10(1 + density / 4)`, with a minimum of 0.
 
-Modifiers in the ±5 range nudge the result for trend (only after the second scan), triage coverage (only when total findings ≥ 20), reintroduced findings, and stale HIGHs more than 30 days old.
+**Quality advisories** deduct 0.05 points each, up to 15 points. **High-severity limits** then apply to the sum of credibility across high-severity security and reliability findings, rounded to the nearest whole number.
 
-#### What the score doesn't measure
+| Weighted high-severity count | Score limit |
+|---|---|
+| 0 | Minimum 70 |
+| 1 | Maximum 85 |
+| 2 | Maximum 78 |
+| 3–5 | Maximum 68 |
+| 6–10 | Maximum 58 |
+| 11 or more | Maximum 45 |
 
-It's a Nyx-finding-pressure metric, not a security audit. Score 100 means Nyx didn't find anything under its current rules and language coverage; it doesn't certify the absence of vulnerabilities. The score doesn't see runtime config, IAM, secret stores, dependency CVEs, or anything outside the source tree being scanned. A repo of mostly Kotlin (where Nyx coverage is thin) will score artificially well because most of the code never gets evaluated.
+The final score is rounded to a whole number. A starts at 90, B at 80, C at 70 and D at 60. Scores below 60 earn F. The score breakdown reports the point change and running subtotal for each applicable step.
 
-Ceilings are calibrated for the current scanner false-positive rates. As symex coverage and rule precision improve, the ceilings may tighten.
+Review status, false-positive labels, suppression decisions, finding age and changes since previous scans are tracked separately. The grade stays tied to the evidence the scan recorded. An infeasible symbolic path carries less weight. A runtime verification attempt that fails to confirm a finding leaves its static evidence in place.
+
+The grade reflects Nyx's coverage of the source files and rules in that scan. Runtime configuration, IAM policies, secret stores and dependency advisories fall outside its scope. Projects with limited language coverage may receive high grades with little code evaluated.
 
 ### Findings and Finding detail
 

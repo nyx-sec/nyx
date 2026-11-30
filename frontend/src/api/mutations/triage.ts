@@ -73,18 +73,30 @@ export function useDeleteSuppression() {
 }
 
 export function useTriageExport() {
+  const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<unknown>('/triage/export'),
+    mutationFn: () =>
+      apiPost<{ exported: number; suppression_rules: number }>(
+        '/triage/export',
+      ),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ['triage', 'sync-status'] }),
   });
 }
 
 export function useTriageImport() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<unknown>('/triage/import'),
+    mutationFn: () =>
+      apiPost<{
+        imported: number;
+        total_in_file: number;
+        suppression_rules: number;
+      }>('/triage/import'),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['triage'] });
       qc.invalidateQueries({ queryKey: ['findings'] });
+      qc.invalidateQueries({ queryKey: ['overview'] });
     },
   });
 }

@@ -44,7 +44,35 @@ async function main() {
       assert.equal(await frame.getAttribute('sandbox'), 'allow-scripts');
     }
     const app = local ? page : page.frameLocator('iframe');
-    if (local) await app.locator('aside a[href="/findings"]').click();
+    const banner = app.locator('.overview-health');
+    const health = data['/overview'].health;
+    assert.equal(
+      await banner.locator('.health-grade-letter').innerText(),
+      health.grade,
+    );
+    assert.equal(
+      await banner.locator('.health-number').innerText(),
+      String(health.score),
+    );
+    const rowLink = app
+      .locator('.overview-finding-table .finding-title')
+      .first();
+    const rowHref = await rowLink.getAttribute('href');
+    const row = expected.find(
+      (f) =>
+        rowHref ===
+        `/targets/${encodeURIComponent(f.target_id)}/scans/${encodeURIComponent(f.scan_id)}/findings/${f.index}`,
+    );
+    assert.ok(
+      row && row.triage_state === 'open',
+      'Overview links to an open finding in the current scan',
+    );
+    await rowLink.click();
+    assert.equal(
+      await app.locator('.status-control').getAttribute('data-fingerprint'),
+      row.fingerprint,
+    );
+    await app.locator('aside a[href="/findings"]').click();
     const flowFinding = expected
       .map((f) => data['/findings/' + f.index])
       .find(
@@ -96,6 +124,24 @@ async function main() {
       .click();
     await app.locator('.status-trigger-investigating').waitFor();
     assert.ok((await status.innerText()).includes(note));
+    await app.locator('aside a[href="/"]').click();
+    assert.equal(
+      await banner.locator('.health-number').innerText(),
+      String(health.score),
+    );
+    await app.locator('aside a[href="/triage"]').click();
+    const importButton = app.getByRole('button', {
+      name: 'Import',
+      exact: true,
+    });
+    await importButton.waitFor();
+    if (local) {
+      await importButton.click();
+      await app
+        .getByRole('status')
+        .filter({ hasText: /Imported \d+ of \d+/ })
+        .waitFor();
+    }
     await app.locator('aside a[href="/scans"]').click();
     await app.locator('main tbody tr').last().click();
     await app
