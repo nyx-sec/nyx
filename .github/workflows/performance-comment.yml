@@ -41,7 +41,7 @@ jobs:
       head: ${{ steps.source.outputs.head }}
       report-id: ${{ steps.source.outputs.report-id }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           sparse-checkout: .github/scripts
@@ -73,7 +73,7 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           # Render JSON using the trusted PR base or the reporter's default-branch commit.
           ref: ${{ github.event.pull_request.base.sha || github.sha }}

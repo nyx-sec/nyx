@@ -63,7 +63,7 @@ jobs:
     if: needs.changes.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -112,7 +112,7 @@ jobs:
           exit 1
 
       - &checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - &download-cli
         name: Download eval CLI
@@ -137,7 +137,7 @@ jobs:
 
       - name: Cache OWASP BenchmarkJava (1.2beta)
         id: cache-owasp
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .eval-corpus/owasp_benchmark_v1.2
           key: owasp-benchmark-1.2beta
@@ -189,7 +189,7 @@ jobs:
 
       - name: Set up Node 20
         if: env.CORPUS_LANGUAGE == 'node'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: "20"
 
@@ -207,13 +207,13 @@ jobs:
 
       - name: Set up Python
         if: env.CORPUS_LANGUAGE == 'python'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Set up Go
         if: env.CORPUS_LANGUAGE == 'go'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: "1.22"
 
@@ -226,7 +226,7 @@ jobs:
 
       - name: Cache ${{ env.CORPUS }}
         id: cache-corpus
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .eval-corpus/${{ env.CORPUS }}
           key: ${{ env.CORPUS_LANGUAGE == 'node' && 'jsts' || 'polyglot' }}-${{ env.CORPUS }}-${{ env.CORPUS_REF }}

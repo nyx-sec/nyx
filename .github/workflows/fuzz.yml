@@ -36,7 +36,7 @@ jobs:
     if: github.event_name == 'schedule' && github.event.schedule == '25 9 * * 1-6'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: nightly
@@ -59,7 +59,7 @@ jobs:
     env:
       FUZZ_TARGET: scan_bytes
     steps: &fuzz-steps
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # cargo-fuzz needs nightly for the libFuzzer codegen flags.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -74,7 +74,7 @@ jobs:
         with:
           tool: cargo-fuzz
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -87,7 +87,7 @@ jobs:
           npm run build
 
       - name: Restore fuzz corpus
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: fuzz/corpus/${{ env.FUZZ_TARGET }}
           key: fuzz-corpus-${{ env.FUZZ_TARGET }}-${{ github.sha }}
@@ -216,7 +216,7 @@ jobs:
           - cap: html_escape
             harness: tests/dynamic_fixtures/python/xss_positive.py
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -225,7 +225,7 @@ jobs:
             .
             fuzz/dynamic_corpus
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -241,7 +241,7 @@ jobs:
         working-directory: fuzz/dynamic_corpus
         run: cargo build
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 
