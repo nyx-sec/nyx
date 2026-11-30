@@ -5,7 +5,7 @@ All notable changes to Nyx are documented here. The format is based on [Keep a C
 ## [Unreleased]
 
 - The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
-- Overview leads with the latest scan’s grade, severity counts, and a short table of open findings. The grade follows the evidence in that scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
+- Overview restores the grade banner with a visual score breakdown, aligned repository charts, and a compact table of open findings. The grade follows the evidence in the latest scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
 - Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
 
 ## [0.9.0] - 2026-11-30

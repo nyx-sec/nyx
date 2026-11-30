@@ -20,21 +20,10 @@ import { truncPath } from '../../utils/truncPath';
 export function HealthScoreCard({
   health,
   total,
-  openBySeverity,
-  latestScanId,
-  latestScanAt,
 }: {
   health?: HealthScore;
   total: number;
-  openBySeverity: Record<string, number>;
-  latestScanId?: string;
-  latestScanAt?: string;
 }) {
-  const severities = ['HIGH', 'MEDIUM', 'LOW'] as const;
-  const open = severities.reduce(
-    (sum, level) => sum + (openBySeverity[level] ?? 0),
-    0,
-  );
   const grade = health?.grade.toLowerCase();
   const hasAdjustments =
     health &&
@@ -46,86 +35,56 @@ export function HealthScoreCard({
       aria-labelledby="health-title"
       data-grade={grade}
     >
-      <header className="overview-health-header">
-        <h1 id="health-title" className="health-eyebrow">
-          Health score
-        </h1>
-        {latestScanId && (
-          <Link
-            className="queue-scan"
-            to={`/scans/${encodeURIComponent(latestScanId)}`}
+      <h1 id="health-title" className="health-eyebrow">
+        Health score
+      </h1>
+      <div className="health-headline">
+        {health && (
+          <div
+            className={`health-grade-block grade-${grade}`}
+            aria-label={`Grade ${health.grade}`}
           >
-            Latest scan
-            {latestScanAt && (
-              <>
-                {' '}
-                ·{' '}
-                <time dateTime={latestScanAt}>
-                  {new Date(latestScanAt).toLocaleString(undefined, {
-                    month: 'short',
-                    day: 'numeric',
-                    hour: 'numeric',
-                    minute: '2-digit',
-                  })}
-                </time>
-              </>
-            )}
-          </Link>
-        )}
-      </header>
-      <div className="overview-health-body">
-        <div className="overview-health-score">
-          {health && (
-            <div
-              className={`health-grade-block grade-${grade}`}
-              aria-label={`Grade ${health.grade}`}
-            >
-              <span className="health-grade-letter">{health.grade}</span>
-            </div>
-          )}
-          <div className="health-headline-text">
-            {health ? (
-              <div className="health-summary">
-                <span className="health-number">{health.score}</span>
-                <span className="health-of">/ 100</span>
-              </div>
-            ) : (
-              <span className="health-no-score">
-                {total === 0
-                  ? 'No scanned files recorded'
-                  : 'Score unavailable'}
-              </span>
-            )}
-            <Link to="/findings" className="health-finding-count">
-              {total.toLocaleString()} {total === 1 ? 'finding' : 'findings'}
-            </Link>
+            <span className="health-grade-letter">{health.grade}</span>
           </div>
+        )}
+        <div className="health-headline-text">
+          {health ? (
+            <div className="health-summary">
+              <span className="health-number">{health.score}</span>
+              <span className="health-of">/ 100</span>
+            </div>
+          ) : (
+            <span className="health-no-score">
+              {total === 0 ? 'No scanned files recorded' : 'Score unavailable'}
+            </span>
+          )}
+          <Link to="/findings" className="health-finding-count">
+            {total.toLocaleString()} {total === 1 ? 'finding' : 'findings'}
+          </Link>
         </div>
-        <div className="overview-severities">
-          <h2 className="health-eyebrow">Open by severity</h2>
-          {severities.map((level) => {
-            const count = openBySeverity[level] ?? 0;
-            return (
-              <Link
-                key={level}
-                className="overview-severity-row"
-                aria-label={`${count} open ${level.toLowerCase()} severity ${count === 1 ? 'finding' : 'findings'}`}
-                to={`/findings?severity=${level}&status=open`}
-              >
-                <span>{level.toLowerCase()}</span>
-                <span className="overview-severity-track" aria-hidden="true">
-                  <span
-                    style={{
-                      width: `${open ? (100 * count) / open : 0}%`,
-                      background: `var(--sev-${level.toLowerCase()})`,
-                    }}
+        {hasAdjustments && (
+          <div
+            className="health-components"
+            role="group"
+            aria-labelledby="factor-title"
+          >
+            <div className="health-factor-title" id="factor-title">
+              Score after each factor
+            </div>
+            {health.components.map((factor) => (
+              <div className="health-component" key={factor.label}>
+                <span className="health-component-label">{factor.label}</span>
+                <div className="health-component-bar-track" aria-hidden="true">
+                  <div
+                    className="health-component-fill"
+                    style={{ width: `${factor.score}%` }}
                   />
-                </span>
-                <strong>{count.toLocaleString()}</strong>
-              </Link>
-            );
-          })}
-        </div>
+                </div>
+                <span className="health-component-score">{factor.score}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       {hasAdjustments && (
         <details className="overview-score-details">

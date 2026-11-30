@@ -62,7 +62,7 @@ Links from findings, scan history, and comparisons retain the project and scan. 
 
 ### Overview and Health Score
 
-Overview opens with the latest scan’s grade. Select the finding count to see every finding, or a severity bar to see open findings at that level. The open findings table links directly to each finding’s evidence. The charts below show where findings cluster across files, languages, and categories.
+Overview opens with the latest scan’s grade. Each bar shows the score after one step in the calculation. Expand **Score details** for the arithmetic, or select the finding count to see every result. The charts show where findings cluster across files, languages, and categories. The short table links directly to the evidence for each open finding.
 
 #### How the Health Score is calculated
 

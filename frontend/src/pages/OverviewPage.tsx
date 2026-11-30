@@ -68,8 +68,34 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
       ? `/scans/compare/${encodeURIComponent(overview.previous_scan_id)}/${encodeURIComponent(overview.latest_scan_id)}`
       : undefined;
   const categoryItems = (overview.issue_categories ?? [])
+    .filter((bucket) => bucket.count > 0)
     .slice(0, 8)
     .map((b) => ({ label: b.label, value: b.count, color: 'var(--accent)' }));
+  const durations = overview.recent_scans
+    .filter((scan) => scan.status === 'completed')
+    .flatMap((scan, index) => {
+      const seconds = scan.duration_secs;
+      if (seconds == null || !Number.isFinite(seconds) || seconds < 0)
+        return [];
+      const date = scan.started_at ? new Date(scan.started_at) : undefined;
+      return [
+        {
+          id: scan.id,
+          label:
+            ['Latest', 'Previous'][index] ??
+            date?.toLocaleDateString(undefined, {
+              month: 'short',
+              day: 'numeric',
+            }) ??
+            scan.id.slice(0, 8),
+          title: date?.toLocaleString(),
+          value: seconds,
+          valueLabel: formatDuration(seconds),
+          to: `/scans/${encodeURIComponent(scan.id)}`,
+        },
+      ];
+    })
+    .slice(0, 5);
   const confidence = overview.confidence_distribution;
   const showConfidence =
     confidence &&
@@ -78,7 +104,9 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
     (bucket) => bucket.count > 0,
   );
   const topFiles = overview.weighted_top_files ?? [];
-  const languages = overview.language_health ?? [];
+  const languages = (overview.language_health ?? []).filter(
+    (row) => row.findings > 0,
+  );
   const sinks = overview.hot_sinks ?? [];
   const hygiene = overview.suppression_hygiene;
   const showHygiene =
@@ -94,62 +122,79 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
       <HealthScoreCard
         health={overview.health}
         total={overview.total_findings}
-        openBySeverity={overview.open_by_severity}
-        latestScanId={overview.latest_scan_id}
-        latestScanAt={overview.latest_scan_at}
       />
-      {compareUrl && (
-        <Link to={compareUrl} className="queue-comparison">
-          <span>Since previous scan</span>
-          <strong>
-            {overview.new_since_last} new
-            {overview.posture?.reintroduced_count
-              ? ` (${overview.posture.reintroduced_count} returned)`
-              : ''}
-          </strong>
-          <strong>{overview.fixed_since_last} no longer reported</strong>
-          <span className="compare-link">
-            Compare <span aria-hidden="true">→</span>
-          </span>
-        </Link>
-      )}
-      <div className="overview-evidence-grid">
-        <OpenFindingsCard />
-        {(categoryItems.length > 0 || showConfidence || owasp.length > 0) && (
-          <div className="overview-signal-grid">
-            {(categoryItems.length > 0 || showConfidence) && (
-              <div className="overview-signal-stack">
-                {categoryItems.length > 0 && (
-                  <section className="card">
-                    <h2 className="card-header">Issue categories</h2>
-                    <HorizontalBarChart items={categoryItems} width={285} />
-                  </section>
-                )}
-                {showConfidence && (
-                  <section className="card">
-                    <h2 className="card-header">Confidence distribution</h2>
-                    <ConfidenceDistributionChart dist={confidence} />
-                  </section>
-                )}
-              </div>
+      {overview.latest_scan_id && (
+        <div className="overview-scan-meta">
+          <div>
+            <Link to={`/scans/${encodeURIComponent(overview.latest_scan_id)}`}>
+              Latest scan
+            </Link>
+            {overview.latest_scan_at && (
+              <time dateTime={overview.latest_scan_at}>
+                {new Date(overview.latest_scan_at).toLocaleString()}
+              </time>
             )}
-            {owasp.length > 0 && (
-              <section className="card">
-                <h2 className="card-header">OWASP Top 10 (2021)</h2>
-                <OwaspChart buckets={owasp} />
-              </section>
+            {overview.scanner_quality && (
+              <span>
+                {overview.scanner_quality.files_scanned.toLocaleString()}{' '}
+                {overview.scanner_quality.files_scanned === 1
+                  ? 'file'
+                  : 'files'}{' '}
+                scanned
+              </span>
+            )}
+            {overview.latest_scan_duration_secs != null && (
+              <span>{formatDuration(overview.latest_scan_duration_secs)}</span>
             )}
           </div>
+          {compareUrl && (
+            <Link to={compareUrl} className="overview-comparison">
+              <span>
+                {overview.new_since_last} new
+                {overview.posture?.reintroduced_count
+                  ? ` (${overview.posture.reintroduced_count} returned)`
+                  : ''}{' '}
+                · {overview.fixed_since_last} no longer reported
+              </span>
+              <strong>
+                Compare scans <span aria-hidden="true">→</span>
+              </strong>
+            </Link>
+          )}
+        </div>
+      )}
+      <div className="overview-data-grid">
+        {durations.length > 1 && (
+          <section className="card">
+            <h2 className="card-header">Scan duration</h2>
+            <HorizontalBarChart items={durations} />
+          </section>
         )}
-      </div>
-
-      <div className="overview-table-grid overview-support-grid">
+        {categoryItems.length > 0 && (
+          <section className="card">
+            <h2 className="card-header">Issue categories</h2>
+            <HorizontalBarChart items={categoryItems} />
+          </section>
+        )}
+        {owasp.length > 0 && (
+          <section className="card">
+            <h2 className="card-header">OWASP Top 10 (2021)</h2>
+            <OwaspChart buckets={owasp} />
+          </section>
+        )}
         {languages.length > 0 && (
           <section className="card">
             <h2 className="card-header">Findings by language</h2>
             <LanguageHealthTable rows={languages} />
           </section>
         )}
+        {showConfidence && (
+          <section className="card">
+            <h2 className="card-header">Confidence distribution</h2>
+            <ConfidenceDistributionChart dist={confidence} />
+          </section>
+        )}
+        {overview.total_findings > 0 && <OpenFindingsCard />}
         {topFiles.length > 0 && (
           <section className="card">
             <h2 className="card-header">Top affected files</h2>
@@ -173,7 +218,14 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
           <section className="card">
             <h2 className="card-header">Top directories</h2>
             <CompactTable
-              items={overview.top_directories}
+              items={overview.top_directories.map((directory) => ({
+                ...directory,
+                name:
+                  sourcePath(
+                    directory.name.replace(/[\\/]+$/, '') + '/',
+                    health?.scan_root,
+                  ) || '.',
+              }))}
               nameLabel="Directory"
               countLabel="Findings"
               truncate
@@ -202,7 +254,9 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
           </section>
         )}
       </div>
-      {overview.backlog && <BacklogCard backlog={overview.backlog} />}
+      {overview.backlog?.age_buckets.some((bucket) => bucket.count > 0) && (
+        <BacklogCard backlog={overview.backlog} />
+      )}
       {overview.recent_scans.length > 0 && (
         <section className="card overview-runs">
           <h2 className="card-header">Recent scans</h2>
@@ -227,13 +281,20 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
   );
 }
 
+function formatDuration(seconds: number) {
+  return seconds < 1
+    ? `${Math.round(seconds * 1000)} ms`
+    : `${seconds.toLocaleString(undefined, { maximumFractionDigits: 1 })} s`;
+}
+
 function OpenFindingsCard() {
   const { data, isLoading, error, refetch } = useFindings({
     status: 'open',
     sort_by: 'severity',
     sort_dir: 'asc',
-    per_page: 5,
+    per_page: 3,
   });
+  if (data && !data.findings.length) return null;
   return (
     <section className="card overview-findings-card">
       <header className="overview-card-heading">
@@ -259,7 +320,7 @@ function OpenFindingsCard() {
             </tr>
           </thead>
           <tbody>
-            {data.findings.map((finding) => {
+            {data.findings.slice(0, 3).map((finding) => {
               const title = finding.message?.trim() || finding.rule_id;
               return (
                 <tr key={findingPath(finding.index, finding)}>
@@ -405,7 +466,7 @@ function RecentScansTable({
               </td>
               <td>
                 {scan.duration_secs != null
-                  ? `${scan.duration_secs.toFixed(1)}s`
+                  ? formatDuration(scan.duration_secs)
                   : '-'}
               </td>
               <td>{scan.finding_count ?? '-'}</td>

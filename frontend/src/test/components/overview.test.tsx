@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -7,7 +7,7 @@ import { HealthScoreCard } from '@/components/overview/OverviewWidgets';
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('opens score details and links severity counts, queue rows, and comparison to their results', async () => {
+it('shows running factor scores, opens score details, and links queue rows and comparison to their results', async () => {
   const overview = {
     state: 'fresh',
     open_by_severity: { HIGH: 1 },
@@ -45,7 +45,7 @@ it('opens score details and links severity counts, queue rows, and comparison to
         status: 'open',
         sort_by: 'severity',
         sort_dir: 'asc',
-        per_page: '5',
+        per_page: '3',
       });
       return Response.json({
         scan_root: '/project',
@@ -83,13 +83,20 @@ it('opens score details and links severity counts, queue rows, and comparison to
     'href',
     '/findings',
   );
-  expect(
-    screen.getByRole('link', { name: '1 open high severity finding' }),
-  ).toHaveAttribute('href', '/findings?severity=HIGH&status=open');
-  expect(
-    screen.getByRole('link', { name: /since previous scan/i }),
-  ).toHaveAttribute('href', '/scans/compare/old/new');
-  expect(screen.getByText('2 new (1 returned)')).toBeVisible();
+  const factors = screen.getByRole('group', {
+    name: 'Score after each factor',
+  });
+  expect(within(factors).getByText('Finding density')).toBeVisible();
+  expect(within(factors).getByText('80')).toBeVisible();
+  expect(screen.getByRole('link', { name: /compare scans/i })).toHaveAttribute(
+    'href',
+    '/scans/compare/old/new',
+  );
+  expect(screen.getByRole('link', { name: 'Latest scan' })).toHaveAttribute(
+    'href',
+    '/scans/new',
+  );
+  expect(screen.getByText(/2 new \(1 returned\)/)).toBeVisible();
   const details = screen.getByText('Score details').closest('details')!;
   expect(details.open).toBe(false);
   screen.getByText('Score details').click();
@@ -100,17 +107,36 @@ it('opens score details and links severity counts, queue rows, and comparison to
 it('shows the completed scan when there are no recorded files to grade', () => {
   render(
     <MemoryRouter>
-      <HealthScoreCard
-        total={0}
-        openBySeverity={{}}
-        latestScanId="empty-scan"
-      />
+      <HealthScoreCard total={0} />
     </MemoryRouter>,
   );
   expect(screen.getByText('No scanned files recorded')).toBeVisible();
-  expect(screen.getByRole('link', { name: 'Latest scan' })).toHaveAttribute(
+  expect(screen.getByRole('link', { name: '0 findings' })).toHaveAttribute(
     'href',
-    '/scans/empty-scan',
+    '/findings',
   );
+  expect(
+    screen.queryByRole('group', { name: 'Score after each factor' }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText('Score details')).not.toBeInTheDocument();
+});
+
+it('keeps historical grades without presenting legacy weights as additive factors', () => {
+  render(
+    <MemoryRouter>
+      <HealthScoreCard
+        total={2}
+        health={{
+          grade: 'B',
+          score: 82,
+          components: [
+            { label: 'Risk trend', score: 96, detail: '', weight: 0.2 },
+          ],
+        }}
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByText('82')).toBeVisible();
+  expect(screen.queryByText('Risk trend')).not.toBeInTheDocument();
   expect(screen.queryByText('Score details')).not.toBeInTheDocument();
 });

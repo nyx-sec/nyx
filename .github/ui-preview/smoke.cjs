@@ -48,6 +48,14 @@ async function main() {
     const banner = app.locator('.overview-health');
     const health = data['/overview'].health;
     assert.equal(
+      await banner
+        .locator('.health-eyebrow')
+        .first()
+        .evaluate((el) => getComputedStyle(el).fontFamily),
+      await banner.evaluate((el) => getComputedStyle(el).fontFamily),
+      'The health heading should use the dashboard typeface',
+    );
+    assert.equal(
       await banner.locator('.health-grade-letter').innerText(),
       health.grade,
     );
@@ -55,10 +63,46 @@ async function main() {
       await banner.locator('.health-number').innerText(),
       String(health.score),
     );
+    const breakdown = banner.locator('details');
+    await breakdown.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    const fillsBanner = await breakdown.locator('dl').evaluate((rows) => {
+      const card = rows.closest('.overview-health');
+      const style = getComputedStyle(card);
+      const right =
+        card.getBoundingClientRect().right -
+        parseFloat(style.borderRightWidth) -
+        parseFloat(style.paddingRight);
+      return Math.abs(right - rows.getBoundingClientRect().right) <= 2;
+    });
+    assert.ok(
+      fillsBanner,
+      'The score breakdown should reach the right edge of the card content',
+    );
+    await page.keyboard.press('Enter');
     const rowLink = app
       .locator('.overview-finding-table .finding-title')
       .first();
     const rowHref = await rowLink.getAttribute('href');
+    const chartRow = await app
+      .locator('.overview-data-grid')
+      .evaluate((grid) => {
+        const cards = Array.from(grid.children).map((card) =>
+          card.getBoundingClientRect(),
+        );
+        return cards
+          .filter((card) => Math.abs(card.top - cards[0].top) < 1)
+          .map((card) => [card.width, card.bottom]);
+      });
+    assert.ok(chartRow.length >= 2, 'Desktop should show charts side by side');
+    assert.ok(
+      chartRow.every(
+        ([width, bottom]) =>
+          Math.abs(width - chartRow[0][0]) <= 1 &&
+          Math.abs(bottom - chartRow[0][1]) <= 1,
+      ),
+      'Peer charts should share their column width and bottom edge',
+    );
     const row = expected.find(
       (f) =>
         rowHref ===
