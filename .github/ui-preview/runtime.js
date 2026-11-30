@@ -125,6 +125,8 @@
     }
     if (method !== 'GET')
       return offline('This action requires a local Nyx server.', 405);
+    if (q.has('target_id') && q.get('target_id') !== target.id)
+      return offline('Target not found.', 404);
     if (path === '/findings' || /^\/scans\/[^/]+\/findings$/.test(path)) {
       const result = routes[path];
       return result
@@ -162,7 +164,7 @@
       for (const key of [...q.keys()]) if (key !== 'path') q.delete(key);
     }
     const exact = path + (q.size ? '?' + q : '');
-    let result = routes[exact] ?? routes[path];
+    let result = Object.hasOwn(routes, exact) ? routes[exact] : routes[path];
     if (result === undefined)
       return offline('This selection is outside the sample scan.', 404);
     if (result?.fingerprint) result = reviewed(result);

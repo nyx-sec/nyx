@@ -1,6 +1,11 @@
 import { queryOptions, useQuery } from '@tanstack/react-query';
 import { apiGet } from '../client';
-import type { TreeEntry, SymbolEntry, ExplorerFinding } from '../types';
+import type {
+  TreeEntry,
+  SymbolEntry,
+  ExplorerFinding,
+  ReturnInputs,
+} from '../types';
 
 export function explorerTreeQuery(path?: string) {
   return queryOptions({
@@ -12,14 +17,14 @@ export function explorerTreeQuery(path?: string) {
   });
 }
 
-export function useExplorerSymbols(path: string | null) {
+export function useExplorerSymbols(path: string | null, targetId?: string) {
   return useQuery({
-    queryKey: ['explorer', 'symbols', path],
-    queryFn: ({ signal }) =>
-      apiGet<SymbolEntry[]>(
-        `/explorer/symbols?path=${encodeURIComponent(path!)}`,
-        signal,
-      ),
+    queryKey: ['explorer', 'symbols', path, targetId],
+    queryFn: ({ signal }) => {
+      const qs = new URLSearchParams({ path: path! });
+      if (targetId) qs.set('target_id', targetId);
+      return apiGet<SymbolEntry[]>(`/explorer/symbols?${qs}`, signal);
+    },
     enabled: !!path,
   });
 }
@@ -33,5 +38,23 @@ export function useExplorerFindings(path: string | null) {
         signal,
       ),
     enabled: !!path,
+  });
+}
+
+export function useReturnInputs(
+  path: string,
+  summaryId: string,
+  targetId?: string,
+) {
+  return useQuery({
+    queryKey: ['explorer', 'return-inputs', path, summaryId, targetId],
+    queryFn: ({ signal }) => {
+      const qs = new URLSearchParams({ path, summary_id: summaryId });
+      if (targetId) qs.set('target_id', targetId);
+      return apiGet<ReturnInputs | null>(
+        `/explorer/return-inputs?${qs}`,
+        signal,
+      );
+    },
   });
 }

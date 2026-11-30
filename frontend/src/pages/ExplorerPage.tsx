@@ -11,6 +11,11 @@ import { highlightsForFile } from '../utils/sourceLocation';
 import { useDebugFunctions } from '../api/queries/debug';
 import { ApiError } from '../api/client';
 import { FileTree } from '../components/data-display/FileTree';
+import {
+  IndexedSymbolButton,
+  type LabeledSymbol,
+  ReturnInputsPanel,
+} from '../components/data-display/IndexedFunction';
 import { CodeViewer } from '../components/data-display/CodeViewer';
 import { LoadingState } from '../components/ui/LoadingState';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -27,7 +32,12 @@ import { SymexAnalysisPanel } from './debug/SymexPage';
 import { PointerAnalysisPanel } from './debug/PointerViewerPage';
 import { TypeFactsAnalysisPanel } from './debug/TypeFactsPage';
 import { AuthAnalysisPanel } from './debug/AuthAnalysisPage';
-import type { TreeEntry, FindingView, ExplorerFinding } from '../api/types';
+import type {
+  TreeEntry,
+  SymbolEntry,
+  FindingView,
+  ExplorerFinding,
+} from '../api/types';
 
 type ExplorerMode = 'tree' | 'symbols' | 'hotspots';
 type ExplorerView =
@@ -123,6 +133,7 @@ export function ExplorerPage() {
           | 'file'
           | 'view'
           | 'function'
+          | 'symbol'
           | 'line'
           | 'finding'
           | 'target_id'
@@ -156,8 +167,15 @@ export function ExplorerPage() {
     }
   }, [currentView, rawView, updateExplorerParams]);
 
-  const { data: symbolEntries, error: symbolsError } =
-    useExplorerSymbols(rawFile);
+  const { data: indexedSymbols, error: symbolsError } = useExplorerSymbols(
+    loadingTargets ? null : rawFile,
+    activeTarget?.id,
+  );
+
+  const symbolEntries = useMemo(
+    () => indexedSymbols && labelSymbols(indexedSymbols),
+    [indexedSymbols],
+  );
 
   const closureSymbolCount = useMemo(
     () => symbolEntries?.filter((s) => s.func_kind === 'closure').length ?? 0,
@@ -184,6 +202,7 @@ export function ExplorerPage() {
       updateExplorerParams({
         file: path,
         function: null,
+        symbol: null,
         finding: null,
         target_id: null,
         scan_id: null,
@@ -204,7 +223,7 @@ export function ExplorerPage() {
   } = useFileTree(selectedFile, handleFileSelect);
 
   const { data: functions, isLoading: functionsLoading } = useDebugFunctions(
-    currentViewConfig.supportsFunction || rawFunction ? selectedFile : null,
+    currentViewConfig.supportsFunction ? selectedFile : null,
   );
   const selectedFunction =
     rawFunction && functions?.some((fn) => fn.name === rawFunction)
@@ -212,7 +231,7 @@ export function ExplorerPage() {
       : null;
 
   useEffect(() => {
-    if (!rawFunction) {
+    if (!rawFunction || isCodeView) {
       return;
     }
 
@@ -234,7 +253,7 @@ export function ExplorerPage() {
       );
       updateExplorerParams({ function: null }, true);
     }
-  }, [functions, rawFunction, selectedFile, updateExplorerParams]);
+  }, [functions, isCodeView, rawFunction, selectedFile, updateExplorerParams]);
 
   const { data: findings } = useExplorerFindings(selectedFile);
   const { data: fullFinding } = useFinding(
@@ -261,10 +280,36 @@ export function ExplorerPage() {
   const handleFunctionChange = useCallback(
     (fnName: string | null) => {
       setInvalidFunctionNotice(null);
-      updateExplorerParams({ function: fnName });
+      updateExplorerParams({ function: fnName, symbol: null });
     },
     [updateExplorerParams],
   );
+
+  const symbolId = params.get('symbol');
+  // Debug views select by bare name. Only reuse that selection in Code
+  // when the index identifies one declaration unambiguously.
+  const namedMatches =
+    rawFunction && !symbolId
+      ? symbolEntries?.filter((s) => s.name === rawFunction)
+      : undefined;
+  const selectedSymbol = symbolId
+    ? symbolEntries?.find((s) => s.summary_id === symbolId)
+    : namedMatches?.length === 1
+      ? namedMatches[0]
+      : undefined;
+
+  function handleSymbolSelect(symbol: SymbolEntry) {
+    setInvalidFunctionNotice(null);
+    updateExplorerParams({
+      view: 'code',
+      symbol:
+        isCodeView && selectedSymbol?.summary_id === symbol.summary_id
+          ? null
+          : symbol.summary_id,
+      function: null,
+      target_id: activeTarget?.id ?? null,
+    });
+  }
 
   const selectedEntry = findEntry(rootEntries, loadedChildren, selectedFile);
   const language = selectedEntry?.language || '';
@@ -352,7 +397,7 @@ export function ExplorerPage() {
                 </div>
               )}
               {selectedFile && symbolEntries && symbolEntries.length === 0 && (
-                <div className="explorer-hint">No symbols found</div>
+                <div className="explorer-hint">No indexed symbols</div>
               )}
               {selectedFile && closureSymbolCount > 0 && (
                 <label className="explorer-symbol-toggle">
@@ -369,33 +414,16 @@ export function ExplorerPage() {
               )}
               {selectedFile &&
                 visibleSymbolEntries?.map((sym, index) => (
-                  <div
-                    key={`${sym.name}-${index}`}
-                    className="explorer-symbol-item"
-                  >
-                    <span className={`symbol-kind symbol-kind-${sym.kind}`}>
-                      {sym.kind === 'function' ? 'ƒ' : 'm'}
-                    </span>
-                    <span className="symbol-name">{sym.name}</span>
-                    {sym.arity !== undefined && sym.arity !== null && (
-                      <span className="symbol-arity">({sym.arity})</span>
-                    )}
-                    {sym.func_kind === 'closure' && (
-                      <span
-                        className="text-secondary"
-                        style={{ marginLeft: 6, fontSize: '0.85em' }}
-                      >
-                        {sym.container
-                          ? `[closure in ${sym.container}]`
-                          : '[closure]'}
-                      </span>
-                    )}
-                    {sym.finding_count > 0 && (
-                      <span className="tree-node-badge">
-                        {sym.finding_count}
-                      </span>
-                    )}
-                  </div>
+                  <IndexedSymbolButton
+                    key={sym.summary_id ?? index}
+                    symbol={sym}
+                    selected={
+                      isCodeView &&
+                      !!selectedSymbol &&
+                      selectedSymbol.summary_id === sym.summary_id
+                    }
+                    onSelect={handleSymbolSelect}
+                  />
                 ))}
             </div>
           )}
@@ -562,29 +590,38 @@ export function ExplorerPage() {
                 )}
               </div>
 
+              {selectedSymbol?.summary_id && (
+                <ReturnInputsPanel
+                  path={selectedFile}
+                  targetId={activeTarget?.id}
+                  symbol={selectedSymbol}
+                />
+              )}
+              {symbolEntries &&
+                (symbolId || rawFunction) &&
+                !selectedSymbol && (
+                  <div className="explorer-right-section explorer-hint">
+                    {namedMatches?.length
+                      ? `Multiple declarations match ${rawFunction}. Choose one in Symbols.`
+                      : 'This symbol is absent from the current index.'}
+                  </div>
+                )}
               <div className="explorer-right-section">
                 <h3>Symbols</h3>
                 {symbolEntries && symbolEntries.length === 0 && (
-                  <div className="explorer-hint">No symbols found</div>
+                  <div className="explorer-hint">No indexed symbols</div>
                 )}
                 {visibleSymbolEntries?.map((sym, index) => (
-                  <div
-                    key={`${sym.name}-${index}`}
-                    className="explorer-symbol-item compact"
-                  >
-                    <span className={`symbol-kind symbol-kind-${sym.kind}`}>
-                      {sym.kind === 'function' ? 'ƒ' : 'm'}
-                    </span>
-                    <span className="symbol-name">{sym.name}</span>
-                    {sym.func_kind === 'closure' && (
-                      <span
-                        className="text-secondary"
-                        style={{ marginLeft: 6, fontSize: '0.85em' }}
-                      >
-                        [closure]
-                      </span>
-                    )}
-                  </div>
+                  <IndexedSymbolButton
+                    key={sym.summary_id ?? index}
+                    symbol={sym}
+                    compact
+                    selected={
+                      !!selectedSymbol &&
+                      selectedSymbol.summary_id === sym.summary_id
+                    }
+                    onSelect={handleSymbolSelect}
+                  />
                 ))}
                 {!showClosures && closureSymbolCount > 0 && (
                   <button
@@ -647,6 +684,7 @@ export function ExplorerPage() {
                     file: path,
                     line: String(line),
                     function: null,
+                    symbol: null,
                   })
                 }
               />
@@ -660,6 +698,40 @@ export function ExplorerPage() {
       )}
     </div>
   );
+}
+
+function labelSymbols(symbols: SymbolEntry[]): LabeledSymbol[] {
+  const groups = new Map<string, LabeledSymbol[]>();
+  const entries = symbols.map((symbol) => {
+    const owner = symbol.container ? symbol.container + '::' : '';
+    const arity = symbol.arity == null ? '' : `(${symbol.arity})`;
+    const kind =
+      symbol.func_kind === 'getter'
+        ? 'get '
+        : symbol.func_kind === 'setter'
+          ? 'set '
+          : '';
+    const closure =
+      symbol.func_kind === 'closure' && !symbol.name.startsWith('<anon')
+        ? ' · closure'
+        : '';
+    const label = kind + owner + symbol.name + arity + closure;
+    const entry = { ...symbol, label };
+    const group = groups.get(label);
+    if (group) group.push(entry);
+    else groups.set(label, [entry]);
+    return entry;
+  });
+  // Declarations can still collide within an owner and arity. Their index
+  // order includes structural kind and discriminator; row IDs select them.
+  for (const [label, group] of groups) {
+    if (group.length > 1) {
+      group.forEach((entry, i) => {
+        entry.label = `${label} · ${i + 1} of ${group.length}`;
+      });
+    }
+  }
+  return entries;
 }
 
 function renderAnalysisContent({

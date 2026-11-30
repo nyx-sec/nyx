@@ -8,6 +8,7 @@ import { highlightSyntax } from '../utils/syntaxHighlight';
 import { parseNoteText } from '../utils/parseNote';
 import { findingToMarkdown } from '../utils/findingMarkdown';
 import { CopyMarkdownButton } from '../components/CopyMarkdownButton';
+import { FindingHistory } from '../components/data-display/FindingHistory';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
 import { FlowTimeline } from '../components/data-display/FlowTimeline';
@@ -959,6 +960,8 @@ export function FindingDetailPage() {
           })}
         </div>
       )}
+
+      {f.target_id && f.scan_id && <FindingHistory finding={f} />}
 
       <StatusControl
         key={JSON.stringify([f.target_id, f.scan_id, f.index, f.fingerprint])}

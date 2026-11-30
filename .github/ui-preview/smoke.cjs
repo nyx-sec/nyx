@@ -4,6 +4,149 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
+async function checkTraceDiff(app, page, data) {
+  const [current, previous] = data['/scans'];
+  const compare =
+    data['/scans/compare?left=' + previous.id + '&right=' + current.id];
+  const pair = [
+    ...compare.changed_findings,
+    ...compare.unchanged_findings,
+  ].find(
+    (row) =>
+      row.trace_baseline_index != null &&
+      data['/findings/' + row.index]?.evidence?.flow_steps?.some((step) =>
+        step.snippet?.includes('const reply ='),
+      ),
+  );
+  assert.ok(
+    pair,
+    'The two scans should contain the renamed local in a matched trace',
+  );
+  await app.locator('aside a[href="/"]').click();
+  await app.locator('.overview-comparison').click();
+  await app.getByRole('button', { name: 'Trace Diff', exact: true }).click();
+  const picker = app.getByRole('combobox', { name: 'Matched finding' });
+  assert.equal(await picker.inputValue(), '');
+  assert.equal(await app.locator('.trace-diff').count(), 0);
+  await picker.selectOption(pair.fingerprint);
+  const change = app.getByRole('region', { name: 'Replaced' }).first();
+  for (const [side, marker, scanId, index] of [
+    ['Left', 'const data =', previous.id, pair.trace_baseline_index],
+    ['Right', 'const reply =', current.id, pair.index],
+  ]) {
+    const detail =
+      data[
+        '/targets/' + pair.target_id + '/scans/' + scanId + '/findings/' + index
+      ];
+    const snippet = detail.evidence.flow_steps.find((step) =>
+      step.snippet?.includes(marker),
+    ).snippet;
+    const record = change
+      .locator('[data-side="' + side + '"] .trace-record')
+      .first();
+    assert.equal(
+      await record.locator('.trace-record-snippet').innerText(),
+      snippet,
+    );
+    await record.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    await record.getByRole('button', { name: 'Open working tree' }).waitFor();
+    await page.keyboard.press('Enter');
+  }
+  const common = app.locator('.trace-common').first();
+  assert.equal(await common.getAttribute('open'), null);
+  await common.locator('summary').first().click();
+  await common.locator('.trace-record summary').first().waitFor();
+  await page.setViewportSize({ width: 320, height: 844 });
+  assert.ok(
+    await app
+      .locator('.trace-diff')
+      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    'Expanded trace columns should fit the narrow viewport',
+  );
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
+async function checkFindingHistory(app, data) {
+  const [current, , oldest] = data['/scans'];
+  const candidates = data['/findings'].findings;
+  const finding = candidates.find((f) => {
+    const cells =
+      data[
+        '/targets/' +
+          f.target_id +
+          '/scans/' +
+          current.id +
+          '/findings/' +
+          f.index +
+          '/history'
+      ];
+    return (
+      cells?.map((cell) => cell.status).join(',') === 'seen,absent,seen' &&
+      cells[0].finding_index != null
+    );
+  });
+  assert.ok(
+    finding,
+    'The sample should contain a uniquely matched returning finding',
+  );
+  const scanPath = (id, index) =>
+    '/targets/' + finding.target_id + '/scans/' + id + '/findings/' + index;
+  const href = scanPath(current.id, finding.index);
+  await app.locator('aside a[href="/findings"]').click();
+  await app.locator('a.finding-title[href="' + href + '"]').click();
+  const strip = app.getByRole('region', { name: 'Seen in recent scans' });
+  await strip.getByRole('link').first().waitFor();
+  assert.deepEqual(
+    await strip
+      .locator('li')
+      .evaluateAll((cells) => cells.map((cell) => cell.dataset.status)),
+    ['seen', 'absent', 'seen'],
+  );
+  const oldLink = strip.getByRole('link');
+  assert.equal(await oldLink.count(), 1);
+  assert.equal(
+    await oldLink.getAttribute('href'),
+    scanPath(oldest.id, data[href + '/history'][0].finding_index),
+  );
+  await oldLink.click();
+  await strip.locator('li:only-child [aria-current="step"]').waitFor();
+  assert.equal(
+    await app.locator('.status-control').getAttribute('data-fingerprint'),
+    finding.fingerprint,
+  );
+}
+
+async function checkReturnInputs(app, page) {
+  await app.locator('aside a[href="/config"]').click();
+  await app.getByLabel('Theme', { exact: true }).selectOption('dark');
+  await app.locator('html[data-theme="dark"]').waitFor();
+  await app.locator('aside a[href="/explorer"]').click();
+  await app.getByText('labels.py', { exact: true }).first().click();
+  const symbol = app
+    .getByRole('button', { name: /^format_label\(2\)/ })
+    .first();
+  await symbol.waitFor();
+  const diagram = app.getByRole('region', {
+    name: 'Inputs reaching the return value',
+  });
+  assert.equal(await diagram.count(), 0);
+  await symbol.focus();
+  await page.keyboard.press('Enter');
+  await diagram.getByText('return', { exact: true }).waitFor();
+  assert.deepEqual(await diagram.getByRole('listitem').allTextContents(), [
+    'first',
+    'last',
+  ]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const bounds = await diagram.boundingBox();
+  assert.ok(
+    bounds && bounds.x >= -1 && bounds.x + bounds.width <= 391,
+    'The diagram should fit a phone',
+  );
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 // Exercise the published viewer and its sandbox using the exact deployment payload.
 async function main() {
   const payload = fs.readFileSync(process.argv[2], 'utf8');
@@ -12,7 +155,7 @@ async function main() {
   const data = local ? JSON.parse(payload) : JSON.parse(payload).sample;
   const expected = data['/findings'].findings;
   assert.ok(expected.length >= 2);
-  assert.ok(data['/scans'].length >= 2);
+  assert.equal(data['/scans'].length, 3);
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
@@ -212,6 +355,9 @@ async function main() {
     await saveNote('Reviewed the removed finding.');
     await saveNote('');
     assert.equal(await status.locator('.status-current-note').count(), 0);
+    await checkTraceDiff(app, page, data);
+    await checkFindingHistory(app, data);
+    await checkReturnInputs(app, page);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

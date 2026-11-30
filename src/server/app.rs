@@ -312,6 +312,120 @@ mod tests {
         assert_eq!(symbols, serde_json::json!([]));
     }
 
+    #[tokio::test]
+    async fn explorer_return_inputs_use_one_indexed_declaration_and_its_revision() {
+        use crate::summary::FuncSummary;
+        use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform::Identity};
+        use crate::symbol::FuncKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "app");
+        let state = test_state(root.clone(), 9700);
+        let file = root.join("example.py");
+        // All evidence comes from the index, even in the absence of source text.
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(root.join("other.py"), "").unwrap();
+        let pool = state.db_pool_for(&root).unwrap();
+        let mut idx = Indexer::from_pool("app", &pool).unwrap();
+        let definitions = [
+            ("A", None, "prefix"),
+            ("B", None, "label"),
+            ("B", Some(17), "suffix"),
+        ];
+        let ssa = definitions.map(|(container, disambig, _)| {
+            (
+                "format".into(),
+                2,
+                "python".into(),
+                String::new(),
+                container.into(),
+                disambig,
+                FuncKind::Method,
+                SsaFuncSummary {
+                    param_to_return: vec![(1, Identity), (1, Identity)],
+                    receiver_to_return: Some(Identity),
+                    ..Default::default()
+                },
+            )
+        });
+        let declarations = definitions.map(|(container, disambig, name)| FuncSummary {
+            name: "format".into(),
+            lang: "python".into(),
+            file_path: file.to_string_lossy().into_owned(),
+            container: container.into(),
+            disambig,
+            kind: FuncKind::Method,
+            param_count: 2,
+            param_names: vec!["first".into(), name.into()],
+            ..Default::default()
+        });
+        idx.replace_ssa_summaries_for_file(&file, b"same", &ssa)
+            .unwrap();
+        idx.replace_summaries_for_file(&file, b"same", &declarations)
+            .unwrap();
+        drop(idx);
+        let app = build_router(state);
+        let (_, symbols) = get_json(&app, "/api/explorer/symbols?path=example.py").await;
+        assert_eq!(symbols.as_array().unwrap().len(), 3);
+        for symbol in symbols.as_array().unwrap() {
+            let id = symbol["summary_id"].as_str().unwrap();
+            let uri = format!("/api/explorer/return-inputs?path=example.py&summary_id={id}");
+            let (status, flow) = get_json(&app, &uri).await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, _, name) = definitions
+                .iter()
+                .find(|(container, disambig, _)| {
+                    symbol["container"] == *container
+                        && symbol["disambig"] == serde_json::json!(disambig)
+                })
+                .unwrap();
+            assert_eq!(
+                flow["inputs"],
+                serde_json::json!([
+                    {"kind": "receiver"}, {"kind": "parameter", "index": 1, "name": name}
+                ])
+            );
+            let wrong_file = format!("/api/explorer/return-inputs?path=other.py&summary_id={id}");
+            assert_eq!(
+                get_json(&app, &wrong_file).await,
+                (StatusCode::OK, serde_json::Value::Null)
+            );
+            assert_eq!(
+                get_json(&app, &format!("{uri}&target_id=other")).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+        let id = symbols[0]["summary_id"].as_str().unwrap();
+        let uri = format!("/api/explorer/return-inputs?path=example.py&summary_id={id}");
+        Indexer::from_pool("app", &pool)
+            .unwrap()
+            .replace_summaries_for_file(&file, b"another revision", &declarations)
+            .unwrap();
+        let (_, flow) = get_json(&app, &uri).await;
+        assert_eq!(
+            flow["inputs"],
+            serde_json::json!([
+                {"kind": "receiver"}, {"kind": "parameter", "index": 1, "name": null}
+            ])
+        );
+        for (payload, expected) in [
+            (
+                r#"{"param_to_return":[]}"#,
+                serde_json::json!({"inputs": []}),
+            ),
+            ("{}", serde_json::Value::Null),
+        ] {
+            pool.get()
+                .unwrap()
+                .execute(
+                    "UPDATE ssa_function_summaries SET summary=?1 WHERE id=?2",
+                    rusqlite::params![payload, id],
+                )
+                .unwrap();
+            assert_eq!(get_json(&app, &uri).await, (StatusCode::OK, expected));
+        }
+    }
+
     fn finding(rule: &str, note: &str) -> Diag {
         Diag {
             path: "example.rs".into(),
@@ -417,6 +531,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finding_history_uses_scoped_completed_snapshots_and_original_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "first/app");
+        let other = project_root(dir.path(), "second/app");
+        let state = test_state(root.clone(), 9700);
+        let project = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let another = remember_target(&state.database_dir, &other, TargetTouch::Seen).unwrap();
+        let pool = state.db_pool_for(&root).unwrap();
+        let idx = Indexer::from_pool("_scans", &pool).unwrap();
+
+        let needle = finding("selected", "evidence");
+        let mut moved = needle.clone();
+        moved.line += 7;
+        moved.stable_hash = u64::MAX;
+        let mut different_evidence = needle.clone();
+        different_evidence.evidence.as_mut().unwrap().sink = Some(crate::evidence::SpanEvidence {
+            path: needle.path.clone(),
+            line: 1,
+            col: 1,
+            kind: "sink".into(),
+            snippet: Some("different sink".into()),
+        });
+        for (id, date, findings) in [
+            ("outside-window", "-1", vec![]),
+            ("earliest", "0", vec![moved.clone()]),
+            ("missing", "1", vec![]),
+            ("corrupt", "2", vec![]),
+            ("incomplete", "3", vec![]),
+            ("clean", "4", vec![]),
+            ("ambiguous", "5", vec![needle.clone(), moved.clone()]),
+            ("old-match", "6", vec![different_evidence, moved.clone()]),
+            ("viewed", "6", vec![needle.clone()]),
+            ("after", "6", vec![moved.clone()]),
+            ("failed", "5", vec![]),
+        ] {
+            store_snapshot(&state, &root, id, date, &findings);
+        }
+        store_snapshot(
+            &state,
+            &other,
+            "foreign",
+            "5",
+            std::slice::from_ref(&needle),
+        );
+        let conn = pool.get().unwrap();
+        conn.execute_batch(
+            "UPDATE scans SET findings_json = NULL WHERE id = 'missing';
+             UPDATE scans SET findings_json = '[' WHERE id = 'corrupt';
+             UPDATE scans SET finding_count = 1 WHERE id = 'incomplete';
+             UPDATE scans SET status = 'failed' WHERE id = 'failed';",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Use the normal persistence path for the viewed and clean scans.
+        for (id, diags) in [("viewed", vec![needle.clone()]), ("clean", vec![])] {
+            let fingerprints = diags
+                .iter()
+                .map(crate::server::models::compute_fingerprint)
+                .collect::<Vec<_>>();
+            idx.update_scan_with_fingerprints(
+                id,
+                "completed",
+                None,
+                None,
+                Some(diags.len() as i64),
+                Some(&serde_json::to_string(&diags).unwrap()),
+                Some(&fingerprints),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        state.set_active_scan_root(other);
+        let app = build_router(state);
+        let uri = |target: &str, scan: &str, index: usize| {
+            format!("/api/targets/{target}/scans/{scan}/findings/{index}/history")
+        };
+        let (status, body) = get_json(&app, &uri(&project.id, "viewed", 0)).await;
+        assert_eq!(status, StatusCode::OK);
+        let cells = body.as_array().unwrap();
+        assert_eq!(cells.len(), 8);
+        assert_eq!(
+            cells
+                .iter()
+                .map(|c| c["scan_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "earliest",
+                "missing",
+                "corrupt",
+                "incomplete",
+                "clean",
+                "ambiguous",
+                "old-match",
+                "viewed"
+            ]
+        );
+        for (cell, (status, count, pos)) in cells.iter().zip([
+            ("seen", Some(1usize), Some(0usize)),
+            ("unavailable", None, None),
+            ("unavailable", None, None),
+            ("unavailable", None, None),
+            ("absent", Some(0), None),
+            ("seen", Some(2), None),
+            ("seen", Some(1), Some(1usize)),
+            ("seen", Some(1), Some(0)),
+        ]) {
+            assert_eq!(cell["status"], status);
+            assert_eq!(cell["match_count"], serde_json::json!(count));
+            assert_eq!(cell["finding_index"], serde_json::json!(pos));
+        }
+        let (_, duplicate_anchor) = get_json(&app, &uri(&project.id, "ambiguous", 0)).await;
+        let first_match = duplicate_anchor
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["scan_id"] == "earliest")
+            .unwrap();
+        assert_eq!(first_match["match_count"], 1);
+        assert!(first_match["finding_index"].is_null());
+
+        // A large pre-index snapshot is unavailable even when it contains valid
+        // JSON with the correct count. Indexed runs bypass the legacy limit.
+        pool.get()
+            .unwrap()
+            .execute(
+                "UPDATE scans SET findings_json = findings_json || printf('%.*c', 9000000, ' ')
+             WHERE id = 'earliest'",
+                [],
+            )
+            .unwrap();
+        let (_, capped) = get_json(&app, &uri(&project.id, "viewed", 0)).await;
+        assert_eq!(capped[0]["status"], "unavailable");
+        let (status, capped_anchor) = get_json(&app, &uri(&project.id, "earliest", 0)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(capped_anchor, serde_json::json!([]));
+        for url in [
+            uri(&project.id, "earliest", 1),
+            uri(&another.id, "viewed", 0),
+            uri(&project.id, "viewed", 1),
+            uri(&project.id, "failed", 0),
+        ] {
+            assert_eq!(get_json(&app, &url).await.0, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
     async fn finding_links_preserve_project_scan_and_original_index() {
         let dir = tempfile::tempdir().unwrap();
         // Identical basenames exercise legacy shared database files.
@@ -509,6 +775,80 @@ mod tests {
             assert_eq!(get_json(&app, &invalid).await.0, StatusCode::NOT_FOUND);
         }
         assert_eq!(state.active_scan_root(), other);
+    }
+
+    #[tokio::test]
+    async fn trace_comparison_requires_unique_completed_pairs_with_saved_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "review");
+        let state = test_state(root.clone(), 9700);
+        let traced = |rule| {
+            let mut diag = finding(rule, "");
+            diag.evidence.as_mut().unwrap().flow_steps = vec![serde_json::from_value(
+                serde_json::json!({"step": 1, "kind": "source", "file": "example.rs", "line": 1, "col": 0}),
+            ).unwrap()];
+            diag
+        };
+        store_snapshot(
+            &state,
+            &root,
+            "left",
+            "1",
+            &[
+                traced("duplicate"),
+                traced("duplicate"),
+                finding("no-trace", ""),
+                traced("moved"),
+                traced("same"),
+            ],
+        );
+        store_snapshot(
+            &state,
+            &root,
+            "right",
+            "2",
+            &[
+                traced("same"),
+                Diag {
+                    line: 2,
+                    ..traced("moved")
+                },
+                traced("duplicate"),
+                traced("no-trace"),
+            ],
+        );
+        let app = build_router(state.clone());
+        let uri = "/api/scans/compare?left=left&right=right";
+        let (status, diff) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(diff["left_scan"]["status"], "completed");
+        let moved = &diff["changed_findings"][0];
+        assert_eq!(moved["index"], 1);
+        assert_eq!(moved["trace_baseline_index"], 3);
+        for row in diff["unchanged_findings"].as_array().unwrap() {
+            if row["rule_id"] == "same" {
+                assert_eq!(row["index"], 0);
+                assert_eq!(row["trace_baseline_index"], 4);
+            } else {
+                assert!(row.get("trace_baseline_index").is_none());
+            }
+            assert!(row.get("evidence").is_none());
+        }
+        let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();
+        let mut incomplete = idx.get_scan("right").unwrap().unwrap();
+        incomplete.status = "failed".into();
+        idx.insert_scan(&incomplete).unwrap();
+        let (_, diff) = get_json(&app, uri).await;
+        assert_eq!(diff["right_scan"]["status"], "failed");
+        for group in ["changed_findings", "unchanged_findings", "fixed_findings"] {
+            assert!(
+                diff[group]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.get("trace_baseline_index").is_none())
+            );
+        }
     }
 
     #[tokio::test]

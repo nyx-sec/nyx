@@ -387,6 +387,7 @@ fn load_scan_snapshot(
         let findings = job.findings.unwrap_or_default();
         let info = CompareScanInfo {
             id: job.id,
+            status: format!("{:?}", job.status).to_ascii_lowercase(),
             started_at: job.started_at.map(crate::utils::time::rfc3339),
             finding_count: findings.len(),
         };
@@ -410,6 +411,7 @@ fn load_scan_snapshot(
         .unwrap_or_default();
     let info = CompareScanInfo {
         id: record.id,
+        status: record.status,
         started_at: record.started_at,
         finding_count: record
             .finding_count
@@ -543,21 +545,39 @@ async fn compare_scans(
     let mut fixed_findings = Vec::new();
     let mut changed_findings = Vec::new();
     let mut unchanged_findings = Vec::new();
+    let completed_pair = left_info.status == "completed"
+        && right_info.status == "completed"
+        && left_info.id != right_info.id;
+    let has_trace = |diag: &Diag| {
+        diag.evidence
+            .as_ref()
+            .is_some_and(|ev| !ev.flow_steps.is_empty())
+    };
     visit_finding_groups(
         &fingerprint_index(&left_findings),
         &fingerprint_index(&right_findings),
         |fp, left, right, matched| {
             for (&li, &ri) in left.iter().zip(right) {
+                // Duplicate fingerprints still contribute to the existing counts, but
+                // their scan-order pairing cannot identify corresponding traces.
+                let trace_baseline_index = (completed_pair
+                    && left.len() == 1
+                    && right.len() == 1
+                    && has_trace(&left_findings[li])
+                    && has_trace(&right_findings[ri]))
+                .then_some(li);
                 let finding = scoped_view(ri, &right_findings[ri], &right_scope);
                 let changes = compute_field_changes(&left_findings[li], &right_findings[ri]);
                 if changes.is_empty() {
                     unchanged_findings.push(ComparedFinding {
                         fingerprint: fp.to_owned(),
+                        trace_baseline_index,
                         finding,
                     });
                 } else {
                     changed_findings.push(ChangedFinding {
                         fingerprint: fp.to_owned(),
+                        trace_baseline_index,
                         finding,
                         changes,
                     });
@@ -566,12 +586,14 @@ async fn compare_scans(
             for &i in &right[matched..] {
                 new_findings.push(ComparedFinding {
                     fingerprint: fp.to_owned(),
+                    trace_baseline_index: None,
                     finding: scoped_view(i, &right_findings[i], &right_scope),
                 });
             }
             for &i in &left[matched..] {
                 fixed_findings.push(ComparedFinding {
                     fingerprint: fp.to_owned(),
+                    trace_baseline_index: None,
                     finding: scoped_view(i, &left_findings[i], &left_scope),
                 });
             }
@@ -634,6 +656,7 @@ async fn compare_scans(
         .collect();
 
     Ok(Json(CompareResponse {
+        scan_root: scan_root.to_string_lossy().into_owned(),
         left_scan: left_info,
         right_scan: right_info,
         summary,

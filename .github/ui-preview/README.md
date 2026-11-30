@@ -1,8 +1,8 @@
 # UI pull request previews
 
-The UI preview workflow scans public fixtures twice with the PR's local API.
-Chromium checks the current and historical findings, a cross-file trace, and a
-triage edit against the loopback server and again against the hosted sample.
+The UI preview workflow records three static scans with the PR's local API.
+Chromium checks finding history, a saved trace comparison, indexed function
+inputs, cross-file navigation, and triage against the loopback server and the preview.
 Reviewers' sample edits last for the current page session. Same-repository
 builds also attach a 30-day `ui-preview-offline` artifact. If the Pages viewer
 is unavailable, the PR comment links to this download. Unzip it and open

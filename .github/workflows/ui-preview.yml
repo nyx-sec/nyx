@@ -67,7 +67,7 @@ jobs:
         run: |
           npm ci --prefix .github/ui-preview --ignore-scripts
           .github/ui-preview/node_modules/.bin/playwright install --with-deps chromium
-      - name: Record two sample scans and exercise the loopback UI
+      - name: Record sample scans and exercise the loopback UI
         run: |
           python3 .github/ui-preview/capture.py target/debug/nyx "$RUNNER_TEMP/sample.json" --browser-check
           npm run build --prefix frontend -- --mode pr-preview

@@ -12,6 +12,9 @@
 pub mod index {
     #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+    #[cfg(feature = "serve")]
+    pub(crate) mod finding_history;
+
     use crate::commands::scan::Diag;
     use crate::errors::{NyxError, NyxResult};
     use crate::patterns::Severity;
@@ -187,6 +190,17 @@ pub mod index {
             timing_json TEXT,
             error TEXT
         );
+
+        CREATE INDEX IF NOT EXISTS idx_scans_history
+            ON scans(scan_root, status, IFNULL(started_at, ''));
+        CREATE TABLE IF NOT EXISTS scan_finding_fingerprints (
+            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            finding_index INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            PRIMARY KEY (scan_id, finding_index)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scan_finding_matches
+            ON scan_finding_fingerprints(scan_id, fingerprint);
 
         CREATE TABLE IF NOT EXISTS scan_metrics (
             scan_id TEXT PRIMARY KEY REFERENCES scans(id) ON DELETE CASCADE,
@@ -699,6 +713,18 @@ pub mod index {
         pub state: String,
         pub note: String,
         pub created_at: String,
+    }
+
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) struct IndexedSymbol {
+        pub id: i64,
+        pub name: String,
+        pub arity: i64,
+        pub lang: String,
+        pub namespace: String,
+        pub container: String,
+        pub kind: String,
+        pub disambig: Option<u32>,
     }
 
     pub struct Indexer {
@@ -1819,25 +1845,62 @@ pub mod index {
             &self,
             file_path: &str,
         ) -> NyxResult<Vec<(String, i64, String, String, String, String)>> {
+            Ok(self
+                .indexed_symbols_for_file(file_path)?
+                .into_iter()
+                .map(|s| (s.name, s.arity, s.lang, s.namespace, s.container, s.kind))
+                .collect())
+        }
+
+        pub(crate) fn indexed_symbols_for_file(
+            &self,
+            file_path: &str,
+        ) -> NyxResult<Vec<IndexedSymbol>> {
             let mut stmt = self.c().prepare(
-                "SELECT name, arity, lang, namespace, container, kind
+                "SELECT id, name, arity, lang, namespace, container, kind, disambig
                  FROM ssa_function_summaries
-                 WHERE project = ?1 AND file_path = ?2",
+                 WHERE project = ?1 AND file_path = ?2
+                 ORDER BY name, container, arity, kind, disambig, id",
             )?;
-            let rows: Vec<(String, i64, String, String, String, String)> = stmt
-                .query_map(rusqlite::params![self.project, file_path], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })?
-                .filter_map(Result::ok)
-                .collect();
-            Ok(rows)
+            let rows = stmt.query_map(params![self.project, file_path], |row| {
+                Ok(IndexedSymbol {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    arity: row.get(2)?,
+                    lang: row.get(3)?,
+                    namespace: row.get(4)?,
+                    container: row.get(5)?,
+                    kind: row.get(6)?,
+                    disambig: row.get(7)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }
+
+        /// Fetch one indexed SSA payload and its matching declaration, if unique.
+        /// The content hash prevents combining rows from different file revisions.
+        #[cfg(feature = "serve")]
+        pub(crate) fn indexed_symbol_summaries(
+            &self,
+            file_path: &str,
+            id: i64,
+        ) -> NyxResult<Option<(String, i64, Option<String>)>> {
+            self.c()
+                .query_row(
+                    "SELECT s.summary, s.arity,
+                        (SELECT CASE WHEN count(*) = 1 THEN f.summary END
+                         FROM function_summaries f
+                         WHERE f.project = s.project AND f.file_path = s.file_path
+                           AND f.name = s.name AND f.container = s.container AND f.arity = s.arity
+                           AND f.disambig IS s.disambig AND f.kind = s.kind AND f.lang = s.lang
+                           AND f.file_hash = s.file_hash)
+                     FROM ssa_function_summaries s
+                     WHERE s.id = ?1 AND s.project = ?2 AND s.file_path = ?3",
+                    params![id, self.project, file_path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(Into::into)
         }
 
         /// Atomically replace all SSA callee bodies for a single file.
@@ -2754,7 +2817,39 @@ pub mod index {
             files_skipped: Option<i64>,
             languages: Option<&str>,
         ) -> NyxResult<()> {
-            self.c().execute(
+            self.update_scan_with_fingerprints(
+                id,
+                status,
+                finished_at,
+                duration_secs,
+                finding_count,
+                findings_json,
+                None,
+                timing_json,
+                error,
+                files_scanned,
+                files_skipped,
+                languages,
+            )
+        }
+
+        pub(crate) fn update_scan_with_fingerprints(
+            &self,
+            id: &str,
+            status: &str,
+            finished_at: Option<&str>,
+            duration_secs: Option<f64>,
+            finding_count: Option<i64>,
+            findings_json: Option<&str>,
+            fingerprints: Option<&[String]>,
+            timing_json: Option<&str>,
+            error: Option<&str>,
+            files_scanned: Option<i64>,
+            files_skipped: Option<i64>,
+            languages: Option<&str>,
+        ) -> NyxResult<()> {
+            let tx = self.c().unchecked_transaction()?;
+            tx.execute(
                 "UPDATE scans SET status = ?2, finished_at = ?3, duration_secs = ?4,
                  finding_count = ?5, findings_json = ?6, timing_json = ?7, error = ?8,
                  files_scanned = ?9, files_skipped = ?10, languages = ?11
@@ -2773,6 +2868,24 @@ pub mod index {
                     languages,
                 ],
             )?;
+            tx.execute(
+                "DELETE FROM scan_finding_fingerprints WHERE scan_id = ?1",
+                [id],
+            )?;
+            if let Some(fingerprints) = fingerprints.filter(|_| findings_json.is_some()) {
+                let mut insert = tx.prepare(
+                    "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                if fingerprints.is_empty() {
+                    // Distinguish an indexed clean scan from a pre-index snapshot.
+                    insert.execute(params![id, -1, ""])?;
+                }
+                for (index, fingerprint) in fingerprints.iter().enumerate() {
+                    insert.execute(params![id, index as i64, fingerprint])?;
+                }
+            }
+            tx.commit()?;
             Ok(())
         }
 

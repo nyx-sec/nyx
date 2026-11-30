@@ -2,8 +2,9 @@ use crate::database::index::Indexer;
 use crate::server::app::AppState;
 use crate::server::models::{FindingScope, lang_for_finding_path};
 use crate::server::routes::findings::load_latest_for_root;
-use crate::utils::path::{RepoPathError, resolve_repo_dir, resolve_repo_path};
+use crate::utils::path::{RepoPathError, ResolvedRepoPath, resolve_repo_dir, resolve_repo_path};
 use crate::utils::project::get_project_info;
+use crate::utils::targets::target_id_for_path;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -19,6 +20,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/explorer/tree", get(get_tree))
         .route("/explorer/symbols", get(get_symbols))
+        .route("/explorer/return-inputs", get(get_return_inputs))
         .route("/explorer/findings", get(get_findings))
 }
 
@@ -32,6 +34,14 @@ struct TreeQuery {
 #[derive(Debug, Deserialize)]
 struct SymbolsQuery {
     path: String,
+    target_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReturnInputsQuery {
+    path: String,
+    target_id: Option<String>,
+    summary_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +63,8 @@ struct TreeEntry {
 
 #[derive(Debug, Serialize)]
 struct SymbolEntry {
+    summary_id: String,
+    disambig: Option<u32>,
     name: String,
     /// Legacy display kind (`"function"` / `"method"`) used by existing CSS
     /// classes in the frontend.  Kept for backward-compat, new consumers
@@ -247,21 +259,16 @@ async fn get_symbols(
     State(state): State<AppState>,
     Query(query): Query<SymbolsQuery>,
 ) -> Result<Json<Vec<SymbolEntry>>, StatusCode> {
-    let scan_root = state.active_scan_root();
-    let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
-
-    let pool = match state.db_pool_for(&resolved.root) {
-        Some(p) => p,
-        None => return Ok(Json(vec![])),
+    let resolved = indexed_file(&state, &query.path, query.target_id.as_deref())?;
+    let Some(idx) = file_index(&state, &resolved)? else {
+        return Ok(Json(vec![]));
     };
-
-    let (project, _) = get_project_info(&resolved.root, &state.database_dir)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Two roots with the same basename can share a database and project key.
     // Indexed paths are absolute, so only the resolved file belongs here.
-    let symbols = Indexer::from_pool(&project, &pool)
-        .and_then(|idx| idx.load_ssa_summaries_for_file(&resolved.canonical.to_string_lossy()))
+    let symbols = idx
+        .indexed_symbols_for_file(&resolved.canonical.to_string_lossy())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(idx);
     if symbols.is_empty() {
         return Ok(Json(vec![]));
     }
@@ -275,9 +282,9 @@ async fn get_symbols(
     // Flow steps identify the enclosing function by name only. Duplicate
     // declarations (e.g. methods on different types) cannot be distinguished.
     let mut counts = HashMap::new();
-    for (name, ..) in &symbols {
+    for symbol in &symbols {
         counts
-            .entry(name.clone())
+            .entry(symbol.name.clone())
             .and_modify(|n| *n = None)
             .or_insert(Some(0));
     }
@@ -302,38 +309,115 @@ async fn get_symbols(
 
     let entries: Vec<SymbolEntry> = symbols
         .into_iter()
-        .map(|(name, arity, _lang, namespace, container, func_kind)| {
-            // Legacy `kind` field, still used by existing CSS classes
-            // (`symbol-kind-method`, `symbol-kind-function`).  Map any
-            // method-like FuncKind onto `"method"` and everything else
-            // onto `"function"` so the rendered icon stays sensible.
-            let kind = match func_kind.as_str() {
-                "method" | "ctor" | "getter" | "setter" => "method".to_string(),
-                _ => "function".to_string(),
+        .map(|symbol| {
+            let kind = match symbol.kind.as_str() {
+                "method" | "ctor" | "getter" | "setter" => "method",
+                _ => "function",
             };
-            let finding_count = counts.remove(&name).flatten().unwrap_or(0);
+            let finding_count = counts.remove(&symbol.name).flatten().unwrap_or(0);
             SymbolEntry {
-                name,
-                kind,
-                func_kind,
-                container,
+                summary_id: symbol.id.to_string(),
+                disambig: symbol.disambig,
+                name: symbol.name,
+                kind: kind.to_owned(),
+                func_kind: symbol.kind,
+                container: symbol.container,
                 line: None,
                 finding_count,
-                namespace: if namespace.is_empty() {
-                    None
-                } else {
-                    Some(namespace)
-                },
-                arity: if arity < 0 {
-                    None
-                } else {
-                    Some(arity as usize)
-                },
+                namespace: (!symbol.namespace.is_empty()).then_some(symbol.namespace),
+                arity: usize::try_from(symbol.arity).ok(),
             }
         })
         .collect();
 
     Ok(Json(entries))
+}
+
+fn indexed_file(
+    state: &AppState,
+    path: &str,
+    target_id: Option<&str>,
+) -> Result<ResolvedRepoPath, StatusCode> {
+    let root = state.active_scan_root();
+    if target_id.is_some_and(|id| id != target_id_for_path(&root)) {
+        return Err(StatusCode::CONFLICT);
+    }
+    resolve_repo_path(&root, path).map_err(map_path_error)
+}
+
+fn file_index(state: &AppState, file: &ResolvedRepoPath) -> Result<Option<Indexer>, StatusCode> {
+    let Some(pool) = state.db_pool_for(&file.root) else {
+        return Ok(None);
+    };
+    let (project, _) = get_project_info(&file.root, &state.database_dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Indexer::from_pool(&project, &pool)
+        .map(Some)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+#[derive(Debug, Serialize)]
+struct ReturnInputs {
+    inputs: Vec<ReturnInput>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReturnInput {
+    Receiver,
+    Parameter { index: usize, name: Option<String> },
+}
+
+impl ReturnInputs {
+    fn from_index(ssa: &str, arity: i64, declaration: Option<&str>) -> Option<Self> {
+        // Read just the return channels; older payloads may use different
+        // representations for unrelated fields. Missing data is not an empty flow.
+        #[derive(Deserialize)]
+        struct ReturnChannels {
+            param_to_return: Vec<(usize, serde::de::IgnoredAny)>,
+            receiver_to_return: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        struct Declaration {
+            param_names: Vec<String>,
+        }
+
+        let mut channels: ReturnChannels = serde_json::from_str(ssa).ok()?;
+        let names = declaration
+            .and_then(|json| serde_json::from_str::<Declaration>(json).ok())
+            .map(|def| def.param_names)
+            .filter(|names| Some(names.len()) == usize::try_from(arity).ok())
+            .unwrap_or_default();
+        channels.param_to_return.sort_unstable_by_key(|&(i, _)| i);
+        channels.param_to_return.dedup_by_key(|(i, _)| *i);
+        let mut inputs = Vec::new();
+        if channels.receiver_to_return.is_some() {
+            inputs.push(ReturnInput::Receiver);
+        }
+        for (index, _) in channels.param_to_return {
+            inputs.push(ReturnInput::Parameter {
+                index,
+                name: names.get(index).filter(|n| !n.trim().is_empty()).cloned(),
+            });
+        }
+        Some(Self { inputs })
+    }
+}
+
+async fn get_return_inputs(
+    State(state): State<AppState>,
+    Query(query): Query<ReturnInputsQuery>,
+) -> Result<Json<Option<ReturnInputs>>, StatusCode> {
+    let resolved = indexed_file(&state, &query.path, query.target_id.as_deref())?;
+    let Some(idx) = file_index(&state, &resolved)? else {
+        return Ok(Json(None));
+    };
+    let row = idx
+        .indexed_symbol_summaries(&resolved.canonical.to_string_lossy(), query.summary_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(row.and_then(|(ssa, arity, declaration)| {
+        ReturnInputs::from_index(&ssa, arity, declaration.as_deref())
+    })))
 }
 
 // ── GET /api/explorer/findings ───────────────────────────────────────────────

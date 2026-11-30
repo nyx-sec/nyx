@@ -1,5 +1,5 @@
 use crate::commands::scan::Diag;
-use crate::database::index::Indexer;
+use crate::database::index::{Indexer, finding_history::HistoryCell};
 use crate::server::app::{AppState, CachedFindings};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::jobs::JobStatus;
@@ -23,6 +23,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/targets/{target_id}/scans/{scan_id}/findings/{index}",
             get(get_scoped_finding),
+        )
+        .route(
+            "/targets/{target_id}/scans/{scan_id}/findings/{index}/history",
+            get(get_finding_history),
         )
 }
 
@@ -290,6 +294,38 @@ async fn get_scoped_finding(
         &findings,
         index,
     )
+}
+
+async fn get_finding_history(
+    State(state): State<AppState>,
+    Path((target_id, scan_id, index)): Path<(String, String, usize)>,
+) -> ApiResult<Json<Vec<HistoryCell>>> {
+    let root = super::targets::resolve_target_root(&state, Some(&target_id))?;
+    tokio::task::spawn_blocking(move || {
+        let pool = state
+            .db_pool_for(&root)
+            .ok_or_else(|| ApiError::service_unavailable("scan history unavailable"))?;
+        let idx =
+            Indexer::from_pool("_scans", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
+        let job = state
+            .job_manager
+            .get_job(&scan_id)
+            .filter(|job| job.scan_root == root && job.status == JobStatus::Completed);
+        let live = job.as_ref().and_then(|job| {
+            job.findings.as_ref().map(|diags| {
+                (
+                    job.started_at.map(crate::utils::time::rfc3339),
+                    diags.as_slice(),
+                )
+            })
+        });
+        idx.finding_history(&root, &scan_id, index, live)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map(Json)
+            .ok_or_else(|| ApiError::not_found("finding not found in completed scans"))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 fn finding_detail(

@@ -3,6 +3,8 @@ import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
+import { TraceDiff } from '../components/compare/TraceDiff';
+import { canCompareTrace } from '../components/compare/alignTraces';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
 import type {
@@ -32,10 +34,12 @@ function CompareRow({
   f,
   rowCls,
   showChanges,
+  onTrace,
 }: {
   f: ComparedFinding | ChangedFinding;
   rowCls: string;
   showChanges: boolean;
+  onTrace?: () => void;
 }) {
   // Both ComparedFinding and ChangedFinding extend FindingView directly
   const severity = f.severity || '';
@@ -48,36 +52,43 @@ function CompareRow({
     showChanges && 'changes' in f ? (f as ChangedFinding).changes : [];
 
   return (
-    <Link
-      className={`compare-finding-row ${rowCls}`}
-      to={findingPath(f.index, f)}
-    >
-      <span className={`badge badge-${severity.toLowerCase()}`}>
-        {severity}
-      </span>
-      <span style={{ fontSize: 'var(--text-xs)' }}>{ruleId}</span>
-      <span className="finding-path" title={path}>
-        {truncPath(path)}
-      </span>
-      <span
-        style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}
+    <div className="compare-row-actions">
+      <Link
+        className={`compare-finding-row ${rowCls}`}
+        to={findingPath(f.index, f)}
       >
-        L{line}
-      </span>
-      {confidence && (
-        <span className={`badge badge-conf-${confidence.toLowerCase()}`}>
-          {confidence}
+        <span className={`badge badge-${severity.toLowerCase()}`}>
+          {severity}
         </span>
-      )}
-      {changes &&
-        changes.length > 0 &&
-        changes.map((c, i) => (
-          <span key={i} className="compare-delta-inline">
-            {c.field}: {c.old_value} <span className="delta-arrow">&rarr;</span>{' '}
-            {c.new_value}
+        <span style={{ fontSize: 'var(--text-xs)' }}>{ruleId}</span>
+        <span className="finding-path" title={path}>
+          {truncPath(path)}
+        </span>
+        <span
+          style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}
+        >
+          L{line}
+        </span>
+        {confidence && (
+          <span className={`badge badge-conf-${confidence.toLowerCase()}`}>
+            {confidence}
           </span>
-        ))}
-    </Link>
+        )}
+        {changes &&
+          changes.length > 0 &&
+          changes.map((c, i) => (
+            <span key={i} className="compare-delta-inline">
+              {c.field}: {c.old_value}{' '}
+              <span className="delta-arrow">&rarr;</span> {c.new_value}
+            </span>
+          ))}
+      </Link>
+      {onTrace && (
+        <button type="button" className="btn btn-sm" onClick={onTrace}>
+          Compare trace
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -119,7 +130,12 @@ function CollapsibleSection({
 
 // ── By Status Tab ────────────────────────────────────────────────────────────
 
-function CompareByStatus({ data }: { data: CompareResponse }) {
+interface CompareListProps {
+  data: CompareResponse;
+  onTrace: (row: ComparedFinding) => void;
+}
+
+function CompareByStatus({ data, onTrace }: CompareListProps) {
   const sections = [
     {
       key: 'new',
@@ -175,6 +191,9 @@ function CompareByStatus({ data }: { data: CompareResponse }) {
                 f={f}
                 rowCls={sec.rowCls}
                 showChanges={sec.key === 'changed'}
+                onTrace={
+                  canCompareTrace(data, f) ? () => onTrace(f) : undefined
+                }
               />
             ))}
           </CollapsibleSection>
@@ -193,8 +212,8 @@ interface TaggedFinding extends ComparedFinding {
 function CompareByGroup({
   data,
   groupField,
-}: {
-  data: CompareResponse;
+  onTrace,
+}: CompareListProps & {
   groupField: 'rule_id' | 'path';
 }) {
   const groups = useMemo(() => {
@@ -261,6 +280,9 @@ function CompareByGroup({
                 f={f}
                 rowCls={`compare-finding-row--${f._status}`}
                 showChanges={f._status === 'changed'}
+                onTrace={
+                  canCompareTrace(data, f) ? () => onTrace(f) : undefined
+                }
               />
             ))}
           </CollapsibleSection>
@@ -381,7 +403,7 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
   );
 }
 
-type CompareTab = 'status' | 'rule' | 'file' | 'verdict';
+type CompareTab = 'status' | 'rule' | 'file' | 'verdict' | 'trace';
 
 export function ScanComparePage() {
   usePageTitle('Compare scans');
@@ -392,6 +414,15 @@ export function ScanComparePage() {
     right || '',
   );
   const [activeTab, setActiveTab] = useState<CompareTab>('status');
+
+  const [selection, setSelection] = useState<{
+    baseline: string;
+    row: ComparedFinding;
+  }>();
+  const openTrace = (row?: ComparedFinding) => {
+    setSelection(left && row ? { baseline: left, row } : undefined);
+    setActiveTab('trace');
+  };
 
   if (isLoading) return <LoadingState message="Loading comparison..." />;
   if (error)
@@ -517,17 +548,40 @@ export function ScanComparePage() {
         >
           Verdict Diff
         </button>
+        <button
+          className={`scan-detail-tab ${activeTab === 'trace' ? 'active' : ''}`}
+          onClick={() => setActiveTab('trace')}
+        >
+          Trace Diff
+        </button>
       </div>
 
       <div id="compare-tab-content">
-        {activeTab === 'status' && <CompareByStatus data={data} />}
+        {activeTab === 'status' && (
+          <CompareByStatus data={data} onTrace={openTrace} />
+        )}
         {activeTab === 'rule' && (
-          <CompareByGroup data={data} groupField="rule_id" />
+          <CompareByGroup
+            data={data}
+            onTrace={openTrace}
+            groupField="rule_id"
+          />
         )}
         {activeTab === 'file' && (
-          <CompareByGroup data={data} groupField="path" />
+          <CompareByGroup data={data} onTrace={openTrace} groupField="path" />
         )}
         {activeTab === 'verdict' && <VerdictDiffSection data={data} />}
+        {activeTab === 'trace' && (
+          <TraceDiff
+            data={data}
+            selected={
+              selection && selection.baseline === left
+                ? selection.row
+                : undefined
+            }
+            onSelect={openTrace}
+          />
+        )}
       </div>
     </>
   );

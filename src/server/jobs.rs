@@ -367,7 +367,7 @@ impl JobManager {
                     job.files_scanned = Some(files_scanned);
                     job.timing = Some(timing);
                     job.status = status.clone();
-                    job.findings = diags;
+                    job.findings = diags.clone();
                     job.error = error_str.clone();
                 }
             }
@@ -403,8 +403,18 @@ impl JobManager {
             if let Some(ref pool) = db_pool
                 && let Ok(idx) = Indexer::from_pool("_scans", pool)
             {
+                let fingerprints =
+                    diags
+                        .as_ref()
+                        .filter(|_| findings_json.is_some())
+                        .map(|diags| {
+                            diags
+                                .iter()
+                                .map(crate::server::models::compute_fingerprint)
+                                .collect::<Vec<_>>()
+                        });
                 let finished_str = crate::utils::time::rfc3339(finished_at);
-                let _ = idx.update_scan(
+                let _ = idx.update_scan_with_fingerprints(
                     &jid,
                     if finding_count.is_some() {
                         "completed"
@@ -415,6 +425,7 @@ impl JobManager {
                     Some(elapsed),
                     finding_count.map(|c| c as i64),
                     findings_json.as_deref(),
+                    fingerprints.as_deref(),
                     timing_json.as_deref(),
                     error_str.as_deref(),
                     Some(files_scanned as i64),

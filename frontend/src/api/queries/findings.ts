@@ -3,6 +3,7 @@ import { apiGet } from '../client';
 import type {
   PaginatedFindings,
   FindingView,
+  FindingHistoryCell,
   FindingScope,
   FilterValues,
 } from '../types';
@@ -69,6 +70,16 @@ export function useFinding(id: number | string, scope?: FindingScope) {
     ...findingQuery(id, scope),
     refetchOnMount: scope?.scan_id ? true : 'always',
     enabled: id !== undefined && id !== null && id !== '',
+  });
+}
+
+export function useFindingHistory(index: number, scope: FindingScope) {
+  const path = findingPath(index, scope);
+  return useQuery({
+    queryKey: ['finding-history', path],
+    queryFn: ({ signal }) =>
+      apiGet<FindingHistoryCell[]>(`${path}/history`, signal),
+    enabled: !!scope.target_id && !!scope.scan_id,
   });
 }
 

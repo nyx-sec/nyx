@@ -100,6 +100,8 @@ The grade reflects Nyx's coverage of the source files and rules in that scan. Ru
 
 The findings list is filterable by severity, confidence, category, language, rule ID, and triage state.
 
+Finding detail shows the selected run and up to seven earlier runs for the same project. The history strip distinguishes a matching finding, a scan that did not report it, and unavailable evidence. A unique match opens the finding saved in that run.
+
 <p align="center"><img src="assets/screenshots/docs/serve-findings-list.png" alt="Nyx findings list: 13 findings filtered by severity/confidence/rule, with status badges, file paths, and language tags" width="900"/></p>
 
 Clicking through opens the **flow visualiser**: a numbered walk from source to sink with the snippet at each step, cross-file markers when the path leaves the current file, the rule's "How to fix" guidance, and the engine's evidence object inline.
@@ -128,6 +130,8 @@ It carries decisions across machines so a teammate's local scan reflects yours. 
 
 Explorer shows source from the working tree and symbols from the project's scan index. Folder counts, symbols, and findings refresh when a scan completes. Graph views load their function data on demand.
 
+Select a function in **Symbols** to see which inputs the index traced to its return value. Nyx reads the selected function's saved summary on demand.
+
 <p align="center"><img src="assets/screenshots/docs/serve-explorer.png" alt="Nyx explorer: file tree with per-file finding counts, syntax-highlighted Python source with red sink marker on the os.system line, file-summary right rail with findings" width="900"/></p>
 
 The path query string preselects a file: `/explorer?file=src/handler.rs`.
@@ -146,7 +150,9 @@ The next UI scan refreshes the index after a CLI scan or an interrupted index up
 
 <p align="center"><img src="assets/screenshots/docs/serve-scan-detail.png" alt="Nyx scan detail: Summary tab with files scanned, findings, duration, languages; Details panel with Scan ID, Root, Engine version, started/finished timestamps; Timing breakdown bar showing Walk/Pass 1/Call Graph/Pass 2/Post" width="900"/></p>
 
-Pick two scans to diff and see what got introduced, fixed, or rediscovered between runs. The retention cap is `[runs].max_runs` (default 100). Each run can also optionally save its log and stdout (`save_logs`, `save_stdout`); both are off by default. Code snippets are saved (`save_code_snippets = true`); turn off if storage is tight.
+Compare two scans to see which findings appeared, disappeared, or returned. In **Trace Diff**, select a finding with a unique match and a saved trace in both completed runs. The view shows changed steps in trace order and folds the common steps. Select a step to read its recorded evidence.
+
+The retention cap is `[runs].max_runs` (default 100). Each run can also optionally save its log and stdout (`save_logs`, `save_stdout`); both are off by default. Code snippets are saved (`save_code_snippets = true`); turn off if storage is tight.
 
 ### Rules
 

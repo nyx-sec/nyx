@@ -122,6 +122,14 @@ export interface FindingScope {
   scan_id?: string;
 }
 
+export interface FindingHistoryCell {
+  scan_id: string;
+  started_at: string | null;
+  status: 'seen' | 'absent' | 'unavailable';
+  match_count: number | null;
+  finding_index: number | null;
+}
+
 export interface FindingView extends FindingScope {
   scan_root?: string;
   index: number;
@@ -222,6 +230,7 @@ export interface TargetView {
 // Scan Comparison types
 export interface CompareScanInfo {
   id: string;
+  status?: string;
   started_at?: string;
   finding_count: number;
 }
@@ -235,7 +244,7 @@ export interface CompareSummary {
 }
 
 export interface ComparedFinding extends FindingView {
-  fingerprint: string;
+  trace_baseline_index?: number;
 }
 
 export interface FieldChange {
@@ -244,12 +253,12 @@ export interface FieldChange {
   new_value: string;
 }
 
-export interface ChangedFinding extends FindingView {
-  fingerprint: string;
+export interface ChangedFinding extends ComparedFinding {
   changes: FieldChange[];
 }
 
 export interface CompareResponse {
+  scan_root?: string;
   left_scan: CompareScanInfo;
   right_scan: CompareScanInfo;
   summary: CompareSummary;
@@ -567,6 +576,8 @@ export interface TreeEntry {
 }
 
 export interface SymbolEntry {
+  summary_id: string;
+  disambig?: number | null;
   name: string;
   /// Legacy display kind (`"function"` | `"method"`) used by existing
   /// CSS classes.  Prefer `func_kind` for new logic.
@@ -581,6 +592,13 @@ export interface SymbolEntry {
   finding_count: number;
   namespace?: string;
   arity?: number;
+}
+
+export interface ReturnInputs {
+  inputs: Array<
+    | { kind: 'receiver' }
+    | { kind: 'parameter'; index: number; name?: string | null }
+  >;
 }
 
 export interface ExplorerFinding extends FindingScope {

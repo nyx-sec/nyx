@@ -472,6 +472,7 @@ fn load_code_context(path: &str, line: usize, scan_root: &Path) -> Option<CodeCo
 /// Full response from the scan comparison endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct CompareResponse {
+    pub scan_root: String,
     pub left_scan: CompareScanInfo,
     pub right_scan: CompareScanInfo,
     pub summary: CompareSummary,
@@ -498,6 +499,7 @@ pub struct ComparedVerdict {
 #[derive(Debug, Clone, Serialize)]
 pub struct CompareScanInfo {
     pub id: String,
+    pub status: String,
     pub started_at: Option<String>,
     pub finding_count: usize,
 }
@@ -516,6 +518,9 @@ pub struct CompareSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComparedFinding {
     pub fingerprint: String,
+    /// Baseline index for a unique pair of completed, recorded traces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_baseline_index: Option<usize>,
     #[serde(flatten)]
     pub finding: FindingView,
 }
@@ -524,6 +529,8 @@ pub struct ComparedFinding {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangedFinding {
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_baseline_index: Option<usize>,
     #[serde(flatten)]
     pub finding: FindingView,
     pub changes: Vec<FieldChange>,

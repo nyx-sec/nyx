@@ -100,9 +100,51 @@ beforeEach(() => {
       if (pathname === '/api/explorer/symbols')
         return Promise.resolve(
           Response.json([
-            { name: 'loadInput', kind: 'function', func_kind: 'fn' },
+            {
+              summary_id: '1',
+              name: 'loadInput',
+              kind: 'function',
+              func_kind: 'fn',
+            },
+            ...['A', 'B', 'B'].map((container, i) => ({
+              summary_id: String(i + 2),
+              name: 'format',
+              kind: 'method',
+              container,
+              arity: 6,
+              func_kind: 'method',
+            })),
+            {
+              summary_id: '5',
+              name: '<anon#1>',
+              kind: 'function',
+              func_kind: 'closure',
+              container: 'format',
+              arity: 1,
+              disambig: 25,
+            },
           ]),
         );
+      if (pathname === '/api/explorer/return-inputs') {
+        expect(searchParams.get('target_id')).toBe('project');
+        const id = searchParams.get('summary_id');
+        return Promise.resolve(
+          Response.json(
+            id === '2'
+              ? {
+                  inputs: [
+                    { kind: 'receiver' },
+                    ...['first', null, 'third', 'fourth', 'fifth', 'last'].map(
+                      (name, index) => ({ kind: 'parameter', index, name }),
+                    ),
+                  ],
+                }
+              : id === '3'
+                ? { inputs: [] }
+                : null,
+          ),
+        );
+      }
       if (pathname === '/api/files') {
         expect(searchParams.get('target_id')).toBe('project');
         const lines = [1, 2, 3].map((number) => ({
@@ -142,6 +184,51 @@ it('shows code and indexed symbols before requesting function analysis', async (
   expect(debugRequests()).toEqual([
     '/api/debug/functions?file=input%2Fshared.py',
   ]);
+});
+
+it('loads only the selected indexed symbol and reveals additional return inputs on demand', async () => {
+  const router = setup('/explorer?view=code&file=input/shared.py');
+  const method = await screen.findByRole('button', { name: 'A::format(6)' });
+  const requests = () =>
+    vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+  const summaries = () =>
+    requests().filter((url) => url.startsWith('/api/explorer/return-inputs'));
+  expect(summaries()).toEqual([]);
+  fireEvent.click(method);
+  const panel = await screen.findByRole('region', {
+    name: 'Inputs reaching the return value',
+  });
+  expect(await within(panel).findByText('first')).toBeVisible();
+  expect(within(panel).getByText('Parameter 2')).toBeVisible();
+  expect(within(panel).getByText('Receiver')).toBeVisible();
+  expect(within(panel).getByText('last')).not.toBeVisible();
+  fireEvent.click(within(panel).getByText('2 more inputs'));
+  expect(within(panel).getByText('last')).toBeVisible();
+  expect(summaries()).toHaveLength(1);
+  expect(new URLSearchParams(router.state.location.search).get('symbol')).toBe(
+    '2',
+  );
+
+  expect(
+    screen.getByRole('button', { name: 'B::format(6) · 2 of 2' }),
+  ).toBeVisible();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'B::format(6) · 1 of 2' }),
+  );
+  expect(
+    await screen.findByText(
+      'The index records no inputs reaching this return value.',
+    ),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Show 1 closure' }));
+  fireEvent.click(screen.getByRole('button', { name: 'format::<anon#1>(1)' }));
+  expect(
+    await screen.findByText(
+      'No return-flow summary is available in this index.',
+    ),
+  ).toBeVisible();
+  expect(summaries()).toHaveLength(3);
+  expect(requests().filter((url) => url.startsWith('/api/debug/'))).toEqual([]);
 });
 
 it('opens both endpoints and an intermediate step in their target working tree', async () => {

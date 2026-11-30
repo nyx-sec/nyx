@@ -47,17 +47,33 @@ def capture(project, output):
     network.mkdir()
     for src in (FIXTURES.parent / "cross_file_ts_ssrf").glob("*.ts"):
         shutil.copyfile(src, network / src.name)
+    (project / "labels.py").write_text(
+        'def format_label(first, last):\n    return first + " " + last\n'
+    )
     reports = project / "reports.py"
     shutil.copyfile(FIXTURES / "path_traversal/path_traversal.py", reports)
+    storage_fixture = FIXTURES / "fs_promises/path_traversal_fs_promises_require.ts"
+    storage = project / "storage.ts"
+    shutil.copyfile(storage_fixture, storage)
+    first = scan(token)
+    storage.unlink()
     previous = scan(token)
+    # A local rename changes a saved trace excerpt while preserving the matching
+    # finding and the program's output. These files are only scanned statically.
+    router = network / "router.ts"
+    router.write_text(
+        router.read_text()
+        .replace("const data = await", "const reply = await")
+        .replace("res.json({ data });", "res.json({ data: reply });")
+    )
     shutil.copyfile(FIXTURES / "path_traversal/path_traversal_safe.py", reports)
-    shutil.copyfile(FIXTURES / "fs_promises/path_traversal_fs_promises_require.ts", project / "storage.ts")
+    shutil.copyfile(storage_fixture, storage)
     current = scan(token)
 
-    record_scans(project, output, previous, current, token)
+    record_scans(project, output, [first, previous, current], token)
 
 
-def record_scans(project, output, previous, current, token):
+def record_scans(project, output, runs, token):
     routes = {}
 
     def record(endpoint, **query):
@@ -85,14 +101,19 @@ def record_scans(project, output, previous, current, token):
         record("rules/" + rule["id"])
     for row in rows:
         record("findings/" + str(row["index"]))
-    for run in (previous, current):
+    for run in runs:
         record("scans/" + run)
         findings = record(f"scans/{run}/findings")["findings"]
         for row in findings:
-            record(f"targets/{target}/scans/{run}/findings/{row['index']}")
+            detail = f"targets/{target}/scans/{run}/findings/{row['index']}"
+            record(detail)
+            record(detail + "/history")
         record(f"scans/{run}/logs")
         record(f"scans/{run}/metrics")
-    record("scans/compare", left=previous, right=current)
+    for left in runs:
+        for right in runs:
+            if left != right:
+                record("scans/compare", left=left, right=right)
 
     def walk(directory=""):
         entries = record("explorer/tree", **({"path": directory} if directory else {}))
@@ -104,7 +125,10 @@ def record_scans(project, output, previous, current, token):
                 walk(path)
                 continue
             record("files", path=path)
-            record("explorer/symbols", path=path)
+            symbols = record("explorer/symbols", path=path)
+            for symbol in symbols:
+                if symbol.get("summary_id") is not None:
+                    record("explorer/return-inputs", path=path, summary_id=symbol["summary_id"])
             record("explorer/findings", path=path)
             if Path(path).suffix not in {".ts", ".py"}:
                 continue
@@ -121,7 +145,9 @@ def record_scans(project, output, previous, current, token):
     walk()
     # Keep generated paths stable and independent of the runner.
     data = json.dumps(routes, ensure_ascii=False, separators=(",", ":"))
-    output.write_text(data.replace(str(project), "/sample/ledger-service"))
+    for root in sorted({str(project.parent), str(project.parent.resolve())}, key=len, reverse=True):
+        data = data.replace(root + "/", "/sample/")
+    output.write_text(data)
 
 
 def main():
