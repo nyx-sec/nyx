@@ -2793,6 +2793,8 @@ pub(crate) fn scan_filesystem_with_observer(
         );
     }
     let pass1_start = std::time::Instant::now();
+    // Keep the pass-1 source snapshot for cross-file trace locations.
+    let mut pass1_hashes = vec![None; all_paths.len()];
     let mut global_summaries: GlobalSummaries = {
         let _span = tracing::info_span!("pass1_fused", files = all_paths.len()).entered();
         let pb = make_progress_bar(
@@ -2806,7 +2808,8 @@ pub(crate) fn scan_filesystem_with_observer(
         #[cfg(feature = "dynamic")]
         let gs = all_paths
             .par_iter()
-            .fold(GlobalSummaries::new, |mut local_gs, path| {
+            .zip(&mut pass1_hashes)
+            .fold(GlobalSummaries::new, |mut local_gs, (path, digest)| {
                 if let Ok(bytes) = std::fs::read(path) {
                     match recover_or_propagate(
                         cfg.scanner.enable_panic_recovery,
@@ -2815,6 +2818,7 @@ pub(crate) fn scan_filesystem_with_observer(
                         || analyse_file_fused(&bytes, path, cfg, None, Some(root)),
                     ) {
                         Ok(r) => {
+                            *digest = Some(blake3::hash(&bytes));
                             // Extract lang slug before consuming summaries
                             let first_lang = r.summaries.first().map(|s| s.lang.clone());
 
@@ -2912,7 +2916,8 @@ pub(crate) fn scan_filesystem_with_observer(
         #[cfg(not(feature = "dynamic"))]
         let gs = all_paths
             .par_iter()
-            .fold(GlobalSummaries::new, |mut local_gs, path| {
+            .zip(&mut pass1_hashes)
+            .fold(GlobalSummaries::new, |mut local_gs, (path, digest)| {
                 if let Ok(bytes) = std::fs::read(path) {
                     match recover_or_propagate(
                         cfg.scanner.enable_panic_recovery,
@@ -2921,6 +2926,7 @@ pub(crate) fn scan_filesystem_with_observer(
                         || crate::ast::analyse_file_fused_unindexed_pass1(&bytes, path, cfg, root),
                     ) {
                         Ok((r, bodies)) => {
+                            *digest = Some(blake3::hash(&bytes));
                             // Extract lang slug before consuming summaries
                             let first_lang = r.summaries.first().map(|s| s.lang.clone());
 
@@ -3159,6 +3165,13 @@ pub(crate) fn scan_filesystem_with_observer(
     };
     tracing::info!(diags = diags.len(), "pass 2 complete");
 
+    let trace_hashes: HashMap<&Path, blake3::Hash> = all_paths
+        .iter()
+        .zip(pass1_hashes)
+        .filter_map(|(path, digest)| Some((path.as_path(), digest?)))
+        .collect();
+    fill_cross_file_trace_hashes(&mut diags, root, |path| trace_hashes.get(path).copied());
+
     // Phase 21: build the SurfaceMap from the post-pass-2 view.
     // No persistence here; the index-backed path persists into the
     // `surface_map` SQLite table.  The map is returned alongside the
@@ -3216,6 +3229,33 @@ pub(crate) fn scan_filesystem_with_observer(
     }
 
     Ok((diags, surface_map))
+}
+
+/// Complete trace locations from this scan's snapshots, preserving hashes taken
+/// directly from the parser input for the current file.
+fn fill_cross_file_trace_hashes(
+    diags: &mut [Diag],
+    root: &Path,
+    lookup: impl Fn(&Path) -> Option<blake3::Hash>,
+) {
+    for evidence in diags.iter_mut().filter_map(|diag| diag.evidence.as_mut()) {
+        for step in &evidence.flow_steps {
+            if evidence.trace_file_hashes.contains_key(&step.file) {
+                continue;
+            }
+            let path = Path::new(&step.file);
+            let digest = if path.starts_with(root) {
+                lookup(path)
+            } else {
+                lookup(&root.join(path))
+            };
+            if let Some(digest) = digest {
+                evidence
+                    .trace_file_hashes
+                    .insert(step.file.clone(), digest.to_hex().to_string());
+            }
+        }
+    }
 }
 
 // Two-pass scanning (with index)
@@ -4182,19 +4222,9 @@ pub fn scan_with_index_parallel_observer(
     }
 
     let mut diags = topo_diags;
-    // Use the hashes from this scan, including for reused units. The live index
-    // can be updated by another run before a historical finding is opened.
-    for ev in diags.iter_mut().filter_map(|d| d.evidence.as_mut()) {
-        for step in &ev.flow_steps {
-            if !ev.trace_file_hashes.contains_key(&step.file)
-                && let Some(hash) = safe_hashes.get(&scan_root.join(&step.file))
-                && let Ok(digest) = blake3::Hash::from_slice(hash)
-            {
-                ev.trace_file_hashes
-                    .insert(step.file.clone(), digest.to_hex().to_string());
-            }
-        }
-    }
+    fill_cross_file_trace_hashes(&mut diags, scan_root, |path| {
+        blake3::Hash::from_slice(safe_hashes.get(path)?).ok()
+    });
 
     // Phase 21: build + persist the SurfaceMap from the post-pass-2
     // view.  Errors here are logged but not propagated — the surface
