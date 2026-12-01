@@ -46,7 +46,23 @@ describe('highlightSyntax', () => {
 
   it('wraps string literals in tok-string spans', () => {
     const result = highlightSyntax('"hello"', 'javascript');
-    expect(result).toContain('<span class="tok-string">"hello"</span>');
+    expect(result).toContain(
+      '<span class="tok-string">&quot;hello&quot;</span>',
+    );
+  });
+
+  it('preserves source text and inserts only highlighting spans', () => {
+    const source = 'const label = "<widget>&amp;</widget>"; // <note>';
+    for (const [code, lang] of [
+      [source, 'javascript'],
+      [source, 'unknown'],
+      [source + ' '.repeat(25000), 'javascript'],
+    ]) {
+      const pre = document.createElement('pre');
+      pre.innerHTML = highlightSyntax(code, lang);
+      expect(pre.textContent).toBe(code);
+      expect(pre.querySelector('*:not(span)')).toBeNull();
+    }
   });
 
   it('wraps numbers in tok-number spans', () => {

@@ -47,6 +47,12 @@ export function useKeyboardShortcuts(shortcuts: Shortcut[]) {
   useEffect(() => {
     if (shortcuts.length === 0) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === 'Enter' &&
+        event.target instanceof Element &&
+        event.target.closest('a, button, summary, [role="button"]')
+      )
+        return;
       const typing = isTypingTarget(event.target);
       for (const sc of shortcuts) {
         if (typing && !sc.allowInInput) continue;

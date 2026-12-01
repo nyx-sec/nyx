@@ -12,6 +12,9 @@
 pub mod index {
     #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+    #[cfg(feature = "serve")]
+    pub(crate) mod finding_history;
+
     use crate::commands::scan::Diag;
     use crate::errors::{NyxError, NyxResult};
     use crate::patterns::Severity;
@@ -188,13 +191,26 @@ pub mod index {
             error TEXT
         );
 
+        CREATE INDEX IF NOT EXISTS idx_scans_history
+            ON scans(scan_root, status, IFNULL(started_at, ''));
+        CREATE TABLE IF NOT EXISTS scan_finding_fingerprints (
+            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            finding_index INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            PRIMARY KEY (scan_id, finding_index)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_scan_finding_matches
+            ON scan_finding_fingerprints(scan_id, fingerprint);
+
         CREATE TABLE IF NOT EXISTS scan_metrics (
             scan_id TEXT PRIMARY KEY REFERENCES scans(id) ON DELETE CASCADE,
             cfg_nodes INTEGER,
             call_edges INTEGER,
             functions_analyzed INTEGER,
             summaries_reused INTEGER,
-            unresolved_calls INTEGER
+            unresolved_calls INTEGER,
+            pass2_units_reused INTEGER,
+            pass2_units_analyzed INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS scan_logs (
@@ -213,6 +229,13 @@ pub mod index {
             state TEXT NOT NULL DEFAULT 'open',
             note TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS triage_notes (
+            fingerprint TEXT PRIMARY KEY,
+            scan_root TEXT NOT NULL,
+            portable_fingerprint TEXT NOT NULL,
+            note TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS triage_audit_log (
@@ -322,6 +345,7 @@ pub mod index {
     /// `nyx_metadata` key holding the [`crate::utils::Config::analysis_cache_key`]
     /// the cached per-file results were produced under.
     const ANALYSIS_CACHE_KEY: &str = "analysis_cache_key";
+    pub(crate) const UI_RESOLVER_SOURCES: &str = "ui_resolver_sources";
 
     /// Delete every cached per-file analysis result and file hash, so the
     /// next scan re-extracts each file.
@@ -698,6 +722,18 @@ pub mod index {
         pub created_at: String,
     }
 
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) struct IndexedSymbol {
+        pub id: i64,
+        pub name: String,
+        pub arity: i64,
+        pub lang: String,
+        pub namespace: String,
+        pub container: String,
+        pub kind: String,
+        pub disambig: Option<u32>,
+    }
+
     pub struct Indexer {
         conn: PooledConnection<SqliteConnectionManager>,
         project: String,
@@ -909,6 +945,11 @@ pub mod index {
                 // NULL when the function is not an entry point.
                 Self::ensure_column(&conn, "function_summaries", "entry_kind", "TEXT")?;
                 Self::ensure_column(&conn, "ssa_function_summaries", "entry_kind", "TEXT")?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                Self::ensure_column(&tx, "scan_metrics", "pass2_units_reused", "INTEGER")?;
+                Self::ensure_column(&tx, "scan_metrics", "pass2_units_analyzed", "INTEGER")?;
+                tx.commit()?;
 
                 // Ensure the auth_check_summaries table exists for DBs
                 // created before this column set was introduced.  The
@@ -1164,6 +1205,19 @@ pub mod index {
             wipe_analysis_cache(self.c())?;
             self.set_metadata(ANALYSIS_CACHE_KEY, key)?;
             Ok(true)
+        }
+
+        /// Only a completed UI scan vouches for the indexed imports for this
+        /// source inventory. A CLI scan or interrupted refresh clears that claim.
+        pub(crate) fn begin_resolver_scan(&self, ui_sources: Option<&str>) -> NyxResult<()> {
+            let previous = self.get_metadata(UI_RESOLVER_SOURCES)?;
+            if previous.is_some() {
+                self.delete_metadata(UI_RESOLVER_SOURCES)?;
+            }
+            if ui_sources.is_some() && previous.as_deref() != ui_sources {
+                wipe_analysis_cache(self.c())?;
+            }
+            Ok(())
         }
 
         /// Persist the current engine version into metadata.
@@ -1798,25 +1852,62 @@ pub mod index {
             &self,
             file_path: &str,
         ) -> NyxResult<Vec<(String, i64, String, String, String, String)>> {
+            Ok(self
+                .indexed_symbols_for_file(file_path)?
+                .into_iter()
+                .map(|s| (s.name, s.arity, s.lang, s.namespace, s.container, s.kind))
+                .collect())
+        }
+
+        pub(crate) fn indexed_symbols_for_file(
+            &self,
+            file_path: &str,
+        ) -> NyxResult<Vec<IndexedSymbol>> {
             let mut stmt = self.c().prepare(
-                "SELECT name, arity, lang, namespace, container, kind
+                "SELECT id, name, arity, lang, namespace, container, kind, disambig
                  FROM ssa_function_summaries
-                 WHERE project = ?1 AND file_path = ?2",
+                 WHERE project = ?1 AND file_path = ?2
+                 ORDER BY name, container, arity, kind, disambig, id",
             )?;
-            let rows: Vec<(String, i64, String, String, String, String)> = stmt
-                .query_map(rusqlite::params![self.project, file_path], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })?
-                .filter_map(Result::ok)
-                .collect();
-            Ok(rows)
+            let rows = stmt.query_map(params![self.project, file_path], |row| {
+                Ok(IndexedSymbol {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    arity: row.get(2)?,
+                    lang: row.get(3)?,
+                    namespace: row.get(4)?,
+                    container: row.get(5)?,
+                    kind: row.get(6)?,
+                    disambig: row.get(7)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }
+
+        /// Fetch one indexed SSA payload and its matching declaration, if unique.
+        /// The content hash prevents combining rows from different file revisions.
+        #[cfg(feature = "serve")]
+        pub(crate) fn indexed_symbol_summaries(
+            &self,
+            file_path: &str,
+            id: i64,
+        ) -> NyxResult<Option<(String, i64, Option<String>)>> {
+            self.c()
+                .query_row(
+                    "SELECT s.summary, s.arity,
+                        (SELECT CASE WHEN count(*) = 1 THEN f.summary END
+                         FROM function_summaries f
+                         WHERE f.project = s.project AND f.file_path = s.file_path
+                           AND f.name = s.name AND f.container = s.container AND f.arity = s.arity
+                           AND f.disambig IS s.disambig AND f.kind = s.kind AND f.lang = s.lang
+                           AND f.file_hash = s.file_hash)
+                     FROM ssa_function_summaries s
+                     WHERE s.id = ?1 AND s.project = ?2 AND s.file_path = ?3",
+                    params![id, self.project, file_path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(Into::into)
         }
 
         /// Atomically replace all SSA callee bodies for a single file.
@@ -2733,7 +2824,39 @@ pub mod index {
             files_skipped: Option<i64>,
             languages: Option<&str>,
         ) -> NyxResult<()> {
-            self.c().execute(
+            self.update_scan_with_fingerprints(
+                id,
+                status,
+                finished_at,
+                duration_secs,
+                finding_count,
+                findings_json,
+                None,
+                timing_json,
+                error,
+                files_scanned,
+                files_skipped,
+                languages,
+            )
+        }
+
+        pub(crate) fn update_scan_with_fingerprints(
+            &self,
+            id: &str,
+            status: &str,
+            finished_at: Option<&str>,
+            duration_secs: Option<f64>,
+            finding_count: Option<i64>,
+            findings_json: Option<&str>,
+            fingerprints: Option<&[String]>,
+            timing_json: Option<&str>,
+            error: Option<&str>,
+            files_scanned: Option<i64>,
+            files_skipped: Option<i64>,
+            languages: Option<&str>,
+        ) -> NyxResult<()> {
+            let tx = self.c().unchecked_transaction()?;
+            tx.execute(
                 "UPDATE scans SET status = ?2, finished_at = ?3, duration_secs = ?4,
                  finding_count = ?5, findings_json = ?6, timing_json = ?7, error = ?8,
                  files_scanned = ?9, files_skipped = ?10, languages = ?11
@@ -2752,6 +2875,24 @@ pub mod index {
                     languages,
                 ],
             )?;
+            tx.execute(
+                "DELETE FROM scan_finding_fingerprints WHERE scan_id = ?1",
+                [id],
+            )?;
+            if let Some(fingerprints) = fingerprints.filter(|_| findings_json.is_some()) {
+                let mut insert = tx.prepare(
+                    "INSERT INTO scan_finding_fingerprints(scan_id, finding_index, fingerprint)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                if fingerprints.is_empty() {
+                    // Distinguish an indexed clean scan from a pre-index snapshot.
+                    insert.execute(params![id, -1, ""])?;
+                }
+                for (index, fingerprint) in fingerprints.iter().enumerate() {
+                    insert.execute(params![id, index as i64, fingerprint])?;
+                }
+            }
+            tx.commit()?;
             Ok(())
         }
 
@@ -2788,33 +2929,102 @@ pub mod index {
             Ok(result)
         }
 
+        /// Triage and suppression rows in a legacy database have no project column.
+        pub fn has_scans_outside_root(&self, root: &Path) -> NyxResult<bool> {
+            Ok(self.c().query_row(
+                "SELECT EXISTS(SELECT 1 FROM scans WHERE scan_root <> ?1)",
+                params![root.to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )?)
+        }
+
+        /// Most recent completed snapshot for this root. Multiple roots with
+        /// the same directory name can share a legacy database.
+        pub fn latest_scan_findings(
+            &self,
+            root: &Path,
+            newer_than: Option<&str>,
+        ) -> NyxResult<Option<(String, Option<String>, String)>> {
+            Ok(self
+                .c()
+                .query_row(
+                    "SELECT id, started_at, findings_json FROM scans
+                 WHERE scan_root = ?1 AND status = 'completed' AND findings_json IS NOT NULL
+                   AND (?2 IS NULL OR started_at > ?2)
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    params![root.to_string_lossy().as_ref(), newer_than],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?)
+        }
+
         /// List scan records, most recent first, up to `limit`.
         pub fn list_scans(&self, limit: i64) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(None, None, limit, true)
+        }
+
+        pub fn list_scans_for_root(&self, root: &Path, limit: i64) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), None, limit, true)
+        }
+
+        /// Scan lists only need metadata. Leave the saved evidence in SQLite.
+        pub fn list_scan_metadata_for_root(
+            &self,
+            root: &Path,
+            limit: i64,
+        ) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), None, limit, false)
+        }
+
+        pub fn list_completed_scans_for_root(
+            &self,
+            root: &Path,
+            limit: i64,
+        ) -> NyxResult<Vec<ScanRecord>> {
+            self.list_scans_matching(Some(root), Some("completed"), limit, true)
+        }
+
+        fn list_scans_matching(
+            &self,
+            root: Option<&Path>,
+            status: Option<&str>,
+            limit: i64,
+            include_findings: bool,
+        ) -> NyxResult<Vec<ScanRecord>> {
             let mut stmt = self.c().prepare(
                 "SELECT id, status, scan_root, started_at, finished_at, duration_secs,
                  engine_version, languages, files_scanned, files_skipped, finding_count,
-                 findings_json, timing_json, error
-                 FROM scans ORDER BY started_at DESC LIMIT ?1",
+                 CASE WHEN ?4 THEN findings_json END, timing_json, error
+                 FROM scans WHERE (?2 IS NULL OR scan_root = ?2) AND (?3 IS NULL OR status = ?3)
+                 ORDER BY started_at DESC, rowid DESC LIMIT ?1",
             )?;
             let rows = stmt
-                .query_map(params![limit], |row| {
-                    Ok(ScanRecord {
-                        id: row.get(0)?,
-                        status: row.get(1)?,
-                        scan_root: row.get(2)?,
-                        started_at: row.get(3)?,
-                        finished_at: row.get(4)?,
-                        duration_secs: row.get(5)?,
-                        engine_version: row.get(6)?,
-                        languages: row.get(7)?,
-                        files_scanned: row.get(8)?,
-                        files_skipped: row.get(9)?,
-                        finding_count: row.get(10)?,
-                        findings_json: row.get(11)?,
-                        timing_json: row.get(12)?,
-                        error: row.get(13)?,
-                    })
-                })?
+                .query_map(
+                    params![
+                        limit,
+                        root.map(|path| path.to_string_lossy().into_owned()),
+                        status,
+                        include_findings
+                    ],
+                    |row| {
+                        Ok(ScanRecord {
+                            id: row.get(0)?,
+                            status: row.get(1)?,
+                            scan_root: row.get(2)?,
+                            started_at: row.get(3)?,
+                            finished_at: row.get(4)?,
+                            duration_secs: row.get(5)?,
+                            engine_version: row.get(6)?,
+                            languages: row.get(7)?,
+                            files_scanned: row.get(8)?,
+                            files_skipped: row.get(9)?,
+                            finding_count: row.get(10)?,
+                            findings_json: row.get(11)?,
+                            timing_json: row.get(12)?,
+                            error: row.get(13)?,
+                        })
+                    },
+                )?
                 .filter_map(Result::ok)
                 .collect();
             Ok(rows)
@@ -2836,8 +3046,9 @@ pub mod index {
         ) -> NyxResult<()> {
             self.c().execute(
                 "INSERT OR REPLACE INTO scan_metrics (scan_id, cfg_nodes, call_edges,
-                 functions_analyzed, summaries_reused, unresolved_calls)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 functions_analyzed, summaries_reused, unresolved_calls,
+                 pass2_units_reused, pass2_units_analyzed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     scan_id,
                     metrics.cfg_nodes as i64,
@@ -2845,6 +3056,8 @@ pub mod index {
                     metrics.functions_analyzed as i64,
                     metrics.summaries_reused as i64,
                     metrics.unresolved_calls as i64,
+                    metrics.pass2_units_reused.map(|n| n as i64),
+                    metrics.pass2_units_analyzed.map(|n| n as i64),
                 ],
             )?;
             Ok(())
@@ -2859,7 +3072,7 @@ pub mod index {
                 .c()
                 .query_row(
                     "SELECT cfg_nodes, call_edges, functions_analyzed,
-                     summaries_reused, unresolved_calls
+                     summaries_reused, unresolved_calls, pass2_units_reused, pass2_units_analyzed
                      FROM scan_metrics WHERE scan_id = ?1",
                     params![scan_id],
                     |row| {
@@ -2869,6 +3082,8 @@ pub mod index {
                             functions_analyzed: row.get::<_, i64>(2)? as u64,
                             summaries_reused: row.get::<_, i64>(3)? as u64,
                             unresolved_calls: row.get::<_, i64>(4)? as u64,
+                            pass2_units_reused: row.get::<_, Option<i64>>(5)?.map(|n| n as u64),
+                            pass2_units_analyzed: row.get::<_, Option<i64>>(6)?.map(|n| n as u64),
                         })
                     },
                 )
@@ -2955,6 +3170,13 @@ pub mod index {
 
         // Triage state management
 
+        pub(crate) fn begin_triage_write(&self) -> NyxResult<rusqlite::Transaction<'_>> {
+            Ok(rusqlite::Transaction::new_unchecked(
+                self.c(),
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        }
+
         /// Get the triage state for a single finding fingerprint.
         /// Returns (state, note, updated_at) or None if no triage state exists.
         #[allow(dead_code)]
@@ -2982,35 +3204,12 @@ pub mod index {
             note: &str,
             action: &str,
         ) -> NyxResult<String> {
-            let now = crate::utils::time::now_rfc3339();
-            let prev: String = self
-                .c()
-                .query_row(
-                    "SELECT state FROM triage_states WHERE fingerprint = ?1",
-                    params![fingerprint],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_else(|| "open".to_string());
-
-            self.c().execute(
-                "INSERT INTO triage_states (fingerprint, state, note, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(fingerprint) DO UPDATE
-                 SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
-                params![fingerprint, state, note, now],
-            )?;
-
-            self.c().execute(
-                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![fingerprint, action, prev, state, note, now],
-            )?;
-
-            Ok(prev)
+            let mut previous =
+                self.update_triage_states([(fingerprint, "")], state, Some(note), action)?;
+            Ok(previous.remove(0).1)
         }
 
-        /// Bulk set triage state. Returns vec of (fingerprint, previous_state).
+        /// Bulk set triage state and replace each note. Returns (fingerprint, previous_state).
         pub fn set_triage_states_bulk(
             &self,
             fingerprints: &[String],
@@ -3018,45 +3217,137 @@ pub mod index {
             note: &str,
             action: &str,
         ) -> NyxResult<Vec<(String, String)>> {
+            self.update_triage_states(
+                fingerprints.iter().map(|fp| (fp.as_str(), "")),
+                state,
+                Some(note),
+                action,
+            )
+        }
+
+        /// Apply decisions and their audit entries in one transaction. When the
+        /// note is omitted, preserve each stored note. A finding without a row
+        /// yet inherits its note from the scan or suppression rule.
+        pub(crate) fn update_triage_states<'a>(
+            &self,
+            findings: impl IntoIterator<Item = (&'a str, &'a str)>,
+            state: &str,
+            note: Option<&str>,
+            action: &str,
+        ) -> NyxResult<Vec<(String, String)>> {
+            let tx = self.begin_triage_write()?;
             let now = crate::utils::time::now_rfc3339();
-            let mut results = Vec::with_capacity(fingerprints.len());
-
-            // Read all previous states first
-            let mut prev_stmt = self
-                .c()
-                .prepare("SELECT state FROM triage_states WHERE fingerprint = ?1")?;
-
-            for fp in fingerprints {
-                let prev: String = prev_stmt
-                    .query_row(params![fp], |row| row.get(0))
-                    .optional()?
-                    .unwrap_or_else(|| "open".to_string());
-                results.push((fp.clone(), prev));
+            let mut results = Vec::new();
+            {
+                let mut previous = tx.prepare(
+                    "SELECT state, note FROM triage_states WHERE fingerprint = ?1
+                     UNION ALL SELECT 'open', note FROM triage_notes WHERE fingerprint = ?1 LIMIT 1",
+                )?;
+                let mut clear_note =
+                    tx.prepare("DELETE FROM triage_notes WHERE fingerprint = ?1")?;
+                let mut upsert = tx.prepare(
+                    "INSERT INTO triage_states (fingerprint, state, note, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(fingerprint) DO UPDATE
+                     SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
+                )?;
+                let mut audit = tx.prepare(
+                    "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (fp, inherited_note) in findings {
+                    let (prev_state, prev_note): (String, String) = previous
+                        .query_row([fp], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?
+                        .unwrap_or_else(|| ("open".into(), inherited_note.to_owned()));
+                    let next_note = note.unwrap_or(&prev_note);
+                    upsert.execute(params![fp, state, next_note, now])?;
+                    clear_note.execute([fp])?;
+                    audit.execute(params![fp, action, prev_state, state, next_note, now])?;
+                    results.push((fp.to_owned(), prev_state));
+                }
             }
-            drop(prev_stmt);
-
-            // Upsert all states
-            let mut upsert_stmt = self.c().prepare(
-                "INSERT INTO triage_states (fingerprint, state, note, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(fingerprint) DO UPDATE
-                 SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at",
-            )?;
-            for fp in fingerprints {
-                upsert_stmt.execute(params![fp, state, note, now])?;
-            }
-            drop(upsert_stmt);
-
-            // Insert audit log entries
-            let mut audit_stmt = self.c().prepare(
-                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for (fp, prev) in &results {
-                audit_stmt.execute(params![fp, action, prev, state, note, now])?;
-            }
-
+            tx.commit()?;
             Ok(results)
+        }
+
+        /// Edit a note without creating a triage decision. A saved decision and
+        /// its audit entry are read and written under the same SQLite writer lock.
+        #[cfg(feature = "serve")]
+        pub(crate) fn set_triage_note(
+            &self,
+            fingerprint: &str,
+            finding: &Diag,
+            scan_root: &Path,
+            note: &str,
+            action: &str,
+        ) -> NyxResult<()> {
+            let tx = self.begin_triage_write()?;
+            let now = crate::utils::time::now_rfc3339();
+            let state: Option<String> = tx.query_row(
+                "UPDATE triage_states SET note = ?2, updated_at = ?3 WHERE fingerprint = ?1 RETURNING state",
+                params![fingerprint, note, now],
+                |row| row.get(0),
+            ).optional()?;
+            let state = match state {
+                Some(stored) => stored,
+                None => {
+                    tx.execute(
+                        "INSERT INTO triage_notes (fingerprint, scan_root, portable_fingerprint, note) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(fingerprint) DO UPDATE SET note = excluded.note",
+                        params![fingerprint, scan_root.to_string_lossy(), crate::server::models::compute_portable_fingerprint(finding, scan_root), note],
+                    )?;
+                    let rules = self.get_suppression_rules()?;
+                    crate::server::models::triage_override(
+                        fingerprint,
+                        &finding.id,
+                        &finding.path,
+                        &Default::default(),
+                        &rules,
+                    )
+                    .map_or_else(
+                        || crate::server::models::triage_state_for_diag(finding),
+                        |(state, _)| state,
+                    )
+                    .to_owned()
+                }
+            };
+            tx.execute(
+                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+                params![fingerprint, action, state, note, now],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }
+
+        /// Notes on findings whose status still comes from a scan or suppression rule.
+        #[cfg(feature = "serve")]
+        pub(crate) fn get_triage_notes(
+            &self,
+        ) -> NyxResult<std::collections::HashMap<String, String>> {
+            let mut stmt = self
+                .c()
+                .prepare("SELECT fingerprint, note FROM triage_notes")?;
+            Ok(stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        }
+
+        /// Include standalone notes on findings absent from the latest scan.
+        #[cfg(feature = "serve")]
+        pub(crate) fn portable_triage_notes(
+            &self,
+            scan_root: &Path,
+        ) -> NyxResult<std::collections::BTreeMap<String, String>> {
+            let mut stmt = self.c().prepare(
+                "SELECT portable_fingerprint, note FROM triage_notes WHERE scan_root = ?1",
+            )?;
+            Ok(stmt
+                .query_map([scan_root.to_string_lossy()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?)
         }
 
         /// Load all triage states as a map: fingerprint → (state, note, updated_at).
@@ -3195,11 +3486,22 @@ pub mod index {
             state: &str,
             note: &str,
         ) -> NyxResult<i64> {
+            self.upsert_suppression_rule(suppress_by, match_value, state, Some(note))
+        }
+
+        pub(crate) fn upsert_suppression_rule(
+            &self,
+            suppress_by: &str,
+            match_value: &str,
+            state: &str,
+            note: Option<&str>,
+        ) -> NyxResult<i64> {
             let now = crate::utils::time::now_rfc3339();
             self.c().execute(
                 "INSERT OR REPLACE INTO triage_suppression_rules
                  (suppress_by, match_value, state, note, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 VALUES (?1, ?2, ?3, COALESCE(?4, (SELECT note FROM triage_suppression_rules
+                        WHERE suppress_by = ?1 AND match_value = ?2), ''), ?5)",
                 params![suppress_by, match_value, state, note, now],
             )?;
             Ok(self.c().last_insert_rowid())
@@ -3335,6 +3637,7 @@ pub mod index {
 
         // Maintenance utilities
         pub fn clear(&self) -> NyxResult<()> {
+            self.delete_metadata(UI_RESOLVER_SOURCES)?;
             self.c().execute_batch(
                 r#"
         PRAGMA foreign_keys = OFF;
@@ -3668,6 +3971,49 @@ fn clear_and_vacuum_reset_tables() {
 }
 
 #[test]
+fn pass2_metrics_migrate_old_runs_and_round_trip_new_counts() {
+    use crate::commands::incremental::Pass2Stats;
+    use crate::server::progress::ScanMetrics;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scans.sqlite");
+    {
+        let pool = index::Indexer::init(&path).unwrap();
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE scan_metrics DROP COLUMN pass2_units_reused;
+             ALTER TABLE scan_metrics DROP COLUMN pass2_units_analyzed;
+             INSERT INTO scans(id, status, scan_root) VALUES ('old', 'completed', '.'),
+                                                             ('new', 'completed', '.');
+             INSERT INTO scan_metrics VALUES ('old', 0, 0, 0, 7, 0);",
+            )
+            .unwrap();
+    }
+
+    let pool = index::Indexer::init(&path).unwrap();
+    let idx = index::Indexer::from_pool("_scans", &pool).unwrap();
+    let old = idx.get_scan_metrics("old").unwrap().unwrap();
+    assert_eq!(old.summaries_reused, 7);
+    assert_eq!(old.pass2_units_reused, None);
+    assert_eq!(old.pass2_units_analyzed, None);
+
+    let metrics = ScanMetrics::new();
+    metrics
+        .pass2
+        .set(Pass2Stats {
+            units_reused: 4,
+            units_analysed: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    idx.insert_scan_metrics("new", &metrics.snapshot()).unwrap();
+    let saved = idx.get_scan_metrics("new").unwrap().unwrap();
+    assert_eq!(saved.pass2_units_reused, Some(4));
+    assert_eq!(saved.pass2_units_analyzed, Some(0));
+}
+
+#[test]
 fn clear_preserves_scan_history_tables() {
     let td = tempfile::tempdir().unwrap();
     let db = td.path().join("nyx.sqlite");
@@ -3694,6 +4040,13 @@ fn clear_preserves_scan_history_tables() {
 
     let proj_idx = index::Indexer::from_pool("proj", &pool).unwrap();
     proj_idx.clear().unwrap();
+
+    let summaries = idx.list_scan_metadata_for_root(td.path(), 10).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].finding_count, Some(0));
+    assert!(summaries[0].findings_json.is_none());
+    let snapshots = idx.list_scans_for_root(td.path(), 10).unwrap();
+    assert_eq!(snapshots[0].findings_json.as_deref(), Some("[]"));
 
     let loaded = idx
         .get_scan("scan-1")

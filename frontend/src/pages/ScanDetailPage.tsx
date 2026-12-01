@@ -1,5 +1,8 @@
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
+import { useFindingOrigin } from '../hooks/useFindingOrigin';
+import { FindingLink } from '../components/ui/FindingLink';
 import { useState, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import {
   useScan,
   useScans,
@@ -7,7 +10,10 @@ import {
   useScanLogs,
   useScanMetrics,
 } from '../api/queries/scans';
+import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
+import { PageBackLink } from '../components/ui/PageBackLink';
+import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
 import type { ScanView, ScanLogEntry, ScanMetricsSnapshot } from '../api/types';
@@ -64,12 +70,7 @@ function SummaryTab({ scan }: { scan: ScanView }) {
         </div>
         <div className="scan-stat-card">
           <div className="scan-stat-label">Languages</div>
-          <div
-            className="scan-stat-value"
-            style={{ fontSize: 'var(--text-base)' }}
-          >
-            {langs}
-          </div>
+          <div className="scan-stat-languages">{langs}</div>
         </div>
       </div>
 
@@ -218,7 +219,19 @@ function SummaryTab({ scan }: { scan: ScanView }) {
 
 function FindingsTab({ scanId }: { scanId: string }) {
   const navigate = useNavigate();
-  const { data, isLoading, error } = useScanFindings(scanId);
+  const { path: findingOrigin } = useFindingOrigin();
+  const [params, updateParams] = useViewSearchParams();
+  const requestedPage = Number(params.get('page'));
+  const page =
+    Number.isSafeInteger(requestedPage) && requestedPage > 0
+      ? requestedPage
+      : 1;
+  const perPage =
+    [25, 50, 100].find((size) => String(size) === params.get('per_page')) ?? 50;
+  const { data, isLoading, error } = useScanFindings(scanId, {
+    page,
+    per_page: perPage,
+  });
 
   if (isLoading) return <LoadingState message="Loading findings..." />;
   if (error) return <ErrorState message={error.message} />;
@@ -226,7 +239,6 @@ function FindingsTab({ scanId }: { scanId: string }) {
     return (
       <div className="empty-state">
         <h3>No findings</h3>
-        <p>This scan produced no findings.</p>
       </div>
     );
   }
@@ -249,14 +261,23 @@ function FindingsTab({ scanId }: { scanId: string }) {
               <tr
                 key={f.index}
                 className="clickable"
-                onClick={() => navigate(`/findings/${f.index}`)}
+                onClick={(event) => {
+                  if (!(event.target as Element).closest('a'))
+                    navigate(findingPath(f.index, f), {
+                      state: { findingOrigin },
+                    });
+                }}
               >
                 <td>
                   <span className={`badge badge-${f.severity.toLowerCase()}`}>
                     {f.severity}
                   </span>
                 </td>
-                <td>{f.rule_id}</td>
+                <td>
+                  <FindingLink to={findingPath(f.index, f)}>
+                    {f.rule_id}
+                  </FindingLink>
+                </td>
                 <td className="cell-path" title={f.path}>
                   {truncPath(f.path)}
                 </td>
@@ -277,15 +298,22 @@ function FindingsTab({ scanId }: { scanId: string }) {
           </tbody>
         </table>
       </div>
-      <div
-        style={{
-          marginTop: 'var(--space-2)',
-          fontSize: 'var(--text-sm)',
-          color: 'var(--text-secondary)',
-        }}
-      >
-        Showing {data.findings.length} of {data.total} findings
-      </div>
+      {data.total > 25 && (
+        <Pagination
+          page={page}
+          perPage={perPage}
+          total={data.total}
+          onPageChange={(next) =>
+            updateParams({ page: next === 1 ? null : String(next) })
+          }
+          onPerPageChange={(size) =>
+            updateParams({
+              page: null,
+              per_page: size === 50 ? null : String(size),
+            })
+          }
+        />
+      )}
     </div>
   );
 }
@@ -351,7 +379,7 @@ function LogsTab({ scanId }: { scanId: string }) {
 // ── Metrics Tab ──────────────────────────────────────────────────────────────
 
 function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
-  const { data: fetchedMetrics } = useScanMetrics(scanId);
+  const { data: fetchedMetrics } = useScanMetrics(scanId, !scan.metrics);
   const metrics: ScanMetricsSnapshot | undefined =
     scan.metrics || fetchedMetrics || undefined;
 
@@ -363,10 +391,12 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
     );
   }
 
+  const { pass2_units_reused: reused, pass2_units_analyzed: analyzed } =
+    metrics;
   return (
     <div className="metric-grid">
       <div className="metric-card">
-        <div className="metric-card-label">CFG Nodes</div>
+        <div className="metric-card-label">CFG nodes built for index</div>
         <div className="metric-card-value">{fmtNum(metrics.cfg_nodes)}</div>
       </div>
       <div className="metric-card">
@@ -380,7 +410,7 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
         </div>
       </div>
       <div className="metric-card">
-        <div className="metric-card-label">Summaries Reused</div>
+        <div className="metric-card-label">Files with reused summaries</div>
         <div className="metric-card-value">
           {fmtNum(metrics.summaries_reused)}
         </div>
@@ -391,6 +421,25 @@ function MetricsTab({ scanId, scan }: { scanId: string; scan: ScanView }) {
           {fmtNum(metrics.unresolved_calls)}
         </div>
       </div>
+      {reused != null && analyzed != null && (
+        <div
+          className="metric-card"
+          role="img"
+          aria-labelledby="pass2-groups-label pass2-groups-counts"
+          title="A group can contain one file or several mutually dependent files."
+        >
+          <div className="metric-card-label" id="pass2-groups-label">
+            Pass 2 analysis groups
+          </div>
+          <div className="pass2-group-bar">
+            <span style={{ flexGrow: reused }} />
+            <span style={{ flexGrow: analyzed }} />
+          </div>
+          <div className="pass2-group-counts" id="pass2-groups-counts">
+            {fmtNum(reused)} reused · {fmtNum(analyzed)} analyzed
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -401,10 +450,9 @@ type TabId = 'summary' | 'findings' | 'logs' | 'metrics';
 
 export function ScanDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const navigate = useNavigate();
   const { data: scan, isLoading, error } = useScan(id || '');
   const { data: allScans } = useScans();
-  const [activeTab, setActiveTab] = useState<TabId>('summary');
+  const [params, updateParams] = useViewSearchParams();
   usePageTitle(scan ? `Scan ${scan.id.slice(0, 8)}` : 'Scan');
 
   const prevScanId = useMemo(() => {
@@ -434,27 +482,27 @@ export function ScanDetailPage() {
     { id: 'metrics', label: 'Metrics' },
   ];
 
+  const activeTab =
+    tabs.find((tab) => tab.id === params.get('tab'))?.id ?? 'summary';
+
   return (
     <>
       <div className="page-action-row">
-        <button className="btn btn-sm" onClick={() => navigate('/scans')}>
-          Back to Scans
-        </button>
+        <PageBackLink to="/scans" label="Scans" />
         {prevScanId && (
-          <button
-            className="btn btn-sm page-action-push"
-            onClick={() => navigate(`/scans/compare/${prevScanId}/${id}`)}
+          <Link
+            className="btn btn-sm"
+            to={`/scans/compare/${prevScanId}/${id}`}
           >
-            Compare with Previous
-          </button>
+            Compare with previous
+          </Link>
         )}
-        <span
-          className={`status-badge ${scan.status}`}
-          style={{ marginLeft: 'auto' }}
-        >
-          <span className={`status-dot ${scan.status}`}></span>
-          {scan.status}
-        </span>
+        {scan.status !== 'completed' && (
+          <span className={`status-badge ${scan.status}`}>
+            <span className={`status-dot ${scan.status}`} />
+            {scan.status}
+          </span>
+        )}
       </div>
 
       <div className="scan-detail-tabs">
@@ -462,7 +510,9 @@ export function ScanDetailPage() {
           <button
             key={tab.id}
             className={`scan-detail-tab ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() =>
+              updateParams({ tab: tab.id === 'summary' ? null : tab.id })
+            }
           >
             {tab.label}
           </button>
@@ -471,7 +521,7 @@ export function ScanDetailPage() {
 
       <div id="scan-tab-content">
         {activeTab === 'summary' && <SummaryTab scan={scan} />}
-        {activeTab === 'findings' && <FindingsTab scanId={id!} />}
+        {activeTab === 'findings' && <FindingsTab key={id} scanId={id!} />}
         {activeTab === 'logs' && <LogsTab scanId={id!} />}
         {activeTab === 'metrics' && <MetricsTab scanId={id!} scan={scan} />}
       </div>

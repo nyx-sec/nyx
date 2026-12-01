@@ -202,6 +202,24 @@ fn trailing_comment_reanalyses_only_the_edited_file() {
 }
 
 #[test]
+fn adding_an_unrelated_javascript_file_keeps_existing_units() {
+    let _g = lock();
+    let p = Project::empty();
+    p.write(
+        "double.js",
+        "export function double(value) { return value * 2; }",
+    );
+    p.step("cold");
+    p.write(
+        "triple.js",
+        "export function triple(value) { return value * 3; }",
+    );
+    let stats = p.step("added unrelated JS file");
+    assert_eq!(stats.units_analysed, 1);
+    assert_eq!(stats.units_reused, 1);
+}
+
+#[test]
 fn changing_a_callee_updates_its_caller() {
     let _g = lock();
     let p = Project::from_fixture("cross_file_ssa_sanitizer");

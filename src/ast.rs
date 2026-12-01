@@ -2042,6 +2042,17 @@ impl<'a> ParsedSource<'a> {
         });
         out.dedup_by(|a, b| a.line == b.line && a.col == b.col && a.id == b.id);
 
+        // Record the actual parser input once per traced file, including
+        // unindexed scans and files edited between indexing and analysis.
+        let digest = OnceCell::new();
+        let file = self.path.to_string_lossy();
+        for ev in out.iter_mut().filter_map(|d| d.evidence.as_mut()) {
+            if ev.flow_steps.iter().any(|step| step.file == file) {
+                let hash = digest.get_or_init(|| blake3::hash(self.bytes).to_hex().to_string());
+                ev.trace_file_hashes.insert(file.to_string(), hash.clone());
+            }
+        }
+
         // Classified on the file under analysis, not on each diag's own
         // path: a flow that starts in a test file keeps this file's
         // downgrade even when its primary location was promoted to the
@@ -3367,17 +3378,8 @@ pub fn perf_stage_breakdown(
     Some([t_parse_cfg, t_taint, t_suppr, t_ast, t_auth, t_ssa])
 }
 
-/// Extract both `FuncSummary` and `SsaFuncSummary` from pre-read bytes.
-///
-/// This is the shared pass-1 pipeline for indexed scans: parses once, builds
-/// CFG once, and returns both summary types. Uses the same `ParsedFile`
-/// pipeline as `analyse_file_fused`, no divergent extraction path.
-pub fn extract_all_summaries_from_bytes(
-    bytes: &[u8],
-    path: &Path,
-    cfg: &Config,
-    scan_root: Option<&Path>,
-) -> NyxResult<(
+/// Coarse and SSA summaries, bodies, imports and authorization facts for one file.
+pub type ExtractedFileSummaries = (
     Vec<FuncSummary>,
     Vec<(crate::symbol::FuncKey, SsaFuncSummary)>,
     Vec<(
@@ -3394,10 +3396,29 @@ pub fn extract_all_summaries_from_bytes(
     )>,
     Vec<auth_analysis::caller_scope::CallerScopeEdge>,
     Option<(String, auth_analysis::router_facts::PerFileRouterFacts)>,
-)> {
+);
+
+/// Extract function summaries and related facts from one parse of the supplied bytes.
+pub fn extract_all_summaries_from_bytes(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: Option<&Path>,
+) -> NyxResult<ExtractedFileSummaries> {
+    extract_summaries_with_cfg_node_count(bytes, path, cfg, scan_root)
+        .map(|(summaries, _)| summaries)
+}
+
+/// Also report how many CFG nodes this pass built for the index.
+pub(crate) fn extract_summaries_with_cfg_node_count(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: Option<&Path>,
+) -> NyxResult<(ExtractedFileSummaries, usize)> {
     let _span = tracing::debug_span!("extract_all_summaries", file = %path.display()).entered();
     let Some(source) = ParsedSource::try_new(bytes, path, scan_root)? else {
-        return Ok((vec![], vec![], vec![], vec![], None, vec![], None));
+        return Ok((Default::default(), 0));
     };
     let lang_slug = source.lang_slug;
     let parsed = ParsedFile::from_source(source, cfg);
@@ -3452,7 +3473,7 @@ pub fn extract_all_summaries_from_bytes(
             Some((ns, std::sync::Arc::new(map)))
         }
     };
-    Ok((
+    let summaries = (
         func_summaries,
         ssa_summaries,
         ssa_bodies,
@@ -3460,7 +3481,8 @@ pub fn extract_all_summaries_from_bytes(
         cross_package_imports,
         caller_scope_facts,
         router_facts,
-    ))
+    );
+    Ok((summaries, parsed.cfg_graph().node_count()))
 }
 
 //  Constant-argument suppression helper

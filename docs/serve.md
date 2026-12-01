@@ -49,7 +49,7 @@ If you forward the port over SSH or expose it through a reverse proxy, the host-
 |---|---|
 | `/` | Overview |
 | `/findings` | Findings list |
-| `/findings/:id` | Finding detail |
+| `/targets/:targetId/scans/:scanId/findings/:id` | Finding in a specific project and scan |
 | `/triage` | Triage |
 | `/explorer` | Explorer |
 | `/scans` | Scans |
@@ -58,49 +58,51 @@ If you forward the port over SSH or expose it through a reverse proxy, the host-
 | `/rules/:id` | Rule detail |
 | `/config` | Config |
 
-The numeric `:id` for finding URLs is the position index in the current scan, not a stable fingerprint. Bookmarks across scans aren't reliable; rely on file path + line.
+Links from findings, scan history, and comparisons retain the project and scan. A bookmark opens the original evidence while that run is available. Older `/findings/:id` links resolve against the active project’s latest results. Selecting a source location opens the current working tree at the recorded file and line.
 
 ### Overview and Health Score
 
-The overview is the landing page after a scan. Severity counts, top affected files, OWASP coverage, and a 0 to 100 Health Score with a letter grade.
+Overview opens with the latest scan’s grade. Each bar shows the score after one step in the calculation. Expand **Score details** for the arithmetic, or select the finding count to see every result. The charts show where findings cluster across files, languages, and categories. The short table links directly to the evidence for each open finding.
+
+**Trace diff** beside **Compare scans** opens the saved traces for the latest pair. In **Analysis coverage**, **Browse functions** opens Explorer. Choose a file, then a function under **Function inputs** to see what reaches its return value.
 
 #### How the Health Score is calculated
 
-Two things drive the score. The density of risk in the codebase, and hard guardrails that decide what the grade can mean.
+The grade uses the findings and file count from the latest completed scan. The score starts at 100. A scan that covered at least one file and reported no findings earns an A. A scan with no findings and a zero or unknown file count has no grade. Older scans with findings can still be graded when their file count is missing.
 
-Each finding contributes weight = `severity_base × confidence_factor × verdict_factor × context_factor`:
+**Finding density** counts security and reliability findings. Each contributes its severity weight multiplied by its credibility. Credibility combines confidence, symbolic evidence and source context, capped at 1.2 per finding.
 
-- Severity base: HIGH 10, MEDIUM 3, LOW (security) 0.5
-- Confidence: High 1.0, Medium 0.6, Low 0.3
-- Symex verdict: Confirmed 1.2, NotAttempted 1.0, Inconclusive 0.7, Infeasible 0.1
-- Context: cross-file taint flow 1.15, intra-file flow 1.0, AST-only or no flow 0.75, test path 0.3
-
-Quality lints (rule IDs containing `.quality.`) skip the per-finding weight and instead apply a saturating drag, capped at 15 points (so 1000 unwrap lints don't grade worse than 300 do). Total weight gets divided by `sqrt(files / 100)`, clamped between 1 and roughly 22, so a 100-file repo and a 50000-file repo see different denominators but a monorepo can't dilute its way out of a real HIGH.
-
-The result feeds a log curve into a 0 to 100 base, minus the quality drag. Then HIGH guardrails apply, keyed on the *credibility-adjusted* HIGH count rather than the raw count:
-
-| effective HIGH | ceiling |
+| Factor | Weights |
 |---|---|
-| 0 | 100 |
-| 1 | 85 |
-| 2 | 78 |
-| 3 to 5 | 68 |
-| 6 to 10 | 58 |
-| 11+ | 45 |
+| Severity | High 10, medium 3, low 0.5 |
+| Confidence | High 1, medium 0.6, low 0.3, unspecified 0.5 |
+| Symbolic evidence | Confirmed 1.2, unattempted or absent 1, inconclusive 0.7, infeasible 0.1 |
+| Source context | Cross-file flow 1.15, same-file flow 1, no recorded flow 0.75. A recognized test path uses 0.3. |
 
-A repo with zero effective HIGHs never grades below C 70. That floor is the structural promise that the score isn't an automated F-machine for projects that have lots of LOW noise but no critical issues.
+Divide the weighted sum by `sqrt(scanned files / 100)`, using a file count between 100 and 50,000. A missing file count uses a divisor of 1. Scanned files include files whose analysis was reused. The density score is `100 − 22 × log10(1 + density / 4)`, with a minimum of 0.
 
-Modifiers in the ±5 range nudge the result for trend (only after the second scan), triage coverage (only when total findings ≥ 20), reintroduced findings, and stale HIGHs more than 30 days old.
+**Quality advisories** deduct 0.05 points each, up to 15 points. **High-severity limits** then apply to the sum of credibility across high-severity security and reliability findings, rounded to the nearest whole number.
 
-#### What the score doesn't measure
+| Weighted high-severity count | Score limit |
+|---|---|
+| 0 | Minimum 70 |
+| 1 | Maximum 85 |
+| 2 | Maximum 78 |
+| 3–5 | Maximum 68 |
+| 6–10 | Maximum 58 |
+| 11 or more | Maximum 45 |
 
-It's a Nyx-finding-pressure metric, not a security audit. Score 100 means Nyx didn't find anything under its current rules and language coverage; it doesn't certify the absence of vulnerabilities. The score doesn't see runtime config, IAM, secret stores, dependency CVEs, or anything outside the source tree being scanned. A repo of mostly Kotlin (where Nyx coverage is thin) will score artificially well because most of the code never gets evaluated.
+The final score is rounded to a whole number. A starts at 90, B at 80, C at 70 and D at 60. Scores below 60 earn F. The score breakdown reports the point change and running subtotal for each applicable step.
 
-Ceilings are calibrated for the current scanner false-positive rates. As symex coverage and rule precision improve, the ceilings may tighten.
+Review status, false-positive labels, suppression decisions, finding age and changes since previous scans are tracked separately. The grade stays tied to the evidence the scan recorded. An infeasible symbolic path carries less weight. A runtime verification attempt that fails to confirm a finding leaves its static evidence in place.
+
+The grade reflects Nyx's coverage of the source files and rules in that scan. Runtime configuration, IAM policies, secret stores and dependency advisories fall outside its scope. Projects with limited language coverage may receive high grades with little code evaluated.
 
 ### Findings and Finding detail
 
 The findings list is filterable by severity, confidence, category, language, rule ID, and triage state.
+
+Finding detail shows the selected run and up to seven earlier runs for the same project. The history strip distinguishes a matching finding, a scan that did not report it, and unavailable evidence. A unique match opens the finding saved in that run.
 
 <p align="center"><img src="assets/screenshots/docs/serve-findings-list.png" alt="Nyx findings list: 13 findings filtered by severity/confidence/rule, with status badges, file paths, and language tags" width="900"/></p>
 
@@ -114,6 +116,8 @@ Engine notes call out when precision was bounded for that finding (`OriginsTrunc
 
 Each finding carries a triage state: `open`, `investigating`, `false_positive`, `accepted_risk`, `suppressed`, or `fixed`. The triage page bulk-updates them and shows the audit trail.
 
+Changing status keeps each finding’s note, including during bulk updates. Clear the note in its editor to remove it. If two project paths share a legacy triage database, Nyx blocks project-specific edits because those records have no project identifier.
+
 <p align="center"><img src="assets/screenshots/docs/serve-triage.png" alt="Nyx triage page: 13 findings need attention, severity breakdown, Findings/Suppression rules/Audit log tabs, rule chips, Investigate buttons" width="900"/></p>
 
 State writes are persisted to SQLite immediately, and (when `[server].triage_sync = true`, default on) mirrored to `.nyx/triage.json` in the project root. Commit that file:
@@ -126,7 +130,9 @@ It carries decisions across machines so a teammate's local scan reflects yours. 
 
 ### Explorer
 
-A file tree with per-file finding counts, syntax-highlighted source, and a right rail with the file's symbols and findings. Useful for "what's wrong with this module" rather than "what's wrong with this finding".
+Explorer shows source from the working tree and symbols from the project's scan index. Folder counts, symbols, and findings refresh when a scan completes. Graph views load their function data on demand.
+
+Select a function in **Symbols** to see which inputs the index traced to its return value. Nyx reads the selected function's saved summary on demand.
 
 <p align="center"><img src="assets/screenshots/docs/serve-explorer.png" alt="Nyx explorer: file tree with per-file finding counts, syntax-highlighted Python source with red sink marker on the os.system line, file-summary right rail with findings" width="900"/></p>
 
@@ -140,9 +146,15 @@ Past runs are persisted when `[runs].persist = true` (off by default to avoid di
 
 Each run drills into a detail page with files scanned, findings count, duration, languages, and a per-pass timing breakdown.
 
+Full, CFG, and taint scans started from the UI build the index on first use and reuse it on later runs. In **Metrics**, “Files with reused summaries” counts files that skipped summary extraction. “Pass 2 analysis groups” shows how much analysis was reused or run again. Mutually dependent files can form one group. Older scans show the counters they recorded.
+
+The next UI scan refreshes the index after a CLI scan or an interrupted index update. Adding or removing JavaScript or TypeScript files can also trigger a refresh because it can change which file an import resolves to. AST-only scans rebuild their summaries each time.
+
 <p align="center"><img src="assets/screenshots/docs/serve-scan-detail.png" alt="Nyx scan detail: Summary tab with files scanned, findings, duration, languages; Details panel with Scan ID, Root, Engine version, started/finished timestamps; Timing breakdown bar showing Walk/Pass 1/Call Graph/Pass 2/Post" width="900"/></p>
 
-Pick two scans to diff and see what got introduced, fixed, or rediscovered between runs. The retention cap is `[runs].max_runs` (default 100). Each run can also optionally save its log and stdout (`save_logs`, `save_stdout`); both are off by default. Code snippets are saved (`save_code_snippets = true`); turn off if storage is tight.
+Compare two scans to see which findings appeared, disappeared, or returned. In **Trace Diff**, select a finding with a unique match and a saved trace in both completed runs. The view shows changed steps in trace order and folds the common steps. Select a step to read its recorded evidence.
+
+The retention cap is `[runs].max_runs` (default 100). Each run can also optionally save its log and stdout (`save_logs`, `save_stdout`); both are off by default. Code snippets are saved (`save_code_snippets = true`); turn off if storage is tight.
 
 ### Rules
 

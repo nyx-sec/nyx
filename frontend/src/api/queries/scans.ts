@@ -67,12 +67,12 @@ export function useScanLogs(id: string, level?: string) {
   });
 }
 
-export function useScanMetrics(id: string) {
+export function useScanMetrics(id: string, enabled = true) {
   return useQuery({
     queryKey: ['scans', id, 'metrics'],
     queryFn: ({ signal }) =>
       apiGet<ScanMetricsSnapshot>(`/scans/${id}/metrics`, signal),
-    enabled: !!id,
+    enabled: !!id && enabled,
   });
 }
 

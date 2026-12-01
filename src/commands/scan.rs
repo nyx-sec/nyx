@@ -9,7 +9,8 @@
 #![allow(clippy::type_complexity)]
 
 pub(crate) use crate::ast::{
-    analyse_file_fused, extract_all_summaries_from_bytes, run_rules_on_bytes, run_rules_on_file,
+    analyse_file_fused, extract_summaries_with_cfg_node_count, run_rules_on_bytes,
+    run_rules_on_file,
 };
 use crate::callgraph::{CallGraph, FileBatch};
 use crate::cli::{IndexMode, OutputFormat};
@@ -3276,20 +3277,6 @@ pub fn scan_with_index_parallel_observer(
         p.set_stage(ScanStage::Discovering);
     }
     let walk_start = std::time::Instant::now();
-    let indexed_files = {
-        let idx = Indexer::from_pool(project, &pool)?;
-        // Cached summaries depend on the settings as well as the file bytes;
-        // drop them when the settings changed since they were written.
-        if idx.reconcile_analysis_cache_key(&cfg.analysis_cache_key())?
-            && let Some(l) = logs
-        {
-            l.info(
-                "Analysis settings changed since the last scan; re-analysing every file",
-                None,
-            );
-        }
-        idx.get_files(project)?
-    };
     let (rx, handle) = spawn_file_walker(scan_root, cfg);
     let files: Vec<PathBuf> = rx.into_iter().flatten().collect();
     if let Err(err) = handle.join() {
@@ -3310,6 +3297,7 @@ pub fn scan_with_index_parallel_observer(
     if let Some(p) = progress {
         p.record_walk_ms(walk_start.elapsed().as_millis() as u64);
         p.set_files_discovered(files.len() as u64);
+        p.set_file_languages(&files);
     }
     if let Some(l) = logs {
         l.info(
@@ -3327,6 +3315,24 @@ pub fn scan_with_index_parallel_observer(
     // non-indexed path (`scan_filesystem_with_observer`).
     let owned_cfg_with_graph = ensure_module_graph(scan_root, cfg);
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
+    let ui_sources = cfg
+        .module_graph
+        .as_deref()
+        .and_then(|g| g.source_paths_fingerprint)
+        .map(|fingerprint| format!("{}:{fingerprint}", scan_root.display()));
+    let indexed_files = {
+        let idx = Indexer::from_pool(project, &pool)?;
+        idx.begin_resolver_scan(ui_sources.as_deref())?;
+        if idx.reconcile_analysis_cache_key(&cfg.analysis_cache_key())?
+            && let Some(l) = logs
+        {
+            l.info(
+                "Analysis settings or module resolution changed; refreshing indexed files",
+                None,
+            );
+        }
+        idx.get_files(project)?
+    };
 
     let current_files: HashSet<PathBuf> = files.iter().cloned().collect();
     let removed_files: Vec<PathBuf> = indexed_files
@@ -3416,7 +3422,7 @@ pub fn scan_with_index_parallel_observer(
                             path,
                             logs,
                             || {
-                                extract_all_summaries_from_bytes(
+                                extract_summaries_with_cfg_node_count(
                                     &bytes,
                                     path,
                                     cfg,
@@ -3424,7 +3430,7 @@ pub fn scan_with_index_parallel_observer(
                                 )
                             },
                         ) {
-                            Ok((
+                            Ok(((
                                 func_sums,
                                 ssa_sums,
                                 ssa_bodies,
@@ -3432,12 +3438,12 @@ pub fn scan_with_index_parallel_observer(
                                 cross_pkg_imports,
                                 caller_scope_facts,
                                 router_facts,
-                            )) => {
+                            ), cfg_nodes)) => {
+                                if let Some(m) = metrics {
+                                    m.cfg_nodes.fetch_add(cfg_nodes as u64, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 if let Some(p) = &progress_ref {
                                     p.inc_parsed(1);
-                                    if let Some(lang) = func_sums.first().map(|s| s.lang.as_str()) {
-                                        p.record_language(lang);
-                                    }
                                 }
                                 let ssa_rows: Vec<_> = ssa_sums
                                     .into_iter()
@@ -4079,6 +4085,9 @@ pub fn scan_with_index_parallel_observer(
         let mut idx = Indexer::from_pool(project, &pool)?;
         pass2_cache.finish(&mut idx)?
     };
+    if let Some(m) = metrics {
+        let _ = m.pass2.set(pass2_stats);
+    }
     tracing::info!(
         reused = pass2_stats.units_reused,
         analysed = pass2_stats.units_analysed,
@@ -4173,6 +4182,19 @@ pub fn scan_with_index_parallel_observer(
     }
 
     let mut diags = topo_diags;
+    // Use the hashes from this scan, including for reused units. The live index
+    // can be updated by another run before a historical finding is opened.
+    for ev in diags.iter_mut().filter_map(|d| d.evidence.as_mut()) {
+        for step in &ev.flow_steps {
+            if !ev.trace_file_hashes.contains_key(&step.file)
+                && let Some(hash) = safe_hashes.get(&scan_root.join(&step.file))
+                && let Ok(digest) = blake3::Hash::from_slice(hash)
+            {
+                ev.trace_file_hashes
+                    .insert(step.file.clone(), digest.to_hex().to_string());
+            }
+        }
+    }
 
     // Phase 21: build + persist the SurfaceMap from the post-pass-2
     // view.  Errors here are logged but not propagated — the surface
@@ -4247,6 +4269,10 @@ pub fn scan_with_index_parallel_observer(
         );
     }
 
+    if let Some(key) = ui_sources {
+        Indexer::from_pool(project, &pool)?
+            .set_metadata(crate::database::index::UI_RESOLVER_SOURCES, &key)?;
+    }
     Ok(diags)
 }
 
@@ -5170,6 +5196,19 @@ fn indexed_scan_drops_cached_summaries_when_rules_change() {
     .unwrap();
     let off = crate::scan_no_index(&project_dir, &with_sink).unwrap();
     assert!(taint(&off) > 0, "{off:?}");
+    let indexed_steps: Vec<_> = after
+        .iter()
+        .filter_map(|d| d.evidence.as_ref())
+        .flat_map(|ev| ev.flow_steps.iter().map(move |step| (ev, step)))
+        .collect();
+    assert!(!indexed_steps.is_empty());
+    for (ev, step) in indexed_steps {
+        let bytes = std::fs::read(project_dir.join(&step.file)).unwrap();
+        assert_eq!(
+            ev.trace_file_hashes[&step.file],
+            blake3::hash(&bytes).to_hex().as_str()
+        );
+    }
     assert_eq!(
         taint(&after),
         taint(&off),

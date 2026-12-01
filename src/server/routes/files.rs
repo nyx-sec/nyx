@@ -1,5 +1,6 @@
 use crate::server::app::AppState;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::models::lang_for_finding_path;
 use crate::utils::path::{DEFAULT_UI_MAX_FILE_BYTES, RepoPathError, open_repo_text_file};
 use axum::extract::{Query, State};
 use axum::routing::get;
@@ -13,6 +14,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 struct FileQuery {
     path: String,
+    target_id: Option<String>,
     start_line: Option<usize>,
     end_line: Option<usize>,
 }
@@ -26,15 +28,19 @@ struct FileLine {
 #[derive(Debug, Serialize)]
 struct FileResponse {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
     lines: Vec<FileLine>,
     total_lines: usize,
+    content_hash: String,
+    modified_at: Option<String>,
 }
 
 async fn get_file(
     State(state): State<AppState>,
     Query(query): Query<FileQuery>,
 ) -> ApiResult<Json<FileResponse>> {
-    let scan_root = state.active_scan_root();
+    let scan_root = super::targets::resolve_target_root(&state, query.target_id.as_deref())?;
     let opened = open_repo_text_file(&scan_root, &query.path, DEFAULT_UI_MAX_FILE_BYTES)
         .map_err(|e| map_path_error(e, &query.path))?;
     let content = opened.content;
@@ -59,9 +65,12 @@ async fn get_file(
     };
 
     Ok(Json(FileResponse {
+        language: lang_for_finding_path(&opened.resolved.relative),
         path: opened.resolved.relative,
         lines,
         total_lines,
+        content_hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
+        modified_at: opened.modified_at.map(crate::utils::time::rfc3339),
     }))
 }
 

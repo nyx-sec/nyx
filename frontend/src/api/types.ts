@@ -69,6 +69,8 @@ export interface StateEvidence {
 }
 
 export interface Evidence {
+  trace_file_hashes?: Record<string, string>;
+  symbolic?: { verdict: string };
   source?: SpanEvidence;
   sink?: SpanEvidence;
   guards: SpanEvidence[];
@@ -83,13 +85,19 @@ export interface Evidence {
 }
 
 // Finding types
-export interface CodeContextView {
+export interface FileVersion {
+  content_hash?: string;
+  modified_at?: string | null;
+}
+
+export interface CodeContextView extends FileVersion {
   start_line: number;
   lines: string[];
   highlight_line: number;
 }
 
 export interface RelatedFindingView {
+  message?: string;
   index: number;
   rule_id: string;
   path: string;
@@ -106,7 +114,8 @@ export type VerdictTransition =
   | 'FlippedConfirmed'
   | 'FlippedNotConfirmed';
 
-export interface VerdictDiffEntry {
+export interface VerdictDiffEntry extends FindingScope {
+  index: number;
   stable_hash: number;
   path: string;
   line: number;
@@ -116,7 +125,22 @@ export interface VerdictDiffEntry {
   transition: VerdictTransition;
 }
 
-export interface FindingView {
+export interface FindingScope {
+  target_id?: string;
+  scan_id?: string;
+}
+
+export interface FindingHistoryCell {
+  scan_id: string;
+  started_at: string | null;
+  status: 'seen' | 'absent' | 'unavailable';
+  match_count: number | null;
+  finding_index: number | null;
+}
+
+export interface FindingView extends FindingScope {
+  scan_started_at?: string;
+  scan_root?: string;
   index: number;
   fingerprint: string;
   portable_fingerprint?: string;
@@ -181,6 +205,8 @@ export interface ScanMetricsSnapshot {
   functions_analyzed: number;
   summaries_reused: number;
   unresolved_calls: number;
+  pass2_units_reused?: number;
+  pass2_units_analyzed?: number;
 }
 
 export interface ScanView {
@@ -213,6 +239,7 @@ export interface TargetView {
 // Scan Comparison types
 export interface CompareScanInfo {
   id: string;
+  status?: string;
   started_at?: string;
   finding_count: number;
 }
@@ -226,7 +253,7 @@ export interface CompareSummary {
 }
 
 export interface ComparedFinding extends FindingView {
-  fingerprint: string;
+  trace_baseline_index?: number;
 }
 
 export interface FieldChange {
@@ -235,12 +262,13 @@ export interface FieldChange {
   new_value: string;
 }
 
-export interface ChangedFinding extends FindingView {
-  fingerprint: string;
+export interface ChangedFinding extends ComparedFinding {
   changes: FieldChange[];
+  trace_changed?: boolean;
 }
 
 export interface CompareResponse {
+  scan_root?: string;
   left_scan: CompareScanInfo;
   right_scan: CompareScanInfo;
   summary: CompareSummary;
@@ -287,6 +315,8 @@ export interface TrendPoint {
 }
 
 export interface OverviewResponse {
+  open_by_severity: Record<string, number>;
+  previous_scan_id?: string;
   state: string;
   total_findings: number;
   new_since_last: number;
@@ -329,6 +359,7 @@ export interface OverviewResponse {
 export interface HealthComponent {
   label: string;
   score: number;
+  adjustment?: number;
   weight: number;
   detail: string;
 }
@@ -424,6 +455,7 @@ export interface BaselineInfo {
 
 // Rules types
 export interface RuleListItem {
+  required_setting?: string;
   id: string;
   title: string;
   language: string;
@@ -479,6 +511,7 @@ export interface HealthResponse {
 
 // Paginated response wrappers
 export interface PaginatedFindings {
+  scan_root?: string;
   findings: FindingView[];
   total: number;
   page: number;
@@ -536,8 +569,9 @@ export interface SyncStatus {
 }
 
 // File viewer
-export interface FileResponse {
+export interface FileResponse extends FileVersion {
   path: string;
+  language?: string;
   lines: { number: number; content: string }[];
   total_lines: number;
 }
@@ -553,6 +587,8 @@ export interface TreeEntry {
 }
 
 export interface SymbolEntry {
+  summary_id: string;
+  disambig?: number | null;
   name: string;
   /// Legacy display kind (`"function"` | `"method"`) used by existing
   /// CSS classes.  Prefer `func_kind` for new logic.
@@ -569,7 +605,14 @@ export interface SymbolEntry {
   arity?: number;
 }
 
-export interface ExplorerFinding {
+export interface ReturnInputs {
+  inputs: Array<
+    | { kind: 'receiver' }
+    | { kind: 'parameter'; index: number; name?: string | null }
+  >;
+}
+
+export interface ExplorerFinding extends FindingScope {
   index: number;
   line: number;
   col: number;

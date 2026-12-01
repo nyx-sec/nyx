@@ -1,3 +1,4 @@
+import { FindingLink } from '../components/ui/FindingLink';
 import {
   useState,
   useMemo,
@@ -5,8 +6,9 @@ import {
   useEffect,
   type ReactNode,
 } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useFindings } from '../api/queries/findings';
+import { Link } from 'react-router-dom';
+import { useToast } from '../contexts/ToastContext';
+import { findingPath, useTriageFindings } from '../api/queries/findings';
 import {
   useTriageAudit,
   useSuppressions,
@@ -19,23 +21,19 @@ import {
   useTriageImport,
 } from '../api/mutations/triage';
 import { LoadingState } from '../components/ui/LoadingState';
+import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
+import { PageHeaderSummary } from '../components/layout/PageHeaderSummary';
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
 import { usePageTitle } from '../hooks/usePageTitle';
+import { findingTitle } from '../utils/findingPresentation';
+import { sourcePath } from '../utils/sourceLocation';
 import type { FindingView, AuditEntry, SuppressionRule } from '../api/types';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 const SEVERITIES = ['High', 'Medium', 'Low'] as const;
-
-const ALL_STATES = [
-  'open',
-  'investigating',
-  'false_positive',
-  'accepted_risk',
-  'suppressed',
-  'fixed',
-] as const;
 
 const STATE_FILTERS: { value: string; label: string }[] = [
   { value: 'needs_attention', label: 'Needs attention' },
@@ -47,6 +45,13 @@ const STATE_FILTERS: { value: string; label: string }[] = [
   { value: 'suppressed', label: 'Suppressed' },
   { value: 'fixed', label: 'Fixed' },
 ];
+
+const QUEUE_ACTIONS = [
+  { state: 'investigating', label: 'Mark as investigating', tone: 'default' },
+  { state: 'false_positive', label: 'Mark false positive', tone: 'warning' },
+  { state: 'suppressed', label: 'Suppress', tone: 'warning' },
+  { state: 'accepted_risk', label: 'Accept risk', tone: 'warning' },
+] as const;
 
 type GroupMode = 'none' | 'rule' | 'file' | 'severity';
 
@@ -61,19 +66,6 @@ function stateLabel(s: string): string {
   return s.replace(/_/g, ' ');
 }
 
-function shortPath(p?: string): string {
-  if (!p) return '';
-  const parts = p.split('/').filter(Boolean);
-  if (parts.length <= 2) return p;
-  return parts.slice(-2).join('/');
-}
-
-function fileBase(p?: string): string {
-  if (!p) return '';
-  const parts = p.split('/').filter(Boolean);
-  return parts[parts.length - 1] ?? p;
-}
-
 function severityRank(s?: string): number {
   const v = (s || '').toLowerCase();
   if (v === 'high') return 0;
@@ -82,115 +74,13 @@ function severityRank(s?: string): number {
   return 3;
 }
 
-// ── Triage Summary ──────────────────────────────────────────────────────────
-
-interface TriageSummaryProps {
-  totalCount: number;
-  needsAttention: number;
-  stateCounts: Record<string, number>;
-  openBySev: Record<string, number>;
-  activeFilter: string;
-  onFilter: (filter: string) => void;
-}
-
-function TriageSummary({
-  totalCount,
-  needsAttention,
-  stateCounts,
-  openBySev,
-  activeFilter,
-  onFilter,
-}: TriageSummaryProps) {
-  const [expanded, setExpanded] = useState(false);
-
-  const headline = useMemo(() => {
-    if (totalCount === 0) return 'No findings';
-    if (activeFilter === 'needs_attention') {
-      if (needsAttention === 0) {
-        return 'Nothing needs attention';
-      }
-      return `${needsAttention.toLocaleString()} ${needsAttention === 1 ? 'finding needs' : 'findings need'} attention`;
-    }
-    if (activeFilter === 'all') {
-      return `${totalCount.toLocaleString()} ${totalCount === 1 ? 'finding' : 'findings'}`;
-    }
-    const count = stateCounts[activeFilter] ?? 0;
-    const label =
-      STATE_FILTERS.find((s) => s.value === activeFilter)?.label ??
-      activeFilter;
-    return `${count.toLocaleString()} ${label.toLowerCase()}`;
-  }, [totalCount, needsAttention, stateCounts, activeFilter]);
-
-  const showSeverity =
-    activeFilter === 'needs_attention' ||
-    activeFilter === 'all' ||
-    activeFilter === 'open';
-
-  return (
-    <div className="triage-hero">
-      <div className="triage-hero-row">
-        <h1 className="triage-hero-title">{headline}</h1>
-        {showSeverity && totalCount > 0 && (
-          <div className="triage-hero-severity">
-            {SEVERITIES.map((sev) => (
-              <span
-                key={sev}
-                className={`triage-sev-stat triage-sev-${sev.toLowerCase()}`}
-              >
-                <span className="triage-sev-dot" aria-hidden />
-                <span className="triage-sev-count">
-                  {(openBySev[sev] ?? 0).toLocaleString()}
-                </span>
-                <span className="triage-sev-name">{sev}</span>
-              </span>
-            ))}
-          </div>
-        )}
-        {totalCount > 0 && (
-          <button
-            type="button"
-            className="triage-hero-toggle"
-            onClick={() => setExpanded((v) => !v)}
-            aria-expanded={expanded}
-          >
-            {expanded ? 'Hide breakdown' : 'Show breakdown'}
-            <span className={`triage-caret${expanded ? ' open' : ''}`}>▾</span>
-          </button>
-        )}
-      </div>
-      {expanded && (
-        <div className="triage-state-row">
-          <button
-            type="button"
-            className={`triage-state-chip${activeFilter === 'all' ? ' active' : ''}`}
-            onClick={() => onFilter('all')}
-          >
-            <span className="triage-state-count">
-              {totalCount.toLocaleString()}
-            </span>
-            <span className="triage-state-label">Total</span>
-          </button>
-          {ALL_STATES.map((s) => {
-            const count = stateCounts[s] ?? 0;
-            const muted = count === 0;
-            return (
-              <button
-                key={s}
-                type="button"
-                className={`triage-state-chip${activeFilter === s ? ' active' : ''}${muted ? ' muted' : ''}`}
-                onClick={() => onFilter(s)}
-              >
-                <span className="triage-state-count">
-                  {count.toLocaleString()}
-                </span>
-                <span className="triage-state-label">{stateLabel(s)}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+function countSeverities(findings: FindingView[]) {
+  const counts: Record<string, number> = {};
+  for (const finding of findings) {
+    const severity = (finding.severity || 'low').toLowerCase();
+    counts[severity] = (counts[severity] ?? 0) + 1;
+  }
+  return counts;
 }
 
 // ── Rule Filter Chips ───────────────────────────────────────────────────────
@@ -211,9 +101,11 @@ function RuleFilterChips({
   const [showMore, setShowMore] = useState(false);
   if (rules.length === 0) return null;
 
-  const visibleCount = showMore ? rules.length : Math.min(5, rules.length);
-  const visible = rules.slice(0, visibleCount);
-  const hasMore = rules.length > 5;
+  const collapsed = rules.filter(
+    ([rule], index) => index < 5 || selected.has(rule),
+  );
+  const visible = showMore ? rules : collapsed;
+  const hiddenCount = rules.length - collapsed.length;
 
   return (
     <div className="triage-rule-filter">
@@ -226,6 +118,7 @@ function RuleFilterChips({
             type="button"
             className={`rule-chip${active ? ' active' : ''}`}
             onClick={() => onToggle(rule)}
+            aria-pressed={active}
             title={rule}
           >
             <span className="rule-chip-name">{rule}</span>
@@ -238,13 +131,14 @@ function RuleFilterChips({
           </button>
         );
       })}
-      {hasMore && (
+      {hiddenCount > 0 && (
         <button
           type="button"
           className="triage-rule-more"
+          aria-expanded={showMore}
           onClick={() => setShowMore((v) => !v)}
         >
-          {showMore ? 'Show less' : `+ ${rules.length - 5} more`}
+          {showMore ? 'Show less' : `+ ${hiddenCount} more`}
         </button>
       )}
       {selected.size > 0 && (
@@ -259,15 +153,17 @@ function RuleFilterChips({
 // ── Finding Row ─────────────────────────────────────────────────────────────
 
 interface FindingRowProps {
+  scanRoot?: string;
   finding: FindingView;
   selected: boolean;
   expanded: boolean;
   onToggleSelect: () => void;
   onToggleExpand: () => void;
-  onTriage: (fingerprint: string, state: string) => void;
+  onTriage: (finding: FindingView, state: string) => void;
 }
 
 function FindingRow({
+  scanRoot,
   finding: f,
   selected,
   expanded,
@@ -275,7 +171,6 @@ function FindingRow({
   onToggleExpand,
   onTriage,
 }: FindingRowProps) {
-  const navigate = useNavigate();
   const ts = f.triage_state || 'open';
   const sev = (f.severity || 'low').toLowerCase();
   const conf = f.confidence?.toLowerCase();
@@ -286,10 +181,6 @@ function FindingRow({
     const tgt = e.target as HTMLElement;
     if (tgt.closest('button, input, a, [role="menu"]')) return;
     onToggleExpand();
-  };
-
-  const handleInvestigate = () => {
-    navigate(`/findings/${f.index}`);
   };
 
   return (
@@ -310,7 +201,13 @@ function FindingRow({
         </span>
         <div className="finding-row-body">
           <div className="finding-row-title">
-            <code className="finding-row-rule">{f.rule_id}</code>
+            <FindingLink
+              to={findingPath(f.index, f)}
+              className="finding-row-rule"
+              title={`${f.rule_id} at ${f.path}:${f.line}`}
+            >
+              {findingTitle(f)}
+            </FindingLink>
             {ts !== 'open' && (
               <span className={`finding-row-state badge-triage-${ts}`}>
                 {stateLabel(ts)}
@@ -319,7 +216,7 @@ function FindingRow({
           </div>
           <div className="finding-row-meta">
             <span className="finding-row-path" title={f.path}>
-              {shortPath(f.path)}
+              {sourcePath(f.path, f.scan_root ?? scanRoot)}
               <span className="finding-row-line">:{f.line}</span>
             </span>
             {conf && conf !== 'high' && (
@@ -333,17 +230,11 @@ function FindingRow({
           </div>
         </div>
         <div className="finding-row-actions">
-          <button
-            type="button"
-            className="btn btn-sm btn-primary finding-row-investigate"
-            onClick={handleInvestigate}
-          >
-            Investigate
-          </button>
           <Dropdown
             align="right"
-            trigger={() => (
+            trigger={({ buttonProps }) => (
               <button
+                {...buttonProps}
                 type="button"
                 className="btn btn-sm finding-row-kebab"
                 aria-label="More actions"
@@ -354,47 +245,26 @@ function FindingRow({
           >
             {({ close }) => (
               <>
-                {!terminal && (
+                {QUEUE_ACTIONS.filter(
+                  (action) =>
+                    action.state !== ts &&
+                    !(action.state === 'investigating' && terminal),
+                ).map((action) => (
                   <DropdownItem
+                    key={action.state}
+                    tone={action.tone}
                     onClick={() => {
-                      onTriage(f.fingerprint, 'investigating');
+                      onTriage(f, action.state);
                       close();
                     }}
                   >
-                    Mark as investigating
+                    {action.label}
                   </DropdownItem>
-                )}
-                <DropdownItem
-                  tone="warning"
-                  onClick={() => {
-                    onTriage(f.fingerprint, 'false_positive');
-                    close();
-                  }}
-                >
-                  Mark false positive
-                </DropdownItem>
-                <DropdownItem
-                  tone="warning"
-                  onClick={() => {
-                    onTriage(f.fingerprint, 'suppressed');
-                    close();
-                  }}
-                >
-                  Suppress
-                </DropdownItem>
-                <DropdownItem
-                  tone="warning"
-                  onClick={() => {
-                    onTriage(f.fingerprint, 'accepted_risk');
-                    close();
-                  }}
-                >
-                  Accept risk
-                </DropdownItem>
+                ))}
                 {ts === 'investigating' && (
                   <DropdownItem
                     onClick={() => {
-                      onTriage(f.fingerprint, 'fixed');
+                      onTriage(f, 'fixed');
                       close();
                     }}
                   >
@@ -404,7 +274,7 @@ function FindingRow({
                 {terminal && (
                   <DropdownItem
                     onClick={() => {
-                      onTriage(f.fingerprint, 'open');
+                      onTriage(f, 'open');
                       close();
                     }}
                   >
@@ -438,12 +308,10 @@ function FindingRowDetails({ finding: f }: { finding: FindingView }) {
     <div className="finding-row-details">
       <div className="finding-row-details-grid">
         <div className="finding-row-details-item">
-          <div className="finding-row-details-label">Path</div>
-          <code className="finding-row-details-path">
-            {f.path}:{f.line}
-          </code>
+          <div className="finding-row-details-label">Rule</div>
+          <code className="finding-row-details-path">{f.rule_id}</code>
         </div>
-        {f.message && (
+        {f.message && f.message !== findingTitle(f) && (
           <div className="finding-row-details-item">
             <div className="finding-row-details-label">Message</div>
             <div className="finding-row-details-text">{f.message}</div>
@@ -462,14 +330,6 @@ function FindingRowDetails({ finding: f }: { finding: FindingView }) {
             </div>
           </div>
         )}
-        <div className="finding-row-details-item">
-          <div className="finding-row-details-label">Details</div>
-          <div className="finding-row-details-actions">
-            <Link to={`/findings/${f.index}`} className="btn btn-sm">
-              Open full investigation
-            </Link>
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -522,7 +382,7 @@ function GroupHeader({
       </button>
       <div className="finding-group-sev">
         {SEVERITIES.map((sev) => {
-          const n = severityMix[sev] ?? 0;
+          const n = severityMix[sev.toLowerCase()] ?? 0;
           if (n === 0) return null;
           return (
             <span
@@ -547,20 +407,20 @@ interface Group {
   severityMix: Record<string, number>;
 }
 
-function buildGroups(findings: FindingView[], mode: GroupMode): Group[] {
+function buildGroups(
+  findings: FindingView[],
+  mode: GroupMode,
+  scanRoot?: string,
+): Group[] {
   if (mode === 'none') {
-    const mix: Record<string, number> = {};
-    findings.forEach((f) => {
-      const sev = f.severity || 'Low';
-      mix[sev] = (mix[sev] ?? 0) + 1;
-    });
-    return [{ key: 'all', label: 'All findings', findings, severityMix: mix }];
+    return [{ key: 'all', label: 'All findings', findings, severityMix: {} }];
   }
 
   const bucket = new Map<string, FindingView[]>();
   const labelFor = (f: FindingView): string => {
     if (mode === 'rule') return f.rule_id || '(unknown rule)';
-    if (mode === 'file') return f.path || '(unknown file)';
+    if (mode === 'file')
+      return sourcePath(f.path, f.scan_root ?? scanRoot) || '(unknown file)';
     if (mode === 'severity') return f.severity || 'Low';
     return 'All';
   };
@@ -573,16 +433,11 @@ function buildGroups(findings: FindingView[], mode: GroupMode): Group[] {
   }
 
   const groups: Group[] = Array.from(bucket.entries()).map(([key, items]) => {
-    const mix: Record<string, number> = {};
-    items.forEach((f) => {
-      const sev = f.severity || 'Low';
-      mix[sev] = (mix[sev] ?? 0) + 1;
-    });
     return {
       key,
-      label: mode === 'file' ? shortPath(key) : key,
+      label: key,
       findings: items,
-      severityMix: mix,
+      severityMix: countSeverities(items),
     };
   });
 
@@ -595,15 +450,19 @@ function buildGroups(findings: FindingView[], mode: GroupMode): Group[] {
 }
 
 interface FindingsListProps {
+  scanRoot?: string;
+  emptyMessage: string;
   findings: FindingView[];
   groupMode: GroupMode;
-  selected: Set<number>;
-  onToggleSelect: (index: number) => void;
-  onToggleSelectMany: (indices: number[], select: boolean) => void;
-  onTriage: (fingerprint: string, state: string) => void;
+  selected: Set<string>;
+  onToggleSelect: (id: string) => void;
+  onToggleSelectMany: (ids: string[], select: boolean) => void;
+  onTriage: (finding: FindingView, state: string) => void;
 }
 
 function FindingsList({
+  scanRoot,
+  emptyMessage,
   findings,
   groupMode,
   selected,
@@ -622,15 +481,14 @@ function FindingsList({
   }, [groupMode, findings.length]);
 
   const groups = useMemo(
-    () => buildGroups(findings, groupMode),
-    [findings, groupMode],
+    () => buildGroups(findings, groupMode, scanRoot),
+    [findings, groupMode, scanRoot],
   );
 
   if (findings.length === 0) {
     return (
       <div className="empty-state">
-        <h3>No findings match the current filters</h3>
-        <p>Try clearing rule filters or switching state above.</p>
+        <h3>{emptyMessage}</h3>
       </div>
     );
   }
@@ -642,9 +500,9 @@ function FindingsList({
   for (const g of groups) {
     if (shown >= showCount) break;
     const collapsed = collapsedGroups.has(g.key);
-    const indices = g.findings.map((f) => f.index);
-    const allSel = indices.length > 0 && indices.every((i) => selected.has(i));
-    const someSel = indices.some((i) => selected.has(i));
+    const ids = g.findings.map((f) => findingPath(f.index, f));
+    const allSel = ids.length > 0 && ids.every((id) => selected.has(id));
+    const someSel = ids.some((id) => selected.has(id));
 
     rendered.push(
       <div key={`g-${g.key}`} className="finding-group">
@@ -664,7 +522,7 @@ function FindingsList({
             }}
             allSelected={allSel}
             someSelected={someSel}
-            onToggleAll={() => onToggleSelectMany(indices, !allSel)}
+            onToggleAll={() => onToggleSelectMany(ids, !allSel)}
           />
         )}
         {!collapsed && (
@@ -672,14 +530,15 @@ function FindingsList({
             {g.findings.map((f) => {
               if (shown >= showCount) return null;
               shown += 1;
-              const key = `${f.fingerprint}-${f.index}`;
+              const key = findingPath(f.index, f);
               return (
                 <FindingRow
                   key={key}
+                  scanRoot={scanRoot}
                   finding={f}
-                  selected={selected.has(f.index)}
+                  selected={selected.has(key)}
                   expanded={expanded.has(key)}
-                  onToggleSelect={() => onToggleSelect(f.index)}
+                  onToggleSelect={() => onToggleSelect(key)}
                   onToggleExpand={() => {
                     setExpanded((prev) => {
                       const next = new Set(prev);
@@ -702,7 +561,7 @@ function FindingsList({
   const hasMore = showCount < total;
 
   return (
-    <div className="finding-list">
+    <div className="finding-list" data-group={groupMode}>
       {rendered}
       {hasMore && (
         <div className="finding-list-more">
@@ -711,7 +570,7 @@ function FindingsList({
             className="btn btn-sm"
             onClick={() => setShowCount((n) => n + 200)}
           >
-            Show 200 more
+            Show {Math.min(200, total - showCount)} more
           </button>
           <span className="finding-list-more-count">
             Showing {Math.min(showCount, total)} of {total.toLocaleString()}
@@ -725,56 +584,36 @@ function FindingsList({
 // ── Bulk Action Bar ─────────────────────────────────────────────────────────
 
 interface TriageBulkBarProps {
-  selectedCount: number;
+  selectedFindings: FindingView[];
   onAction: (state: string) => void;
   onClear: () => void;
 }
 
 function TriageBulkBar({
-  selectedCount,
+  selectedFindings,
   onAction,
   onClear,
 }: TriageBulkBarProps) {
-  const visible = selectedCount > 0;
+  if (selectedFindings.length === 0) return null;
   return (
-    <div
-      className={`bulk-action-bar triage-bulk-bar${visible ? ' visible' : ''}`}
-      aria-hidden={!visible}
-    >
-      <span className="bulk-count">{selectedCount} selected</span>
+    <div className="bulk-action-bar triage-bulk-bar visible">
+      <span className="bulk-count">
+        {selectedFindings.length.toLocaleString()} selected
+      </span>
       <div className="bulk-actions">
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={!visible}
-          onClick={() => onAction('investigating')}
-        >
-          Investigate
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm bulk-menu-btn--warning"
-          disabled={!visible}
-          onClick={() => onAction('false_positive')}
-        >
-          False positive
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm bulk-menu-btn--warning"
-          disabled={!visible}
-          onClick={() => onAction('suppressed')}
-        >
-          Suppress
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm bulk-menu-btn--warning"
-          disabled={!visible}
-          onClick={() => onAction('accepted_risk')}
-        >
-          Accept risk
-        </button>
+        {QUEUE_ACTIONS.map((action) => (
+          <button
+            key={action.state}
+            type="button"
+            className={`btn btn-sm${action.tone === 'warning' ? ' bulk-menu-btn--warning' : ''}`}
+            disabled={selectedFindings.every(
+              (finding) => finding.triage_state === action.state,
+            )}
+            onClick={() => onAction(action.state)}
+          >
+            {action.label}
+          </button>
+        ))}
         <div className="bulk-divider" aria-hidden />
         <button type="button" className="btn btn-sm" onClick={onClear}>
           Clear selection
@@ -798,8 +637,9 @@ function SuppressionRulesTab({
       <div className="empty-state">
         <h3>No suppression rules</h3>
         <p>
-          Suppress findings by pattern from the Findings page bulk actions, or
-          from individual finding detail pages.
+          Select a finding on the <Link to="/findings">Findings</Link> page,
+          then choose <strong>Suppress by pattern</strong> from the Suppress
+          menu.
         </p>
       </div>
     );
@@ -807,7 +647,7 @@ function SuppressionRulesTab({
 
   return (
     <div className="table-wrap">
-      <table>
+      <table className="triage-rules-table">
         <thead>
           <tr>
             <th>Type</th>
@@ -821,22 +661,25 @@ function SuppressionRulesTab({
         <tbody>
           {rules.map((r) => (
             <tr key={r.id}>
-              <td>
+              <td data-label="Type">
                 <span className="badge">{r.suppress_by}</span>
               </td>
-              <td>
+              <td data-label="Pattern">
                 <code>{r.match_value}</code>
               </td>
-              <td>
+              <td data-label="State">
                 <span className={`badge badge-triage-${r.state}`}>
                   {stateLabel(r.state)}
                 </span>
               </td>
-              <td>{r.note || '-'}</td>
-              <td style={{ fontSize: 'var(--text-xs)', whiteSpace: 'nowrap' }}>
+              <td data-label="Note">{r.note || '-'}</td>
+              <td
+                data-label="Created"
+                style={{ fontSize: 'var(--text-xs)', whiteSpace: 'nowrap' }}
+              >
                 {r.created_at ? r.created_at.substring(0, 10) : '-'}
               </td>
-              <td>
+              <td data-label="Action">
                 <button
                   className="btn btn-sm btn-danger"
                   onClick={() => onDelete(r.id)}
@@ -854,15 +697,26 @@ function SuppressionRulesTab({
 
 // ── Audit Log Tab ───────────────────────────────────────────────────────────
 
+function auditActionLabel(entry: AuditEntry): string {
+  switch (entry.action) {
+    case 'edit_note':
+      return entry.note ? 'Note edited' : 'Note cleared';
+    case 'import_note':
+      return 'Note imported';
+    case 'bulk_set_state':
+      return 'Bulk edit';
+    case 'set_state':
+      return 'Edit';
+    default:
+      return stateLabel(entry.action);
+  }
+}
+
 function AuditLogTab({ entries }: { entries: AuditEntry[] }) {
   if (entries.length === 0) {
     return (
       <div className="empty-state">
         <h3>No audit entries yet</h3>
-        <p>
-          Every triage action will be logged here with a timestamp and state
-          transition.
-        </p>
       </div>
     );
   }
@@ -882,29 +736,39 @@ function AuditLogTab({ entries }: { entries: AuditEntry[] }) {
         <tbody>
           {entries.map((e) => (
             <tr key={e.id}>
-              <td style={{ fontSize: 'var(--text-xs)', whiteSpace: 'nowrap' }}>
+              <td
+                data-label="Time"
+                style={{ fontSize: 'var(--text-xs)', whiteSpace: 'nowrap' }}
+              >
                 {e.timestamp
                   ? e.timestamp.substring(0, 19).replace('T', ' ')
                   : '-'}
               </td>
-              <td style={{ fontSize: 'var(--text-xs)' }}>
+              <td
+                data-label="Fingerprint"
+                style={{ fontSize: 'var(--text-xs)' }}
+              >
                 <code title={e.fingerprint}>
                   {e.fingerprint.substring(0, 12)}
                 </code>
               </td>
-              <td>
-                <span className="badge">{e.action}</span>
-              </td>
-              <td>
-                <span className={`badge badge-triage-${e.previous_state}`}>
-                  {stateLabel(e.previous_state)}
-                </span>
-                <span className="triage-arrow">&rarr;</span>
+              <td data-label="Action">{auditActionLabel(e)}</td>
+              <td data-label="Transition">
+                {e.previous_state !== e.new_state && (
+                  <>
+                    <span className={`badge badge-triage-${e.previous_state}`}>
+                      {stateLabel(e.previous_state)}
+                    </span>
+                    <span className="triage-arrow">&rarr;</span>
+                  </>
+                )}
                 <span className={`badge badge-triage-${e.new_state}`}>
                   {stateLabel(e.new_state)}
                 </span>
               </td>
-              <td style={{ fontSize: 'var(--text-xs)' }}>{e.note || '-'}</td>
+              <td data-label="Note" style={{ fontSize: 'var(--text-xs)' }}>
+                {e.note || '-'}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -919,26 +783,47 @@ type TriageTab = 'findings' | 'rules' | 'audit';
 
 export function TriagePage() {
   usePageTitle('Triage');
-  const [triageFilter, setTriageFilter] = useState('needs_attention');
+  const [params, updateParams] = useViewSearchParams();
+  const triageFilter =
+    STATE_FILTERS.find((filter) => filter.value === params.get('state'))
+      ?.value ?? 'needs_attention';
+  const groupMode =
+    GROUP_MODES.find((mode) => mode.value === params.get('group'))?.value ??
+    'none';
+  const selectedRules = useMemo(() => new Set(params.getAll('rule')), [params]);
+  const search = params.get('search') ?? '';
   const [activeTab, setActiveTab] = useState<TriageTab>('findings');
-  const [selectedRules, setSelectedRules] = useState<Set<string>>(new Set());
-  const [groupMode, setGroupMode] = useState<GroupMode>('none');
-  const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  const {
-    data: findingsPage,
-    isLoading: findingsLoading,
-    error: findingsError,
-  } = useFindings({ per_page: 5000 });
-  const { data: auditData } = useTriageAudit({ per_page: 100 });
-  const { data: suppressionData } = useSuppressions();
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPerPage, setAuditPerPage] = useState(100);
+  const findingsQuery = useTriageFindings();
+  const auditQuery = useTriageAudit({
+    page: auditPage,
+    per_page: auditPerPage,
+  });
+  const rulesQuery = useSuppressions();
+  const findingsPage = findingsQuery.data;
+  const auditData = auditQuery.data;
+  const suppressionData = rulesQuery.data;
+  const activeQuery = {
+    findings: findingsQuery,
+    audit: auditQuery,
+    rules: rulesQuery,
+  }[activeTab];
+  useEffect(() => {
+    if (auditData) {
+      const lastPage = Math.max(1, Math.ceil(auditData.total / auditPerPage));
+      if (auditPage > lastPage) setAuditPage(lastPage);
+    }
+  }, [auditData, auditPage, auditPerPage]);
   const { data: syncStatus } = useSyncStatus();
 
   const bulkTriage = useBulkTriage();
   const deleteSuppression = useDeleteSuppression();
   const triageExport = useTriageExport();
   const triageImport = useTriageImport();
+  const toast = useToast();
 
   const findings = useMemo(() => findingsPage?.findings ?? [], [findingsPage]);
   const auditEntries = useMemo(() => auditData?.entries ?? [], [auditData]);
@@ -947,98 +832,108 @@ export function TriagePage() {
     [suppressionData],
   );
 
-  // Summary stats
-  const { stateCounts, totalCount, needsAttention, openBySev, topRules } =
-    useMemo(() => {
-      const counts: Record<string, number> = {};
-      ALL_STATES.forEach((s) => (counts[s] = 0));
+  const searchResults = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return findings;
+    return findings.filter((finding) =>
+      `${findingTitle(finding)} ${finding.rule_id} ${finding.path} ${finding.message ?? ''}`
+        .toLowerCase()
+        .includes(query),
+    );
+  }, [findings, search]);
 
-      findings.forEach((f) => {
-        const ts = f.triage_state || 'open';
-        counts[ts] = (counts[ts] || 0) + 1;
-      });
-
-      const total = findings.length;
-      const attention = (counts['open'] || 0) + (counts['investigating'] || 0);
-
-      const bySev: Record<string, number> = {};
-      SEVERITIES.forEach((sev) => {
-        bySev[sev] = findings.filter(
-          (f) => (f.triage_state || 'open') === 'open' && f.severity === sev,
-        ).length;
-      });
-
-      const ruleCounts: Record<string, number> = {};
-      findings
-        .filter((f) => (f.triage_state || 'open') === 'open')
-        .forEach((f) => {
-          ruleCounts[f.rule_id] = (ruleCounts[f.rule_id] || 0) + 1;
-        });
-      const top = Object.entries(ruleCounts).sort((a, b) => b[1] - a[1]);
-
-      return {
-        stateCounts: counts,
-        totalCount: total,
-        needsAttention: attention,
-        openBySev: bySev,
-        topRules: top,
-      };
-    }, [findings]);
-
-  // Filtered findings (applies state + rule chips + search)
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return findings.filter((f) => {
-      const ts = f.triage_state || 'open';
-
-      // State filter
-      if (triageFilter === 'needs_attention') {
-        if (ts !== 'open' && ts !== 'investigating') return false;
-      } else if (triageFilter !== 'all' && ts !== triageFilter) {
-        return false;
+  const { stateCounts, topRules, filtered } = useMemo(() => {
+    const stateCounts: Record<string, number> = { all: 0 };
+    const ruleCounts = new Map<string, number>(
+      Array.from(selectedRules, (rule) => [rule, 0]),
+    );
+    const filtered: FindingView[] = [];
+    for (const finding of searchResults) {
+      const state = finding.triage_state || 'open';
+      const matchesRule =
+        !selectedRules.size || selectedRules.has(finding.rule_id);
+      if (matchesRule) {
+        stateCounts.all += 1;
+        stateCounts[state] = (stateCounts[state] ?? 0) + 1;
       }
 
-      // Rule filter
-      if (selectedRules.size > 0 && !selectedRules.has(f.rule_id)) return false;
-
-      // Search
-      if (q.length > 0) {
-        const hay = `${f.rule_id} ${f.path} ${f.message ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      const matchesState =
+        triageFilter === 'needs_attention'
+          ? state === 'open' || state === 'investigating'
+          : triageFilter === 'all' || triageFilter === state;
+      if (matchesState) {
+        ruleCounts.set(
+          finding.rule_id,
+          (ruleCounts.get(finding.rule_id) ?? 0) + 1,
+        );
+        if (matchesRule) filtered.push(finding);
       }
+    }
+    stateCounts.needs_attention =
+      (stateCounts.open ?? 0) + (stateCounts.investigating ?? 0);
+    const topRules = [...ruleCounts.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    );
+    return { stateCounts, topRules, filtered };
+  }, [searchResults, selectedRules, triageFilter]);
+  const severityCounts = useMemo(() => countSeverities(filtered), [filtered]);
 
-      return true;
-    });
-  }, [findings, triageFilter, selectedRules, search]);
+  const selectedFindings = useMemo(
+    () =>
+      selected.size
+        ? filtered.filter((finding) =>
+            selected.has(findingPath(finding.index, finding)),
+          )
+        : [],
+    [filtered, selected],
+  );
+  useEffect(() => {
+    if (selectedFindings.length !== selected.size) {
+      setSelected(
+        new Set(
+          selectedFindings.map((finding) =>
+            findingPath(finding.index, finding),
+          ),
+        ),
+      );
+    }
+  }, [selectedFindings, selected.size]);
 
-  // Clear selection when filter changes meaningfully
+  // Row indices belong to a single scan.
+  const targetId = findings[0]?.target_id;
+  const scanId = findings[0]?.scan_id;
   useEffect(() => {
     setSelected(new Set());
-  }, [triageFilter, selectedRules, search, groupMode]);
+  }, [triageFilter, selectedRules, search, groupMode, targetId, scanId]);
 
   const handleTriage = useCallback(
-    (fingerprint: string, state: string) => {
-      bulkTriage.mutate({ fingerprints: [fingerprint], state, note: '' });
+    (finding: FindingView, state: string) => {
+      bulkTriage.mutate({
+        fingerprints: [finding.fingerprint],
+        target_id: finding.target_id,
+        scan_id: finding.scan_id,
+        state,
+      });
     },
     [bulkTriage],
   );
 
-  const handleToggleSelect = useCallback((index: number) => {
+  const handleToggleSelect = useCallback((id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   }, []);
 
   const handleToggleSelectMany = useCallback(
-    (indices: number[], select: boolean) => {
+    (ids: string[], select: boolean) => {
       setSelected((prev) => {
         const next = new Set(prev);
-        for (const i of indices) {
-          if (select) next.add(i);
-          else next.delete(i);
+        for (const id of ids) {
+          if (select) next.add(id);
+          else next.delete(id);
         }
         return next;
       });
@@ -1048,74 +943,58 @@ export function TriagePage() {
 
   const handleBulkAction = useCallback(
     (state: string) => {
-      if (selected.size === 0) return;
-      const fingerprints = filtered
-        .filter((f) => selected.has(f.index))
-        .map((f) => f.fingerprint);
-      if (fingerprints.length === 0) return;
+      const changed = selectedFindings.filter(
+        (finding) => finding.triage_state !== state,
+      );
+      if (changed.length === 0) return;
       bulkTriage.mutate(
-        { fingerprints, state, note: '' },
+        {
+          fingerprints: changed.map((f) => f.fingerprint),
+          target_id: changed[0].target_id,
+          scan_id: changed[0].scan_id,
+          state,
+        },
         { onSuccess: () => setSelected(new Set()) },
       );
     },
-    [bulkTriage, filtered, selected],
+    [bulkTriage, selectedFindings],
   );
 
-  const handleToggleRule = useCallback((rule: string) => {
-    setSelectedRules((prev) => {
-      const next = new Set(prev);
-      if (next.has(rule)) next.delete(rule);
-      else next.add(rule);
-      return next;
-    });
-  }, []);
-
-  const handleClearRules = useCallback(() => setSelectedRules(new Set()), []);
+  const handleToggleRule = (rule: string) => {
+    const next = new Set(selectedRules);
+    if (next.has(rule)) next.delete(rule);
+    else next.add(rule);
+    updateParams({ rule: [...next] });
+  };
 
   const handleDeleteRule = useCallback(
     (id: number) => {
-      deleteSuppression.mutate(id);
+      deleteSuppression.mutate(id, {
+        onError: (err) => toast.error(err.message, 'Could not delete rule'),
+      });
     },
-    [deleteSuppression],
+    [deleteSuppression, toast],
   );
 
   const handleExport = useCallback(() => {
     triageExport.mutate(undefined, {
-      onSuccess: (result) => {
-        const r = result as { exported?: number; suppression_rules?: number };
-        alert(
-          `Exported ${r.exported ?? 0} decisions and ${r.suppression_rules ?? 0} suppression rules to .nyx/triage.json\n\nCommit this file to share triage decisions with your team.`,
-        );
-      },
-      onError: (err) => {
-        alert('Export failed: ' + err.message);
-      },
+      onSuccess: () => toast.success('Saved to .nyx/triage.json'),
+      onError: (err) => toast.error(err.message, 'Export failed'),
     });
-  }, [triageExport]);
+  }, [toast, triageExport]);
 
   const handleImport = useCallback(() => {
     triageImport.mutate(undefined, {
-      onSuccess: (result) => {
-        const r = result as { imported?: number; total_in_file?: number };
-        alert(
-          `Imported ${r.imported ?? 0} of ${r.total_in_file ?? 0} decisions from .nyx/triage.json`,
-        );
+      onSuccess: ({ imported, total_in_file, suppression_rules }) => {
+        const decisions = `${imported} of ${total_in_file} ${total_in_file === 1 ? 'decision' : 'decisions'}`;
+        const rules = suppression_rules
+          ? ` and ${suppression_rules} suppression ${suppression_rules === 1 ? 'rule' : 'rules'}`
+          : '';
+        toast.success(`Imported ${decisions}${rules}`);
       },
-      onError: (err) => {
-        alert('Import failed: ' + err.message);
-      },
+      onError: (err) => toast.error(err.message, 'Import failed'),
     });
-  }, [triageImport]);
-
-  if (findingsLoading) return <LoadingState message="Loading triage data..." />;
-  if (findingsError) {
-    return (
-      <ErrorState
-        title="Error loading triage data"
-        message={findingsError.message}
-      />
-    );
-  }
+  }, [toast, triageImport]);
 
   const currentStateLabel =
     STATE_FILTERS.find((s) => s.value === triageFilter)?.label ??
@@ -1125,28 +1004,52 @@ export function TriagePage() {
 
   return (
     <div className="triage-page page-shell">
-      <TriageSummary
-        totalCount={totalCount}
-        needsAttention={needsAttention}
-        stateCounts={stateCounts}
-        openBySev={openBySev}
-        activeFilter={triageFilter}
-        onFilter={setTriageFilter}
-      />
+      {activeTab === 'findings' &&
+        findingsQuery.isSuccess &&
+        filtered.length > 0 && (
+          <PageHeaderSummary>
+            <div
+              className="triage-header-severity"
+              role="group"
+              aria-label="Finding severities"
+            >
+              {SEVERITIES.map((severity) => {
+                const key = severity.toLowerCase();
+                const count = severityCounts[key];
+                return count ? (
+                  <span
+                    className={`triage-sev-stat triage-sev-${key}`}
+                    key={key}
+                  >
+                    <span className="triage-sev-dot" aria-hidden />
+                    <span className="triage-sev-count">
+                      {count.toLocaleString()}
+                    </span>{' '}
+                    <span className="triage-sev-name">{severity}</span>
+                  </span>
+                ) : null;
+              })}
+            </div>
+          </PageHeaderSummary>
+        )}
 
       <div className="triage-tabs-row">
-        <div className="triage-tabs">
+        <div className="triage-tabs" role="group" aria-label="Triage views">
           <button
             className={`triage-tab${activeTab === 'findings' ? ' active' : ''}`}
+            aria-pressed={activeTab === 'findings'}
             onClick={() => setActiveTab('findings')}
           >
             Findings{' '}
-            <span className="triage-tab-count">
-              {totalCount.toLocaleString()}
-            </span>
+            {findingsQuery.isSuccess && (
+              <span className="triage-tab-count">
+                {findings.length.toLocaleString()}
+              </span>
+            )}
           </button>
           <button
             className={`triage-tab${activeTab === 'rules' ? ' active' : ''}${suppressionRules.length === 0 ? ' empty' : ''}`}
+            aria-pressed={activeTab === 'rules'}
             onClick={() => setActiveTab('rules')}
           >
             Suppression rules
@@ -1158,11 +1061,14 @@ export function TriagePage() {
           </button>
           <button
             className={`triage-tab${activeTab === 'audit' ? ' active' : ''}${auditEntries.length === 0 ? ' empty' : ''}`}
+            aria-pressed={activeTab === 'audit'}
             onClick={() => setActiveTab('audit')}
           >
             Audit log
-            {auditEntries.length > 0 && (
-              <span className="triage-tab-count">{auditEntries.length}</span>
+            {auditData && auditData.total > 0 && (
+              <span className="triage-tab-count">
+                {auditData.total.toLocaleString()}
+              </span>
             )}
           </button>
         </div>
@@ -1173,7 +1079,9 @@ export function TriagePage() {
                 <span className="triage-sync-status">
                   <span className="triage-sync-dot synced" />
                   <span className="triage-sync-text">
-                    {syncStatus.decisions} synced decisions
+                    {syncStatus.decisions.toLocaleString()}{' '}
+                    {syncStatus.decisions === 1 ? 'decision' : 'decisions'} in
+                    sync file
                   </span>
                 </span>
               ) : (
@@ -1187,24 +1095,38 @@ export function TriagePage() {
               </span>
             )
           ) : null}
-          <button className="btn btn-sm" onClick={handleExport}>
+          <button
+            className="btn btn-sm"
+            onClick={handleExport}
+            disabled={triageExport.isPending || triageImport.isPending}
+          >
             Export
           </button>
           {syncStatus?.file_exists && (
-            <button className="btn btn-sm" onClick={handleImport}>
+            <button
+              className="btn btn-sm"
+              onClick={handleImport}
+              disabled={triageExport.isPending || triageImport.isPending}
+            >
               Import
             </button>
           )}
         </div>
       </div>
 
-      {activeTab === 'findings' && (
+      {activeQuery.isLoading && <LoadingState />}
+      {activeQuery.error && <ErrorState error={activeQuery.error} />}
+      {activeTab === 'findings' && findingsQuery.isSuccess && (
         <>
           <div className="triage-controls">
             <Dropdown
               align="left"
-              trigger={({ open }) => (
-                <button type="button" className="btn btn-sm triage-control-btn">
+              trigger={({ open, buttonProps }) => (
+                <button
+                  {...buttonProps}
+                  type="button"
+                  className="btn btn-sm triage-control-btn"
+                >
                   State: <strong>{currentStateLabel}</strong>
                   <span
                     className={`bulk-caret${open ? ' bulk-caret--open' : ''}`}
@@ -1218,9 +1140,13 @@ export function TriagePage() {
                 STATE_FILTERS.map((opt) => (
                   <DropdownItem
                     key={opt.value}
+                    hint={(stateCounts[opt.value] ?? 0).toLocaleString()}
                     checked={triageFilter === opt.value}
                     onClick={() => {
-                      setTriageFilter(opt.value);
+                      updateParams({
+                        state:
+                          opt.value === 'needs_attention' ? null : opt.value,
+                      });
                       close();
                     }}
                   >
@@ -1231,8 +1157,12 @@ export function TriagePage() {
             </Dropdown>
             <Dropdown
               align="left"
-              trigger={({ open }) => (
-                <button type="button" className="btn btn-sm triage-control-btn">
+              trigger={({ open, buttonProps }) => (
+                <button
+                  {...buttonProps}
+                  type="button"
+                  className="btn btn-sm triage-control-btn"
+                >
                   Group by: <strong>{currentGroupLabel}</strong>
                   <span
                     className={`bulk-caret${open ? ' bulk-caret--open' : ''}`}
@@ -1248,7 +1178,9 @@ export function TriagePage() {
                     key={opt.value}
                     checked={groupMode === opt.value}
                     onClick={() => {
-                      setGroupMode(opt.value);
+                      updateParams({
+                        group: opt.value === 'none' ? null : opt.value,
+                      });
                       close();
                     }}
                   >
@@ -1261,29 +1193,38 @@ export function TriagePage() {
               className="triage-search"
               type="search"
               placeholder="Search rule, file, message..."
+              aria-label="Search findings"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => updateParams({ search: e.target.value }, true)}
             />
-            <span className="triage-result-count">
-              {filtered.length.toLocaleString()} result
-              {filtered.length === 1 ? '' : 's'}
-            </span>
           </div>
 
           <RuleFilterChips
             rules={topRules}
             selected={selectedRules}
             onToggle={handleToggleRule}
-            onClear={handleClearRules}
+            onClear={() => updateParams({ rule: null })}
           />
 
+          {bulkTriage.isError && <p role="alert">{bulkTriage.error.message}</p>}
+
           <TriageBulkBar
-            selectedCount={selected.size}
+            selectedFindings={selectedFindings}
             onAction={handleBulkAction}
             onClear={() => setSelected(new Set())}
           />
 
           <FindingsList
+            scanRoot={findingsPage?.scan_root}
+            emptyMessage={
+              findings.length === 0
+                ? 'No findings'
+                : selectedRules.size || search.trim()
+                  ? 'No findings match these filters'
+                  : triageFilter === 'needs_attention'
+                    ? 'No findings need attention'
+                    : `No ${currentStateLabel.toLowerCase()} findings`
+            }
             findings={filtered}
             groupMode={groupMode}
             selected={selected}
@@ -1294,14 +1235,30 @@ export function TriagePage() {
         </>
       )}
 
-      {activeTab === 'rules' && (
+      {activeTab === 'rules' && rulesQuery.isSuccess && (
         <SuppressionRulesTab
           rules={suppressionRules}
           onDelete={handleDeleteRule}
         />
       )}
 
-      {activeTab === 'audit' && <AuditLogTab entries={auditEntries} />}
+      {activeTab === 'audit' && auditQuery.isSuccess && (
+        <>
+          <AuditLogTab entries={auditEntries} />
+          {auditQuery.data.total > auditPerPage && (
+            <Pagination
+              page={auditPage}
+              perPage={auditPerPage}
+              total={auditQuery.data.total}
+              onPageChange={setAuditPage}
+              onPerPageChange={(size) => {
+                setAuditPerPage(size);
+                setAuditPage(1);
+              }}
+            />
+          )}
+        </>
+      )}
     </div>
   );
 }

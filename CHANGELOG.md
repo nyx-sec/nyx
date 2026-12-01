@@ -2,7 +2,7 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
-## [0.9.0] - 2026-11-30
+## [0.9.0] - 2026-12-01
 
 Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)
 
@@ -40,6 +40,14 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 - **Indexed rescans.** Nyx builds the index during the first scan. On later scans it can reuse findings when a file and the cross-file information it used are unchanged. Appending a comment to a helper can leave all its callers reusable. If the helper’s behavior changes, Nyx rechecks the callers that depend on that change. Mutually recursive files share a cache entry. On Gitea, a rescan with no edits went from 9.7 seconds to 1.2 seconds. Scans after a one-file edit took 1.2 to 1.8 seconds.
 - **CPU time.** Nyx schedules larger files first, reuses cross-file lookups, and decodes cached function bodies only when a file needs them. Static scans also spend less time parsing syntax nodes and propagating constants.
 - **Index size.** In the measured repositories the extra cached data increased the index size by 10% to 45%. `NYX_INCREMENTAL_EXPLAIN=1` logs which cross-file lookups triggered a recheck. `NYX_INCREMENTAL_VERIFY=1` checks reused results against a fresh analysis.
+
+### Browser UI
+
+- The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
+- Finding details lead with the recorded code or state transition. Notes can be saved without changing status, and returning to the queue restores the active filters. Scan history shows up to eight recent scans. Scan comparisons flag edited traces in Changed findings and link to the recorded steps.
+- Triage titles name the operation behind each finding. Explorer opens on code, groups analysis tools by file and function, and lists nested files in Hotspots before their folders are opened. Select an indexed function to see which inputs reach its return value.
+- Overview restores the grade banner with a visual score breakdown, aligned repository charts, and a compact table of open findings. The grade follows the evidence in the latest scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
+- Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
 
 ### Fewer false positives
 

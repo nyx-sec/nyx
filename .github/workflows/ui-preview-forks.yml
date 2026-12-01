@@ -1,0 +1,72 @@
+name: Publish fork UI preview
+
+on:
+  workflow_run:
+    workflows: [UI preview]
+    types: [requested, completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    concurrency:
+      group: fork-ui-preview-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    env:
+      PREVIEW_VIEWER: https://nyx-sec.github.io/nyx-ui-previews/
+    steps:
+      # This workflow and all publisher code come from the default branch.
+      # Fork builds can supply only the inert JSON artifact.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/ui-preview
+          persist-credentials: false
+      - id: resolve
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const {owner, repo} = context.repo;
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'all', head: run.head_repository.owner.login + ':' + run.head_branch
+            });
+            const pr = prs.find(p => p.head.sha === run.head_sha && p.head.repo?.id === run.head_repository.id);
+            if (!pr) return;
+            core.setOutput('pr', String(pr.number));
+            core.setOutput('open', pr.state === 'open');
+            if (pr.state === 'closed') {
+              try { await github.rest.git.deleteRef({owner, repo, ref: 'heads/ui-preview/pr-' + pr.number}); }
+              catch (err) { if (err.status !== 422 && err.status !== 404) throw err; }
+            } else if (context.payload.action === 'requested' && run.status !== 'completed') {
+              await require('./.github/ui-preview/comment.cjs')({github, context}, 'building', pr);
+            }
+      - uses: actions/download-artifact@v8
+        if: steps.resolve.outputs.open == 'true' && github.event.action == 'completed' && github.event.workflow_run.conclusion == 'success'
+        with:
+          name: ui-preview
+          path: ${{ runner.temp }}/nyx-site
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Publish the preview payload
+        if: steps.resolve.outputs.open == 'true' && github.event.action == 'completed' && github.event.workflow_run.conclusion == 'success'
+        env:
+          PR: ${{ steps.resolve.outputs.pr }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/ui-preview/publish.sh
+      - uses: actions/github-script@v9
+        if: always() && !cancelled() && steps.resolve.outputs.open == 'true' && github.event.action == 'completed'
+        env:
+          PR: ${{ steps.resolve.outputs.pr }}
+          READY: ${{ github.event.workflow_run.conclusion == 'success' && job.status == 'success' }}
+        with:
+          script: |
+            const pr = {number: Number(process.env.PR), head: {sha: context.payload.workflow_run.head_sha}};
+            await require('./.github/ui-preview/comment.cjs')({github, context}, process.env.READY === 'true' ? 'ready' : 'failed', pr);

@@ -34,9 +34,14 @@ export function LineChart({
   const minVal = 0;
   const yRange = maxVal - minVal || 1;
 
-  const xStep = plotW / Math.max(points.length - 1, 1);
+  const times = points.map((p) => Date.parse(p.label));
+  const duration = times[times.length - 1] - times[0];
+  const useTime = duration > 0 && times.every(Number.isFinite);
   const coords = points.map((p, i) => ({
-    x: pad.left + i * xStep,
+    x:
+      pad.left +
+      plotW *
+        (useTime ? (times[i] - times[0]) / duration : i / (points.length - 1)),
     y: pad.top + plotH - ((p.value - minVal) / yRange) * plotH,
     label: p.label,
     value: p.value,
@@ -46,21 +51,19 @@ export function LineChart({
   const areaPoints = `${coords[0].x},${pad.top + plotH} ${polyPoints} ${coords[coords.length - 1].x},${pad.top + plotH}`;
 
   // Y-axis grid lines
-  const yTicks = 4;
+  const tick = Math.ceil(maxVal / 4);
   const gridLines = [];
-  for (let i = 0; i <= yTicks; i++) {
-    const y = pad.top + (i / yTicks) * plotH;
-    const val = Math.round(maxVal - (i / yTicks) * yRange);
-    gridLines.push({ y, val });
+  for (let val = 0; val <= maxVal; val += tick) {
+    gridLines.push({ y: pad.top + plotH - (val / maxVal) * plotH, val });
   }
-
-  // X-axis label sampling
-  const maxLabels = 6;
-  const step = Math.max(1, Math.ceil(coords.length / maxLabels));
-
+  const sameMinute =
+    formatShortDate(points[0].label) ===
+    formatShortDate(points[points.length - 1].label);
   return (
     <div className="chart-container">
       <svg
+        role="img"
+        aria-label={`Findings across ${points.length} scans, from ${points[0].value} to ${points[points.length - 1].value}`}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
         preserveAspectRatio="xMinYMin meet"
@@ -113,23 +116,29 @@ export function LineChart({
             fill={color}
             stroke="var(--bg)"
             strokeWidth={2}
-          />
+          >
+            <title>
+              {new Date(c.label).toLocaleString()} · {c.value}
+            </title>
+          </circle>
         ))}
 
         {/* X-axis labels */}
         {coords.map((c, i) => {
-          if (i % step !== 0 && i !== coords.length - 1) return null;
+          if (i !== 0 && i !== coords.length - 1) return null;
           return (
             <text
               key={i}
               x={c.x}
               y={height - 4}
-              textAnchor="middle"
+              textAnchor={i === 0 ? 'start' : 'end'}
               fontSize={9}
               fontFamily="var(--font)"
               fill="var(--text-tertiary)"
             >
-              {formatShortDate(c.label)}
+              {sameMinute
+                ? new Date(c.label).toLocaleTimeString()
+                : formatShortDate(c.label)}
             </text>
           );
         })}

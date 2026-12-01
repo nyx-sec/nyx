@@ -1,22 +1,28 @@
+use crate::commands::scan::Diag;
 use crate::database::index::Indexer;
 use crate::server::app::AppState;
-use crate::server::models::lang_for_finding_path;
-use crate::server::routes::findings::load_latest_findings;
-use crate::utils::path::{RepoPathError, resolve_repo_dir, resolve_repo_path};
+use crate::server::models::{FindingScope, lang_for_finding_path};
+use crate::server::routes::findings::load_latest_for_root;
+use crate::utils::path::{RepoPathError, ResolvedRepoPath, resolve_repo_dir, resolve_repo_path};
+use crate::utils::project::get_project_info;
+use crate::utils::targets::target_id_for_path;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 use crate::patterns::Severity;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/explorer/tree", get(get_tree))
+        .route("/explorer/hotspots", get(get_hotspots))
         .route("/explorer/symbols", get(get_symbols))
+        .route("/explorer/return-inputs", get(get_return_inputs))
         .route("/explorer/findings", get(get_findings))
 }
 
@@ -28,8 +34,21 @@ struct TreeQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct HotspotsQuery {
+    target_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SymbolsQuery {
     path: String,
+    target_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReturnInputsQuery {
+    path: String,
+    target_id: Option<String>,
+    summary_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +70,8 @@ struct TreeEntry {
 
 #[derive(Debug, Serialize)]
 struct SymbolEntry {
+    summary_id: String,
+    disambig: Option<u32>,
     name: String,
     /// Legacy display kind (`"function"` / `"method"`) used by existing CSS
     /// classes in the frontend.  Kept for backward-compat, new consumers
@@ -73,6 +94,8 @@ struct SymbolEntry {
 
 #[derive(Debug, Serialize)]
 struct ExplorerFinding {
+    #[serde(flatten)]
+    scope: Option<FindingScope>,
     index: usize,
     line: usize,
     col: usize,
@@ -85,37 +108,78 @@ struct ExplorerFinding {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-fn severity_rank(s: Severity) -> u8 {
-    match s {
-        Severity::High => 3,
-        Severity::Medium => 2,
-        Severity::Low => 1,
-    }
+/// Scans may store absolute paths or paths relative to the repository.
+fn relative_finding_path<'a>(
+    diag_path: &'a str,
+    root: &Path,
+    canonical_root: &Path,
+) -> Option<&'a Path> {
+    let path = Path::new(diag_path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .or_else(|_| path.strip_prefix(canonical_root))
+            .ok()?
+    } else {
+        path.strip_prefix(".").unwrap_or(path)
+    };
+    (!relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))))
+    .then_some(relative)
 }
 
-fn max_severity(a: Option<Severity>, b: Severity) -> Severity {
-    match a {
-        Some(existing) => {
-            if severity_rank(b) > severity_rank(existing) {
-                b
-            } else {
-                existing
-            }
+fn file_counts<'a>(
+    findings: &'a [Diag],
+    root: &Path,
+    canonical_root: &Path,
+) -> HashMap<&'a Path, (usize, Severity)> {
+    let mut counts = HashMap::new();
+    for diag in findings {
+        if let Some(path) = relative_finding_path(&diag.path, root, canonical_root) {
+            let entry = counts.entry(path).or_insert((0, diag.severity));
+            entry.0 += 1;
+            // Severity is ordered from High to Low.
+            entry.1 = entry.1.min(diag.severity);
         }
-        None => b,
     }
+    counts
 }
 
-/// Normalize a Diag path to be relative to scan_root.
-///
-/// Diag.path is typically absolute (from the file walker). The explorer UI
-/// works with relative paths, so we strip the scan_root prefix. If the path
-/// is already relative (e.g. in tests), return it as-is.
-fn relativize_path<'a>(diag_path: &'a str, scan_root_str: &str) -> &'a str {
-    diag_path
-        .strip_prefix(scan_root_str)
-        .unwrap_or(diag_path)
-        .trim_start_matches('/')
+#[derive(Serialize)]
+struct Hotspot {
+    path: String,
+    finding_count: usize,
+    severity_max: Severity,
+}
+
+async fn get_hotspots(
+    State(state): State<AppState>,
+    Query(query): Query<HotspotsQuery>,
+) -> Result<Json<Vec<Hotspot>>, StatusCode> {
+    let root = state.active_scan_root();
+    if query
+        .target_id
+        .is_some_and(|id| id != target_id_for_path(&root))
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let findings = load_latest_for_root(&state, &root).findings;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let mut rows: Vec<_> = file_counts(&findings, &root, &canonical_root)
+        .into_iter()
+        .map(|(path, (finding_count, severity_max))| Hotspot {
+            path: path.to_string_lossy().into_owned(),
+            finding_count,
+            severity_max,
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| {
+        b.finding_count
+            .cmp(&a.finding_count)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(Json(rows))
 }
 
 // ── GET /api/explorer/tree ───────────────────────────────────────────────────
@@ -129,35 +193,15 @@ async fn get_tree(
     let canonical = resolved.canonical;
 
     // Load findings and pre-compute per-file and per-directory aggregates
-    let findings = load_latest_findings(&state);
+    let findings = load_latest_for_root(&state, &scan_root).findings;
     let canonical_root = resolved.root;
-    let root_str = canonical_root.to_string_lossy();
-
-    let mut file_counts: HashMap<String, (usize, Severity)> = HashMap::new();
-    let mut dir_counts: HashMap<String, (usize, Severity)> = HashMap::new();
-
-    for d in findings.iter() {
-        // Normalize Diag absolute path to relative
-        let rel = relativize_path(&d.path, &root_str);
-        if rel.is_empty() {
-            continue;
-        }
-
-        let entry = file_counts
-            .entry(rel.to_string())
-            .or_insert((0, Severity::Low));
-        entry.0 += 1;
-        entry.1 = max_severity(Some(entry.1), d.severity);
-
-        // Aggregate into all ancestor directories
-        let mut path = rel;
-        while let Some(i) = path.rfind('/') {
-            path = &path[..i];
-            let entry = dir_counts
-                .entry(path.to_string())
-                .or_insert((0, Severity::Low));
-            entry.0 += 1;
-            entry.1 = max_severity(Some(entry.1), d.severity);
+    let files = file_counts(&findings, &scan_root, &canonical_root);
+    let mut dirs = HashMap::new();
+    for (path, &(count, sev)) in &files {
+        for parent in path.ancestors().skip(1) {
+            let entry = dirs.entry(parent).or_insert((0, sev));
+            entry.0 += count;
+            entry.1 = entry.1.min(sev);
         }
     }
 
@@ -194,12 +238,12 @@ async fn get_tree(
             .to_string();
 
         let (finding_count, severity_max) = if is_dir {
-            match dir_counts.get(&rel_path) {
+            match dirs.get(Path::new(&rel_path)) {
                 Some(&(count, sev)) => (count, Some(sev.as_db_str().to_string())),
                 None => (0, None),
             }
         } else {
-            match file_counts.get(&rel_path) {
+            match files.get(Path::new(&rel_path)) {
                 Some(&(count, sev)) => (count, Some(sev.as_db_str().to_string())),
                 None => (0, None),
             }
@@ -243,84 +287,165 @@ async fn get_symbols(
     State(state): State<AppState>,
     Query(query): Query<SymbolsQuery>,
 ) -> Result<Json<Vec<SymbolEntry>>, StatusCode> {
-    let scan_root = state.active_scan_root();
-    let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
-
-    let pool = match state.active_db_pool() {
-        Some(p) => p,
-        None => return Ok(Json(vec![])),
+    let resolved = indexed_file(&state, &query.path, query.target_id.as_deref())?;
+    let Some(idx) = file_index(&state, &resolved)? else {
+        return Ok(Json(vec![]));
     };
+    // Two roots with the same basename can share a database and project key.
+    // Indexed paths are absolute, so only the resolved file belongs here.
+    let symbols = idx
+        .indexed_symbols_for_file(&resolved.canonical.to_string_lossy())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(idx);
+    if symbols.is_empty() {
+        return Ok(Json(vec![]));
+    }
 
-    let idx = Indexer::from_pool("_scans", &pool).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Build absolute path for DB lookup (DB stores absolute paths)
-    let canonical_root = resolved.root;
-    let abs_path = resolved.canonical;
-    let abs_path_str = abs_path.to_string_lossy();
-    let root_str = canonical_root.to_string_lossy();
-
-    // Load findings for function-level finding count
-    let findings = load_latest_findings(&state);
-    let mut func_finding_counts: HashMap<String, usize> = HashMap::new();
+    let findings = load_latest_for_root(&state, &resolved.root).findings;
+    let is_selected_file = |path: &str| {
+        let path = Path::new(path);
+        path == resolved.canonical
+            || path.strip_prefix(".").unwrap_or(path) == Path::new(&resolved.relative)
+    };
+    // Flow steps identify the enclosing function by name only. Duplicate
+    // declarations (e.g. methods on different types) cannot be distinguished.
+    let mut counts = HashMap::new();
+    for symbol in &symbols {
+        counts
+            .entry(symbol.name.clone())
+            .and_modify(|n| *n = None)
+            .or_insert(Some(0));
+    }
+    let mut seen = HashSet::new();
     for d in findings.iter() {
-        let rel = relativize_path(&d.path, &root_str);
-        if rel != resolved.relative {
+        if !is_selected_file(&d.path) {
             continue;
         }
-        // Try to get function name from evidence flow steps
         if let Some(ref ev) = d.evidence {
+            seen.clear();
             for step in &ev.flow_steps {
-                if let Some(ref func) = step.function {
-                    *func_finding_counts.entry(func.clone()).or_insert(0) += 1;
+                if let Some(name) = step.function.as_deref()
+                    && is_selected_file(&step.file)
+                    && seen.insert(name)
+                    && let Some(Some(count)) = counts.get_mut(name)
+                {
+                    *count += 1;
                 }
             }
         }
     }
 
-    // Try absolute path first (production), then relative (tests)
-    let mut symbols = idx
-        .load_ssa_summaries_for_file(&abs_path_str)
-        .unwrap_or_default();
-    if symbols.is_empty() {
-        symbols = idx
-            .load_ssa_summaries_for_file(&query.path)
-            .unwrap_or_default();
-    }
-
     let entries: Vec<SymbolEntry> = symbols
         .into_iter()
-        .map(|(name, arity, _lang, namespace, container, func_kind)| {
-            // Legacy `kind` field, still used by existing CSS classes
-            // (`symbol-kind-method`, `symbol-kind-function`).  Map any
-            // method-like FuncKind onto `"method"` and everything else
-            // onto `"function"` so the rendered icon stays sensible.
-            let kind = match func_kind.as_str() {
-                "method" | "ctor" | "getter" | "setter" => "method".to_string(),
-                _ => "function".to_string(),
+        .map(|symbol| {
+            let kind = match symbol.kind.as_str() {
+                "method" | "ctor" | "getter" | "setter" => "method",
+                _ => "function",
             };
-            let finding_count = func_finding_counts.get(&name).copied().unwrap_or(0);
+            let finding_count = counts.remove(&symbol.name).flatten().unwrap_or(0);
             SymbolEntry {
-                name,
-                kind,
-                func_kind,
-                container,
+                summary_id: symbol.id.to_string(),
+                disambig: symbol.disambig,
+                name: symbol.name,
+                kind: kind.to_owned(),
+                func_kind: symbol.kind,
+                container: symbol.container,
                 line: None,
                 finding_count,
-                namespace: if namespace.is_empty() {
-                    None
-                } else {
-                    Some(namespace)
-                },
-                arity: if arity < 0 {
-                    None
-                } else {
-                    Some(arity as usize)
-                },
+                namespace: (!symbol.namespace.is_empty()).then_some(symbol.namespace),
+                arity: usize::try_from(symbol.arity).ok(),
             }
         })
         .collect();
 
     Ok(Json(entries))
+}
+
+fn indexed_file(
+    state: &AppState,
+    path: &str,
+    target_id: Option<&str>,
+) -> Result<ResolvedRepoPath, StatusCode> {
+    let root = state.active_scan_root();
+    if target_id.is_some_and(|id| id != target_id_for_path(&root)) {
+        return Err(StatusCode::CONFLICT);
+    }
+    resolve_repo_path(&root, path).map_err(map_path_error)
+}
+
+fn file_index(state: &AppState, file: &ResolvedRepoPath) -> Result<Option<Indexer>, StatusCode> {
+    let Some(pool) = state.db_pool_for(&file.root) else {
+        return Ok(None);
+    };
+    let (project, _) = get_project_info(&file.root, &state.database_dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Indexer::from_pool(&project, &pool)
+        .map(Some)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+#[derive(Debug, Serialize)]
+struct ReturnInputs {
+    inputs: Vec<ReturnInput>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReturnInput {
+    Receiver,
+    Parameter { index: usize, name: Option<String> },
+}
+
+impl ReturnInputs {
+    fn from_index(ssa: &str, arity: i64, declaration: Option<&str>) -> Option<Self> {
+        // Read just the return channels; older payloads may use different
+        // representations for unrelated fields. Missing data is not an empty flow.
+        #[derive(Deserialize)]
+        struct ReturnChannels {
+            param_to_return: Vec<(usize, serde::de::IgnoredAny)>,
+            receiver_to_return: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        struct Declaration {
+            param_names: Vec<String>,
+        }
+
+        let mut channels: ReturnChannels = serde_json::from_str(ssa).ok()?;
+        let names = declaration
+            .and_then(|json| serde_json::from_str::<Declaration>(json).ok())
+            .map(|def| def.param_names)
+            .filter(|names| Some(names.len()) == usize::try_from(arity).ok())
+            .unwrap_or_default();
+        channels.param_to_return.sort_unstable_by_key(|&(i, _)| i);
+        channels.param_to_return.dedup_by_key(|(i, _)| *i);
+        let mut inputs = Vec::new();
+        if channels.receiver_to_return.is_some() {
+            inputs.push(ReturnInput::Receiver);
+        }
+        for (index, _) in channels.param_to_return {
+            inputs.push(ReturnInput::Parameter {
+                index,
+                name: names.get(index).filter(|n| !n.trim().is_empty()).cloned(),
+            });
+        }
+        Some(Self { inputs })
+    }
+}
+
+async fn get_return_inputs(
+    State(state): State<AppState>,
+    Query(query): Query<ReturnInputsQuery>,
+) -> Result<Json<Option<ReturnInputs>>, StatusCode> {
+    let resolved = indexed_file(&state, &query.path, query.target_id.as_deref())?;
+    let Some(idx) = file_index(&state, &resolved)? else {
+        return Ok(Json(None));
+    };
+    let row = idx
+        .indexed_symbol_summaries(&resolved.canonical.to_string_lossy(), query.summary_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(row.and_then(|(ssa, arity, declaration)| {
+        ReturnInputs::from_index(&ssa, arity, declaration.as_deref())
+    })))
 }
 
 // ── GET /api/explorer/findings ───────────────────────────────────────────────
@@ -332,17 +457,18 @@ async fn get_findings(
     let scan_root = state.active_scan_root();
     let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
 
-    let findings = load_latest_findings(&state);
-    let root_str = resolved.root.to_string_lossy();
+    let snapshot = load_latest_for_root(&state, &scan_root);
 
-    let mut results: Vec<ExplorerFinding> = findings
+    let mut results: Vec<ExplorerFinding> = snapshot
+        .findings
         .iter()
         .enumerate()
         .filter(|(_, d)| {
-            let rel = relativize_path(&d.path, &root_str);
-            rel == resolved.relative
+            relative_finding_path(&d.path, &scan_root, &resolved.root)
+                == Some(Path::new(&resolved.relative))
         })
         .map(|(i, d)| ExplorerFinding {
+            scope: snapshot.scope.clone(),
             index: i,
             line: d.line,
             col: d.col,

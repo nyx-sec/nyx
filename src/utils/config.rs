@@ -992,6 +992,7 @@ impl Config {
             "auth_as_taint": self.scanner.enable_auth_as_taint,
             "frameworks": frameworks,
             "inspected_langs": inspected,
+            "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
         });
         blake3::hash(inputs.to_string().as_bytes())
             .to_hex()
