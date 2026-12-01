@@ -26,7 +26,7 @@ use crate::summary::{self, GlobalSummaries};
 use crate::utils::config::Config;
 use crate::utils::project::get_project_info;
 use crate::walk::spawn_file_walker;
-use console::style;
+use console::{Style, style};
 use dashmap::DashMap;
 use indicatif::{ProgressBar, ProgressStyle};
 use r2d2::Pool;
@@ -44,7 +44,7 @@ fn make_progress_bar(len: u64, msg: &str, show: bool) -> ProgressBar {
     let pb = ProgressBar::new(len);
     pb.set_style(
         ProgressStyle::with_template(
-            "{spinner:.green} {msg} [{bar:30.cyan/blue}] {pos}/{len} ({eta})",
+            "{spinner:.cyan} {msg} [{bar:24.cyan/blue}] {pos}/{len} files ({eta})",
         )
         .unwrap()
         .progress_chars("##-"),
@@ -673,7 +673,12 @@ pub fn handle(
     gate: Option<&str>,
     #[cfg_attr(not(feature = "dynamic"), allow(unused_variables))] verbose: bool,
 ) -> NyxResult<()> {
-    let scan_path = Path::new(path).canonicalize()?;
+    let scan_path = Path::new(path).canonicalize().map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("cannot open scan target {path:?} ({err})"),
+        )
+    })?;
     let (project_name, db_path) = get_project_info(&scan_path, database_dir)?;
     let _ = crate::utils::targets::remember_target(
         database_dir,
@@ -697,11 +702,13 @@ pub fn handle(
     let is_machine = format == OutputFormat::Json || format == OutputFormat::Sarif;
     let suppress_status = config.output.quiet || is_machine;
     if !suppress_status {
-        // Status messages go to stderr so stdout stays clean
-        eprintln!("{} {}...\n", style("Checking").green().bold(), project_name);
+        eprintln!(
+            "{} {project_name}",
+            style("Scanning").cyan().bold().for_stderr()
+        );
     }
 
-    let show_progress = !is_machine && !config.output.quiet;
+    let show_progress = !suppress_status;
 
     // Preview-tier banner: driven by the walker output inside the scan
     // functions below.  Set to true if any C / C++ file is enumerated.
@@ -769,12 +776,9 @@ pub fn handle(
     // stdout and stderr clean of conversational text.
     if !suppress_status && preview_tier_seen.load(Ordering::Relaxed) {
         eprintln!(
-            "{}: Nyx is in Preview for C/C++. Pointer aliasing, function pointers,",
-            style("warning").yellow().bold()
+            "{}  ·  Coverage gaps include pointer aliasing, function pointers, array-element taint, and STL flows.",
+            style("Preview for C/C++").yellow().bold().for_stderr()
         );
-        eprintln!("array-element taint, and STL container flows are not modeled. Findings are");
-        eprintln!("a starting point for review; pair with clang-tidy or Clang Static Analyzer");
-        eprintln!("for production gates.\n");
     }
 
     tracing::debug!("Found {:?} issues (pre-filter).", diags.len());
@@ -807,19 +811,10 @@ pub fn handle(
         let triage_summary =
             crate::server::triage_sync::apply_triage_file_to_diags(&mut diags, &triage_root)
                 .map_err(|e| crate::errors::NyxError::Msg(format!("triage sync failed: {e}")))?;
-        if !suppress_status
-            && triage_summary.decisions_applied + triage_summary.suppression_rules_applied > 0
-        {
-            eprintln!(
-                "Applied {} triage decision{} from .nyx/triage.json.",
-                triage_summary.decisions_applied + triage_summary.suppression_rules_applied,
-                if triage_summary.decisions_applied + triage_summary.suppression_rules_applied == 1
-                {
-                    ""
-                } else {
-                    "s"
-                }
-            );
+        let count = triage_summary.decisions_applied + triage_summary.suppression_rules_applied;
+        if !suppress_status && count > 0 {
+            let noun = if count == 1 { "decision" } else { "decisions" };
+            eprintln!("Applied {count} triage {noun} from .nyx/triage.json");
         }
         diags.retain(|d| !is_inactive_for_cli(d));
     } else {
@@ -857,8 +852,8 @@ pub fn handle(
     #[cfg(not(feature = "dynamic"))]
     if config.scanner.verify && !suppress_status {
         eprintln!(
-            "{}: dynamic verification is enabled, but this binary was built without dynamic support; running static-only. Rebuild with `cargo build --features dynamic` or set `[scanner] verify = false`.",
-            style("warning").yellow().bold()
+            "{}  ·  Verification is unavailable in this build. Running a static scan.",
+            style("Warning").yellow().bold().for_stderr()
         );
     }
 
@@ -867,10 +862,13 @@ pub fn handle(
         if let Err(e) = crate::baseline::write_baseline(bw_path, &diags) {
             tracing::warn!(path = %bw_path.display(), error = %e, "baseline-write failed");
             if !suppress_status {
-                eprintln!("warning: --baseline-write failed: {e}");
+                eprintln!(
+                    "{}  ·  {e}",
+                    style("Baseline write failed").yellow().bold().for_stderr()
+                );
             }
         } else if !suppress_status {
-            eprintln!("Baseline written to {}", bw_path.display());
+            eprintln!("Saved baseline {}", bw_path.display());
         }
     }
 
@@ -964,8 +962,14 @@ pub fn handle(
             println!("{json}");
             // Emit diff on stderr for SARIF (stdout is owned by the SARIF schema).
             if let Some(ref diff) = verdict_diff {
-                eprintln!("\nBaseline comparison:");
-                eprint!("{}", crate::baseline::format_diff_console(diff));
+                eprint!(
+                    "{}",
+                    crate::baseline::format_diff_console_with_root(
+                        diff,
+                        Some(&scan_path),
+                        Style::new().for_stderr(),
+                    )
+                );
             }
         }
         OutputFormat::Console => {
@@ -981,8 +985,14 @@ pub fn handle(
                 )
             );
             if let Some(ref diff) = verdict_diff {
-                println!("\nBaseline comparison:");
-                print!("{}", crate::baseline::format_diff_console(diff));
+                print!(
+                    "\n{}",
+                    crate::baseline::format_diff_console_with_root(
+                        diff,
+                        Some(&scan_path),
+                        Style::new()
+                    )
+                );
             }
         }
     }
@@ -1017,7 +1027,10 @@ pub fn handle(
     if let (Some(diff), Some(gate_name)) = (&verdict_diff, gate) {
         if !crate::baseline::check_gate(diff, gate_name) {
             if !suppress_status {
-                eprintln!("Gate '{}' violated. Exit code 2.", gate_name);
+                eprintln!(
+                    "{} {gate_name}",
+                    style("Gate failed").red().bold().for_stderr()
+                );
             }
             std::process::exit(2);
         }
@@ -2707,7 +2720,7 @@ pub(crate) fn scan_filesystem_with_observer(
             l.info("Starting AST-only analysis (no taint)", None);
         }
         let _span = tracing::info_span!("ast_only_analysis", files = all_paths.len()).entered();
-        let pb = make_progress_bar(all_paths.len() as u64, "Running analysis", show_progress);
+        let pb = make_progress_bar(all_paths.len() as u64, "Analyzing", show_progress);
 
         let mut diags: Vec<Diag> = all_paths
             .par_iter()
@@ -2805,7 +2818,7 @@ pub(crate) fn scan_filesystem_with_observer(
         let _span = tracing::info_span!("pass1_fused", files = all_paths.len()).entered();
         let pb = make_progress_bar(
             all_paths.len() as u64,
-            "Pass 1: Extracting summaries",
+            "Extracting summaries",
             show_progress,
         );
         let root_str = root.to_string_lossy();
@@ -3120,11 +3133,7 @@ pub(crate) fn scan_filesystem_with_observer(
     let mut gs = global_summaries;
     let mut diags: Vec<Diag> = {
         let _span = tracing::info_span!("pass2_analysis", files = all_paths.len()).entered();
-        let pb = make_progress_bar(
-            all_paths.len() as u64,
-            "Pass 2: Running analysis",
-            show_progress,
-        );
+        let pb = make_progress_bar(all_paths.len() as u64, "Analyzing", show_progress);
 
         let (batches, orphans) = crate::callgraph::scc_file_batches_with_metadata(
             &call_graph,
@@ -3435,11 +3444,7 @@ pub fn scan_with_index_parallel_observer(
             );
         }
         let _span = tracing::info_span!("pass1_indexed", files = files.len()).entered();
-        let pb = make_progress_bar(
-            files.len() as u64,
-            "Pass 1: Extracting summaries",
-            show_progress,
-        );
+        let pb = make_progress_bar(files.len() as u64, "Extracting summaries", show_progress);
         let pass1_start = std::time::Instant::now();
         let persist_errors = Arc::new(Mutex::new(Vec::new()));
         let skipped_files = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -3878,11 +3883,7 @@ pub fn scan_with_index_parallel_observer(
         }
         let pass2_start = std::time::Instant::now();
         let _span = tracing::info_span!("pass2_indexed_ast_only").entered();
-        let pb2 = make_progress_bar(
-            files.len() as u64,
-            "Pass 2: Running analysis",
-            show_progress,
-        );
+        let pb2 = make_progress_bar(files.len() as u64, "Analyzing", show_progress);
         let diag_map: DashMap<String, Vec<Diag>> = DashMap::new();
         let persist_errors = Arc::new(Mutex::new(Vec::new()));
         let unchanged_files = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -4098,11 +4099,7 @@ pub fn scan_with_index_parallel_observer(
         p.set_batches_total(batches.len() as u64 + u64::from(!orphans.is_empty()));
     }
     let pass2_start = std::time::Instant::now();
-    let pb2 = make_progress_bar(
-        files.len() as u64,
-        "Pass 2: Running analysis",
-        show_progress,
-    );
+    let pb2 = make_progress_bar(files.len() as u64, "Analyzing", show_progress);
 
     let safe_hashes = pass1_safe_hashes
         .lock()
@@ -4371,11 +4368,11 @@ pub(crate) fn prioritize(
                 .filter(|d| d.severity == Severity::Medium)
                 .count();
 
-            let take = if high_count >= max {
+            let original_total = diags.len();
+            if high_count >= max {
                 // Only High fits
                 diags.retain(|d| d.severity == Severity::High);
                 diags.truncate(max);
-                max
             } else if high_count + med_count >= max {
                 // High + some Medium
                 let med_slots = max - high_count;
@@ -4390,7 +4387,6 @@ pub(crate) fn prioritize(
                         false
                     }
                 });
-                max
             } else {
                 // High + Medium + some Low
                 let low_slots = max - high_count - med_count;
@@ -4405,10 +4401,8 @@ pub(crate) fn prioritize(
                         false
                     }
                 });
-                max
-            };
-            let original_total = high_count + med_count + diags.len(); // approximate
-            stats.max_results_dropped = original_total.saturating_sub(take);
+            }
+            stats.max_results_dropped = original_total - diags.len();
         }
     }
 
@@ -5587,6 +5581,43 @@ mod prioritize_tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].id, "taint-flow");
         assert_eq!(stats.quality_dropped, 1);
+    }
+
+    #[test]
+    fn output_filter_footer_counts_only_findings_removed_at_each_stage() {
+        let mut diags = vec![
+            make_diag(
+                "a.rs",
+                1,
+                Severity::Low,
+                "quality",
+                FindingCategory::Quality,
+            ),
+            make_diag("a.rs", 2, Severity::High, "high", FindingCategory::Security),
+            make_diag(
+                "a.rs",
+                3,
+                Severity::Medium,
+                "medium",
+                FindingCategory::Security,
+            ),
+            make_diag("a.rs", 4, Severity::Low, "low", FindingCategory::Security),
+        ];
+        let mut config = default_config();
+        config.max_low = 0;
+        config.max_results = Some(1);
+        let stats = prioritize(&mut diags, &config, None);
+
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].id, "high");
+        assert_eq!(stats.max_results_dropped, 1);
+        let output = crate::fmt::render_console(&diags, "project", Some(&stats), &[]);
+        assert_eq!(
+            console::strip_ansi_codes(&output).lines().last(),
+            Some(
+                "Output filters  ·  3 hidden  ·  1 quality  ·  1 from low-severity limits  ·  1 from the result limit"
+            )
+        );
     }
 
     #[test]

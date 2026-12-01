@@ -36,7 +36,7 @@ The call at line 2, column 11 can panic if the caller passes `None`. Nyx has hig
 nyx scan . --no-verify --fail-on HIGH --quiet
 ```
 
-Exit 1 if any HIGH finding remains. `--quiet` drops the "Using default configuration" banner so CI logs stay tidy.
+Exit 1 if any HIGH finding remains. `--quiet` keeps the report and errors while hiding routine status and progress.
 
 ## Emit SARIF for GitHub Code Scanning
 

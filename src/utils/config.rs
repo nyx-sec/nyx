@@ -1001,9 +1001,7 @@ impl Config {
 
     /// Load config and return `(config, optional_note)`.
     ///
-    /// The note is a formatted status message about which config file was
-    /// loaded (or that defaults are in use).  The caller decides whether to
-    /// print it based on output format / quiet mode.
+    /// The note identifies the user configuration file, when present.
     pub fn load(config_dir: &Path) -> NyxResult<(Self, Option<String>)> {
         let mut config = Config::default();
 
@@ -1020,23 +1018,12 @@ impl Config {
             config = merge_configs(config, user_config);
 
             Some(format!(
-                "{}: Loaded user config from: {}\n",
-                style("note").green().bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
+                "{} {}\n",
+                style("Config:").cyan().bold().for_stderr(),
+                user_config_path.display()
             ))
         } else {
-            Some(format!(
-                "{}: Using {} configuration.\n      Create file in '{}' to customize.\n",
-                style("note").green().bold(),
-                style("default").bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
-            ))
+            None
         };
 
         config
