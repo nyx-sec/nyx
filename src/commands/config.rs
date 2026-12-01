@@ -2,7 +2,6 @@ use crate::errors::NyxResult;
 use crate::utils::config::{AnalysisRulesConfig, CapName, Config, ConfigLabelRule, RuleKind};
 use console::style;
 use std::fs;
-use std::io::{self, IsTerminal};
 use std::path::Path;
 
 /// Show the configuration as TOML.
@@ -13,8 +12,8 @@ use std::path::Path;
 /// `all=true` to emit the full effective configuration (useful when piping
 /// into a starter `nyx.local` file).
 ///
-/// Section headers are highlighted on a terminal. Redirected output is
-/// always plain TOML.
+/// Section headers are highlighted when stdout color is enabled.
+/// Ordinary redirection emits plain TOML.
 pub fn show(config: &Config, all: bool) -> NyxResult<()> {
     let toml_str = if all {
         toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize config: {e}"))?
@@ -22,7 +21,7 @@ pub fn show(config: &Config, all: bool) -> NyxResult<()> {
         diff_from_defaults_toml(config)?
     };
 
-    let interactive = io::stdout().is_terminal();
+    let highlight = console::colors_enabled();
     if !all {
         let summary = match count_top_level_keys(&toml_str) {
             0 => "Using built-in defaults.".to_string(),
@@ -30,14 +29,14 @@ pub fn show(config: &Config, all: bool) -> NyxResult<()> {
             count => format!("{count} configuration overrides."),
         };
         let header = format!("# {summary} Run `nyx config show --all` for the full configuration.");
-        if interactive {
+        if highlight {
             println!("{}", style(header).color256(243));
         } else {
             println!("{header}");
         }
     }
 
-    if interactive {
+    if highlight {
         print_toml_with_highlights(&toml_str);
     } else {
         print!("{toml_str}");

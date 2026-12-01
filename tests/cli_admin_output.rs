@@ -17,7 +17,7 @@ fn nyx(home: &Path) -> Command {
 }
 
 #[test]
-fn redirected_config_is_plain_toml_even_with_forced_terminal_colors() {
+fn config_show_highlights_sections_in_a_color_capture_and_keeps_plain_toml_in_a_pipe() {
     let home = tempfile::tempdir().unwrap();
     let assert = nyx(home.path())
         .args(["config", "path"])
@@ -30,17 +30,64 @@ fn redirected_config_is_plain_toml_even_with_forced_terminal_colors() {
     fs::write(config_dir.join("nyx.local"), "[output]\nquiet = true\n").unwrap();
 
     for args in [&["config", "show"][..], &["config", "show", "--all"][..]] {
-        let assert = nyx(home.path())
+        let plain = nyx(home.path())
+            .args(args)
+            .env_remove("NO_COLOR")
+            .env("CLICOLOR_FORCE", "0")
+            .assert()
+            .success()
+            .stderr("");
+        let stdout = std::str::from_utf8(&plain.get_output().stdout).unwrap();
+        let config: toml::Value = toml::from_str(stdout).unwrap();
+        assert_eq!(config["output"]["quiet"].as_bool(), Some(true));
+
+        let colored = nyx(home.path())
             .args(args)
             .env_remove("NO_COLOR")
             .env("CLICOLOR_FORCE", "1")
             .assert()
             .success()
             .stderr("");
-        let stdout = std::str::from_utf8(&assert.get_output().stdout).unwrap();
-        let config: toml::Value = toml::from_str(stdout).unwrap();
-        assert_eq!(config["output"]["quiet"].as_bool(), Some(true));
+        let colored = std::str::from_utf8(&colored.get_output().stdout).unwrap();
+        assert!(
+            colored.contains("\x1b[36m\x1b[1m[output]\x1b[0m"),
+            "{colored:?}"
+        );
+        assert_eq!(console::strip_ansi_codes(colored), stdout);
     }
+}
+
+#[test]
+fn engine_explanation_distinguishes_on_and_off_with_color_and_text() {
+    let home = tempfile::tempdir().unwrap();
+    let args = ["scan", "--engine-profile", "fast", "--explain-engine"];
+    let colored = nyx(home.path())
+        .args(args)
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .assert()
+        .success()
+        .stderr("");
+    let colored = std::str::from_utf8(&colored.get_output().stdout).unwrap();
+    assert!(
+        colored
+            .lines()
+            .any(|l| l.contains("AST patterns:") && l.contains("\x1b[32mon \x1b[0m"))
+    );
+    assert!(
+        colored
+            .lines()
+            .any(|l| l.contains("Backwards taint:") && l.contains("\x1b[31moff\x1b[0m"))
+    );
+
+    nyx(home.path())
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "0")
+        .assert()
+        .success()
+        .stdout(console::strip_ansi_codes(colored).into_owned())
+        .stderr("");
 }
 
 #[test]

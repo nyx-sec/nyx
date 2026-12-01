@@ -564,14 +564,14 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     use console::style;
 
     // Plain-text on/off, padded to 3 chars so the trailing column aligns
-    // regardless of which value is rendered.  Colour is layered on top ,
+    // regardless of which value is rendered. Colour is layered on top,
     // the visible width stays 3 characters because `console::style` emits
     // zero-width ANSI codes (and nothing at all when NO_COLOR is set).
     fn onoff(b: bool) -> String {
         if b {
             style("on ").green().to_string()
         } else {
-            "off".to_owned()
+            style("off").red().to_string()
         }
     }
 
