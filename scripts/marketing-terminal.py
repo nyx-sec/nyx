@@ -66,24 +66,43 @@ def quality_example(directory):
     return project
 
 
-def record_frames(output, out, width, height):
+def scan_frames(output):
     command = shlex.join(COMMAND)
-    frames = []
-
-    def save(lines, ms):
-        file = f"terminal-{len(frames):02d}.png"
-        render(lines, out / file, width, height)
-        frames.append({"file": file, "ms": ms})
-
     for end in range(0, len(command), 3):
-        save([PROMPT + command[:end] + "▏"], 200 if end == 0 else 90)
-    save([PROMPT + command + "▏"], 450)
+        yield [PROMPT + command[:end] + "▏"], 200 if end == 0 else 90
+    yield [PROMPT + command + "▏"], 450
     transcript = [PROMPT + command, "", *output]
     for stop in (8, 16):
         if stop < len(transcript):
-            save(transcript[:stop], 1000)
-    save(transcript, 2400)
-    (out / "terminal.json").write_text(json.dumps(frames, indent=2) + "\n")
+            yield transcript[:stop], 1000
+    yield transcript, 2400
+
+
+def type_command(history, command):
+    yield [*history, PROMPT + "▏"], 400
+    for end in range(1, len(command) + 1):
+        yield [*history, PROMPT + command[:end] + "▏"], 150 if end < len(command) else 650
+    yield [*history, PROMPT + command], 400
+
+
+def combo_frames(output):
+    yield from type_command([], "nyx scan")
+    transcript = [PROMPT + "nyx scan", "", *output]
+    if len(transcript) > 8:
+        yield transcript[:8], 750
+    for stop in range(20, len(transcript), 3):
+        yield transcript[:stop], 4000 if stop == 20 else 150
+    yield transcript, 5500
+    yield from type_command([*transcript, ""], "nyx serve")
+
+
+def record_frames(sequence, out, width, height, name):
+    frames = []
+    for lines, ms in sequence:
+        file = f"{name}-{len(frames):02d}.png"
+        render(lines, out / file, width, height)
+        frames.append({"file": file, "ms": ms})
+    (out / f"{name}.json").write_text(json.dumps(frames, indent=2) + "\n")
 
 
 def record_baseline(binary, project, environment):
@@ -119,6 +138,12 @@ def surface_example(parent):
     return project
 
 
+def config_directory(environment):
+    if sys.platform == "darwin":
+        return Path(environment["HOME"]) / "Library/Application Support/nyx"
+    return Path(environment["XDG_CONFIG_HOME"]) / "nyx"
+
+
 def record_docs(binary, worktree, environment, docs, width, examples):
     examples.mkdir()
     docs.mkdir(parents=True, exist_ok=True)
@@ -134,8 +159,7 @@ def record_docs(binary, worktree, environment, docs, width, examples):
     ]:
         if name == "cli-configshow":
             # Stage overrides only after capturing the default scan and index.
-            config = (Path(environment["HOME"]) / "Library/Application Support/nyx"
-                      if sys.platform == "darwin" else Path(environment["XDG_CONFIG_HOME"]) / "nyx")
+            config = config_directory(environment)
             config.mkdir(parents=True, exist_ok=True)
             (config / "nyx.local").write_text(
                 '[scanner]\nmode = "taint"\nmin_severity = "Medium"\n\n'
@@ -156,7 +180,7 @@ def record_docs(binary, worktree, environment, docs, width, examples):
     subprocess.run([sys.executable, SCRIPTS / "frame-screenshots.py", "--natural", *paths], check=True)
 
 
-def record(binary, project, out, width, height, docs):
+def record(binary, project, out, width, height, docs, combo):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nyx-terminal-") as temp:
         scratch = Path(temp).resolve()
@@ -173,11 +197,19 @@ def record(binary, project, out, width, height, docs):
         environment.update(HOME=str(capture_home), XDG_CONFIG_HOME=str(capture_home / ".config"),
                            XDG_DATA_HOME=str(capture_home / ".local/share"), XDG_CACHE_HOME=str(capture_home / ".cache"),
                            XDG_STATE_HOME=str(capture_home / ".local/state"), CLICOLOR_FORCE="1", TERM="xterm-256color")
-        output, _ = capture(binary, COMMAND[1:], worktree, environment)
-        record_frames(output, out, width, height)
-        if docs:
-            render([PROMPT + shlex.join(COMMAND), "", *output], out / "terminal-poster.png", width)
-            record_docs(binary, worktree, environment, docs, width, scratch / "examples")
+        if combo:
+            # The demo runs the plain scan command with static analysis configured.
+            config = config_directory(environment)
+            config.mkdir(parents=True, exist_ok=True)
+            (config / "nyx.local").write_text("[scanner]\nverify = false\n")
+            output, _ = capture(binary, ["scan"], worktree, environment)
+            record_frames(combo_frames(output), out, width, height, "combo-terminal")
+        if docs or not combo:
+            output, _ = capture(binary, COMMAND[1:], worktree, environment)
+            record_frames(scan_frames(output), out, width, height, "terminal")
+            if docs:
+                render([PROMPT + shlex.join(COMMAND), "", *output], out / "terminal-poster.png", width)
+                record_docs(binary, worktree, environment, docs, width, scratch / "examples")
 
 
 if __name__ == "__main__":
@@ -186,7 +218,8 @@ if __name__ == "__main__":
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--docs-dir", type=Path, help="Export the CLI reference screenshots here")
+    parser.add_argument("--combo", action="store_true", help="Record the scan-to-browser terminal sequence")
     parser.add_argument("--width", type=int, default=1600)
     parser.add_argument("--height", type=int, default=992)
     args = parser.parse_args()
-    record(args.binary.resolve(), args.project.resolve(), args.out, args.width, args.height, args.docs_dir)
+    record(args.binary.resolve(), args.project.resolve(), args.out, args.width, args.height, args.docs_dir, args.combo)
