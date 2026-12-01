@@ -39,7 +39,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.14.0",
-    "jsdom": "^29.1.1",
+    "jsdom": "^31.0.1",
     "license-checker-rseidelsohn": "4.4.2",
     "prettier": "^3.10.1",
     "typescript": "~6.0.3",
