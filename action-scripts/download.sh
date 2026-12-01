@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="elicpeter/nyx"
+REPO="nyx-sec/nyx"
 VERSION="${NYX_VERSION:-latest}"
 INSTALL_DIR="${RUNNER_TOOL_CACHE:-/tmp}/nyx"
 
@@ -27,7 +27,7 @@ esac
 
 # ── Resolve "latest" to an actual release tag ────────────────────────────────
 if [[ "$VERSION" == "latest" ]]; then
-  echo "::warning::version: latest follows a mutable tag. Pin to a specific release (e.g. v0.7.0) for supply-chain safety."
+  echo "::warning::version: latest follows a mutable tag. Pin to a release tag for repeatable builds."
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
   CURL_ARGS=(-fsSL)
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
