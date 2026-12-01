@@ -174,6 +174,8 @@ pub struct TerminatorView {
 /// Rule list item for GET /api/rules (built-in + custom, with metadata).
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleListItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,

@@ -268,6 +268,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rules_show_when_the_ownership_taint_class_requires_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().to_path_buf(), 9700);
+        let app = build_router(state.clone());
+        for enabled in [false, true] {
+            state.config.write().scanner.enable_auth_as_taint = enabled;
+            let (_, rules) = get_json(&app, "/api/rules").await;
+            let rule = rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["is_class"] == true && r["cap"] == "unauthorized_id")
+                .unwrap();
+            assert_eq!(rule["enabled"], enabled);
+            assert_eq!(
+                rule["required_setting"].as_str(),
+                (!enabled).then_some("scanner.enable_auth_as_taint")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn copying_a_shared_matcher_uses_the_selected_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().to_path_buf(), 9700);
+        let token = session_token(&state).await;
+        let app = build_router(state);
+        let id = crate::labels::rule_id("javascript", "gated_sink", &["fetch"]);
+        let path = "/api/rules/clone";
+        let request = serde_json::json!({"rule_id": id, "cap": "data_exfil"});
+        assert_eq!(
+            post_json(&app, &token, path, request).await,
+            StatusCode::CREATED
+        );
+        let (_, rules) = get_json(&app, "/api/rules").await;
+        let custom: Vec<_> = rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["is_custom"] == true)
+            .collect();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0]["cap"], "data_exfil");
+        assert_eq!(custom[0]["matchers"], serde_json::json!(["fetch"]));
+        assert_eq!(
+            post_json(
+                &app,
+                &token,
+                path,
+                serde_json::json!({"rule_id": id, "cap": "missing"})
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_json(&app, &token, path, serde_json::json!({"rule_id": id})).await,
+            StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
     async fn explorer_symbols_use_the_index_for_the_resolved_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = project_root(dir.path(), "first/app");

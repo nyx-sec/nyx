@@ -767,7 +767,7 @@ async function main() {
     await saveNote('');
     assert.equal(await status.locator('.status-current-note').count(), 0);
     await app.locator('aside a[href="/rules"]').click();
-    await app.locator('.rule-title-text').first().click();
+    await app.locator('.catalog-row').first().click();
     const backToRules = await backLink(app, 'Rules', '/rules');
     await backToRules.press('Enter');
     await app

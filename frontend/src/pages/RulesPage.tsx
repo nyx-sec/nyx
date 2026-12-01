@@ -1,340 +1,368 @@
-import { useState, useMemo, useCallback, useEffect } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import { useRules } from '../api/queries/rules';
 import { useToggleRule, useCloneRule } from '../api/mutations/rules';
+import type { RuleListItem } from '../api/types';
+import { CloseIcon } from '../components/icons/Icons';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
-import type { RuleListItem } from '../api/types';
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
+import './RulesPage.css';
 
-function useDebounce(value: string, delay: number): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const timer = setTimeout(() => setDebounced(value), delay);
-    return () => clearTimeout(timer);
-  }, [value, delay]);
-  return debounced;
+const groups = new Map([
+  ['class', 'Finding classes'],
+  ['source', 'Sources'],
+  ['sanitizer', 'Sanitizers'],
+  ['sink', 'Sinks'],
+  ['gated_sink', 'Gated sinks'],
+]);
+
+const languageNames: Record<string, string> = {
+  all: 'All languages',
+  cpp: 'C++',
+  javascript: 'JavaScript',
+  typescript: 'TypeScript',
+  php: 'PHP',
+};
+
+function languageName(language: string) {
+  return (
+    languageNames[language] ??
+    language.charAt(0).toUpperCase() + language.slice(1)
+  );
 }
 
-// ── Rule Detail Panel ────────────────────────────────────────────────────────
+function ruleName(rule: RuleListItem) {
+  // Matcher titles from the registry repeat the kind already shown by the group.
+  const matcher = rule.matchers[0];
+  return matcher && rule.title.startsWith(matcher + ' (')
+    ? matcher
+    : rule.title;
+}
 
-function RuleDetail({
-  rule,
-  onToggle,
-  onClone,
-}: {
-  rule: RuleListItem;
-  onToggle: () => void;
-  onClone: () => void;
-}) {
+function catalogById(rules: RuleListItem[]) {
+  const catalog = new Map<string, RuleListItem[]>();
+  for (const rule of rules) {
+    const variants = catalog.get(rule.id);
+    if (variants) variants.push(rule);
+    else catalog.set(rule.id, [rule]);
+  }
+  return catalog;
+}
+
+function RuleDetail({ variants }: { variants: RuleListItem[] }) {
+  const [index, setIndex] = useState(0);
+  const rule = variants[index] ?? variants[0];
+  const toggle = useToggleRule();
+  const clone = useCloneRule();
+  const busy = toggle.isPending || clone.isPending;
+  const error = toggle.error ?? clone.error;
+  const repeatedCaps =
+    new Set(variants.map((variant) => variant.cap)).size < variants.length;
+
   return (
-    <div className="rule-detail-card">
-      <h3>{rule.title}</h3>
-      <div className="rule-detail-grid">
-        <div className="rule-detail-label">ID</div>
-        <div>
-          <code style={{ fontSize: 'var(--text-xs)', wordBreak: 'break-all' }}>
-            {rule.id}
-          </code>
-        </div>
-        <div className="rule-detail-label">Language</div>
-        <div>{rule.language}</div>
-        <div className="rule-detail-label">Kind</div>
-        <div>
-          <span className={`badge badge-${rule.kind}`}>{rule.kind}</span>
-        </div>
-        <div className="rule-detail-label">Capability</div>
-        <div>{rule.cap}</div>
-        <div className="rule-detail-label">Case Sensitive</div>
-        <div>{rule.case_sensitive ? 'Yes' : 'No'}</div>
-        <div className="rule-detail-label">Status</div>
-        <div>
-          {rule.enabled ? (
-            <span style={{ color: 'var(--success)' }}>Enabled</span>
+    <>
+      <dl className="catalog-metadata">
+        <dt>ID</dt>
+        <dd>
+          <code>{rule.id}</code>
+        </dd>
+        <dt>Kind</dt>
+        <dd>
+          {rule.is_class
+            ? 'Finding class'
+            : rule.is_gated
+              ? 'Gated sink'
+              : rule.kind}
+        </dd>
+        <dt>Language</dt>
+        <dd>{languageName(rule.language)}</dd>
+        <dt>Capability</dt>
+        <dd>
+          {variants.length > 1 ? (
+            <select
+              aria-label="Capability"
+              value={index}
+              onChange={(event) => {
+                setIndex(Number(event.target.value));
+                clone.reset();
+              }}
+            >
+              {variants.map((variant, i) => (
+                <option key={i} value={i}>
+                  {variant.cap}
+                  {repeatedCaps &&
+                    (variant.case_sensitive
+                      ? ' (case sensitive)'
+                      : ' (case insensitive)')}
+                </option>
+              ))}
+            </select>
           ) : (
-            <span style={{ color: 'var(--text-tertiary)' }}>Disabled</span>
+            rule.cap
           )}
-        </div>
-        <div className="rule-detail-label">Findings</div>
-        <div>
-          {rule.finding_count}
-          {rule.suppression_rate > 0
-            ? ` (${(rule.suppression_rate * 100).toFixed(0)}% suppressed)`
-            : ''}
-        </div>
-      </div>
-      {rule.is_custom && (
-        <div style={{ marginTop: 'var(--space-3)' }}>
-          <span className="badge-custom">Custom Rule</span>
-        </div>
+        </dd>
+        {rule.matchers.length > 0 && (
+          <>
+            <dt>Case sensitive</dt>
+            <dd>{rule.case_sensitive ? 'Yes' : 'No'}</dd>
+          </>
+        )}
+      </dl>
+      {rule.matchers.length > 0 && (
+        <section className="catalog-matchers">
+          <h3>Matchers</h3>
+          <ul>
+            {rule.matchers.map((matcher, i) => (
+              <li key={i}>
+                <code>{matcher}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
-      {rule.is_gated && (
-        <div style={{ marginTop: 'var(--space-3)' }}>
-          <span className="badge-builtin">Gated Sink</span>
-        </div>
-      )}
-      <div style={{ marginTop: 'var(--space-4)' }}>
-        <div
-          className="rule-detail-label"
-          style={{ marginBottom: 'var(--space-2)' }}
-        >
-          Matchers
-        </div>
-        <div>
-          {rule.matchers.map((m) => (
-            <code key={m} className="matcher-tag">
-              {m}
-            </code>
-          ))}
-        </div>
-      </div>
-      <div
-        style={{
-          marginTop: 'var(--space-5)',
-          display: 'flex',
-          gap: 'var(--space-2)',
-        }}
-      >
-        <button className="btn btn-sm" onClick={onToggle}>
-          {rule.enabled ? 'Disable' : 'Enable'}
-        </button>
-        {!rule.is_custom && (
-          <button className="btn btn-primary btn-sm" onClick={onClone}>
-            Clone to Custom
+      <div className="catalog-actions">
+        {rule.required_setting ? (
+          <p>
+            Requires <code>{rule.required_setting}</code>.
+          </p>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => toggle.mutate(rule.id)}
+          >
+            {rule.enabled ? 'Disable rule' : 'Enable rule'}
+          </button>
+        )}
+        {!rule.is_custom && !rule.is_class && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => clone.mutate({ rule_id: rule.id, cap: rule.cap })}
+          >
+            Copy to custom rules
           </button>
         )}
       </div>
-    </div>
+      {clone.isSuccess && <p role="status">Saved to custom rules.</p>}
+      {error && <p role="alert">{error.message}</p>}
+    </>
   );
 }
-
-// ── Rules Table ──────────────────────────────────────────────────────────────
-
-function RulesTable({
-  rules,
-  selectedId,
-  onSelect,
-  onToggle,
-}: {
-  rules: RuleListItem[];
-  selectedId: string | null;
-  onSelect: (id: string) => void;
-  onToggle: (id: string) => void;
-}) {
-  if (rules.length === 0) {
-    return (
-      <div className="empty-state" style={{ padding: 20 }}>
-        <p>No rules match filters</p>
-      </div>
-    );
-  }
-
-  return (
-    <table className="rules-table">
-      <colgroup>
-        <col className="col-toggle" />
-        <col />
-        <col className="col-lang" />
-        <col className="col-kind" />
-        <col className="col-cap" />
-        <col className="col-finds" />
-      </colgroup>
-      <thead>
-        <tr>
-          <th></th>
-          <th>Title</th>
-          <th>Lang</th>
-          <th>Kind</th>
-          <th>Cap</th>
-          <th>Finds</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rules.map((r) => (
-          <tr
-            key={r.id}
-            className={`rule-row${r.id === selectedId ? ' selected' : ''}${!r.enabled ? ' rule-disabled' : ''}`}
-            onClick={() => onSelect(r.id)}
-          >
-            <td>
-              <button
-                className={`rule-toggle${r.enabled ? ' toggle-on' : ' toggle-off'}`}
-                title={r.enabled ? 'Disable' : 'Enable'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggle(r.id);
-                }}
-              >
-                {r.enabled ? 'On' : 'Off'}
-              </button>
-            </td>
-            <td className="col-title-cell">
-              <span className="rule-title-text">
-                {r.title}
-                {r.is_custom && (
-                  <>
-                    {' '}
-                    <span className="badge-custom">custom</span>
-                  </>
-                )}
-                {r.is_gated && (
-                  <>
-                    {' '}
-                    <span className="badge-builtin">gated</span>
-                  </>
-                )}
-              </span>
-            </td>
-            <td>{r.language}</td>
-            <td>
-              <span className={`badge badge-${r.kind}`}>{r.kind}</span>
-            </td>
-            <td>{r.cap}</td>
-            <td>{r.finding_count}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
-// ── Page ─────────────────────────────────────────────────────────────────────
 
 export function RulesPage() {
   usePageTitle('Rules');
-  const navigate = useNavigate();
-  const params = useParams<{ id?: string }>();
-  const { data: rules, isLoading, error } = useRules();
-  const toggleRule = useToggleRule();
-  const cloneRule = useCloneRule();
-
-  const selectedId = params.id ?? null;
-  const [langFilter, setLangFilter] = useState('');
-  const [kindFilter, setKindFilter] = useState('');
-  const [customOnly, setCustomOnly] = useState(false);
-  const [searchInput, setSearchInput] = useState('');
-  const search = useDebounce(searchInput, 200);
-
-  const langs = useMemo(() => {
-    if (!rules) return [];
-    return [...new Set(rules.map((r) => r.language))].sort();
-  }, [rules]);
-
-  const kinds = ['source', 'sanitizer', 'sink'];
-
-  const filtered = useMemo(() => {
-    if (!rules) return [];
-    return rules.filter((r) => {
-      if (langFilter && r.language !== langFilter) return false;
-      if (kindFilter && r.kind !== kindFilter) return false;
-      if (customOnly && !r.is_custom) return false;
+  const { id } = useParams<{ id: string }>();
+  const { search } = useLocation();
+  const [params, update] = useViewSearchParams();
+  const { data, isLoading, error } = useRules();
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const query = params.get('q') ?? '';
+  const language = params.get('language') ?? '';
+  const kind = params.get('kind') ?? '';
+  const custom = params.get('custom') === '1';
+  const catalog = useMemo(() => catalogById(data ?? []), [data]);
+  const selected = id ? catalog.get(id) : undefined;
+  const languages = useMemo(
+    () =>
+      [...new Set(data?.map((r) => r.language))]
+        .filter((l) => l !== 'all')
+        .sort(),
+    [data],
+  );
+  const displayedGroups = useMemo(() => {
+    const result = new Map<string, RuleListItem[]>();
+    const term = query.trim().toLowerCase();
+    for (const variants of catalog.values()) {
+      const rule = variants[0];
+      if (language && rule.language !== language) continue;
+      const group = rule.is_gated ? 'gated_sink' : rule.kind;
+      if (kind && group !== kind) continue;
+      if (custom && !rule.is_custom) continue;
       if (
-        search &&
-        !r.matchers.some((m) =>
-          m.toLowerCase().includes(search.toLowerCase()),
-        ) &&
-        !r.title.toLowerCase().includes(search.toLowerCase())
+        term &&
+        ![rule.id, rule.title, ...rule.matchers].some((value) =>
+          value.toLowerCase().includes(term),
+        )
       )
-        return false;
-      return true;
-    });
-  }, [rules, langFilter, kindFilter, customOnly, search]);
+        continue;
+      const rows = result.get(group);
+      if (rows) rows.push(rule);
+      else result.set(group, [rule]);
+    }
+    return result;
+  }, [catalog, query, language, kind, custom]);
 
-  const selectedRule = useMemo(
-    () => (selectedId && rules ? rules.find((r) => r.id === selectedId) : null),
-    [selectedId, rules],
-  );
+  const listRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const previousId = useRef<string | undefined>(undefined);
+  // The list remains mounted in the narrow detail view so Back retains its scroll position.
+  useLayoutEffect(() => {
+    if (isLoading) return;
+    if (id) {
+      titleRef.current?.focus({ preventScroll: true });
+    } else if (previousId.current) {
+      const link = document.getElementById('rule-link-' + previousId.current);
+      (link ?? searchRef.current)?.focus({ preventScroll: true });
+    }
+    previousId.current = id;
+  }, [id, isLoading]);
 
-  const handleSelect = useCallback(
-    (id: string) => {
-      navigate(id ? '/rules/' + encodeURIComponent(id) : '/rules', {
-        replace: true,
-      });
-    },
-    [navigate],
-  );
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [query, language, kind, custom]);
 
-  const handleToggle = useCallback(
-    (id: string) => {
-      toggleRule.mutate(id);
-    },
-    [toggleRule],
-  );
+  if (isLoading) return <LoadingState message="Loading rules…" />;
+  if (error) return <ErrorState error={error} />;
 
-  const handleClone = useCallback(() => {
-    if (!selectedId) return;
-    cloneRule.mutate({ rule_id: selectedId });
-  }, [selectedId, cloneRule]);
-
-  if (isLoading) return <LoadingState message="Loading rules..." />;
-  if (error) return <ErrorState message={error.message} />;
+  const chips = [
+    { field: 'language', label: language && languageName(language) },
+    { field: 'kind', label: kind && (groups.get(kind) ?? kind) },
+    { field: 'custom', label: custom && 'Custom only' },
+  ].filter((chip) => chip.label);
+  const listUrl = '/rules' + search;
 
   return (
     <div className="rules-page page-shell">
-      <div className="rules-layout">
-        <div className="rules-list-panel">
-          <div className="rules-filters">
-            <select
-              value={langFilter}
-              onChange={(e) => setLangFilter(e.target.value)}
-            >
-              <option value="">All Languages</option>
-              {langs.map((l) => (
-                <option key={l} value={l}>
-                  {l}
-                </option>
-              ))}
-            </select>
-            <select
-              value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
-            >
-              <option value="">All Kinds</option>
-              {kinds.map((k) => (
-                <option key={k} value={k}>
-                  {k}
-                </option>
-              ))}
-            </select>
-            <label className="rules-custom-toggle">
+      <div className={'catalog' + (id ? ' catalog-selected' : '')}>
+        <div className="catalog-list">
+          <div className="catalog-controls">
+            <div className="catalog-toolbar">
               <input
-                type="checkbox"
-                checked={customOnly}
-                onChange={(e) => setCustomOnly(e.target.checked)}
-              />{' '}
-              Custom only
-            </label>
-            <input
-              type="text"
-              placeholder="Search matchers..."
-              style={{ flex: 1, minWidth: 100 }}
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-            />
-          </div>
-          <div id="rules-table-wrap">
-            <RulesTable
-              rules={filtered}
-              selectedId={selectedId}
-              onSelect={handleSelect}
-              onToggle={handleToggle}
-            />
-          </div>
-        </div>
-
-        <div className="rules-detail-panel" id="rules-detail">
-          {selectedRule ? (
-            <RuleDetail
-              rule={selectedRule}
-              onToggle={() => handleToggle(selectedRule.id)}
-              onClone={handleClone}
-            />
-          ) : (
-            <div className="empty-state" style={{ padding: 40 }}>
-              <p>Select a rule to view details</p>
+                type="search"
+                ref={searchRef}
+                aria-label="Search rules"
+                placeholder="Search rules…"
+                value={query}
+                onChange={(e) => update({ q: e.target.value }, true)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-expanded={filtersOpen}
+                aria-controls="catalog-filters"
+                onClick={() => setFiltersOpen(!filtersOpen)}
+              >
+                Filters
+              </button>
+              {chips.map(({ field, label }) => (
+                <button
+                  type="button"
+                  className="catalog-chip"
+                  key={field}
+                  aria-label={'Remove ' + label + ' filter'}
+                  onClick={() => update({ [field]: null }, true)}
+                >
+                  {label}
+                  <CloseIcon size={10} />
+                </button>
+              ))}
             </div>
-          )}
+            <div id="catalog-filters" hidden={!filtersOpen}>
+              <select
+                aria-label="Language"
+                value={language}
+                onChange={(e) => update({ language: e.target.value }, true)}
+              >
+                <option value="">All languages</option>
+                {languages.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {languageName(lang)}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Kind"
+                value={kind}
+                onChange={(e) => update({ kind: e.target.value }, true)}
+              >
+                <option value="">All kinds</option>
+                {[...groups].map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={custom}
+                  onChange={(e) =>
+                    update({ custom: e.target.checked ? '1' : null }, true)
+                  }
+                />
+                Custom only
+              </label>
+            </div>
+          </div>
+          <div ref={listRef} className="catalog-scroll">
+            {[...groups].map(([key, label]) => {
+              const rows = displayedGroups.get(key);
+              if (!rows) return null;
+              return (
+                <section key={key} aria-labelledby={'catalog-group-' + key}>
+                  <h2 id={'catalog-group-' + key}>{label}</h2>
+                  <ul>
+                    {rows.map((rule) => (
+                      <li key={rule.id}>
+                        <Link
+                          className="catalog-row"
+                          id={'rule-link-' + rule.id}
+                          to={'/rules/' + encodeURIComponent(rule.id) + search}
+                          aria-current={id === rule.id ? 'page' : undefined}
+                        >
+                          <span className="catalog-name">{ruleName(rule)}</span>
+                          {!rule.enabled && (
+                            <span className="catalog-off">Off</span>
+                          )}
+                          {!custom && rule.is_custom && <small>Custom</small>}
+                          {!language && rule.language !== 'all' && (
+                            <span className="catalog-language">
+                              {languageName(rule.language)}
+                            </span>
+                          )}
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              );
+            })}
+            {!displayedGroups.size && (
+              <p className="catalog-empty" role="status">
+                {catalog.size ? 'No matching rules.' : 'No rules available.'}
+              </p>
+            )}
+          </div>
         </div>
+        {id && (
+          <section
+            className="catalog-detail"
+            aria-labelledby="catalog-title"
+            key={id}
+          >
+            <div className="catalog-detail-heading">
+              <h2 id="catalog-title" tabIndex={-1} ref={titleRef}>
+                {selected ? ruleName(selected[0]) : 'Rule not found'}
+              </h2>
+              <Link
+                className="catalog-close"
+                replace
+                to={listUrl}
+                title="Close rule details"
+                aria-label="Close rule details"
+              >
+                <CloseIcon />
+              </Link>
+            </div>
+            {selected && <RuleDetail variants={selected} />}
+          </section>
+        )}
       </div>
     </div>
   );

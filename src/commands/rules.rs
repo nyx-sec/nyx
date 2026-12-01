@@ -44,9 +44,7 @@ fn list(
 
     // Apply disabled-rules overlay so the CLI matches the dashboard view.
     for rule in &mut rules {
-        if config.analysis.disabled_rules.contains(&rule.id) {
-            rule.enabled = false;
-        }
+        rule.apply_enabled_config(config);
     }
 
     // Append custom rules from config.  Mirrors the projection in
@@ -65,6 +63,7 @@ fn list(
             let cap = cr.cap.to_cap();
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
+                required_setting: None,
                 id,
                 title,
                 language: canonical.to_string(),

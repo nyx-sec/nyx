@@ -104,10 +104,11 @@ export function HeaderBar({
   onOpenPalette,
   summaryRef,
 }: HeaderBarProps) {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const { data: targets } = useTargets();
   const origin = useFindingOrigin();
   const crumbs = buildBreadcrumbs(pathname, origin, targets);
+  const ruleDetail = !!matchPath('/rules/:id', pathname);
   const hasPageTitle = /^\/(triage|surface)\/?$/i.test(pathname);
 
   return (
@@ -118,7 +119,11 @@ export function HeaderBar({
         ) : (
           <nav
             className={
-              crumbs[0].back ? 'breadcrumbs finding-breadcrumbs' : 'breadcrumbs'
+              crumbs[0].back
+                ? 'breadcrumbs finding-breadcrumbs'
+                : ruleDetail
+                  ? 'breadcrumbs rule-breadcrumbs'
+                  : 'breadcrumbs'
             }
             aria-label="Breadcrumb"
           >
@@ -140,7 +145,10 @@ export function HeaderBar({
                       {crumb.label}
                     </span>
                   ) : crumb.back || crumb.path === '/rules' ? (
-                    <PageBackLink to={crumb.path} label={crumb.label} />
+                    <PageBackLink
+                      to={ruleDetail ? crumb.path + search : crumb.path}
+                      label={crumb.label}
+                    />
                   ) : (
                     <Link to={crumb.path} className="breadcrumb-link">
                       {crumb.label}

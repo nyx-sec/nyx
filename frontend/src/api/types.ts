@@ -455,6 +455,7 @@ export interface BaselineInfo {
 
 // Rules types
 export interface RuleListItem {
+  required_setting?: string;
   id: string;
   title: string;
   language: string;

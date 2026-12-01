@@ -3580,6 +3580,8 @@ pub fn rule_id(lang: &str, kind: &str, matchers: &[&str]) -> String {
 /// Metadata-enriched view of a label rule (built-in or custom).
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,
@@ -3607,6 +3609,16 @@ pub struct RuleInfo {
     pub enabled: bool,
 }
 
+impl RuleInfo {
+    pub fn apply_enabled_config(&mut self, config: &crate::utils::config::Config) {
+        if self.is_class && self.cap_bits == Cap::UNAUTHORIZED_ID.bits() {
+            self.enabled = config.scanner.enable_auth_as_taint;
+            self.required_setting = (!self.enabled).then_some("scanner.enable_auth_as_taint");
+        }
+        self.enabled &= !config.analysis.disabled_rules.contains(&self.id);
+    }
+}
+
 /// Enumerate all built-in rules across all languages.
 pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
     let mut out = Vec::new();
@@ -3616,6 +3628,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
     // sink/source/sanitizer entries.
     for meta in CAP_RULE_REGISTRY {
         out.push(RuleInfo {
+            required_setting: None,
             id: meta.rule_id.to_string(),
             title: meta.title.to_string(),
             language: "all".to_string(),
@@ -3645,6 +3658,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
                 let first = rule.matchers.first().copied().unwrap_or("?");
                 let title = format!("{} ({})", first, kind_str);
                 out.push(RuleInfo {
+                    required_setting: None,
                     id,
                     title,
                     language: lang.to_string(),
@@ -3673,6 +3687,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
                 let id = rule_id(lang, &format!("gated_{}", kind_str), matchers_strs);
                 let title = format!("{} (gated {})", gate.callee_matcher, kind_str);
                 out.push(RuleInfo {
+                    required_setting: None,
                     id,
                     title,
                     language: lang.to_string(),

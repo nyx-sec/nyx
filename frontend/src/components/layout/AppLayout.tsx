@@ -157,8 +157,7 @@ export function AppLayout() {
                 element={<ScanComparePage />}
               />
               <Route path="/scans/:id" element={<ScanDetailPage />} />
-              <Route path="/rules" element={<RulesPage />} />
-              <Route path="/rules/:id" element={<RulesPage />} />
+              <Route path="/rules/:id?" element={<RulesPage />} />
               <Route path="/triage" element={<TriagePage />} />
               <Route path="/config" element={<ConfigPage />} />
               <Route path="/explorer" element={<ExplorerPage />} />
