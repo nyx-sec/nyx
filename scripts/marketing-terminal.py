@@ -87,11 +87,10 @@ def type_command(history, command):
 
 def combo_frames(output):
     yield from type_command([], "nyx scan")
-    transcript = [PROMPT + "nyx scan", "", *output]
-    if len(transcript) > 8:
-        yield transcript[:8], 750
-    for stop in range(20, len(transcript), 3):
-        yield transcript[:stop], 4000 if stop == 20 else 150
+    heading = [PROMPT + "nyx scan", ""]
+    for stop in range(3, len(output), 3):
+        yield [*heading, *output[:stop]], 150
+    transcript = [*heading, *output]
     yield transcript, 5500
     yield from type_command([*transcript, ""], "nyx serve")
 
