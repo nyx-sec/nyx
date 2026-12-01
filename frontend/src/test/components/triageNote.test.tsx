@@ -74,7 +74,7 @@ it('keeps note drafts separate from status changes and from other findings', asy
   edit();
   fireEvent.change(input(), { target: { value: 'Unsaved draft' } });
   fireEvent.click(screen.getByText('open', { selector: '.status-value' }));
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Investigating' }));
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Investigating' }));
   await waitFor(() =>
     expect(apiPost).toHaveBeenCalledWith('/triage', {
       target_id: 'project',

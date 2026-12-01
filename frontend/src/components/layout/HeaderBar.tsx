@@ -13,6 +13,7 @@ const SECTION_TITLES: Record<string, string> = {
   triage: 'Triage',
   config: 'Config',
   explorer: 'Explorer',
+  surface: 'Surface',
   debug: 'Debug',
 };
 
@@ -76,6 +77,7 @@ function buildBreadcrumbs(pathname: string, targets?: TargetView[]): Crumb[] {
 }
 
 interface HeaderBarProps {
+  summaryRef?: (element: HTMLDivElement | null) => void;
   onStartScan?: () => void;
   onOpenPalette?: () => void;
 }
@@ -85,44 +87,54 @@ const PALETTE_HINT =
     ? '⌘K'
     : 'Ctrl K';
 
-export function HeaderBar({ onStartScan, onOpenPalette }: HeaderBarProps) {
+export function HeaderBar({
+  onStartScan,
+  onOpenPalette,
+  summaryRef,
+}: HeaderBarProps) {
   const { pathname } = useLocation();
   const { data: targets } = useTargets();
   const crumbs = buildBreadcrumbs(pathname, targets);
+  const hasPageTitle = /^\/(triage|surface)\/?$/i.test(pathname);
 
   return (
     <header className="header-bar">
       <div className="header-left">
-        <nav className="breadcrumbs" aria-label="Breadcrumb">
-          {crumbs.map((crumb, i) => {
-            const isLast = i === crumbs.length - 1;
-            return (
-              <span key={i}>
-                {i > 0 && (
-                  <span className="breadcrumb-sep" aria-hidden="true">
-                    /
-                  </span>
-                )}
-                {isLast || !crumb.path ? (
-                  <span
-                    className="breadcrumb-current"
-                    title={crumb.title}
-                    aria-current={isLast ? 'page' : undefined}
-                  >
-                    {crumb.label}
-                  </span>
-                ) : crumb.path === '/findings' || crumb.path === '/rules' ? (
-                  <PageBackLink to={crumb.path} label={crumb.label} />
-                ) : (
-                  <Link to={crumb.path} className="breadcrumb-link">
-                    {crumb.label}
-                  </Link>
-                )}
-              </span>
-            );
-          })}
-        </nav>
+        {hasPageTitle ? (
+          <h1 className="header-page-title">{crumbs[0].label}</h1>
+        ) : (
+          <nav className="breadcrumbs" aria-label="Breadcrumb">
+            {crumbs.map((crumb, i) => {
+              const isLast = i === crumbs.length - 1;
+              return (
+                <span key={i}>
+                  {i > 0 && (
+                    <span className="breadcrumb-sep" aria-hidden="true">
+                      /
+                    </span>
+                  )}
+                  {isLast || !crumb.path ? (
+                    <span
+                      className="breadcrumb-current"
+                      title={crumb.title}
+                      aria-current={isLast ? 'page' : undefined}
+                    >
+                      {crumb.label}
+                    </span>
+                  ) : crumb.path === '/findings' || crumb.path === '/rules' ? (
+                    <PageBackLink to={crumb.path} label={crumb.label} />
+                  ) : (
+                    <Link to={crumb.path} className="breadcrumb-link">
+                      {crumb.label}
+                    </Link>
+                  )}
+                </span>
+              );
+            })}
+          </nav>
+        )}
       </div>
+      <div className="header-summary" ref={summaryRef} />
       <div className="header-right">
         {onOpenPalette && (
           <button

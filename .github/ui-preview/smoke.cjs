@@ -11,6 +11,129 @@ async function backLink(app, label, href) {
   return link;
 }
 
+async function checkSummaryLayout(app, page, title, items) {
+  const header = app.getByRole('banner');
+  const heading = header.getByRole('heading', { name: title, level: 1 });
+  await heading.waitFor();
+  assert.equal(await app.locator('main h1').count(), 0);
+  assert.equal(await header.getByRole('button').count(), 2);
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    const fits = await header.evaluate((el, items) => {
+      const bounds = el.getBoundingClientRect();
+      const boxes = [...el.querySelectorAll('h1, button, ' + items)].map(
+        (item) => item.getBoundingClientRect(),
+      );
+      return boxes.every(
+        (box, i) =>
+          box.width > 0 &&
+          box.height > 0 &&
+          box.left >= Math.max(bounds.left, 0) - 1 &&
+          box.right <= Math.min(bounds.right, window.innerWidth) + 1 &&
+          box.top >= bounds.top - 1 &&
+          box.bottom <= bounds.bottom + 1 &&
+          boxes
+            .slice(i + 1)
+            .every(
+              (other) =>
+                box.right <= other.left + 1 ||
+                other.right <= box.left + 1 ||
+                box.bottom <= other.top + 1 ||
+                other.bottom <= box.top + 1,
+            ),
+      );
+    }, items);
+    assert.ok(
+      fits,
+      title + ' header text and actions should fit at ' + width + 'px',
+    );
+  }
+}
+
+async function checkTriageAndSurface(app, page, data) {
+  const header = app.getByRole('banner');
+  const high = header.getByRole('group', { name: 'Finding severities' });
+  const legend = header.getByRole('list', { name: 'Map legend' });
+  const rows = app.locator('.finding-row');
+  async function checkHigh(count) {
+    await high.waitFor();
+    assert.equal((await high.textContent()).trim(), count + ' High');
+    assert.deepEqual(
+      await rows.locator('.finding-row-sev').allTextContents(),
+      Array(count).fill('High'),
+    );
+  }
+  await app.locator('aside a[href="/triage"]').click();
+  await checkHigh(4);
+  assert.equal(
+    await rows.getByText('investigating', { exact: true }).count(),
+    1,
+  );
+  await checkSummaryLayout(app, page, 'Triage', '.triage-sev-stat');
+  const state = app.getByRole('button', { name: /^State:/ });
+  await state.click();
+  await app.getByRole('menuitemradio', { name: /^Open\b/ }).click();
+  await checkHigh(3);
+  await state.click();
+  await app.getByRole('menuitemradio', { name: /^Needs attention\b/ }).click();
+  await checkHigh(4);
+  await app
+    .getByRole('searchbox', { name: 'Search findings' })
+    .fill('storage.ts');
+  await checkHigh(3);
+  const reviewed = data['/findings'].findings.find(
+    (f) => f.triage_state === 'investigating',
+  );
+  assert.ok(
+    reviewed,
+    'The sample should include a finding under investigation',
+  );
+  await app.getByTitle(reviewed.rule_id, { exact: true }).click();
+  await checkHigh(1);
+  const finding = rows.getByRole('link', {
+    name: reviewed.rule_id,
+    exact: true,
+  });
+  assert.equal(
+    await finding.getAttribute('href'),
+    `/targets/${reviewed.target_id}/scans/${reviewed.scan_id}/findings/${reviewed.index}`,
+  );
+  await finding.click();
+  assert.equal(
+    await app.locator('.status-control').getAttribute('data-fingerprint'),
+    reviewed.fingerprint,
+  );
+  assert.equal(await high.count(), 0);
+
+  await app.locator('aside a[href="/triage"]').click();
+  await checkHigh(4);
+  for (const tab of [/^Suppression rules/, /^Audit log/]) {
+    await app.getByRole('button', { name: tab }).click();
+    assert.equal(await high.count(), 0);
+    await app
+      .locator('.triage-tabs')
+      .getByRole('button', { name: /^Findings/ })
+      .click();
+    await checkHigh(4);
+  }
+  await app.locator('aside a[href="/surface"]').click();
+  await legend.waitFor();
+  assert.equal(await high.count(), 0);
+  const mapCounts = ['1 edge', '1 external service', '3 entry points'];
+  const counts = legend.getByRole('listitem');
+  assert.deepEqual((await counts.allTextContents()).sort(), mapCounts);
+  await checkSummaryLayout(app, page, 'Surface', '.surface-legend li');
+  await app
+    .getByRole('combobox', { name: 'Node kind' })
+    .selectOption('external_service');
+  assert.equal(await app.locator('.surface-node-card').count(), 1);
+  assert.deepEqual((await counts.allTextContents()).sort(), mapCounts);
+  await app.locator('aside a[href="/"]').click();
+  await app.locator('.overview-health').waitFor();
+  assert.equal(await legend.count(), 0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 async function checkScanNavigation(app, page, data) {
   const [current, previous] = data['/scans'];
   await app.locator('aside a[href="/scans"]').click();
@@ -327,6 +450,7 @@ async function main() {
       row && row.triage_state === 'open',
       'Overview links to an open finding in the current scan',
     );
+    await checkTriageAndSurface(app, page, data);
     await rowLink.click();
     assert.equal(
       await app.locator('.status-control').getAttribute('data-fingerprint'),
@@ -420,8 +544,8 @@ async function main() {
     await app.locator('aside a[href="/triage"]').click();
     assert.equal(
       await app
-        .locator('main')
-        .getByRole('heading', { level: 1 })
+        .getByRole('banner')
+        .getByRole('heading', { name: 'Triage', level: 1 })
         .evaluate(fontFamily),
       uiFont,
       'The triage heading should use the UI typeface',

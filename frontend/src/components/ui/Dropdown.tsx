@@ -91,7 +91,8 @@ export function DropdownItem({
   return (
     <button
       type="button"
-      role="menuitem"
+      role={checked === undefined ? 'menuitem' : 'menuitemradio'}
+      aria-checked={checked}
       className={`dropdown-item dropdown-item--${tone}`}
       onClick={onClick}
     >

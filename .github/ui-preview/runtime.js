@@ -114,7 +114,7 @@
         audit.unshift({
           id: -audit.length - 1,
           fingerprint: fp,
-          action: 'state_change',
+          action: selected.length > 1 ? 'bulk_set_state' : 'set_state',
           previous_state: previous.triage_state,
           new_state: body.state,
           note,
@@ -148,9 +148,18 @@
       });
     }
     if (path === '/triage/audit') {
-      const original = routes[path],
-        entries = [...audit, ...original.entries];
-      return Response.json({ ...original, entries, total: entries.length });
+      const fingerprint = q.get('fingerprint');
+      const entries = [...audit, ...routes[path].entries].filter(
+        (entry) => !fingerprint || entry.fingerprint === fingerprint,
+      );
+      const page = Math.max(1, Number(q.get('page') || 1));
+      const perPage = Math.min(500, Math.max(1, Number(q.get('per_page') || 50)));
+      return Response.json({
+        entries: entries.slice((page - 1) * perPage, page * perPage),
+        total: entries.length,
+        page,
+        per_page: perPage,
+      });
     }
     for (const name of ['path', 'file']) {
       const value = q.get(name);

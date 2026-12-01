@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useSurfaceMap } from '../api/queries/surface';
+import { PageHeaderSummary } from '../components/layout/PageHeaderSummary';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -239,26 +240,19 @@ export function SurfacePage() {
   if (error) return <ErrorState message={error.message} />;
   if (!data || data.nodes.length === 0) {
     return (
-      <>
-        <header className="surface-header">
-          <h1>Surface map</h1>
-        </header>
-        <EmptyState message="No surface nodes found.">
-          <p>
-            Run an indexed scan or use <code>nyx surface</code> to build the
-            map.
-          </p>
-        </EmptyState>
-      </>
+      <EmptyState message="No surface nodes found.">
+        <p>
+          Run an indexed scan or use <code>nyx surface</code> to build the map.
+        </p>
+      </EmptyState>
     );
   }
 
   return (
     <div className="page-content">
-      <header className="surface-header">
-        <h1>Surface map</h1>
+      <PageHeaderSummary>
         <SurfaceLegend map={data} />
-      </header>
+      </PageHeaderSummary>
       <div className="surface-filter-row">
         <input
           type="search"
