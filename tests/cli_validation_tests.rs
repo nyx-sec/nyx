@@ -17,7 +17,7 @@ use assert_cmd::Command;
 use nyx_scanner::commands::scan::Diag;
 use predicates::prelude::*;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Build a scan command with a fresh config dir and a writable tempdir as
 /// the scan target.  The caller layers extra args on top.
@@ -196,6 +196,62 @@ fn scan_json_stdout_is_machine_clean_when_tracing_warns() {
         value.get("findings").is_some(),
         "JSON scan payload missing findings"
     );
+}
+
+#[test]
+fn scan_console_shows_relative_paths_and_finding_details_with_color() {
+    let home = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let file_name = Path::new("lib.rs");
+    let relative_file = Path::new("src").join(file_name);
+    let file = target.path().join(&relative_file);
+    std::fs::create_dir(target.path().join("src")).unwrap();
+    std::fs::write(
+        &file,
+        "pub fn read_label(value: Option<&str>) -> &str { value.unwrap() }\n",
+    )
+    .unwrap();
+
+    for (scan_target, index, heading) in [
+        (target.path(), "auto", relative_file.as_path()),
+        (target.path(), "off", relative_file.as_path()),
+        (file.as_path(), "off", file_name),
+    ] {
+        let (mut cmd, _) = scan_cmd(home.path(), scan_target);
+        cmd.env_remove("NO_COLOR").env("CLICOLOR_FORCE", "1").args([
+            "--format",
+            "console",
+            "--index",
+            index,
+            "--no-verify",
+            "--include-quality",
+        ]);
+
+        let result = cmd.assert().success();
+        let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        let expected_heading = format!("\x1b[36m\x1b[1m{}\x1b[0m", heading.display());
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some(expected_heading.as_str()), "{stdout:?}");
+        assert!(!stdout.contains("\x1b[2m"), "{stdout:?}");
+        assert!(!stdout.contains("\x1b[4m"), "{stdout:?}");
+
+        let title = lines.next().unwrap();
+        assert!(
+            title.contains("\x1b[38;5;75m\x1b[1mLOW\x1b[0m"),
+            "{stdout:?}"
+        );
+        assert_eq!(
+            console::strip_ansi_codes(title),
+            "  ● [LOW] .unwrap() panics on None/Err"
+        );
+        assert_eq!(
+            lines.next(),
+            Some(
+                "      \x1b[38;5;243m1:56  rs.quality.unwrap  ·  Score 14  ·  Confidence High\x1b[0m"
+            ),
+            "{stdout:?}"
+        );
+    }
 }
 
 #[test]

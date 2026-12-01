@@ -972,7 +972,13 @@ pub fn handle(
             tracing::debug!("Printing to console");
             print!(
                 "{}",
-                crate::fmt::render_console(&diags_for_output, &project_name, Some(&stats), &chains,)
+                crate::fmt::render_console_with_root(
+                    &diags_for_output,
+                    &project_name,
+                    Some(&stats),
+                    &chains,
+                    Some(&scan_path),
+                )
             );
             if let Some(ref diff) = verdict_diff {
                 println!("\nBaseline comparison:");
