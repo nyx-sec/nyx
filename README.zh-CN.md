@@ -24,7 +24,7 @@
 
 ## 快速开始
 
-可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以通过 Cargo 安装已发布的版本。本指南对应 0.9.0 源码，编译需要 Rust 1.89 或更高版本。[从源码构建](docs/installation.md#build-from-source)
+可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner

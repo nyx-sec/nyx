@@ -25,7 +25,7 @@ You can also teach Nyx about project-specific functions. For example, a custom r
 
 ## Quick start
 
-Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo to install the published crate. This guide follows the 0.9.0 source tree, which requires Rust 1.89 or later. [Build from source](docs/installation.md#build-from-source)
+Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo to install the published crate. [Build from source](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
