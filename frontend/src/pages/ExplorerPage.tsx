@@ -340,19 +340,11 @@ export function ExplorerPage() {
       ? highlightsForFile(fullFinding, selectedFile)
       : undefined;
 
-  const analysisContent = renderAnalysisContent({
-    currentView,
-    currentViewLabel: currentViewConfig.label,
-    selectedFile,
-    selectedFunction,
-    functions,
-    functionsLoading,
-    onBrowseFiles: () => handleViewSelect('code'),
-  });
+  const showInspector = isCodeView && Boolean(selectedFile || fullFinding);
 
   return (
     <div
-      className={`explorer-page ${isCodeView ? 'explorer-page-code' : 'explorer-page-analysis'}`}
+      className={`explorer-page${isCodeView ? ' explorer-page-code' : ''}${showInspector ? ' explorer-page-with-inspector' : ''}`}
     >
       <div className="explorer-left">
         <div className="explorer-left-header">
@@ -389,17 +381,12 @@ export function ExplorerPage() {
             </>
           )}
 
-          {explorerMode === 'symbols' && (
+          {explorerMode === 'symbols' && selectedFile && (
             <div className="explorer-symbol-list">
-              {!selectedFile && (
-                <div className="explorer-hint">
-                  Select a file to view symbols
-                </div>
-              )}
-              {selectedFile && symbolEntries && symbolEntries.length === 0 && (
+              {symbolEntries && symbolEntries.length === 0 && (
                 <div className="explorer-hint">No indexed symbols</div>
               )}
-              {selectedFile && closureSymbolCount > 0 && (
+              {closureSymbolCount > 0 && (
                 <label className="explorer-symbol-toggle">
                   <input
                     type="checkbox"
@@ -412,19 +399,18 @@ export function ExplorerPage() {
                   </span>
                 </label>
               )}
-              {selectedFile &&
-                visibleSymbolEntries?.map((sym, index) => (
-                  <IndexedSymbolButton
-                    key={sym.summary_id ?? index}
-                    symbol={sym}
-                    selected={
-                      isCodeView &&
-                      !!selectedSymbol &&
-                      selectedSymbol.summary_id === sym.summary_id
-                    }
-                    onSelect={handleSymbolSelect}
-                  />
-                ))}
+              {visibleSymbolEntries?.map((sym, index) => (
+                <IndexedSymbolButton
+                  key={sym.summary_id ?? index}
+                  symbol={sym}
+                  selected={
+                    isCodeView &&
+                    !!selectedSymbol &&
+                    selectedSymbol.summary_id === sym.summary_id
+                  }
+                  onSelect={handleSymbolSelect}
+                />
+              ))}
             </div>
           )}
 
@@ -460,22 +446,22 @@ export function ExplorerPage() {
 
       <div className="explorer-main-shell">
         <div className="explorer-file-header">
-          <div className="explorer-file-header-top">
-            <div className="explorer-file-header-copy">
-              <span className="explorer-file-label">File</span>
-              <span className="explorer-file-path">
-                {selectedFile || 'Select a file in Explorer'}
-              </span>
+          {selectedFile && (
+            <div className="explorer-file-header-top">
+              <div className="explorer-file-header-copy">
+                <span className="explorer-file-label">File</span>
+                <span className="explorer-file-path">{selectedFile}</span>
+              </div>
+              {currentViewConfig.supportsFunction && !!functions?.length && (
+                <FunctionSelector
+                  file={selectedFile}
+                  selectedFunction={selectedFunction}
+                  onFunctionChange={handleFunctionChange}
+                  showFilePath={false}
+                />
+              )}
             </div>
-            {selectedFile && currentViewConfig.supportsFunction && (
-              <FunctionSelector
-                file={selectedFile}
-                selectedFunction={selectedFunction}
-                onFunctionChange={handleFunctionChange}
-                showFilePath={false}
-              />
-            )}
-          </div>
+          )}
           <div
             className="explorer-view-tabs"
             role="tablist"
@@ -501,7 +487,6 @@ export function ExplorerPage() {
           {hasInvalidFile && rawFile && (
             <div className="explorer-inline-notice">
               The requested file <code>{rawFile}</code> could not be found.
-              Choose another file in Explorer.
             </div>
           )}
           {hasFileLookupError && (
@@ -517,52 +502,50 @@ export function ExplorerPage() {
         </div>
 
         <div className="explorer-main-body">
-          {isCodeView ? (
-            <>
-              {!selectedFile && (
-                <EmptyState
-                  icon={<ExplorerIcon size={48} />}
-                  message={
-                    hasInvalidFile
-                      ? 'Choose a file from the Explorer to continue.'
-                      : 'Select a file from the tree to view its contents.'
-                  }
-                />
+          {!selectedFile ? (
+            <EmptyState icon={<ExplorerIcon size={48} />}>
+              {rootEntries?.length === 0 ? (
+                <p>No files to browse.</p>
+              ) : explorerMode === 'tree' ? (
+                <p>Select a file from the tree.</p>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setExplorerMode('tree')}
+                >
+                  Browse files
+                </button>
               )}
-              {selectedFile && (
-                <CodeViewer
-                  filePath={selectedFile}
-                  findings={findings || undefined}
-                  highlights={codeHighlights}
-                  highlightLine={highlightLine}
-                  scrollRequestKey={location.key}
-                  targetId={activeTarget?.id}
-                  language={language}
-                  initialScrollTop={
-                    codeScrollPositionsRef.current[selectedFile]
-                  }
-                  onScrollPositionChange={(scrollTop) => {
-                    codeScrollPositionsRef.current[selectedFile] = scrollTop;
-                  }}
-                />
-              )}
-            </>
+            </EmptyState>
+          ) : isCodeView ? (
+            <CodeViewer
+              filePath={selectedFile}
+              findings={findings || undefined}
+              highlights={codeHighlights}
+              highlightLine={highlightLine}
+              scrollRequestKey={location.key}
+              targetId={activeTarget?.id}
+              language={language}
+              initialScrollTop={codeScrollPositionsRef.current[selectedFile]}
+              onScrollPositionChange={(scrollTop) => {
+                codeScrollPositionsRef.current[selectedFile] = scrollTop;
+              }}
+            />
           ) : (
-            analysisContent
+            renderAnalysisContent({
+              currentView,
+              selectedFile,
+              selectedFunction,
+              functions,
+              functionsLoading,
+            })
           )}
         </div>
       </div>
 
-      {isCodeView && (
+      {showInspector && (
         <div className="explorer-right">
-          {!selectedFile && (
-            <div className="explorer-right-section">
-              <div className="explorer-hint">
-                Select a file to view analysis details
-              </div>
-            </div>
-          )}
-
           {selectedFile && (
             <>
               <div className="explorer-right-section">
@@ -736,30 +719,17 @@ function labelSymbols(symbols: SymbolEntry[]): LabeledSymbol[] {
 
 function renderAnalysisContent({
   currentView,
-  currentViewLabel,
   selectedFile,
   selectedFunction,
   functions,
   functionsLoading,
-  onBrowseFiles,
 }: {
   currentView: ExplorerView;
-  currentViewLabel: string;
-  selectedFile: string | null;
+  selectedFile: string;
   selectedFunction: string | null;
   functions: Array<{ name: string }> | undefined;
   functionsLoading: boolean;
-  onBrowseFiles: () => void;
 }) {
-  if (!selectedFile) {
-    return (
-      <EmptyState
-        icon={<ExplorerIcon size={48} />}
-        message="Select a file from the tree to view its contents."
-      />
-    );
-  }
-
   if (currentView === 'summaries') {
     return (
       <div className="explorer-analysis-content">
@@ -784,22 +754,16 @@ function renderAnalysisContent({
     return <LoadingState message="Loading functions..." />;
   }
 
-  if ((functions?.length ?? 0) === 0) {
-    return (
-      <AnalysisEmptyState
-        title="No functions found"
-        message="This file does not expose any functions for function-scoped analysis."
-      />
-    );
+  if (!functions) {
+    return <EmptyState message="Could not load functions for this file." />;
+  }
+
+  if (functions.length === 0) {
+    return <EmptyState message="No functions found in this file." />;
   }
 
   if (!selectedFunction) {
-    return (
-      <AnalysisEmptyState
-        title={`Select a function to inspect ${currentViewLabel}`}
-        message={`Choose a function in the header to view ${currentViewLabel.toLowerCase()} for this file.`}
-      />
-    );
+    return <EmptyState message="Select a function above." />;
   }
 
   switch (currentView) {
@@ -864,28 +828,6 @@ function renderAnalysisContent({
     case 'code':
       return null;
   }
-}
-
-function AnalysisEmptyState({
-  title,
-  message,
-  onBrowseFiles,
-}: {
-  title: string;
-  message: string;
-  onBrowseFiles?: () => void;
-}) {
-  return (
-    <EmptyState>
-      <h3>{title}</h3>
-      <p>{message}</p>
-      {onBrowseFiles && (
-        <button className="btn btn-primary btn-sm" onClick={onBrowseFiles}>
-          Browse Files
-        </button>
-      )}
-    </EmptyState>
-  );
 }
 
 const STATE_REMEDIATION_HINTS: Record<string, string> = {

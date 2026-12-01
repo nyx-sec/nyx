@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useId, useState, useMemo } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
@@ -107,23 +107,27 @@ function CollapsibleSection({
   children: React.ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const bodyId = useId();
 
   return (
     <div className="compare-section" data-section={sectionKey}>
-      <div
+      <button
+        type="button"
         className="compare-section-header"
-        onClick={() => setCollapsed(!collapsed)}
+        aria-expanded={!collapsed}
+        aria-controls={bodyId}
+        onClick={() => setCollapsed((value) => !value)}
       >
-        <span className={`section-toggle ${collapsed ? 'collapsed' : ''}`}>
+        <span
+          className={`section-toggle ${collapsed ? 'collapsed' : ''}`}
+          aria-hidden="true"
+        >
           &#9660;
         </span>
         {headerContent}
-      </div>
-      <div
-        className="compare-section-body"
-        style={{ display: collapsed ? 'none' : undefined }}
-      >
-        {children}
+      </button>
+      <div className="compare-section-body" id={bodyId} hidden={collapsed}>
+        {!collapsed && children}
       </div>
     </div>
   );
@@ -141,28 +145,24 @@ function CompareByStatus({ data, onTrace }: CompareListProps) {
     {
       key: 'new',
       label: 'New Findings',
-      badge: 'compare-badge--new',
       rowCls: 'compare-finding-row--new',
       items: data.new_findings,
     },
     {
       key: 'fixed',
       label: 'No longer reported',
-      badge: 'compare-badge--fixed',
       rowCls: 'compare-finding-row--fixed',
       items: data.fixed_findings,
     },
     {
       key: 'changed',
       label: 'Changed Findings',
-      badge: 'compare-badge--changed',
       rowCls: 'compare-finding-row--changed',
       items: data.changed_findings as (ComparedFinding | ChangedFinding)[],
     },
     {
       key: 'unchanged',
       label: 'Unchanged Findings',
-      badge: 'compare-badge--unchanged',
       rowCls: 'compare-finding-row--unchanged',
       items: data.unchanged_findings,
     },
@@ -178,12 +178,9 @@ function CompareByStatus({ data, onTrace }: CompareListProps) {
             sectionKey={sec.key}
             defaultCollapsed={sec.key === 'unchanged'}
             headerContent={
-              <>
-                <span className={sec.badge}>{sec.key.toUpperCase()}</span>
-                <span>
-                  {sec.label} ({sec.items.length})
-                </span>
-              </>
+              <span>
+                {sec.label} ({sec.items.length})
+              </span>
             }
           >
             {sec.items.map((f, i) => (

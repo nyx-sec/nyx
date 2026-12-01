@@ -229,7 +229,6 @@ function FindingsTab({ scanId }: { scanId: string }) {
     return (
       <div className="empty-state">
         <h3>No findings</h3>
-        <p>This scan produced no findings.</p>
       </div>
     );
   }
@@ -469,20 +468,20 @@ export function ScanDetailPage() {
     <>
       <div className="page-action-row">
         <PageBackLink to="/scans" label="Scans" />
-        <div className="scan-header-actions">
-          {prevScanId && (
-            <Link
-              className="btn btn-sm"
-              to={`/scans/compare/${prevScanId}/${id}`}
-            >
-              Compare with previous
-            </Link>
-          )}
+        {prevScanId && (
+          <Link
+            className="btn btn-sm"
+            to={`/scans/compare/${prevScanId}/${id}`}
+          >
+            Compare with previous
+          </Link>
+        )}
+        {scan.status !== 'completed' && (
           <span className={`status-badge ${scan.status}`}>
             <span className={`status-dot ${scan.status}`} />
             {scan.status}
           </span>
-        </div>
+        )}
       </div>
 
       <div className="scan-detail-tabs">

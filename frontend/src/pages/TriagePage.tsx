@@ -855,10 +855,6 @@ function AuditLogTab({ entries }: { entries: AuditEntry[] }) {
     return (
       <div className="empty-state">
         <h3>No audit entries yet</h3>
-        <p>
-          Every triage action will be logged here with a timestamp and state
-          transition.
-        </p>
       </div>
     );
   }

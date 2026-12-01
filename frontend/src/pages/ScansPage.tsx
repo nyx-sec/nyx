@@ -255,10 +255,6 @@ export function ScansPage() {
       {!scans || scans.length === 0 ? (
         <div className="empty-state">
           <h3>No scans yet</h3>
-          <p>
-            Use the &quot;Start Scan&quot; button in the header to start your
-            first scan.
-          </p>
         </div>
       ) : (
         <div className="table-wrap">

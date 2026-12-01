@@ -884,7 +884,6 @@ export function FindingDetailPage() {
   const metaParts: string[] = [];
   if (f.category) metaParts.push(f.category);
   if (f.language) metaParts.push(f.language);
-  metaParts.push(formatTriageState(f.triage_state || 'open'));
   if (f.sanitizer_status && !isState) {
     metaParts.push(
       f.sanitizer_status === 'none'
@@ -921,14 +920,16 @@ export function FindingDetailPage() {
         {sourcePath(f.path, f.scan_root)}:{f.line}:{f.col}
       </button>
 
-      <div className="finding-meta">
-        {metaParts.map((p, i) => (
-          <span key={i}>
-            {i > 0 && <span className="finding-meta-sep">•</span>}
-            <span className="finding-meta-item">{p}</span>
-          </span>
-        ))}
-      </div>
+      {metaParts.length > 0 && (
+        <div className="finding-meta">
+          {metaParts.map((p, i) => (
+            <span key={i}>
+              {i > 0 && <span className="finding-meta-sep">•</span>}
+              <span className="finding-meta-item">{p}</span>
+            </span>
+          ))}
+        </div>
+      )}
 
       {(evidence?.source || evidence?.sink) && (
         <div className="path-trace" aria-label="Source to sink path">

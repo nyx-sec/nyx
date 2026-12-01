@@ -97,6 +97,14 @@ beforeEach(() => {
         return Promise.resolve(
           Response.json(path === 'output/shared.py' ? [finding] : []),
         );
+      if (pathname === '/api/explorer/tree' && !path)
+        return Promise.resolve(
+          Response.json([
+            { name: 'shared.py', path: 'input/shared.py', entry_type: 'file' },
+          ]),
+        );
+      if (pathname === '/api/explorer/symbols' && path === 'missing.py')
+        return Promise.resolve(Response.json({}, { status: 404 }));
       if (pathname === '/api/explorer/symbols')
         return Promise.resolve(
           Response.json([
@@ -164,6 +172,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('keeps file selection available from Symbols after an invalid deep link', async () => {
+  const router = setup('/explorer?view=code&file=missing.py');
+  await screen.findByText('missing.py', { selector: 'code' });
+  expect(document.querySelector('.explorer-right')).not.toBeInTheDocument();
+  expect(screen.getAllByText(/select a file/i)).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'CFG' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Symbols' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Browse files' }));
+  fireEvent.click(
+    screen.getByText('shared.py', { selector: '.tree-node-name' }),
+  );
+  await screen.findByText('input/shared.py', {
+    selector: '.explorer-file-path',
+  });
+  expect(
+    Object.fromEntries(new URLSearchParams(router.state.location.search)),
+  ).toEqual({
+    view: 'cfg',
+    file: 'input/shared.py',
+  });
+});
+
 it('shows code and indexed symbols before requesting function analysis', async () => {
   setup('/explorer?view=code&file=input/shared.py');
   await screen.findByText('input/shared.py line 1');
@@ -178,9 +209,7 @@ it('shows code and indexed symbols before requesting function analysis', async (
   expect(debugRequests()).toEqual([]);
 
   fireEvent.click(screen.getByRole('button', { name: 'CFG' }));
-  await screen.findByText(
-    'This file does not expose any functions for function-scoped analysis.',
-  );
+  await screen.findByText('No functions found in this file.');
   expect(debugRequests()).toEqual([
     '/api/debug/functions?file=input%2Fshared.py',
   ]);

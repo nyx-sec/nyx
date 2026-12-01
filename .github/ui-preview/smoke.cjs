@@ -15,6 +15,10 @@ async function checkScanNavigation(app, page, data) {
   const [current, previous] = data['/scans'];
   await app.locator('aside a[href="/scans"]').click();
   const rows = app.locator('.scans-table tbody tr');
+  await rows
+    .first()
+    .getByRole('cell', { name: /^completed$/i })
+    .waitFor();
   await rows.first().click();
   const back = await backLink(app, 'Scans', '/scans');
   const compare = app.getByRole('link', { name: 'Compare with previous' });
@@ -22,25 +26,23 @@ async function checkScanNavigation(app, page, data) {
     await compare.getAttribute('href'),
     `/scans/compare/${previous.id}/${current.id}`,
   );
-  const badge = app
-    .locator('main .status-badge')
-    .filter({ hasText: 'completed' });
+  const header = app.locator('.page-action-row');
+  assert.equal(await header.getByText(/^completed$/i).count(), 0);
   for (const width of [1280, 320]) {
     await page.setViewportSize({ width, height: 844 });
     const action = await compare.boundingBox();
-    const status = await badge.boundingBox();
-    assert.ok(action && status, 'The scan actions should be visible');
-    const gap = status.x - (action.x + action.width);
-    const actionCenter = action.y + action.height / 2;
-    const statusCenter = status.y + status.height / 2;
+    const row = await header.boundingBox();
+    assert.ok(action && row, 'The scan comparison link should be visible');
+    const right = action.x + action.width;
     assert.ok(
       action.x >= 0 &&
-        status.x + status.width <= width &&
-        gap >= -1 &&
-        gap <= 16 &&
-        Math.abs(actionCenter - statusCenter) <= 2,
-      'Compare should fit beside the scan status at ' + width + 'px',
+        right <= width &&
+        Math.abs(right - (row.x + row.width)) <= 1,
+      'Compare should fit at the right edge of the scan header at ' +
+        width +
+        'px',
     );
+    await compare.click({ trial: true });
   }
   await back.focus();
   await page.keyboard.press('Tab');

@@ -51,7 +51,7 @@ function buildBreadcrumbs(pathname: string, targets?: TargetView[]): Crumb[] {
   }
   const section = pathToSection(pathname);
   const sectionTitle = SECTION_TITLES[section] ?? section;
-  const crumbs: Array<{ label: string; path?: string }> = [];
+  const crumbs: Crumb[] = [];
 
   const sectionPath = section === 'overview' ? '/' : `/${section}`;
   crumbs.push({ label: sectionTitle, path: sectionPath });
@@ -60,9 +60,15 @@ function buildBreadcrumbs(pathname: string, targets?: TargetView[]): Crumb[] {
     crumbs.push({ label: ROUTE_TITLES[pathname] });
   } else {
     const parts = pathname.split('/').filter(Boolean);
-    if (parts.length > 1) {
-      const sub = parts.slice(1).join('/');
-      crumbs.push({ label: sub });
+    if (section === 'scans' && parts[1]) {
+      const id = parts[1];
+      crumbs.push(
+        id === 'compare'
+          ? { label: 'Compare' }
+          : { label: id.slice(0, 8), title: id },
+      );
+    } else if (parts.length > 1) {
+      crumbs.push({ label: parts.slice(1).join('/') });
     }
   }
 
