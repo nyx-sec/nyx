@@ -53,6 +53,7 @@ async function record() {
     if (want('--cli') || want('--combo')) {
       const args = [join(scripts, 'marketing-terminal.py'), '--binary', binary,
         '--project', process.env.SCAN_ROOT, '--out', scratch];
+      if (want('--combo')) args.push('--combo');
       if (want('--cli')) args.push('--docs-dir', join(exported, 'docs'));
       execFileSync('python3', args, { stdio: 'inherit' });
     }

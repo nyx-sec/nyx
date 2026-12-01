@@ -59,19 +59,23 @@ High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped by `(
 
 A rollup counts as one finding toward the LOW budgets. For a Quality rule, pass `--include-quality --show-instances <RULE>` to expand the group. The LOW budgets still apply. Use `--all` to disable both budgets and rollups.
 
-### Suppression footer
+### Scan summary
 
-When the prioritization pipeline suppresses findings, a footer is shown:
+The final lines count displayed findings by severity and show how many findings the output filters hid.
 
+```text
+ledger: 3 issues  ·  1 high  ·  2 medium
+Output filters  ·  195 hidden  ·  195 quality  ·  Show with --all
 ```
-Suppressed 195 LOW/Quality findings.
-Active filters:
-  include_quality = false
-  max_low = 20
-  max_low_per_file = 1
-  max_low_per_rule = 10
 
-Use --include-quality, --max-low, or --all to adjust.
+### Baseline comparison
+
+With `--baseline`, the comparison counts each kind of change and lists changed findings by location. New findings and regressions appear in red, and resolutions appear in green. The text carries the same distinctions in plain output. JSON includes the full comparison under `verdict_diff`. SARIF sends the human-readable comparison to stderr.
+
+```text
+Baseline comparison  ·  1 new  ·  1 resolved  ·  4 unchanged
+  src/import.rs:82  ·  rs.quality.unwrap  ·  + new (no verdict)
+  src/ledger.rs  ·  rs.quality.unwrap  ·  - resolved (no verdict → removed)
 ```
 
 ---

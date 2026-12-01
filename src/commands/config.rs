@@ -12,10 +12,8 @@ use std::path::Path;
 /// `all=true` to emit the full effective configuration (useful when piping
 /// into a starter `nyx.local` file).
 ///
-/// Section headers are coloured cyan and keys dimmed when stdout is a
-/// terminal.  `console::style` automatically strips ANSI when output is
-/// redirected to a file or another command, so the bytes a pipe sees are
-/// always plain valid TOML.
+/// Section headers are highlighted when stdout color is enabled.
+/// Ordinary redirection emits plain TOML.
 pub fn show(config: &Config, all: bool) -> NyxResult<()> {
     let toml_str = if all {
         toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize config: {e}"))?
@@ -23,50 +21,38 @@ pub fn show(config: &Config, all: bool) -> NyxResult<()> {
         diff_from_defaults_toml(config)?
     };
 
-    let trimmed = toml_str.trim();
-    let override_count = count_top_level_keys(trimmed);
-
+    let highlight = console::colors_enabled();
     if !all {
-        let header = if override_count == 0 {
-            "# No overrides, using built-in defaults. Run `nyx config show --all` for the full effective config.".to_string()
-        } else {
-            format!(
-                "# {} override(s) shown. Run `nyx config show --all` for the full effective config.",
-                override_count
-            )
+        let summary = match count_top_level_keys(&toml_str) {
+            0 => "Using built-in defaults.".to_string(),
+            1 => "1 configuration override.".to_string(),
+            count => format!("{count} configuration overrides."),
         };
-        println!("{}", style(header).dim());
+        let header = format!("# {summary} Run `nyx config show --all` for the full configuration.");
+        if highlight {
+            println!("{}", style(header).color256(243));
+        } else {
+            println!("{header}");
+        }
     }
 
-    if trimmed.is_empty() {
-        return Ok(());
+    if highlight {
+        print_toml_with_highlights(&toml_str);
+    } else {
+        print!("{toml_str}");
     }
-
-    print_toml_with_highlights(&toml_str);
     Ok(())
 }
 
-/// Render TOML with section headers in cyan/bold and key names dimmed.
-/// `console::style` strips ANSI automatically when stdout is not a TTY,
-/// so piped output remains valid TOML.
+/// Render TOML with section headers highlighted.
 fn print_toml_with_highlights(toml_str: &str) {
     for line in toml_str.lines() {
         let trimmed = line.trim_start();
-        if (trimmed.starts_with('[') && trimmed.contains(']')) || trimmed.starts_with("[[") {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
             println!("{}", style(line).cyan().bold());
-            continue;
+        } else {
+            println!("{line}");
         }
-        // key = value lines (but not `[xxx]`).  Split on the first `=`
-        // that isn't inside a quoted string, TOML keys don't contain
-        // `=` outside quotes, so a leading-segment split is safe enough
-        // for the common case.  Continuation lines from multi-line
-        // arrays/strings won't have `=` and fall through to plain.
-        if let Some(eq_idx) = find_top_level_equals(line) {
-            let (key_part, rest) = line.split_at(eq_idx);
-            println!("{}{}", style(key_part).dim(), rest);
-            continue;
-        }
-        println!("{line}");
     }
 }
 
@@ -169,8 +155,7 @@ fn prune_matching(effective: &toml::Value, defaults: &toml::Value) -> Option<tom
 
 /// Count individual `key = value` overrides in a TOML string,
 /// ignoring section headers, comments, blank lines, and continuation
-/// lines from multi-line arrays/tables.  Drives the
-/// `# N override(s) shown` banner.
+/// lines from multi-line arrays/tables.
 fn count_top_level_keys(toml_str: &str) -> usize {
     let mut count = 0;
     let mut in_multiline = false;
@@ -230,12 +215,7 @@ pub fn add_rule(
         .map_err(|e: String| crate::errors::NyxError::Msg(e))?;
 
     let local_path = config_dir.join("nyx.local");
-    let mut config: Config = if local_path.exists() {
-        let content = fs::read_to_string(&local_path)?;
-        toml::from_str(&content)?
-    } else {
-        Config::default()
-    };
+    let mut config = read_local_config(&local_path)?;
 
     let lang_cfg = config
         .analysis
@@ -250,33 +230,29 @@ pub fn add_rule(
         case_sensitive: false,
     };
 
-    // Dedup
-    if !lang_cfg.rules.contains(&new_rule) {
+    let added = !lang_cfg.rules.contains(&new_rule);
+    if added {
         lang_cfg.rules.push(new_rule);
     }
 
-    save_local_config(&local_path, &config)?;
+    save_local_config(&local_path, &config)
+        .map_err(|error| format!("Could not write {} ({error})", local_path.display()))?;
 
-    println!(
-        "{}: Added {} rule for `{}` ({}) in {}",
-        style("ok").green().bold(),
-        kind,
-        matcher,
-        cap,
-        lang
-    );
+    if added {
+        println!(
+            "{} {kind} rule for `{matcher}` ({cap}) in {lang}",
+            style("Added").green().bold()
+        );
+    } else {
+        println!("{kind} rule for `{matcher}` ({cap}) is already configured for {lang}");
+    }
     Ok(())
 }
 
 /// Add a terminator to `nyx.local`.
 pub fn add_terminator(config_dir: &Path, lang: &str, name: &str) -> NyxResult<()> {
     let local_path = config_dir.join("nyx.local");
-    let mut config: Config = if local_path.exists() {
-        let content = fs::read_to_string(&local_path)?;
-        toml::from_str(&content)?
-    } else {
-        Config::default()
-    };
+    let mut config = read_local_config(&local_path)?;
 
     let lang_cfg = config
         .analysis
@@ -284,19 +260,36 @@ pub fn add_terminator(config_dir: &Path, lang: &str, name: &str) -> NyxResult<()
         .entry(lang.to_string())
         .or_default();
 
-    if !lang_cfg.terminators.contains(&name.to_string()) {
+    let added = !lang_cfg
+        .terminators
+        .iter()
+        .any(|terminator| terminator == name);
+    if added {
         lang_cfg.terminators.push(name.to_string());
     }
 
-    save_local_config(&local_path, &config)?;
+    save_local_config(&local_path, &config)
+        .map_err(|error| format!("Could not write {} ({error})", local_path.display()))?;
 
-    println!(
-        "{}: Added terminator `{}` for {}",
-        style("ok").green().bold(),
-        name,
-        lang
-    );
+    if added {
+        println!(
+            "{} terminator `{name}` for {lang}",
+            style("Added").green().bold()
+        );
+    } else {
+        println!("Terminator `{name}` is already configured for {lang}");
+    }
     Ok(())
+}
+
+fn read_local_config(path: &Path) -> NyxResult<Config> {
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("Could not read {} ({error})", path.display()))?;
+    toml::from_str(&content)
+        .map_err(|error| format!("Could not parse {} ({error})", path.display()).into())
 }
 
 /// Write only the non-default portions to nyx.local.

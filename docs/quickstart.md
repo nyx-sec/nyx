@@ -10,7 +10,7 @@ This runs the static checks and prints findings to the terminal. The first index
 
 ## What a finding looks like
 
-<p align="center"><img src="assets/screenshots/cli-scan.png" alt="Terminal output from scanning ledger-service shows findings in its TypeScript source." width="900"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.png" alt="Nyx reports seven issues in ledger-service and shows that the output filters hid one Quality finding." width="900"/></p>
 
 For a small example, consider a Rust function in `lib.rs`:
 
@@ -36,7 +36,7 @@ The call at line 2, column 11 can panic if the caller passes `None`. Nyx has hig
 nyx scan . --no-verify --fail-on HIGH --quiet
 ```
 
-Exit 1 if any HIGH finding remains. `--quiet` drops the "Using default configuration" banner so CI logs stay tidy.
+Exit 1 if any HIGH finding remains. `--quiet` keeps the report and errors while hiding routine status and progress.
 
 ## Emit SARIF for GitHub Code Scanning
 

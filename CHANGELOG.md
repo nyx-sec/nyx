@@ -34,6 +34,7 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 - **Existing default indexes rebuild their cached summaries on upgrade.** The default build uses schema 7. Indexed scans also drop cached summaries when analysis settings change. Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
 - **Finding chains now have distinct IDs for distinct sinks.** If two chains share the same findings but end at different sinks, both are reported. Saved chain IDs from 0.8.0 can change.
 - `nyx scan` leads with finding messages, shows paths relative to the scan root, and summarizes verification outcomes in the console.
+- **CLI output.** Scan summaries give counts for hidden findings, and baseline comparisons put file locations first. Surface reports identify their source and coverage, and rule listings include copyable IDs. Help, status, and error messages use clearer labels.
 
 ### Performance
 
