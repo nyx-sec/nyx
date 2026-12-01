@@ -115,6 +115,7 @@ function scanLabel(scan: CompareScanInfo) {
 
 const changeLabels: Record<TraceHunk['kind'], string> = {
   common: 'Common',
+  locations: 'Different recorded locations',
   inserted: 'Inserted',
   removed: 'Removed',
   replaced: 'Replaced',
@@ -289,7 +290,11 @@ export function TraceDiff({
     return (
       <EmptyState message="No uniquely matched findings with recorded flow steps in both completed scans." />
     );
-  const row = rows.find((item) => item.fingerprint === selectedFingerprint);
+  const row = selectedFingerprint
+    ? rows.find((item) => item.fingerprint === selectedFingerprint)
+    : rows.length === 1
+      ? rows[0]
+      : undefined;
 
   return (
     <section
@@ -306,7 +311,9 @@ export function TraceDiff({
             )
           }
         >
-          <option value="">Select a finding</option>
+          {(rows.length > 1 || !row) && (
+            <option value="">Select a finding</option>
+          )}
           {rows.map((item) => (
             <option key={item.fingerprint} value={item.fingerprint}>
               {sourcePath(item.path, data.scan_root)}:{item.line} ·{' '}
@@ -315,6 +322,9 @@ export function TraceDiff({
           ))}
         </select>
       </label>
+      {selectedFingerprint && !row && (
+        <EmptyState message="The selected trace is unavailable in this comparison." />
+      )}
       {row && (
         <SelectedTrace
           key={JSON.stringify([

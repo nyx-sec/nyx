@@ -9,22 +9,20 @@ export function IndexedSymbolButton({
   symbol,
   selected,
   onSelect,
-  compact = false,
 }: {
   symbol: LabeledSymbol;
   selected: boolean;
   onSelect: (symbol: SymbolEntry) => void;
-  compact?: boolean;
 }) {
   const label = symbol.label;
   return (
     <button
       type="button"
-      className={`explorer-symbol-item indexed-symbol${compact ? ' compact' : ''}`}
+      className="explorer-symbol-item indexed-symbol"
       aria-label={label}
       title={`Show return inputs for ${label}`}
       aria-description={
-        !compact && symbol.finding_count > 0
+        symbol.finding_count > 0
           ? `${symbol.finding_count} findings`
           : undefined
       }
@@ -39,12 +37,7 @@ export function IndexedSymbolButton({
         {symbol.kind === 'function' ? 'ƒ' : 'm'}
       </span>
       <span className="symbol-name">{label}</span>
-      {compact && (
-        <span className="symbol-open" aria-hidden="true">
-          →
-        </span>
-      )}
-      {!compact && symbol.finding_count > 0 && (
+      {symbol.finding_count > 0 && (
         <span
           className="tree-node-badge"
           title={`${symbol.finding_count} findings`}

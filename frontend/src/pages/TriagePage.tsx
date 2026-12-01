@@ -27,6 +27,7 @@ import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
 import { PageHeaderSummary } from '../components/layout/PageHeaderSummary';
 import { useViewSearchParams } from '../hooks/useViewSearchParams';
 import { usePageTitle } from '../hooks/usePageTitle';
+import { findingTitle } from '../utils/findingPresentation';
 import { sourcePath } from '../utils/sourceLocation';
 import type { FindingView, AuditEntry, SuppressionRule } from '../api/types';
 
@@ -205,7 +206,7 @@ function FindingRow({
               className="finding-row-rule"
               title={`${f.rule_id} at ${f.path}:${f.line}`}
             >
-              {f.rule_id}
+              {findingTitle(f)}
             </FindingLink>
             {ts !== 'open' && (
               <span className={`finding-row-state badge-triage-${ts}`}>
@@ -307,12 +308,10 @@ function FindingRowDetails({ finding: f }: { finding: FindingView }) {
     <div className="finding-row-details">
       <div className="finding-row-details-grid">
         <div className="finding-row-details-item">
-          <div className="finding-row-details-label">Path</div>
-          <code className="finding-row-details-path">
-            {f.path}:{f.line}
-          </code>
+          <div className="finding-row-details-label">Rule</div>
+          <code className="finding-row-details-path">{f.rule_id}</code>
         </div>
-        {f.message && (
+        {f.message && f.message !== findingTitle(f) && (
           <div className="finding-row-details-item">
             <div className="finding-row-details-label">Message</div>
             <div className="finding-row-details-text">{f.message}</div>
@@ -837,7 +836,7 @@ export function TriagePage() {
     const query = search.trim().toLowerCase();
     if (!query) return findings;
     return findings.filter((finding) =>
-      `${finding.rule_id} ${finding.path} ${finding.message ?? ''}`
+      `${findingTitle(finding)} ${finding.rule_id} ${finding.path} ${finding.message ?? ''}`
         .toLowerCase()
         .includes(query),
     );

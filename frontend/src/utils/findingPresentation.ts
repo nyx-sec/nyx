@@ -10,16 +10,20 @@ function operation(snippet?: string) {
   )?.[1];
 }
 
-export function findingTitle(finding: FindingView): string {
+export function findingTitle(
+  finding: Pick<FindingView, 'rule_id' | 'message' | 'evidence'>,
+): string {
   const evidence = finding.evidence;
-  const source = operation(evidence?.source?.snippet);
-  const sink = operation(evidence?.sink?.snippet);
+  const message = finding.message?.trim();
+  // List responses carry the scanner's short flow diagnostic without the full evidence.
+  const flow = message?.match(/^unsanitised [^\n]+? flows from (.+?) → (.+)$/i);
+  const source = operation(evidence?.source?.snippet) ?? operation(flow?.[1]);
+  const sink = operation(evidence?.sink?.snippet) ?? operation(flow?.[2]);
   if (!evidence?.state && source && sink) {
     const request = source.match(/^req\.(body|query)\.([\w$]+)$/);
     const origin = request ? `Request ${request[1]} ${request[2]}` : source;
     return `${origin} reaches ${sink}`;
   }
-  const message = finding.message?.trim();
   const auth =
     finding.rule_id === 'state-unauthed-access' &&
     message?.match(

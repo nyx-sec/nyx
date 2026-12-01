@@ -56,7 +56,7 @@ it('aligns ordered occurrences across renumbering and line shifts, keeping full 
   expect(
     alignTraces([old[0]], [{ ...old[0], file: 'other/data.ts' }])?.[0].kind,
   ).toBe('replaced');
-  expect(alignTraces([step(1, '')], [step(2, '')])?.[0].kind).toBe('replaced');
+  expect(alignTraces([step(1, '')], [step(2, '')])?.[0].kind).toBe('locations');
   expect(
     alignTraces(Array(MAX_TRACE_STEPS + 1).fill(old[0]), current),
   ).toBeNull();
@@ -137,7 +137,7 @@ const oldURL = '/api' + findingPath(left.index, left);
 const newURL = '/api' + findingPath(right.index, right);
 const compareURL = '/api/scans/compare?left=left&right=right';
 
-function setup(data = comparison, overrideRight = right) {
+function setup(data = comparison, overrideRight = right, search = '') {
   const fetcher = vi.fn(async (url: string) => {
     if (url === '/api/targets') return Response.json([]);
     if (url === compareURL) return Response.json(data);
@@ -159,7 +159,7 @@ function setup(data = comparison, overrideRight = right) {
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <MemoryRouter initialEntries={['/scans/compare/left/right']}>
+      <MemoryRouter initialEntries={['/scans/compare/left/right' + search]}>
         <Routes>
           <Route path={scopedFindingRoute} element={<HeaderBar />} />
           <Route
@@ -235,11 +235,18 @@ it('loads just the chosen two saved details and opens recorded evidence without 
 });
 
 it('returns to the selected trace pair after opening its older finding', async () => {
-  setup();
+  const requests = setup({
+    ...comparison,
+    changed_findings: [{ ...listRow, trace_changed: true, changes: [] }],
+  });
   const user = userEvent.setup();
-  await user.click(
-    await screen.findByRole('button', { name: 'Compare trace' }),
+  const link = await screen.findByRole('link', { name: 'Trace changed' });
+  expect(link).toHaveAttribute(
+    'href',
+    '/scans/compare/left/right?tab=trace&trace=pair',
   );
+  expect(requests()).toEqual([compareURL]);
+  await user.click(link);
   await user.click(
     await screen.findByRole('link', { name: 'Open left finding in left' }),
   );
@@ -257,6 +264,61 @@ it('returns to the selected trace pair after opening its older finding', async (
   ).toBeVisible();
 });
 
+it('opens the only saved pair directly when no pair was specified', async () => {
+  const requests = setup(
+    { ...comparison, unchanged_findings: [] },
+    right,
+    '?tab=trace',
+  );
+  await screen.findByRole('heading', { name: 'Replaced' });
+  expect(screen.getByRole('combobox', { name: 'Matched finding' })).toHaveValue(
+    'pair',
+  );
+  expect(requests()).toEqual([compareURL, oldURL, newURL]);
+});
+
+it('keeps an unavailable explicit selection from silently opening another pair', async () => {
+  const requests = setup(
+    { ...comparison, unchanged_findings: [] },
+    right,
+    '?tab=trace&trace=missing',
+  );
+  await screen.findByText(
+    'The selected trace is unavailable in this comparison.',
+  );
+  expect(screen.getByRole('combobox', { name: 'Matched finding' })).toHaveValue(
+    '',
+  );
+  expect(requests()).toEqual([compareURL]);
+});
+
+it('links to both saved findings when a changed trace exceeds the alignment limit', async () => {
+  setup(
+    {
+      ...comparison,
+      changed_findings: [{ ...listRow, trace_changed: true, changes: [] }],
+      unchanged_findings: [],
+    },
+    {
+      ...right,
+      evidence: {
+        ...right.evidence!,
+        flow_steps: Array(MAX_TRACE_STEPS + 1).fill(step(1, 'nextValue')),
+      },
+    },
+  );
+  await userEvent.click(
+    await screen.findByRole('link', { name: 'Trace changed' }),
+  );
+  await screen.findByText(/Side-by-side alignment supports up to 500 steps/);
+  expect(
+    screen.getByRole('link', { name: 'Open left finding in left' }),
+  ).toHaveAttribute('href', findingPath(left.index, left));
+  expect(
+    screen.getByRole('link', { name: 'Open right finding in right' }),
+  ).toHaveAttribute('href', findingPath(right.index, right));
+});
+
 it('keeps ambiguous matches out of trace selection', async () => {
   const requests = setup({
     ...comparison,
@@ -270,7 +332,7 @@ it('keeps ambiguous matches out of trace selection', async () => {
 
 it('rejects mismatched returned scope or identity before showing saved evidence', async () => {
   setup(comparison, { ...right, target_id: 'different-project' });
-  fireEvent.click(await screen.findByRole('button', { name: 'Compare trace' }));
+  fireEvent.click(await screen.findByRole('link', { name: 'Compare trace' }));
   await screen.findByText('The saved findings do not match this comparison.');
   expect(screen.queryByText('nextValue')).not.toBeInTheDocument();
 });

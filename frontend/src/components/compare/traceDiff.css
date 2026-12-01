@@ -8,7 +8,7 @@
   min-width: 0;
   flex-wrap: wrap;
 }
-.compare-row-actions > button {
+.compare-row-actions > .btn {
   flex-shrink: 0;
 }
 .trace-comparison {

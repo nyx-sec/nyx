@@ -1,6 +1,6 @@
 import { FindingLink } from '../components/ui/FindingLink';
 import { useId, useState, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
@@ -37,12 +37,12 @@ function CompareRow({
   f,
   rowCls,
   showChanges,
-  onTrace,
+  traceLink,
 }: {
   f: ComparedFinding | ChangedFinding;
   rowCls: string;
   showChanges: boolean;
-  onTrace?: () => void;
+  traceLink?: string;
 }) {
   // Both ComparedFinding and ChangedFinding extend FindingView directly
   const severity = f.severity || '';
@@ -86,10 +86,12 @@ function CompareRow({
             </span>
           ))}
       </FindingLink>
-      {onTrace && (
-        <button type="button" className="btn btn-sm" onClick={onTrace}>
-          Compare trace
-        </button>
+      {traceLink && (
+        <Link className="btn btn-sm" to={traceLink}>
+          {'trace_changed' in f && f.trace_changed
+            ? 'Trace changed'
+            : 'Compare trace'}
+        </Link>
       )}
     </div>
   );
@@ -139,10 +141,10 @@ function CollapsibleSection({
 
 interface CompareListProps {
   data: CompareResponse;
-  onTrace: (row: ComparedFinding) => void;
+  traceLink: (row: ComparedFinding) => string | undefined;
 }
 
-function CompareByStatus({ data, onTrace }: CompareListProps) {
+function CompareByStatus({ data, traceLink }: CompareListProps) {
   const sections = [
     {
       key: 'new',
@@ -191,9 +193,7 @@ function CompareByStatus({ data, onTrace }: CompareListProps) {
                 f={f}
                 rowCls={sec.rowCls}
                 showChanges={sec.key === 'changed'}
-                onTrace={
-                  canCompareTrace(data, f) ? () => onTrace(f) : undefined
-                }
+                traceLink={traceLink(f)}
               />
             ))}
           </CollapsibleSection>
@@ -212,7 +212,7 @@ interface TaggedFinding extends ComparedFinding {
 function CompareByGroup({
   data,
   groupField,
-  onTrace,
+  traceLink,
 }: CompareListProps & {
   groupField: 'rule_id' | 'path';
 }) {
@@ -280,9 +280,7 @@ function CompareByGroup({
                 f={f}
                 rowCls={`compare-finding-row--${f._status}`}
                 showChanges={f._status === 'changed'}
-                onTrace={
-                  canCompareTrace(data, f) ? () => onTrace(f) : undefined
-                }
+                traceLink={traceLink(f)}
               />
             ))}
           </CollapsibleSection>
@@ -416,9 +414,6 @@ export function ScanComparePage() {
   const setActiveTab = (tab: CompareTab) => {
     if (tab !== activeTab) updateParams({ tab: tab === 'status' ? null : tab });
   };
-  const openTrace = (row?: ComparedFinding) => {
-    updateParams({ tab: 'trace', trace: row?.fingerprint ?? null });
-  };
 
   if (isLoading) return <LoadingState message="Loading comparison..." />;
   if (error)
@@ -430,6 +425,14 @@ export function ScanComparePage() {
       />
     );
   if (!data) return <ErrorState message="No comparison data" />;
+
+  const traceLink = (row: ComparedFinding) => {
+    if (!canCompareTrace(data, row)) return;
+    const next = new URLSearchParams(params);
+    next.set('tab', 'trace');
+    next.set('trace', row.fingerprint);
+    return '?' + next.toString();
+  };
 
   const severities = ['HIGH', 'MEDIUM', 'LOW'];
 
@@ -552,24 +555,26 @@ export function ScanComparePage() {
 
       <div id="compare-tab-content">
         {activeTab === 'status' && (
-          <CompareByStatus data={data} onTrace={openTrace} />
+          <CompareByStatus data={data} traceLink={traceLink} />
         )}
         {activeTab === 'rule' && (
           <CompareByGroup
             data={data}
-            onTrace={openTrace}
+            traceLink={traceLink}
             groupField="rule_id"
           />
         )}
         {activeTab === 'file' && (
-          <CompareByGroup data={data} onTrace={openTrace} groupField="path" />
+          <CompareByGroup data={data} traceLink={traceLink} groupField="path" />
         )}
         {activeTab === 'verdict' && <VerdictDiffSection data={data} />}
         {activeTab === 'trace' && (
           <TraceDiff
             data={data}
             selectedFingerprint={params.get('trace')}
-            onSelect={openTrace}
+            onSelect={(row) =>
+              updateParams({ trace: row?.fingerprint ?? null })
+            }
           />
         )}
       </div>

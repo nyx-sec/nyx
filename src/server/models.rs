@@ -547,6 +547,9 @@ pub struct ChangedFinding {
     pub fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_baseline_index: Option<usize>,
+    /// The two uniquely matched, saved traces have different ordered step content.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trace_changed: bool,
     #[serde(flatten)]
     pub finding: FindingView,
     pub changes: Vec<FieldChange>,

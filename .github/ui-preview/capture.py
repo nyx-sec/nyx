@@ -115,6 +115,8 @@ def record_scans(project, output, runs, token):
             if left != right:
                 record("scans/compare", left=left, right=right)
 
+    record("explorer/hotspots")
+
     def walk(directory=""):
         entries = record("explorer/tree", **({"path": directory} if directory else {}))
         for entry in entries:

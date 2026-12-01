@@ -291,7 +291,7 @@ export function ScannerQualityPanel({
           hint: 'Function bodies the call graph saw.',
           value: quality.functions_analyzed.toLocaleString(),
           detail: quality.functions_analyzed > 0 && (
-            <Link to="/explorer">
+            <Link to="/explorer?panel=symbols">
               Browse functions <span aria-hidden="true">→</span>
             </Link>
           ),

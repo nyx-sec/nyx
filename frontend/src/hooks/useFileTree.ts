@@ -6,6 +6,9 @@ import type { TreeEntry } from '../api/types';
 export interface UseFileTreeReturn {
   rootEntries: TreeEntry[] | undefined;
   isLoading: boolean;
+  isError: boolean;
+  retryTree: () => void;
+  failedFolders: Map<string, () => void>;
   expandedPaths: Set<string>;
   loadedChildren: Map<string, TreeEntry[]>;
   selectedPath: string | null;
@@ -21,18 +24,19 @@ export function useFileTree(
   const [selectedPath, setSelectedPath] = useState<string | null>(
     initialPath ?? null,
   );
-  // Retain visited folders for Hotspots, which includes files from collapsed
-  // branches. Each folder observes its tree query so updated badges reach it.
+  // Keep visited branches cached so reopening a folder keeps its file badges current.
   const [folders, setFolders] = useState(new Map<string, boolean>());
   const paths = Array.from(folders.keys());
-  const { data: rootEntries, isLoading } = useQuery(explorerTreeQuery());
+  const root = useQuery(explorerTreeQuery());
   const childQueries = useQueries({ queries: paths.map(explorerTreeQuery) });
   const expandedPaths = new Set<string>();
   const loadedChildren = new Map<string, TreeEntry[]>();
+  const failedFolders = new Map<string, () => void>();
   paths.forEach((path, index) => {
     if (folders.get(path)) expandedPaths.add(path);
-    const entries = childQueries[index].data;
-    if (entries) loadedChildren.set(path, entries);
+    const child = childQueries[index];
+    if (child.data) loadedChildren.set(path, child.data);
+    if (child.isError) failedFolders.set(path, child.refetch);
   });
 
   // Sync external path changes (e.g. back/forward navigation).
@@ -76,8 +80,11 @@ export function useFileTree(
   );
 
   return {
-    rootEntries,
-    isLoading,
+    rootEntries: root.data,
+    isLoading: root.isLoading,
+    isError: root.isError,
+    retryTree: root.refetch,
+    failedFolders,
     expandedPaths,
     loadedChildren,
     selectedPath,

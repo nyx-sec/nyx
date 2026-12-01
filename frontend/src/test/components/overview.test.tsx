@@ -209,7 +209,7 @@ it('links to the function explorer only when the scan analyzed functions', () =>
   );
   expect(
     functions.getByRole('link', { name: 'Browse functions' }),
-  ).toHaveAttribute('href', '/explorer');
+  ).toHaveAttribute('href', '/explorer?panel=symbols');
   expect(screen.getByText('2 with cached summaries')).toBeVisible();
   expect(screen.getByText('1 unresolved')).toBeVisible();
   expect(screen.getByText('25.0%')).toBeVisible();

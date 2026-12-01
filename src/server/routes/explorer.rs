@@ -1,3 +1,4 @@
+use crate::commands::scan::Diag;
 use crate::database::index::Indexer;
 use crate::server::app::AppState;
 use crate::server::models::{FindingScope, lang_for_finding_path};
@@ -19,6 +20,7 @@ use crate::patterns::Severity;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/explorer/tree", get(get_tree))
+        .route("/explorer/hotspots", get(get_hotspots))
         .route("/explorer/symbols", get(get_symbols))
         .route("/explorer/return-inputs", get(get_return_inputs))
         .route("/explorer/findings", get(get_findings))
@@ -29,6 +31,11 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 struct TreeQuery {
     path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HotspotsQuery {
+    target_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,37 +108,78 @@ struct ExplorerFinding {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-fn severity_rank(s: Severity) -> u8 {
-    match s {
-        Severity::High => 3,
-        Severity::Medium => 2,
-        Severity::Low => 1,
-    }
+/// Scans may store absolute paths or paths relative to the repository.
+fn relative_finding_path<'a>(
+    diag_path: &'a str,
+    root: &Path,
+    canonical_root: &Path,
+) -> Option<&'a Path> {
+    let path = Path::new(diag_path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .or_else(|_| path.strip_prefix(canonical_root))
+            .ok()?
+    } else {
+        path.strip_prefix(".").unwrap_or(path)
+    };
+    (!relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_))))
+    .then_some(relative)
 }
 
-fn max_severity(a: Option<Severity>, b: Severity) -> Severity {
-    match a {
-        Some(existing) => {
-            if severity_rank(b) > severity_rank(existing) {
-                b
-            } else {
-                existing
-            }
+fn file_counts<'a>(
+    findings: &'a [Diag],
+    root: &Path,
+    canonical_root: &Path,
+) -> HashMap<&'a Path, (usize, Severity)> {
+    let mut counts = HashMap::new();
+    for diag in findings {
+        if let Some(path) = relative_finding_path(&diag.path, root, canonical_root) {
+            let entry = counts.entry(path).or_insert((0, diag.severity));
+            entry.0 += 1;
+            // Severity is ordered from High to Low.
+            entry.1 = entry.1.min(diag.severity);
         }
-        None => b,
     }
+    counts
 }
 
-/// Normalize a Diag path to be relative to scan_root.
-///
-/// Diag.path is typically absolute (from the file walker). The explorer UI
-/// works with relative paths, so we strip the scan_root prefix. If the path
-/// is already relative (e.g. in tests), return it as-is.
-fn relativize_path<'a>(diag_path: &'a str, scan_root_str: &str) -> &'a str {
-    diag_path
-        .strip_prefix(scan_root_str)
-        .unwrap_or(diag_path)
-        .trim_start_matches('/')
+#[derive(Serialize)]
+struct Hotspot {
+    path: String,
+    finding_count: usize,
+    severity_max: Severity,
+}
+
+async fn get_hotspots(
+    State(state): State<AppState>,
+    Query(query): Query<HotspotsQuery>,
+) -> Result<Json<Vec<Hotspot>>, StatusCode> {
+    let root = state.active_scan_root();
+    if query
+        .target_id
+        .is_some_and(|id| id != target_id_for_path(&root))
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let findings = load_latest_for_root(&state, &root).findings;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let mut rows: Vec<_> = file_counts(&findings, &root, &canonical_root)
+        .into_iter()
+        .map(|(path, (finding_count, severity_max))| Hotspot {
+            path: path.to_string_lossy().into_owned(),
+            finding_count,
+            severity_max,
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| {
+        b.finding_count
+            .cmp(&a.finding_count)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(Json(rows))
 }
 
 // ── GET /api/explorer/tree ───────────────────────────────────────────────────
@@ -147,33 +195,13 @@ async fn get_tree(
     // Load findings and pre-compute per-file and per-directory aggregates
     let findings = load_latest_for_root(&state, &scan_root).findings;
     let canonical_root = resolved.root;
-    let root_str = canonical_root.to_string_lossy();
-
-    let mut file_counts: HashMap<String, (usize, Severity)> = HashMap::new();
-    let mut dir_counts: HashMap<String, (usize, Severity)> = HashMap::new();
-
-    for d in findings.iter() {
-        // Normalize Diag absolute path to relative
-        let rel = relativize_path(&d.path, &root_str);
-        if rel.is_empty() {
-            continue;
-        }
-
-        let entry = file_counts
-            .entry(rel.to_string())
-            .or_insert((0, Severity::Low));
-        entry.0 += 1;
-        entry.1 = max_severity(Some(entry.1), d.severity);
-
-        // Aggregate into all ancestor directories
-        let mut path = rel;
-        while let Some(i) = path.rfind('/') {
-            path = &path[..i];
-            let entry = dir_counts
-                .entry(path.to_string())
-                .or_insert((0, Severity::Low));
-            entry.0 += 1;
-            entry.1 = max_severity(Some(entry.1), d.severity);
+    let files = file_counts(&findings, &scan_root, &canonical_root);
+    let mut dirs = HashMap::new();
+    for (path, &(count, sev)) in &files {
+        for parent in path.ancestors().skip(1) {
+            let entry = dirs.entry(parent).or_insert((0, sev));
+            entry.0 += count;
+            entry.1 = entry.1.min(sev);
         }
     }
 
@@ -210,12 +238,12 @@ async fn get_tree(
             .to_string();
 
         let (finding_count, severity_max) = if is_dir {
-            match dir_counts.get(&rel_path) {
+            match dirs.get(Path::new(&rel_path)) {
                 Some(&(count, sev)) => (count, Some(sev.as_db_str().to_string())),
                 None => (0, None),
             }
         } else {
-            match file_counts.get(&rel_path) {
+            match files.get(Path::new(&rel_path)) {
                 Some(&(count, sev)) => (count, Some(sev.as_db_str().to_string())),
                 None => (0, None),
             }
@@ -430,15 +458,14 @@ async fn get_findings(
     let resolved = resolve_repo_path(&scan_root, &query.path).map_err(map_path_error)?;
 
     let snapshot = load_latest_for_root(&state, &scan_root);
-    let root_str = resolved.root.to_string_lossy();
 
     let mut results: Vec<ExplorerFinding> = snapshot
         .findings
         .iter()
         .enumerate()
         .filter(|(_, d)| {
-            let rel = relativize_path(&d.path, &root_str);
-            rel == resolved.relative
+            relative_finding_path(&d.path, &scan_root, &resolved.root)
+                == Some(Path::new(&resolved.relative))
         })
         .map(|(i, d)| ExplorerFinding {
             scope: snapshot.scope.clone(),

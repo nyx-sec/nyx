@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { ExplorerPage } from '@/pages/ExplorerPage';
@@ -95,7 +95,17 @@ beforeEach(() => {
         );
       if (pathname === '/api/explorer/findings')
         return Promise.resolve(
-          Response.json(path === 'output/shared.py' ? [finding] : []),
+          Response.json(
+            path === 'output/shared.py'
+              ? [
+                  {
+                    ...finding,
+                    message:
+                      'unsanitised data flows from req.body.path → fs.readFile',
+                  },
+                ]
+              : [],
+          ),
         );
       if (pathname === '/api/explorer/tree' && !path)
         return Promise.resolve(
@@ -172,18 +182,37 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('keeps file selection available from Symbols after an invalid deep link', async () => {
-  const router = setup('/explorer?view=code&file=missing.py');
+it('distinguishes an unavailable tree from an empty project and allows retry', async () => {
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let unavailable = true;
+  vi.mocked(fetch).mockImplementation((url, init) => {
+    if (String(url) === '/api/explorer/tree') {
+      return Promise.resolve(
+        Response.json([], { status: unavailable ? 503 : 200 }),
+      );
+    }
+    return original(url, init);
+  });
+  setup('/explorer');
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Could not load files',
+  );
+  expect(screen.queryByText('Select a file.')).toBeNull();
+  unavailable = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('No files to browse.')).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('keeps the file browser available for an invalid analysis link', async () => {
+  const router = setup('/explorer?view=cfg&file=missing.py');
   await screen.findByText('missing.py', { selector: 'code' });
   expect(document.querySelector('.explorer-right')).not.toBeInTheDocument();
   expect(screen.getAllByText(/select a file/i)).toHaveLength(1);
 
-  fireEvent.click(screen.getByRole('button', { name: 'CFG' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Symbols' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Browse files' }));
-  fireEvent.click(
-    screen.getByText('shared.py', { selector: '.tree-node-name' }),
-  );
+  expect(screen.queryByRole('combobox', { name: 'Analysis' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Symbols' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'shared.py' }));
   await screen.findByText('input/shared.py', {
     selector: '.explorer-file-path',
   });
@@ -198,9 +227,11 @@ it('keeps file selection available from Symbols after an invalid deep link', asy
 it('shows code and indexed symbols before requesting function analysis', async () => {
   setup('/explorer?view=code&file=input/shared.py');
   await screen.findByText('input/shared.py line 1');
-  await screen.findByText('loadInput');
+  expect(screen.queryByRole('button', { name: 'loadInput' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Symbols' }));
-  expect(screen.getAllByText('loadInput')).toHaveLength(2);
+  expect(
+    await screen.findByRole('button', { name: 'loadInput' }),
+  ).toBeVisible();
   const debugRequests = () =>
     vi
       .mocked(fetch)
@@ -208,7 +239,9 @@ it('shows code and indexed symbols before requesting function analysis', async (
       .filter((url) => url.startsWith('/api/debug/'));
   expect(debugRequests()).toEqual([]);
 
-  fireEvent.click(screen.getByRole('button', { name: 'CFG' }));
+  fireEvent.change(screen.getByRole('combobox', { name: 'Analysis' }), {
+    target: { value: 'cfg' },
+  });
   await screen.findByText('No functions found in this file.');
   expect(debugRequests()).toEqual([
     '/api/debug/functions?file=input%2Fshared.py',
@@ -217,6 +250,7 @@ it('shows code and indexed symbols before requesting function analysis', async (
 
 it('loads only the selected indexed symbol and reveals additional return inputs on demand', async () => {
   const router = setup('/explorer?view=code&file=input/shared.py');
+  fireEvent.click(await screen.findByRole('button', { name: 'Symbols' }));
   const method = await screen.findByRole('button', { name: 'A::format(6)' });
   const requests = () =>
     vi.mocked(fetch).mock.calls.map(([url]) => String(url));
@@ -249,7 +283,9 @@ it('loads only the selected indexed symbol and reveals additional return inputs 
       'The index records no inputs reaching this return value.',
     ),
   ).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Show 1 closure' }));
+  fireEvent.click(
+    screen.getByRole('checkbox', { name: 'Show 1 anonymous closure' }),
+  );
   fireEvent.click(screen.getByRole('button', { name: 'format::<anon#1>(1)' }));
   expect(
     await screen.findByText(
@@ -258,6 +294,80 @@ it('loads only the selected indexed symbol and reveals additional return inputs 
   ).toBeVisible();
   expect(summaries()).toHaveLength(3);
   expect(requests().filter((url) => url.startsWith('/api/debug/'))).toEqual([]);
+});
+
+const functions = [
+  { name: 'loadInput', line: 1, container: '', func_kind: 'fn' },
+  { name: 'format', line: 2, container: 'A', func_kind: 'method' },
+  { name: 'format', line: 3, container: 'B', func_kind: 'method' },
+].map((fn) => ({ ...fn, param_count: 0, source_caps: [], sink_caps: [] }));
+
+function stubFunctions() {
+  const originalFetch = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((url, init) =>
+    String(url).startsWith('/api/debug/functions?')
+      ? Promise.resolve(Response.json(functions))
+      : originalFetch(url, init),
+  );
+}
+
+it('preserves the selected symbol across analysis, code, and browser Back', async () => {
+  stubFunctions();
+  const router = setup(
+    '/explorer?view=code&file=input/shared.py&panel=symbols&symbol=1&target_id=project',
+  );
+  await screen.findByRole('region', {
+    name: 'Inputs reaching the return value',
+  });
+  fireEvent.change(screen.getByRole('combobox', { name: 'Analysis' }), {
+    target: { value: 'summaries' },
+  });
+  expect(await screen.findByRole('combobox', { name: 'Function' })).toHaveValue(
+    'loadInput',
+  );
+  expect(
+    vi
+      .mocked(fetch)
+      .mock.calls.some(
+        ([url]) =>
+          String(url) ===
+          '/api/debug/summaries?file=input%2Fshared.py&function=loadInput',
+      ),
+  ).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: 'View code' }));
+  expect(
+    await screen.findByRole('button', { name: 'loadInput' }),
+  ).toHaveAttribute('aria-pressed', 'true');
+  expect(new URLSearchParams(router.state.location.search).get('symbol')).toBe(
+    '1',
+  );
+  await act(() => router.navigate(-1));
+  expect(screen.getByRole('combobox', { name: 'Analysis' })).toHaveValue(
+    'summaries',
+  );
+});
+
+it('guards ambiguous function links and keeps file-level analysis available', async () => {
+  stubFunctions();
+  setup(
+    '/explorer?view=ssa&file=input/shared.py&function=format&target_id=project',
+  );
+  await screen.findByText(/matches multiple declarations/);
+  const ambiguous = screen.getAllByRole('option', { name: /ambiguous name/ });
+  expect(ambiguous).toHaveLength(2);
+  for (const option of ambiguous) expect(option).toBeDisabled();
+  expect(
+    vi
+      .mocked(fetch)
+      .mock.calls.some(([url]) => String(url).startsWith('/api/debug/ssa?')),
+  ).toBe(false);
+  fireEvent.change(screen.getByRole('combobox', { name: 'Analysis' }), {
+    target: { value: 'auth' },
+  });
+  expect(
+    await screen.findByText(/Authorization analysis is disabled/),
+  ).toBeVisible();
 });
 
 it('opens both endpoints and an intermediate step in their target working tree', async () => {
@@ -304,7 +414,11 @@ it('opens both endpoints and an intermediate step in their target working tree',
 
 it('keeps the scoped trace while navigating to another file and back to its sink', async () => {
   const router = setup('/explorer?view=code&file=output/shared.py');
-  fireEvent.click(await screen.findByRole('button', { name: /example-rule/ }));
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: /Request body path reaches fs.readFile/,
+    }),
+  );
   fireEvent.click(
     await screen.findByRole('button', {
       name: 'Open step 1, source at input/shared.py:1:3',

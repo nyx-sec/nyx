@@ -17,6 +17,19 @@ export function explorerTreeQuery(path?: string) {
   });
 }
 
+type Hotspot = Pick<TreeEntry, 'path' | 'finding_count' | 'severity_max'>;
+
+export function useExplorerHotspots(active: boolean, targetId?: string) {
+  return useQuery({
+    queryKey: ['explorer', 'hotspots', targetId],
+    queryFn: ({ signal }) => {
+      const qs = targetId ? `?target_id=${encodeURIComponent(targetId)}` : '';
+      return apiGet<Hotspot[]>(`/explorer/hotspots${qs}`, signal);
+    },
+    enabled: active,
+  });
+}
+
 export function useExplorerSymbols(path: string | null, targetId?: string) {
   return useQuery({
     queryKey: ['explorer', 'symbols', path, targetId],

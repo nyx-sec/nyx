@@ -441,6 +441,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explorer_hotspots_include_nested_files_before_tree_navigation() {
+        use crate::patterns::Severity::{High, Low, Medium};
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "app");
+        let state = test_state(root.clone(), 9700);
+        let app = build_router(state.clone());
+        let uri = "/api/explorer/hotspots";
+        assert_eq!(
+            get_json(&app, uri).await,
+            (StatusCode::OK, serde_json::json!([]))
+        );
+
+        let diagnostic = |rule: &str, path: PathBuf, severity| {
+            let mut d = finding(rule, "");
+            d.path = path.to_string_lossy().into_owned();
+            d.severity = severity;
+            d
+        };
+        store_snapshot(
+            &state,
+            &root,
+            "old",
+            "1",
+            &[diagnostic("old", "old.rs".into(), High)],
+        );
+        store_snapshot(
+            &state,
+            &root,
+            "current",
+            "2",
+            &[
+                diagnostic("nested", root.join("deep/x.rs"), Low),
+                diagnostic("another", "./deep/x.rs".into(), High),
+                diagnostic("root", "x.rs".into(), Medium),
+                diagnostic("other", dir.path().join("app-other/x.rs"), High),
+                diagnostic("outside", "../x.rs".into(), High),
+            ],
+        );
+        assert_eq!(
+            get_json(&app, uri).await,
+            (
+                StatusCode::OK,
+                serde_json::json!([
+                    {"path":"deep/x.rs","finding_count":2,"severity_max":"High"},
+                    {"path":"x.rs","finding_count":1,"severity_max":"Medium"}
+                ])
+            )
+        );
+        assert_eq!(
+            get_json(&app, "/api/explorer/hotspots?target_id=other")
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
     async fn explorer_counts_each_finding_once_for_an_unambiguous_local_symbol() {
         use crate::evidence::{FlowStep, FlowStepKind};
         let dir = tempfile::tempdir().unwrap();
@@ -789,6 +846,21 @@ mod tests {
             ).unwrap()];
             diag
         };
+        let mut renamed = traced("edited");
+        renamed.evidence.as_mut().unwrap().flow_steps[0].variable = Some("next_value".into());
+        let mut relocated = traced("same");
+        let step = &mut relocated.evidence.as_mut().unwrap().flow_steps[0];
+        step.step = 2;
+        step.line = 10;
+        step.col = 3;
+        step.file = root.join("example.rs").to_string_lossy().into_owned();
+        let mut over_limit = traced("long");
+        let steps = &mut over_limit.evidence.as_mut().unwrap().flow_steps;
+        steps.resize(501, steps[0].clone());
+        let long_baseline = over_limit.clone();
+        over_limit.evidence.as_mut().unwrap().flow_steps[500].snippet = Some("renamed".into());
+        let mut ambiguous = traced("duplicate");
+        ambiguous.evidence.as_mut().unwrap().flow_steps[0].variable = Some("different".into());
         store_snapshot(
             &state,
             &root,
@@ -800,6 +872,8 @@ mod tests {
                 finding("no-trace", ""),
                 traced("moved"),
                 traced("same"),
+                traced("edited"),
+                long_baseline,
             ],
         );
         store_snapshot(
@@ -808,13 +882,15 @@ mod tests {
             "right",
             "2",
             &[
-                traced("same"),
+                relocated,
                 Diag {
                     line: 2,
                     ..traced("moved")
                 },
-                traced("duplicate"),
+                ambiguous,
                 traced("no-trace"),
+                renamed,
+                over_limit,
             ],
         );
         let app = build_router(state.clone());
@@ -822,9 +898,20 @@ mod tests {
         let (status, diff) = get_json(&app, uri).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(diff["left_scan"]["status"], "completed");
-        let moved = &diff["changed_findings"][0];
+        let changed = diff["changed_findings"].as_array().unwrap();
+        assert_eq!(diff["summary"]["changed_count"], 3);
+        let moved = changed.iter().find(|r| r["rule_id"] == "moved").unwrap();
         assert_eq!(moved["index"], 1);
         assert_eq!(moved["trace_baseline_index"], 3);
+        assert!(moved.get("trace_changed").is_none());
+        let edited = changed.iter().find(|r| r["rule_id"] == "edited").unwrap();
+        assert_eq!(edited["trace_changed"], true);
+        assert_eq!(edited["trace_baseline_index"], 5);
+        assert_eq!(edited["changes"], serde_json::json!([]));
+        assert!(edited.get("evidence").is_none());
+        let long = changed.iter().find(|r| r["rule_id"] == "long").unwrap();
+        assert_eq!(long["trace_baseline_index"], 6);
+        assert_eq!(long["trace_changed"], true);
         for row in diff["unchanged_findings"].as_array().unwrap() {
             if row["rule_id"] == "same" {
                 assert_eq!(row["index"], 0);
@@ -832,6 +919,7 @@ mod tests {
             } else {
                 assert!(row.get("trace_baseline_index").is_none());
             }
+            assert!(row.get("trace_changed").is_none());
             assert!(row.get("evidence").is_none());
         }
         let idx = Indexer::from_pool("_scans", &state.db_pool_for(&root).unwrap()).unwrap();

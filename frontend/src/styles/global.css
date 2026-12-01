@@ -1552,7 +1552,7 @@ tr.selected td {
   min-width: 0;
 }
 .finding-row-rule {
-  font-family: var(--font-mono);
+  font-family: var(--font);
   font-size: var(--text-sm);
   color: var(--accent);
   font-weight: 500;
@@ -5171,6 +5171,11 @@ button.flow-step:not(:disabled):hover {
   padding: var(--space-1) 0;
 }
 .hotspot-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  font: inherit;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -9429,7 +9434,8 @@ input[type='checkbox'] {
 
 .triage-page .finding-row-rule {
   max-width: min(58vw, 620px);
-  font-size: 0.82rem;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
   line-height: 1.35;
 }
 

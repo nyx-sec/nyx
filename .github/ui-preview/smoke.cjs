@@ -79,9 +79,26 @@ async function checkTriageAndSurface(app, page, data) {
   await state.click();
   await app.getByRole('menuitemradio', { name: /^Needs attention\b/ }).click();
   await checkHigh(4);
-  await app
-    .getByRole('searchbox', { name: 'Search findings' })
-    .fill('storage.ts');
+  const search = app.getByRole('searchbox', { name: 'Search findings' });
+  await search.fill('Request body path reaches');
+  await checkHigh(2);
+  for (const operation of ['readFile', 'res.send']) {
+    const f = data['/findings'].findings.find(
+      (row) =>
+        data['/findings/' + row.index]?.evidence?.sink?.snippet === operation &&
+        data['/findings/' + row.index]?.evidence?.source,
+    );
+    assert.ok(f, 'Missing fixture finding for ' + operation);
+    const link = rows.getByRole('link', {
+      name: 'Request body path reaches ' + operation,
+      exact: true,
+    });
+    assert.equal(
+      await link.getAttribute('href'),
+      `/targets/${f.target_id}/scans/${f.scan_id}/findings/${f.index}`,
+    );
+  }
+  await search.fill('storage.ts');
   await checkHigh(3);
   const reviewed = data['/findings'].findings.find(
     (f) => f.triage_state === 'investigating',
@@ -90,8 +107,10 @@ async function checkTriageAndSurface(app, page, data) {
     reviewed,
     'The sample should include a finding under investigation',
   );
-  await app.getByTitle(reviewed.rule_id, { exact: true }).click();
+  const rule = app.getByTitle(reviewed.rule_id, { exact: true });
+  await rule.click();
   await checkHigh(1);
+  assert.equal(await rule.getAttribute('aria-pressed'), 'true');
   await state.click();
   await app.getByRole('menuitemradio', { name: /^Open\s+0$/ }).click();
   await app
@@ -102,7 +121,7 @@ async function checkTriageAndSurface(app, page, data) {
   await app.getByRole('menuitemradio', { name: /^Investigating\s+1$/ }).click();
   await checkHigh(1);
   const finding = rows.getByRole('link', {
-    name: reviewed.rule_id,
+    name: 'No authentication check recorded before readFile',
     exact: true,
   });
   assert.equal(
@@ -113,6 +132,12 @@ async function checkTriageAndSurface(app, page, data) {
   assert.equal(
     await app.locator('.status-control').getAttribute('data-fingerprint'),
     reviewed.fingerprint,
+  );
+  assert.equal(
+    (
+      await app.locator('.status-control .status-value').innerText()
+    ).toLowerCase(),
+    'investigating',
   );
   assert.equal(await high.count(), 0);
 
@@ -206,12 +231,31 @@ async function checkTraceDiff(app, page, data) {
     pair,
     'The two scans should contain the renamed local in a matched trace',
   );
+  const comparePath = `/scans/compare/${previous.id}/${current.id}`;
   await app.locator('aside a[href="/"]').click();
-  await app.getByRole('link', { name: 'Trace diff', exact: true }).click();
+  const overviewCompare = app.getByRole('link', {
+    name: 'Compare scans',
+    exact: true,
+  });
+  assert.equal(await overviewCompare.getAttribute('href'), comparePath);
+  await overviewCompare.click();
+  const detailPath = `/targets/${pair.target_id}/scans/${current.id}/findings/${pair.index}`;
+  const row = app.locator(
+    '[data-section="changed"] .compare-row-actions:has(> a[href="' +
+      detailPath +
+      '"])',
+  );
+  const trace = row.getByRole('link', { name: 'Trace changed', exact: true });
+  const href = new URL(
+    await trace.getAttribute('href'),
+    'https://preview.test',
+  );
+  assert.equal(href.pathname, comparePath);
+  assert.equal(href.searchParams.get('tab'), 'trace');
+  assert.equal(href.searchParams.get('trace'), pair.fingerprint);
+  await trace.press('Enter');
   const picker = app.getByRole('combobox', { name: 'Matched finding' });
-  assert.equal(await picker.inputValue(), '');
-  assert.equal(await app.locator('.trace-diff').count(), 0);
-  await picker.selectOption(pair.fingerprint);
+  assert.equal(await picker.inputValue(), pair.fingerprint);
   const change = app.getByRole('region', { name: 'Replaced' }).first();
   for (const [side, marker, scanId, index] of [
     ['Left', 'const data =', previous.id, pair.trace_baseline_index],
@@ -248,6 +292,11 @@ async function checkTraceDiff(app, page, data) {
     'Expanded trace columns should fit the narrow viewport',
   );
   await page.setViewportSize({ width: 1280, height: 720 });
+  await app.locator('aside a[href="/"]').click();
+  await app.getByRole('link', { name: 'Trace diff', exact: true }).click();
+  assert.equal(await picker.inputValue(), pair.fingerprint);
+  assert.equal(await picker.getByRole('option').count(), 1);
+  await change.waitFor();
 }
 
 async function checkFindingHistory(app, data) {
@@ -366,6 +415,55 @@ async function checkFindingDetail(app, page, data) {
   );
 }
 
+async function checkExplorerHotspots(app, page, data) {
+  await app.locator('aside a[href="/explorer"]').click();
+  const network = app.getByRole('button', { name: /^network\b/ });
+  assert.equal(await network.getAttribute('aria-expanded'), 'false');
+  const hotspots = app.getByRole('button', { name: 'Hotspots', exact: true });
+  await hotspots.press('Enter');
+  const list = app.locator('.explorer-hotspot-list');
+  const paths = ['storage.ts', 'network/httpClient.ts'];
+  await list.getByText(paths[1], { exact: true }).waitFor();
+  assert.deepEqual(
+    await list.locator('.hotspot-name').allTextContents(),
+    paths,
+  );
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const path of paths) {
+    const file = list.getByRole('button').filter({ hasText: path });
+    assert.ok(
+      await file.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return box.left >= -1 && box.right <= innerWidth + 1;
+      }),
+      'Hotspot should fit the phone viewport: ' + path,
+    );
+    await file.press('Enter');
+    await app.locator('.explorer-file-path[title="' + path + '"]').waitFor();
+    const toolbar = await app.locator('.explorer-file-header').boundingBox();
+    assert.ok(
+      toolbar && toolbar.height <= 104,
+      'File toolbar should leave room for code on a phone',
+    );
+    const code = app.locator('.code-viewer-body .line-content').first();
+    const sample = data['/files?path=' + encodeURIComponent(path)];
+    await code.filter({ hasText: sample.lines[0].content }).waitFor();
+    assert.equal(await code.innerText(), sample.lines[0].content);
+    assert.equal(await file.getAttribute('aria-current'), 'true');
+  }
+  const analysis = app.getByRole('combobox', { name: 'Analysis' });
+  assert.equal(await analysis.inputValue(), '');
+  await analysis.selectOption('summaries');
+  const back = app.getByRole('button', { name: 'View code', exact: true });
+  assert.equal(await analysis.inputValue(), 'summaries');
+  await back.press('Enter');
+  await app.locator('.code-viewer-body .code-line').first().waitFor();
+  assert.equal(await analysis.inputValue(), '');
+  assert.equal(await back.count(), 0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 async function checkReturnInputs(app, page) {
   await app.locator('aside a[href="/config"]').click();
   await app.getByLabel('Theme', { exact: true }).selectOption('dark');
@@ -389,14 +487,16 @@ async function checkReturnInputs(app, page) {
     );
   }
   await page.setViewportSize({ width: 1280, height: 720 });
-  await coverage.getByRole('link', { name: 'Browse functions' }).click();
-  await app.getByText('labels.py', { exact: true }).first().click();
+  const browse = coverage.getByRole('link', { name: 'Browse functions' });
+  assert.equal(await browse.getAttribute('href'), '/explorer?panel=symbols');
+  await browse.click();
   await app
-    .getByRole('heading', { name: 'Function inputs', exact: true })
-    .waitFor();
-  const symbol = app
-    .getByRole('button', { name: /^format_label\(2\)/ })
-    .first();
+    .getByRole('button', { name: 'labels.py', exact: true })
+    .press('Enter');
+  const symbol = app.getByRole('button', {
+    name: 'format_label(2)',
+    exact: true,
+  });
   await symbol.waitFor();
   const diagram = app.getByRole('region', {
     name: 'Inputs reaching the return value',
@@ -677,6 +777,7 @@ async function main() {
     await checkTraceDiff(app, page, data);
     await checkFindingHistory(app, data);
     await checkFindingDetail(app, page, data);
+    await checkExplorerHotspots(app, page, data);
     await checkReturnInputs(app, page);
     assert.deepEqual(errors, []);
   } finally {

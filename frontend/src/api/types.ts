@@ -264,6 +264,7 @@ export interface FieldChange {
 
 export interface ChangedFinding extends ComparedFinding {
   changes: FieldChange[];
+  trace_changed?: boolean;
 }
 
 export interface CompareResponse {

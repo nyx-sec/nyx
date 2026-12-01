@@ -12,11 +12,6 @@
   color: var(--accent);
 }
 
-.indexed-symbol .symbol-open {
-  margin-inline-start: auto;
-  color: var(--accent);
-}
-
 .return-inputs-function {
   display: block;
   font: var(--weight-semibold) var(--text-sm) var(--font-mono);

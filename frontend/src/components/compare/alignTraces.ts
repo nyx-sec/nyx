@@ -9,7 +9,7 @@ import { sourcePath } from '../../utils/sourceLocation';
 export const MAX_TRACE_STEPS = 500;
 
 export interface TraceHunk {
-  kind: 'common' | 'inserted' | 'removed' | 'replaced';
+  kind: 'common' | 'locations' | 'inserted' | 'removed' | 'replaced';
   left: FlowStep[];
   right: FlowStep[];
 }
@@ -40,19 +40,24 @@ export function canCompareTrace(
 }
 
 function stepKey(step: FlowStep, root?: string) {
-  const snippet = step.snippet?.trim();
-  // A recorded expression, variable or callee can follow a step across line
-  // shifts. With only a kind and file, retain its exact location as evidence.
+  // Keep these content fields in sync with saved_trace_changed on the server.
   return JSON.stringify([
     step.kind,
     sourcePath(step.file, root),
-    step.function,
-    step.variable,
-    step.callee,
-    snippet || null,
+    step.function || null,
+    step.variable || null,
+    step.callee || null,
+    step.snippet?.trim() || null,
     !!step.is_cross_file,
-    snippet || step.variable || step.callee ? null : [step.line, step.col],
   ]);
+}
+
+function matchedKind(left: FlowStep, right: FlowStep): 'common' | 'locations' {
+  // Without a recorded expression, show both locations when they differ.
+  const hasContent = left.snippet?.trim() || left.variable || left.callee;
+  return !hasContent && (left.line !== right.line || left.col !== right.col)
+    ? 'locations'
+    : 'common';
 }
 
 /** Align ordered occurrences, preserving repeated steps and each scan's locations. */
@@ -97,11 +102,17 @@ export function alignTraces(
     const startRight = j;
     const common =
       i < left.length && j < right.length && before[i] === after[j];
+    const match = common ? matchedKind(left[i], right[j]) : undefined;
     if (common) {
       do {
         i++;
         j++;
-      } while (i < left.length && j < right.length && before[i] === after[j]);
+      } while (
+        i < left.length &&
+        j < right.length &&
+        before[i] === after[j] &&
+        matchedKind(left[i], right[j]) === match
+      );
     } else {
       while (i < left.length || j < right.length) {
         if (i < left.length && j < right.length && before[i] === after[j])
@@ -118,13 +129,13 @@ export function alignTraces(
         }
       }
     }
-    const kind = common
-      ? 'common'
-      : i === startLeft
+    const kind =
+      match ??
+      (i === startLeft
         ? 'inserted'
         : j === startRight
           ? 'removed'
-          : 'replaced';
+          : 'replaced');
     hunks.push({
       kind,
       left: left.slice(startLeft, i),

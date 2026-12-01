@@ -1,0 +1,162 @@
+.explorer-page .explorer-file-header {
+  min-height: 0;
+  padding: 12px 16px;
+}
+
+.explorer-page .explorer-file-header:empty {
+  display: none;
+}
+
+.explorer-page .explorer-file-header-top {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.explorer-page .explorer-file-header-copy {
+  display: flex;
+  flex: 1 1 12rem;
+  width: auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.explorer-page .explorer-file-path {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.explorer-file-status,
+.explorer-finding-meta {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.explorer-analysis-controls,
+.explorer-function-control,
+.explorer-finding-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.explorer-analysis-controls,
+.explorer-analysis-select {
+  max-width: 100%;
+}
+
+.explorer-analysis-select {
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.explorer-page-code .explorer-analysis-select {
+  width: 8rem;
+}
+
+.explorer-function-control .function-selector-field,
+.explorer-function-control .function-selector-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.explorer-function-control .function-selector-toggle {
+  margin: 0;
+  white-space: normal;
+}
+
+.explorer-page .tree-node {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  background: transparent;
+  border-block: 0;
+  border-right: 0;
+}
+
+.explorer-page .tree-node:hover {
+  background: var(--bg-secondary);
+}
+
+.explorer-page .tree-node.selected {
+  background: var(--accent-light);
+}
+
+.explorer-page .tree-node:focus-visible {
+  outline-offset: -2px;
+}
+
+.explorer-page .explorer-right > .explorer-right-section:first-child {
+  min-height: 0;
+}
+
+.explorer-page .explorer-selected-finding h3 {
+  font-size: var(--text-sm);
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
+
+.explorer-file-findings h3 span {
+  margin-left: 4px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.explorer-page .explorer-finding-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.explorer-page .explorer-finding-item:is(:hover, :focus-visible) {
+  background: var(--bg-secondary);
+}
+
+.explorer-page .explorer-finding-item.active {
+  background: var(--accent-light);
+  border-color: var(--accent);
+}
+
+.explorer-finding-title {
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 1201px) {
+  .explorer-page.explorer-page-with-inspector {
+    grid-template-columns: minmax(190px, 21%) minmax(0, 1fr) minmax(245px, 26%);
+  }
+}
+
+@media (max-width: 768px) {
+  .explorer-page .explorer-file-header {
+    padding: 10px 12px;
+  }
+}
+
+.explorer-tree-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}

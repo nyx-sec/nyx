@@ -2,6 +2,7 @@
 
 use crate::commands::scan::Diag;
 use crate::database::index::{Indexer, ScanRecord};
+use crate::evidence::FlowStep;
 use crate::server::app::AppState;
 use crate::server::models::{
     self, ChangedFinding, CompareResponse, CompareScanInfo, CompareSummary, ComparedFinding,
@@ -548,11 +549,6 @@ async fn compare_scans(
     let completed_pair = left_info.status == "completed"
         && right_info.status == "completed"
         && left_info.id != right_info.id;
-    let has_trace = |diag: &Diag| {
-        diag.evidence
-            .as_ref()
-            .is_some_and(|ev| !ev.flow_steps.is_empty())
-    };
     visit_finding_groups(
         &fingerprint_index(&left_findings),
         &fingerprint_index(&right_findings),
@@ -560,15 +556,26 @@ async fn compare_scans(
             for (&li, &ri) in left.iter().zip(right) {
                 // Duplicate fingerprints still contribute to the existing counts, but
                 // their scan-order pairing cannot identify corresponding traces.
-                let trace_baseline_index = (completed_pair
-                    && left.len() == 1
-                    && right.len() == 1
-                    && has_trace(&left_findings[li])
-                    && has_trace(&right_findings[ri]))
-                .then_some(li);
-                let finding = scoped_view(ri, &right_findings[ri], &right_scope);
-                let changes = compute_field_changes(&left_findings[li], &right_findings[ri]);
-                if changes.is_empty() {
+                let before = &left_findings[li];
+                let after = &right_findings[ri];
+                let trace_pair = before
+                    .evidence
+                    .as_ref()
+                    .zip(after.evidence.as_ref())
+                    .map(|(a, b)| (&a.flow_steps, &b.flow_steps))
+                    .filter(|(a, b)| {
+                        completed_pair
+                            && left.len() == 1
+                            && right.len() == 1
+                            && !a.is_empty()
+                            && !b.is_empty()
+                    });
+                let trace_baseline_index = trace_pair.map(|_| li);
+                let trace_changed =
+                    trace_pair.is_some_and(|(a, b)| saved_trace_changed(a, b, &scan_root));
+                let finding = scoped_view(ri, after, &right_scope);
+                let changes = compute_field_changes(before, after);
+                if changes.is_empty() && !trace_changed {
                     unchanged_findings.push(ComparedFinding {
                         fingerprint: fp.to_owned(),
                         trace_baseline_index,
@@ -578,6 +585,7 @@ async fn compare_scans(
                     changed_findings.push(ChangedFinding {
                         fingerprint: fp.to_owned(),
                         trace_baseline_index,
+                        trace_changed,
                         finding,
                         changes,
                     });
@@ -666,6 +674,31 @@ async fn compare_scans(
         unchanged_findings,
         verdict_diff,
     }))
+}
+
+/// Compare ordered content in a single pass, including traces too long for
+/// side-by-side alignment. Coordinate shifts alone are not content edits.
+fn saved_trace_changed(left: &[FlowStep], right: &[FlowStep], root: &Path) -> bool {
+    fn file<'a>(path: &'a str, root: &Path) -> &'a Path {
+        let path = Path::new(path);
+        path.strip_prefix(root)
+            .or_else(|_| path.strip_prefix("."))
+            .unwrap_or(path)
+    }
+    left.len() != right.len()
+        || left.iter().zip(right).any(|(a, b)| {
+            std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind)
+                || file(&a.file, root) != file(&b.file, root)
+                || a.snippet.as_deref().unwrap_or_default().trim()
+                    != b.snippet.as_deref().unwrap_or_default().trim()
+                || a.function.as_deref().unwrap_or_default()
+                    != b.function.as_deref().unwrap_or_default()
+                || a.variable.as_deref().unwrap_or_default()
+                    != b.variable.as_deref().unwrap_or_default()
+                || a.callee.as_deref().unwrap_or_default()
+                    != b.callee.as_deref().unwrap_or_default()
+                || a.is_cross_file != b.is_cross_file
+        })
 }
 
 /// Compare two Diags with the same fingerprint and return field-level changes.
