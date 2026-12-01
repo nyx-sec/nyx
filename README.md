@@ -7,13 +7,13 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
 [![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxscan.dev%2Fdocs-blue)](https://nyxscan.dev/docs/)
+[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
 
 English · [简体中文](./README.zh-CN.md)
 </div>
 
 
-<p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx browser walkthrough, from starting a scan to inspecting a finding and recording a triage decision" width="900"/></p>
+<p align="center"><img src="assets/screenshots/demo.gif" alt="A reviewer follows a request path to readFile, inspects the source, and marks the finding as investigating in Nyx." width="900"/></p>
 
 ## What Nyx finds
 
@@ -25,7 +25,7 @@ You can also teach Nyx about project-specific functions. For example, a custom r
 
 ## Quick start
 
-Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo with Rust 1.89 or later.
+Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo to install the published crate. [Build from source](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
@@ -47,7 +47,7 @@ This runs the static checks and prints findings with their locations. The `--no-
 nyx serve .
 ```
 
-Nyx opens the local UI at `http://localhost:9700`. Choose **Start scan**, then open a finding to inspect the source lines and follow its data flow. [Browser UI guide](docs/serve.md)
+By default, Nyx opens the local UI at `http://127.0.0.1:9700`. Choose **Start scan**, review the target and start the scan. Open a finding to inspect the source lines and follow its data flow. [Browser UI guide](docs/serve.md)
 
 ## Review a finding
 
@@ -65,7 +65,7 @@ Record your decision and a note in the UI. With triage sync enabled (the default
 
 ## Use in CI
 
-<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx terminal scan showing finding locations and the path from source to sink" width="820"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx scans ledger-service in the terminal and reports findings with file and line locations." width="820"/></p>
 
 Use the console for local review, JSON for scripts and SARIF for code-scanning dashboards. This command writes a SARIF report and exits with code 1 if an active finding has High severity.
 
@@ -118,7 +118,7 @@ For mutually recursive functions, Nyx refines the summaries until they stabilize
 
 Nyx builds a local SQLite index during the first scan. On the next scan, it can reuse a file’s findings when the contents and analysis settings match and the cross-file information it used is still valid.
 
-In the example above, appending a comment to `storage.py` can leave both callers’ results reusable. If the helper starts passing an argument into a database query, Nyx rechecks callers that depended on that part of its summary, even when their own source files are untouched. Use `--index off` for a one-off scan or `--index rebuild` to rebuild the index.
+In the example above, appending a comment to `storage.py` can leave both callers’ results reusable. If the helper starts passing an argument into a database query, Nyx rechecks callers that depended on that part of its summary, even when their own source files are untouched. Run `nyx index status .` to see the database path in your platform’s local data directory. Use `--index off` for a one-off scan or `--index rebuild` to rebuild the index.
 
 ## Language coverage
 

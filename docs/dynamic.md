@@ -1,14 +1,6 @@
 # Dynamic verification
 
-Static analysis tells you a sink is reachable from a source. Dynamic
-verification tries to prove it. When verification is on, Nyx builds a small
-harness around each finding, runs it in a sandbox against a curated payload
-set, and stamps the result onto `evidence.dynamic_verdict`.
-
-It is a second signal, not a replacement for review. A `Confirmed` verdict
-means Nyx triggered the sink in its harness with an attacker-controlled
-payload and proved the benign control stayed clean. `NotConfirmed` means the
-harness ran but nothing fired. Neither verdict closes a finding on its own.
+Static analysis identifies potential flows from a source to a sink. When verification is enabled, Nyx checks eligible findings in a sandboxed harness and records the observed outcome in `evidence.dynamic_verdict`. A confirmed harness result still needs review in the application’s original context.
 
 Default Nyx builds include the `dynamic` feature. Custom
 `--no-default-features` builds run static-only unless rebuilt with
@@ -16,9 +8,7 @@ Default Nyx builds include the `dynamic` feature. Custom
 
 ## How confirmation works
 
-Every cap that can be verified ships a curated corpus of payload pairs: at
-least one vulnerable payload and one benign control. The verifier runs both
-through the same harness and compares.
+The verifier uses curated inputs and paired benign controls for differential checks.
 
 - The vulnerable payload must fire the sink. A payload "fires" when an
   oracle predicate matches the observed behavior, not when a string appears
@@ -26,10 +16,7 @@ through the same harness and compares.
 - The benign control must stay clean. It exercises the same code path with a
   value that a correct implementation handles safely.
 
-A finding is `Confirmed` only when at least one vulnerable payload fires and
-every paired benign control stays clean. This differential rule is what keeps
-the verifier from confirming a finding just because the harness echoed an
-input.
+Nyx compares a test input and its benign control. If both trigger the same observation, that comparison is inconclusive. A finding-specific out-of-band callback can independently supply confirmation. The detailed outcome is recorded in `dynamic_verdict.differential`.
 
 Oracles are behavioral, scoped to the cap:
 
@@ -71,39 +58,23 @@ slower and noisier; reach for it when tuning payloads or chasing coverage.
 
 | Status | Meaning |
 | --- | --- |
-| `Confirmed` | A vulnerable payload fired the sink and every benign control stayed clean. |
-| `PartiallyConfirmed` | The sink was reached but no oracle marker was observed. The exploit chain did not complete. Treat as a strong lead, not a proof. |
-| `NotConfirmed` | The harness ran but no payload fired. The path is likely infeasible or the corpus does not cover this shape. The original finding stays open until reviewed. |
+| `Confirmed` | The verifier observed the expected behavior with a clean paired control or obtained independent callback evidence. |
+| `PartiallyConfirmed` | The harness reached the sink. The verifier did not observe the expected effect. |
+| `NotConfirmed` | The harness ran without observing the expected behavior. The finding stays open for review. |
 | `Inconclusive` | Nyx could not finish the check. Carries a typed reason (build failed, spec derivation failed, sandbox error, policy denied, and others). |
 | `Unsupported` | Nyx did not attempt the finding. Carries a typed reason (language unsupported, entry kind unsupported, no payloads for cap, confidence below threshold, no sound oracle). |
 
-When a `Confirmed` sink sits behind a recognized input-validation or
-output-sanitization guard (Spring `@PreAuthorize`, Express `helmet`, Nest
-`@UseGuards`, Django `@permission_classes`), the verdict demotes to
-`ConfirmedWithKnownGuard` and the guard names land on
-`differential.known_guards`. Authentication-only filters do not trigger the
-demotion, since they do not mitigate injection.
-
-`PartiallyConfirmed` is deliberate. It marks the cases where engine work can
-ratchet without the tool overstating what it proved.
+A recognized input validator or output sanitizer such as `ValidationPipe` or `helmet` can change the detailed outcome to `differential.verdict = ConfirmedWithKnownGuard`. The top-level status remains `Confirmed`. Matched names appear in `differential.known_guards`. Login and role checks alone do not establish input validation.
 
 ## Capability coverage
 
-Caps split into two groups. Data-style injection (SQL, command, path,
-SSRF, XSS) uses language-neutral payload bytes (`' OR 1=1--`, `../../etc/passwd`,
-a callback URL), so the harness emitter for any language can carry them. The
-caps below have language-specific payloads (a Java gadget chain is not a
-Python pickle), so each language is curated on its own.
-
-A checkmark means a tuned per-language payload set ships for that cell. Cells
-without a checkmark in the data-style rows still run, falling back to the
-language-neutral payload union.
+A checkmark identifies a language-specific test set. “Union” means the verifier can use the shared inputs for that capability. A blank cell has no language-specific set. A result also depends on a supported entry point, a working toolchain, and an observable effect.
 
 | Cap | Py | JS | TS | Java | PHP | Ruby | Go | Rust | C | C++ |
 | --- | -- | -- | -- | ---- | --- | ---- | -- | ---- | - | --- |
 | Command / code injection | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | SQL injection | union | union | union | union | union | union | union | ✓ | union | union |
-| Path traversal | union | union | union | union | union | union | union | ✓ | union | union |
+| Path traversal | union | union | union | ✓ | union | union | union | ✓ | union | union |
 | SSRF | union | union | union | union | union | union | union | ✓ | union | union |
 | XSS | union | union | union | union | union | union | union | ✓ | union | union |
 | Format string | | | | | | | | | ✓ | |
@@ -179,8 +150,7 @@ nyx scan --unsafe-sandbox    # alias for --backend process
 nyx scan --harden strict     # full process-backend lockdown
 ```
 
-Docker is the preferred backend. It mounts only the entry file's directory and
-blocks outbound network by default. Nyx binds a loopback OOB listener at scan
+The Docker backend mounts the harness work directory and any filesystem stubs prepared for the check. Its default network policy blocks outbound connections. Nyx binds a loopback OOB listener at scan
 start for callback-style payloads (SSRF, blind SSTI). When the bind succeeds,
 Docker switches to bridge networking with a host-gateway route so the harness
 can reach the listener; OOB payloads are skipped if the bind fails.
@@ -261,24 +231,11 @@ toolchains differ from the original run.
 
 ## Configuration
 
-```toml
-[scanner]
-verify                = true        # run dynamic verification after static analysis
-verify_all_confidence = false       # include findings below Confidence::Medium
-verify_backend        = "auto"      # auto | docker | process | firecracker
-harden_profile        = "standard"  # standard | strict
-```
-
-Set `verify = false` to make scans static-only unless the command line
-overrides it. See [Configuration](configuration.md) for the full table.
+In 0.9.0 the file loader keeps the built-in verification defaults. Use `--no-verify` for a static-only run, or select **Skip dynamic verification** when starting a scan in the browser. See the [configuration reference](configuration.md#scanner).
 
 ## Event log
 
-Nyx writes verdict events to:
-
-```text
-~/.cache/nyx/dynamic/events.jsonl
-```
+Verdict events are stored in the platform cache under `nyx/dynamic/events.jsonl`, usually `~/.cache/nyx/dynamic/events.jsonl` on Linux or `~/Library/Caches/nyx/dynamic/events.jsonl` on macOS.
 
 Each line is a JSON object with a versioned envelope:
 
@@ -325,7 +282,7 @@ with the new binary. Programmatic readers should use
 
 ### Sampling
 
-`[telemetry]` in `nyx.toml` controls event retention:
+Configure event retention under `[telemetry]` in `nyx.local`.
 
 ```toml
 [telemetry]
@@ -336,7 +293,7 @@ sample_rate_other     = 1.0
 
 `sample_rate_other` accepts `0.0` to `1.0` and applies to `NotConfirmed` and
 `Unsupported` verdicts. The decision is deterministic for a given `spec_hash`.
-Confirmed, Inconclusive, and rank-delta events are always kept by default.
+By default, Nyx retains all verdicts. `keep_all_confirmed` covers both Confirmed and PartiallyConfirmed. Rank-delta events are independent of verdict sampling.
 
 Set `NYX_NO_TELEMETRY=1` to disable event writes.
 
@@ -352,9 +309,7 @@ Feedback is written to the local event log. Nyx does not upload it.
 
 ## Determinism
 
-Every random source is seeded from the spec hash, so two runs of the same spec
-produce identical payloads and identical verdicts. `scripts/check_no_unseeded_rand.sh`
-audits the tree for unseeded `rand` usage on every CI run.
+The verifier uses a generator seeded from the spec hash for repeatable choices. Observed results can also depend on the toolchain, sandbox, and runtime availability.
 
 ## Limitations
 
@@ -366,20 +321,8 @@ audits the tree for unseeded `rand` usage on every CI run.
   verdict. The build-time choice is recorded on the verify trace as
   `entry_invocation` (`mode=entry_function` or `mode=direct_sink`). When no
   enclosing entry can be derived the harness falls back to driving the sink
-  directly, and that fallback can over-confirm a guard it never executes. Read
-  a `direct_sink` `Confirmed` as "this sink is reachable and fires on attacker
-  input," not "this exact code path has no in-line mitigation." Framework-level
-  guards (auth middleware, helmet) are also recognized and demote to
-  `ConfirmedWithKnownGuard`.
-- Per-language payload curation is uneven. Command and code injection ship for
-  all ten languages; the classic data-style injection caps (SQL, path
-  traversal, SSRF, XSS) ship a tuned set for Rust and fall back to a
-  language-neutral payload union elsewhere; the framework-specific caps are
-  curated for the languages where they occur. The matrix above is the precise
-  state.
-- A `NotConfirmed` verdict is not a clean bill. It means the harness did not
-  fire, which can be an infeasible path or a corpus that does not cover the
-  shape. Keep reviewing `NotConfirmed` findings.
+  directly. A `direct_sink` confirmation establishes behavior at the isolated sink. The original handler’s reachability and guards still need review.
+- Language and framework coverage depends on the capability. The coverage table distinguishes language-specific checks from shared checks.
 - The process backend is weaker isolation than Docker. Use `--backend docker`
   or `--harden strict` for untrusted code, and never `--unsafe-sandbox` in CI.
 - Real-corpus acceptance rows (OWASP Benchmark, NodeGoat, Juice Shop, and the

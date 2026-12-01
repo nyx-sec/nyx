@@ -1,35 +1,41 @@
-"""Record a static preview from the PR's loopback server and public test fixtures."""
+"""Record a static preview or run a capture command against a seeded local server."""
 import argparse
 import json
 import os
+import re
 import shutil
+import socket
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURES = REPO / "tests/fixtures/realistic"
-ORIGIN = "http://127.0.0.1:19754"
+LOOPBACK = build_opener(ProxyHandler({}))
 
 
-def api(path, params=None, body=None, token=None):
-    url = ORIGIN + "/api/" + path
+def request(origin, path, params=None, body=None, token=None):
+    url = origin + "/api/" + path
     if params:
         url += "?" + urlencode(params)
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Nyx-CSRF"] = token
     data = None if body is None else json.dumps(body).encode()
-    with urlopen(Request(url, data=data, headers=headers), timeout=30) as response:
+    with LOOPBACK.open(Request(url, data=data, headers=headers), timeout=30) as response:
         result = response.read()
         return json.loads(result) if result else None
 
 
-def scan(token):
+def scan(api, token):
     job = api("scans", body={"verify": False}, token=token)
     for _ in range(240):
         current = api("scans/" + job["job_id"])
@@ -41,12 +47,26 @@ def scan(token):
     raise TimeoutError("Sample scan did not complete")
 
 
-def capture(project, output):
+def copy_typescript(source, destination, marketing):
+    if not marketing:
+        shutil.copyfile(source, destination)
+        return
+    # These three fixture files annotate the source lines for scanner regression tests.
+    text = re.sub(r"(?ms)^/\*\*\n.*?^ \*/\n", "", source.read_text())
+    text = re.sub(r"(?m)^//[^\n]*\n|[ \t]+// (?:taint |SSRF sink:)[^\n]*", "", text)
+    destination.write_text(text)
+
+
+def seed_scans(api, project, marketing):
     token = api("session")["csrf_token"]
     network = project / "network"
     network.mkdir()
     for src in (FIXTURES.parent / "cross_file_ts_ssrf").glob("*.ts"):
-        shutil.copyfile(src, network / src.name)
+        copy_typescript(src, network / src.name, marketing)
+    if marketing:
+        sources = FIXTURES.parent / "real_world"
+        shutil.copyfile(sources / "go/state/double_close.go", project / "file_events.go")
+        shutil.copyfile(sources / "c/cfg/resource_leak_branches.c", project / "file_reader.c")
     (project / "labels.py").write_text(
         'def format_label(first, last):\n    return first + " " + last\n'
     )
@@ -54,10 +74,10 @@ def capture(project, output):
     shutil.copyfile(FIXTURES / "path_traversal/path_traversal.py", reports)
     storage_fixture = FIXTURES / "fs_promises/path_traversal_fs_promises_require.ts"
     storage = project / "storage.ts"
-    shutil.copyfile(storage_fixture, storage)
-    first = scan(token)
+    copy_typescript(storage_fixture, storage, marketing)
+    first = scan(api, token)
     storage.unlink()
-    previous = scan(token)
+    previous = scan(api, token)
     # A local rename changes a saved trace excerpt while preserving the matching
     # finding and the program's output. These files are only scanned statically.
     router = network / "router.ts"
@@ -67,13 +87,26 @@ def capture(project, output):
         .replace("res.json({ data });", "res.json({ data: reply });")
     )
     shutil.copyfile(FIXTURES / "path_traversal/path_traversal_safe.py", reports)
-    shutil.copyfile(storage_fixture, storage)
-    current = scan(token)
+    copy_typescript(storage_fixture, storage, marketing)
+    current = scan(api, token)
 
-    record_scans(project, output, [first, previous, current], token)
+    rows = api("findings")["findings"]
+    if not rows:
+        raise RuntimeError("The reviewed fixture must contain clickable findings")
+    decision = rows[-1]
+    note = "Review the file boundary."
+    if marketing:
+        decision = next((row for row in rows if row["rule_id"] == "state-double-close"
+                         and Path(row["path"]).name == "file_events.go"), None)
+        if decision is None:
+            raise RuntimeError("The file_events.go fixture is missing its double-close finding")
+        note = "Check which caller owns the file handle."
+    api("triage", body={"fingerprints": [decision["fingerprint"]],
+                        "state": "investigating", "note": note}, token=token)
+    return [first, previous, current]
 
 
-def record_scans(project, output, runs, token):
+def record_scans(api, project, output, runs):
     routes = {}
 
     def record(endpoint, **query):
@@ -82,9 +115,6 @@ def record_scans(project, output, runs, token):
         return routes[key]
 
     rows = api("findings")["findings"]
-    assert rows, "The reviewed fixture must contain clickable findings"
-    api("triage", body={"fingerprints": [rows[-1]["fingerprint"]],
-                        "state": "investigating", "note": "Review the file boundary."}, token=token)
 
     for path in ("overview", "overview/trends", "health", "targets", "findings", "findings/filters",
                  "scans", "triage", "triage/audit", "triage/suppress", "triage/sync-status",
@@ -152,35 +182,117 @@ def record_scans(project, output, runs, token):
     output.write_text(data)
 
 
+def saved_trace_pair(api, database, runs):
+    _, previous, current = runs
+    if [row["id"] for row in api("scans")] != runs[::-1]:
+        raise RuntimeError("The capture requires its three completed fixture scans in order")
+    # Job completion is visible before the final database transaction commits.
+    # Read the stored versions to check what the history and comparison UI can reopen.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        for _ in range(40):
+            rows = db.execute(
+                "SELECT id, finding_count, findings_json FROM scans "
+                "WHERE id IN (?, ?) AND status = 'completed' AND findings_json IS NOT NULL",
+                (previous, current),
+            ).fetchall()
+            if len(rows) == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Previous and current scan snapshots were not persisted")
+    saved = {}
+    for scan_id, count, payload in rows:
+        saved[scan_id] = json.loads(payload)
+        if not count or len(saved[scan_id]) != count:
+            raise RuntimeError(f"Incomplete saved findings for scan {scan_id}")
+
+    def has_snippet(finding, text):
+        return any(text in (step.get("snippet") or "") for step in finding["evidence"]["flow_steps"])
+
+    comparison = api("scans/compare", {"left": previous, "right": current})
+    for row in comparison["changed_findings"]:
+        if not row.get("trace_changed"):
+            continue
+        before = saved[previous][row["trace_baseline_index"]]
+        after = saved[current][row["index"]]
+        if has_snippet(before, "const data =") and has_snippet(after, "const reply ="):
+            return row["fingerprint"]
+    raise RuntimeError("The saved comparison is missing the fixture's edited trace")
+
+
+def capture_database(api, process, project):
+    for _ in range(100):
+        if process.poll() is not None:
+            raise RuntimeError("Preview server exited")
+        try:
+            if api("health")["scan_root"] != str(project):
+                raise RuntimeError("Loopback server belongs to a different project")
+            break
+        except URLError:
+            time.sleep(0.2)
+    else:
+        raise TimeoutError("Preview server did not become ready")
+
+    targets = api("targets")
+    if len(targets) != 1 or targets[0]["path"] != str(project):
+        raise RuntimeError("The capture target registry is not isolated")
+    database = Path(targets[0]["db_path"]).resolve()
+    if not database.is_relative_to(project.parent):
+        raise RuntimeError("The capture database is outside the temporary directory")
+    return database
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?", help="write static preview routes to this file")
     parser.add_argument("--browser-check", action="store_true")
+    parser.add_argument("--run-command", nargs=argparse.REMAINDER, metavar="COMMAND",
+                        help="run the remaining command with NYX_URL and SCAN_ROOT after seeding")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="nyx-ui-") as directory:
-        tmp = Path(directory)
-        config = tmp / "config/nyx"
+    if args.run_command is None and not args.output:
+        parser.error("provide an output path or --run-command COMMAND")
+    if args.run_command is not None and (not args.run_command or args.output or args.browser_check):
+        parser.error("--run-command needs a command and runs without an output path or --browser-check")
+    if os.name != "posix":
+        parser.error("isolated Nyx capture requires a Unix or macOS home directory")
+
+    binary = str(args.binary.resolve())
+    with tempfile.TemporaryDirectory(prefix="nyx-ui-", dir="/tmp" if sys.platform == "darwin" else None) as directory:
+        tmp = Path(directory).resolve()
+        capture_home = tmp / "home"
+        capture_home.mkdir()
+        config = (capture_home / "Library/Application Support/nyx" if sys.platform == "darwin"
+                  else tmp / "config/nyx")
         config.mkdir(parents=True)
         (config / "nyx.local").write_text("[runs]\npersist=true\n[scanner]\nverify=false\n")
         project = tmp / "ledger-service"
         project.mkdir()
-        env = dict(os.environ, XDG_CONFIG_HOME=str(tmp / "config"), XDG_DATA_HOME=str(tmp / "data"))
-        with subprocess.Popen([str(args.binary.resolve()), "serve", str(project), "--no-browser",
-                               "--port", "19754"], env=env) as process:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("NYX_")}
+        env.update(HOME=str(capture_home), XDG_CONFIG_HOME=str(tmp / "config"),
+                   XDG_DATA_HOME=str(tmp / "data"), XDG_CACHE_HOME=str(tmp / "cache"),
+                   XDG_STATE_HOME=str(tmp / "state"))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        origin = f"http://127.0.0.1:{port}"
+        api = partial(request, origin)
+        with subprocess.Popen([binary, "serve", str(project), "--no-browser", "--host", "127.0.0.1",
+                               "--port", str(port)], env=env, cwd=tmp) as process:
             try:
-                for _ in range(100):
-                    if process.poll() is not None:
-                        raise RuntimeError("Preview server exited")
-                    try:
-                        api("health")
-                        break
-                    except URLError:
-                        time.sleep(0.2)
-                capture(project, args.output)
-                if args.browser_check:
-                    subprocess.run(["node", str(Path(__file__).with_name("smoke.cjs")),
-                                    str(args.output), ORIGIN], check=True)
+                database = capture_database(api, process, project)
+                runs = seed_scans(api, project, marketing=bool(args.run_command))
+                if args.run_command:
+                    fingerprint = saved_trace_pair(api, database, runs)
+                    command_env = dict(os.environ, NYX_URL=origin, SCAN_ROOT=str(project), NYX_BIN=binary,
+                                       NYX_PREVIOUS_SCAN_ID=runs[1], NYX_CURRENT_SCAN_ID=runs[2],
+                                       NYX_TRACE_FINGERPRINT=fingerprint)
+                    subprocess.run(args.run_command, env=command_env, check=True)
+                else:
+                    record_scans(api, project, args.output, runs)
+                    if args.browser_check:
+                        subprocess.run(["node", str(Path(__file__).with_name("smoke.cjs")),
+                                        str(args.output), origin], check=True)
             finally:
                 process.terminate()
 

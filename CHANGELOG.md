@@ -89,6 +89,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Fixes
 
+- The GitHub Action installs Nyx 0.9.0 by default.
 - Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 - Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
@@ -97,6 +98,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Dependencies
 
+- The frontend development lockfile updates `cross-spawn` to 7.1.0.
 - `chrono` is replaced by `jiff` 1.0 (timestamps keep the `+00:00` RFC 3339 format). `rusqlite` 0.41 (with `r2d2_sqlite` 0.36), `tokio` 1.54, and `h2` 0.4.20 for RUSTSEC-2026-0258.
 
 ### Known limitations

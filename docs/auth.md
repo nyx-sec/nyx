@@ -1,6 +1,6 @@
 # Auth analysis
 
-Rust is the stable target. Python and Go shipped precision work as of 0.7.0 (FastAPI cross-file dependencies, Go DAO-helper filtering, same-file caller-scope IPA) and are usable on real codebases. Ruby, Java, JavaScript, and TypeScript have rule scaffolding in [`src/auth_analysis/config.rs`](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/config.rs) but no benchmark corpus yet; treat findings there as preview.
+Nyx checks authorization in Rust, Python, Go, Ruby, Java, JavaScript, and TypeScript. Coverage depends on the route, framework, and data-access patterns Nyx recognizes. Full and AST modes run the standalone checks. Their findings have Low confidence and identify the operation to review. The optional Rust taint variant can also record a source-to-sink flow. [Rule IDs and severities](rules.md#auth-analysis)
 
 ## What it catches
 
@@ -8,7 +8,7 @@ The Rust rule is `rs.auth.missing_ownership_check`. It fires when a request hand
 
 It looks for these authorization patterns in the function body and flags the call when none are present:
 
-- A call to a recognised authorization helper. Defaults: `check_ownership`, `has_ownership`, `require_ownership`, `ensure_ownership`, `is_owner`, `authorize`, `verify_access`, `has_permission`, `can_access`, `can_manage`, plus `*_membership` and `require_{group,org,workspace,tenant,team}_member` variants. Extend in `[analysis.languages.rust]`.
+- A call to a recognised authorization helper. Defaults: `check_ownership`, `has_ownership`, `require_ownership`, `ensure_ownership`, `is_owner`, `authorize`, `verify_access`, `has_permission`, `can_access`, `can_manage`, plus `*_membership` and `require_{group,org,workspace,tenant,team}_member` variants. Extend `authorization_check_names` under `[analysis.languages.rust.auth]`.
 - An ownership-equality check on a row reference: `if owner_id != user.id { return 403 }` or any `field_id != self_actor` shape. The check writes `AuthCheck` evidence back to the row-fetch arguments via `AnalysisUnit.row_field_vars`.
 - A self-actor reference: `let user = require_auth(...).await?` followed by use of `user.id`, `user.user_id`, `user.uid`. The actor is recognised from typed extractor params (`Extension<Session>`, `CurrentUser`, etc.) and from typed helper bindings.
 - A typed extractor wrapper that proves route-level capability/policy enforcement, meilisearch-style `GuardedData<ActionPolicy<X>, _>`. Recognised by outer wrapper name (last segment, case-insensitive `starts_with`), so `GuardedData<ActionPolicy<X>, Data<AuthController>>` is classified by the outer `GuardedData` rather than by whether an inner generic arg substring-matches `auth`. Configured via `policy_guard_names` (Rust default: `["Guarded"]`), and kept distinct from authentication-only wrappers so the pattern doesn't pollute regular call recognition.
@@ -125,13 +125,13 @@ For non-route Go units, a parameter whose declared type is a bounded primitive s
 
 Real Go HTTP handlers always carry a framework-request-typed param (`*http.Request`, `*gin.Context`, `echo.Context`, `*fiber.Ctx`); per-framework route extractors set `include_id_like_typed=true` so id-shaped path params survive on real routes. The filter only fires when the unit was not classified as a route handler, so helpers like `func GetRunByRepoAndID(ctx, repoID, runID int64)` are recognised as DAO callees and the ownership check is expected at the calling route handler, not inside the helper.
 
-## Same-file caller-scope IPA
+## Authorization inherited from callers
 
 When a private helper is called only from authorized route handlers in the same file, the caller's auth checks lift onto the helper as synthetic `is_route_level=true` `AuthCheck` entries.
 
 - Iterated to a small fixpoint so transitive chains (route to mid_helper to leaf_helper) are covered.
 - Refuses to authorize helpers with no in-file caller, helpers called from a mix of authorized and unauthorized callers, and helpers called only from un-lifted helpers.
-- Cross-file caller-scope lifting is not implemented yet.
+- In full mode, a helper in another file can inherit checks across one call when every observed caller has a qualifying route-level authorization check. A route whose check becomes visible only after cross-file router resolution cannot establish that fact in pass 1. [Cross-file caller-scope tests](https://github.com/nyx-sec/nyx/blob/master/tests/auth_cross_file_caller_scope_tests.rs)
 
 This closes the FastAPI / Django / Flask shape where a route authenticates via decorator or dependency, then delegates to a private helper that performs the sink.
 
@@ -152,7 +152,7 @@ Receiver type drives the classification when SSA type facts are available, so `c
 
 ## What it can't catch
 
-- Non-Rust frameworks, in practice. Scaffolding exists; coverage doesn't.
+- Framework-specific or application-specific guards outside the recognized route and authorization patterns can lead to missing or spurious findings.
 - Type-system authorization. A typestate pattern that makes unauthenticated handlers fail to compile (`fn endpoint(user: AuthenticatedUser<Admin>)`) is invisible. This is mostly fine because the type system already enforced the check, but the rule won't credit it.
 - Authorization performed only via macros that the AST doesn't expose as a recognisable call.
 - Cross-async-boundary actor binding. If the handler awaits `let user = require_auth(...).await?` and then spawns a task that uses `user.id` after a `tokio::spawn`, the spawn body is treated as a separate scope.
@@ -175,13 +175,18 @@ Run them together; if both fire for the same site, treat it as the same finding 
 ### Add a project-specific authorization helper
 
 ```toml
-[[analysis.languages.rust.rules]]
-matchers = ["require_subscription", "ensure_paid_seat"]
-kind     = "sanitizer"
-cap      = "unauthorized_id"
+[analysis.languages.rust.auth]
+authorization_check_names = ["require_subscription", "ensure_paid_seat"]
 ```
 
-The same rule recognised in the standalone analyser also strips `Cap::UNAUTHORIZED_ID` for the taint-based variant.
+For the optional Rust taint analysis, configure a sanitizer separately if the helper validates the scoped identifier.
+
+```toml
+[[analysis.languages.rust.rules]]
+matchers = ["require_subscription", "ensure_paid_seat"]
+kind = "sanitizer"
+cap = "unauthorized_id"
+```
 
 ### Add a project-specific typed-extractor policy wrapper
 
@@ -204,18 +209,18 @@ Inline:
 db.insert(widget_id, value)?;  // nyx:ignore rs.auth.missing_ownership_check
 ```
 
-Or filter by severity / confidence in CI:
+To include standalone auth findings in a severity-filtered scan, include Low confidence:
 
 ```bash
-nyx scan . --severity ">=MEDIUM" --min-confidence medium
+nyx scan . --severity ">=MEDIUM" --min-confidence low
 ```
 
 ## In the UI
 
-Auth findings render alongside taint findings in the [browser UI](serve.md). The flow visualiser shows the sink call, the actor reference when one was found, and any helper-summary path the engine traversed; the How to fix panel mirrors the rule's recommendation.
+Standalone auth findings show the rule, operation, and recorded location in the browser. Taint-based findings can also show the recorded flow. [Browser UI](serve.md)
 
-<p align="center"><img src="assets/screenshots/docs/serve-finding-detail.png" alt="Nyx finding detail: numbered source, call and sink walk with a How to fix panel and an inline evidence object" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-finding-detail.png" alt="Recorded flow in storage.ts shows the path from req.body.path to readFile, with source lines for both steps." width="900"/></p>
 
 ## Benchmark corpus
 
-The Rust auth corpus at [`tests/benchmark/corpus/rust/auth/`](https://github.com/nyx-sec/nyx/tree/master/tests/benchmark/corpus/rust/auth/) covers the recognised authorization patterns, true-positive controls, typed-extractor guard injection, and the project-level web-framework gate (full-Cargo.toml fixtures under `safe_non_web_rust_project/` and `unsafe_actix_web_project_no_check/`). Per-row metrics live under the Rust auth row in `tests/benchmark/RESULTS.md`.
+The benchmark includes auth cases for each supported auth language. The Rust cases exercise ownership checks, typed extractors, and the project-level web-framework gate. Framework regression tests also exercise caller-scoped queries, route middleware, and role guards. [Benchmark manifest](https://github.com/nyx-sec/nyx/blob/master/tests/benchmark/ground_truth.json) · [Framework tests](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/framework_tests.rs)

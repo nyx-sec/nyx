@@ -1,6 +1,6 @@
 # Benchmark Results
 
-Current baseline (2026-05-26):
+Historical baseline (2026-05-26):
 
 | Metric    | File-level | Rule-level | CI floor |
 |-----------|------------|------------|----------|
@@ -114,9 +114,7 @@ Fixtures are minimal reproducers of the unsafe pattern, not verbatim upstream co
 
 ## CI floor
 
-CI fails the build if rule-level precision drops below 0.861, recall below 0.944, or F1 below 0.901. Floors sit roughly 8 percentage points below the live baseline. A single-case flip is about 0.6 pp on this corpus, so the headroom absorbs honest FP/TN trades while still tripping on a class-level regression. Floors only move up, when a durable improvement lands. Never relax them to paper over a regression.
-
-The gate runs in the `benchmark-gate` job in `.github/workflows/ci.yml`. Thresholds are encoded at the bottom of `tests/benchmark_test.rs`.
+See the [benchmark gate](README.md#regression-gate-ci) for current thresholds and the command to run it.
 
 ## Recent changes
 
