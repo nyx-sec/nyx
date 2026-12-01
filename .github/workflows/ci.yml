@@ -517,6 +517,9 @@ jobs:
       - name: cargo package (verify build)
         run: cargo package --allow-dirty
 
+      - name: Verify CLI-only build
+        run: cargo run --locked --no-default-features --bin nyx -- --version
+
   benchmark-gate:
     name: benchmark-gate
     runs-on: ubuntu-latest

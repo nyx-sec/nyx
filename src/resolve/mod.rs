@@ -757,6 +757,7 @@ pub fn build_module_graph(roots: &[PathBuf]) -> ModuleGraph {
 }
 
 /// UI scans also track filenames that can change an unchanged import's resolution.
+#[cfg(feature = "serve")]
 pub(crate) fn build_ui_module_graph(root: &Path) -> ModuleGraph {
     let mut graph = ModuleGraph::empty();
     graph.source_paths_fingerprint = Some(0);
