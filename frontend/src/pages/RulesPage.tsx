@@ -164,6 +164,9 @@ export function RulesPage() {
   const query = params.get('q') ?? '';
   const language = params.get('language') ?? '';
   const kind = params.get('kind') ?? '';
+  const rawStatus = params.get('status');
+  const status =
+    rawStatus === 'enabled' || rawStatus === 'disabled' ? rawStatus : '';
   const custom = params.get('custom') === '1';
   const catalog = useMemo(() => catalogById(data ?? []), [data]);
   const selected = id ? catalog.get(id) : undefined;
@@ -182,6 +185,7 @@ export function RulesPage() {
       if (language && rule.language !== language) continue;
       const group = rule.is_gated ? 'gated_sink' : rule.kind;
       if (kind && group !== kind) continue;
+      if (status && rule.enabled !== (status === 'enabled')) continue;
       if (custom && !rule.is_custom) continue;
       if (
         term &&
@@ -195,7 +199,7 @@ export function RulesPage() {
       else result.set(group, [rule]);
     }
     return result;
-  }, [catalog, query, language, kind, custom]);
+  }, [catalog, query, language, kind, status, custom]);
 
   const listRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -215,7 +219,7 @@ export function RulesPage() {
 
   useLayoutEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [query, language, kind, custom]);
+  }, [query, language, kind, status, custom]);
 
   if (isLoading) return <LoadingState message="Loading rules…" />;
   if (error) return <ErrorState error={error} />;
@@ -223,6 +227,10 @@ export function RulesPage() {
   const chips = [
     { field: 'language', label: language && languageName(language) },
     { field: 'kind', label: kind && (groups.get(kind) ?? kind) },
+    {
+      field: 'status',
+      label: status && (status === 'enabled' ? 'Enabled' : 'Disabled'),
+    },
     { field: 'custom', label: custom && 'Custom only' },
   ].filter((chip) => chip.label);
   const listUrl = '/rules' + search;
@@ -288,6 +296,15 @@ export function RulesPage() {
                   </option>
                 ))}
               </select>
+              <select
+                aria-label="Rule status"
+                value={status}
+                onChange={(e) => update({ status: e.target.value }, true)}
+              >
+                <option value="">Any status</option>
+                <option value="enabled">Enabled</option>
+                <option value="disabled">Disabled</option>
+              </select>
               <label>
                 <input
                   type="checkbox"
@@ -316,8 +333,8 @@ export function RulesPage() {
                           to={'/rules/' + encodeURIComponent(rule.id) + search}
                           aria-current={id === rule.id ? 'page' : undefined}
                         >
-                          <span className="catalog-name">{ruleName(rule)}</span>
-                          {!rule.enabled && (
+                          <span className="catalog-name">{ruleName(rule)}</span>{' '}
+                          {!rule.enabled && status !== 'disabled' && (
                             <span className="catalog-off">Off</span>
                           )}
                           {!custom && rule.is_custom && <small>Custom</small>}

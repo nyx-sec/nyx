@@ -133,3 +133,41 @@ it('recovers from empty filters and stale detail links', async () => {
     await screen.findByRole('link', { name: 'SQL Injection' }),
   ).toBeVisible();
 });
+
+it('filters by effective status and keeps that choice when returning from a rule', async () => {
+  const user = userEvent.setup();
+  const disabled = {
+    ...findingClass,
+    enabled: false,
+    required_setting: 'scanner.example',
+  };
+  vi.mocked(apiGet).mockImplementation(async (path) =>
+    path === '/rules' ? [disabled, sink] : [],
+  );
+  const router = open();
+  await user.click(await screen.findByRole('button', { name: 'Filters' }));
+  const status = screen.getByRole('combobox', { name: 'Rule status' });
+  await user.selectOptions(status, 'disabled');
+  const row = screen.getByRole('link', { name: 'SQL Injection' });
+  expect(screen.queryByRole('link', { name: /fetch/ })).not.toBeInTheDocument();
+  await user.click(row);
+  await user.click(screen.getByRole('link', { name: 'Back to Rules' }));
+  expect(router.state.location.search).toBe('?status=disabled');
+  expect(status).toHaveValue('disabled');
+  await user.selectOptions(status, 'enabled');
+  expect(screen.getByRole('link', { name: /fetch/ })).toBeVisible();
+  expect(
+    screen.queryByRole('link', { name: /SQL Injection/ }),
+  ).not.toBeInTheDocument();
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Kind' }),
+    'class',
+  );
+  expect(screen.getByRole('status')).toHaveTextContent('No matching rules.');
+  await user.click(
+    screen.getByRole('button', { name: 'Remove Enabled filter' }),
+  );
+  expect(status).toHaveValue('');
+  expect(router.state.location.search).toBe('?kind=class');
+  expect(screen.getByRole('link', { name: /SQL Injection Off/ })).toBeVisible();
+});
