@@ -12,7 +12,7 @@
 [English](./README.md) · 简体中文
 </div>
 
-<p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx 浏览器界面演示：发起扫描，查看一条告警的证据并记录审查结论" width="900"/></p>
+<p align="center"><img src="assets/screenshots/demo.gif" alt="审查者在 Nyx 中追踪从请求参数到 readFile 的数据流，查看源码，并将这条告警标记为调查中。" width="900"/></p>
 
 ## Nyx 能发现哪些问题
 
@@ -64,7 +64,7 @@ Nyx 会在浏览器中打开本地界面 `http://localhost:9700`。点击 **Star
 
 ## 在 CI 中使用
 
-<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx 终端扫描演示：定位告警，并查看从输入来源到相关操作的数据流" width="820"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="在终端中运行 Nyx 扫描 ledger-service，查看告警及其所在文件和行号。" width="820"/></p>
 
 在本地审查时可以直接查看终端输出，脚本可以读取 JSON，代码扫描平台可以导入 SARIF。下面的命令会写入一份 SARIF 报告。如果存在处于活动状态的 High 级告警，退出码为 1。
 

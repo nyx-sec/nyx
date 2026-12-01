@@ -25,7 +25,7 @@ Starting a scan from the UI runs dynamic verification on `Confidence >= Medium`
 findings by default. Check "Skip dynamic verification" in the scan modal to get
 a fast static-only result. See [Dynamic verification](dynamic.md) for details.
 
-<p align="center"><img src="assets/screenshots/docs/serve-overview.png" alt="Nyx UI overview: total findings, severity breakdown, language and category distribution, top affected files" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-overview.png" alt="The ledger-service overview shows its health score, recent finding counts, and changes since the previous scan." width="900"/></p>
 
 ## What it serves, and what it doesn't
 
@@ -104,11 +104,11 @@ The findings list is filterable by severity, confidence, category, language, rul
 
 Finding detail shows the selected run and up to seven earlier runs for the same project. The history strip distinguishes a matching finding, a scan that did not report it, and unavailable evidence. A unique match opens the finding saved in that run.
 
-<p align="center"><img src="assets/screenshots/docs/serve-findings-list.png" alt="Nyx findings list: 13 findings filtered by severity/confidence/rule, with status badges, file paths, and language tags" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-findings-list.png" alt="Findings in storage.ts and network/httpClient.ts are listed with severity and source locations." width="900"/></p>
 
 Clicking through opens the **flow visualiser**: a numbered walk from source to sink with the snippet at each step, cross-file markers when the path leaves the current file, the rule's "How to fix" guidance, and the engine's evidence object inline.
 
-<p align="center"><img src="assets/screenshots/docs/serve-finding-detail.png" alt="Nyx finding detail: HIGH taint-unsanitised-flow showing source → call → sink steps, How to fix guidance, and evidence panel" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-finding-detail.png" alt="Recorded flow in storage.ts shows the path from req.body.path to readFile, with source lines for both steps." width="900"/></p>
 
 Engine notes call out when precision was bounded for that finding (`OriginsTruncated`, `PointsToTruncated`, `WorklistCapped`, `PredicateStateWidened`, `SsaLoweringBailed`, etc.). Each note carries a direction tag: `under-report` means the emitted flow is real and the result set is a lower bound; `over-report` means widening dropped a guard; `bail` means analysis aborted before producing a trustworthy result. `--require-converged` in the CLI drops over-report and bail notes for strict gates.
 
@@ -118,7 +118,7 @@ Each finding carries a triage state: `open`, `investigating`, `false_positive`, 
 
 Changing status keeps each finding’s note, including during bulk updates. Clear the note in its editor to remove it. If two project paths share a legacy triage database, Nyx blocks project-specific edits because those records have no project identifier.
 
-<p align="center"><img src="assets/screenshots/docs/serve-triage.png" alt="Nyx triage page: 13 findings need attention, severity breakdown, Findings/Suppression rules/Audit log tabs, rule chips, Investigate buttons" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-triage.png" alt="The triage queue shows the readFile finding in storage.ts marked as investigating." width="900"/></p>
 
 State writes are persisted to SQLite immediately, and (when `[server].triage_sync = true`, default on) mirrored to `.nyx/triage.json` in the project root. Commit that file:
 
@@ -134,7 +134,7 @@ Explorer shows source from the working tree and symbols from the project's scan 
 
 Select a function in **Symbols** to see which inputs the index traced to its return value. Nyx reads the selected function's saved summary on demand.
 
-<p align="center"><img src="assets/screenshots/docs/serve-explorer.png" alt="Nyx explorer: file tree with per-file finding counts, syntax-highlighted Python source with red sink marker on the os.system line, file-summary right rail with findings" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-explorer.png" alt="Explorer shows network/httpClient.ts selected in Hotspots, with the fetch call highlighted beside its finding." width="900"/></p>
 
 The path query string preselects a file: `/explorer?file=src/handler.rs`.
 
@@ -142,7 +142,7 @@ The path query string preselects a file: `/explorer?file=src/handler.rs`.
 
 Past runs are persisted when `[runs].persist = true` (off by default to avoid disk growth on heavy users). When persistence is on, `/scans` lists historical runs.
 
-<p align="center"><img src="assets/screenshots/docs/serve-scans.png" alt="Nyx scans list: completed scan run with root, duration, finding count, languages, and started timestamp" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-scans.png" alt="Scan history shows three completed ledger-service runs with durations and finding counts." width="900"/></p>
 
 Each run drills into a detail page with files scanned, findings count, duration, languages, and a per-pass timing breakdown.
 
@@ -150,7 +150,7 @@ Full, CFG, and taint scans started from the UI build the index on first use and 
 
 The next UI scan refreshes the index after a CLI scan or an interrupted index update. Adding or removing JavaScript or TypeScript files can also trigger a refresh because it can change which file an import resolves to. AST-only scans rebuild their summaries each time.
 
-<p align="center"><img src="assets/screenshots/docs/serve-scan-detail.png" alt="Nyx scan detail: Summary tab with files scanned, findings, duration, languages; Details panel with Scan ID, Root, Engine version, started/finished timestamps; Timing breakdown bar showing Walk/Pass 1/Call Graph/Pass 2/Post" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-scan-detail.png" alt="The latest ledger-service scan summary shows files scanned, findings, and time spent in each analysis phase." width="900"/></p>
 
 Compare two scans to see which findings appeared, disappeared, or returned. In **Trace Diff**, select a finding with a unique match and a saved trace in both completed runs. The view shows changed steps in trace order and folds the common steps. Select a step to read its recorded evidence.
 
@@ -160,7 +160,7 @@ The retention cap is `[runs].max_runs` (default 100). Each run can also optional
 
 Every rule the engine knows about, built-in plus user-added. Each row shows the matchers, kind (source / sanitiser / sink), capability, language, and how many findings it produced in the latest scan. Filter by language, by kind, or by free text.
 
-<p align="center"><img src="assets/screenshots/docs/serve-rules.png" alt="Nyx rules page: 218 rules with language/kind dropdowns and a matcher search; rows showing rule title, language, kind (SOURCE/SANITIZER/SINK), cap, and finding count" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-rules.png" alt="The rule catalog shows Path Traversal / Arbitrary File Access selected, with its rule ID and capability." width="900"/></p>
 
 User-added rules can be deleted from this page; built-ins are immutable. Built-ins live in `src/labels/<lang>.rs` and `src/patterns/<lang>.rs`; user-added entries write to `nyx.local`.
 
@@ -168,7 +168,7 @@ User-added rules can be deleted from this page; built-ins are immutable. Built-i
 
 A live config editor. Reads the merged config (`nyx.conf` + `nyx.local`), lets you flip switches and add custom source / sanitizer / sink rules, and writes back to `nyx.local`. Changes apply to the next scan; the running server uses its initial config snapshot.
 
-<p align="center"><img src="assets/screenshots/docs/serve-config.png" alt="Nyx config page: General settings (analysis mode, max file size, excluded extensions, attack-surface ranking), Triage Sync toggle, Sources section with language/matcher/capability dropdowns and a per-language matcher table" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-config.png" alt="The configuration overview shows the theme, triage sync, and effective scanner settings." width="900"/></p>
 
 The custom-rule form picks a language, a matcher (function or property name), and a capability. The capability list matches the `Cap` bitflags the taint engine uses; see [rules.md](rules.md#capability-list-for-custom-rules) for what each one means.
 

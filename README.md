@@ -13,7 +13,7 @@ English · [简体中文](./README.zh-CN.md)
 </div>
 
 
-<p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx browser walkthrough, from starting a scan to inspecting a finding and recording a triage decision" width="900"/></p>
+<p align="center"><img src="assets/screenshots/demo.gif" alt="A reviewer follows a request path to readFile, inspects the source, and marks the finding as investigating in Nyx." width="900"/></p>
 
 ## What Nyx finds
 
@@ -65,7 +65,7 @@ Record your decision and a note in the UI. With triage sync enabled (the default
 
 ## Use in CI
 
-<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx terminal scan showing finding locations and the path from source to sink" width="820"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx scans ledger-service in the terminal and reports findings with file and line locations." width="820"/></p>
 
 Use the console for local review, JSON for scripts and SARIF for code-scanning dashboards. This command writes a SARIF report and exits with code 1 if an active finding has High severity.
 

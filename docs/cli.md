@@ -104,7 +104,7 @@ console, JSON, or SARIF output with their `triage_state` and optional
 
 `--fail-on` returns a non-zero exit code when the threshold trips, so CI jobs fail without further wiring:
 
-<p align="center"><img src="assets/screenshots/docs/cli-failon.png" alt="nyx scan with --fail-on HIGH against a small fixture: three HIGH taint findings printed, followed by exit=1 from the shell" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/cli-failon.png" alt="Nyx reports high-severity findings in ledger-service. The shell shows exit status 1 for --fail-on HIGH." width="900"/></p>
 
 Quality-category and rollup-prone Low findings are filtered down by default. The footer tells you exactly what got dropped and which knob to turn:
 
@@ -283,7 +283,7 @@ nyx index status [PATH]
 
 Display index statistics (file count, size, last modified) for the given path.
 
-<p align="center"><img src="assets/screenshots/docs/cli-idxstatus.png" alt="nyx index status output: project name, index path under the platform config dir, exists/size/modified fields" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/cli-idxstatus.png" alt="Nyx shows the ledger-service SQLite index path, last indexed time, and file size." width="900"/></p>
 
 ---
 
@@ -380,9 +380,9 @@ Manage configuration.
 
 ### `nyx config show`
 
-Print the effective merged configuration as TOML. Useful for sanity-checking what the scanner is actually using after `nyx.conf` and `nyx.local` merge:
+Show configuration overrides as TOML. Use `nyx config show --all` to see the full effective configuration.
 
-<p align="center"><img src="assets/screenshots/docs/cli-configshow.png" alt="nyx config show output: TOML dump of the merged scanner config showing [scanner] mode/min_severity/excluded_extensions/excluded_directories, [database] settings, and resolved engine toggles" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/cli-configshow.png" alt="Nyx lists four overrides for backwards analysis, the low-severity finding limit, minimum severity, and scan mode." width="900"/></p>
 
 ### `nyx config path`
 

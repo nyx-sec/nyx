@@ -92,7 +92,7 @@ AST-only mode gives structural pattern matches without taint.
 
 In the browser UI, taint findings render as a numbered flow walk, one step per hop the engine took:
 
-<p align="center"><img src="../assets/screenshots/docs/serve-finding-detail.png" alt="Nyx finding detail: HIGH taint-unsanitised-flow with numbered source, call and sink steps and How to fix guidance" width="900"/></p>
+<p align="center"><img src="../assets/screenshots/docs/serve-finding-detail.png" alt="Recorded flow in storage.ts shows the path from req.body.path to readFile, with source lines for both steps." width="900"/></p>
 
 ## Example
 

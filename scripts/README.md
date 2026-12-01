@@ -7,7 +7,7 @@ Local helpers for repo-wide checks and a couple of one-off tools.
 | `fix.sh`                 | Apply all auto-fixes (clippy, fmt, eslint, prettier), then run tests.                         |
 | `check.sh`               | Verify only (no fixes). Mirrors the GitHub Actions CI workflow.                               |
 | `cached-cargo-test.sh`   | Wrap `cargo test` with a source-hash cache; concurrent invocations of the same args share one run. |
-| `capture-screenshots.mjs`| Capture the README stills and demo GIF from a running `nyx serve`. Needs Playwright and ffmpeg. |
+| `capture-screenshots.mjs`| Capture the README, docs and website media against three saved scans. |
 | `frame-screenshots.py`   | Wrap a PNG in the brand mint-cyan gradient. Called by `capture-screenshots.mjs` as its final phase, but can be run standalone. |
 
 Fixers stream their output (so you can see what changed); tests run quietly and
@@ -47,55 +47,23 @@ some_function`) are fast on their own and just clutter the cache.
 
 ## Capture screenshots
 
-Regenerates `assets/screenshots/*.png` and `assets/screenshots/demo.gif` for
-the README and `docs/`. Requires Playwright, ffmpeg, and Python 3 with
-Pillow on PATH, plus a running `nyx serve` on `$NYX_URL` (default
-`http://127.0.0.1:9876`). The served scan root must have no prior scans.
+Build Nyx with the current frontend, install the preview's pinned Playwright and Chromium, and have Python 3 with Pillow, ffmpeg, and freeze on PATH.
 
-```bash
-node scripts/capture-screenshots.mjs --stills   # only PNGs
-node scripts/capture-screenshots.mjs --gif      # only the GIF
-node scripts/capture-screenshots.mjs --all      # both
+```sh
+npm ci --prefix frontend
+npm run build --prefix frontend
+cargo build --release --locked
+npm ci --prefix .github/ui-preview
+(cd .github/ui-preview && npx playwright install chromium)
+node scripts/capture-screenshots.mjs --all
 ```
 
-The script writes a synthetic demo to `$SCAN_ROOT` (default
-`/tmp/nyx-demo-app`). V1 has four endpoints and produces a 5-hop CMDi
-taint flow that the GIF drills into. After scan #1 the script overwrites
-the demo with V2 (just that one flow) and runs scan #2 via the API, so
-the overview trend chart shows findings going down.
+The recorder starts a loopback server in a temporary home and scans three revisions of `ledger-service`. Chromium records the walkthrough as it happens, including pointer movement, clicks and scrolling. The tour pauses on the finding’s source and sink and on the changed lines from two saved scans. The terminal capture scans a copy of the same project.
 
-Stills are captured in two phases:
+Use `--stills` for the UI screenshots, `--gif` for the browser tour, `--cli` for the terminal assets, or `--combo` for the terminal-to-browser tour. The default output is `assets/screenshots`. Set `NYX_BIN` to use another Nyx build or `OUT_DIR` to stage a set before copying it.
 
-- After scan #1 (more findings): `serve-findings-list.png`,
-  `serve-finding-detail.png`.
-- After scan #2 (trend established): `serve-overview.png`,
-  `serve-triage.png`, `serve-explorer.png`, `serve-scans.png`,
-  `serve-scan-detail.png`, `serve-rules.png`, `serve-config.png`.
+To also generate the website's unframed PNGs, WebPs, videos and poster, set `NYXSCAN_DIR` to the destination media directory.
 
-Then `frame-screenshots.py` runs over every captured PNG and wraps it in
-the brand mint-led four-corner gradient (1800x1113 outer, 1600x992 inner,
-12px rounded corners: TL `#72f3d7`, TR `#ff6aa2`, BL `#f8c56b`, BR
-`#4cc9ff`). Finally,
-`docs/serve-overview.png` is copied to the top-level `overview.png`
-because that is the path the README references.
-
-GIF storyboard:
-
-1. Empty dashboard with the "Run your first scan" prompt.
-2. Click `Start Scan` in the header bar to open the modal.
-3. Confirm in the modal and wait for the scan to finish.
-4. Back to the overview, scroll down through the cards, scroll back.
-5. Click `Findings` in the sidebar.
-6. Click the 5-hop taint row.
-7. On the finding detail, expand Evidence, Analysis Notes, and
-   Confidence Reasoning.
-8. Open the triage status dropdown and dismiss it.
-9. Navigate to `/debug/call-graph` for the closing visual.
-
-To frame an existing PNG without re-capturing:
-
-```bash
-python3 scripts/frame-screenshots.py path/to/foo.png [...]
+```sh
+NYXSCAN_DIR=../nyxscan.dev/assets/screenshots node scripts/capture-screenshots.mjs --all
 ```
-
-Run with no args to re-frame every PNG under `assets/screenshots/`.
