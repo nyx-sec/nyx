@@ -813,56 +813,50 @@ export function TriagePage() {
     [suppressionData],
   );
 
-  const stateCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const finding of findings) {
-      const state = finding.triage_state || 'open';
-      counts[state] = (counts[state] ?? 0) + 1;
-    }
-    counts.all = findings.length;
-    counts.needs_attention = (counts.open ?? 0) + (counts.investigating ?? 0);
-    return counts;
-  }, [findings]);
-
-  const matchingFindings = useMemo(() => {
+  const searchResults = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return findings.filter((finding) => {
-      const state = finding.triage_state || 'open';
-      if (triageFilter === 'needs_attention') {
-        if (state !== 'open' && state !== 'investigating') return false;
-      } else if (triageFilter !== 'all' && state !== triageFilter) {
-        return false;
-      }
-      return (
-        !query ||
-        `${finding.rule_id} ${finding.path} ${finding.message ?? ''}`
-          .toLowerCase()
-          .includes(query)
-      );
-    });
-  }, [findings, triageFilter, search]);
+    if (!query) return findings;
+    return findings.filter((finding) =>
+      `${finding.rule_id} ${finding.path} ${finding.message ?? ''}`
+        .toLowerCase()
+        .includes(query),
+    );
+  }, [findings, search]);
 
-  const topRules = useMemo(() => {
-    const counts = new Map<string, number>(
+  const { stateCounts, topRules, filtered } = useMemo(() => {
+    const stateCounts: Record<string, number> = { all: 0 };
+    const ruleCounts = new Map<string, number>(
       Array.from(selectedRules, (rule) => [rule, 0]),
     );
-    for (const finding of matchingFindings) {
-      counts.set(finding.rule_id, (counts.get(finding.rule_id) ?? 0) + 1);
+    const filtered: FindingView[] = [];
+    for (const finding of searchResults) {
+      const state = finding.triage_state || 'open';
+      const matchesRule =
+        !selectedRules.size || selectedRules.has(finding.rule_id);
+      if (matchesRule) {
+        stateCounts.all += 1;
+        stateCounts[state] = (stateCounts[state] ?? 0) + 1;
+      }
+
+      const matchesState =
+        triageFilter === 'needs_attention'
+          ? state === 'open' || state === 'investigating'
+          : triageFilter === 'all' || triageFilter === state;
+      if (matchesState) {
+        ruleCounts.set(
+          finding.rule_id,
+          (ruleCounts.get(finding.rule_id) ?? 0) + 1,
+        );
+        if (matchesRule) filtered.push(finding);
+      }
     }
-    return [...counts.entries()].sort(
+    stateCounts.needs_attention =
+      (stateCounts.open ?? 0) + (stateCounts.investigating ?? 0);
+    const topRules = [...ruleCounts.entries()].sort(
       (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
     );
-  }, [matchingFindings, selectedRules]);
-
-  const filtered = useMemo(
-    () =>
-      selectedRules.size
-        ? matchingFindings.filter((finding) =>
-            selectedRules.has(finding.rule_id),
-          )
-        : matchingFindings,
-    [matchingFindings, selectedRules],
-  );
+    return { stateCounts, topRules, filtered };
+  }, [searchResults, selectedRules, triageFilter]);
   const severityCounts = useMemo(() => countSeverities(filtered), [filtered]);
 
   const selectedFindings = useMemo(

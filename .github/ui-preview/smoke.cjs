@@ -90,6 +90,15 @@ async function checkTriageAndSurface(app, page, data) {
   );
   await app.getByTitle(reviewed.rule_id, { exact: true }).click();
   await checkHigh(1);
+  await state.click();
+  await app.getByRole('menuitemradio', { name: /^Open\s+0$/ }).click();
+  await app
+    .getByRole('heading', { name: 'No findings match these filters' })
+    .waitFor();
+  assert.equal(await high.count(), 0);
+  await state.click();
+  await app.getByRole('menuitemradio', { name: /^Investigating\s+1$/ }).click();
+  await checkHigh(1);
   const finding = rows.getByRole('link', {
     name: reviewed.rule_id,
     exact: true,

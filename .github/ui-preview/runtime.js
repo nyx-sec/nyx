@@ -153,7 +153,10 @@
         (entry) => !fingerprint || entry.fingerprint === fingerprint,
       );
       const page = Math.max(1, Number(q.get('page') || 1));
-      const perPage = Math.min(500, Math.max(1, Number(q.get('per_page') || 50)));
+      const perPage = Math.min(
+        500,
+        Math.max(1, Number(q.get('per_page') || 50)),
+      );
       return Response.json({
         entries: entries.slice((page - 1) * perPage, page * perPage),
         total: entries.length,
