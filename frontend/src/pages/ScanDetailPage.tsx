@@ -9,6 +9,7 @@ import {
 } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
+import { PageBackLink } from '../components/ui/PageBackLink';
 import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -66,12 +67,7 @@ function SummaryTab({ scan }: { scan: ScanView }) {
         </div>
         <div className="scan-stat-card">
           <div className="scan-stat-label">Languages</div>
-          <div
-            className="scan-stat-value"
-            style={{ fontSize: 'var(--text-base)' }}
-          >
-            {langs}
-          </div>
+          <div className="scan-stat-languages">{langs}</div>
         </div>
       </div>
 
@@ -437,7 +433,6 @@ type TabId = 'summary' | 'findings' | 'logs' | 'metrics';
 
 export function ScanDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const navigate = useNavigate();
   const { data: scan, isLoading, error } = useScan(id || '');
   const { data: allScans } = useScans();
   const [activeTab, setActiveTab] = useState<TabId>('summary');
@@ -473,24 +468,21 @@ export function ScanDetailPage() {
   return (
     <>
       <div className="page-action-row">
-        <button className="btn btn-sm" onClick={() => navigate('/scans')}>
-          Back to Scans
-        </button>
-        {prevScanId && (
-          <button
-            className="btn btn-sm page-action-push"
-            onClick={() => navigate(`/scans/compare/${prevScanId}/${id}`)}
-          >
-            Compare with Previous
-          </button>
-        )}
-        <span
-          className={`status-badge ${scan.status}`}
-          style={{ marginLeft: 'auto' }}
-        >
-          <span className={`status-dot ${scan.status}`}></span>
-          {scan.status}
-        </span>
+        <PageBackLink to="/scans" label="Scans" />
+        <div className="scan-header-actions">
+          {prevScanId && (
+            <Link
+              className="btn btn-sm"
+              to={`/scans/compare/${prevScanId}/${id}`}
+            >
+              Compare with previous
+            </Link>
+          )}
+          <span className={`status-badge ${scan.status}`}>
+            <span className={`status-dot ${scan.status}`} />
+            {scan.status}
+          </span>
+        </div>
       </div>
 
       <div className="scan-detail-tabs">

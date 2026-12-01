@@ -98,6 +98,7 @@ export function NewScanModal({ open, onClose }: NewScanModalProps) {
           <div className="form-group">
             <label>Scan Root</label>
             <input
+              className="mono"
               type="text"
               value={scanRoot || defaultRoot}
               onChange={(e) => setScanRoot(e.target.value)}

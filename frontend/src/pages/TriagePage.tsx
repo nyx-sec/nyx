@@ -698,7 +698,7 @@ function FindingsList({
   const hasMore = showCount < total;
 
   return (
-    <div className="finding-list">
+    <div className="finding-list" data-group={groupMode}>
       {rendered}
       {hasMore && (
         <div className="finding-list-more">

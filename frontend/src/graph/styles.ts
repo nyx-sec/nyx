@@ -18,6 +18,8 @@ export interface EdgeStyle {
 }
 
 const FALLBACK_PALETTE: GraphThemePalette = {
+  font: 'system-ui, sans-serif',
+  fontMono: 'ui-monospace, monospace',
   background: '#f9f8f4',
   backgroundSecondary: '#f2f0ea',
   text: '#0d0c0a',
@@ -76,6 +78,8 @@ export function withAlpha(color: string, alpha: number): string {
 
 export function readGraphPalette(): GraphThemePalette {
   return {
+    font: readVar('--font', FALLBACK_PALETTE.font),
+    fontMono: readVar('--font-mono', FALLBACK_PALETTE.fontMono),
     background: readVar('--bg', FALLBACK_PALETTE.background),
     backgroundSecondary: readVar(
       '--bg-secondary',

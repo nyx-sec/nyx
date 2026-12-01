@@ -1,13 +1,9 @@
 import { useState, useMemo } from 'react';
-import {
-  Link,
-  useParams,
-  useNavigate,
-  useSearchParams,
-} from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
+import { PageBackLink } from '../components/ui/PageBackLink';
 import { TraceDiff } from '../components/compare/TraceDiff';
 import { canCompareTrace } from '../components/compare/alignTraces';
 import { ErrorState } from '../components/ui/ErrorState';
@@ -379,15 +375,12 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
                 key={i}
                 to={findingPath(e.index, e)}
                 className={`compare-finding-row ${TRANSITION_ROW_CLS[t]}`}
-                style={{
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: 'var(--text-xs)',
-                }}
+                style={{ fontSize: 'var(--text-xs)' }}
               >
-                <span style={{ color: 'var(--text-tertiary)' }}>
+                <code style={{ color: 'var(--text-tertiary)' }}>
                   {e.path}:{e.line}
-                </span>
-                <span>{e.rule_id}</span>
+                </code>
+                <code>{e.rule_id}</code>
                 {e.baseline_status && (
                   <span style={{ color: 'var(--text-secondary)' }}>
                     {e.baseline_status}
@@ -414,7 +407,6 @@ type CompareTab = (typeof compareTabs)[number];
 export function ScanComparePage() {
   usePageTitle('Compare scans');
   const { left, right } = useParams<{ left: string; right: string }>();
-  const navigate = useNavigate();
   const { data, isLoading, error, refetch } = useScanCompare(
     left || '',
     right || '',
@@ -457,9 +449,7 @@ export function ScanComparePage() {
   return (
     <>
       <div className="page-action-row">
-        <button className="btn btn-sm" onClick={() => navigate('/scans')}>
-          Back to Scans
-        </button>
+        <PageBackLink to="/scans" label="Scans" />
       </div>
 
       <div className="compare-header">

@@ -3,6 +3,7 @@ import { scopedFindingRoute } from '../../api/queries/findings';
 import { useTargets } from '../../api/queries/targets';
 import type { TargetView } from '../../api/types';
 import { CommandIcon } from '../icons/Icons';
+import { PageBackLink } from '../ui/PageBackLink';
 
 const SECTION_TITLES: Record<string, string> = {
   overview: 'Overview',
@@ -104,6 +105,8 @@ export function HeaderBar({ onStartScan, onOpenPalette }: HeaderBarProps) {
                   >
                     {crumb.label}
                   </span>
+                ) : crumb.path === '/findings' || crumb.path === '/rules' ? (
+                  <PageBackLink to={crumb.path} label={crumb.label} />
                 ) : (
                   <Link to={crumb.path} className="breadcrumb-link">
                     {crumb.label}

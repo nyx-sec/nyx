@@ -4,6 +4,54 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
+async function backLink(app, label, href) {
+  const link = app.getByRole('link', { name: 'Back to ' + label, exact: true });
+  assert.equal(await link.getAttribute('href'), href);
+  assert.equal((await link.innerText()).replace(/\s+/g, ''), '←' + label);
+  return link;
+}
+
+async function checkScanNavigation(app, page, data) {
+  const [current, previous] = data['/scans'];
+  await app.locator('aside a[href="/scans"]').click();
+  const rows = app.locator('.scans-table tbody tr');
+  await rows.first().click();
+  const back = await backLink(app, 'Scans', '/scans');
+  const compare = app.getByRole('link', { name: 'Compare with previous' });
+  assert.equal(
+    await compare.getAttribute('href'),
+    `/scans/compare/${previous.id}/${current.id}`,
+  );
+  const badge = app
+    .locator('main .status-badge')
+    .filter({ hasText: 'completed' });
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const action = await compare.boundingBox();
+    const status = await badge.boundingBox();
+    assert.ok(action && status, 'The scan actions should be visible');
+    const gap = status.x - (action.x + action.width);
+    const actionCenter = action.y + action.height / 2;
+    const statusCenter = status.y + status.height / 2;
+    assert.ok(
+      action.x >= 0 &&
+        status.x + status.width <= width &&
+        gap >= -1 &&
+        gap <= 16 &&
+        Math.abs(actionCenter - statusCenter) <= 2,
+      'Compare should fit beside the scan status at ' + width + 'px',
+    );
+  }
+  await back.focus();
+  await page.keyboard.press('Tab');
+  assert.ok(await compare.evaluate((el) => el.matches(':focus-visible')));
+  await page.keyboard.press('Enter');
+  await app.locator('.compare-header').waitFor();
+  await back.press('Enter');
+  await rows.first().waitFor();
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 async function checkTraceDiff(app, page, data) {
   const [current, previous] = data['/scans'];
   const compare =
@@ -211,12 +259,13 @@ async function main() {
     await app.locator('aside img[alt="Nyx"]').evaluate((img) => img.decode());
     const banner = app.locator('.overview-health');
     const health = data['/overview'].health;
+    const fontFamily = (el) => getComputedStyle(el).fontFamily;
+    const uiFont = await app.locator('body').evaluate(fontFamily);
     assert.equal(
       await banner
-        .locator('.health-eyebrow')
-        .first()
-        .evaluate((el) => getComputedStyle(el).fontFamily),
-      await banner.evaluate((el) => getComputedStyle(el).fontFamily),
+        .getByRole('heading', { name: 'Health score' })
+        .evaluate(fontFamily),
+      uiFont,
       'The health heading should use the dashboard typeface',
     );
     assert.equal(
@@ -281,7 +330,27 @@ async function main() {
       await app.locator('.status-control').getAttribute('data-fingerprint'),
       row.fingerprint,
     );
-    await app.locator('aside a[href="/findings"]').click();
+    const heading = app
+      .getByRole('heading', { level: 2 })
+      .filter({ hasText: row.rule_id });
+    for (const part of ['.severity-pill', '.finding-rule-id']) {
+      await heading.locator(part).waitFor();
+      assert.equal(
+        await heading.locator(part).evaluate(fontFamily),
+        uiFont,
+        'The finding heading should use the UI typeface for ' + part,
+      );
+    }
+    const backToFindings = await backLink(app, 'Findings', '/findings');
+    await backToFindings.press('Enter');
+    assert.equal(
+      await app
+        .locator('.findings-page .badge-high')
+        .first()
+        .evaluate(fontFamily),
+      uiFont,
+      'High severity should use the UI typeface',
+    );
     const flowFinding = expected
       .map((f) => data['/findings/' + f.index])
       .find(
@@ -307,6 +376,14 @@ async function main() {
       .first()
       .click();
     await app.locator('.code-modal .code-line').first().waitFor();
+    assert.match(
+      await app
+        .locator('.code-modal .line-content')
+        .first()
+        .evaluate(fontFamily),
+      /monospace/i,
+      'Source code should use a monospace face',
+    );
     assert.ok(
       (await app.locator('.code-modal-title').innerText()).includes(
         file + ':' + step.line + ':',
@@ -339,6 +416,14 @@ async function main() {
       String(health.score),
     );
     await app.locator('aside a[href="/triage"]').click();
+    assert.equal(
+      await app
+        .locator('main')
+        .getByRole('heading', { level: 1 })
+        .evaluate(fontFamily),
+      uiFont,
+      'The triage heading should use the UI typeface',
+    );
     const importButton = app.getByRole('button', {
       name: 'Import',
       exact: true,
@@ -351,12 +436,16 @@ async function main() {
         .filter({ hasText: /Imported \d+ of \d+/ })
         .waitFor();
     }
-    await app.locator('aside a[href="/scans"]').click();
+    await checkScanNavigation(app, page, data);
     await app.locator('main tbody tr').last().click();
     await app
       .locator('.scan-detail-tabs')
       .getByText('Findings', { exact: true })
       .click();
+    assert.equal(
+      await app.getByRole('link', { name: 'Compare with previous' }).count(),
+      0,
+    );
     const oldScan = data['/scans'].at(-1);
     const olderRows = data['/scans/' + oldScan.id + '/findings'].findings;
     const oldPosition = olderRows.findIndex(
@@ -376,6 +465,14 @@ async function main() {
     await saveNote('Reviewed the removed finding.');
     await saveNote('');
     assert.equal(await status.locator('.status-current-note').count(), 0);
+    await app.locator('aside a[href="/rules"]').click();
+    await app.locator('.rule-title-text').first().click();
+    const backToRules = await backLink(app, 'Rules', '/rules');
+    await backToRules.press('Enter');
+    await app
+      .locator('.breadcrumb-current[aria-current="page"]')
+      .filter({ hasText: /^Rules$/ })
+      .waitFor();
     await checkTraceDiff(app, page, data);
     await checkFindingHistory(app, data);
     await checkReturnInputs(app, page);

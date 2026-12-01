@@ -147,7 +147,7 @@ function LocationChip({ loc }: { loc?: PointerLocationView }) {
         : 'cap-badge cap-badge-source';
   return (
     <span
-      className={className}
+      className={`${className} mono`}
       title={`${loc.kind} (loc#${loc.id})`}
       style={{ marginRight: 4 }}
     >

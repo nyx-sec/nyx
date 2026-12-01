@@ -298,7 +298,7 @@ function SubjectChips({ subjects }: { subjects: AuthValueRefView[] }) {
       {subjects.map((s, i) => (
         <span
           key={`${s.name}-${i}`}
-          className="cap-badge"
+          className="cap-badge mono"
           title={`${s.source_kind}${s.base ? ` (base: ${s.base})` : ''}`}
         >
           {s.name}
