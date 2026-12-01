@@ -3273,7 +3273,6 @@ pub mod index {
 
         /// Edit a note without creating a triage decision. A saved decision and
         /// its audit entry are read and written under the same SQLite writer lock.
-        #[cfg(feature = "serve")]
         pub(crate) fn set_triage_note(
             &self,
             fingerprint: &str,
@@ -3322,7 +3321,7 @@ pub mod index {
         }
 
         /// Notes on findings whose status still comes from a scan or suppression rule.
-        #[cfg(feature = "serve")]
+        #[cfg(any(feature = "serve", test))]
         pub(crate) fn get_triage_notes(
             &self,
         ) -> NyxResult<std::collections::HashMap<String, String>> {
@@ -3335,7 +3334,6 @@ pub mod index {
         }
 
         /// Include standalone notes on findings absent from the latest scan.
-        #[cfg(feature = "serve")]
         pub(crate) fn portable_triage_notes(
             &self,
             scan_root: &Path,
