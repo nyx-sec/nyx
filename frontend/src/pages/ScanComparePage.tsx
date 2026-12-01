@@ -1,5 +1,6 @@
+import { FindingLink } from '../components/ui/FindingLink';
 import { useId, useState, useMemo } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import { useScanCompare } from '../api/queries/scans';
 import { findingPath } from '../api/queries/findings';
 import { LoadingState } from '../components/ui/LoadingState';
@@ -7,6 +8,7 @@ import { PageBackLink } from '../components/ui/PageBackLink';
 import { TraceDiff } from '../components/compare/TraceDiff';
 import { canCompareTrace } from '../components/compare/alignTraces';
 import { ErrorState } from '../components/ui/ErrorState';
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
 import { usePageTitle } from '../hooks/usePageTitle';
 import type {
   CompareResponse,
@@ -54,7 +56,7 @@ function CompareRow({
 
   return (
     <div className="compare-row-actions">
-      <Link
+      <FindingLink
         className={`compare-finding-row ${rowCls}`}
         to={findingPath(f.index, f)}
       >
@@ -83,7 +85,7 @@ function CompareRow({
               <span className="delta-arrow">&rarr;</span> {c.new_value}
             </span>
           ))}
-      </Link>
+      </FindingLink>
       {onTrace && (
         <button type="button" className="btn btn-sm" onClick={onTrace}>
           Compare trace
@@ -368,7 +370,7 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
             }
           >
             {items.map((e, i) => (
-              <Link
+              <FindingLink
                 key={i}
                 to={findingPath(e.index, e)}
                 className={`compare-finding-row ${TRANSITION_ROW_CLS[t]}`}
@@ -389,7 +391,7 @@ function VerdictDiffSection({ data }: { data: CompareResponse }) {
                     <span>{e.current_status}</span>
                   </>
                 )}
-              </Link>
+              </FindingLink>
             ))}
           </CollapsibleSection>
         );
@@ -408,26 +410,14 @@ export function ScanComparePage() {
     left || '',
     right || '',
   );
-  const [params, setParams] = useSearchParams();
+  const [params, updateParams] = useViewSearchParams();
   const activeTab =
     compareTabs.find((tab) => tab === params.get('tab')) ?? 'status';
   const setActiveTab = (tab: CompareTab) => {
-    if (tab === activeTab) return;
-    setParams((current) => {
-      const next = new URLSearchParams(current);
-      if (tab === 'status') next.delete('tab');
-      else next.set('tab', tab);
-      return next;
-    });
+    if (tab !== activeTab) updateParams({ tab: tab === 'status' ? null : tab });
   };
-
-  const [selection, setSelection] = useState<{
-    baseline: string;
-    row: ComparedFinding;
-  }>();
   const openTrace = (row?: ComparedFinding) => {
-    setSelection(left && row ? { baseline: left, row } : undefined);
-    setActiveTab('trace');
+    updateParams({ tab: 'trace', trace: row?.fingerprint ?? null });
   };
 
   if (isLoading) return <LoadingState message="Loading comparison..." />;
@@ -578,11 +568,7 @@ export function ScanComparePage() {
         {activeTab === 'trace' && (
           <TraceDiff
             data={data}
-            selected={
-              selection && selection.baseline === left
-                ? selection.row
-                : undefined
-            }
+            selectedFingerprint={params.get('trace')}
             onSelect={openTrace}
           />
         )}

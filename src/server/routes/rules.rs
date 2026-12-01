@@ -300,6 +300,7 @@ fn match_findings_for_rule(
             .any(|m| sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str()));
         if matched {
             out.push(RelatedFindingView {
+                message: d.message.clone(),
                 index: i,
                 rule_id: d.id.clone(),
                 path: d.path.clone(),

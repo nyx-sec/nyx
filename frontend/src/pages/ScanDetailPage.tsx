@@ -1,3 +1,6 @@
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
+import { useFindingOrigin } from '../hooks/useFindingOrigin';
+import { FindingLink } from '../components/ui/FindingLink';
 import { useState, useMemo } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import {
@@ -216,8 +219,15 @@ function SummaryTab({ scan }: { scan: ScanView }) {
 
 function FindingsTab({ scanId }: { scanId: string }) {
   const navigate = useNavigate();
-  const [page, setPage] = useState(1);
-  const [perPage, setPerPage] = useState(50);
+  const { path: findingOrigin } = useFindingOrigin();
+  const [params, updateParams] = useViewSearchParams();
+  const requestedPage = Number(params.get('page'));
+  const page =
+    Number.isSafeInteger(requestedPage) && requestedPage > 0
+      ? requestedPage
+      : 1;
+  const perPage =
+    [25, 50, 100].find((size) => String(size) === params.get('per_page')) ?? 50;
   const { data, isLoading, error } = useScanFindings(scanId, {
     page,
     per_page: perPage,
@@ -253,7 +263,9 @@ function FindingsTab({ scanId }: { scanId: string }) {
                 className="clickable"
                 onClick={(event) => {
                   if (!(event.target as Element).closest('a'))
-                    navigate(findingPath(f.index, f));
+                    navigate(findingPath(f.index, f), {
+                      state: { findingOrigin },
+                    });
                 }}
               >
                 <td>
@@ -262,7 +274,9 @@ function FindingsTab({ scanId }: { scanId: string }) {
                   </span>
                 </td>
                 <td>
-                  <Link to={findingPath(f.index, f)}>{f.rule_id}</Link>
+                  <FindingLink to={findingPath(f.index, f)}>
+                    {f.rule_id}
+                  </FindingLink>
                 </td>
                 <td className="cell-path" title={f.path}>
                   {truncPath(f.path)}
@@ -289,11 +303,15 @@ function FindingsTab({ scanId }: { scanId: string }) {
           page={page}
           perPage={perPage}
           total={data.total}
-          onPageChange={setPage}
-          onPerPageChange={(size) => {
-            setPage(1);
-            setPerPage(size);
-          }}
+          onPageChange={(next) =>
+            updateParams({ page: next === 1 ? null : String(next) })
+          }
+          onPerPageChange={(size) =>
+            updateParams({
+              page: null,
+              per_page: size === 50 ? null : String(size),
+            })
+          }
         />
       )}
     </div>
@@ -434,7 +452,7 @@ export function ScanDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { data: scan, isLoading, error } = useScan(id || '');
   const { data: allScans } = useScans();
-  const [activeTab, setActiveTab] = useState<TabId>('summary');
+  const [params, updateParams] = useViewSearchParams();
   usePageTitle(scan ? `Scan ${scan.id.slice(0, 8)}` : 'Scan');
 
   const prevScanId = useMemo(() => {
@@ -464,6 +482,9 @@ export function ScanDetailPage() {
     { id: 'metrics', label: 'Metrics' },
   ];
 
+  const activeTab =
+    tabs.find((tab) => tab.id === params.get('tab'))?.id ?? 'summary';
+
   return (
     <>
       <div className="page-action-row">
@@ -489,7 +510,9 @@ export function ScanDetailPage() {
           <button
             key={tab.id}
             className={`scan-detail-tab ${activeTab === tab.id ? 'active' : ''}`}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() =>
+              updateParams({ tab: tab.id === 'summary' ? null : tab.id })
+            }
           >
             {tab.label}
           </button>

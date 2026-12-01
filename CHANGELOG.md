@@ -44,7 +44,7 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 ### Browser UI
 
 - The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
-- Finding details show up to eight recent scans. Compare can show which recorded trace steps changed between two scans. In Explorer, select a function to see which inputs the index traced to its return value.
+- Finding details lead with the recorded code or state transition. Notes can be saved without changing status, and returning to the queue restores the active filters. Scan history shows up to eight recent scans. Compare can show which recorded trace steps changed between two scans. In Explorer, select a function to see which inputs the index traced to its return value.
 - Overview restores the grade banner with a visual score breakdown, aligned repository charts, and a compact table of open findings. The grade follows the evidence in the latest scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
 - Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
 

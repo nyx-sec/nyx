@@ -1,3 +1,4 @@
+import { FindingLink } from '../components/ui/FindingLink';
 import {
   useState,
   useMemo,
@@ -24,6 +25,7 @@ import { Pagination } from '../components/ui/Pagination';
 import { ErrorState } from '../components/ui/ErrorState';
 import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
 import { PageHeaderSummary } from '../components/layout/PageHeaderSummary';
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { sourcePath } from '../utils/sourceLocation';
 import type { FindingView, AuditEntry, SuppressionRule } from '../api/types';
@@ -198,13 +200,13 @@ function FindingRow({
         </span>
         <div className="finding-row-body">
           <div className="finding-row-title">
-            <Link
+            <FindingLink
               to={findingPath(f.index, f)}
               className="finding-row-rule"
               title={`${f.rule_id} at ${f.path}:${f.line}`}
             >
               {f.rule_id}
-            </Link>
+            </FindingLink>
             {ts !== 'open' && (
               <span className={`finding-row-state badge-triage-${ts}`}>
                 {stateLabel(ts)}
@@ -696,6 +698,21 @@ function SuppressionRulesTab({
 
 // ── Audit Log Tab ───────────────────────────────────────────────────────────
 
+function auditActionLabel(entry: AuditEntry): string {
+  switch (entry.action) {
+    case 'edit_note':
+      return entry.note ? 'Note edited' : 'Note cleared';
+    case 'import_note':
+      return 'Note imported';
+    case 'bulk_set_state':
+      return 'Bulk edit';
+    case 'set_state':
+      return 'Edit';
+    default:
+      return stateLabel(entry.action);
+  }
+}
+
 function AuditLogTab({ entries }: { entries: AuditEntry[] }) {
   if (entries.length === 0) {
     return (
@@ -736,18 +753,16 @@ function AuditLogTab({ entries }: { entries: AuditEntry[] }) {
                   {e.fingerprint.substring(0, 12)}
                 </code>
               </td>
-              <td data-label="Action">
-                {e.action === 'bulk_set_state'
-                  ? 'Bulk edit'
-                  : e.action === 'set_state'
-                    ? 'Edit'
-                    : stateLabel(e.action)}
-              </td>
+              <td data-label="Action">{auditActionLabel(e)}</td>
               <td data-label="Transition">
-                <span className={`badge badge-triage-${e.previous_state}`}>
-                  {stateLabel(e.previous_state)}
-                </span>
-                <span className="triage-arrow">&rarr;</span>
+                {e.previous_state !== e.new_state && (
+                  <>
+                    <span className={`badge badge-triage-${e.previous_state}`}>
+                      {stateLabel(e.previous_state)}
+                    </span>
+                    <span className="triage-arrow">&rarr;</span>
+                  </>
+                )}
                 <span className={`badge badge-triage-${e.new_state}`}>
                   {stateLabel(e.new_state)}
                 </span>
@@ -769,11 +784,16 @@ type TriageTab = 'findings' | 'rules' | 'audit';
 
 export function TriagePage() {
   usePageTitle('Triage');
-  const [triageFilter, setTriageFilter] = useState('needs_attention');
+  const [params, updateParams] = useViewSearchParams();
+  const triageFilter =
+    STATE_FILTERS.find((filter) => filter.value === params.get('state'))
+      ?.value ?? 'needs_attention';
+  const groupMode =
+    GROUP_MODES.find((mode) => mode.value === params.get('group'))?.value ??
+    'none';
+  const selectedRules = useMemo(() => new Set(params.getAll('rule')), [params]);
+  const search = params.get('search') ?? '';
   const [activeTab, setActiveTab] = useState<TriageTab>('findings');
-  const [selectedRules, setSelectedRules] = useState<Set<string>>(new Set());
-  const [groupMode, setGroupMode] = useState<GroupMode>('none');
-  const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
   const [auditPage, setAuditPage] = useState(1);
@@ -941,16 +961,12 @@ export function TriagePage() {
     [bulkTriage, selectedFindings],
   );
 
-  const handleToggleRule = useCallback((rule: string) => {
-    setSelectedRules((prev) => {
-      const next = new Set(prev);
-      if (next.has(rule)) next.delete(rule);
-      else next.add(rule);
-      return next;
-    });
-  }, []);
-
-  const handleClearRules = useCallback(() => setSelectedRules(new Set()), []);
+  const handleToggleRule = (rule: string) => {
+    const next = new Set(selectedRules);
+    if (next.has(rule)) next.delete(rule);
+    else next.add(rule);
+    updateParams({ rule: [...next] });
+  };
 
   const handleDeleteRule = useCallback(
     (id: number) => {
@@ -1128,7 +1144,10 @@ export function TriagePage() {
                     hint={(stateCounts[opt.value] ?? 0).toLocaleString()}
                     checked={triageFilter === opt.value}
                     onClick={() => {
-                      setTriageFilter(opt.value);
+                      updateParams({
+                        state:
+                          opt.value === 'needs_attention' ? null : opt.value,
+                      });
                       close();
                     }}
                   >
@@ -1160,7 +1179,9 @@ export function TriagePage() {
                     key={opt.value}
                     checked={groupMode === opt.value}
                     onClick={() => {
-                      setGroupMode(opt.value);
+                      updateParams({
+                        group: opt.value === 'none' ? null : opt.value,
+                      });
                       close();
                     }}
                   >
@@ -1175,7 +1196,7 @@ export function TriagePage() {
               placeholder="Search rule, file, message..."
               aria-label="Search findings"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => updateParams({ search: e.target.value }, true)}
             />
           </div>
 
@@ -1183,7 +1204,7 @@ export function TriagePage() {
             rules={topRules}
             selected={selectedRules}
             onToggle={handleToggleRule}
-            onClear={handleClearRules}
+            onClear={() => updateParams({ rule: null })}
           />
 
           {bulkTriage.isError && <p role="alert">{bulkTriage.error.message}</p>}

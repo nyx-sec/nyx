@@ -1,13 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiPost, apiDelete } from '../client';
 
-export interface BulkTriageBody {
+export type BulkTriageBody = {
   target_id?: string;
   scan_id?: string;
   fingerprints: string[];
-  state: string;
-  note?: string;
-}
+} & ({ state: string; note?: string } | { state?: never; note: string });
 
 export interface UpdateFindingTriageBody {
   state: string;

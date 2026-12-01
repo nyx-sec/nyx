@@ -1,5 +1,6 @@
+import { FindingLink } from '../components/ui/FindingLink';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import {
   useExplorerSymbols,
   useExplorerFindings,
@@ -481,7 +482,9 @@ export function ExplorerPage() {
           {!sameTarget && !loadingTargets && selectedIndex && (
             <div className="explorer-inline-notice">
               This trace belongs to another project.{' '}
-              <Link to={findingPath(selectedIndex, scope)}>Open finding</Link>
+              <FindingLink to={findingPath(selectedIndex, scope)}>
+                Open finding
+              </FindingLink>
             </div>
           )}
           {hasInvalidFile && rawFile && (
@@ -655,9 +658,9 @@ export function ExplorerPage() {
           )}
           {fullFinding && (
             <div className="explorer-right-section">
-              <Link to={findingPath(fullFinding.index, fullFinding)}>
+              <FindingLink to={findingPath(fullFinding.index, fullFinding)}>
                 View finding · {fullFinding.rule_id}
-              </Link>
+              </FindingLink>
             </div>
           )}
 

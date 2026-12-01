@@ -1,5 +1,7 @@
+import { useFindingOrigin } from '../hooks/useFindingOrigin';
+import { FindingLink } from '../components/ui/FindingLink';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useFindingsURLState } from '../hooks/useFindingsURLState';
 import { useDebounce } from '../hooks/useDebounce';
@@ -279,6 +281,7 @@ const SORT_FIELDS = {
 export function FindingsPage() {
   usePageTitle('Findings');
   const navigate = useNavigate();
+  const { path: findingOrigin } = useFindingOrigin();
   const queryClient = useQueryClient();
   const toast = useToast();
   const { state, updateState, resetFilters, hasActiveFilters } =
@@ -295,21 +298,7 @@ export function FindingsPage() {
   ].filter(Boolean);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
-  // Local search input state (debounced before pushing to URL)
-  const [searchInput, setSearchInput] = useState(state.search);
-  const debouncedSearch = useDebounce(searchInput, 300);
-
-  // Sync debounced search to URL state
-  useEffect(() => {
-    if (debouncedSearch !== state.search) {
-      updateState({ search: debouncedSearch });
-    }
-  }, [debouncedSearch]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Sync URL search back to local input when navigating
-  useEffect(() => {
-    setSearchInput(state.search);
-  }, [state.search]);
+  const debouncedSearch = useDebounce(state.search, 300);
 
   // Build query params for the API
   const queryParams = useMemo(
@@ -325,9 +314,9 @@ export function FindingsPage() {
       rule_id: state.rule_id || undefined,
       status: state.status || undefined,
       verification: state.verification || undefined,
-      search: state.search || undefined,
+      search: debouncedSearch || undefined,
     }),
-    [state],
+    [state, debouncedSearch],
   );
 
   const { data, isLoading, isError, error } = useFindings(queryParams);
@@ -494,9 +483,11 @@ export function FindingsPage() {
   const handleRowClick = useCallback(
     (e: React.MouseEvent, finding: FindingView) => {
       if ((e.target as HTMLElement).closest('input, a, button')) return;
-      navigate(findingPath(finding.index, finding));
+      navigate(findingPath(finding.index, finding), {
+        state: { findingOrigin },
+      });
     },
-    [navigate],
+    [navigate, findingOrigin],
   );
 
   // ── Keyboard navigation: j/k row cursor + / search + Enter to open ──
@@ -537,20 +528,17 @@ export function FindingsPage() {
         description: 'Open highlighted finding',
         handler: () => {
           const f = data?.findings[cursor];
-          if (f) navigate(findingPath(f.index, f));
+          if (f)
+            navigate(findingPath(f.index, f), { state: { findingOrigin } });
         },
       },
     ],
-    [data, cursor, navigate],
+    [data, cursor, navigate, findingOrigin],
   );
 
   useKeyboardShortcuts(shortcuts);
 
   // ── Render ──
-
-  if (isLoading) {
-    return <LoadingState message="Loading findings..." />;
-  }
 
   if (isError) {
     if (error instanceof ApiError && error.status === 404) {
@@ -564,10 +552,6 @@ export function FindingsPage() {
     return <ErrorState title="Error" error={error} />;
   }
 
-  if (!data) return null;
-
-  const page = data.page;
-
   return (
     <div className="findings-page page-shell">
       {/* Filter bar */}
@@ -578,8 +562,10 @@ export function FindingsPage() {
           ref={searchInputRef}
           placeholder="Search findings…"
           className="search-input"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
+          value={state.search}
+          onChange={(e) =>
+            updateState({ search: e.target.value }, { replace: true })
+          }
         />
         <button
           type="button"
@@ -695,7 +681,7 @@ export function FindingsPage() {
 
       {/* Bulk action bar */}
       <BulkActionBar
-        selectedCount={selected.size}
+        selectedCount={data ? selected.size : 0}
         sharedStatus={sharedStatus}
         onBulkTriage={handleBulkTriage}
         onSuppressByPattern={handleSuppressByPattern}
@@ -703,7 +689,9 @@ export function FindingsPage() {
       />
 
       {/* Findings table */}
-      {data.findings.length === 0 ? (
+      {isLoading || !data ? (
+        <LoadingState message="Loading findings..." />
+      ) : data.findings.length === 0 ? (
         <div className="empty-state">
           <h3>No findings</h3>
           <p>Run a scan to see results, or adjust your filters.</p>
@@ -752,13 +740,13 @@ export function FindingsPage() {
                         />
                       </td>
                       <td className="finding-subject">
-                        <Link
+                        <FindingLink
                           className="finding-title"
                           to={findingPath(f.index, f)}
                           title={f.rule_id}
                         >
                           {title}
-                        </Link>
+                        </FindingLink>
                         <code className="finding-location" title={f.path}>
                           {location}
                         </code>
@@ -801,7 +789,7 @@ export function FindingsPage() {
           </div>
 
           <Pagination
-            page={page}
+            page={data.page}
             perPage={data.per_page}
             total={data.total}
             onPageChange={(p) => updateState({ page: String(p) })}

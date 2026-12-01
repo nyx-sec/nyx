@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -22,6 +22,13 @@ it('pages through audit decisions while the other tabs load or fail independentl
     note: `Decision ${index + 1}`,
     timestamp: '2026-01-01T00:00:00Z',
   }));
+  entries[0] = { ...entries[0], action: 'edit_note', new_state: 'open' };
+  entries[1] = {
+    ...entries[1],
+    action: 'edit_note',
+    new_state: 'open',
+    note: '',
+  };
   vi.stubGlobal('fetch', async (input: string) => {
     const url = new URL(input, 'http://localhost');
     switch (url.pathname) {
@@ -67,6 +74,10 @@ it('pages through audit decisions while the other tabs load or fail independentl
   expect(screen.queryByText('No suppression rules')).toBeNull();
   await user.click(screen.getByRole('button', { name: /^Audit log/ }));
   expect(await screen.findByText('Decision 100')).toBeVisible();
+  const noteRow = screen.getByText('Note edited').closest('tr')!;
+  expect(within(noteRow).getAllByText('open')).toHaveLength(1);
+  expect(within(noteRow).queryByText('→')).toBeNull();
+  expect(screen.getByText('Note cleared')).toBeVisible();
   expect(screen.getByRole('button', { name: /Audit log.*101/ })).toBeVisible();
   expect(screen.queryByText('Decision 101')).toBeNull();
   expect(screen.queryByRole('alert')).toBeNull();

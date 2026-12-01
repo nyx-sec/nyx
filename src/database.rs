@@ -231,6 +231,13 @@ pub mod index {
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS triage_notes (
+            fingerprint TEXT PRIMARY KEY,
+            scan_root TEXT NOT NULL,
+            portable_fingerprint TEXT NOT NULL,
+            note TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS triage_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fingerprint TEXT NOT NULL,
@@ -3163,6 +3170,13 @@ pub mod index {
 
         // Triage state management
 
+        pub(crate) fn begin_triage_write(&self) -> NyxResult<rusqlite::Transaction<'_>> {
+            Ok(rusqlite::Transaction::new_unchecked(
+                self.c(),
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        }
+
         /// Get the triage state for a single finding fingerprint.
         /// Returns (state, note, updated_at) or None if no triage state exists.
         #[allow(dead_code)]
@@ -3221,15 +3235,16 @@ pub mod index {
             note: Option<&str>,
             action: &str,
         ) -> NyxResult<Vec<(String, String)>> {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.c(),
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+            let tx = self.begin_triage_write()?;
             let now = crate::utils::time::now_rfc3339();
             let mut results = Vec::new();
             {
-                let mut previous =
-                    tx.prepare("SELECT state, note FROM triage_states WHERE fingerprint = ?1")?;
+                let mut previous = tx.prepare(
+                    "SELECT state, note FROM triage_states WHERE fingerprint = ?1
+                     UNION ALL SELECT 'open', note FROM triage_notes WHERE fingerprint = ?1 LIMIT 1",
+                )?;
+                let mut clear_note =
+                    tx.prepare("DELETE FROM triage_notes WHERE fingerprint = ?1")?;
                 let mut upsert = tx.prepare(
                     "INSERT INTO triage_states (fingerprint, state, note, updated_at)
                      VALUES (?1, ?2, ?3, ?4)
@@ -3247,12 +3262,92 @@ pub mod index {
                         .unwrap_or_else(|| ("open".into(), inherited_note.to_owned()));
                     let next_note = note.unwrap_or(&prev_note);
                     upsert.execute(params![fp, state, next_note, now])?;
+                    clear_note.execute([fp])?;
                     audit.execute(params![fp, action, prev_state, state, next_note, now])?;
                     results.push((fp.to_owned(), prev_state));
                 }
             }
             tx.commit()?;
             Ok(results)
+        }
+
+        /// Edit a note without creating a triage decision. A saved decision and
+        /// its audit entry are read and written under the same SQLite writer lock.
+        #[cfg(feature = "serve")]
+        pub(crate) fn set_triage_note(
+            &self,
+            fingerprint: &str,
+            finding: &Diag,
+            scan_root: &Path,
+            note: &str,
+            action: &str,
+        ) -> NyxResult<()> {
+            let tx = self.begin_triage_write()?;
+            let now = crate::utils::time::now_rfc3339();
+            let state: Option<String> = tx.query_row(
+                "UPDATE triage_states SET note = ?2, updated_at = ?3 WHERE fingerprint = ?1 RETURNING state",
+                params![fingerprint, note, now],
+                |row| row.get(0),
+            ).optional()?;
+            let state = match state {
+                Some(stored) => stored,
+                None => {
+                    tx.execute(
+                        "INSERT INTO triage_notes (fingerprint, scan_root, portable_fingerprint, note) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(fingerprint) DO UPDATE SET note = excluded.note",
+                        params![fingerprint, scan_root.to_string_lossy(), crate::server::models::compute_portable_fingerprint(finding, scan_root), note],
+                    )?;
+                    let rules = self.get_suppression_rules()?;
+                    crate::server::models::triage_override(
+                        fingerprint,
+                        &finding.id,
+                        &finding.path,
+                        &Default::default(),
+                        &rules,
+                    )
+                    .map_or_else(
+                        || crate::server::models::triage_state_for_diag(finding),
+                        |(state, _)| state,
+                    )
+                    .to_owned()
+                }
+            };
+            tx.execute(
+                "INSERT INTO triage_audit_log (fingerprint, action, previous_state, new_state, note, timestamp)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5)",
+                params![fingerprint, action, state, note, now],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }
+
+        /// Notes on findings whose status still comes from a scan or suppression rule.
+        #[cfg(feature = "serve")]
+        pub(crate) fn get_triage_notes(
+            &self,
+        ) -> NyxResult<std::collections::HashMap<String, String>> {
+            let mut stmt = self
+                .c()
+                .prepare("SELECT fingerprint, note FROM triage_notes")?;
+            Ok(stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        }
+
+        /// Include standalone notes on findings absent from the latest scan.
+        #[cfg(feature = "serve")]
+        pub(crate) fn portable_triage_notes(
+            &self,
+            scan_root: &Path,
+        ) -> NyxResult<std::collections::BTreeMap<String, String>> {
+            let mut stmt = self.c().prepare(
+                "SELECT portable_fingerprint, note FROM triage_notes WHERE scan_root = ?1",
+            )?;
+            Ok(stmt
+                .query_map([scan_root.to_string_lossy()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<_, _>>()?)
         }
 
         /// Load all triage states as a map: fingerprint → (state, note, updated_at).

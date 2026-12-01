@@ -1,5 +1,5 @@
+import { FindingLink } from '../ui/FindingLink';
 import { useMemo, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
 import { findingPath, useFinding } from '../../api/queries/findings';
 import type {
   CompareResponse,
@@ -176,13 +176,13 @@ function SavedTraceDiff({
           return (
             <div key={side}>
               <strong>{side} scan</strong>
-              <Link
+              <FindingLink
                 to={findingPath(finding.index, finding)}
                 aria-label={`Open ${side.toLowerCase()} finding in ${finding.scan_id}`}
                 title={finding.scan_id}
               >
                 {scanLabel(side === 'Left' ? data.left_scan : data.right_scan)}
-              </Link>
+              </FindingLink>
               <span>{finding.evidence?.flow_steps?.length || 0} steps</span>
             </div>
           );
@@ -266,11 +266,11 @@ function SelectedTrace({
 
 export function TraceDiff({
   data,
-  selected,
+  selectedFingerprint,
   onSelect,
 }: {
   data: CompareResponse;
-  selected?: ComparedFinding;
+  selectedFingerprint?: string | null;
   onSelect: (row?: ComparedFinding) => void;
 }) {
   const rows = useMemo(
@@ -289,16 +289,7 @@ export function TraceDiff({
     return (
       <EmptyState message="No uniquely matched findings with recorded flow steps in both completed scans." />
     );
-  const row =
-    selected &&
-    rows.find(
-      (item) =>
-        item.target_id === selected.target_id &&
-        item.scan_id === selected.scan_id &&
-        item.index === selected.index &&
-        item.trace_baseline_index === selected.trace_baseline_index &&
-        item.fingerprint === selected.fingerprint,
-    );
+  const row = rows.find((item) => item.fingerprint === selectedFingerprint);
 
   return (
     <section

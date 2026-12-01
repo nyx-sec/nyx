@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
 import { apiGet, apiPost } from '@/api/client';
@@ -41,8 +47,8 @@ it('keeps note drafts separate from status changes and from other findings', asy
     path === firstPath ? { ...first } : { ...second },
   );
   vi.mocked(apiPost).mockImplementation(async (_path, payload) => {
-    const body = payload as { state: string; note?: string };
-    first.triage_state = body.state;
+    const body = payload as { state?: string; note?: string };
+    if (body.state !== undefined) first.triage_state = body.state;
     if (body.note !== undefined) first.triage_note = body.note;
   });
 
@@ -68,12 +74,15 @@ it('keeps note drafts separate from status changes and from other findings', asy
   await screen.findByText('First note');
   edit();
   expect(input()).toHaveValue('First note');
+  first.triage_note = 'Updated elsewhere';
+  await act(() => client.invalidateQueries({ queryKey: ['findings'] }));
   save();
   expect(apiPost).not.toHaveBeenCalled();
+  await screen.findByText('Updated elsewhere');
 
   edit();
   fireEvent.change(input(), { target: { value: 'Unsaved draft' } });
-  fireEvent.click(screen.getByText('open', { selector: '.status-value' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Current triage open' }));
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Investigating' }));
   await waitFor(() =>
     expect(apiPost).toHaveBeenCalledWith('/triage', {
@@ -88,19 +97,21 @@ it('keeps note drafts separate from status changes and from other findings', asy
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
   edit();
-  expect(input()).toHaveValue('First note');
+  expect(input()).toHaveValue('Updated elsewhere');
   fireEvent.change(input(), { target: { value: '' } });
   expect(input()).toHaveValue('');
+  // Another reviewer resolves the finding while this draft is open.
+  first.triage_state = 'fixed';
   save();
   await screen.findByRole('button', { name: 'Add note' });
   expect(apiPost).toHaveBeenLastCalledWith('/triage', {
     target_id: 'project',
     scan_id: 'scan',
     fingerprints: ['first'],
-    state: 'investigating',
     note: '',
   });
 
+  await screen.findByRole('button', { name: 'Current triage fixed' });
   fireEvent.click(screen.getByRole('button', { name: 'Add note' }));
   fireEvent.change(input(), { target: { value: 'Edited note' } });
   save();

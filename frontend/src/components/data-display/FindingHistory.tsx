@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom';
+import { FindingLink } from '../ui/FindingLink';
 import { findingPath, useFindingHistory } from '../../api/queries/findings';
 import type { FindingHistoryCell, FindingView } from '../../api/types';
 import './FindingHistory.css';
@@ -79,7 +79,7 @@ export function FindingHistory({
                 {cell.status === 'seen' &&
                 cell.finding_index != null &&
                 !viewed ? (
-                  <Link
+                  <FindingLink
                     to={findingPath(cell.finding_index, {
                       target_id: finding.target_id,
                       scan_id: cell.scan_id,
@@ -88,7 +88,7 @@ export function FindingHistory({
                     title={detail}
                   >
                     {contents}
-                  </Link>
+                  </FindingLink>
                 ) : (
                   <span
                     aria-current={viewed ? 'step' : undefined}

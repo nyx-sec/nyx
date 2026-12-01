@@ -56,7 +56,9 @@ async function checkTriageAndSurface(app, page, data) {
   const legend = header.getByRole('list', { name: 'Map legend' });
   const rows = app.locator('.finding-row');
   async function checkHigh(count) {
-    await high.waitFor();
+    await high
+      .filter({ hasText: new RegExp('^' + count + '\\s*High$') })
+      .waitFor();
     assert.equal((await high.textContent()).trim(), count + ' High');
     assert.deepEqual(
       await rows.locator('.finding-row-sev').allTextContents(),
@@ -298,6 +300,72 @@ async function checkFindingHistory(app, data) {
   );
 }
 
+async function checkFindingDetail(app, page, data) {
+  await app.locator('aside a[href="/findings"]').click();
+  const search = app.getByRole('searchbox');
+  await search.fill('storage.ts');
+  const rows = data['/findings'].findings.map(
+    (f) => data['/findings/' + f.index],
+  );
+  const detail = app.locator('.finding-detail');
+  for (const operation of ['readFile', 'res.send']) {
+    const finding = rows.find(
+      (f) => f.evidence?.source && f.evidence?.sink?.snippet === operation,
+    );
+    assert.ok(finding);
+    await app
+      .locator('a.finding-title[href$="/findings/' + finding.index + '"]')
+      .click();
+    await detail
+      .getByRole('heading', { name: 'Request body path reaches ' + operation })
+      .waitFor();
+    const source = detail.getByRole('button', {
+      name: 'Open source at storage.ts:9:5',
+    });
+    assert.match(await source.innerText(), /const path = req.body.path/);
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.ok(
+        await source.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return (
+            rect.bottom > 0 &&
+            rect.bottom < innerHeight &&
+            document.documentElement.scrollWidth <= innerWidth + 1
+          );
+        }),
+        'Recorded source should fit on the first screen at ' + width + 'px',
+      );
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await source.press('Enter');
+    const dialog = app.getByRole('dialog', {
+      name: 'storage.ts:9:5',
+    });
+    await dialog.locator('.code-line').first().waitFor();
+    await page.keyboard.press('Escape');
+    assert.ok(await source.evaluate((el) => el === document.activeElement));
+    const more = detail
+      .locator('summary')
+      .filter({ hasText: 'Analysis details' });
+    await more.press('Enter');
+    await detail.getByText('No recorded result', { exact: true }).waitFor();
+    await app.getByRole('link', { name: 'Back to Findings' }).click();
+    assert.equal(await search.inputValue(), 'storage.ts');
+  }
+  const state = rows.find((f) => f.evidence?.state?.machine === 'auth');
+  assert.ok(state);
+  await app
+    .locator('a.finding-title[href$="/findings/' + state.index + '"]')
+    .click();
+  const transition = detail.getByRole('region', { name: 'Authentication' });
+  await transition.getByText('Unauthenticated', { exact: true }).waitFor();
+  assert.equal(
+    await transition.getByRole('button', { name: /open source/i }).count(),
+    0,
+  );
+}
+
 async function checkReturnInputs(app, page) {
   await app.locator('aside a[href="/config"]').click();
   await app.getByLabel('Theme', { exact: true }).selectOption('dark');
@@ -465,19 +533,17 @@ async function main() {
       await app.locator('.status-control').getAttribute('data-fingerprint'),
       row.fingerprint,
     );
-    const heading = app
-      .getByRole('heading', { level: 2 })
-      .filter({ hasText: row.rule_id });
-    for (const part of ['.severity-pill', '.finding-rule-id']) {
-      await heading.locator(part).waitFor();
+    const reviewTitle = app.locator('.finding-review-title');
+    for (const part of ['.severity-pill', 'h1']) {
+      await reviewTitle.locator(part).waitFor();
       assert.equal(
-        await heading.locator(part).evaluate(fontFamily),
+        await reviewTitle.locator(part).evaluate(fontFamily),
         uiFont,
-        'The finding heading should use the UI typeface for ' + part,
       );
     }
-    const backToFindings = await backLink(app, 'Findings', '/findings');
-    await backToFindings.press('Enter');
+    const backToOverview = await backLink(app, 'Overview', '/');
+    await backToOverview.press('Enter');
+    await app.locator('aside a[href="/findings"]').click();
     assert.equal(
       await app
         .locator('.findings-page .badge-high')
@@ -610,6 +676,7 @@ async function main() {
       .waitFor();
     await checkTraceDiff(app, page, data);
     await checkFindingHistory(app, data);
+    await checkFindingDetail(app, page, data);
     await checkReturnInputs(app, page);
     assert.deepEqual(errors, []);
   } finally {

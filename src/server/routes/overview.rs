@@ -475,10 +475,8 @@ fn review_counts(idx: Option<&Indexer>, findings: &[Diag]) -> (HashMap<String, u
         }
         let review_state = decision
             .map(|(state, _)| state)
-            .unwrap_or(&finding.triage_state);
-        if !crate::commands::scan::is_default_triage_state(review_state)
-            || (decision.is_none() && finding.suppressed)
-        {
+            .unwrap_or_else(|| crate::server::models::triage_state_for_diag(finding));
+        if !crate::commands::scan::is_default_triage_state(review_state) {
             reviewed += 1;
         }
     }

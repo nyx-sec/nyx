@@ -1,9 +1,11 @@
 import { Link, matchPath, useLocation } from 'react-router-dom';
 import { scopedFindingRoute } from '../../api/queries/findings';
+import { useFindingOrigin } from '../../hooks/useFindingOrigin';
 import { useTargets } from '../../api/queries/targets';
 import type { TargetView } from '../../api/types';
 import { CommandIcon } from '../icons/Icons';
 import { PageBackLink } from '../ui/PageBackLink';
+import './HeaderBar.css';
 
 const SECTION_TITLES: Record<string, string> = {
   overview: 'Overview',
@@ -35,21 +37,31 @@ interface Crumb {
   label: string;
   path?: string;
   title?: string;
+  back?: boolean;
 }
 
-function buildBreadcrumbs(pathname: string, targets?: TargetView[]): Crumb[] {
+function buildBreadcrumbs(
+  pathname: string,
+  origin: ReturnType<typeof useFindingOrigin>,
+  targets?: TargetView[],
+): Crumb[] {
   const finding = matchPath(scopedFindingRoute, pathname);
   if (finding) {
-    const target = targets?.find(
-      (entry) => entry.id === finding.params.targetId,
-    );
+    const { targetId, scanId, id } = finding.params;
+    const target = targets?.find((entry) => entry.id === targetId);
     return [
-      { label: 'Findings', path: '/findings' },
-      { label: target?.name ?? finding.params.targetId!, title: target?.path },
-      { label: `Scan ${finding.params.scanId?.slice(0, 8)}` },
-      { label: `Finding ${finding.params.id}` },
+      { ...origin, back: true },
+      { label: target?.name ?? targetId!, title: target?.path ?? targetId },
+      { label: `Scan ${scanId?.slice(0, 8)}`, title: scanId },
+      { label: `Finding ${id}` },
     ];
   }
+  const legacy = matchPath('/findings/:id', pathname);
+  if (legacy)
+    return [
+      { ...origin, back: true },
+      { label: `Finding ${legacy.params.id}` },
+    ];
   const section = pathToSection(pathname);
   const sectionTitle = SECTION_TITLES[section] ?? section;
   const crumbs: Crumb[] = [];
@@ -94,7 +106,8 @@ export function HeaderBar({
 }: HeaderBarProps) {
   const { pathname } = useLocation();
   const { data: targets } = useTargets();
-  const crumbs = buildBreadcrumbs(pathname, targets);
+  const origin = useFindingOrigin();
+  const crumbs = buildBreadcrumbs(pathname, origin, targets);
   const hasPageTitle = /^\/(triage|surface)\/?$/i.test(pathname);
 
   return (
@@ -103,7 +116,12 @@ export function HeaderBar({
         {hasPageTitle ? (
           <h1 className="header-page-title">{crumbs[0].label}</h1>
         ) : (
-          <nav className="breadcrumbs" aria-label="Breadcrumb">
+          <nav
+            className={
+              crumbs[0].back ? 'breadcrumbs finding-breadcrumbs' : 'breadcrumbs'
+            }
+            aria-label="Breadcrumb"
+          >
             {crumbs.map((crumb, i) => {
               const isLast = i === crumbs.length - 1;
               return (
@@ -121,7 +139,7 @@ export function HeaderBar({
                     >
                       {crumb.label}
                     </span>
-                  ) : crumb.path === '/findings' || crumb.path === '/rules' ? (
+                  ) : crumb.back || crumb.path === '/rules' ? (
                     <PageBackLink to={crumb.path} label={crumb.label} />
                   ) : (
                     <Link to={crumb.path} className="breadcrumb-link">

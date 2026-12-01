@@ -38,7 +38,6 @@ export function CodeViewerModal({
           <button
             type="button"
             className="btn btn-sm code-modal-close"
-            autoFocus
             onClick={onClose}
           >
             Close
@@ -46,6 +45,7 @@ export function CodeViewerModal({
         </div>
         <div className="code-modal-body">
           <CodeViewer
+            showSourceVersion
             filePath={path}
             targetId={finding.target_id}
             language={sameFile ? finding.language : undefined}

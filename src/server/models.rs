@@ -9,6 +9,8 @@ use std::path::Path;
 /// Compact related-finding reference for the detail panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct RelatedFindingView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub index: usize,
     pub rule_id: String,
     pub path: String,
@@ -306,16 +308,22 @@ pub fn lang_for_finding_path(path: &str) -> Option<String> {
     }
 }
 
-/// Compute the status string for a diagnostic.
-pub(crate) fn status_for_diag(d: &Diag) -> &str {
-    if !crate::commands::scan::is_default_triage_state(&d.triage_state) {
-        &d.triage_state
-    } else if d.suppressed {
+/// Triage inherited from this scan before a database decision or rule applies.
+pub(crate) fn triage_state_for_diag(d: &Diag) -> &str {
+    if d.suppressed && crate::commands::scan::is_default_triage_state(&d.triage_state) {
         "suppressed"
-    } else if d.path_validated {
+    } else {
+        &d.triage_state
+    }
+}
+
+/// The findings list also exposes validator status for untriaged paths.
+pub(crate) fn status_for_diag(d: &Diag) -> &str {
+    let triage = triage_state_for_diag(d);
+    if triage == "open" && d.path_validated {
         "validated"
     } else {
-        "open"
+        triage
     }
 }
 
@@ -366,7 +374,7 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
         suppressed: d.suppressed,
         language: lang_for_finding_path(&d.path),
         status: status_for_diag(d).into(),
-        triage_state: d.triage_state.clone(),
+        triage_state: triage_state_for_diag(d).to_owned(),
         triage_note: d.triage_note.clone(),
         code_context: None,
         evidence: None,
@@ -416,6 +424,7 @@ pub fn finding_from_diag_with_detail(
         }
         if other.id == d.id || other.path == d.path {
             related.push(RelatedFindingView {
+                message: other.message.clone(),
                 index: i,
                 rule_id: other.id.clone(),
                 path: other.path.clone(),

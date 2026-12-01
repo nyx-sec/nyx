@@ -138,6 +138,12 @@ fn apply_triage_overlay(state: &AppState, root: &std::path::Path, views: &mut [F
             let triage_map = idx.get_all_triage_states().unwrap_or_default();
             let rules = idx.get_suppression_rules().unwrap_or_default();
             overlay_triage_states(views, &triage_map, &rules);
+            let notes = idx.get_triage_notes().unwrap_or_default();
+            for view in views {
+                if let Some(note) = notes.get(&view.fingerprint) {
+                    view.triage_note.clone_from(note);
+                }
+            }
         }
     }
 }

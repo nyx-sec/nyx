@@ -32,7 +32,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 struct SetTriageRequest {
     fingerprints: Vec<String>,
-    state: String,
+    state: Option<String>,
     note: Option<String>,
     target_id: Option<String>,
     scan_id: Option<String>,
@@ -72,11 +72,14 @@ async fn set_triage(
     State(state): State<AppState>,
     Json(body): Json<SetTriageRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if !is_valid_triage_state(&body.state) {
-        return Err(ApiError::bad_request(format!(
-            "invalid state: {}",
-            body.state
-        )));
+    if let Some(status) = &body.state {
+        if !is_valid_triage_state(status) {
+            return Err(ApiError::bad_request(format!("invalid state: {status}")));
+        }
+    } else if body.note.is_none() || body.fingerprints.len() != 1 {
+        return Err(ApiError::bad_request(
+            "A note-only edit requires one fingerprint and a note.",
+        ));
     }
     if body.fingerprints.is_empty() {
         return Err(ApiError::bad_request("fingerprints must not be empty"));
@@ -90,14 +93,36 @@ async fn set_triage(
         Indexer::from_pool("_triage", &pool).map_err(|e| ApiError::internal(e.to_string()))?;
     ensure_exclusive_triage_target(&state, &idx, &scan_root, body.target_id.as_deref())?;
 
-    let action = if body.fingerprints.len() > 1 {
-        "bulk_set_state"
+    let snapshot = if let Some(scan_id) = body.scan_id.as_deref() {
+        Some(super::scans::load_scan_findings(
+            &state, &scan_root, scan_id,
+        )?)
     } else {
-        "set_state"
+        None
     };
 
-    let snapshot = if let Some(scan_id) = body.scan_id.as_deref() {
-        let findings = super::scans::load_scan_findings(&state, &scan_root, scan_id)?;
+    let Some(status) = body.state.as_deref() else {
+        let findings =
+            snapshot.unwrap_or_else(|| load_latest_for_root(&state, &scan_root).findings);
+        let fingerprint = &body.fingerprints[0];
+        let finding = findings
+            .iter()
+            .find(|d| compute_fingerprint(d) == *fingerprint)
+            .ok_or_else(|| ApiError::not_found("A selected finding is absent from this scan."))?;
+        idx.set_triage_note(
+            fingerprint,
+            finding,
+            &scan_root,
+            body.note.as_deref().unwrap(),
+            "edit_note",
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        drop(idx);
+        auto_sync_to_file(&state, &scan_root);
+        return Ok(Json(serde_json::json!({ "updated": 1 })));
+    };
+
+    if let Some(findings) = &snapshot {
         let mut missing: std::collections::HashSet<_> =
             body.fingerprints.iter().map(String::as_str).collect();
         for diag in findings.iter() {
@@ -111,10 +136,7 @@ async fn set_triage(
                 "A selected finding is absent from this scan.",
             ));
         }
-        Some(findings)
-    } else {
-        None
-    };
+    }
 
     let inherited = if body.note.is_none() {
         let findings =
@@ -131,9 +153,13 @@ async fn set_triage(
         &idx,
         &body.fingerprints,
         &inherited,
-        &body.state,
+        status,
         body.note.as_deref(),
-        action,
+        if body.fingerprints.len() > 1 {
+            "bulk_set_state"
+        } else {
+            "set_state"
+        },
     )?;
 
     drop(idx);
@@ -453,20 +479,13 @@ async fn export_triage_file(
     ))?;
 
     let findings = load_latest_for_root(&state, &scan_root).findings;
-    let file =
-        crate::server::triage_sync::export_triage(&pool, &findings, &scan_root).map_err(|e| {
+    let file = crate::server::triage_sync::save_current_triage(&pool, &findings, &scan_root)
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": e })),
             )
         })?;
-
-    crate::server::triage_sync::save_triage_file(&scan_root, &file).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-    })?;
 
     let path = crate::server::triage_sync::triage_file_path(&scan_root).map_err(|e| {
         (

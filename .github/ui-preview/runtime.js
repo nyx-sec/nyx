@@ -87,6 +87,15 @@
       const body = JSON.parse(init.body);
       if (body.target_id != null && body.target_id !== target.id)
         return offline('Target not found.', 404);
+      const noteOnly = body.state == null;
+      if (
+        noteOnly &&
+        (body.fingerprints?.length !== 1 || typeof body.note !== 'string')
+      )
+        return offline(
+          'A note-only edit requires one fingerprint and a note.',
+          400,
+        );
       const scoped = body.scan_id != null;
       const scanPath = scoped ? `/scans/${body.scan_id}/findings` : '/findings';
       const rows = routes[scanPath]?.findings;
@@ -107,16 +116,20 @@
         const previous = reviewed(routes[detail] ?? row);
         const note = body.note ?? previous.triage_note ?? '';
         edits.set(fp, {
-          status: body.state,
-          triage_state: body.state,
+          ...edits.get(fp),
+          ...(noteOnly ? {} : { status: body.state, triage_state: body.state }),
           triage_note: note,
         });
         audit.unshift({
           id: -audit.length - 1,
           fingerprint: fp,
-          action: selected.length > 1 ? 'bulk_set_state' : 'set_state',
+          action: noteOnly
+            ? 'edit_note'
+            : selected.length > 1
+              ? 'bulk_set_state'
+              : 'set_state',
           previous_state: previous.triage_state,
-          new_state: body.state,
+          new_state: body.state ?? previous.triage_state,
           note,
           timestamp: new Date().toISOString(),
         });

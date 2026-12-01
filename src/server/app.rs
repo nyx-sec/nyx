@@ -1061,6 +1061,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_only_triage_keeps_status_and_records_the_current_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let diag = Diag {
+            path_validated: true,
+            ..finding("review", "")
+        };
+        let fp = crate::server::models::compute_fingerprint(&diag);
+        store_snapshot(&state, &root, "one", "1", std::slice::from_ref(&diag));
+        let idx = Indexer::from_pool("_triage", &state.db_pool_for(&root).unwrap()).unwrap();
+        let app = build_router(state.clone());
+        let token = session_token(&state).await;
+        let payload = |note: &str| serde_json::json!({"target_id": target.id, "scan_id": "one", "fingerprints": [fp], "note": note});
+        let path = format!("/api/targets/{}/scans/one/findings/0", target.id);
+
+        let mut bad_scope = payload("wrong scope");
+        bad_scope["scan_id"] = "absent".into();
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", bad_scope).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", payload("check again")).await,
+            StatusCode::OK
+        );
+        let (_, detail) = get_json(&app, &path).await;
+        assert_eq!(detail["status"], "validated");
+        assert_eq!(detail["triage_note"], "check again");
+        assert!(idx.get_triage_state(&fp).unwrap().is_none());
+
+        // Adding and removing a rule still controls this finding after a note edit.
+        let rule = idx
+            .add_suppression_rule("rule", "review", "suppressed", "rule note")
+            .unwrap();
+        let (_, detail) = get_json(&app, &path).await;
+        assert_eq!(detail["status"], "suppressed");
+        assert_eq!(detail["triage_note"], "check again");
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", payload("")).await,
+            StatusCode::OK
+        );
+        let (audit, _) = idx.get_audit_log(Some(&fp), 10, 0).unwrap();
+        let clear = audit.iter().find(|entry| entry.note.is_empty()).unwrap();
+        assert_eq!(clear.action, "edit_note");
+        assert_eq!(clear.previous_state, "suppressed");
+        assert_eq!(clear.new_state, "suppressed");
+        idx.delete_suppression_rule(rule).unwrap();
+        let (_, detail) = get_json(&app, &path).await;
+        assert_eq!(detail["status"], "validated");
+        assert!(detail.get("triage_note").is_none());
+
+        // A state decision committed after the editor loaded must survive its save.
+        idx.set_triage_state(&fp, "accepted_risk", "reviewed", "set_state")
+            .unwrap();
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", payload("new context")).await,
+            StatusCode::OK
+        );
+        let (status, note, _) = idx.get_triage_state(&fp).unwrap().unwrap();
+        assert_eq!(
+            (status.as_str(), note.as_str()),
+            ("accepted_risk", "new context")
+        );
+        let (audit, _) = idx.get_audit_log(Some(&fp), 10, 0).unwrap();
+        let edit = audit
+            .iter()
+            .find(|entry| entry.note == "new context")
+            .unwrap();
+        assert_eq!(edit.action, "edit_note");
+        assert_eq!(edit.previous_state, "accepted_risk");
+        assert_eq!(edit.new_state, "accepted_risk");
+    }
+
+    #[tokio::test]
+    async fn historical_triage_note_keeps_current_queue_and_scan_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_root(dir.path(), "project");
+        let state = test_state(root.clone(), 9700);
+        let target = remember_target(&state.database_dir, &root, TargetTouch::Seen).unwrap();
+        let old = finding("review", "");
+        let fp = crate::server::models::compute_fingerprint(&old);
+        store_snapshot(&state, &root, "old", "1", std::slice::from_ref(&old));
+        let current = Diag {
+            suppressed: true,
+            ..old
+        };
+        store_snapshot(&state, &root, "new", "2", &[current]);
+        let app = build_router(state.clone());
+        let token = session_token(&state).await;
+        let payload = |scan: &str| serde_json::json!({"target_id": target.id, "scan_id": scan, "fingerprints": [fp], "note": scan});
+
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", payload("old")).await,
+            StatusCode::OK
+        );
+        let (_, historical) = get_json(
+            &app,
+            &format!("/api/targets/{}/scans/old/findings/0", target.id),
+        )
+        .await;
+        assert_eq!(historical["triage_state"], "open");
+        let (_, queue) = get_json(&app, "/api/findings").await;
+        assert_eq!(queue["findings"][0]["triage_state"], "suppressed");
+        assert_eq!(queue["findings"][0]["triage_note"], "old");
+        let (_, open) = get_json(&app, "/api/findings?status=open").await;
+        assert_eq!(open["total"], 0);
+        let (_, overview) = get_json(&app, "/api/overview").await;
+        assert_eq!(overview["triage_coverage"], 1.0);
+
+        assert_eq!(
+            post_json(&app, &token, "/api/triage", payload("new")).await,
+            StatusCode::OK
+        );
+        let idx = Indexer::from_pool("_triage", &state.db_pool_for(&root).unwrap()).unwrap();
+        let (audit, _) = idx.get_audit_log(Some(&fp), 10, 0).unwrap();
+        let edit = audit.iter().find(|entry| entry.note == "new").unwrap();
+        assert_eq!(edit.previous_state, "suppressed");
+        assert_eq!(edit.new_state, "suppressed");
+    }
+
+    #[tokio::test]
     async fn rejects_bad_host_headers() {
         let dir = tempfile::tempdir().unwrap();
         let app = build_router(test_state(dir.path().to_path_buf(), 9700));

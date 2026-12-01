@@ -1,9 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import userEvent from '@testing-library/user-event';
+import { HeaderBar } from '@/components/layout/HeaderBar';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { ScanComparePage } from '@/pages/ScanComparePage';
-import { findingPath } from '@/api/queries/findings';
+import { findingPath, scopedFindingRoute } from '@/api/queries/findings';
 import { alignTraces, MAX_TRACE_STEPS } from '@/components/compare/alignTraces';
 import type { CompareResponse, FindingView, FlowStep } from '@/api/types';
 
@@ -137,6 +139,7 @@ const compareURL = '/api/scans/compare?left=left&right=right';
 
 function setup(data = comparison, overrideRight = right) {
   const fetcher = vi.fn(async (url: string) => {
+    if (url === '/api/targets') return Response.json([]);
     if (url === compareURL) return Response.json(data);
     if (url === oldURL) return Response.json(left);
     if (url === newURL) return Response.json(overrideRight);
@@ -158,6 +161,7 @@ function setup(data = comparison, overrideRight = right) {
     >
       <MemoryRouter initialEntries={['/scans/compare/left/right']}>
         <Routes>
+          <Route path={scopedFindingRoute} element={<HeaderBar />} />
           <Route
             path="/scans/compare/:left/:right"
             element={<ScanComparePage />}
@@ -171,6 +175,7 @@ function setup(data = comparison, overrideRight = right) {
 afterEach(() => vi.unstubAllGlobals());
 
 it('loads just the chosen two saved details and opens recorded evidence without reading current files', async () => {
+  Element.prototype.scrollIntoView = vi.fn();
   const requests = setup();
   fireEvent.click(await screen.findByRole('button', { name: 'Trace Diff' }));
   const picker = screen.getByRole('combobox', { name: 'Matched finding' });
@@ -205,9 +210,11 @@ it('loads just the chosen two saved details and opens recorded evidence without 
     within(evidence).getByText('Recorded evidence · right'),
   ).toBeInTheDocument();
   expect(requests()).toEqual([compareURL, oldURL, newURL]);
-  fireEvent.click(
-    within(evidence).getByRole('button', { name: 'Open working tree' }),
-  );
+  const user = userEvent.setup();
+  const opener = within(evidence).getByRole('button', {
+    name: 'Open working tree',
+  });
+  await user.click(opener);
   const dialog = screen.getByRole('dialog', {
     name: 'src/new.ts:4:0',
   });
@@ -217,6 +224,37 @@ it('loads just the chosen two saved details and opens recorded evidence without 
   expect(requests().slice(-1)[0]).toBe(
     '/api/files?path=src%2Fnew.ts&target_id=project',
   );
+  const close = within(dialog).getByRole('button', { name: 'Close' });
+  expect(close).toHaveFocus();
+  await user.tab();
+  expect(close).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(close).toHaveFocus();
+  await user.keyboard('{Escape}');
+  expect(opener).toHaveFocus();
+});
+
+it('returns to the selected trace pair after opening its older finding', async () => {
+  setup();
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole('button', { name: 'Compare trace' }),
+  );
+  await user.click(
+    await screen.findByRole('link', { name: 'Open left finding in left' }),
+  );
+  const back = screen.getByRole('link', { name: 'Back to Compare scans' });
+  expect(back).toHaveAttribute(
+    'href',
+    '/scans/compare/left/right?tab=trace&trace=pair',
+  );
+  await user.click(back);
+  expect(
+    await screen.findByRole('combobox', { name: 'Matched finding' }),
+  ).toHaveValue('pair');
+  expect(
+    await screen.findByRole('heading', { name: 'Replaced' }),
+  ).toBeVisible();
 });
 
 it('keeps ambiguous matches out of trace selection', async () => {

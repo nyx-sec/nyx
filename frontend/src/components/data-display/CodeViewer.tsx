@@ -11,6 +11,7 @@ import {
 
 interface CodeViewerProps {
   filePath: string;
+  showSourceVersion?: boolean;
   targetId?: string;
   findings?: ExplorerFinding[];
   highlights?: FileHighlights;
@@ -24,6 +25,7 @@ interface CodeViewerProps {
 
 export function CodeViewer({
   filePath,
+  showSourceVersion,
   targetId,
   findings,
   highlights,
@@ -172,6 +174,9 @@ export function CodeViewer({
         onScrollPositionChange?.(event.currentTarget.scrollTop)
       }
     >
+      {showSourceVersion && (
+        <div className="explorer-inline-notice">Working tree</div>
+      )}
       {scrollTarget != null && scrollTarget > fileData.total_lines && (
         <div className="explorer-inline-notice">
           Line {scrollTarget} is outside the current file (

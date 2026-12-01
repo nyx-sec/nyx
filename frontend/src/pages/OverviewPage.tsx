@@ -1,3 +1,4 @@
+import { FindingLink } from '../components/ui/FindingLink';
 import { Link, useNavigate } from 'react-router-dom';
 import { useHealth } from '../api/queries/health';
 import { useOverview } from '../api/queries/overview';
@@ -289,13 +290,13 @@ function OpenFindingsCard() {
               return (
                 <tr key={findingPath(finding.index, finding)}>
                   <td>
-                    <Link
+                    <FindingLink
                       className="finding-title"
                       title={title}
                       to={findingPath(finding.index, finding)}
                     >
                       {title}
-                    </Link>
+                    </FindingLink>
                     <code className="finding-location" title={finding.path}>
                       {sourcePath(
                         finding.path,

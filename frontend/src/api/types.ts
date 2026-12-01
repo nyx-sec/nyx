@@ -70,6 +70,7 @@ export interface StateEvidence {
 
 export interface Evidence {
   trace_file_hashes?: Record<string, string>;
+  symbolic?: { verdict: string };
   source?: SpanEvidence;
   sink?: SpanEvidence;
   guards: SpanEvidence[];
@@ -96,6 +97,7 @@ export interface CodeContextView extends FileVersion {
 }
 
 export interface RelatedFindingView {
+  message?: string;
   index: number;
   rule_id: string;
   path: string;

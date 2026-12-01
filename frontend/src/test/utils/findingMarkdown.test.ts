@@ -125,7 +125,7 @@ describe('findingToMarkdown', () => {
     expect(md).toContain('- **Severity**: High | **Confidence**: High');
     expect(md).toContain('- **Location**: `src/handlers/login.py:141:10`');
     expect(md).toContain('- **Fingerprint**: `fp-full-abc`');
-    expect(md).toContain('- **Sanitizer status**: none');
+    expect(md).not.toContain('- **Sanitizer status**: none');
     expect(md).toContain('### Message\nUser input flows into SQL query.');
     expect(md).toContain('### Explanation\nUntrusted input reaches');
     expect(md).toContain('### Evidence');
@@ -133,12 +133,12 @@ describe('findingToMarkdown', () => {
       '**Source**: `src/handlers/login.py:138:7` (kind: UserInput)',
     );
     expect(md).toContain('```python\nrequest.args.get("name")\n```');
-    expect(md).toContain('**Guards**: none');
-    expect(md).toContain('**Sanitizers**: none');
+    expect(md).not.toContain('**Guards**: none');
+    expect(md).not.toContain('**Sanitizers**: none');
     expect(md).toContain('### Flow (3 steps)');
     expect(md).toContain('[cross-file]');
     expect(md).toContain(
-      '### Code context (lines 138–141, highlight line 141)',
+      '### Working tree (lines 138–141, highlight line 141)',
     );
     expect(md).toContain('141> ');
     expect(md).toContain('### Labels');
@@ -147,13 +147,41 @@ describe('findingToMarkdown', () => {
     expect(md).toContain('- Source type: User Input');
     expect(md).toContain('- Path length: 3 blocks');
     expect(md).toContain('### Triage note\nLooks real - assigned to alice.');
-    expect(md).toContain('### Confidence reasoning');
+    expect(md).toContain('### Queue priority');
     expect(md).toContain('Score: 8.7');
     expect(md).toContain('- **source_kind**: direct user input');
     expect(md).toContain('### Related findings');
     expect(md).toContain(
       '- `#99` `py-xss` - `src/handlers/login.py:160` (Medium)',
     );
+  });
+
+  it('labels a saved line when the working tree differs', () => {
+    const flow = full.evidence!;
+    const md = findingToMarkdown({
+      ...full,
+      code_context: {
+        start_line: 141,
+        highlight_line: 141,
+        lines: ['changedSinceScan()'],
+      },
+      evidence: {
+        ...flow,
+        flow_steps: [
+          {
+            step: 1,
+            kind: 'sink',
+            file: full.path,
+            line: 141,
+            col: 10,
+            snippet: 'originalLine()',
+          },
+        ],
+      },
+    });
+    expect(md).toContain('### Saved snippet (lines 141–141');
+    expect(md).not.toContain('changedSinceScan()');
+    expect(md).not.toContain('### Working tree');
   });
 
   it('skips optional sections for a lean finding', () => {
@@ -163,12 +191,12 @@ describe('findingToMarkdown', () => {
     expect(md).not.toContain('### Message');
     expect(md).not.toContain('### Evidence');
     expect(md).not.toContain('### Flow');
-    expect(md).not.toContain('### Code context');
+    expect(md).not.toContain('### Working tree');
     expect(md).not.toContain('### Labels');
     expect(md).not.toContain('### Notes');
     expect(md).not.toContain('### Related findings');
     expect(md).not.toContain('### Triage note');
-    expect(md).not.toContain('### Confidence reasoning');
+    expect(md).not.toContain('### Queue priority');
   });
 });
 
