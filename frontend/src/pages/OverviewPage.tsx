@@ -16,7 +16,7 @@ import {
   ScannerQualityPanel,
   HotSinksList,
   OwaspChart,
-  WeightedTopFiles,
+  FileOverviewCards,
   LanguageHealthTable,
   SuppressionHygieneCard,
   BaselinePinControl,
@@ -157,19 +157,15 @@ export function OverviewPage({ onStartScan }: { onStartScan: () => void }) {
             <OwaspChart buckets={owasp} />
           </section>
         )}
-        {topFiles.length > 0 && (
-          <section className="card">
-            <h2 className="card-header">Top affected files</h2>
-            <WeightedTopFiles files={topFiles} scanRoot={health?.scan_root} />
-          </section>
-        )}
-        {showConfidence && (
-          <section className="card">
-            <h2 className="card-header">Confidence distribution</h2>
-            <ConfidenceDistributionChart dist={confidence} />
-          </section>
-        )}
-        {overview.total_findings > 0 && <OpenFindingsCard />}
+        <FileOverviewCards files={topFiles} scanRoot={health?.scan_root}>
+          {overview.total_findings > 0 && <OpenFindingsCard />}
+          {showConfidence && (
+            <section className="card">
+              <h2 className="card-header">Confidence distribution</h2>
+              <ConfidenceDistributionChart dist={confidence} />
+            </section>
+          )}
+        </FileOverviewCards>
         {overview.top_rules.length > 0 && (
           <section className="card">
             <h2 className="card-header">Top rules</h2>

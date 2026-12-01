@@ -4,11 +4,50 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OverviewPage } from '@/pages/OverviewPage';
 import {
+  FileOverviewCards,
   HealthScoreCard,
   ScannerQualityPanel,
 } from '@/components/overview/OverviewWidgets';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('distinguishes matching filenames and keeps the original findings links', () => {
+  const names = [
+    'lib/src/main/java/Provider.java',
+    'lib/src/test/java/Provider.java',
+    'Provider.java',
+    'vendor/Provider.java',
+    'lib/Unique&File.java',
+  ];
+  const files = names.map((name) => ({
+    name: '/repo/' + name,
+    high: 1,
+    medium: 0,
+    low: 0,
+    score: 10,
+    total: 1,
+  }));
+  render(
+    <MemoryRouter>
+      <FileOverviewCards files={files} scanRoot="/repo">
+        {null}
+      </FileOverviewCards>
+    </MemoryRouter>,
+  );
+
+  const directories = ['main/java', 'test/java', '.', 'vendor', undefined];
+  for (const [index, name] of names.entries()) {
+    const link = screen.getByRole('link', { name });
+    expect(link.querySelector('.top-file-name')?.textContent).toBe(
+      name.split('/').pop(),
+    );
+    expect(link.querySelector('small')?.textContent).toBe(directories[index]);
+    expect(link).toHaveAttribute(
+      'href',
+      '/findings?search=' + encodeURIComponent(files[index].name),
+    );
+  }
+});
 
 it('shows running factor scores, opens score details, and links queue rows and comparison to their results', async () => {
   const overview = {

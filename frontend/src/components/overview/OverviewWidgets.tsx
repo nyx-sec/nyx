@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type {
   HealthScore,
@@ -432,47 +433,98 @@ export function OwaspChart({ buckets }: { buckets: OwaspBucket[] }) {
   );
 }
 
-// ── WeightedTopFiles ───────────────────────────────────────────────────────
+// ── Top affected files ─────────────────────────────────────────────────────
 
-export function WeightedTopFiles({
+function distinguishingDirectory(path: string, peers: string[]): string {
+  const parts = path.split('/');
+  for (let start = parts.length - 2; start >= 0; start--) {
+    const suffix = parts.slice(start).join('/');
+    if (!peers.some((peer) => peer === suffix || peer.endsWith('/' + suffix))) {
+      return parts.slice(start, -1).join('/');
+    }
+  }
+  return parts.slice(0, -1).join('/') || '.';
+}
+
+export function FileOverviewCards({
   files,
   scanRoot,
+  children,
 }: {
   files: WeightedFile[];
   scanRoot?: string;
+  children: ReactNode;
 }) {
-  if (!files.length) {
-    return (
-      <div className="empty-state">
-        <p>No data</p>
-      </div>
-    );
-  }
+  if (!files.length) return <>{children}</>;
+
+  const rows = files.map((file) => {
+    const path = sourcePath(file.name, scanRoot);
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    return { file, path, name };
+  });
+  // A compact desktop card has room for about 24 monospace characters
+  // alongside the severity and score columns.
+  const wide = rows.length > 5 || rows.some(({ name }) => name.length > 24);
+
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>File</th>
-          <th>Severity</th>
-          <th>Score</th>
-        </tr>
-      </thead>
-      <tbody>
-        {files.map((f) => (
-          <tr key={f.name} title={f.name}>
-            <td className="review-file-path">
-              <Link to={`/findings?search=${encodeURIComponent(f.name)}`}>
-                {sourcePath(f.name, scanRoot)}
-              </Link>
-            </td>
-            <td>
-              <SeverityStack high={f.high} medium={f.medium} low={f.low} />
-            </td>
-            <td className="font-mono">{f.score}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className={wide ? 'overview-file-group wide' : 'overview-file-group'}>
+      <section className="card overview-files-card">
+        <h2 className="card-header">Top affected files</h2>
+        <table className="overview-files-table">
+          <colgroup>
+            <col />
+            <col className="files-severity-col" />
+            <col className="files-score-col" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Severity</th>
+              <th>Score</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ file, path, name }) => {
+              const peers = rows
+                .filter((other) => other.name === name && other.path !== path)
+                .map((other) => other.path);
+              const tail = Array.from(name).slice(-10).join('');
+              return (
+                <tr key={file.name}>
+                  <td>
+                    <Link
+                      className="top-file-link"
+                      aria-label={path}
+                      data-path={path}
+                      to={`/findings?search=${encodeURIComponent(file.name)}`}
+                    >
+                      <span className="top-file-name" dir="ltr">
+                        <span>{name.slice(0, name.length - tail.length)}</span>
+                        <span>{tail}</span>
+                      </span>
+                      {peers.length > 0 && (
+                        <small className="top-file-directory">
+                          {distinguishingDirectory(path, peers)}
+                        </small>
+                      )}
+                    </Link>
+                  </td>
+                  <td>
+                    <SeverityStack
+                      high={file.high}
+                      medium={file.medium}
+                      low={file.low}
+                    />
+                  </td>
+                  <td className="font-mono">{file.score}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </section>
+      {children}
+    </div>
   );
 }
 
@@ -490,6 +542,8 @@ function SeverityStack({
   return (
     <div
       className="severity-stack"
+      role="img"
+      aria-label={`${high} High · ${medium} Medium · ${low} Low`}
       title={`${high} High · ${medium} Medium · ${low} Low`}
     >
       {high > 0 && (
