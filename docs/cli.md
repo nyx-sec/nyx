@@ -109,6 +109,8 @@ console, JSON, or SARIF output with their `triage_state` and optional
 
 Nyx groups recurring Low findings and limits how many it displays. The console summary counts findings hidden by the output filters. [Scan summary](output.md#scan-summary)
 
+<p align="center"><img src="assets/screenshots/docs/cli-rollup-tail.png" alt="The reading-list scan reports zero issues and three hidden Quality findings. The Output filters line suggests --all to display them." width="900"/></p>
+
 ### Analysis Engine Toggles
 
 These flags override `[analysis.engine]` in `nyx.local` for a single scan. With the built-in settings, backwards analysis is off. The other Boolean switches are on, with SMT available in solver-enabled builds.
@@ -184,6 +186,16 @@ Default builds include the `dynamic` feature. Builds compiled without it run sta
 | `--gate <GATE>` | *(none)* | CI gate to enforce when `--baseline` is active. `no-new-confirmed` exits 2 on any new Confirmed finding; `resolve-all-confirmed` exits 2 if any baseline-Confirmed finding is not fully resolved |
 
 To use a full JSON report, extract the array with `jq '.findings' report.json > findings.json` and pass `--baseline findings.json`. Use the same checkout path for both scans. The baseline hash includes the reported file path, rule ID, location, and sink capabilities.
+
+```bash
+nyx scan . --no-verify --include-quality --baseline-write baseline.json
+# Edit the source, then compare against the saved baseline.
+nyx scan . --no-verify --include-quality --baseline baseline.json
+```
+
+In this Rust example, `author.rs` replaces `unwrap()` with `unwrap_or_default()`, `title.rs` adds an `unwrap()`, and `genre.rs` keeps its original call.
+
+<p align="center"><img src="assets/screenshots/docs/cli-baseline.png" alt="Baseline comparison counts one new, one resolved, and one unchanged finding. The changed rows identify src/author.rs as resolved and src/title.rs line 2 as new." width="900"/></p>
 
 ### Examples
 
@@ -333,6 +345,8 @@ Loads the `SurfaceMap` persisted by the most recent indexed scan when available;
 | `--format <FMT>` | `text` | Output format: `text` (source, coverage, and route inventory), `json` (canonical SurfaceMap), `dot` (Graphviz source), or `svg` (spawns `dot` locally) |
 | `--build` | off | Build from current source even when a persisted map exists |
 
+<p align="center"><img src="assets/screenshots/docs/cli-surface.png" alt="Nyx builds a surface map from the current source. One Flask file was parsed, with GET /health and GET /books listed by handler and line." width="900"/></p>
+
 Pipe `dot` output through `dot -Tsvg` for a renderable graph, or use `--format svg` for a one-step render when graphviz is installed.
 
 ---
@@ -432,6 +446,8 @@ nyx rules list [--lang <SLUG>] [--kind <KIND>] [--class-only|--no-class] [--json
 | `--class-only` | Show only the cap-class registry entries, suppressing per-language label rules and gated sinks. |
 | `--no-class` | Suppress cap-class registry entries, show only per-language label rules and gated sinks. Conflicts with `--class-only`. |
 | `--json` | Emit JSON instead of the human-readable table. Returns an array of rule records. Finding counts and suppression rates are available through the browser API. |
+
+<p align="center"><img src="assets/screenshots/docs/cli-rules-list.png" alt="Nyx lists two C sanitizer rules with full IDs and matchers. The rule c.sanitizer.e0e384b5 matches atoi, atol, strtol, and strtoul." width="900"/></p>
 
 Examples:
 

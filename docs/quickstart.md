@@ -10,7 +10,7 @@ This runs the static checks and prints findings to the terminal. The first index
 
 ## What a finding looks like
 
-<p align="center"><img src="assets/screenshots/cli-scan.png" alt="Terminal output from scanning ledger-service shows findings in its TypeScript source." width="900"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.png" alt="Nyx reports seven issues in ledger-service and shows that the output filters hid one Quality finding." width="900"/></p>
 
 For a small example, consider a Rust function in `lib.rs`:
 

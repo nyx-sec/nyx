@@ -28,6 +28,7 @@ def capture(binary, arguments, worktree, environment, exit_code=0):
     # The image shows paths relative to the command's directory or the
     # temporary user's home. The index location varies by operating system.
     output = result.stdout.replace(str(worktree) + os.sep, "")
+    output = output.replace(str(worktree) + "\n", ".\n")
     output = output.replace(environment["HOME"] + os.sep, "~/")
     merged = subprocess.run([sys.executable, SCRIPTS / "sgr-merge.py"],
                             input=output, text=True, capture_output=True, check=True)
@@ -47,6 +48,22 @@ def render(lines, path, width, height=None):
                     "--padding", str(padding), "--margin", "0", "--background", "#131b22",
                     *dimensions, "--output", str(path)],
                    input="\n".join(lines) + "\n", text=True, stdout=subprocess.DEVNULL, check=True)
+
+
+def quality_example(directory):
+    project = directory / "reading-list"
+    project.mkdir()
+    (project / "reading.rs").write_text(
+        "pub fn bookends(titles: &[String]) -> (&str, &str) {\n"
+        "    let first = titles.first().unwrap();\n"
+        "    let last = titles.last().unwrap();\n"
+        "    (first, last)\n"
+        "}\n\n"
+        "pub fn shelf_number(label: &str) -> usize {\n"
+        '    label.parse().expect("numeric shelf label")\n'
+        "}\n"
+    )
+    return project
 
 
 def record_frames(output, out, width, height):
@@ -69,14 +86,51 @@ def record_frames(output, out, width, height):
     (out / "terminal.json").write_text(json.dumps(frames, indent=2) + "\n")
 
 
-def record_docs(binary, worktree, environment, docs, width):
+def record_baseline(binary, project, environment):
+    src = project / "src"
+    src.mkdir(parents=True)
+    (project / "Cargo.toml").write_text(
+        '[package]\nname = "bookshelf"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    (src / "lib.rs").write_text("pub mod author;\npub mod genre;\npub mod title;\n")
+    unwrap = "pub fn label(value: Option<&str>) -> &str {\n    value.unwrap()\n}\n"
+    fallback = unwrap.replace("unwrap()", "unwrap_or_default()")
+    (src / "author.rs").write_text(unwrap)
+    (src / "genre.rs").write_text(unwrap)
+    (src / "title.rs").write_text(fallback)
+
+    scan = [*COMMAND[1:], "--include-quality"]
+    capture(binary, [*scan, "--baseline-write", "baseline.json"], project, environment)
+    (src / "author.rs").write_text(fallback)
+    (src / "title.rs").write_text(unwrap)
+    lines, _ = capture(binary, [*scan, "--baseline", "baseline.json"], project, environment)
+    start = next(i for i, line in enumerate(lines) if "Baseline comparison" in line)
+    return lines[start:]
+
+
+def surface_example(parent):
+    project = parent / "catalog"
+    project.mkdir()
+    (project / "app.py").write_text(
+        'from flask import Flask\n\napp = Flask(__name__)\n\n'
+        '@app.get("/health")\ndef health():\n    return "ok"\n\n'
+        '@app.get("/books")\ndef books():\n    return ["The Odyssey"]\n'
+    )
+    return project
+
+
+def record_docs(binary, worktree, environment, docs, width, examples):
+    examples.mkdir()
     docs.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for name, arguments, expected in [
-        ("cli-failon", [*COMMAND[1:], "--fail-on", "HIGH"], 1),
-        ("cli-idxstatus", ["index", "status", "."], 0),
-        ("cli-explain-engine", ["scan", ".", "--engine-profile", "deep", "--explain-engine"], 0),
-        ("cli-configshow", ["config", "show"], 0),
+    screenshots = [("cli-baseline", record_baseline(binary, examples / "bookshelf", environment))]
+    for name, project, arguments, expected in [
+        ("cli-failon", worktree, [*COMMAND[1:], "--fail-on", "HIGH"], 1),
+        ("cli-idxstatus", worktree, ["index", "status", "."], 0),
+        ("cli-explain-engine", worktree, ["scan", ".", "--engine-profile", "deep", "--explain-engine"], 0),
+        ("cli-rollup-tail", quality_example(examples), COMMAND[1:], 0),
+        ("cli-rules-list", worktree, ["rules", "list", "--lang", "c", "--kind", "sanitizer"], 0),
+        ("cli-surface", surface_example(examples), ["surface", ".", "--build"], 0),
+        ("cli-configshow", worktree, ["config", "show"], 0),
     ]:
         if name == "cli-configshow":
             # Stage overrides only after capturing the default scan and index.
@@ -87,10 +141,14 @@ def record_docs(binary, worktree, environment, docs, width):
                 '[scanner]\nmode = "taint"\nmin_severity = "Medium"\n\n'
                 '[output]\nmax_low = 5\n\n[analysis.engine]\nbackwards_analysis = true\n'
             )
-        lines, status = capture(binary, arguments, worktree, environment, expected)
+        lines, status = capture(binary, arguments, project, environment, expected)
         lines = [PROMPT + shlex.join(["nyx", *arguments]), "", *lines]
         if name == "cli-failon":
             lines += ["", PROMPT + "echo $?", str(status)]
+        screenshots.append((name, lines))
+
+    paths = []
+    for name, lines in screenshots:
         path = docs / (name + ".png")
         render(lines, path, width)
         shutil.copyfile(path, docs / (name + "_raw.png"))
@@ -105,6 +163,10 @@ def record(binary, project, out, width, height, docs):
         # Keep the fixture's sources and project name, with an independent index.
         worktree = shutil.copytree(project, scratch / "project" / project.name,
                                    ignore=shutil.ignore_patterns(".git", ".nyx"))
+        # The quickstart's Quality finding exercises the scan summary's filter count.
+        (worktree / "limit.rs").write_text(
+            "pub fn limit(value: Option<u32>) -> u32 {\n    value.unwrap()\n}\n"
+        )
         capture_home = scratch / "home"
         capture_home.mkdir()
         environment = {key: value for key, value in os.environ.items() if not key.startswith("NYX_")}
@@ -115,7 +177,7 @@ def record(binary, project, out, width, height, docs):
         record_frames(output, out, width, height)
         if docs:
             render([PROMPT + shlex.join(COMMAND), "", *output], out / "terminal-poster.png", width)
-            record_docs(binary, worktree, environment, docs, width)
+            record_docs(binary, worktree, environment, docs, width, scratch / "examples")
 
 
 if __name__ == "__main__":
@@ -123,7 +185,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--docs-dir", type=Path, help="Export the four specialized CLI screenshot pairs here")
+    parser.add_argument("--docs-dir", type=Path, help="Export the CLI reference screenshots here")
     parser.add_argument("--width", type=int, default=1600)
     parser.add_argument("--height", type=int, default=992)
     args = parser.parse_args()
