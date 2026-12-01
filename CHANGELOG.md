@@ -98,7 +98,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Dependencies
 
-- The frontend development lockfile updates `cross-spawn` to 7.1.0.
+- The frontend development lockfile updates `cross-spawn` to 7.1.2 for Windows command injection fixes.
 - `chrono` is replaced by `jiff` 1.0 (timestamps keep the `+00:00` RFC 3339 format). `rusqlite` 0.41 (with `r2d2_sqlite` 0.36), `tokio` 1.54, and `h2` 0.4.20 for RUSTSEC-2026-0258.
 
 ### Known limitations
