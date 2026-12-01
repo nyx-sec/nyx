@@ -1,4 +1,4 @@
-import type { FindingView } from '../api/types';
+import type { FileVersion, FindingView } from '../api/types';
 
 export interface SourceLocation {
   path: string;
@@ -26,14 +26,87 @@ export function highlightsForFile(finding: FindingView, path: string) {
   const lineInFile = (location?: SourceLocation) =>
     location && isSameFile(location.path) ? location.line : undefined;
 
+  const steps =
+    evidence?.flow_steps?.filter((step) => isSameFile(step.file)) ?? [];
+  const snippets = steps.flatMap((step) =>
+    step.snippet?.trim()
+      ? [{ line: step.line, text: step.snippet.trim() }]
+      : [],
+  );
+  const expectedHash = Object.entries(evidence?.trace_file_hashes ?? {}).find(
+    ([path]) => isSameFile(path),
+  )?.[1];
+
   return {
+    trace: steps.length
+      ? { snippets, expectedHash, startedAt: finding.scan_started_at }
+      : undefined,
     sourceLine: lineInFile(evidence?.source),
     sinkLine: lineInFile(evidence?.sink),
     findingLine: lineInFile(finding),
-    flowLines: new Set(
-      evidence?.flow_steps
-        ?.filter((step) => isSameFile(step.file))
-        .map((step) => step.line),
-    ),
+    flowLines: new Set(steps.map((step) => step.line)),
   };
+}
+
+export type FileHighlights = ReturnType<typeof highlightsForFile>;
+type RecordedTrace = NonNullable<FileHighlights['trace']>;
+
+// Old scans have line snippets but no file digest. A file written since the
+// scan cannot be identified from snippets alone (two lines may be identical).
+export function matchesRecordedTrace(
+  trace: RecordedTrace,
+  file: FileVersion,
+  lineAt: (line: number) => string | undefined,
+  visible?: { first: number; last: number },
+): boolean {
+  if (trace.expectedHash && file.content_hash) {
+    if (trace.expectedHash !== file.content_hash) return false;
+  } else if (
+    trace.startedAt &&
+    file.modified_at &&
+    Date.parse(file.modified_at) > Date.parse(trace.startedAt)
+  ) {
+    return false;
+  }
+
+  return trace.snippets.every(({ line, text }) => {
+    if (visible && (line < visible.first || line > visible.last)) return true;
+    const current = lineAt(line)?.trim();
+    if (current === text) return true;
+    // Rust trims a 120-byte prefix at a UTF-8 boundary, then appends '...'.
+    if (!current || !text.endsWith('...')) return false;
+    const prefix = text.slice(0, -3);
+    const bytes = new TextEncoder().encode(prefix).length;
+    return bytes >= 117 && bytes <= 120 && current.startsWith(prefix);
+  });
+}
+
+export function previewForFinding(finding: FindingView) {
+  const context = finding.code_context;
+  const { trace } = highlightsForFile(finding, finding.path);
+  if (
+    context &&
+    (!trace ||
+      matchesRecordedTrace(
+        trace,
+        context,
+        (line) => context.lines[line - context.start_line],
+        {
+          first: context.start_line,
+          last: context.start_line + context.lines.length - 1,
+        },
+      ))
+  )
+    return { context, saved: false };
+
+  const snippet = trace?.snippets.find((step) => step.line === finding.line);
+  if (snippet)
+    return {
+      context: {
+        lines: [snippet.text],
+        start_line: snippet.line,
+        highlight_line: snippet.line,
+      },
+      saved: true,
+    };
 }

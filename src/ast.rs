@@ -2042,6 +2042,17 @@ impl<'a> ParsedSource<'a> {
         });
         out.dedup_by(|a, b| a.line == b.line && a.col == b.col && a.id == b.id);
 
+        // Record the actual parser input once per traced file, including
+        // unindexed scans and files edited between indexing and analysis.
+        let digest = OnceCell::new();
+        let file = self.path.to_string_lossy();
+        for ev in out.iter_mut().filter_map(|d| d.evidence.as_mut()) {
+            if ev.flow_steps.iter().any(|step| step.file == file) {
+                let hash = digest.get_or_init(|| blake3::hash(self.bytes).to_hex().to_string());
+                ev.trace_file_hashes.insert(file.to_string(), hash.clone());
+            }
+        }
+
         // Classified on the file under analysis, not on each diag's own
         // path: a flow that starts in a test file keeps this file's
         // downgrade even when its primary location was promoted to the

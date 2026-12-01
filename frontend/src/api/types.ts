@@ -69,6 +69,7 @@ export interface StateEvidence {
 }
 
 export interface Evidence {
+  trace_file_hashes?: Record<string, string>;
   source?: SpanEvidence;
   sink?: SpanEvidence;
   guards: SpanEvidence[];
@@ -83,7 +84,12 @@ export interface Evidence {
 }
 
 // Finding types
-export interface CodeContextView {
+export interface FileVersion {
+  content_hash?: string;
+  modified_at?: string | null;
+}
+
+export interface CodeContextView extends FileVersion {
   start_line: number;
   lines: string[];
   highlight_line: number;
@@ -131,6 +137,7 @@ export interface FindingHistoryCell {
 }
 
 export interface FindingView extends FindingScope {
+  scan_started_at?: string;
   scan_root?: string;
   index: number;
   fingerprint: string;
@@ -558,7 +565,7 @@ export interface SyncStatus {
 }
 
 // File viewer
-export interface FileResponse {
+export interface FileResponse extends FileVersion {
   path: string;
   language?: string;
   lines: { number: number; content: string }[];

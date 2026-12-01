@@ -2937,16 +2937,16 @@ pub mod index {
             &self,
             root: &Path,
             newer_than: Option<&str>,
-        ) -> NyxResult<Option<(String, String)>> {
+        ) -> NyxResult<Option<(String, Option<String>, String)>> {
             Ok(self
                 .c()
                 .query_row(
-                    "SELECT id, findings_json FROM scans
+                    "SELECT id, started_at, findings_json FROM scans
                  WHERE scan_root = ?1 AND status = 'completed' AND findings_json IS NOT NULL
                    AND (?2 IS NULL OR started_at > ?2)
                  ORDER BY started_at DESC, rowid DESC LIMIT 1",
                     params![root.to_string_lossy().as_ref(), newer_than],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?)
         }

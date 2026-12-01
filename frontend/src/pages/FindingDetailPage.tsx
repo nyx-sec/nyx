@@ -12,7 +12,11 @@ import { FindingHistory } from '../components/data-display/FindingHistory';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { Dropdown, DropdownItem } from '../components/ui/Dropdown';
 import { FlowTimeline } from '../components/data-display/FlowTimeline';
-import { sourcePath, type SourceLocation } from '../utils/sourceLocation';
+import {
+  sourcePath,
+  previewForFinding,
+  type SourceLocation,
+} from '../utils/sourceLocation';
 import { CodeViewerModal } from '../modals/CodeViewerModal';
 import type {
   FindingView,
@@ -880,7 +884,7 @@ export function FindingDetailPage() {
     evidence && evidence.flow_steps && evidence.flow_steps.length > 0;
   const hasRelated = f.related_findings && f.related_findings.length > 0;
   const hasLabels = f.labels && f.labels.length > 0;
-  const hasCode = !!f.code_context;
+  const preview = previewForFinding(f);
   const metaParts: string[] = [];
   if (f.category) metaParts.push(f.category);
   if (f.language) metaParts.push(f.language);
@@ -1039,12 +1043,15 @@ export function FindingDetailPage() {
       )}
 
       {/* Code Preview */}
-      {hasCode && (
-        <CollapsibleSection title="Working Tree Preview" defaultOpen={false}>
+      {preview && (
+        <CollapsibleSection
+          title={preview.saved ? 'Saved snippet' : 'Working Tree Preview'}
+          defaultOpen={false}
+        >
           <CodePreview
-            lines={f.code_context!.lines}
-            startLine={f.code_context!.start_line}
-            highlightLine={f.code_context!.highlight_line}
+            lines={preview.context.lines}
+            startLine={preview.context.start_line}
+            highlightLine={preview.context.highlight_line}
             language={f.language}
           />
         </CollapsibleSection>

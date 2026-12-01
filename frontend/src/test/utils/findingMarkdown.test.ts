@@ -80,7 +80,7 @@ const full: FindingView = {
         file: 'src/handlers/login.py',
         line: 138,
         col: 7,
-        snippet: 'request.args.get("name")',
+        snippet: 'name = request.args.get("name")',
         variable: 'name',
       },
       {

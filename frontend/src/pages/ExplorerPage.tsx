@@ -194,7 +194,16 @@ export function ExplorerPage() {
   const hasFileLookupError = Boolean(
     rawFile && symbolsError && !hasInvalidFile,
   );
-  const selectedFile = rawFile && !hasInvalidFile ? rawFile : null;
+  const { data: fullFinding } = useFinding(
+    sameTarget ? (selectedIndex ?? '') : '',
+    scope,
+  );
+  const codeHighlights =
+    isCodeView && fullFinding && rawFile
+      ? highlightsForFile(fullFinding, rawFile)
+      : undefined;
+  const selectedFile =
+    rawFile && (!hasInvalidFile || codeHighlights?.trace) ? rawFile : null;
 
   const handleFileSelect = useCallback(
     (path: string) => {
@@ -256,10 +265,6 @@ export function ExplorerPage() {
   }, [functions, isCodeView, rawFunction, selectedFile, updateExplorerParams]);
 
   const { data: findings } = useExplorerFindings(selectedFile);
-  const { data: fullFinding } = useFinding(
-    sameTarget ? (selectedIndex ?? '') : '',
-    scope,
-  );
 
   function handleSelectFinding(row: ExplorerFinding) {
     updateExplorerParams({
@@ -334,11 +339,6 @@ export function ExplorerPage() {
   const hasFlow = flowSteps && flowSteps.length > 0;
   const hasStateEvidence =
     fullFinding?.rule_id.startsWith('state-') && evidence?.state;
-
-  const codeHighlights =
-    fullFinding && selectedFile
-      ? highlightsForFile(fullFinding, selectedFile)
-      : undefined;
 
   const showInspector = isCodeView && Boolean(selectedFile || fullFinding);
 
@@ -521,9 +521,15 @@ export function ExplorerPage() {
           ) : isCodeView ? (
             <CodeViewer
               filePath={selectedFile}
-              findings={findings || undefined}
+              findings={
+                selectedIndex && !fullFinding
+                  ? undefined
+                  : findings || undefined
+              }
               highlights={codeHighlights}
-              highlightLine={highlightLine}
+              highlightLine={
+                selectedIndex && !fullFinding ? undefined : highlightLine
+              }
               scrollRequestKey={location.key}
               targetId={activeTarget?.id}
               language={language}

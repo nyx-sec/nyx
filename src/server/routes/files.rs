@@ -32,6 +32,8 @@ struct FileResponse {
     language: Option<String>,
     lines: Vec<FileLine>,
     total_lines: usize,
+    content_hash: String,
+    modified_at: Option<String>,
 }
 
 async fn get_file(
@@ -67,6 +69,8 @@ async fn get_file(
         path: opened.resolved.relative,
         lines,
         total_lines,
+        content_hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
+        modified_at: opened.modified_at.map(crate::utils::time::rfc3339),
     }))
 }
 

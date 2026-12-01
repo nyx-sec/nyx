@@ -4182,6 +4182,19 @@ pub fn scan_with_index_parallel_observer(
     }
 
     let mut diags = topo_diags;
+    // Use the hashes from this scan, including for reused units. The live index
+    // can be updated by another run before a historical finding is opened.
+    for ev in diags.iter_mut().filter_map(|d| d.evidence.as_mut()) {
+        for step in &ev.flow_steps {
+            if !ev.trace_file_hashes.contains_key(&step.file)
+                && let Some(hash) = safe_hashes.get(&scan_root.join(&step.file))
+                && let Ok(digest) = blake3::Hash::from_slice(hash)
+            {
+                ev.trace_file_hashes
+                    .insert(step.file.clone(), digest.to_hex().to_string());
+            }
+        }
+    }
 
     // Phase 21: build + persist the SurfaceMap from the post-pass-2
     // view.  Errors here are logged but not propagated — the surface
@@ -5183,6 +5196,19 @@ fn indexed_scan_drops_cached_summaries_when_rules_change() {
     .unwrap();
     let off = crate::scan_no_index(&project_dir, &with_sink).unwrap();
     assert!(taint(&off) > 0, "{off:?}");
+    let indexed_steps: Vec<_> = after
+        .iter()
+        .filter_map(|d| d.evidence.as_ref())
+        .flat_map(|ev| ev.flow_steps.iter().map(move |step| (ev, step)))
+        .collect();
+    assert!(!indexed_steps.is_empty());
+    for (ev, step) in indexed_steps {
+        let bytes = std::fs::read(project_dir.join(&step.file)).unwrap();
+        assert_eq!(
+            ev.trace_file_hashes[&step.file],
+            blake3::hash(&bytes).to_hex().as_str()
+        );
+    }
     assert_eq!(
         taint(&after),
         taint(&off),

@@ -1,3 +1,4 @@
+import { previewForFinding } from './sourceLocation';
 import type {
   FindingView,
   Evidence,
@@ -159,8 +160,9 @@ export function findingToMarkdown(f: FindingView): string {
     }
   }
 
-  if (f.code_context) {
-    parts.push(formatCodeContext(f.code_context, lang));
+  const preview = previewForFinding(f);
+  if (preview) {
+    parts.push(formatCodeContext(preview.context, lang));
   }
 
   if (f.labels && f.labels.length > 0) {

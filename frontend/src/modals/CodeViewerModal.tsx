@@ -31,7 +31,6 @@ export function CodeViewerModal({
       >
         <div className="code-modal-header">
           <span className="code-modal-title" id="source-viewer-title">
-            Working tree ·{' '}
             <code>
               {path}:{location.line}:{location.col}
             </code>

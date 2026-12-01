@@ -209,9 +209,11 @@ it('loads just the chosen two saved details and opens recorded evidence without 
     within(evidence).getByRole('button', { name: 'Open working tree' }),
   );
   const dialog = screen.getByRole('dialog', {
-    name: 'Working tree · src/new.ts:4:0',
+    name: 'src/new.ts:4:0',
   });
-  await within(dialog).findByText('workingTreeValue');
+  await within(dialog).findByText('Saved at scan time');
+  expect(within(dialog).getByText('nextValue')).toBeVisible();
+  expect(within(dialog).queryByText('workingTreeValue')).toBeNull();
   expect(requests().slice(-1)[0]).toBe(
     '/api/files?path=src%2Fnew.ts&target_id=project',
   );

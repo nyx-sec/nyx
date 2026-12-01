@@ -284,7 +284,7 @@ it('opens both endpoints and an intermediate step in their target working tree',
   ] as const) {
     fireEvent.click(await screen.findByRole('button', { name: button }));
     const dialog = screen.getByRole('dialog', {
-      name: `Working tree · ${location}`,
+      name: location,
     });
     const path = location.split(':')[0];
     const row = (

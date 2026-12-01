@@ -32,6 +32,7 @@ pub fn routes() -> Router<AppState> {
 
 pub(super) struct LoadedFindings {
     pub scope: Option<FindingScope>,
+    pub started_at: Option<String>,
     pub findings: Arc<Vec<Diag>>,
 }
 
@@ -52,11 +53,13 @@ pub(super) fn load_latest_for_root(
     // avoids reading the (potentially large) JSON for the in-memory scan.
     if let Some(pool) = state.db_pool_for(scan_root)
         && let Ok(idx) = Indexer::from_pool("_scans", &pool)
-        && let Ok(Some((id, json))) = idx.latest_scan_findings(scan_root, started_at.as_deref())
+        && let Ok(Some((id, started_at, json))) =
+            idx.latest_scan_findings(scan_root, started_at.as_deref())
         && let Ok(findings) = serde_json::from_str(&json)
     {
         return LoadedFindings {
             scope: Some(FindingScope::new(scan_root, &id)),
+            started_at,
             findings: Arc::new(findings),
         };
     }
@@ -65,11 +68,13 @@ pub(super) fn load_latest_for_root(
     {
         return LoadedFindings {
             scope: Some(FindingScope::new(scan_root, &job.id)),
+            started_at,
             findings,
         };
     }
     LoadedFindings {
         scope: None,
+        started_at: None,
         findings: Arc::new(Vec::new()),
     }
 }
@@ -278,7 +283,14 @@ async fn get_finding(
 ) -> ApiResult<Json<FindingView>> {
     let root = state.active_scan_root();
     let snapshot = load_latest_for_root(&state, &root);
-    finding_detail(&state, &root, snapshot.scope, &snapshot.findings, index)
+    finding_detail(
+        &state,
+        &root,
+        snapshot.scope,
+        snapshot.started_at,
+        &snapshot.findings,
+        index,
+    )
 }
 
 async fn get_scoped_finding(
@@ -286,11 +298,12 @@ async fn get_scoped_finding(
     Path((target_id, scan_id, index)): Path<(String, String, usize)>,
 ) -> ApiResult<Json<FindingView>> {
     let root = super::targets::resolve_target_root(&state, Some(&target_id))?;
-    let findings = super::scans::load_scan_findings(&state, &root, &scan_id)?;
+    let (scan, findings) = super::scans::load_scan_snapshot(&state, &root, &scan_id)?;
     finding_detail(
         &state,
         &root,
         Some(FindingScope { target_id, scan_id }),
+        scan.started_at,
         &findings,
         index,
     )
@@ -332,6 +345,7 @@ fn finding_detail(
     state: &AppState,
     root: &std::path::Path,
     scope: Option<FindingScope>,
+    started_at: Option<String>,
     findings: &[Diag],
     index: usize,
 ) -> ApiResult<Json<FindingView>> {
@@ -340,6 +354,7 @@ fn finding_detail(
         .ok_or_else(|| ApiError::not_found(format!("finding {index} not found")))?;
     let mut view = finding_from_diag_with_detail(index, diag, root, findings);
     view.scope = scope;
+    view.scan_started_at = started_at;
     apply_triage_overlay(state, root, std::slice::from_mut(&mut view));
     Ok(Json(view))
 }

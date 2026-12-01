@@ -63,6 +63,8 @@ pub struct FindingView {
     pub scope: Option<FindingScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_started_at: Option<String>,
     pub index: usize,
     pub fingerprint: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -114,6 +116,8 @@ pub struct CodeContextView {
     pub start_line: usize,
     pub lines: Vec<String>,
     pub highlight_line: usize,
+    pub content_hash: String,
+    pub modified_at: Option<String>,
 }
 
 /// Aggregate statistics for a set of findings.
@@ -343,6 +347,7 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
     FindingView {
         scope: None,
         scan_root: None,
+        scan_started_at: None,
         index,
         fingerprint: compute_fingerprint(d),
         portable_fingerprint: String::new(), // set by caller with scan_root
@@ -464,6 +469,8 @@ fn load_code_context(path: &str, line: usize, scan_root: &Path) -> Option<CodeCo
         start_line: start,
         lines,
         highlight_line: line,
+        content_hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
+        modified_at: opened.modified_at.map(crate::utils::time::rfc3339),
     })
 }
 

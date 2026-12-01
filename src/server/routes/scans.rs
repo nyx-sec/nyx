@@ -376,7 +376,7 @@ struct FindingsQuery {
 }
 
 /// Return a single scan's diagnostics and header from the same project.
-fn load_scan_snapshot(
+pub(super) fn load_scan_snapshot(
     state: &AppState,
     root: &Path,
     id: &str,

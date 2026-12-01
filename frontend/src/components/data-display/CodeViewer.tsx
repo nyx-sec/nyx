@@ -4,18 +4,16 @@ import { apiGet } from '../../api/client';
 import { highlightSyntax } from '../../utils/syntaxHighlight';
 import type { FileResponse, ExplorerFinding } from '../../api/types';
 
-interface LineHighlights {
-  sourceLine?: number;
-  sinkLine?: number;
-  findingLine?: number;
-  flowLines?: Set<number>;
-}
+import {
+  matchesRecordedTrace,
+  type FileHighlights,
+} from '../../utils/sourceLocation';
 
 interface CodeViewerProps {
   filePath: string;
   targetId?: string;
   findings?: ExplorerFinding[];
-  highlights?: LineHighlights;
+  highlights?: FileHighlights;
   highlightLine?: number;
   scrollRequestKey?: string;
   language?: string;
@@ -41,6 +39,7 @@ export function CodeViewer({
   const {
     data: fileData,
     isLoading,
+    isFetching,
     error,
   } = useQuery({
     queryKey: ['files', targetId, filePath],
@@ -50,13 +49,25 @@ export function CodeViewer({
       return apiGet<FileResponse>(`/files?${params}`, signal);
     },
     enabled: !!filePath,
-    staleTime: 5 * 60_000,
+    staleTime: highlights?.trace ? 0 : 5 * 60_000,
+    ...(highlights?.trace && { retry: false }),
   });
 
+  const trace = highlights?.trace;
+  const saved =
+    !!trace &&
+    (!!error ||
+      (fileData &&
+        !matchesRecordedTrace(
+          trace,
+          fileData,
+          (line) => fileData.lines[line - 1]?.content,
+        )));
+  const loading = isLoading || (!!trace && isFetching);
   const scrollTarget = highlightLine ?? highlights?.findingLine;
 
   useEffect(() => {
-    if (!fileData || !scrollTarget || !bodyRef.current) return;
+    if (loading || !scrollTarget || !bodyRef.current) return;
     const timer = requestAnimationFrame(() => {
       const target = bodyRef.current?.querySelector(
         `[data-line="${scrollTarget}"]`,
@@ -65,7 +76,7 @@ export function CodeViewer({
         target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
     return () => cancelAnimationFrame(timer);
-  }, [filePath, fileData, scrollTarget, scrollRequestKey]);
+  }, [filePath, fileData, scrollTarget, scrollRequestKey, loading, saved]);
 
   useEffect(() => {
     if (
@@ -103,10 +114,37 @@ export function CodeViewer({
 
   const lang = (fileData?.language || language || '').toLowerCase();
 
-  if (isLoading) {
+  if (loading) {
     return (
       <div className={className} style={{ padding: 40, textAlign: 'center' }}>
         Loading file...
+      </div>
+    );
+  }
+
+  if (saved && trace) {
+    const lines = [
+      ...new Map(trace.snippets.map((s) => [s.line, s.text])).entries(),
+    ].sort(([a], [b]) => a - b);
+    return (
+      <div className={`code-viewer-body ${className || ''}`} ref={bodyRef}>
+        <div className="explorer-inline-notice">
+          {lines.length
+            ? 'Saved at scan time'
+            : 'No source snippet saved for this file.'}
+        </div>
+        {lines.map(([line, text]) => (
+          <div
+            key={line}
+            className="code-line"
+            data-line={line}
+            aria-current={line === scrollTarget ? 'location' : undefined}
+          >
+            <span className="line-gutter" />
+            <span className="line-number">{line}</span>
+            <code className="line-content">{text}</code>
+          </div>
+        ))}
       </div>
     );
   }
