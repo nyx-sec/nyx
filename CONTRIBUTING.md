@@ -375,9 +375,9 @@ We welcome well-motivated feature proposals. Please describe:
 ## Release Process
 
 1. Update the crate version and lockfile, date the release entry in [CHANGELOG.md](CHANGELOG.md), and check that the Action's default scanner version in [action.yml](action.yml) matches the intended release.
-2. Run `./scripts/check.sh`. Build the embedded UI with `npm ci` and `npm run build` in `frontend/`, then run `cargo package --list` from the repository root and verify it includes `src/server/assets/dist/index.html`.
+2. Run `./scripts/check.sh` from a clean checkout. Build the embedded UI with `npm ci` and `npm run build` in `frontend/`, then run `cargo package --locked --allow-dirty --list` from the repository root. Verify the file list includes `src/server/assets/dist/index.html`. Cargo requires `--allow-dirty` to include the generated assets. Check that tracked source files still match the reviewed commit.
 3. Tag the reviewed commit as `vX.Y.Z`, push the tag, and publish its GitHub Release. The [release workflow](.github/workflows/release-build.yml) starts when the release is published. It can also be dispatched manually for an existing release tag.
-4. Verify the Linux, macOS and Windows archives, checksums, signatures and SBOM are attached to the release. Publish the crate separately from the tagged source with its built UI. The GitHub workflow uploads release assets and does not run `cargo publish`.
+4. Verify the Linux, macOS and Windows archives, checksums, signatures and SBOM are attached to the release. Run `cargo publish --locked --allow-dirty` separately from the tagged source with its built UI.
 
 ---
 
