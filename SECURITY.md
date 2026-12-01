@@ -37,8 +37,6 @@ Out of scope:
 
 ## Supported versions
 
-With the release of 0.9.0, the following security-fix policy applies.
-
 | Version | Status                |
 |---------|-----------------------|
 | 0.9.x   | Full support          |
