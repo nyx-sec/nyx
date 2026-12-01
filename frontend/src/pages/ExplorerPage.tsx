@@ -281,9 +281,7 @@ export function ExplorerPage() {
     );
 
   return (
-    <div
-      className={`explorer-page${isCodeView ? ' explorer-page-code' : ''}${showInspector ? ' explorer-page-with-inspector' : ''}`}
-    >
+    <div className={`explorer-page${isCodeView ? ' explorer-page-code' : ''}`}>
       <div className="explorer-left">
         <div className="explorer-left-header">
           <div
@@ -291,23 +289,22 @@ export function ExplorerPage() {
             role="group"
             aria-label="Browse project"
           >
-            {(['tree', 'symbols', 'hotspots'] as const)
-              .filter((mode) => mode !== 'symbols' || selectedFile)
-              .map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={explorerMode === mode}
-                  className={`mode-btn${explorerMode === mode ? ' active' : ''}`}
-                  onClick={() => setExplorerMode(mode)}
-                >
-                  {mode === 'tree'
-                    ? 'Files'
-                    : mode === 'symbols'
-                      ? 'Symbols'
-                      : 'Hotspots'}
-                </button>
-              ))}
+            {(['tree', 'symbols', 'hotspots'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={explorerMode === mode}
+                disabled={mode === 'symbols' && !selectedFile}
+                className={`mode-btn${explorerMode === mode ? ' active' : ''}`}
+                onClick={() => setExplorerMode(mode)}
+              >
+                {mode === 'tree'
+                  ? 'Files'
+                  : mode === 'symbols'
+                    ? 'Symbols'
+                    : 'Hotspots'}
+              </button>
+            ))}
           </div>
         </div>
         <div className="explorer-left-body">
@@ -431,74 +428,58 @@ export function ExplorerPage() {
         </div>
       </div>
 
-      <div className="explorer-main-shell">
+      <div
+        className={`explorer-workspace${showInspector ? ' explorer-workspace-with-inspector' : ''}`}
+      >
         <div className="explorer-file-header">
           {selectedFile && (
-            <>
-              <div className="explorer-file-header-top">
-                <div className="explorer-file-header-copy">
-                  <span className="explorer-file-path" title={selectedFile}>
-                    {selectedFile}
+            <div className="explorer-file-header-top">
+              <div className="explorer-file-header-copy">
+                <span className="explorer-file-path" title={selectedFile}>
+                  {selectedFile}
+                </span>
+                {isCodeView && !selectedIndex && findings?.length === 0 && (
+                  <span className="explorer-file-status">No findings</span>
+                )}
+                {isCodeView && findingsUnavailable && (
+                  <span className="explorer-file-status" role="status">
+                    Findings unavailable
                   </span>
-                  {isCodeView && !selectedIndex && findings?.length === 0 && (
-                    <span className="explorer-file-status">No findings</span>
-                  )}
-                  {isCodeView && findingsUnavailable && (
-                    <span className="explorer-file-status" role="status">
-                      Findings unavailable
-                    </span>
-                  )}
-                </div>
-                <div className="explorer-analysis-controls">
-                  {!isCodeView && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => handleViewSelect('code')}
-                    >
-                      View code
-                    </button>
-                  )}
-                  <select
-                    className="explorer-analysis-select"
-                    aria-label="Analysis"
-                    value={isCodeView ? '' : currentView}
-                    onChange={(event) =>
-                      handleViewSelect(event.target.value as ExplorerView)
-                    }
-                  >
-                    <option value="" disabled hidden>
-                      Analysis…
-                    </option>
-                    {ANALYSIS_GROUPS.map((group) => (
-                      <optgroup key={group.label} label={group.label}>
-                        {group.views.map((view) => (
-                          <option key={view.id} value={view.id}>
-                            {view.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                </div>
+                )}
               </div>
-              {supportsFunction && !!functions?.length && (
-                <FunctionSelector
-                  functions={functions}
-                  functionNameCounts={functionNameCounts}
-                  selectedFunction={selectedFunction}
-                  onFunctionChange={handleFunctionChange}
-                  allowAll={currentView === 'summaries'}
-                />
-              )}
-              {unresolvedFunction && (
-                <div className="explorer-inline-notice" role="status">
-                  {ambiguousSymbol || functionNameCounts.has(requestedFunction)
-                    ? `“${requestedFunction}” matches multiple declarations. Function analysis requires a unique name.`
-                    : `“${requestedFunction}” was not found in this file.`}
-                </div>
-              )}
-            </>
+              <div className="explorer-analysis-controls">
+                {!isCodeView && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleViewSelect('code')}
+                  >
+                    View code
+                  </button>
+                )}
+                <select
+                  className="explorer-analysis-select"
+                  aria-label="Analysis"
+                  value={isCodeView ? '' : currentView}
+                  onChange={(event) =>
+                    handleViewSelect(event.target.value as ExplorerView)
+                  }
+                >
+                  <option value="" disabled hidden>
+                    Analysis…
+                  </option>
+                  {ANALYSIS_GROUPS.map((group) => (
+                    <optgroup key={group.label} label={group.label}>
+                      {group.views.map((view) => (
+                        <option key={view.id} value={view.id}>
+                          {view.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+            </div>
           )}
           {!sameTarget && !loadingTargets && selectedIndex && (
             <div className="explorer-inline-notice">
@@ -520,149 +501,175 @@ export function ExplorerPage() {
           )}
         </div>
 
-        <div className="explorer-main-body">
-          {!selectedFile ? (
-            (explorerMode === 'tree'
-              ? !!rootEntries
-              : !!hotspots.data?.length) && (
-              <EmptyState icon={<ExplorerIcon size={48} />}>
-                <p>
-                  {explorerMode === 'tree' && rootEntries?.length === 0
-                    ? 'No files to browse.'
-                    : 'Select a file.'}
-                </p>
-              </EmptyState>
-            )
-          ) : isCodeView ? (
-            <CodeViewer
-              filePath={selectedFile}
-              findings={
-                selectedIndex && !fullFinding
-                  ? undefined
-                  : findings || undefined
-              }
-              highlights={codeHighlights}
-              highlightLine={
-                selectedIndex && !fullFinding ? undefined : highlightLine
-              }
-              scrollRequestKey={location.key}
-              targetId={activeTarget?.id}
-              language={language}
-              initialScrollTop={codeScrollPositionsRef.current[selectedFile]}
-              onScrollPositionChange={(scrollTop) => {
-                codeScrollPositionsRef.current[selectedFile] = scrollTop;
-              }}
-            />
-          ) : (
-            renderAnalysisContent({
-              currentView,
-              selectedFile,
-              selectedFunction,
-              functions,
-              functionsLoading,
-              functionRequested: Boolean(rawFunction || symbolId),
-            })
-          )}
+        <div className="explorer-main-shell">
+          <div className="explorer-main-body">
+            {!selectedFile ? (
+              (explorerMode === 'tree'
+                ? !!rootEntries
+                : !!hotspots.data?.length) && (
+                <EmptyState icon={<ExplorerIcon size={48} />}>
+                  <p>
+                    {explorerMode === 'tree' && rootEntries?.length === 0
+                      ? 'No files to browse.'
+                      : 'Select a file.'}
+                  </p>
+                </EmptyState>
+              )
+            ) : isCodeView ? (
+              <CodeViewer
+                filePath={selectedFile}
+                findings={
+                  selectedIndex && !fullFinding
+                    ? undefined
+                    : findings || undefined
+                }
+                highlights={codeHighlights}
+                highlightLine={
+                  selectedIndex && !fullFinding ? undefined : highlightLine
+                }
+                scrollRequestKey={location.key}
+                targetId={activeTarget?.id}
+                language={language}
+                initialScrollTop={codeScrollPositionsRef.current[selectedFile]}
+                onScrollPositionChange={(scrollTop) => {
+                  codeScrollPositionsRef.current[selectedFile] = scrollTop;
+                }}
+              />
+            ) : (
+              <>
+                {supportsFunction && !!functions?.length && (
+                  <FunctionSelector
+                    functions={functions}
+                    functionNameCounts={functionNameCounts}
+                    selectedFunction={selectedFunction}
+                    onFunctionChange={handleFunctionChange}
+                    allowAll={currentView === 'summaries'}
+                  />
+                )}
+                {unresolvedFunction && (
+                  <div className="explorer-inline-notice" role="status">
+                    {ambiguousSymbol ||
+                    functionNameCounts.has(requestedFunction)
+                      ? `“${requestedFunction}” matches multiple declarations. Function analysis requires a unique name.`
+                      : `“${requestedFunction}” was not found in this file.`}
+                  </div>
+                )}
+                <div className="explorer-analysis-results">
+                  {renderAnalysisContent({
+                    currentView,
+                    selectedFile,
+                    selectedFunction,
+                    functions,
+                    functionsLoading,
+                    functionRequested: Boolean(rawFunction || symbolId),
+                  })}
+                </div>
+              </>
+            )}
+          </div>
         </div>
-      </div>
 
-      {showInspector && (
-        <aside className="explorer-right" aria-label="File details">
-          {selectedFile && selectedSymbol?.summary_id && (
-            <ReturnInputsPanel
-              path={selectedFile}
-              targetId={activeTarget?.id}
-              symbol={selectedSymbol}
-            />
-          )}
-          {selectedFile &&
-            symbolEntries &&
-            (symbolId || rawFunction) &&
-            !selectedSymbol && (
-              <div className="explorer-right-section explorer-hint">
-                {namedMatches?.length
-                  ? `Multiple declarations match ${rawFunction}. Choose one in Symbols.`
-                  : 'This symbol is absent from the current index.'}
+        {showInspector && (
+          <aside className="explorer-right" aria-label="File details">
+            {selectedFile && selectedSymbol?.summary_id && (
+              <ReturnInputsPanel
+                path={selectedFile}
+                targetId={activeTarget?.id}
+                symbol={selectedSymbol}
+              />
+            )}
+            {selectedFile &&
+              symbolEntries &&
+              (symbolId || rawFunction) &&
+              !selectedSymbol && (
+                <div className="explorer-right-section explorer-hint">
+                  {namedMatches?.length
+                    ? `Multiple declarations match ${rawFunction}. Choose one in Symbols.`
+                    : 'This symbol is absent from the current index.'}
+                </div>
+              )}
+            {fullFinding && (
+              <div className="explorer-right-section explorer-selected-finding">
+                <h3>{findingTitle(fullFinding)}</h3>
+                <FindingLink to={findingPath(fullFinding.index, fullFinding)}>
+                  View finding
+                </FindingLink>
               </div>
             )}
-          {fullFinding && (
-            <div className="explorer-right-section explorer-selected-finding">
-              <h3>{findingTitle(fullFinding)}</h3>
-              <FindingLink to={findingPath(fullFinding.index, fullFinding)}>
-                View finding
-              </FindingLink>
-            </div>
-          )}
-          {sameTarget && selectedIndex && !fullFinding && (
-            <div className="explorer-right-section explorer-hint" role="status">
-              {findingUnavailable
-                ? 'Could not load the selected finding.'
-                : 'Loading finding…'}
-            </div>
-          )}
-          {hasFlow && (
-            <div className="explorer-right-section">
-              <h3>Taint Flow</h3>
-              <FlowTimeline
-                steps={flowSteps}
-                scanRoot={fullFinding?.scan_root}
-                compact
-                onOpenLocation={({ path, line }) =>
-                  updateExplorerParams({
-                    file: path,
-                    line: String(line),
-                    function: null,
-                    symbol: null,
-                  })
-                }
-              />
-            </div>
-          )}
-
-          {hasStateEvidence && fullFinding && (
-            <ExplorerStateDetail finding={fullFinding} />
-          )}
-          {selectedFile && !!findings?.length && (
-            <section
-              className="explorer-right-section explorer-file-findings"
-              aria-labelledby="explorer-findings-heading"
-            >
-              <h3 id="explorer-findings-heading">
-                Findings <span>{findings.length}</span>
-              </h3>
-              <div className="explorer-findings-list">
-                {findings.map((finding) => {
-                  const active =
-                    sameTarget &&
-                    selectedIndex === String(finding.index) &&
-                    scope.scan_id === finding.scan_id;
-                  return (
-                    <button
-                      type="button"
-                      key={finding.index}
-                      aria-pressed={active}
-                      className={`explorer-finding-item${active ? ' active' : ''}`}
-                      onClick={() => handleSelectFinding(finding)}
-                    >
-                      <span className="explorer-finding-title">
-                        {findingTitle(finding)}
-                      </span>
-                      <span className="explorer-finding-meta">
-                        <span
-                          className={`badge badge-sev badge-sev-${finding.severity.toLowerCase()}`}
-                        >
-                          {finding.severity}
-                        </span>
-                        <span>Line {finding.line}</span>
-                      </span>
-                    </button>
-                  );
-                })}
+            {sameTarget && selectedIndex && !fullFinding && (
+              <div
+                className="explorer-right-section explorer-hint"
+                role="status"
+              >
+                {findingUnavailable
+                  ? 'Could not load the selected finding.'
+                  : 'Loading finding…'}
               </div>
-            </section>
-          )}
-        </aside>
-      )}
+            )}
+            {hasFlow && (
+              <div className="explorer-right-section">
+                <h3>Taint Flow</h3>
+                <FlowTimeline
+                  steps={flowSteps}
+                  scanRoot={fullFinding?.scan_root}
+                  compact
+                  onOpenLocation={({ path, line }) =>
+                    updateExplorerParams({
+                      file: path,
+                      line: String(line),
+                      function: null,
+                      symbol: null,
+                    })
+                  }
+                />
+              </div>
+            )}
+
+            {hasStateEvidence && fullFinding && (
+              <ExplorerStateDetail finding={fullFinding} />
+            )}
+            {selectedFile && !!findings?.length && (
+              <section
+                className="explorer-right-section explorer-file-findings"
+                aria-labelledby="explorer-findings-heading"
+              >
+                <h3 id="explorer-findings-heading">
+                  Findings <span>{findings.length}</span>
+                </h3>
+                <div className="explorer-findings-list">
+                  {findings.map((finding) => {
+                    const active =
+                      sameTarget &&
+                      selectedIndex === String(finding.index) &&
+                      scope.scan_id === finding.scan_id;
+                    return (
+                      <button
+                        type="button"
+                        key={finding.index}
+                        aria-pressed={active}
+                        className={`explorer-finding-item${active ? ' active' : ''}`}
+                        onClick={() => handleSelectFinding(finding)}
+                      >
+                        <span className="explorer-finding-title">
+                          {findingTitle(finding)}
+                        </span>
+                        <span className="explorer-finding-meta">
+                          <span
+                            className={`badge badge-sev badge-sev-${finding.severity.toLowerCase()}`}
+                          >
+                            {finding.severity}
+                          </span>
+                          <span>Line {finding.line}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </aside>
+        )}
+      </div>
     </div>
   );
 }

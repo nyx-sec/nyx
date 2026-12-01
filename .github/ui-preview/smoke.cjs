@@ -213,6 +213,40 @@ async function checkScanNavigation(app, page, data) {
   await page.setViewportSize({ width: 1280, height: 720 });
 }
 
+async function checkCompareAlignment(app, page) {
+  const tabs = app.locator('.scan-detail-tabs');
+  const summary = app.locator('.compare-summary-grid');
+  for (const width of [1920, 820, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const reference = await summary.boundingBox();
+    for (const [label, selector] of [
+      ['By Rule', '.compare-section'],
+      ['By File', '.compare-section'],
+      ['Verdict Diff', '#compare-tab-content > :first-child'],
+      ['Trace Diff', '.trace-diff'],
+      ['By Status', '.compare-section'],
+    ]) {
+      await tabs.getByRole('button', { name: label, exact: true }).click();
+      await tabs.locator('.active').filter({ hasText: label }).waitFor();
+      const results = app.locator(selector);
+      await results.first().waitFor();
+      for (const panel of [tabs, summary, ...(await results.all())]) {
+        const box = await panel.boundingBox();
+        assert.ok(
+          box &&
+            reference &&
+            box.x >= 0 &&
+            box.x + box.width <= width + 1 &&
+            Math.abs(box.x - reference.x) <= 1 &&
+            Math.abs(box.width - reference.width) <= 1,
+          label + ' should align with the summary at ' + width + 'px',
+        );
+      }
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 async function checkTraceDiff(app, page, data) {
   const [current, previous] = data['/scans'];
   const compare =
@@ -239,6 +273,7 @@ async function checkTraceDiff(app, page, data) {
   });
   assert.equal(await overviewCompare.getAttribute('href'), comparePath);
   await overviewCompare.click();
+  await checkCompareAlignment(app, page);
   const detailPath = `/targets/${pair.target_id}/scans/${current.id}/findings/${pair.index}`;
   const row = app.locator(
     '[data-section="changed"] .compare-row-actions:has(> a[href="' +
@@ -461,6 +496,74 @@ async function checkExplorerHotspots(app, page, data) {
   await app.locator('.code-viewer-body .code-line').first().waitFor();
   assert.equal(await analysis.inputValue(), '');
   assert.equal(await back.count(), 0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+}
+
+async function checkExplorerAlignment(app, page) {
+  await app.locator('aside a[href="/explorer"]').click();
+  await app.getByRole('button', { name: /^storage\.ts/ }).click();
+  const explorer = app.locator('.explorer-page');
+  const analysis = explorer.getByRole('combobox', { name: 'Analysis' });
+  const edges = () =>
+    explorer.evaluate((root) => {
+      const bounds = (selector) =>
+        root.querySelector(selector).getBoundingClientRect();
+      const nav = bounds('.explorer-mode-toggle');
+      const row = bounds('.tree-node, .indexed-symbol, .hotspot-item');
+      const path = bounds('.explorer-file-path');
+      const menu = bounds('.explorer-analysis-select');
+      const body = bounds('.explorer-main-body');
+      const top = root.getBoundingClientRect().top;
+      return [
+        nav.left,
+        nav.right,
+        row.left,
+        row.right,
+        row.top - top,
+        path.left,
+        path.top - top,
+        menu.left,
+        menu.right,
+        body.left,
+        body.top - top,
+      ];
+    });
+  for (const width of [1440, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    let reference;
+    for (const [label, selector] of [
+      ['Files', '.tree-node'],
+      ['Symbols', '.indexed-symbol'],
+      ['Hotspots', '.hotspot-item'],
+    ]) {
+      await explorer.getByRole('button', { name: label, exact: true }).click();
+      await explorer.locator(selector).first().waitFor();
+      const current = await edges();
+      reference ??= current;
+      checkEdges(current, reference, label, width);
+    }
+    for (const view of ['auth', 'summaries']) {
+      await analysis.selectOption(view);
+      if (view === 'summaries')
+        await explorer.getByRole('combobox', { name: 'Function' }).waitFor();
+      checkEdges(await edges(), reference, view, width);
+    }
+    await explorer
+      .getByRole('button', { name: 'View code', exact: true })
+      .click();
+    await explorer.locator('.explorer-finding-item').first().waitFor();
+    checkEdges(await edges(), reference, 'Code', width);
+  }
+  function checkEdges(actual, expected, view, width) {
+    assert.ok(
+      actual.every((n, i) => Math.abs(n - expected[i]) <= 1),
+      'Explorer controls and pane edges should stay aligned in ' +
+        view +
+        ' at ' +
+        width +
+        'px',
+    );
+  }
   await page.setViewportSize({ width: 1280, height: 720 });
 }
 
@@ -779,6 +882,7 @@ async function main() {
     await checkFindingDetail(app, page, data);
     await checkExplorerHotspots(app, page, data);
     await checkReturnInputs(app, page);
+    await checkExplorerAlignment(app, page);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

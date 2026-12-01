@@ -239,7 +239,7 @@ function CompareByGroup({
   }, [data, groupField]);
 
   return (
-    <div className="scan-compare-page page-shell">
+    <>
       {groups.map(([key, items]) => {
         const counts = { new: 0, fixed: 0, changed: 0, unchanged: 0 };
         items.forEach(
@@ -286,7 +286,7 @@ function CompareByGroup({
           </CollapsibleSection>
         );
       })}
-    </div>
+    </>
   );
 }
 
@@ -437,7 +437,7 @@ export function ScanComparePage() {
   const severities = ['HIGH', 'MEDIUM', 'LOW'];
 
   return (
-    <>
+    <div className="scan-compare-page page-shell">
       <div className="page-action-row">
         <PageBackLink to="/scans" label="Scans" />
       </div>
@@ -578,6 +578,6 @@ export function ScanComparePage() {
           />
         )}
       </div>
-    </>
+    </div>
   );
 }

@@ -211,7 +211,7 @@ it('keeps the file browser available for an invalid analysis link', async () => 
   expect(screen.getAllByText(/select a file/i)).toHaveLength(1);
 
   expect(screen.queryByRole('combobox', { name: 'Analysis' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Symbols' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Symbols' })).toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: 'shared.py' }));
   await screen.findByText('input/shared.py', {
     selector: '.explorer-file-path',

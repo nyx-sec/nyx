@@ -1,6 +1,25 @@
-.explorer-page .explorer-file-header {
+.explorer-page {
+  --explorer-gutter: 12px;
+  --explorer-control-height: 32px;
+}
+
+.explorer-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
   min-height: 0;
-  padding: 12px 16px;
+}
+
+.explorer-workspace > .explorer-main-shell {
+  grid-area: 2 / 1;
+}
+
+.explorer-page .explorer-file-header {
+  grid-column: 1 / -1;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--explorer-gutter);
 }
 
 .explorer-page .explorer-file-header:empty {
@@ -8,15 +27,16 @@
 }
 
 .explorer-page .explorer-file-header-top {
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px 12px;
+  gap: 4px 12px;
 }
 
 .explorer-page .explorer-file-header-copy {
   display: flex;
-  flex: 1 1 12rem;
   width: auto;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
@@ -25,6 +45,43 @@
 .explorer-page .explorer-file-path {
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.explorer-page .explorer-left-header,
+.explorer-page .explorer-right-section,
+.explorer-page .explorer-analysis-content,
+.explorer-page .analysis-workspace {
+  padding-inline: var(--explorer-gutter);
+}
+
+.explorer-page .explorer-mode-toggle {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  min-height: var(--explorer-control-height);
+}
+
+.explorer-mode-toggle .mode-btn {
+  min-width: 0;
+  padding-inline: 2px;
+}
+
+.explorer-mode-toggle .mode-btn:disabled {
+  color: var(--text-tertiary);
+  background: var(--surface);
+  cursor: default;
+}
+
+.explorer-page .explorer-left-body {
+  scrollbar-gutter: stable;
+}
+
+.explorer-left-body
+  :is(.file-tree, .explorer-hotspot-list, .explorer-symbol-list) {
+  padding: 4px var(--explorer-gutter);
+}
+
+.explorer-left-body :is(.tree-node, .hotspot-item, .indexed-symbol) {
+  min-height: 30px;
 }
 
 .explorer-file-status,
@@ -42,13 +99,15 @@
   align-items: center;
 }
 
-.explorer-analysis-controls,
-.explorer-analysis-select {
+.explorer-page .explorer-analysis-controls {
+  flex-wrap: nowrap;
   max-width: 100%;
 }
 
 .explorer-analysis-select {
-  min-height: 32px;
+  height: var(--explorer-control-height);
+  max-width: 100%;
+  width: 14rem;
   padding: 4px 6px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
@@ -58,8 +117,26 @@
   font-size: var(--text-sm);
 }
 
-.explorer-page-code .explorer-analysis-select {
-  width: 8rem;
+.explorer-main-body:has(> .explorer-analysis-results) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.explorer-main-body > .explorer-function-control {
+  flex: none;
+  padding: 8px var(--explorer-gutter);
+  border-bottom: 1px solid var(--line);
+}
+
+.explorer-main-body > .explorer-inline-notice {
+  margin: 8px var(--explorer-gutter);
+}
+
+.explorer-analysis-results {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 .explorer-function-control .function-selector-field,
@@ -140,14 +217,59 @@
 }
 
 @media (min-width: 1201px) {
-  .explorer-page.explorer-page-with-inspector {
-    grid-template-columns: minmax(190px, 21%) minmax(0, 1fr) minmax(245px, 26%);
+  .content .explorer-page {
+    grid-template-columns: clamp(190px, 21%, 280px) minmax(0, 1fr);
+  }
+
+  .explorer-workspace-with-inspector {
+    grid-template-columns: minmax(0, 1fr) clamp(245px, 32%, 380px);
+  }
+
+  .explorer-workspace > .explorer-right {
+    grid-area: 2 / 2;
+  }
+}
+
+@media (min-width: 769px) and (max-width: 1200px) {
+  .explorer-workspace-with-inspector {
+    grid-template-rows: auto minmax(0, 3fr) minmax(0, 2fr);
+  }
+
+  .explorer-page .explorer-workspace > .explorer-right {
+    grid-area: 3 / 1;
   }
 }
 
 @media (max-width: 768px) {
+  .explorer-page .explorer-left {
+    height: clamp(104px, 18dvh, 152px);
+    max-height: none;
+    border-right: 0;
+  }
+
+  .explorer-workspace {
+    grid-template-rows: auto auto;
+  }
+
+  .explorer-page .explorer-workspace > .explorer-right {
+    grid-area: 3 / 1;
+    border-left: 0;
+  }
+
   .explorer-page .explorer-file-header {
-    padding: 10px 12px;
+    padding-block: 8px;
+  }
+
+  .explorer-page .explorer-file-header-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .explorer-page .explorer-analysis-controls {
+    justify-self: end;
+  }
+
+  .explorer-analysis-select {
+    width: min(12rem, 50vw);
   }
 }
 
