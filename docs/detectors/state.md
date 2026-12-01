@@ -2,7 +2,7 @@
 
 Tracks resource lifecycle and authentication state through a function: use-after-close, double-close, leaks, and unauthenticated access to privileged operations.
 
-State analysis is on by default. Disable with `scanner.enable_state_analysis = false`. It runs in `--mode full` and `--mode taint`; AST-only mode skips it.
+State analysis is on by default. It runs in `full`, `cfg`, and `taint` modes. Disable it with `--no-state` or `scanner.enable_state_analysis = false`.
 
 ## Rule IDs
 
@@ -24,7 +24,7 @@ fclose(f);
 fread(buf, 1, 100, f);  // state-use-after-close
 ```
 
-`state-double-close`: a resource closed twice. Crashes or undefined behaviour on most runtimes.
+`state-double-close`: the same tracked resource is closed twice. The runtime effect depends on the resource and API.
 
 `state-resource-leak`: opened but never closed on any path through the function. Definite leak.
 
@@ -32,7 +32,7 @@ fread(buf, 1, 100, f);  // state-use-after-close
 
 `state-unauthed-access`: a function recognised as a web handler reaches a privileged sink without an auth call on the path.
 
-A function counts as a web handler if its name starts with `handle_`, `route_`, or `api_` (sufficient on its own), or starts with `serve_`/`process_` and the file uses web-shaped parameter names (`request`, `req`, `ctx`, `res`, `response`, `w`, `writer`, language-dependent). `main` is excluded.
+The state detector recognizes `handle_*` and `route_*` by name. For `api_*`, `serve_*`, `process_*`, and the exact name `handler`, it also checks that this function has a web-shaped parameter such as `request` or `req`. It excludes `main`.
 
 ## Managed-resource suppression
 
@@ -46,22 +46,11 @@ Several language-specific cleanup patterns suppress leak findings:
 | `with` context manager | Python | `with open(f) as f:` suppresses leak for the bound name |
 | try-with-resources | Java | TWR-bound resources suppressed |
 
-## What it can't detect
+## Ownership and limits
 
-- Resource ownership that crosses functions. Open in one function, close in another, and the leak is reported in the opener. This is the most common FP source for leak detection.
-- Factory / builder functions that return a resource for the caller to manage.
-- Variable shadowing across scopes. Same name in inner and outer scope shares one symbol, so an inner close masks an outer leak.
-- Resources stored in collections. Handles in arrays / maps / channels and cleaned up via iteration are not tracked.
-- Dynamic dispatch. A close called via trait object or interface may not be recognised.
-- Type-state authentication. `AuthenticatedRequest<T>` and similar Rust patterns are not recognised as auth.
+Returning a handle or passing it to a recognized owning wrapper, field, or collection can transfer the local release obligation. Nyx also recognizes same-file close wrappers and some cleanup callbacks. A transfer can hide a leak if the receiving collection is discarded without closing its members.
 
-## Common false positives
-
-| Scenario | Why | Mitigation |
-|---|---|---|
-| Factory returns a resource | Caller owns it | Known limitation |
-| Framework-managed handles | Connection pool, request scope | Exclude framework code or downgrade |
-| Variable name shadowing | Same name reused | Known limitation |
+Indirect calls, unmodeled framework-managed resources, and shadowed names can interrupt lifecycle tracking. Review where the handle is transferred and which object ultimately closes it. The state auth check recognizes selected calls and decorators. Framework-specific route and ownership checks have their own rules. [Authorization analysis](../auth.md)
 
 ## Per-language detection
 

@@ -29,7 +29,7 @@ AI-assisted PRs face the same bar as any other PR, but reviewers will pay extra 
 
 ## Project's own use of AI
 
-For transparency, the README includes an [AI Disclosure](README.md#ai-disclosure) describing where AI was used in Nyx itself. The short version: the analysis engine is predominantly human-written and human-reviewed, while documentation, fixtures, and rule metadata were drafted with AI assistance and audited before landing. We hold outside contributions to the same standard.
+For transparency, the README includes a [development and AI use statement](README.md#project) describing where AI was used in Nyx itself. The short version: the analysis engine is predominantly human-written and human-reviewed, while documentation, fixtures, and rule metadata were drafted with AI assistance and audited before landing. We hold outside contributions to the same standard.
 
 ## Questions
 

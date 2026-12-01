@@ -5,7 +5,7 @@ Local helpers for repo-wide checks and a couple of one-off tools.
 | Script                   | What it does                                                                                  |
 | ------------------------ | --------------------------------------------------------------------------------------------- |
 | `fix.sh`                 | Apply all auto-fixes (clippy, fmt, eslint, prettier), then run tests.                         |
-| `check.sh`               | Verify only (no fixes). Mirrors the GitHub Actions CI workflow.                               |
+| `check.sh`               | Run Rust and frontend checks locally. Add `--bench` for release benchmark checks.                               |
 | `cached-cargo-test.sh`   | Wrap `cargo test` with a source-hash cache; concurrent invocations of the same args share one run. |
 | `capture-screenshots.mjs`| Capture the README, docs and website media against three saved scans. |
 | `frame-screenshots.py`   | Wrap a PNG in the brand mint-cyan gradient. Called by `capture-screenshots.mjs` as its final phase, but can be run standalone. |
@@ -22,8 +22,9 @@ and exit non-zero if any step failed.
 ./scripts/fix.sh --rust-only    # skip frontend
 ./scripts/fix.sh --frontend-only
 
-./scripts/check.sh              # verify everything (CI-equivalent)
+./scripts/check.sh              # check Rust and frontend formatting, lint, and tests
 ./scripts/check.sh --rust-only
+./scripts/check.sh --rust-only --bench
 ```
 
 Scripts can be run from any directory; they resolve the repo root from their
@@ -32,8 +33,7 @@ own location.
 ## Cached cargo test
 
 Wraps `cargo test`. The first run executes normally and records its output
-keyed by a hash of the source tree. Later runs with the same args and an
-unchanged tree return the cached output. Concurrent callers share a single
+keyed by source and test inputs, Cargo arguments, and the `RUST_*`, `CARGO_*`, and `NYX_*` environment. Later runs with the same key return the cached output and exit status. Concurrent callers share a single
 cargo run via a mkdir lock.
 
 ```bash

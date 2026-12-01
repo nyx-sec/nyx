@@ -9,11 +9,11 @@ nyx serve --port 9750             # override port
 nyx serve --no-browser            # don't auto-open
 ```
 
-Persistent settings live under `[server]` in `nyx.conf` / `nyx.local`.
+Set persistent server options under `[server]` in `nyx.local`.
 
 ```mermaid
 flowchart LR
-    Scan["nyx scan<br/>or UI-started scan"] --> Cache[".nyx findings<br/>plus SQLite project index"]
+    Scan["Start scan in browser"] --> Cache["SQLite project index<br/>scan results and history"]
     Cache --> Serve["nyx serve<br/>loopback API and embedded React UI"]
     Serve --> Review["Review findings<br/>flow, evidence, history"]
     Review --> Triage["Update triage state<br/>investigate, suppress, accept, fix"]
@@ -27,23 +27,17 @@ a fast static-only result. See [Dynamic verification](dynamic.md) for details.
 
 <p align="center"><img src="assets/screenshots/docs/serve-overview.png" alt="The ledger-service overview shows its health score, recent finding counts, and changes since the previous scan." width="900"/></p>
 
-## What it serves, and what it doesn't
+## Local storage
 
-The frontend is built and embedded into the `nyx` binary at compile time. There's no separate install step, and the binary serves the entire UI from memory; nothing is fetched from a CDN. The UI talks to the local Nyx process over a small JSON API.
+Release binaries include the browser app. It reads scan results and triage decisions from the local server. The project’s SQLite index holds scan history. When triage sync is enabled, Nyx also writes decisions to `.nyx/triage.json` in the project root.
 
-There is **no** account, no telemetry, no remote logging, no auto-update ping. The data the UI shows is the data on your disk: the SQLite project index plus `.nyx/triage.json`.
+## Local API access
 
-## Security model
+The server accepts loopback addresses only. Every request needs a loopback `Host` header. A port in that header must match the listening port. Mutating requests with an external origin are rejected.
 
-`nyx serve` enforces three things:
+Local API clients get the per-process `csrf_token` from `GET /api/session` and send it in the `x-nyx-csrf` header on mutations. `GET /api/health` returns the server status, version, and active scan root. [Request checks](https://github.com/nyx-sec/nyx/blob/master/src/server/security.rs) · [API routes](https://github.com/nyx-sec/nyx/tree/master/src/server/routes)
 
-1. **Loopback bind only.** `--host` and `[server].host` are clamped to `127.0.0.1`, `localhost`, or `::1`. Any other value is refused at startup with `Nyx serve only binds to loopback addresses; refused host '<value>'` ([`src/commands/serve.rs`](https://github.com/nyx-sec/nyx/blob/master/src/commands/serve.rs)).
-2. **Host-header check.** Every request must carry a `Host` header that matches the bound address and port. Missing or mismatched headers get a `400 invalid Host header`. Defends against DNS rebinding ([`src/server/security.rs`](https://github.com/nyx-sec/nyx/blob/master/src/server/security.rs)).
-3. **CSRF on mutations.** `POST` / `PUT` / `PATCH` / `DELETE` requests must carry a per-process CSRF token in the `x-nyx-csrf` header. The token is generated once when the server starts and exposed at `GET /api/health` so the embedded SPA can read it. Cross-origin mutations are rejected before the CSRF check via the `Origin` header.
-
-If you forward the port over SSH or expose it through a reverse proxy, the host-header check will reject the request because the `Host` won't match `localhost:9700`. That's the intended behaviour. Don't do this without a deliberate reason; the loopback bind is part of the security model.
-
-## The pages
+## Pages
 
 | Path | Page |
 |---|---|
@@ -52,11 +46,13 @@ If you forward the port over SSH or expose it through a reverse proxy, the host-
 | `/targets/:targetId/scans/:scanId/findings/:id` | Finding in a specific project and scan |
 | `/triage` | Triage |
 | `/explorer` | Explorer |
-| `/scans` | Scans |
-| `/scans/:id` | Scan detail and compare |
-| `/rules` | Rules |
-| `/rules/:id` | Rule detail |
-| `/config` | Config |
+| `/surface` | Surface map |
+| `/scans` | Scan history |
+| `/scans/:id` | Scan detail |
+| `/scans/compare/:left/:right` | Compare scans |
+| `/rules`, `/rules/:id` | Rule catalog and selected rule |
+| `/config` | Configuration |
+| `/debug/call-graph`, `/debug/summaries` | Call graph and function summaries |
 
 Links from findings, scan history, and comparisons retain the project and scan. A bookmark opens the original evidence while that run is available. Older `/findings/:id` links resolve against the active project’s latest results. Selecting a source location opens the current working tree at the recorded file and line.
 
@@ -100,17 +96,17 @@ The grade reflects Nyx's coverage of the source files and rules in that scan. Ru
 
 ### Findings and Finding detail
 
-The findings list is filterable by severity, confidence, category, language, rule ID, and triage state.
+The findings list is filterable by severity, confidence, category, language, rule ID, triage state, and verification result.
 
 Finding detail shows the selected run and up to seven earlier runs for the same project. The history strip distinguishes a matching finding, a scan that did not report it, and unavailable evidence. A unique match opens the finding saved in that run.
 
 <p align="center"><img src="assets/screenshots/docs/serve-findings-list.png" alt="Findings in storage.ts and network/httpClient.ts are listed with severity and source locations." width="900"/></p>
 
-Clicking through opens the **flow visualiser**: a numbered walk from source to sink with the snippet at each step, cross-file markers when the path leaves the current file, the rule's "How to fix" guidance, and the engine's evidence object inline.
+Open a finding to review its recorded evidence. For a data flow, follow the source and sink locations, including steps in other files. Use the status and note controls to record a decision. Remediation guidance appears when available.
 
 <p align="center"><img src="assets/screenshots/docs/serve-finding-detail.png" alt="Recorded flow in storage.ts shows the path from req.body.path to readFile, with source lines for both steps." width="900"/></p>
 
-Engine notes call out when precision was bounded for that finding (`OriginsTruncated`, `PointsToTruncated`, `WorklistCapped`, `PredicateStateWidened`, `SsaLoweringBailed`, etc.). Each note carries a direction tag: `under-report` means the emitted flow is real and the result set is a lower bound; `over-report` means widening dropped a guard; `bail` means analysis aborted before producing a trustworthy result. `--require-converged` in the CLI drops over-report and bail notes for strict gates.
+Analysis notes describe precision limits. `UnderReport` means the scan may have missed paths. `OverReport` means the analysis may have admitted extra paths. `Bail` records an early exit. The CLI’s `--require-converged` filter excludes findings with over-report or bail notes.
 
 ### Triage
 
@@ -140,7 +136,7 @@ The path query string preselects a file: `/explorer?file=src/handler.rs`.
 
 ### Scans and compare
 
-Past runs are persisted when `[runs].persist = true` (off by default to avoid disk growth on heavy users). When persistence is on, `/scans` lists historical runs.
+Start scans in the browser to populate **Scans**. The server saves their results, metrics and available logs when the project database is available. Running `nyx scan` in a terminal does not add an entry to browser history.
 
 <p align="center"><img src="assets/screenshots/docs/serve-scans.png" alt="Scan history shows three completed ledger-service runs with durations and finding counts." width="900"/></p>
 
@@ -154,35 +150,18 @@ The next UI scan refreshes the index after a CLI scan or an interrupted index up
 
 Compare two scans to see which findings appeared, disappeared, or returned. In **Trace Diff**, select a finding with a unique match and a saved trace in both completed runs. The view shows changed steps in trace order and folds the common steps. Select a step to read its recorded evidence.
 
-The retention cap is `[runs].max_runs` (default 100). Each run can also optionally save its log and stdout (`save_logs`, `save_stdout`); both are off by default. Code snippets are saved (`save_code_snippets = true`); turn off if storage is tight.
-
 ### Rules
 
-Every rule the engine knows about, built-in plus user-added. Each row shows the matchers, kind (source / sanitiser / sink), capability, language, and how many findings it produced in the latest scan. Filter by language, by kind, or by free text.
+Search the catalog or filter by language, kind, enabled state and custom rules. Select a rule to inspect its matchers, capability and settings.
 
 <p align="center"><img src="assets/screenshots/docs/serve-rules.png" alt="The rule catalog shows Path Traversal / Arbitrary File Access selected, with its rule ID and capability." width="900"/></p>
 
-User-added rules can be deleted from this page; built-ins are immutable. Built-ins live in `src/labels/<lang>.rs` and `src/patterns/<lang>.rs`; user-added entries write to `nyx.local`.
+The catalog can toggle rules and copy eligible built-in rules into custom rules. Manage custom entries from **Config → Custom Rules**.
 
 ### Config
 
-A live config editor. Reads the merged config (`nyx.conf` + `nyx.local`), lets you flip switches and add custom source / sanitizer / sink rules, and writes back to `nyx.local`. Changes apply to the next scan; the running server uses its initial config snapshot.
+Inspect effective settings, edit custom rules and profiles, or edit `nyx.local` directly in the **Raw nyx.local** tab. Saving through the UI updates the server’s configuration for subsequent scans.
 
 <p align="center"><img src="assets/screenshots/docs/serve-config.png" alt="The configuration overview shows the theme, triage sync, and effective scanner settings." width="900"/></p>
 
 The custom-rule form picks a language, a matcher (function or property name), and a capability. The capability list matches the `Cap` bitflags the taint engine uses; see [rules.md](rules.md#capability-list-for-custom-rules) for what each one means.
-
-## API surface
-
-For tooling, the JSON endpoints under `/api/` are stable enough to script against. The full route map lives in [`src/server/routes/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/server/routes/mod.rs). Mutating endpoints require the `x-nyx-csrf` header (read it from `GET /api/health`).
-
-## Disabling
-
-If you don't want the UI for a project, set:
-
-```toml
-[server]
-enabled = false
-```
-
-`nyx serve` will refuse to start. The CLI continues to work.

@@ -7,7 +7,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
 [![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxscan.dev%2Fdocs-blue)](https://nyxscan.dev/docs/)
+[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
 
 English · [简体中文](./README.zh-CN.md)
 </div>
@@ -25,7 +25,7 @@ You can also teach Nyx about project-specific functions. For example, a custom r
 
 ## Quick start
 
-Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo with Rust 1.89 or later.
+Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo to install the published crate. This guide follows the 0.9.0 source tree, which requires Rust 1.89 or later. [Build from source](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
@@ -47,7 +47,7 @@ This runs the static checks and prints findings with their locations. The `--no-
 nyx serve .
 ```
 
-Nyx opens the local UI at `http://localhost:9700`. Choose **Start scan**, then open a finding to inspect the source lines and follow its data flow. [Browser UI guide](docs/serve.md)
+By default, Nyx opens the local UI at `http://127.0.0.1:9700`. Choose **Start scan**, review the target and start the scan. Open a finding to inspect the source lines and follow its data flow. [Browser UI guide](docs/serve.md)
 
 ## Review a finding
 
@@ -118,7 +118,7 @@ For mutually recursive functions, Nyx refines the summaries until they stabilize
 
 Nyx builds a local SQLite index during the first scan. On the next scan, it can reuse a file’s findings when the contents and analysis settings match and the cross-file information it used is still valid.
 
-In the example above, appending a comment to `storage.py` can leave both callers’ results reusable. If the helper starts passing an argument into a database query, Nyx rechecks callers that depended on that part of its summary, even when their own source files are untouched. Use `--index off` for a one-off scan or `--index rebuild` to rebuild the index.
+In the example above, appending a comment to `storage.py` can leave both callers’ results reusable. If the helper starts passing an argument into a database query, Nyx rechecks callers that depended on that part of its summary, even when their own source files are untouched. Run `nyx index status .` to see the database path in your platform’s local data directory. Use `--index off` for a one-off scan or `--index rebuild` to rebuild the index.
 
 ## Language coverage
 
