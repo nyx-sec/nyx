@@ -23,8 +23,9 @@ pub fn limit(value: Option<u32>) -> u32 {
 Run `nyx scan . --no-verify --mode ast --include-quality` in that directory. The finding appears under the file path:
 
 ```text
-  2:11  ● [LOW] rs.quality.unwrap  (Score: 14, Confidence: High)
-      .unwrap() panics on None/Err
+lib.rs
+  ● [LOW] .unwrap() panics on None/Err
+      2:11  rs.quality.unwrap  ·  Score 14  ·  Confidence High
 ```
 
 The call at line 2, column 11 can panic if the caller passes `None`. Nyx has high confidence that the call is present. Its Low severity and Quality category describe its review priority. Taint findings can also show a source, a sink, and the path between them. [Output fields](output.md)

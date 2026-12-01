@@ -2,6 +2,12 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
+## [Unreleased]
+
+### Changed
+
+- `nyx scan` leads with finding messages, shows paths relative to the scan root, and summarizes verification outcomes in the console.
+
 ## [0.9.0] - 2026-12-01
 
 Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)

@@ -6,12 +6,12 @@ Nyx supports three output formats, selected with `--format` or `output.default_f
 
 Human-readable, color-coded output to stdout. Status messages go to stderr.
 
-For example, `--include-quality` includes this finding from the [quick start](quickstart.md#what-a-finding-looks-like). The file path is shortened here.
+File headings use paths relative to the scan root when possible. This finding appears when you run the quick start scan with `--include-quality`. [Quick start](quickstart.md#what-a-finding-looks-like)
 
 ```text
-/work/ledger/lib.rs
-  2:11  ● [LOW] rs.quality.unwrap  (Score: 14, Confidence: High)
-      .unwrap() panics on None/Err
+lib.rs
+  ● [LOW] .unwrap() panics on None/Err
+      2:11  rs.quality.unwrap  ·  Score 14  ·  Confidence High
 ```
 
 ### Severity indicators
@@ -20,7 +20,7 @@ For example, `--include-quality` includes this finding from the [quick start](qu
 |-----|-------|---------|
 | `[HIGH]` | Red, bold | Critical, likely exploitable |
 | `[MEDIUM]` | Orange, bold | Important, may be exploitable |
-| `[LOW]` | Muted blue-gray | Informational: code quality or weak signal |
+| `[LOW]` | Blue, bold | Informational: code quality or weak signal |
 
 ### Evidence fields
 
@@ -32,6 +32,16 @@ Taint and state findings carry structured evidence:
 | Sink | Where the dangerous operation happens |
 | Path guard | Type of validation predicate protecting the path |
 
+### Dynamic verification
+
+A failed harness derivation can appear as an inconclusive verdict.
+
+```text
+      Verification: inconclusive (could not derive a verification harness)
+```
+
+JSON includes the full verification result. [Dynamic verdict fields](#dynamic-verdict-object)
+
 ### Score
 
 With attack-surface ranking enabled (the default), higher scores indicate higher review priority. The score combines severity with available evidence, including route exposure when known. [Detector overview](detectors.md)
@@ -40,9 +50,9 @@ With attack-surface ranking enabled (the default), higher scores indicate higher
 
 High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped by `(file, rule)`:
 
-```
-  21:10  ● [LOW]   rs.quality.unwrap
-      rs.quality.unwrap (38 occurrences)
+```text
+  ● [LOW] rs.quality.unwrap (38 occurrences)
+      21:10  ·  Confidence High
       Examples: 21:10, 50:10, 79:10, 105:10, 134:10
       Run: nyx scan --show-instances rs.quality.unwrap
 ```
@@ -364,7 +374,7 @@ Matching is case-sensitive and exact after canonicalization.
 
 ### Console behavior
 
-Suppressed findings are hidden entirely by default. With `--show-suppressed` they appear dimmed with a `[SUPPRESSED]` tag, and the summary includes the suppressed/triaged count.
+Suppressed findings are hidden entirely by default. With `--show-suppressed` they appear with a `[SUPPRESSED]` tag, and the summary includes the suppressed/triaged count.
 
 ### JSON / SARIF behavior
 
