@@ -109,7 +109,7 @@ console, JSON, or SARIF output with their `triage_state` and optional
 
 Quality-category and rollup-prone Low findings are filtered down by default. The footer tells you exactly what got dropped and which knob to turn:
 
-<p align="center"><img src="assets/screenshots/docs/cli-rollup-tail.png" alt="nyx scan tail: warning '*' generated 57 issues; Suppressed 92 LOW/Quality findings; Active filters max_low=20, max_low_per_file=1, max_low_per_rule=10; Use --include-quality, --max-low, or --all to adjust" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/cli-rollup-tail.png" alt="Nyx reports 0 issues in reading-list and suppresses 3 LOW/Quality findings. The footer lists the active filters and suggests --include-quality, --max-low, or --all." width="900"/></p>
 
 ### Analysis Engine Toggles
 
