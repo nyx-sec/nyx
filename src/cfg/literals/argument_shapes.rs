@@ -11,14 +11,17 @@ use tree_sitter::Node;
 fn visit_positional_args<'a>(args: Node<'a>, mut visit: impl FnMut(usize, Node<'a>)) -> bool {
     let mut cursor = args.walk();
     let mut index = 0;
-    for arg in args.named_children(&mut cursor) {
+    for arg in args
+        .named_children(&mut cursor)
+        .filter(|arg| !arg.is_extra())
+    {
         match arg.fkind() {
-            "spread_element"
-            | "dictionary_splat"
-            | "list_splat"
-            | "splat_argument"
-            | "hash_splat_argument" => return false,
-            "keyword_argument" | "named_argument" | "block_argument" => continue,
+            "spread_element" | "list_splat" | "splat_argument" | "hash_splat_argument" => {
+                return false;
+            }
+            "keyword_argument" | "dictionary_splat" | "named_argument" | "block_argument" => {
+                continue;
+            }
             _ => {
                 visit(index, arg);
                 index += 1;
@@ -30,7 +33,7 @@ fn visit_positional_args<'a>(args: Node<'a>, mut visit: impl FnMut(usize, Node<'
 
 /// Extract per-argument identifiers from a call node's argument list.
 /// Returns one `Vec<String>` per argument (in parameter-position order).
-/// Returns empty if argument list can't be found or contains spread/keyword args.
+/// Returns empty if the argument list is absent or contains a positional splat.
 pub(in crate::cfg) fn extract_arg_uses(call_node: Node, code: &[u8]) -> Vec<Vec<String>> {
     // Ruby `subshell` (backticks) has no `arguments` field, its children are
     // string fragments and `interpolation` nodes. Lift each interpolation's
@@ -573,9 +576,9 @@ pub(in crate::cfg) fn js_positional_arity(call_node: Node) -> Option<usize> {
     Some(arity)
 }
 
-/// Positional argument count of a Python call, or `None` when a `*args` /
-/// `**kwargs` splat can supply arguments the call text does not show.
-/// Keyword arguments do not count.
+/// Positional argument count of a Python call, or `None` when a `*args`
+/// splat can supply positions the call text does not show. Keyword
+/// arguments and `**kwargs` do not change the positional count.
 pub(in crate::cfg) fn python_positional_arity(call_node: Node) -> Option<usize> {
     let Some(args) = call_node.child_by_field_name("arguments") else {
         return Some(0);
@@ -587,8 +590,8 @@ pub(in crate::cfg) fn python_positional_arity(call_node: Node) -> Option<usize> 
     let mut arity = 0;
     for arg in args.named_children(&mut cursor) {
         match arg.fkind() {
-            "list_splat" | "dictionary_splat" => return None,
-            "keyword_argument" | "comment" => {}
+            "list_splat" => return None,
+            "keyword_argument" | "dictionary_splat" | "comment" => {}
             _ => arity += 1,
         }
     }

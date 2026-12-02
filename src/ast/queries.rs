@@ -6,6 +6,7 @@ mod javascript;
 mod literals;
 mod php;
 mod python;
+mod python_code;
 mod ruby;
 
 use super::paths::{is_test_file, is_test_support_path, is_test_suppressible_pattern};
@@ -145,7 +146,12 @@ impl ParsedSource<'_> {
         // string literals (`MessageDigest.getInstance("MD5")`,
         // `hashlib.md5(b"…")`) are weak regardless of caller-side
         // data flow.
-        if meta.category.finding_category() == FindingCategory::Security
+        if matches!(meta.id, "py.code_exec.eval" | "py.code_exec.exec") {
+            if python_code::arguments_are_constant(layer_a_node, self.bytes, self.python_bindings())
+            {
+                return None;
+            }
+        } else if meta.category.finding_category() == FindingCategory::Security
             && !matches!(
                 meta.category,
                 PatternCategory::Crypto

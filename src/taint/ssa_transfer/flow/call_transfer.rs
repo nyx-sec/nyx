@@ -5,6 +5,7 @@ use crate::taint::ssa_transfer::calls::inline_analysis::inline_analyse_callee;
 use crate::taint::ssa_transfer::calls::promise::{
     try_apply_promise_callback, try_apply_promise_combinator,
 };
+use crate::taint::ssa_transfer::calls::resolve::python_call_ldap_type;
 use crate::taint::ssa_transfer::flow::abstract_values::{
     forget_abstract_value, has_source_label_on_node,
 };
@@ -787,6 +788,16 @@ pub(super) fn transfer_call(
             }
         };
 
+    if transfer.lang == Lang::Python
+        && inst.var_name.is_some()
+        && let Some(env) = state.path_env.as_mut()
+        && let Some(ty) = python_call_ldap_type(transfer, info.python_value.as_ref(), arity_hint)
+    {
+        let mut fact = constraint::ValueFact::top();
+        fact.types = constraint::TypeSet::singleton(&ty);
+        Arc::make_mut(env).refine(inst.value, &fact);
+    }
+
     // Capture container fields and return type regardless of whether
     // inline analysis handled the call
     if let Some(ref resolved) = callee_summary {
@@ -910,7 +921,9 @@ pub(super) fn transfer_call(
         // Cross-file type propagation: if the callee has a known return
         // type (from SSA summary), inject it into the caller's path env
         // so downstream type-qualified resolution can use it.
-        if let Some(ref rtype) = resolved.return_type {
+        if let Some(ref rtype) = resolved.return_type
+            && (transfer.lang != Lang::Python || !rtype.is_ldap_connection())
+        {
             if let Some(env) = state.path_env.as_mut() {
                 use crate::constraint::domain::{TypeSet, ValueFact};
                 let mut fact = ValueFact::top();

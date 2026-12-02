@@ -4,7 +4,7 @@ use super::is_receiver_name;
 use super::projections::{
     project_const_index_reads, strip_implicit_chain_root, try_lower_field_proj_chain,
 };
-use crate::cfg::{Cfg, EdgeKind, StmtKind};
+use crate::cfg::{Cfg, EdgeKind, PythonValue, StmtKind};
 use crate::ssa::ir::*;
 use petgraph::Direction;
 use petgraph::graph::NodeIndex;
@@ -233,6 +233,10 @@ pub(super) fn rename_variables(
                 SsaOp::Nop
             } else if info.catch_param {
                 SsaOp::CatchParam
+            } else if info.python_value == Some(PythonValue::ConstantDictRead) {
+                // The selected dictionary value is fixed. The constant applies
+                // only to this definition and keeps the dictionary's taint intact.
+                SsaOp::Const(None)
             } else if info
                 .taint
                 .labels

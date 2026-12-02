@@ -50,6 +50,88 @@ fn shift_self_formal(resolved: &mut ResolvedSummary) {
     }
 }
 
+pub(in crate::taint::ssa_transfer) fn python_call_ldap_type(
+    transfer: &SsaTaintTransfer,
+    shape: Option<&crate::cfg::PythonValue>,
+    arity: Option<usize>,
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    use crate::cfg::PythonValue;
+
+    let matches_signature = |key: &FuncKey| {
+        key.lang == Lang::Python
+            && key.container.is_empty()
+            && arity.is_none_or(|arity| key.arity.is_some_and(|params| params >= arity))
+    };
+    let ldap_type = |summary: &crate::summary::ssa_summary::SsaFuncSummary| {
+        summary
+            .return_type
+            .clone()
+            .filter(|kind| kind.is_ldap_connection())
+    };
+    let global = transfer.global_summaries;
+    match shape {
+        Some(value @ (PythonValue::LdapConstructor | PythonValue::Ldap3Constructor)) => {
+            value.ldap_constructor_type()
+        }
+        Some(PythonValue::LocalCall(name)) => {
+            let scoped = |keys: &[&FuncKey]| {
+                let mut candidates = keys.iter().copied().filter(|key| matches_signature(key));
+                let key = candidates.next()?;
+                candidates.next().is_none().then(|| {
+                    let mut key = key.clone();
+                    key.set_namespace(transfer.namespace);
+                    key
+                })
+            };
+            let key = with_indexed_local_candidates(name, Lang::Python, scoped).flatten();
+            key.as_ref()
+                .and_then(|key| {
+                    transfer
+                        .ssa_summaries
+                        .and_then(|summaries| summaries.get(key))
+                        .or_else(|| global.and_then(|summaries| summaries.get_ssa(key)))
+                })
+                .and_then(ldap_type)
+        }
+        Some(PythonValue::ImportedCall(path)) => {
+            use std::path::Path;
+
+            let global = global?;
+            let target = path.trim_start_matches('.');
+            let relative_depth = path.len() - target.len();
+            let (module, name) = target.rsplit_once('.').unwrap_or(("", target));
+            let base = if relative_depth > 0 {
+                let mut package = Path::new(transfer.namespace);
+                for _ in 0..relative_depth {
+                    package = package.parent()?;
+                }
+                package
+            } else if module.is_empty() {
+                return None;
+            } else {
+                Path::new("")
+            };
+            let module_path = base.join(module.replace('.', "/"));
+            let file = (!module.is_empty()).then(|| module_path.with_extension("py"));
+            let package = module_path.join("__init__.py");
+            let mut candidates = file
+                .as_ref()
+                .into_iter()
+                .chain(std::iter::once(&package))
+                .flat_map(|candidate| {
+                    global.ssa_keys_by_qualified(Lang::Python, &candidate.to_string_lossy(), name)
+                })
+                .filter(|key| matches_signature(key));
+            let key = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            global.get_ssa(key).and_then(ldap_type)
+        }
+        _ => None,
+    }
+}
+
 pub(in crate::taint::ssa_transfer) fn resolve_callee(
     transfer: &SsaTaintTransfer,
     callee: &str,

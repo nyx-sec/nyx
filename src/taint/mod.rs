@@ -2434,6 +2434,10 @@ pub(crate) fn extract_intra_file_ssa_summaries(
             || !summary.param_container_to_return.is_empty()
             || !summary.param_to_container_store.is_empty()
             || summary.return_abstract.is_some()
+            || summary
+                .return_type
+                .as_ref()
+                .is_some_and(|kind| kind.is_ldap_connection())
             || !summary.points_to.is_empty()
         {
             let key =
@@ -2671,6 +2675,10 @@ fn lower_all_functions_from_bodies_inner(
             // for zero-param entry points so cross-file resolvers see it.
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
                 || summary.entry_kind.is_some()
                 || summary.java_constant_return_owner.is_some()
             {
@@ -2703,6 +2711,10 @@ fn lower_all_functions_from_bodies_inner(
             // for zero-param entry points so cross-file resolvers see it.
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
                 || summary.entry_kind.is_some()
                 || !summary.field_flow.is_empty()
                 || summary.java_constant_return_owner.is_some()

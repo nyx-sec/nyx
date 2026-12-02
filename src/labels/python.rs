@@ -1,5 +1,6 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, GateActivation, GateMatch, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
@@ -139,6 +140,12 @@ pub static RULES: &[LabelRule] = &[
             "FileHandle.write_text",
             "FileHandle.read_bytes",
             "FileHandle.write_bytes",
+            "PathlibPath.exists",
+            "PathlibPath.open",
+            "PathlibPath.read_text",
+            "PathlibPath.write_text",
+            "PathlibPath.read_bytes",
+            "PathlibPath.write_bytes",
             "aiofiles.open",
             "shutil.copy",
             "shutil.copy2",
@@ -662,7 +669,33 @@ pub static RECEIVER_VALIDATORS: &[(&str, Cap)] = &[
     (".relative_to", Cap::FILE_IO),
 ];
 
+/// ElementPath accepts the expression after the XML root, or as `path=`.
+/// The caller supplies the callee resolved through a Python import binding.
+pub(crate) fn imported_elementpath_selector(qualified: &str) -> Option<GateMatch> {
+    (qualified == "elementpath.select").then_some(GateMatch {
+        label: DataLabel::Sink(Cap::XPATH_INJECTION),
+        payload_args: &[1],
+        object_destination_fields: &["path"],
+    })
+}
+
 pub static GATED_SINKS: &[SinkGate] = &[
+    // lxml's XPath expression is the first argument (`_path=`).
+    // Its options and keyword variable bindings are evaluated as data.
+    SinkGate {
+        callee_matcher: "xpath",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::XPATH_INJECTION),
+        case_sensitive: true,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &["_path"],
+        },
+    },
     // `Popen(cmd, shell=True)` after `from subprocess import Popen`.  Like the
     // qualified forms below, an absent `shell` keyword means argv form, which
     // never starts a shell; the shell-array shape `Popen(["bash", "-c", x])`

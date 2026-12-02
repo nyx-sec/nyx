@@ -60,12 +60,52 @@ pub enum RhsShape {
     CastView,
 }
 
+/// Shape of the whole value assigned or returned by a Python expression.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonValue {
+    Name,
+    LocalCall(Box<str>),
+    ImportedCall(Box<str>),
+    LdapConstructor,
+    LdapSearch(Box<PythonLdapSearch>),
+    Other,
+    /// A scalar read from a known key of a fresh local dictionary.
+    ConstantDictRead,
+    /// Synthetic argument slot for the proven pathlib receiver expression.
+    PathlibSink(usize),
+    Ldap3Constructor,
+}
+
+impl PythonValue {
+    pub(crate) fn ldap_constructor_type(&self) -> Option<crate::ssa::type_facts::TypeKind> {
+        use crate::ssa::type_facts::TypeKind;
+        match self {
+            Self::LdapConstructor => Some(TypeKind::LdapClient),
+            Self::Ldap3Constructor => Some(TypeKind::Ldap3Connection),
+            _ => None,
+        }
+    }
+}
+
+/// Exact search argument positions when no dynamic splat obscures the call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonLdapSearch {
+    pub factory: Option<PythonValue>,
+    pub arity: Option<usize>,
+    pub ldap3_filter_arg: Option<usize>,
+    pub python_ldap_filter_arg: Option<usize>,
+    pub arguments_unknown: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     pub kind: StmtKind,
     pub call: CallMeta,
     pub taint: TaintMeta,
     pub ast: AstMeta,
+    /// Retains the expression shape after SSA lowering flattens operands.
+    #[serde(default)]
+    pub python_value: Option<PythonValue>,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).

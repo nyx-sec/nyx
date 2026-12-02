@@ -161,6 +161,195 @@ fn python_baseline_constant_expr_does_not_fire() {
     assert_clean("python", "baseline_constant_xpath.py");
 }
 
+#[test]
+fn python_xpath_models_only_the_expression_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+import elementpath
+import elementpath as ep
+from elementpath import select as choose
+from flask import request
+from lxml import etree
+
+def elementpath_expressions(root, other):
+    query = request.args.get('query')
+    elementpath.select(root, query)  # XPath finding
+    ep.select(root, path=query)  # XPath finding
+    ep.select(query, path=query)  # XPath finding
+    choose(root, query)  # XPath finding
+    choose(root=root, path=query).count(None)  # XPath finding
+    response(choose(root, query))  # XPath finding
+    elementpath.select(root, request.args.get('filter'))  # XPath finding
+    elementpath.select(root, path=request.args.get('filter'))  # XPath finding
+    other.select(root, query)
+    elementpath.other.select(root, query)
+
+def shadowed_elementpath(elementpath, ep, choose):
+    query = request.args.get('query')
+    elementpath.select(None, query)
+    ep.select(None, query)
+    choose(None, query)
+
+def elementpath_data(root):
+    label = request.args.get('label')
+    elementpath.select(root, './/item[@id=$label]', variables={'label': label})
+    elementpath.select(label, path='.//item')
+    choose(root=root, path='.//item[@id=$label]', variables={'label': label})
+
+def elementpath_quoted_values(root):
+    label = request.args.get('label')
+    elementpath.select(root, f".//item[@id=\'{label.replace('\'', '&apos;')}\']")
+    elementpath.select(root, f".//item[@id={label.replace('\'', '&apos;')}]")  # XPath finding
+    elementpath.select(root, f'.//item[@id="{label.replace("\'", "&apos;")}"]')  # XPath finding
+
+def lxml_expressions():
+    query = request.args.get('query')
+    root = etree.Element('items')
+    root.xpath(query)  # XPath finding
+    root.xpath(_path=query)  # XPath finding
+    root.xpath(query, **{'label': 'fixed'})  # XPath finding
+    root.xpath(_path=query, label='fixed').count(None)  # XPath finding
+    root.xpath(_path=request.args['filter'])  # XPath finding
+    response(root.xpath(query))  # XPath finding
+
+def lxml_data():
+    label = request.args.get('label')
+    root = etree.Element('items')
+    root.xpath('.//item[@id=$label]', label=label)
+    root.xpath(_path='.//item[@id=$label]', label=label)
+    root.xpath('.//item[@id=$label]', **{'label': label})
+    response(root.xpath('.//item[@id=$label]', label=label))
+"#;
+    std::fs::write(dir.path().join("xpath_arguments.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn python_xpath_reads_the_selected_dict_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+
+def local_values(root):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    name = values['provided']
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")
+    name = values['provided']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+
+def unknown_write(root, key):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values[key] = provided
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+
+def alias_write(root):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    alias = values
+    alias['fixed'] = provided
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+
+def tuple_key_write(root):
+    provided = request.args.get('name')
+    values = {'name': provided}
+    values['name',] = 'example'
+    name = values['name']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+"#;
+    std::fs::write(dir.path().join("dict_lookup.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn python_xpath_tracks_expression_keyword_sources_without_bound_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+from lxml import etree
+
+def expression():
+    value = request.args.get('expression')
+    return value
+
+def selections(root):
+    query = request.args.get('expression')
+    select(root, **{'path': query})  # XPath finding
+    select(root, path=expression())  # XPath finding
+    select(root, **{'path': expression()})  # XPath finding
+    select(root, **{'path': expression(), 'path': './/item'})
+    select(root, **{'path': './/item[@id=$label]', 'variables': {'label': expression()}})
+    options = {'path': query}
+    select(root, **options)  # XPath finding
+
+def lxml_paths():
+    root = etree.Element('items')
+    root.xpath(_path=expression())  # XPath finding
+    root.xpath(**{'_path': expression()})  # XPath finding
+    root.xpath(**{'_path': './/item[@id=$label]', 'label': expression()})
+"#;
+    std::fs::write(dir.path().join("xpath_keywords.py"), source).unwrap();
+    let diags = scan_dir(dir.path());
+    let reported: std::collections::BTreeSet<_> = diags
+        .iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(
+        reported,
+        expected,
+        "{:?}",
+        diags.iter().map(|d| (d.line, &d.id)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn python_xpath_ignores_elementpath_spelling_without_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("custom_select.py"),
+        "from flask import request\ndef lookup(elementpath):\n    query = request.args.get('query')\n    return elementpath.select(None, query)\n",
+    )
+    .unwrap();
+    assert_eq!(count_by_prefix(&scan_dir(dir.path()), RULE_PREFIX), 0);
+}
+
 // ── PHP ──────────────────────────────────────────────────────────────────
 
 #[test]

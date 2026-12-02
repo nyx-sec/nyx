@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::const_prop::{ConstLattice, ConstValues};
 use super::ir::*;
-use crate::cfg::{BinOp, Cfg};
+use crate::cfg::{BinOp, Cfg, PythonValue};
 use crate::symbol::Lang;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -317,8 +317,12 @@ pub enum TypeKind {
     /// rules in `labels/java.rs` take the statement at arg 0 and treat the
     /// rest as bind values, row mappers or result classes.
     JdbcTemplate,
+    /// ldap3.Connection uses a distinct search argument order.
+    Ldap3Connection,
     /// `java.io.File` carries a path used by receiver-only operations such as `exists()`.
     JavaIoFile,
+    /// A concrete `pathlib` path carries the filename for its filesystem methods.
+    PathlibPath,
 }
 
 /// structural carrier for a recognised DTO type.  Maps
@@ -349,6 +353,10 @@ impl DtoFields {
 }
 
 impl TypeKind {
+    pub(crate) fn is_ldap_connection(&self) -> bool {
+        matches!(self, Self::LdapClient | Self::Ldap3Connection)
+    }
+
     /// Returns the label prefix for constructing type-qualified callee names.
     /// E.g., `HttpClient` → `"HttpClient"` so `client.send()` resolves to `"HttpClient.send"`.
     pub fn label_prefix(&self) -> Option<&'static str> {
@@ -358,10 +366,11 @@ impl TypeKind {
             Self::DatabaseConnection => Some("DatabaseConnection"),
             Self::FileHandle => Some("FileHandle"),
             Self::JavaIoFile => Some("java.io.File"),
+            Self::PathlibPath => Some("PathlibPath"),
             Self::Url => Some("URL"),
             Self::RequestBuilder => Some("RequestBuilder"),
             Self::JpaCriteriaQuery => Some("JpaCriteriaQuery"),
-            Self::LdapClient => Some("LdapClient"),
+            Self::LdapClient | Self::Ldap3Connection => Some("LdapClient"),
             Self::XPathClient => Some("XPathClient"),
             Self::XmlParser => Some("XmlParser"),
             Self::Template => Some("Template"),
@@ -913,15 +922,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // p.read_text()` that the chained `Path(name).read_text()`
                 // matcher already handles via paren-strip.
                 Some(TypeKind::FileHandle)
-            } else if callee == "ldap.initialize"
-                || callee == "ldap3.Connection"
-                || callee.ends_with(".initialize") && callee.contains("ldap")
-            {
-                // python-ldap: `conn = ldap.initialize(url)` returns an
-                // LDAPObject whose `search_s` / `search_ext_s` methods are
-                // LDAP-injection sinks.  ldap3: `Connection(server, ...)`
-                // returns a Connection with a `search()` method.
-                Some(TypeKind::LdapClient)
             } else if callee == "sessionmaker"
                 || callee == "scoped_session"
                 || callee == "sqlalchemy.orm.sessionmaker"
@@ -2003,6 +2003,13 @@ fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option
     cfg.node_weight(inst.cfg_node)?.decl_type.clone()
 }
 
+fn is_pathlib_binding(inst: &SsaInst, cfg: &Cfg) -> bool {
+    inst.var_name.is_some()
+        && cfg.node_weight(inst.cfg_node).is_some_and(|node| {
+            node.decl_type == Some(TypeKind::PathlibPath) && node.taint.defines == inst.var_name
+        })
+}
+
 pub fn analyze_types(
     body: &SsaBody,
     cfg: &Cfg,
@@ -2043,6 +2050,10 @@ pub fn analyze_types_with_param_types(
             }
             if let Some(dt) = go_binding_decl_type(inst, cfg, lang) {
                 facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            if is_pathlib_binding(inst, cfg) {
+                facts.insert(inst.value, TypeFact::from_kind(TypeKind::PathlibPath));
                 continue;
             }
             let fact = match &inst.op {
@@ -2110,7 +2121,13 @@ pub fn analyze_types_with_param_types(
                                 .and_then(|oc| constructor_type(l, oc))
                         })
                     });
-                    if null_proto {
+                    let ldap_type = cfg
+                        .node_weight(inst.cfg_node)
+                        .and_then(|node| node.python_value.as_ref())
+                        .and_then(PythonValue::ldap_constructor_type);
+                    if let Some(ty) = ldap_type {
+                        TypeFact::from_kind(ty)
+                    } else if null_proto {
                         TypeFact::from_kind(TypeKind::NullPrototypeObject)
                     } else if let Some(ty) = constructor_ty {
                         TypeFact::from_kind(ty)
@@ -2395,6 +2412,7 @@ pub fn analyze_types_with_param_types(
                 if cfg
                     .node_weight(inst.cfg_node)
                     .is_some_and(|ni| ni.is_numeric_length_access)
+                    || is_pathlib_binding(inst, cfg)
                     || go_binding_decl_type(inst, cfg, lang).is_some()
                 {
                     continue;
@@ -2452,6 +2470,17 @@ pub fn analyze_types_with_param_types(
                                 .cloned()
                                 .unwrap_or_else(TypeFact::unknown),
                         };
+                        let new_fact = if new_fact.kind.is_ldap_connection()
+                            && lang == Some(Lang::Python)
+                            && cfg
+                                .node_weight(inst.cfg_node)
+                                .and_then(|node| node.python_value.as_ref())
+                                != Some(&PythonValue::Name)
+                        {
+                            TypeFact::unknown()
+                        } else {
+                            new_fact
+                        };
                         let old = facts.get(&inst.value);
                         if old != Some(&new_fact) {
                             facts.insert(inst.value, new_fact);
@@ -2468,8 +2497,20 @@ pub fn analyze_types_with_param_types(
                             .get(&uses[1])
                             .cloned()
                             .unwrap_or_else(TypeFact::unknown);
-                        if matches!(lhs.kind, TypeKind::Int) && matches!(rhs.kind, TypeKind::Int) {
-                            let new_fact = TypeFact::from_kind(TypeKind::Int);
+                        let new_kind = if lang == Some(Lang::Python)
+                            && cfg.node_weight(inst.cfg_node).and_then(|node| node.bin_op)
+                                == Some(BinOp::Div)
+                            && (lhs.kind == TypeKind::PathlibPath
+                                || rhs.kind == TypeKind::PathlibPath)
+                        {
+                            Some(TypeKind::PathlibPath)
+                        } else if lhs.kind == TypeKind::Int && rhs.kind == TypeKind::Int {
+                            Some(TypeKind::Int)
+                        } else {
+                            None
+                        };
+                        if let Some(new_kind) = new_kind {
+                            let new_fact = TypeFact::from_kind(new_kind);
                             if facts.get(&inst.value) != Some(&new_fact) {
                                 facts.insert(inst.value, new_fact);
                                 changed = true;

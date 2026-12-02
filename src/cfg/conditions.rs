@@ -431,6 +431,7 @@ pub(super) fn push_condition_node<'a>(
     // source/sink/sanitizer classification, then overlay branch metadata.
     if has_call_descendant(inner, lang)
         || (lang == "java" && super::java_is_exists_call(inner, code))
+        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
     {
         let ord = *call_ordinal;
         *call_ordinal += 1;
@@ -487,6 +488,7 @@ pub(super) fn push_condition_node<'a>(
     if has_call_descendant(inner, lang)
         || (lang == "cpp" && inner.fkind() == "call_expression")
         || (lang == "java" && super::java_is_exists_call(inner, code))
+        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
     {
         let ord = *call_ordinal;
         *call_ordinal += 1;
