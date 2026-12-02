@@ -80,6 +80,19 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
+    let express_end_html_sink = matches!(lang, "javascript" | "typescript" | "tsx")
+        && text == "res.end"
+        && analysis_rules.is_some_and(|rules| {
+            rules
+                .frameworks
+                .contains(&crate::utils::project::DetectedFramework::Express)
+        })
+        && scope
+            .and_then(|node| find_call_node(node, lang))
+            .is_some_and(|call| language::js_properties::express_end_sends_html(call, code));
+    if express_end_html_sink && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     if matches!(lang, "javascript" | "typescript" | "tsx")
         && js_html_sanitizers::is_whole_default_policy_value(
             ast,
@@ -926,8 +939,9 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload
-        .or_else(|| (java_batch_sink || java_xpath_call.is_some()).then(|| vec![0]));
+    let mut sink_payload_args = java_response_format_payload.or_else(|| {
+        (java_batch_sink || java_xpath_call.is_some() || express_end_html_sink).then(|| vec![0])
+    });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;

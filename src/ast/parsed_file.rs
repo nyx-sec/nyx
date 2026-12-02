@@ -91,7 +91,8 @@ impl<'a> ParsedFile<'a> {
         }
         let has_lang_rules = !lang_rules.extra_labels.is_empty()
             || !lang_rules.terminators.is_empty()
-            || !lang_rules.event_handlers.is_empty();
+            || !lang_rules.event_handlers.is_empty()
+            || !lang_rules.frameworks.is_empty();
         let rules_ref = if has_lang_rules {
             Some(&lang_rules)
         } else {

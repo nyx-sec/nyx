@@ -414,6 +414,74 @@ fn is_json_container_literal(node: Node) -> bool {
     matches!(unwrap_parens(node).fkind(), "object" | "array")
 }
 
+/// A conventional Express handler may write its HTML body directly with
+/// ServerResponse.end after setting the same response's content type.
+pub(in crate::cfg) fn express_end_sends_html(call: Node, code: &[u8]) -> bool {
+    let Some(statement) = call
+        .parent()
+        .filter(|node| matches!(node.fkind(), "expression_statement" | "return_statement"))
+    else {
+        return false;
+    };
+    let Some(body) = statement
+        .parent()
+        .filter(|node| node.fkind() == "statement_block")
+    else {
+        return false;
+    };
+    let Some(handler) = body
+        .parent()
+        .filter(|node| node.child_by_field_name("body") == Some(body))
+    else {
+        return false;
+    };
+    let Some(params) = handler.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    let mut params = params
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    for expected in ["req", "res"] {
+        let Some(param) = params.next() else {
+            return false;
+        };
+        let binding = param
+            .child_by_field_name("pattern")
+            .or_else(|| param.child_by_field_name("name"))
+            .unwrap_or(param);
+        if binding.fkind() != "identifier" || binding.utf8_text(code).ok() != Some(expected) {
+            return false;
+        }
+    }
+    let set_type = std::iter::successors(statement.prev_named_sibling(), |node| {
+        node.prev_named_sibling()
+    })
+    .find(|node| !node.is_extra())
+    .filter(|node| node.fkind() == "expression_statement")
+    .and_then(|node| node.named_child(0))
+    .filter(|node| node.fkind() == "call_expression");
+    let Some(set_type) = set_type else {
+        return false;
+    };
+    let setter = set_type
+        .child_by_field_name("function")
+        .and_then(|node| member_expr_text(node, code));
+    let args = extract_arg_string_literals(set_type, code);
+    match (setter.as_deref(), args.as_slice()) {
+        (Some("res.set" | "res.header" | "res.setHeader"), [Some(header), Some(value)])
+            if header.eq_ignore_ascii_case("content-type") =>
+        {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        }
+        (Some("res.type"), [Some(value)]) => matches!(value.as_str(), "html" | "text/html"),
+        _ => false,
+    }
+}
+
 /// Fastify serializes literal objects and arrays as JSON by default.
 /// Retain the HTML label if the handler changes the response representation.
 pub(in crate::cfg) fn fastify_send_uses_default_json(call: Node, code: &[u8]) -> bool {

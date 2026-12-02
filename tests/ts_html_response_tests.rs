@@ -123,3 +123,56 @@ app.get('/first-only', (req, res) => {
         .collect();
     assert_eq!(actual, expected, "{findings:#?}");
 }
+
+#[test]
+fn express_end_requires_an_html_response_and_only_checks_the_body() {
+    let source = r#"import express from 'express';
+const app = express();
+app.get('/html', (req, res) => {
+    const content = req.query.message;
+    res.set('Content-Type', 'text/html; charset=utf-8');
+    res.end('<p>' + content + '</p>'); // html sink
+});
+app.get('/plain', (req, res) => {
+    const content = req.query.message;
+    res.set('Content-Type', 'text/plain');
+    res.end('<p>' + content + '</p>');
+});
+app.get('/override', (req, res) => {
+    const content = req.query.message;
+    res.set('Content-Type', 'text/html');
+    res.setHeader('Content-Type', 'text/plain');
+    res.end('<p>' + content + '</p>');
+});
+app.get('/encoding', (req, res) => {
+    const encoding = req.query.encoding;
+    res.type('html');
+    res.end('<p>Fixed</p>', encoding);
+});
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.ts"), source).unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"dependencies":{"express":"5.1.0"}}"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.framework_ctx = Some(nyx_scanner::utils::detect_frameworks(dir.path()));
+    let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+    let actual: Vec<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .position(|line| line.ends_with("// html sink"))
+        .unwrap()
+        + 1;
+    assert_eq!(actual, [expected], "{findings:#?}");
+}
