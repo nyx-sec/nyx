@@ -32,6 +32,7 @@ pub(crate) fn build_cfg<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
 
@@ -132,6 +133,8 @@ pub(crate) fn build_cfg<'a>(
                 crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
             }
         })
+    } else if lang == "java" {
+        java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), build_top_level)
     } else {
@@ -369,7 +372,7 @@ pub(crate) fn build_cfg<'a>(
                 let method = tree.root_node().descendant_for_byte_range(start, end)?;
                 let owner = crate::cfg_analysis::java_sql::constant_return_owner(method, code)?;
                 raw_lexing
-                    .get_or_init(|| crate::cfg_analysis::java_sql::source_can_use_raw_lexing(code))
+                    .get_or_init(|| java_source_matches_raw_lexing(code))
                     .then_some((body.meta.id, owner))
             })
             .collect()

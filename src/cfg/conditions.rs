@@ -60,10 +60,12 @@ pub(super) fn is_boolean_operator(node: Node) -> Option<BoolOp> {
 
 /// Strip parenthesized_expression wrappers.
 pub(super) fn unwrap_parens(node: Node) -> Node {
-    if node.fkind() == "parenthesized_expression" {
-        if let Some(inner) = node.named_child(0) {
-            return unwrap_parens(inner);
-        }
+    if node.fkind() == "parenthesized_expression"
+        && let Some(inner) = node
+            .named_children(&mut node.walk())
+            .find(|child| !child.is_extra())
+    {
+        return unwrap_parens(inner);
     }
     node
 }
@@ -433,7 +435,9 @@ pub(super) fn push_condition_node<'a>(
     // Operand containing a call → route through `push_node` for full
     // source/sink/sanitizer classification, then overlay branch metadata.
     if has_call_descendant(inner, lang)
-        || (lang == "java" && super::java_is_exists_call(inner, code))
+        || (lang == "java"
+            && (super::java_is_exists_call(inner, code)
+                || super::java_xpath::expression_sink(inner, code)))
         || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
     {
         let ord = *call_ordinal;
@@ -490,7 +494,9 @@ pub(super) fn push_condition_node<'a>(
     // C++ conditions were split, the condition header carried that call.
     if has_call_descendant(inner, lang)
         || (lang == "cpp" && inner.fkind() == "call_expression")
-        || (lang == "java" && super::java_is_exists_call(inner, code))
+        || (lang == "java"
+            && (super::java_is_exists_call(inner, code)
+                || super::java_xpath::expression_sink(inner, code)))
         || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
     {
         let ord = *call_ordinal;
@@ -931,6 +937,20 @@ pub(super) fn lower_ternary_branch<'a>(
         0
     };
 
+    let nested_xpath_sink = if lang == "java" {
+        crate::cfg::lower::calls::pre_emit_nested_sinks(
+            g,
+            branch_ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            preds,
+            pred_edge,
+        )
+    } else {
+        None
+    };
     let node = push_node(
         g,
         kind,
@@ -979,7 +999,11 @@ pub(super) fn lower_ternary_branch<'a>(
         }
     }
 
-    connect_all(g, preds, node, pred_edge);
+    if let Some(nested) = nested_xpath_sink {
+        g.add_edge(nested, node, EdgeKind::Seq);
+    } else {
+        connect_all(g, preds, node, pred_edge);
+    }
 
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis when the
     // branch expression is itself a JSX element (or contains one as a
@@ -1063,6 +1087,20 @@ pub(super) fn lower_ternary_branch<'a>(
         0
     };
 
+    let nested_xpath_sink = if lang == "java" {
+        crate::cfg::lower::calls::pre_emit_nested_sinks(
+            g,
+            branch_ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            preds,
+            pred_edge,
+        )
+    } else {
+        None
+    };
     let node = push_node(
         g,
         kind,
@@ -1111,7 +1149,11 @@ pub(super) fn lower_ternary_branch<'a>(
         }
     }
 
-    connect_all(g, preds, node, pred_edge);
+    if let Some(nested) = nested_xpath_sink {
+        g.add_edge(nested, node, EdgeKind::Seq);
+    } else {
+        connect_all(g, preds, node, pred_edge);
+    }
 
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis when the
     // branch expression is itself a JSX element (or contains one as a

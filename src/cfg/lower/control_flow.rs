@@ -457,6 +457,121 @@ pub(in crate::cfg) fn build_infinite_loop_arm<'a>(
     }
 }
 
+/// Python's `else` suite runs only when iteration ends without a `break`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cfg) fn try_build_python_for_else<'a>(
+    ast: Node<'a>,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> Option<Vec<NodeIndex>> {
+    if lang != "python" || ast.fkind() != "for_statement" {
+        return None;
+    }
+    let alternative = ast.child_by_field_name("alternative")?;
+    let else_body = alternative.child_by_field_name("body")?;
+    let body = ast.child_by_field_name("body")?;
+    let iterable = ast.child_by_field_name("right")?;
+    let target = ast.child_by_field_name("left")?;
+
+    // Evaluate the iterable once. A successful step binds the target. On
+    // exhaustion, the target retains its previous binding, even if empty.
+    let evaluation = push_node(
+        g,
+        StmtKind::Loop,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        0,
+        analysis_rules,
+    );
+    let temp = format!("__nyx_iter_{}", evaluation.index());
+    let mut bind = make_empty_node_info(
+        StmtKind::Seq,
+        (target.start_byte(), target.end_byte()),
+        enclosing_func,
+    );
+    let info = &mut g[evaluation];
+    info.kind = StmtKind::Seq;
+    info.ast.span = (iterable.start_byte(), iterable.end_byte());
+    bind.taint.defines = info.taint.defines.replace(temp.clone());
+    bind.taint.extra_defines = std::mem::take(&mut info.taint.extra_defines);
+    bind.taint.uses.push(temp);
+
+    let header = g.add_node(make_empty_node_info(
+        StmtKind::Loop,
+        (ast.start_byte(), iterable.end_byte()),
+        enclosing_func,
+    ));
+    let bind = g.add_node(bind);
+    connect_all(g, preds, evaluation, EdgeKind::Seq);
+    connect_all(g, &[evaluation], header, EdgeKind::Seq);
+    connect_all(g, &[header], bind, EdgeKind::True);
+
+    let mut loop_breaks = Vec::new();
+    let mut loop_continues = Vec::new();
+    let body_exits = build_sub(
+        body,
+        &[bind],
+        g,
+        lang,
+        code,
+        summaries,
+        file_path,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+        &mut loop_breaks,
+        &mut loop_continues,
+        throw_targets,
+        bodies,
+        next_body_id,
+        current_body_id,
+    );
+    connect_all(g, &body_exits, header, EdgeKind::Back);
+    connect_all(g, &loop_continues, header, EdgeKind::Back);
+
+    let exhausted = g.add_node(make_empty_node_info(
+        StmtKind::Seq,
+        (alternative.start_byte(), alternative.start_byte()),
+        enclosing_func,
+    ));
+    connect_all(g, &[header], exhausted, EdgeKind::False);
+    let mut exits = build_sub(
+        else_body,
+        &[exhausted],
+        g,
+        lang,
+        code,
+        summaries,
+        file_path,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+        break_targets,
+        continue_targets,
+        throw_targets,
+        bodies,
+        next_body_id,
+        current_body_id,
+    );
+    exits.extend(loop_breaks);
+    Some(exits)
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// A `while` or `for` loop. One arm of [`build_sub`], kept out of its stack frame (see the
 /// note there).
@@ -480,6 +595,27 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
     next_body_id: &mut u32,
     current_body_id: BodyId,
 ) -> Vec<NodeIndex> {
+    if let Some(exits) = try_build_python_for_else(
+        ast,
+        preds,
+        g,
+        lang,
+        code,
+        summaries,
+        file_path,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+        break_targets,
+        continue_targets,
+        throw_targets,
+        bodies,
+        next_body_id,
+        current_body_id,
+    ) {
+        return exits;
+    }
+
     // C-style `for (init; cond; incr) body` loops (C/C++, JS/TS, Go
     // three-clause, PHP) attach `initializer`/`update` (or `increment`)
     // subtrees that the previous loop lowering ignored entirely - so a

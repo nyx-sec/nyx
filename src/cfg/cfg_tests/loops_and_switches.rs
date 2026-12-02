@@ -371,6 +371,114 @@ fn python_for_loop_back_edge() {
 }
 
 #[test]
+fn python_for_else_uses_the_exhaustion_path_and_bypasses_break() {
+    let src = br#"
+from flask import request
+
+def f(skip, stop):
+    for key in request.form.keys():
+        if skip:
+            continue
+        if stop:
+            break
+        visited(key)
+    else:
+        exhausted()
+    done()
+"#;
+    let ts_lang = Language::from(tree_sitter_python::LANGUAGE);
+    let (cfg, entry) = parse_and_build(src, "python", ts_lang);
+    let call = |name: &str| {
+        cfg.node_indices()
+            .find(|&node| cfg[node].call.callee.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing call for {name}"))
+    };
+    let edge = |from, to, kind| {
+        assert!(cfg.edges_connecting(from, to).any(|e| *e.weight() == kind));
+    };
+    let evaluation = call("flask.request.form.keys");
+    let header = cfg
+        .node_indices()
+        .find(|&n| cfg[n].kind == StmtKind::Loop)
+        .unwrap();
+    let binding = cfg
+        .node_indices()
+        .find(|&n| cfg[n].taint.defines.as_deref() == Some("key"))
+        .unwrap();
+    let exhausted = cfg
+        .edges(header)
+        .find(|e| *e.weight() == EdgeKind::False)
+        .unwrap()
+        .target();
+    let brk = cfg
+        .node_indices()
+        .find(|&n| cfg[n].kind == StmtKind::Break)
+        .unwrap();
+    let cont = cfg
+        .node_indices()
+        .find(|&n| cfg[n].kind == StmtKind::Continue)
+        .unwrap();
+
+    edge(entry, evaluation, EdgeKind::Seq);
+    edge(evaluation, header, EdgeKind::Seq);
+    edge(header, binding, EdgeKind::True);
+    edge(exhausted, call("exhausted"), EdgeKind::Seq);
+    edge(call("visited"), header, EdgeKind::Back);
+    edge(cont, header, EdgeKind::Back);
+    edge(brk, call("done"), EdgeKind::Seq);
+    edge(call("exhausted"), call("done"), EdgeKind::Seq);
+    assert_eq!(cfg.neighbors(brk).count(), 1);
+    assert_eq!(
+        cfg[binding].taint.uses.first(),
+        cfg[evaluation].taint.defines.as_ref()
+    );
+}
+
+#[test]
+fn python_flask_key_iterables_resolve_the_first_evaluation() {
+    let cases = [
+        (
+            "locally imported loop target",
+            "def f():\n    from flask import request\n    for request in request.form.keys():\n        observe(request)\n",
+            true,
+        ),
+        (
+            "iterable before assignment in the body",
+            "def f():\n    from flask import request\n    for key in request.form.keys():\n        observe(key)\n        request = replacement\n",
+            true,
+        ),
+        (
+            "unbound local loop target",
+            "from flask import request\ndef f():\n    for request in request.form.keys():\n        observe(request)\n",
+            false,
+        ),
+        (
+            "collection reached through a typed parameter alias",
+            "from flask import Request as Incoming\ndef f(incoming: Incoming):\n    alias = incoming\n    fields = alias.form\n    for key in fields.keys():\n        observe(key)\n",
+            true,
+        ),
+        (
+            "fixed replacement assigned through an alias",
+            "from flask import request\ndef f():\n    alias = request\n    alias.form = {'fixed': 'value'}\n    for key in request.form.keys():\n        observe(key)\n",
+            false,
+        ),
+    ];
+    for (description, src, expected) in cases {
+        let ts_lang = Language::from(tree_sitter_python::LANGUAGE);
+        let (cfg, _) = parse_and_build(src.as_bytes(), "python", ts_lang);
+        let has_source = cfg.node_weights().any(|node| {
+            node.call.callee.as_deref() == Some("flask.request.form.keys")
+                && node
+                    .taint
+                    .labels
+                    .iter()
+                    .any(|label| matches!(label, DataLabel::Source(_)))
+        });
+        assert_eq!(has_source, expected, "{description}");
+    }
+}
+
+#[test]
 fn python_while_loop_back_edge() {
     let src = b"def f():\n    while cond():\n        use(x)\n";
     let ts_lang = Language::from(tree_sitter_python::LANGUAGE);
@@ -394,7 +502,7 @@ fn java_short_circuit_loop_preserves_branch_destinations() {
     ] {
         let source = format!(
             "class Example {{ void inspect(boolean available, boolean enabled, boolean skip, boolean stop) {{
-                try {{ while (available {operator} enabled) {{ {body} }} after(); }}
+                try {{ while (/* leading note */ available {operator} enabled) {{ {body} }} after(); }}
                 finally {{ cleanup(); }}
             }} }}"
         );
@@ -1170,7 +1278,6 @@ fn java_fixed_char_switch_evaluates_selector_before_default() {
     );
 }
 
-/// `case String s ->` binds `s` and synthesizes no `==` condition.
 #[test]
 fn java_fixed_char_switch_leaves_bare_cr_source_unpruned() {
     let src = b"class S { void run() { String text = \"AB\"; char chosen = text.charAt(0);\n\
@@ -1180,6 +1287,26 @@ fn java_fixed_char_switch_leaves_bare_cr_source_unpruned() {
     assert_eq!(if_nodes(&cfg).len(), 2);
     call_named(&cfg, "first");
     call_named(&cfg, "second");
+}
+
+#[test]
+fn java_fixed_char_switch_lexical_fallback_is_scoped_to_each_file() {
+    for (comment, expected_dispatches) in [
+        ("// ordinary comment\r\n", 0),
+        ("// Unicode escape: \\u0041\n", 4),
+        ("// ordinary comment\n", 0),
+    ] {
+        let source = format!(
+            "class S {{ void run() {{ {comment}
+                switch (\"A\".charAt(0)) {{ case 'A': first(); break; case 'B': second(); break; }}
+                switch (\"B\".charAt(0)) {{ case 'A': third(); break; case 'B': fourth(); break; }}
+            }} }}"
+        );
+        let (cfg, _) = java_cfg(source.as_bytes());
+        assert_eq!(if_nodes(&cfg).len(), expected_dispatches);
+        call_named(&cfg, "first");
+        call_named(&cfg, "fourth");
+    }
 }
 
 #[test]
@@ -1222,6 +1349,7 @@ fn java_fixed_char_switch_preserves_paths_with_finally() {
     }
 }
 
+/// `case String s ->` binds `s` and synthesizes no `==` condition.
 #[test]
 fn java_type_pattern_case_binds_without_condition() {
     let (cfg, _) = java_cfg(

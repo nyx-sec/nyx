@@ -317,6 +317,8 @@ pub enum TypeKind {
     /// rules in `labels/java.rs` take the statement at arg 0 and treat the
     /// rest as bind values, row mappers or result classes.
     JdbcTemplate,
+    /// ldap3.Connection uses a distinct search argument order.
+    Ldap3Connection,
     /// `java.io.File` carries a path used by receiver-only operations such as `exists()`.
     JavaIoFile,
     /// A concrete `pathlib` path carries the filename for its filesystem methods.
@@ -351,6 +353,10 @@ impl DtoFields {
 }
 
 impl TypeKind {
+    pub(crate) fn is_ldap_connection(&self) -> bool {
+        matches!(self, Self::LdapClient | Self::Ldap3Connection)
+    }
+
     /// Returns the label prefix for constructing type-qualified callee names.
     /// E.g., `HttpClient` → `"HttpClient"` so `client.send()` resolves to `"HttpClient.send"`.
     pub fn label_prefix(&self) -> Option<&'static str> {
@@ -364,7 +370,7 @@ impl TypeKind {
             Self::Url => Some("URL"),
             Self::RequestBuilder => Some("RequestBuilder"),
             Self::JpaCriteriaQuery => Some("JpaCriteriaQuery"),
-            Self::LdapClient => Some("LdapClient"),
+            Self::LdapClient | Self::Ldap3Connection => Some("LdapClient"),
             Self::XPathClient => Some("XPathClient"),
             Self::XmlParser => Some("XmlParser"),
             Self::Template => Some("Template"),
@@ -789,12 +795,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             }
             "SAXReader" => Some(TypeKind::XmlParser),
             // `XPathFactory.newXPath()` returns a JAXP `XPath` instance.
-            // Mapping it to `XPathClient` lets the type-qualified resolver
-            // pick up `xpath.evaluate(...)` against the existing
-            // `XPathClient.evaluate` rule and lets the
-            // [`crate::ssa::xpath_config::XPathConfigResult`] sidecar
-            // suppress XPATH_INJECTION when the receiver was bound to an
-            // `XPathVariableResolver`.
             "newXPath" => Some(TypeKind::XPathClient),
             // Apache FreeMarker `new Template(name, reader, cfg)` /
             // `cfg.getTemplate(name)`.  The `Template` instance's
@@ -2115,12 +2115,12 @@ pub fn analyze_types_with_param_types(
                                 .and_then(|oc| constructor_type(l, oc))
                         })
                     });
-                    if cfg
+                    let ldap_type = cfg
                         .node_weight(inst.cfg_node)
                         .and_then(|node| node.python_value.as_ref())
-                        == Some(&PythonValue::LdapConstructor)
-                    {
-                        TypeFact::from_kind(TypeKind::LdapClient)
+                        .and_then(PythonValue::ldap_constructor_type);
+                    if let Some(ty) = ldap_type {
+                        TypeFact::from_kind(ty)
                     } else if null_proto {
                         TypeFact::from_kind(TypeKind::NullPrototypeObject)
                     } else if let Some(ty) = constructor_ty {
@@ -2464,7 +2464,7 @@ pub fn analyze_types_with_param_types(
                                 .cloned()
                                 .unwrap_or_else(TypeFact::unknown),
                         };
-                        let new_fact = if new_fact.kind == TypeKind::LdapClient
+                        let new_fact = if new_fact.kind.is_ldap_connection()
                             && lang == Some(Lang::Python)
                             && cfg
                                 .node_weight(inst.cfg_node)

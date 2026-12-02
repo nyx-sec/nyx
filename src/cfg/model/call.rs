@@ -34,11 +34,18 @@ pub enum PythonConfigAccess {
     },
     Set {
         key: PythonConfigKey,
-        may_interpolate: bool,
+        interpolation: PythonConfigInterpolation,
     },
+    AddSection(Box<str>),
     RemoveOption(PythonConfigKey),
     RemoveSection(Box<str>),
     Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonConfigInterpolation {
+    References(std::collections::BTreeSet<Box<str>>),
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]

@@ -1,6 +1,6 @@
 //! Proofs for request-independent Java SQL text and helper returns.
 
-use crate::cfg::{NodeInfo, java_type_refers_to};
+use crate::cfg::{NodeInfo, java_declared_type_refers_to, java_source_matches_raw_lexing};
 use crate::labels::{Cap, DataLabel};
 use crate::summary::GlobalSummaries;
 use crate::symbol::Lang;
@@ -23,7 +23,7 @@ enum Value<'a> {
 #[derive(Clone)]
 struct Binding<'a> {
     declared_type: &'a str,
-    written_scalar_type: Option<&'a str>,
+    explicit_java_string: bool,
     value: Option<Value<'a>>,
 }
 
@@ -56,17 +56,6 @@ pub(crate) fn suppresses_finding(
                     raw_lexing,
                 )
             })
-}
-
-/// Whether Java and the raw parser agree on source boundaries used by proofs.
-pub(crate) fn source_can_use_raw_lexing(code: &[u8]) -> bool {
-    // Java translates Unicode escapes before lexing and ends line comments
-    // at bare CR. The raw parser also stops scanning line comments at NUL.
-    !code.contains(&0)
-        && code.last() != Some(&b'\r')
-        && !code
-            .windows(2)
-            .any(|pair| pair == b"\\u" || (pair[0] == b'\r' && pair[1] != b'\n'))
 }
 
 fn constant_query(
@@ -106,16 +95,16 @@ fn constant_query(
         {
             return None;
         }
-        let sql = call.child_by_field_name("arguments")?.named_child(0)?;
+        let sql = first_non_extra_child(call.child_by_field_name("arguments")?)?;
         let locals = proof.locals_at(stmt, 0)?;
         proof.expression(sql, &locals, 0)
     })();
-    result == Some(Value::Text) && *raw_lexing.get_or_init(|| source_can_use_raw_lexing(code))
+    result == Some(Value::Text) && *raw_lexing.get_or_init(|| java_source_matches_raw_lexing(code))
 }
 
 fn query_call_and_statement(site: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     let call = match site.kind() {
-        "expression_statement" => site.named_child(0)?,
+        "expression_statement" => first_non_extra_child(site)?,
         "local_variable_declaration" => site
             .child_by_field_name("declarator")?
             .child_by_field_name("value")?,
@@ -189,7 +178,7 @@ fn constant_text_returns(method: Node, code: &[u8]) -> Option<()> {
             "return_statement" => {
                 saw_return = true;
                 let locals = proof.locals_at(node, 0)?;
-                if proof.expression(node.named_child(0)?, &locals, 0)? != Value::Text {
+                if proof.expression(first_non_extra_child(node)?, &locals, 0)? != Value::Text {
                     return None;
                 }
             }
@@ -198,6 +187,12 @@ fn constant_text_returns(method: Node, code: &[u8]) -> Option<()> {
         }
     }
     saw_return.then_some(())
+}
+
+fn first_non_extra_child(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !child.is_extra())
 }
 
 fn plain_class(class: Node) -> bool {
@@ -293,7 +288,10 @@ impl<'a> Proof<'a> {
         }
         match stmt.kind() {
             "local_variable_declaration" => {
-                let written_type = self.text(stmt.child_by_field_name("type")?)?;
+                let type_node = stmt.child_by_field_name("type")?;
+                let written_type = self.text(type_node)?;
+                let explicit_java_string = self.globals.is_some()
+                    && java_declared_type_refers_to(type_node, "java.lang.String", self.code);
                 for declaration in stmt.children_by_field_name("declarator", &mut stmt.walk()) {
                     let name = self.text(declaration.child_by_field_name("name")?)?;
                     let rhs = declaration.child_by_field_name("value");
@@ -313,20 +311,18 @@ impl<'a> Proof<'a> {
                         name,
                         Binding {
                             declared_type: ty,
-                            written_scalar_type: (written_type != "var"
-                                && declaration.child_by_field_name("dimensions").is_none())
-                            .then_some(written_type),
+                            explicit_java_string: explicit_java_string
+                                && declaration.child_by_field_name("dimensions").is_none(),
                             value: matching_type(ty, value),
                         },
                     );
                 }
             }
             "expression_statement"
-                if stmt
-                    .named_child(0)
+                if first_non_extra_child(stmt)
                     .is_some_and(|n| n.kind() == "assignment_expression") =>
             {
-                let assignment = stmt.named_child(0)?;
+                let assignment = first_non_extra_child(stmt)?;
                 let lhs = assignment.child_by_field_name("left")?;
                 let rhs = assignment.child_by_field_name("right")?;
                 if lhs.kind() != "identifier" {
@@ -433,7 +429,9 @@ impl<'a> Proof<'a> {
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
             "identifier" => locals.get(self.text(expr)?)?.value.clone(),
-            "parenthesized_expression" => self.eval(expr.named_child(0)?, locals, depth + 1),
+            "parenthesized_expression" => {
+                self.eval(first_non_extra_child(expr)?, locals, depth + 1)
+            }
             "ternary_expression" => {
                 let (selected, other) = match child("condition") {
                     Some(Value::Bool(true)) => ("consequence", "alternative"),
@@ -503,10 +501,7 @@ impl<'a> Proof<'a> {
             .named_children(&mut cursor)
             .filter(|n| !n.is_extra());
         let arg = arguments.next().filter(|n| n.kind() == "identifier")?;
-        let arg_type = locals.get(self.text(arg)?)?.written_scalar_type?;
-        if arguments.next().is_some()
-            || !java_type_refers_to(arg, arg_type, "java.lang.String", self.code)
-        {
+        if arguments.next().is_some() || !locals.get(self.text(arg)?)?.explicit_java_string {
             return None;
         }
 
@@ -535,9 +530,7 @@ impl<'a> Proof<'a> {
         if methods.next().is_some() || method.child_by_field_name("type_parameters").is_some() {
             return None;
         }
-        let modifiers = method
-            .named_child(0)
-            .filter(|node| node.kind() == "modifiers")?;
+        let modifiers = first_non_extra_child(method).filter(|node| node.kind() == "modifiers")?;
         let has_modifier = |name| {
             modifiers
                 .children(&mut modifiers.walk())
@@ -559,8 +552,7 @@ impl<'a> Proof<'a> {
         // overloads taking a supertype cannot win over the exact argument type.
         if parameters.next().is_some()
             || param.child_by_field_name("dimensions").is_some()
-            || self.text(param_type)? != arg_type
-            || !java_type_refers_to(param_type, arg_type, "java.lang.String", self.code)
+            || !java_declared_type_refers_to(param_type, "java.lang.String", self.code)
         {
             return None;
         }
@@ -763,11 +755,11 @@ mod tests {
 
     #[test]
     fn java_sql_proof_requires_raw_lexing() {
-        assert!(source_can_use_raw_lexing(b"// regular comment\r\n"));
-        assert!(!source_can_use_raw_lexing(br"// Unicode: \u0041"));
-        assert!(!source_can_use_raw_lexing(b"// bare CR\r "));
-        assert!(!source_can_use_raw_lexing(b"// final CR\r"));
-        assert!(!source_can_use_raw_lexing(b"// NUL \0"));
+        assert!(java_source_matches_raw_lexing(b"// regular comment\r\n"));
+        assert!(!java_source_matches_raw_lexing(br"// Unicode: \u0041"));
+        assert!(!java_source_matches_raw_lexing(b"// bare CR\r "));
+        assert!(!java_source_matches_raw_lexing(b"// final CR\r"));
+        assert!(!java_source_matches_raw_lexing(b"// NUL \0"));
     }
 
     #[test]

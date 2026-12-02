@@ -15,10 +15,7 @@
 //! unsafe spellings keep their label.
 
 use super::python_bindings::{BINDINGS, LocalValue, PythonBindings, unparen};
-use super::{
-    PythonLdapSearch, PythonValue, extract_const_keyword_arg, extract_const_string_arg,
-    has_keyword_arg, text_of,
-};
+use super::{PythonLdapSearch, PythonValue, extract_const_keyword_arg, has_keyword_arg, text_of};
 use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
@@ -28,23 +25,33 @@ pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'
     let collection = flask_key_collection(iterable, code)?;
     BINDINGS.with_borrow(|bindings| {
         let bindings = bindings.as_ref()?;
-        if let Some(imported) = imported_flask_request_collection(collection, code, bindings) {
-            return Some(imported);
-        }
-        let receiver = collection.child_by_field_name("object")?;
-        let formal = bindings.parameter(receiver, code)?;
-        let annotation = formal.child_by_field_name("type")?;
-        let annotation = annotation.named_child(0).unwrap_or(annotation);
-        if !matches!(
-            bindings.qualify_imported_alias(annotation, code).as_deref(),
-            Some("flask.Request" | "flask.wrappers.Request")
-        ) {
+        let qualified = bindings.qualify_imported_alias(collection, code);
+        let (field, request_attribute) =
+            match qualified.as_deref().and_then(|path| path.rsplit_once('.')) {
+                Some(("flask.request" | "flask.globals.request", field)) => (field, "request"),
+                _ => {
+                    let collection = follow_assigned_aliases(collection, code, bindings)?;
+                    let receiver = collection.child_by_field_name("object")?;
+                    let receiver = follow_assigned_aliases(receiver, code, bindings)?;
+                    let formal = bindings.parameter(receiver, code)?;
+                    let annotation = formal.child_by_field_name("type")?;
+                    let annotation = annotation.named_child(0).unwrap_or(annotation);
+                    if !matches!(
+                        bindings.qualify_imported_alias(annotation, code).as_deref(),
+                        Some("flask.Request" | "flask.wrappers.Request")
+                    ) {
+                        return None;
+                    }
+                    let field = collection
+                        .child_by_field_name("attribute")?
+                        .utf8_text(code)
+                        .ok()?;
+                    (field, "Request")
+                }
+            };
+        if bindings.attributes_may_be_written(&[request_attribute, field, "keys"]) {
             return None;
         }
-        let field = collection
-            .child_by_field_name("attribute")?
-            .utf8_text(code)
-            .ok()?;
         flask_request_collection_source(field)
     })
 }
@@ -97,6 +104,21 @@ fn flask_request_collection_source(field: &str) -> Option<&'static str> {
     }
 }
 
+fn follow_assigned_aliases<'t>(
+    expression: Node<'t>,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<Node<'t>> {
+    let mut expression = unparen(expression);
+    for _ in 0..8 {
+        let Some(value) = bindings.constant_candidate(expression, code) else {
+            return Some(expression);
+        };
+        expression = unparen(value);
+    }
+    None
+}
+
 pub(in crate::cfg) fn elementpath_selector_gate(
     call: Node,
     code: &[u8],
@@ -122,14 +144,10 @@ pub(in crate::cfg) fn elementpath_selector_gate(
         else {
             return Some(gate);
         };
-        if expression.fkind() == "string"
-            && xpath_quote_replacement_receiver(expression, code).is_some()
-        {
-            return None;
-        }
-        let guarded = !bindings.attributes_may_be_written(&["select"])
-            && xpath_value_is_guarded(expression, code, bindings);
-        (!guarded).then_some(gate)
+        let safe = !bindings.attributes_may_be_written(&["select"])
+            && (xpath_value_has_native_replacement(expression, code, bindings)
+                || xpath_value_is_guarded(expression, code, bindings));
+        (!safe).then_some(gate)
     })
 }
 
@@ -137,27 +155,53 @@ pub(in crate::cfg) fn elementpath_selector_gate(
 /// quote keeps a string substitution within its predicate value. Require
 /// the delimiter on both sides and no other dynamic parts. The caller can
 /// inspect the receiver to establish that `replace` is Python's string method.
-fn xpath_quote_replacement_receiver<'tree>(
-    expression: Node<'tree>,
+fn xpath_value_has_native_replacement(
+    expression: Node,
     code: &[u8],
-) -> Option<Node<'tree>> {
-    let (quote, call) = xpath_quoted_interpolation(expression, code)?;
-    let function = call.child_by_field_name("function")?;
-    if call.fkind() != "call"
-        || function.fkind() != "attribute"
-        || call_leaf(call, code) != Some("replace")
-        || positional_args(call)?.len() != 2
-        || call.child_by_field_name("arguments")?.named_child_count() != 2
-    {
+    bindings: &PythonBindings,
+) -> bool {
+    (|| {
+        let (quote, call) = xpath_quoted_interpolation(expression, code)?;
+        let function = call.child_by_field_name("function")?;
+        if call.fkind() != "call"
+            || function.fkind() != "attribute"
+            || call_leaf(call, code) != Some("replace")
+        {
+            return None;
+        }
+        let args = positional_args(call)?;
+        let [pattern, replacement] = args.as_slice() else {
+            return None;
+        };
+        if call.child_by_field_name("arguments")?.named_child_count() != 2 {
+            return None;
+        }
+        let entity = if quote == '\'' { "&apos;" } else { "&quot;" };
+        let pattern = plain_string_body(*pattern, code)?;
+        let replacement = plain_string_body(*replacement, code)?;
+        if !quote_body_matches(pattern, quote) || !(replacement == entity || replacement.is_empty())
+        {
+            return None;
+        }
+        let receiver = function.child_by_field_name("object")?;
+        // A missing request field can return None. Its method lookup raises
+        // before the f-string can reach the query evaluator.
+        is_native_xpath_string(receiver, code, bindings, &mut 64, true).then_some(())
+    })()
+    .is_some()
+}
+
+fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    let node = unparen(node);
+    if node.fkind() != "string" || node.has_error() {
         return None;
     }
-    let entity = if quote == '\'' { "&apos;" } else { "&quot;" };
-    let pattern = extract_const_string_arg(call, 0, code)?;
-    let replacement = extract_const_string_arg(call, 1, code)?;
-    if !quote_body_matches(&pattern, quote) || !(replacement == entity || replacement.is_empty()) {
+    let text = node.utf8_text(code).ok()?;
+    let outer = text.chars().next()?;
+    if !matches!(outer, '\'' | '"') {
         return None;
     }
-    function.child_by_field_name("object")
+    text.strip_prefix(outer)?.strip_suffix(outer)
 }
 
 fn quote_body_matches(text: &str, quote: char) -> bool {
@@ -230,9 +274,8 @@ fn xpath_value_is_guarded(expression: Node, code: &[u8], bindings: &PythonBindin
     let Some((quote, value)) = xpath_quoted_interpolation(expression, code) else {
         return false;
     };
-    let mut remaining = 64;
     if value.fkind() != "identifier"
-        || !is_native_xpath_string(value, code, bindings, &mut remaining)
+        || !is_native_xpath_string(value, code, bindings, &mut 64, false)
     {
         return false;
     }
@@ -288,12 +331,8 @@ fn quote_rejection_returns(statement: Node, quote: char, name: Option<&str>, cod
             .filter(|node| !node.is_extra());
         let needle = unparen(operands.next()?);
         let subject = unparen(operands.next()?);
-        let literal = needle.utf8_text(code).ok()?;
-        let outer = literal.chars().next()?;
         if operands.next().is_some()
-            || needle.fkind() != "string"
-            || !matches!(outer, '\'' | '"')
-            || !quote_body_matches(literal.strip_prefix(outer)?.strip_suffix(outer)?, quote)
+            || !quote_body_matches(plain_string_body(needle, code)?, quote)
             || subject.fkind() != "identifier"
             || subject.utf8_text(code).ok() != name
         {
@@ -352,12 +391,9 @@ pub(super) fn lxml_xpath_uses_quoted_value(call: Node, code: &[u8]) -> bool {
         let expression = bindings
             .assigned_value(expression, code)
             .unwrap_or(expression);
-        if xpath_value_is_guarded(expression, code, bindings) {
-            return Some(());
-        }
-        let value = xpath_quote_replacement_receiver(expression, code)?;
-        let mut remaining = 64;
-        is_native_xpath_string(value, code, bindings, &mut remaining).then_some(())
+        (xpath_value_has_native_replacement(expression, code, bindings)
+            || xpath_value_is_guarded(expression, code, bindings))
+        .then_some(())
     }
 
     call_leaf(call, code) == Some("xpath")
@@ -373,6 +409,7 @@ fn is_native_xpath_string(
     code: &[u8],
     bindings: &PythonBindings,
     remaining: &mut u8,
+    allow_none: bool,
 ) -> bool {
     let Some(budget) = remaining.checked_sub(1) else {
         return false;
@@ -386,9 +423,10 @@ fn is_native_xpath_string(
         "string" => value.named_child(0).is_some_and(|start| {
             matches!(start.utf8_text(code), Ok("'" | "\"" | "'''" | "\"\"\""))
         }),
+        "none" => allow_none,
         "identifier" => bindings.all_local_values(value, code, |origin| match origin {
             LocalValue::Assignment(value) => {
-                is_native_xpath_string(value, code, bindings, remaining)
+                is_native_xpath_string(value, code, bindings, remaining, allow_none)
             }
             LocalValue::Iteration(iterable) => {
                 !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES)
@@ -397,7 +435,7 @@ fn is_native_xpath_string(
                     })
             }
         }),
-        "call" => native_xpath_string_call(value, code, bindings, remaining).is_some(),
+        "call" => native_xpath_string_call(value, code, bindings, remaining, allow_none).is_some(),
         "subscript" => native_flask_list_item(value, code, bindings).is_some(),
         _ => false,
     }
@@ -408,6 +446,8 @@ const FLASK_STRING_ATTRIBUTES: &[&str] = &[
     "request_class",
     "parameter_storage_class",
     "dict_storage_class",
+    "form_data_parser_class",
+    "make_form_data_parser",
     "form",
     "args",
     "values",
@@ -422,6 +462,7 @@ fn native_xpath_string_call(
     code: &[u8],
     bindings: &PythonBindings,
     remaining: &mut u8,
+    allow_none: bool,
 ) -> Option<()> {
     let function = call.child_by_field_name("function")?;
     let args = positional_args(call)?;
@@ -433,21 +474,29 @@ fn native_xpath_string_call(
         (Some("urllib.parse.unquote_plus"), [value])
             if !bindings.attributes_may_be_written(&["parse", "unquote_plus", "unquote"]) =>
         {
-            is_native_xpath_string(*value, code, bindings, remaining).then_some(())
+            is_native_xpath_string(*value, code, bindings, remaining, false).then_some(())
         }
         (
-            Some("flask.request.cookies.get" | "flask.globals.request.cookies.get"),
-            [_key, default],
-        ) if !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES) => {
-            is_native_xpath_string(*default, code, bindings, remaining).then_some(())
-        }
-        (_, [_encoding]) if call_leaf(call, code) == Some("decode") => {
+            Some(
+                "flask.request.args.get"
+                | "flask.request.cookies.get"
+                | "flask.request.form.get"
+                | "flask.globals.request.args.get"
+                | "flask.globals.request.cookies.get"
+                | "flask.globals.request.form.get",
+            ),
+            [_key, default @ ..],
+        ) if !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES) => match default {
+            [] => allow_none.then_some(()),
+            [default] => is_native_xpath_string(*default, code, bindings, remaining, allow_none)
+                .then_some(()),
+            _ => None,
+        },
+        (_, [encoding]) if call_leaf(call, code) == Some("decode") => {
             // The stock decoder returns built-in bytes, whose UTF-8 decoder
             // returns an ordinary str. Other methods called decode prove little.
-            if !matches!(
-                extract_const_string_arg(call, 0, code).as_deref(),
-                Some("utf-8" | "utf8")
-            ) || bindings.attributes_may_be_written(&["b64decode", "a2b_base64"])
+            if !matches!(plain_string_body(*encoding, code), Some("utf-8" | "utf8"))
+                || bindings.attributes_may_be_written(&["b64decode", "a2b_base64", "binascii"])
             {
                 return None;
             }
@@ -553,6 +602,63 @@ pub(in crate::cfg) fn xpath_expression_keyword(call: Node, code: &[u8]) -> Optio
         .copied()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum XPathKeywordArgument<'tree> {
+    Value(Node<'tree>),
+    Unresolved,
+    Absent,
+}
+
+/// Resolve an explicit XPath keyword or an unpacked dictionary with literal keys.
+pub(super) fn xpath_keyword_argument<'tree>(
+    call: Node<'tree>,
+    keyword: &str,
+    code: &[u8],
+) -> XPathKeywordArgument<'tree> {
+    if let Some(value) = keyword_arg_value(call, keyword, code) {
+        return XPathKeywordArgument::Value(value);
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return XPathKeywordArgument::Absent;
+    };
+    let mut result = XPathKeywordArgument::Absent;
+    for splat in args
+        .named_children(&mut args.walk())
+        .filter(|arg| arg.fkind() == "dictionary_splat")
+    {
+        let literal_value = (|| {
+            let dictionary = unparen(
+                splat
+                    .named_children(&mut splat.walk())
+                    .find(|child| !child.is_extra())?,
+            );
+            if dictionary.fkind() != "dictionary" {
+                return None;
+            }
+            let mut value = None;
+            for pair in dictionary
+                .named_children(&mut dictionary.walk())
+                .filter(|child| !child.is_extra())
+            {
+                let key = super::python_literal_collections::string_key(
+                    pair.child_by_field_name("key")?,
+                    code,
+                )?;
+                if key == keyword {
+                    value = Some(pair.child_by_field_name("value")?);
+                }
+            }
+            Some(value)
+        })();
+        match literal_value {
+            Some(Some(value)) => return XPathKeywordArgument::Value(value),
+            Some(None) => {}
+            None => result = XPathKeywordArgument::Unresolved,
+        }
+    }
+    result
+}
+
 // Match the call whose operands will be retained when the node is lowered.
 pub(in crate::cfg) fn xpath_source_call<'t>(
     ast: Node<'t>,
@@ -604,6 +710,14 @@ pub(super) fn ldap_value_shape(ast: Node, code: &[u8]) -> Option<PythonValue> {
 }
 
 fn value_shape(mut ast: Node, code: &[u8], bindings: &PythonBindings) -> PythonValue {
+    let coroutine_return = ast.kind() == "return_statement"
+        && std::iter::successors(ast.parent(), |node| node.parent())
+            .find(|node| node.kind() == "function_definition")
+            .is_some_and(|function| {
+                function
+                    .child(0)
+                    .is_some_and(|child| child.kind() == "async")
+            });
     if matches!(ast.kind(), "expression_statement" | "return_statement") {
         let Some(child) = ast.named_child(0) else {
             return PythonValue::Other;
@@ -624,10 +738,14 @@ fn value_shape(mut ast: Node, code: &[u8], bindings: &PythonBindings) -> PythonV
     }
     let ast = unparen(ast);
     match ast.kind() {
-        "identifier" => PythonValue::Name,
+        "identifier" if !coroutine_return => PythonValue::Name,
         "call" => ldap_search(ast, code, bindings)
             .map(|search| PythonValue::LdapSearch(Box::new(search)))
-            .or_else(|| factory_shape(ast, code, bindings))
+            .or_else(|| {
+                (!coroutine_return)
+                    .then(|| factory_shape(ast, code, bindings))
+                    .flatten()
+            })
             .unwrap_or(PythonValue::Other),
         _ => PythonValue::Other,
     }
@@ -637,8 +755,9 @@ fn factory_shape(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<P
     let target = call.child_by_field_name("function")?;
     if let Some(path) = bindings.qualify_imported_alias(target, code) {
         return Some(match path.as_str() {
-            "ldap.initialize" | "ldap3.Connection" | "ldap3.core.connection.Connection" => {
-                PythonValue::LdapConstructor
+            "ldap.initialize" => PythonValue::LdapConstructor,
+            "ldap3.Connection" | "ldap3.core.connection.Connection" => {
+                PythonValue::Ldap3Constructor
             }
             _ => PythonValue::ImportedCall(path.into_boxed_str()),
         });
@@ -658,24 +777,28 @@ fn ldap_search(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<Pyt
         return None;
     }
     let receiver = unparen(target.child_by_field_name("object")?);
-    if receiver.kind() != "call" {
-        return None;
-    }
-    let factory = factory_shape(receiver, code, bindings)?;
+    let factory = factory_shape(receiver, code, bindings);
     let arity = positional_args(receiver).map(|args| args.len());
-    let positional = positional_args(call)?.len();
-    let filter_arg = if has_keyword_arg(call, "search_filter", code) {
-        // CFG appends this keyword to the positional groups.
-        positional
-    } else if positional >= 2 {
-        1
-    } else {
-        return None;
+    let positional = super::python_positional_arity(call);
+    let keyword = ldap_filter_keyword(call, code).map(|(name, _)| name);
+    let filter_arg = |name, index| {
+        if keyword == Some(name) {
+            Some(positional.unwrap_or(0))
+        } else {
+            let positional = positional?;
+            (index < positional).then_some(index)
+        }
     };
     Some(PythonLdapSearch {
         factory,
         arity,
-        filter_arg,
+        ldap3_filter_arg: filter_arg("search_filter", 1),
+        python_ldap_filter_arg: filter_arg("filterstr", 2),
+        arguments_unknown: positional.is_none()
+            || call.child_by_field_name("arguments").is_some_and(|args| {
+                args.named_children(&mut args.walk())
+                    .any(|arg| arg.kind() == "dictionary_splat")
+            }),
     })
 }
 
@@ -694,6 +817,23 @@ fn positional_args(call: Node) -> Option<Vec<Node>> {
         }
     }
     Some(out)
+}
+
+/// Give an explicit filter keyword its own argument slot.
+pub(super) fn ldap_filter_keyword<'t>(
+    call: Node<'t>,
+    code: &[u8],
+) -> Option<(&'static str, Node<'t>)> {
+    if !call
+        .child_by_field_name("function")
+        .and_then(|target| target.child_by_field_name("attribute"))
+        .is_some_and(|name| name.utf8_text(code) == Ok("search"))
+    {
+        return None;
+    }
+    ["search_filter", "filterstr"]
+        .into_iter()
+        .find_map(|name| Some((name, keyword_arg_value(call, name, code)?)))
 }
 
 /// Value node of the keyword argument `name`.

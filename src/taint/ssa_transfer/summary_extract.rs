@@ -1469,9 +1469,12 @@ pub fn extract_ssa_func_summary_full(
     // `Statement s = conn.createStatement(); s.execute(q);` to type `s`
     // as `DatabaseConnection`.
     let has_ldap_constructor = lang == Lang::Python
-        && cfg
-            .node_weights()
-            .any(|node| node.python_value == Some(PythonValue::LdapConstructor));
+        && cfg.node_weights().any(|node| {
+            node.python_value
+                .as_ref()
+                .and_then(PythonValue::ldap_constructor_type)
+                .is_some()
+        });
     let local_type_facts: Option<TypeFactResult> = (param_types.is_some() || has_ldap_constructor)
         .then(|| {
             let empty_consts = crate::ssa::const_prop::ConstValues::default();
@@ -2922,11 +2925,13 @@ pub fn extract_ssa_func_summary_full(
     // Infer return type: scan return-reaching blocks for constructor calls.
     let return_type = local_type_facts_ref
         .filter(|_| has_ldap_constructor)
-        .filter(|facts| {
-            python_returns_ldap_client(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
+        .and_then(|facts| {
+            python_ldap_return_type(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
         })
-        .map(|_| TypeKind::LdapClient)
-        .or_else(|| infer_summary_return_type(ssa, lang));
+        .or_else(|| {
+            infer_summary_return_type(ssa, lang)
+                .filter(|kind| lang != Lang::Python || !kind.is_ldap_connection())
+        });
 
     // Detect source_to_callback: internal source taint flowing to calls of
     // parameter functions (e.g., `fn apply(f) { let x = source(); f(x); }`).
@@ -3540,13 +3545,13 @@ fn detect_source_to_callback_from_states(
 
 /// A Python factory provides an LDAP receiver only when every normal exit
 /// returns a trusted construction or a binding with that SSA type.
-fn python_returns_ldap_client(
+fn python_ldap_return_type(
     ssa: &SsaBody,
     cfg: &Cfg,
     facts: &TypeFactResult,
     unreachable: &HashSet<crate::ssa::ir::BlockId>,
-) -> bool {
-    let mut has_return = false;
+) -> Option<TypeKind> {
+    let mut proven_type = None;
     for block in &ssa.blocks {
         let Terminator::Return(value) = block.terminator else {
             continue;
@@ -3562,15 +3567,22 @@ fn python_returns_ldap_client(
                 .then_some(info.python_value.as_ref())
                 .flatten()
         });
-        match shape {
-            Some(PythonValue::LdapConstructor) => {}
-            Some(PythonValue::Name)
-                if value.is_some_and(|v| facts.is_type(v, &TypeKind::LdapClient)) => {}
-            _ => return false,
+        let returned_type = match shape? {
+            PythonValue::Name => facts
+                .get_type(value?)
+                .filter(|kind| kind.is_ldap_connection())
+                .cloned(),
+            constructor => constructor.ldap_constructor_type(),
+        }?;
+        if proven_type
+            .as_ref()
+            .is_some_and(|kind| *kind != returned_type)
+        {
+            return None;
         }
-        has_return = true;
+        proven_type = Some(returned_type);
     }
-    has_return
+    proven_type
 }
 
 /// Infer the return type of a function from its SSA body by checking whether
