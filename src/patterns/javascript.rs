@@ -1,6 +1,19 @@
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 
+pub(crate) const NEXTJS_PRODUCTION_SOURCE_MAPS: Pattern = Pattern {
+    id: "js.config.nextjs_production_source_maps",
+    description: "Next.js production browser source maps can expose original client source",
+    query: r#"((pair
+                  key: [(property_identifier) @name (string (string_fragment) @name)]
+                  value: (true)) @vuln
+                (#eq? @name "productionBrowserSourceMaps"))"#,
+    severity: Severity::Low,
+    tier: PatternTier::B,
+    category: PatternCategory::InsecureConfig,
+    confidence: Confidence::High,
+};
+
 /// JavaScript AST patterns.
 ///
 /// Taint rules cover `eval` (code injection), `innerHTML` (XSS),
@@ -9,6 +22,7 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// **setTimeout with string**, **deserialization**, **prototype pollution**,
 /// **XSS sinks** not covered by taint, and **weak crypto**.
 pub const PATTERNS: &[Pattern] = &[
+    NEXTJS_PRODUCTION_SOURCE_MAPS,
     // ── Tier A: Code execution ─────────────────────────────────────────
     Pattern {
         id: "js.code_exec.eval",

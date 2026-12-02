@@ -283,22 +283,7 @@ fn js_json_call_as_send(func: Node, text: String, code: &[u8]) -> String {
 /// set in a different function (middleware) is not seen, so the JSON
 /// response there stays exempt.
 pub(crate) fn scope_sets_html_content_type(node: Node, code: &[u8]) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        cur = parent;
-        if matches!(
-            cur.fkind(),
-            "function_declaration"
-                | "function_expression"
-                | "function"
-                | "arrow_function"
-                | "method_definition"
-                | "generator_function_declaration"
-                | "generator_function"
-        ) {
-            break;
-        }
-    }
+    let cur = js_response_scope(node);
     let Some(src) = code.get(cur.start_byte()..cur.end_byte()) else {
         return false;
     };
@@ -320,6 +305,26 @@ pub(crate) fn scope_sets_html_content_type(node: Node, code: &[u8]) -> bool {
         }
     }
     false
+}
+
+pub(super) fn js_response_scope(node: Node) -> Node {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        cur = parent;
+        if matches!(
+            cur.fkind(),
+            "function_declaration"
+                | "function_expression"
+                | "function"
+                | "arrow_function"
+                | "method_definition"
+                | "generator_function_declaration"
+                | "generator_function"
+        ) {
+            break;
+        }
+    }
+    cur
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -370,6 +375,7 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
 
     let fluent = crate::labels::javascript::FLUENT_RESPONSE_METHODS;
     let mut link = object;
+    let mut fastify_serializer = false;
     // Bounded walk down the chain's receivers.
     for _ in 0..16 {
         let link_func = unwrap_parens(link.child_by_field_name("function")?);
@@ -379,7 +385,9 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
         let link_method = link_func
             .child_by_field_name("property")
             .and_then(|p| text_of(p, code))?;
-        if !fluent.contains(&link_method.as_str()) {
+        if link_method == "serializer" && method == "send" {
+            fastify_serializer = true;
+        } else if !fluent.contains(&link_method.as_str()) {
             return None;
         }
         let receiver = unwrap_parens(link_func.child_by_field_name("object")?);
@@ -390,6 +398,9 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
                     .chars()
                     .filter(|c| !c.is_whitespace())
                     .collect();
+                if fastify_serializer && root != "reply" {
+                    return None;
+                }
                 return Some(format!("{root}.{method}"));
             }
             _ => return None,

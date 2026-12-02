@@ -428,6 +428,15 @@ impl Builder<'_> {
         let mut label_strip = Cap::empty();
         let mut label_sink = false;
         let mut labelled = false;
+        if matches!(self.lang, "javascript" | "typescript" | "tsx")
+            && super::js_html_sanitizers::is_default_policy_call((
+                call.start_byte(),
+                call.end_byte(),
+            ))
+        {
+            label_strip |= Cap::HTML_ESCAPE;
+            labelled = true;
+        }
         if !callee.is_empty() {
             // A Java stream accessor on a child process or a local resource
             // carries no Source label (see `java_stream_source_is_local`).

@@ -34,6 +34,17 @@ pub(in crate::cfg) fn try_lower_html_return(
             analysis_rules,
         );
     }
+    if matches!(lang, "typescript" | "tsx") {
+        return language::nest::lower_html_return(
+            ast,
+            preds,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+        );
+    }
     try_lower_spring_html_return(ast, preds, g, lang, code, enclosing_func, call_ordinal)
 }
 

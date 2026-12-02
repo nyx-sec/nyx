@@ -55,6 +55,102 @@ fn koa_app() {
 }
 
 #[test]
+fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"dependencies":{"koa":"2.16.4","isomorphic-dompurify":"2.36.0"}}"#,
+    )
+    .unwrap();
+    let require = "const purifier = require('isomorphic-dompurify');";
+    let handler = r#"function handle(ctx) {
+    const html = purifier.sanitize(ctx.query.name);
+    ctx.body = "<div>" + html + "</div>";
+}"#;
+    let sources = [
+        ("commonjs.js", format!("{require}\n{handler}")),
+        (
+            "inline.js",
+            format!(
+                "{require}\nfunction handle(ctx) {{ ctx.body = purifier.sanitize(ctx.query.name); }}"
+            ),
+        ),
+        (
+            "partial.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("ctx.query.name);", "ctx.query.name) + ctx.query.other;")
+            ),
+        ),
+        (
+            "default_import.ts",
+            format!("import purifier from 'isomorphic-dompurify';\n{handler}"),
+        ),
+        (
+            "namespace_import.ts",
+            format!("import * as purifier from 'isomorphic-dompurify';\n{handler}"),
+        ),
+        (
+            "unrelated.js",
+            format!("const purifier = require('other-package');\n{handler}"),
+        ),
+        (
+            "shadowed.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("handle(ctx)", "handle(ctx, purifier)")
+            ),
+        ),
+        (
+            "reassigned.js",
+            format!("{require}\npurifier.sanitize = value => value;\n{handler}"),
+        ),
+        (
+            "options.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("ctx.query.name)", "ctx.query.name, options)")
+            ),
+        ),
+        (
+            "shared_configuration.js",
+            format!("{require}\nrequire('isomorphic-dompurify').setConfig(options);\n{handler}"),
+        ),
+    ];
+    for (file, src) in sources {
+        std::fs::write(root.path().join(file), src).unwrap();
+    }
+    let findings = scan_fixture_dir(root.path(), AnalysisMode::Full);
+    let flagged: HashSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence.as_ref().is_some_and(|evidence| {
+                evidence.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0
+            })
+        })
+        .map(|diag| {
+            std::path::Path::new(&diag.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        HashSet::from([
+            "unrelated.js",
+            "partial.js",
+            "shadowed.js",
+            "reassigned.js",
+            "options.js",
+            "shared_configuration.js",
+        ]),
+        "{findings:#?}",
+    );
+}
+
+#[test]
 fn fastify_app() {
     let dir = fixture_path("fastify_app");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);

@@ -101,6 +101,11 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: true,
     },
+    LabelRule {
+        matchers: &["=HonoContext.req.query", "=HonoContext.req.json"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
     // ───────── Sanitizers ──────────
     LabelRule {
         matchers: &["JSON.parse"],
@@ -692,6 +697,20 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
 ];
 
 pub static GATED_SINKS: &[SinkGate] = &[
+    SinkGate {
+        callee_matcher: "=HonoContext.html",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::HTML_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
     SinkGate {
         callee_matcher: "setAttribute",
         arg_index: 0,

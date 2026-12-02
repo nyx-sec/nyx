@@ -399,7 +399,7 @@ pub(in crate::cfg) fn is_koa_json_body_assignment(
     let Some(rhs) = assign.child_by_field_name("right") else {
         return false;
     };
-    if !matches!(rhs.fkind(), "object" | "array") {
+    if !is_json_container_literal(rhs) {
         return false;
     }
     // With an HTML content type set in the same function, the body is
@@ -408,6 +408,46 @@ pub(in crate::cfg) fn is_koa_json_body_assignment(
     member_expr_text(lhs, code).is_some_and(|t| {
         t.eq_ignore_ascii_case("ctx.body") || t.eq_ignore_ascii_case("ctx.response.body")
     }) && !scope_sets_html_content_type(assign, code)
+}
+
+fn is_json_container_literal(node: Node) -> bool {
+    matches!(unwrap_parens(node).fkind(), "object" | "array")
+}
+
+/// Fastify serializes literal objects and arrays as JSON by default.
+/// Retain the HTML label if the handler changes the response representation.
+pub(in crate::cfg) fn fastify_send_uses_default_json(call: Node, code: &[u8]) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let payload = args
+        .named_children(&mut cursor)
+        .find(|arg| arg.fkind() != "comment");
+    if !payload.is_some_and(is_json_container_literal) || scope_sets_html_content_type(call, code) {
+        return false;
+    }
+
+    let mut nodes = vec![helpers::js_response_scope(call)];
+    while let Some(node) = nodes.pop() {
+        if let Some(callee) = node.child_by_field_name("function")
+            && let Some(name) = call_fn_callee_text(callee, "javascript", code)
+            && matches!(
+                name.as_str(),
+                "reply.type"
+                    | "reply.header"
+                    | "reply.headers"
+                    | "reply.serializer"
+                    | "reply.raw.setHeader"
+                    | "reply.raw.writeHead"
+            )
+        {
+            return false;
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+    }
+    true
 }
 
 /// `location` properties that name the page's own origin.

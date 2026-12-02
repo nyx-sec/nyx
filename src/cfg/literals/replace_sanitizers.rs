@@ -206,3 +206,130 @@ pub(in crate::cfg) fn detect_go_replace_call_sanitizer(call_ast: Node, code: &[u
     let caps = caps_stripped_by_literal_replace(&old_lit, &new_lit);
     if caps.is_empty() { None } else { Some(caps) }
 }
+
+/// Recognize complete HTML entity encoding on a known string. Replacing a
+/// subset of the metacharacters, or replacing only the first occurrence,
+/// does not clear the HTML capability.
+pub(in crate::cfg) fn js_html_entity_encoding(mut call: Node, code: &[u8]) -> bool {
+    fn replacement_bit(search: &str, replacement: &str) -> Option<u8> {
+        match (search, replacement) {
+            ("&", "&amp;") => Some(1),
+            ("<", "&lt;") => Some(2),
+            (">", "&gt;") => Some(4),
+            ("\"", "&quot;") => Some(8),
+            ("'", "&#x27;" | "&#39;") => Some(16),
+            _ => None,
+        }
+    }
+
+    fn encoding_step<'t>(call: Node<'t>, code: &[u8]) -> Option<(u8, Node<'t>)> {
+        let function = call.child_by_field_name("function")?;
+        if function.fkind() != "member_expression" {
+            return None;
+        }
+        let method = function
+            .child_by_field_name("property")?
+            .utf8_text(code)
+            .ok()?;
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let mut nodes = args
+            .named_children(&mut cursor)
+            .filter(|node| !node.is_extra());
+        let search = nodes.next()?;
+        let replacement = nodes.next()?;
+        if nodes.next().is_some() || replacement.fkind() != "string" {
+            return None;
+        }
+        let search = match (method, search.fkind()) {
+            ("replace" | "replaceAll", "regex") => search
+                .utf8_text(code)
+                .ok()?
+                .strip_prefix('/')?
+                .strip_suffix("/g")?
+                .to_owned(),
+            ("replaceAll", "string") => extract_const_string_arg(call, 0, code)?,
+            _ => return None,
+        };
+        let replacement = extract_const_string_arg(call, 1, code)?;
+        Some((
+            replacement_bit(&search, &replacement)?,
+            function.child_by_field_name("object")?,
+        ))
+    }
+
+    let mut escaped = 0;
+    while call.fkind() == "call_expression" {
+        let Some((bit, receiver)) = encoding_step(call, code) else {
+            return false;
+        };
+        // Each canonical replacement must occur once. The innermost one
+        // encodes original ampersands before writing further entities.
+        if escaped & bit != 0 || (bit == 1 && escaped != 30) {
+            return false;
+        }
+        escaped |= bit;
+        call = receiver;
+    }
+    escaped == 31 && js_known_string_receiver(call, code)
+}
+
+fn js_known_string_receiver(receiver: Node, code: &[u8]) -> bool {
+    if js_string_expression(receiver) {
+        return true;
+    }
+    if receiver.fkind() != "identifier" {
+        return false;
+    }
+    let Ok(name) = receiver.utf8_text(code) else {
+        return false;
+    };
+    let containing_statement =
+        std::iter::successors(receiver.parent(), |node| node.parent()).find(|node| {
+            node.parent()
+                .is_some_and(|parent| parent.fkind() == "statement_block")
+        });
+    let Some(statement) = containing_statement else {
+        return false;
+    };
+    for earlier in std::iter::successors(statement.prev_named_sibling(), |node| {
+        node.prev_named_sibling()
+    }) {
+        if earlier.fkind() != "lexical_declaration" {
+            continue;
+        }
+        for declaration in earlier.named_children(&mut earlier.walk()) {
+            let binding = declaration.child_by_field_name("name");
+            if binding.and_then(|binding| binding.utf8_text(code).ok()) != Some(name) {
+                continue;
+            }
+            if !earlier
+                .child_by_field_name("kind")
+                .is_some_and(|kind| kind.fkind() == "const")
+            {
+                return false;
+            }
+            return declaration
+                .child_by_field_name("value")
+                .is_some_and(js_string_expression);
+        }
+    }
+    false
+}
+
+fn js_string_expression(node: Node) -> bool {
+    let node = crate::cfg::conditions::unwrap_parens(node);
+    matches!(node.fkind(), "string" | "template_string")
+        || (node.fkind() == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.fkind() == "+")
+            && ["left", "right"].into_iter().any(|side| {
+                node.child_by_field_name(side).is_some_and(|value| {
+                    matches!(
+                        crate::cfg::conditions::unwrap_parens(value).fkind(),
+                        "string" | "template_string"
+                    )
+                })
+            }))
+}
