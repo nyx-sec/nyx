@@ -3,7 +3,10 @@
 use super::conditions::unwrap_parens;
 use super::fast_kind::FastKind;
 use super::helpers::collect_idents;
-use super::{java_local_initialization, java_receiver_declared_type, java_type_refers_to};
+use super::language::java_types::{
+    java_receiver_declared_type_node, java_same_file_member_type_may_shadow,
+};
+use super::{java_local_initialization, java_type_refers_to};
 use tree_sitter::Node;
 
 /// Track explicit Secure writes on a fresh local cookie in its declaring block.
@@ -15,7 +18,7 @@ pub(crate) fn explicit_secure_state(call: Node, code: &[u8]) -> Option<bool> {
     let emission = call
         .parent()
         .filter(|s| s.fkind() == "expression_statement")?;
-    let response_type = java_receiver_declared_type(call, code)?;
+    let response_type = java_receiver_declared_type_node(call, code)?;
     let cookie_type = [
         (
             "javax.servlet.http.HttpServletResponse",
@@ -30,8 +33,8 @@ pub(crate) fn explicit_secure_state(call: Node, code: &[u8]) -> Option<bool> {
     ]
     .into_iter()
     .find_map(|(response, wrapper, cookie)| {
-        (java_type_refers_to(call, &response_type, response, code)
-            || java_type_refers_to(call, &response_type, wrapper, code))
+        (is_servlet_type(response_type, response, code)
+            || is_servlet_type(response_type, wrapper, code))
         .then_some(cookie)
     })?;
 
@@ -95,7 +98,7 @@ pub(crate) fn explicit_secure_state(call: Node, code: &[u8]) -> Option<bool> {
                 match plain_string(*attribute, code) {
                     Some(attr) if !attr.eq_ignore_ascii_case("secure") => {}
                     Some(_) if value.fkind() == "null_literal" => secure = Some(false),
-                    Some(_) if plain_string(*value, code) == Some("") => secure = Some(true),
+                    // Servlet 6.0 and 6.1 differ on how Secure strings are read.
                     _ => secure = None,
                 }
             }
@@ -112,15 +115,19 @@ pub(crate) fn explicit_secure_state(call: Node, code: &[u8]) -> Option<bool> {
 
 fn is_fresh_cookie(initializer: Node, declaration: Node, cookie_type: &str, code: &[u8]) -> bool {
     let initializer = unwrap_parens(initializer);
+    let mut init_cursor = initializer.walk();
     if initializer.fkind() != "object_creation_expression"
+        // A qualified creation such as `owner.new Cookie(...)` selects a member type.
+        || !initializer
+            .children(&mut init_cursor)
+            .find(|child| !child.is_extra())
+            .is_some_and(|child| child.fkind() == "new")
         || !initializer
             .child_by_field_name("type")
-            .and_then(|ty| ty.utf8_text(code).ok())
-            .is_some_and(|ty| java_type_refers_to(initializer, ty, cookie_type, code))
+            .is_some_and(|ty| is_servlet_type(ty, cookie_type, code))
     {
         return false;
     }
-    let mut init_cursor = initializer.walk();
     let mut decl_cursor = declaration.walk();
     // An anonymous subclass can override the cookie methods. A second
     // declarator could alias the cookie before the statement walk starts.
@@ -132,6 +139,14 @@ fn is_fresh_cookie(initializer: Node, declaration: Node, cookie_type: &str, code
             .filter(|child| child.fkind() == "variable_declarator")
             .count()
             == 1
+}
+
+fn is_servlet_type(ty: Node, qualified: &str, code: &[u8]) -> bool {
+    ty.utf8_text(code).ok().is_some_and(|spelling| {
+        java_type_refers_to(ty, spelling, qualified, code)
+            && (spelling.contains('.')
+                || !java_same_file_member_type_may_shadow(ty, spelling, code))
+    })
 }
 
 fn arguments(call: Node<'_>) -> Option<Vec<Node<'_>>> {
