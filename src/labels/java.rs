@@ -539,26 +539,8 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── XPath injection sinks ───
-    //
-    // `javax.xml.xpath.XPath.evaluate(expr, source, ...)` and the matching
-    // `XPathExpression.evaluate(source)` accept an attacker-influenceable
-    // expression string.  Without parameterisation via
-    // `XPathVariableResolver` the expression can be rewritten to bypass
-    // authentication or exfiltrate document subtrees.  `XPath.compile(expr)`
-    // is the equivalent pre-compile entry point.  Direct flat matchers cover
-    // the documentation-style class-qualified call forms.
-    LabelRule {
-        matchers: &[
-            "XPath.evaluate",
-            "XPath.compile",
-            "XPathExpression.evaluate",
-            "xpath.evaluate",
-            "xpath.compile",
-        ],
-        label: DataLabel::Sink(Cap::XPATH_INJECTION),
-        case_sensitive: false,
-    },
+    // JAXP sinks are classified in CFG lowering, where the receiver can
+    // distinguish an XPath expression argument from XPathExpression context.
     // ─── XPath escape sanitizers ───
     //
     // OWASP ESAPI's `Encoder.encodeForXPath(s)` escapes the XPath
@@ -1240,29 +1222,8 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── XPath injection sinks ───
-    //
-    // `javax.xml.xpath.XPath.evaluate(expr, source, ...)` and the matching
-    // `XPathExpression.evaluate(source)` accept an attacker-influenceable
-    // expression string.  Without parameterisation via
-    // `XPathVariableResolver` the expression can be rewritten to bypass
-    // authentication or exfiltrate document subtrees.  `XPath.compile(expr)`
-    // is the equivalent pre-compile entry point.  Direct flat matchers cover
-    // the documentation-style class-qualified call forms.
-    LabelRule {
-        matchers: &[
-            "XPath.evaluate",
-            "XPath.compile",
-            "XPathExpression.evaluate",
-            "xpath.evaluate",
-            "xpath.compile",
-            // Receiver typed by `XPathFactory.newXPath()` (any local name).
-            "XPathClient.evaluate",
-            "XPathClient.compile",
-        ],
-        label: DataLabel::Sink(Cap::XPATH_INJECTION),
-        case_sensitive: false,
-    },
+    // JAXP sinks are classified in CFG lowering, where the receiver can
+    // distinguish an XPath expression argument from XPathExpression context.
     // ─── XPath escape sanitizers ───
     //
     // OWASP ESAPI's `Encoder.encodeForXPath(s)` escapes the XPath

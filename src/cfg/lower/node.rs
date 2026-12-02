@@ -100,6 +100,22 @@ pub(in crate::cfg) fn push_node<'a>(
     if java_batch_sink && !labels.contains(&DataLabel::Sink(Cap::SQL_QUERY)) {
         labels.push(DataLabel::Sink(Cap::SQL_QUERY));
     }
+    let java_xpath_call = if lang == "java" {
+        scope
+            .and_then(|root| java_xpath::primary_call(root, code))
+            .filter(|call| java_xpath::expression_sink(*call, code))
+    } else {
+        None
+    };
+    if let Some(call) = java_xpath_call
+        && let Some((callee, span)) = call_node_ident_with_span(call, lang, code)
+    {
+        text = callee;
+        inner_text_span = Some(span);
+        if !labels.contains(&DataLabel::Sink(Cap::XPATH_INJECTION)) {
+            labels.push(DataLabel::Sink(Cap::XPATH_INJECTION));
+        }
+    }
 
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
     // from the document exactly like the turbofish form, but the dyn target
@@ -732,7 +748,7 @@ pub(in crate::cfg) fn push_node<'a>(
     }
 
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
-    let mut call_ast = scope.and_then(|s| find_call_node(s, lang));
+    let mut call_ast = java_xpath_call.or_else(|| scope.and_then(|s| find_call_node(s, lang)));
     if lang == "python"
         && let Some((start, end)) = inner_callee_span
         && let Some(inner) = ast.descendant_for_byte_range(start, end)
@@ -888,8 +904,8 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args =
-        java_response_format_payload.or_else(|| java_batch_sink.then(|| vec![0]));
+    let mut sink_payload_args = java_response_format_payload
+        .or_else(|| (java_batch_sink || java_xpath_call.is_some()).then(|| vec![0]));
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_uses = None;
@@ -1993,7 +2009,7 @@ pub(in crate::cfg) fn push_node<'a>(
     };
     // The nested-call builder classifies by callee text. Carry receiver-aware
     // sinks onto their anchor so it handles inline sources and sanitizers per argument.
-    if (java_response_format_sink || java_batch_sink)
+    if (java_response_format_sink || java_batch_sink || java_xpath_call.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
@@ -2519,12 +2535,13 @@ pub(in crate::cfg) fn push_node<'a>(
     #[cfg(feature = "dynamic")]
     // Java receivers typed only by a declaration (injected fields, formals,
     // locals bound to an untyped call).  Skipped when the node already has a
-    // sink: type-qualified resolution only runs on calls with none.  The one
-    // Java exception is a node whose sinks are all response-write sinks
-    // (`println` / `write`): the declared type lets the taint engine drop the
-    // cap when the receiver is plainly not an HTTP response (a `PrintStream`).
+    // sink: type-qualified resolution only runs on calls with none. Retain
+    // receiver types for XPath resolver facts and Java response-write checks.
     let receiver_decl_type = match lang {
-        "java" if labels.iter().all(html_escape_only_sink_or_non_sink) => {
+        "java"
+            if java_xpath_call.is_some()
+                || labels.iter().all(html_escape_only_sink_or_non_sink) =>
+        {
             call_ast.and_then(|cn| java_call_receiver_decl_type(cn, code))
         }
         "python" if call_ast.is_some_and(|cn| python_pathlib::is_path_sink_call(cn, code)) => {
@@ -2539,19 +2556,22 @@ pub(in crate::cfg) fn push_node<'a>(
     #[cfg(not(feature = "dynamic"))]
     // Java receivers typed only by a declaration (injected fields, formals,
     // locals bound to an untyped call).  Skipped when the node already has a
-    // sink: type-qualified resolution only runs on calls with none.  The one
-    // Java exception is a node whose sinks are all response-write sinks
-    // (`println` / `write`): the declared type lets the taint engine drop the
-    // cap when the receiver is plainly not an HTTP response (a `PrintStream`).
+    // sink: type-qualified resolution only runs on calls with none. Retain
+    // receiver types for XPath resolver facts and Java response-write checks.
     let mut receiver_decl_class = None;
 
     #[cfg(not(feature = "dynamic"))]
     let receiver_decl_type = match lang {
-        "java" if labels.iter().all(html_escape_only_sink_or_non_sink) => call_ast.and_then(|cn| {
-            let ty = java_receiver_declared_type(cn, code)?;
-            receiver_decl_class = java_dispatch_class_name(&ty);
-            java_receiver_kind_from_declared(cn, &ty, code)
-        }),
+        "java"
+            if java_xpath_call.is_some()
+                || labels.iter().all(html_escape_only_sink_or_non_sink) =>
+        {
+            call_ast.and_then(|cn| {
+                let ty = java_receiver_declared_type(cn, code)?;
+                receiver_decl_class = java_dispatch_class_name(&ty);
+                java_receiver_kind_from_declared(cn, &ty, code)
+            })
+        }
         "python" if call_ast.is_some_and(|cn| python_pathlib::is_path_sink_call(cn, code)) => {
             call_ast.and_then(|cn| python_pathlib::call_receiver_type(cn, code))
         }

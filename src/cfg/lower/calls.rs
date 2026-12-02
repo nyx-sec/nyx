@@ -121,22 +121,25 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let mut bindings: Vec<(usize, String)> = Vec::new();
     let mut uses_only: Vec<String> = Vec::new();
 
-    if lang == "python" {
-        for call in python_pathlib::nested_path_sinks(ast, code) {
-            let node = push_node(
-                g,
-                StmtKind::Call,
-                call,
-                lang,
-                code,
-                enclosing_func,
-                0,
-                analysis_rules,
-            );
-            connect_all(g, &effective_preds, node, EdgeKind::Seq);
-            effective_preds.clear();
-            effective_preds.push(node);
-        }
+    let nested_sinks = match lang {
+        "python" => python_pathlib::nested_path_sinks(ast, code),
+        "java" => java_xpath::nested_sinks(ast, code),
+        _ => Vec::new(),
+    };
+    for call in nested_sinks {
+        let node = push_node(
+            g,
+            StmtKind::Call,
+            call,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        connect_all(g, &effective_preds, node, EdgeKind::Seq);
+        effective_preds.clear();
+        effective_preds.push(node);
     }
 
     let extra = analysis_rules.and_then(|r| {
