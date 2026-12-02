@@ -1,6 +1,6 @@
 //! Proofs for request-independent Java SQL text and helper returns.
 
-use crate::cfg::NodeInfo;
+use crate::cfg::{NodeInfo, java_declared_type_refers_to};
 use crate::labels::{Cap, DataLabel};
 use crate::summary::GlobalSummaries;
 use crate::symbol::Lang;
@@ -22,6 +22,7 @@ enum Value<'a> {
 #[derive(Clone)]
 struct Binding<'a> {
     declared_type: &'a str,
+    explicit_java_string: bool,
     value: Option<Value<'a>>,
 }
 
@@ -72,7 +73,7 @@ fn constant_query(
         return false;
     };
     if call.kind() == "expression_statement" {
-        let Some(expression) = call.named_child(0) else {
+        let Some(expression) = first_non_extra_child(call) else {
             return false;
         };
         call = expression;
@@ -95,7 +96,7 @@ fn constant_query(
         {
             return None;
         }
-        let sql = call.child_by_field_name("arguments")?.named_child(0)?;
+        let sql = first_non_extra_child(call.child_by_field_name("arguments")?)?;
         let locals = proof.locals_at(stmt, 0)?;
         proof.expression(sql, &locals, 0)
     })();
@@ -105,6 +106,16 @@ fn constant_query(
 /// Return the qualified class name only for methods whose explicit returns
 /// all produce fixed text. A superclass or interface can add overloads.
 pub(crate) fn constant_return_owner(method: Node, code: &[u8]) -> Option<String> {
+    let class_body = method.parent()?;
+    let owner = class_body.parent()?;
+    if class_body.kind() != "class_body" || !plain_class(owner) {
+        return None;
+    }
+    constant_text_returns(method, code)?;
+    qualified_class(owner, code)
+}
+
+fn constant_text_returns(method: Node, code: &[u8]) -> Option<()> {
     if method.kind() != "method_declaration" || method.has_error() {
         return None;
     }
@@ -117,11 +128,6 @@ pub(crate) fn constant_return_owner(method: Node, code: &[u8]) -> Option<String>
         proof.text(method.child_by_field_name("type")?)?,
         "String" | "java.lang.String"
     ) {
-        return None;
-    }
-    let class_body = method.parent()?;
-    let owner = class_body.parent()?;
-    if class_body.kind() != "class_body" || !plain_class(owner) {
         return None;
     }
     if method
@@ -139,7 +145,7 @@ pub(crate) fn constant_return_owner(method: Node, code: &[u8]) -> Option<String>
             "return_statement" => {
                 saw_return = true;
                 let locals = proof.locals_at(node, 0)?;
-                if proof.expression(node.named_child(0)?, &locals, 0)? != Value::Text {
+                if proof.expression(first_non_extra_child(node)?, &locals, 0)? != Value::Text {
                     return None;
                 }
             }
@@ -147,7 +153,13 @@ pub(crate) fn constant_return_owner(method: Node, code: &[u8]) -> Option<String>
             _ => pending.extend(node.named_children(&mut node.walk())),
         }
     }
-    saw_return.then(|| qualified_class(owner, code)).flatten()
+    saw_return.then_some(())
+}
+
+fn first_non_extra_child(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !child.is_extra())
 }
 
 fn plain_class(class: Node) -> bool {
@@ -243,12 +255,15 @@ impl<'a> Proof<'a> {
         }
         match stmt.kind() {
             "local_variable_declaration" => {
-                let ty = self.text(stmt.child_by_field_name("type")?)?;
+                let type_node = stmt.child_by_field_name("type")?;
+                let written_type = self.text(type_node)?;
+                let explicit_java_string = self.globals.is_some()
+                    && java_declared_type_refers_to(type_node, "java.lang.String", self.code);
                 for declaration in stmt.children_by_field_name("declarator", &mut stmt.walk()) {
                     let name = self.text(declaration.child_by_field_name("name")?)?;
                     let rhs = declaration.child_by_field_name("value");
                     let value = self.read_rhs(rhs, locals, depth)?;
-                    let ty = if ty == "var" {
+                    let ty = if written_type == "var" {
                         match &value {
                             Some(Value::Text) => "String",
                             Some(Value::Int(_)) => "int",
@@ -257,23 +272,24 @@ impl<'a> Proof<'a> {
                             None => "",
                         }
                     } else {
-                        ty
+                        written_type
                     };
                     locals.insert(
                         name,
                         Binding {
                             declared_type: ty,
+                            explicit_java_string: explicit_java_string
+                                && declaration.child_by_field_name("dimensions").is_none(),
                             value: matching_type(ty, value),
                         },
                     );
                 }
             }
             "expression_statement"
-                if stmt
-                    .named_child(0)
+                if first_non_extra_child(stmt)
                     .is_some_and(|n| n.kind() == "assignment_expression") =>
             {
-                let assignment = stmt.named_child(0)?;
+                let assignment = first_non_extra_child(stmt)?;
                 let lhs = assignment.child_by_field_name("left")?;
                 let rhs = assignment.child_by_field_name("right")?;
                 if lhs.kind() != "identifier" {
@@ -380,7 +396,9 @@ impl<'a> Proof<'a> {
             "true" => Some(Value::Bool(true)),
             "false" => Some(Value::Bool(false)),
             "identifier" => locals.get(self.text(expr)?)?.value.clone(),
-            "parenthesized_expression" => self.eval(expr.named_child(0)?, locals, depth + 1),
+            "parenthesized_expression" => {
+                self.eval(first_non_extra_child(expr)?, locals, depth + 1)
+            }
             "ternary_expression" => {
                 let (selected, other) = match child("condition") {
                     Some(Value::Bool(true)) => ("consequence", "alternative"),
@@ -424,7 +442,10 @@ impl<'a> Proof<'a> {
                 Some(Value::Instance { written, owner })
             }
             "method_invocation" => {
-                let receiver = expr.child_by_field_name("object")?;
+                let Some(receiver) = expr.child_by_field_name("object") else {
+                    self.known_private_static_helper(expr, locals)?;
+                    return Some(Value::Text);
+                };
                 let Value::Instance { owner, .. } = self.eval(receiver, locals, depth + 1)? else {
                     return None;
                 };
@@ -433,6 +454,76 @@ impl<'a> Proof<'a> {
             }
             _ => None,
         }
+    }
+
+    fn known_private_static_helper(&self, call: Node, locals: &Locals<'a>) -> Option<()> {
+        self.globals?;
+        if call.has_error() || call.child_by_field_name("type_arguments").is_some() {
+            return None;
+        }
+        let name = self.text(call.child_by_field_name("name")?)?;
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let mut arguments = arguments
+            .named_children(&mut cursor)
+            .filter(|n| !n.is_extra());
+        let arg = arguments.next().filter(|n| n.kind() == "identifier")?;
+        if arguments.next().is_some() || !locals.get(self.text(arg)?)?.explicit_java_string {
+            return None;
+        }
+
+        let caller = std::iter::successors(call.parent(), |node| node.parent())
+            .find(|node| node.kind() == "method_declaration")?;
+        let body = caller.parent().filter(|node| node.kind() == "class_body")?;
+        let owner = body
+            .parent()
+            .filter(|node| node.kind() == "class_declaration")?;
+        qualified_class(owner, self.code)?;
+        if caller.child_by_field_name("type_parameters").is_some()
+            || owner.child_by_field_name("type_parameters").is_some()
+        {
+            return None;
+        }
+
+        let mut cursor = body.walk();
+        let mut methods = body.named_children(&mut cursor).filter(|method| {
+            method.kind() == "method_declaration"
+                && method
+                    .child_by_field_name("name")
+                    .and_then(|n| self.text(n))
+                    == Some(name)
+        });
+        let method = methods.next()?;
+        if methods.next().is_some() || method.child_by_field_name("type_parameters").is_some() {
+            return None;
+        }
+        let modifiers = first_non_extra_child(method).filter(|node| node.kind() == "modifiers")?;
+        let has_modifier = |name| {
+            modifiers
+                .children(&mut modifiers.walk())
+                .any(|n| n.kind() == name)
+        };
+        if !has_modifier("private") || !has_modifier("static") {
+            return None;
+        }
+        let parameters = method.child_by_field_name("parameters")?;
+        let mut cursor = parameters.walk();
+        let mut parameters = parameters
+            .named_children(&mut cursor)
+            .filter(|n| !n.is_extra());
+        let param = parameters
+            .next()
+            .filter(|n| n.kind() == "formal_parameter")?;
+        let param_type = param.child_by_field_name("type")?;
+        // Match the explicit String signature in this class. Inherited
+        // overloads taking a supertype cannot win over the exact argument type.
+        if parameters.next().is_some()
+            || param.child_by_field_name("dimensions").is_some()
+            || !java_declared_type_refers_to(param_type, "java.lang.String", self.code)
+        {
+            return None;
+        }
+        constant_text_returns(method, self.code)
     }
 
     fn known_helper(&self, call: Node, owner: &str) -> Option<()> {
