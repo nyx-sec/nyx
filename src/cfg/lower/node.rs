@@ -20,7 +20,7 @@ use crate::cfg::expressions::strings::{lead_ident_of, template_prefix_of, url_op
 use crate::cfg::language::go::go_writer_arg_is_non_response;
 use crate::cfg::language::java_types::{
     html_escape_only_sink_or_non_sink, java_empty_generic_map_constructor,
-    java_veto_non_reflective_lookup,
+    java_statement_add_batch, java_veto_non_reflective_lookup,
 };
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::language::java_types::{
@@ -79,12 +79,10 @@ pub(in crate::cfg) fn push_node<'a>(
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
 
-    // Java resolves the output overload from its arguments and the servlet
-    // writer from its receiver. Attach this before looking for nested labels
-    // so an inline source or sanitizer cannot displace the output call.
-    let java_response_format_payload = if lang == "java"
-        && java_response::is_format_method(text.rsplit('.').next().unwrap_or(&text))
-    {
+    // Resolve Java sinks that depend on receiver and overload before looking
+    // for nested labels, so an inline source or sanitizer keeps its own call.
+    let java_method = (lang == "java").then(|| text.rsplit('.').next().unwrap_or(&text));
+    let java_response_format_payload = if java_method.is_some_and(java_response::is_format_method) {
         scope
             .and_then(|s| find_call_node(s, lang))
             .and_then(|c| java_response::format_payload(c, code))
@@ -94,6 +92,13 @@ pub(in crate::cfg) fn push_node<'a>(
     let java_response_format_sink = java_response_format_payload.is_some();
     if java_response_format_sink && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
         labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
+    let java_batch_sink = java_method == Some("addBatch")
+        && scope
+            .and_then(|s| find_call_node(s, lang))
+            .is_some_and(|call| java_statement_add_batch(call, code));
+    if java_batch_sink && !labels.contains(&DataLabel::Sink(Cap::SQL_QUERY)) {
+        labels.push(DataLabel::Sink(Cap::SQL_QUERY));
     }
 
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
@@ -884,7 +889,8 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload;
+    let mut sink_payload_args =
+        java_response_format_payload.or_else(|| java_batch_sink.then(|| vec![0]));
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;
@@ -2008,15 +2014,17 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    // Carry the verified sink onto its anchor so that inline sources and
-    // sanitizers are handled per argument.
-    if (java_response_format_sink || xpath_gate_labelled || pathlib_operand.is_some())
+    // Carry verified sink labels onto the anchor for per-argument analysis.
+    if (java_response_format_sink
+        || java_batch_sink
+        || xpath_gate_labelled
+        || pathlib_operand.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
-        let sink = &mut tree.calls[usize::from(anchor)];
-        sink.label_sink = true;
-        sink.labelled = true;
+        let call = &mut tree.calls[usize::from(anchor)];
+        call.label_sink = true;
+        call.labelled = true;
     }
 
     let ConditionFacts {

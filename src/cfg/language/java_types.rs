@@ -249,6 +249,90 @@ pub(in crate::cfg) fn java_is_exists_call(call: Node, code: &[u8]) -> bool {
         })
 }
 
+/// Whether a JDBC statement queues SQL text through `addBatch(String)`.
+pub(in crate::cfg) fn java_statement_add_batch(call: Node, code: &[u8]) -> bool {
+    if java_method_arity(call, "addBatch", code) != Some(1) {
+        return false;
+    }
+    if call
+        .child_by_field_name("object")
+        .is_some_and(|receiver| java_creates_jdbc_statement(receiver, code))
+    {
+        return true;
+    }
+    java_jdbc_receiver_type(call, code).is_some_and(|ty| {
+        java_declared_type_refers_to(ty, "java.sql.Statement", code)
+            || java_jdbc_local_initializer(ty, code)
+                .is_some_and(|initializer| java_creates_jdbc_statement(initializer, code))
+    })
+}
+
+fn java_method_arity(call: Node, method: &str, code: &[u8]) -> Option<usize> {
+    if call.fkind() != "method_invocation"
+        || call.has_error()
+        || call.child_by_field_name("name")?.utf8_text(code).ok()? != method
+    {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    Some(
+        args.named_children(&mut args.walk())
+            .filter(|arg| !arg.is_extra())
+            .count(),
+    )
+}
+
+fn java_creates_jdbc_statement(expr: Node, code: &[u8]) -> bool {
+    let call = unwrap_parens(expr);
+    matches!(
+        java_method_arity(call, "createStatement", code),
+        Some(0 | 2 | 3)
+    ) && java_jdbc_receiver_type(call, code)
+        .is_some_and(|ty| java_declared_type_refers_to(ty, "java.sql.Connection", code))
+}
+
+fn java_jdbc_receiver_type<'tree>(call: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
+    let object = unwrap_parens(call.child_by_field_name("object")?);
+    if object.fkind() == "cast_expression" {
+        let mut cursor = object.walk();
+        let mut types = object.children_by_field_name("type", &mut cursor);
+        types.next().filter(|_| types.next().is_none())
+    } else {
+        java_receiver_declared_type_node(call, code)
+    }
+}
+
+/// Resolve a type at its declaration site, including same-file inherited
+/// member types that can shadow a simple name.
+pub(crate) fn java_declared_type_refers_to(ty: Node, qualified: &str, code: &[u8]) -> bool {
+    let Ok(spelling) = ty.utf8_text(code) else {
+        return false;
+    };
+    java_type_refers_to(ty, spelling, qualified, code)
+        && (spelling.contains('.') || !java_same_file_member_type_may_shadow(ty, spelling, code))
+}
+
+/// A `var` binding retains the type of its initializer for its lifetime.
+fn java_jdbc_local_initializer<'tree>(ty: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
+    if ty.utf8_text(code).ok()? != "var" {
+        return None;
+    }
+    let declaration = ty.parent()?;
+    match declaration.fkind() {
+        "resource" => declaration.child_by_field_name("value"),
+        "local_variable_declaration" => {
+            let mut cursor = declaration.walk();
+            let mut declarators = declaration.children_by_field_name("declarator", &mut cursor);
+            let declarator = declarators.next()?;
+            if declarators.next().is_some() {
+                return None;
+            }
+            declarator.child_by_field_name("value")
+        }
+        _ => None,
+    }
+}
+
 /// Whether a Java type is a *borrowed-owner* of the JDBC `Connection` it
 /// yields via `getConnection()`: a managed session / DB abstraction that
 /// closes the connection as part of its own lifecycle, so a body that
