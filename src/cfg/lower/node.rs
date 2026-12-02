@@ -1951,11 +1951,19 @@ pub(in crate::cfg) fn push_node<'a>(
         }),
         _ => None,
     };
+    let python_config_access = if lang == "python" {
+        call_ast
+            .and_then(|call| python_configparser::access(ast, call, code))
+            .map(Box::new)
+    } else {
+        None
+    };
     let mut callee = if kind == StmtKind::Call
         || !labels.is_empty()
         || header_call_propagates
         || java_exists_call
         || pathlib_operand.is_some()
+        || python_config_access.is_some()
     {
         Some(text.clone())
     } else {
@@ -2135,6 +2143,7 @@ pub(in crate::cfg) fn push_node<'a>(
     } else if kind == StmtKind::Call
         || sink_payload_args.is_some()
         || c_header_call
+        || python_config_access.is_some()
         || pathlib_operand.is_some()
         || ldap_keyword_operand.is_some()
     {
@@ -2638,6 +2647,7 @@ pub(in crate::cfg) fn push_node<'a>(
             call_ordinal,
             arg_uses,
             receiver,
+            python_config_access,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
@@ -2752,6 +2762,7 @@ pub(in crate::cfg) fn push_node<'a>(
             call_ordinal,
             arg_uses,
             receiver,
+            python_config_access,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,

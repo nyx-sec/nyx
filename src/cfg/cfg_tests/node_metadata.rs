@@ -221,6 +221,7 @@ fn clone_preserves_all_sub_structs() {
             })),
             receiver_decl_type: Some(crate::ssa::type_facts::TypeKind::JdbcTemplate),
             kw_arg_positions: Vec::new(),
+            ..Default::default()
         },
         taint: TaintMeta {
             labels: {
@@ -306,6 +307,7 @@ fn clone_preserves_all_sub_structs() {
             receiver_decl_type: Some(crate::ssa::type_facts::TypeKind::JdbcTemplate),
             receiver_decl_class: Some("JdbcTemplate".into()),
             kw_arg_positions: Vec::new(),
+            ..Default::default()
         },
         taint: TaintMeta {
             labels: {

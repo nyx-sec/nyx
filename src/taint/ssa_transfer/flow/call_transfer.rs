@@ -62,6 +62,38 @@ pub(super) fn transfer_call(
         return ControlFlow::Break(());
     }
 
+    if let Some(access) = info.call.python_config_access.as_deref()
+        && let Some(parser) = *receiver
+        && info.taint.labels.is_empty()
+    {
+        // Exact parser writes bypass the generic container transfer. Reads
+        // still include generic taint from operations such as mapping updates.
+        state.remove(inst.value);
+        if matches!(access, crate::cfg::PythonConfigAccess::Get { .. }) {
+            try_container_propagation(
+                inst,
+                info,
+                args,
+                receiver,
+                state,
+                transfer,
+                callee,
+                ssa,
+                #[cfg(not(feature = "dynamic"))]
+                None,
+            );
+        }
+        if let Some(mut taint) = python_config::apply(access, parser, args, state, ssa) {
+            if let Some(generic) = state.get(inst.value) {
+                python_config::merge_taint(&mut taint, generic);
+            }
+            state.set(inst.value, taint);
+        }
+        return ControlFlow::Continue(None);
+    }
+    // Unmodeled calls can add a section through the receiver or a parser argument.
+    python_config::forget_section_absence(*receiver, args, state, ssa);
+
     // Phase 03 Promise plumbing: handle `.then(cb)`/`.catch(cb)`/
     // `.finally(cb)` and `Promise.resolve|all|allSettled|race(...)`
     // before the rest of the Call arm.  Returning early avoids
@@ -210,7 +242,6 @@ pub(super) fn transfer_call(
         }
         None => (args, receiver),
     };
-
     // Chain-wrapper sanitiser detection.  Computed up-front so
     // both the container-element-write hook and the outer-
     // callee taint suppression block below can consult it.
