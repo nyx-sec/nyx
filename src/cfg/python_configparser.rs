@@ -46,6 +46,150 @@ fn bound_string<'a>(expr: Node, code: &'a [u8], bindings: &PythonBindings) -> Op
     None
 }
 
+/// The default interpolation joins a successful lookup into a built-in str.
+/// A missing option raises unless the caller supplies a fallback.
+pub(super) fn native_string_get(
+    call: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    mut proves_native_value: impl FnMut(Node) -> bool,
+) -> Option<()> {
+    let function = unparen(call.child_by_field_name("function")?);
+    if function
+        .child_by_field_name("attribute")?
+        .utf8_text(code)
+        .ok()?
+        != "get"
+        || !bindings.imports_module("configparser")
+        || bindings.attributes_may_be_written(&[
+            "ConfigParser",
+            "RawConfigParser",
+            "__new__",
+            "__init__",
+            "__bases__",
+            "__class__",
+            "__getattribute__",
+            "__getattr__",
+            "_DEFAULT_INTERPOLATION",
+            "_interpolation",
+            "before_get",
+            "before_set",
+            "_allow_no_value",
+            "_unify_values",
+            "_validate_value_types",
+            "_dict",
+            "_sections",
+            "_defaults",
+            "optionxform",
+            "add_section",
+            "set",
+            "get",
+        ])
+        || code
+            .windows(b"__dict__".len())
+            .any(|part| part == b"__dict__")
+    {
+        return None;
+    }
+    let args = arguments(call)?;
+    let [section, option, keywords @ ..] = args.as_slice() else {
+        return None;
+    };
+    string_key(*section, code)?;
+    string_key(*option, code)?;
+    match keywords {
+        [] => {}
+        [keyword] if keyword.kind() == "keyword_argument" => {
+            if keyword.child_by_field_name("name")?.utf8_text(code).ok()? != "fallback" {
+                return None;
+            }
+            string_key(keyword.child_by_field_name("value")?, code)?;
+        }
+        _ => return None,
+    }
+
+    let receiver = unparen(function.child_by_field_name("object")?);
+    let init = unparen(bindings.constant_candidate(receiver, code)?);
+    if init.kind() != "call" || parser_receiver(init, code, bindings) != Some(true) {
+        return None;
+    }
+    let name = receiver.utf8_text(code).ok()?;
+    let start = assignment_statement(init)?;
+    let end = assignment_statement(call)?;
+    if start.parent()?.id() != end.parent()?.id()
+        || start.start_byte() >= end.start_byte()
+        || std::iter::successors(start.parent(), |node| node.parent())
+            .find(|node| {
+                matches!(
+                    node.kind(),
+                    "function_definition" | "class_definition" | "module"
+                )
+            })
+            .is_none_or(|scope| scope.kind() != "function_definition")
+    {
+        return None;
+    }
+    // Between construction and lookup the receiver stays local. Section
+    // creation and validated writes preserve the default interpolation.
+    let between =
+        std::iter::successors(start.next_named_sibling(), |node| node.next_named_sibling());
+    for statement in between.filter(|node| !node.is_extra()).take(16) {
+        if statement.id() == end.id() {
+            return Some(());
+        }
+        let write = statement
+            .named_child(0)
+            .filter(|node| node.kind() == "call")?;
+        let method = write.child_by_field_name("function")?;
+        let target = unparen(method.child_by_field_name("object")?);
+        let attribute = method
+            .child_by_field_name("attribute")?
+            .utf8_text(code)
+            .ok()?;
+        if statement.kind() != "expression_statement"
+            || statement.has_error()
+            || target.kind() != "identifier"
+            || target.utf8_text(code).ok()? != name
+        {
+            return None;
+        }
+        let args = arguments(write)?;
+        match (attribute, args.as_slice()) {
+            ("add_section", [section]) => {
+                string_key(*section, code)?;
+            }
+            ("set", [section, option, value]) => {
+                string_key(*section, code)?;
+                string_key(*option, code)?;
+                if !proves_native_value(*value) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn assignment_statement(mut value: Node) -> Option<Node> {
+    let mut assignment = value.parent()?;
+    while assignment.kind() == "parenthesized_expression" {
+        value = assignment;
+        assignment = assignment.parent()?;
+    }
+    if assignment.kind() != "assignment"
+        || assignment.has_error()
+        || assignment.child_by_field_name("type").is_some()
+        || assignment.child_by_field_name("right")?.id() != value.id()
+        || assignment.child_by_field_name("left")?.kind() != "identifier"
+    {
+        return None;
+    }
+    assignment
+        .parent()
+        .filter(|statement| statement.kind() == "expression_statement")
+}
+
 fn interpolation_references(mut text: &str) -> Option<BTreeSet<Box<str>>> {
     let mut options = BTreeSet::new();
     while let Some((_, after_percent)) = text.split_once('%') {
