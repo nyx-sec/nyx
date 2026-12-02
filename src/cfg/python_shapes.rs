@@ -112,6 +112,10 @@ fn response_body_is_safe(
     code: &[u8],
     extra: Option<&[RuntimeLabelRule]>,
 ) -> bool {
+    if leaf == "make_response" && super::python_flask_html::make_response_has_safe_body(call, code)
+    {
+        return true;
+    }
     if let Some(body) = positional_args(call).and_then(|a| a.first().copied()) {
         let mut body = body;
         while body.fkind() == "parenthesized_expression"
@@ -721,7 +725,7 @@ pub(super) fn safe_shape_sanitizer(
 /// `type=`, as werkzeug's `MultiDict.get(key, default, type=int)` does
 /// (`request.args.get("page", 1, type=int)`). The value is a number or the
 /// literal default, the same as the result of `int(..)`.
-fn source_value_is_coerced(call: Node, code: &[u8]) -> bool {
+pub(super) fn source_value_is_coerced(call: Node, code: &[u8]) -> bool {
     keyword_arg_value(call, "type", code)
         .filter(|v| v.fkind() == "identifier")
         .and_then(|v| text_of(v, code))

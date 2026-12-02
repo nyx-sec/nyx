@@ -124,8 +124,14 @@ pub(crate) fn build_cfg<'a>(
     } else {
         HashMap::new()
     };
-    let exits = if !python_imports.is_empty() {
-        crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
+    let exits = if lang == "python" {
+        python_flask_html::with_bindings(tree.root_node(), code, || {
+            if python_imports.is_empty() {
+                build_top_level()
+            } else {
+                crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
+            }
+        })
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), build_top_level)
     } else {
