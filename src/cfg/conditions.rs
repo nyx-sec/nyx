@@ -429,7 +429,9 @@ pub(super) fn push_condition_node<'a>(
     #[cfg(feature = "dynamic")]
     // Operand containing a call → route through `push_node` for full
     // source/sink/sanitizer classification, then overlay branch metadata.
-    if has_call_descendant(inner, lang) {
+    if has_call_descendant(inner, lang)
+        || (lang == "java" && super::java_is_exists_call(inner, code))
+    {
         let ord = *call_ordinal;
         *call_ordinal += 1;
         let node = push_node(
@@ -482,7 +484,10 @@ pub(super) fn push_condition_node<'a>(
     // A C++ operand that is itself the call (`std::getline(std::cin, line)`,
     // `!fgets(buf, n, in)` once the negation is peeled) counts too: before
     // C++ conditions were split, the condition header carried that call.
-    if has_call_descendant(inner, lang) || (lang == "cpp" && inner.fkind() == "call_expression") {
+    if has_call_descendant(inner, lang)
+        || (lang == "cpp" && inner.fkind() == "call_expression")
+        || (lang == "java" && super::java_is_exists_call(inner, code))
+    {
         let ord = *call_ordinal;
         *call_ordinal += 1;
         let node = push_node(

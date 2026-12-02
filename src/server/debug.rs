@@ -1173,6 +1173,7 @@ fn type_kind_tag(k: &TypeKind) -> String {
         TypeKind::HttpResponse => "HttpResponse".into(),
         TypeKind::DatabaseConnection => "DatabaseConnection".into(),
         TypeKind::FileHandle => "FileHandle".into(),
+        TypeKind::JavaIoFile => "JavaIoFile".into(),
         TypeKind::Url => "Url".into(),
         TypeKind::HttpClient => "HttpClient".into(),
         TypeKind::LocalCollection => "LocalCollection".into(),

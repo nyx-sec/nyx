@@ -60,6 +60,8 @@ pub(crate) enum WeakCryptoKind {
 /// does not cover.
 pub(crate) fn weak_crypto_rule_kind(rule_id: &str) -> Option<WeakCryptoKind> {
     match rule_id {
+        "java.crypto.math_random" => Some(WeakCryptoKind::Random),
+        #[cfg(not(feature = "dynamic"))]
         "go.crypto.md5"
         | "go.crypto.sha1"
         | "java.crypto.weak_algorithm"
@@ -74,6 +76,7 @@ pub(crate) fn weak_crypto_rule_kind(rule_id: &str) -> Option<WeakCryptoKind> {
         | "py.crypto.md5_bare"
         | "py.crypto.sha1_bare"
         | "rb.crypto.md5" => Some(WeakCryptoKind::Hash),
+        #[cfg(not(feature = "dynamic"))]
         "java.crypto.insecure_random"
         | "js.crypto.math_random"
         | "ts.crypto.math_random"

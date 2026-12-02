@@ -950,6 +950,9 @@ pub struct CallMeta {
     /// must not survive into the constructed object.
     #[serde(default)]
     pub is_constructor: bool,
+    /// The default constructor of a generic JDK map, without an anonymous subclass.
+    #[serde(default)]
+    pub java_empty_generic_map: bool,
     /// Where `callee` sits relative to the node's own call.  See
     /// [`CalleeNesting`].
     #[serde(default)]
@@ -1190,6 +1193,9 @@ pub struct CallMeta {
     /// must not survive into the constructed object.
     #[serde(default)]
     pub is_constructor: bool,
+    /// The default constructor of a generic JDK map, without an anonymous subclass.
+    #[serde(default)]
+    pub java_empty_generic_map: bool,
     /// Where `callee` sits relative to the node's own call.  See
     /// [`CalleeNesting`].
     #[serde(default)]
@@ -5737,6 +5743,24 @@ pub(super) fn push_node<'a>(
 
     // Hoist call-node lookup: reused for gated sinks and arg_uses.
     let mut call_ast = scope.and_then(|s| find_call_node(s, lang));
+    if call_ast.is_none()
+        && lang == "java"
+        && let Some(root) = scope
+        && let Some(span) = inner_text_span
+    {
+        // In `value = (String) map.get("key")`, the cast puts the call
+        // beyond the shallow lookup. Recover the receiver and arguments
+        // when the call supplies the entire assigned value.
+        let expr = if root.fkind() == "expression_statement" {
+            root.named_child(0).unwrap_or(root)
+        } else {
+            root
+        };
+        let value = strip_parens_and_casts(assignment_rhs_or_self(expr));
+        if value.fkind() == "method_invocation" && (value.start_byte(), value.end_byte()) == span {
+            call_ast = Some(value);
+        }
+    }
     // C / C++ `if ((x = getenv("V")) == NULL)`: the assigned call sits deeper
     // than the generic probe looks, and it is the call the header evaluates.
     if call_ast.is_none()
@@ -6854,7 +6878,15 @@ pub(super) fn push_node<'a>(
         header_call_propagates = true;
     }
 
-    let mut callee = if kind == StmtKind::Call || !labels.is_empty() || header_call_propagates {
+    // A receiver-qualified File.exists() in a condition or return receives
+    // its sink label after SSA resolves the receiver type.
+    let java_exists_call =
+        lang == "java" && call_ast.is_some_and(|call| java_is_exists_call(call, code));
+    let mut callee = if kind == StmtKind::Call
+        || !labels.is_empty()
+        || header_call_propagates
+        || java_exists_call
+    {
         Some(text.clone())
     } else {
         None
@@ -7424,6 +7456,9 @@ pub(super) fn push_node<'a>(
         || call_ast.is_some_and(|cn| {
             matches!(cn.fkind(), "new_expression" | "object_creation_expression")
         });
+    let java_empty_generic_map = lang == "java"
+        && is_constructor
+        && call_ast.is_some_and(|cn| java_empty_generic_map_constructor(cn, code));
 
     let ctor_owned_args = collect_ctor_owned_args(ast, call_ast, lang, code, is_constructor);
     let new_into_smart_pointer =
@@ -7530,6 +7565,7 @@ pub(super) fn push_node<'a>(
             destination_uses,
             gate_filters,
             is_constructor,
+            java_empty_generic_map,
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
@@ -7647,6 +7683,7 @@ pub(super) fn push_node<'a>(
             destination_uses,
             gate_filters,
             is_constructor,
+            java_empty_generic_map,
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
@@ -7789,6 +7826,150 @@ pub(crate) fn java_type_leaf(type_text: &str) -> &str {
     let no_generics = type_text.split('<').next().unwrap_or(type_text);
     let no_array = no_generics.split('[').next().unwrap_or(no_generics);
     no_array.rsplit('.').next().unwrap_or(no_array).trim()
+}
+
+/// A plain JDK map initialized without existing entries or a custom comparator.
+fn java_empty_generic_map_constructor(call: Node, code: &[u8]) -> bool {
+    if call.fkind() != "object_creation_expression"
+        || call
+            .child_by_field_name("arguments")
+            .is_none_or(|args| args.named_child_count() != 0)
+    {
+        return false;
+    }
+    let Some(base) = call
+        .child_by_field_name("type")
+        .filter(|ty| ty.fkind() == "generic_type")
+        .and_then(|ty| ty.named_child(0))
+    else {
+        return false;
+    };
+    let Some(spelling) = text_of(base, code) else {
+        return false;
+    };
+    let qualified = match java_type_leaf(&spelling) {
+        "HashMap" => "java.util.HashMap",
+        "LinkedHashMap" => "java.util.LinkedHashMap",
+        "TreeMap" => "java.util.TreeMap",
+        "ConcurrentHashMap" => "java.util.concurrent.ConcurrentHashMap",
+        _ => return false,
+    };
+    let mut cursor = call.walk();
+    !call
+        .named_children(&mut cursor)
+        .any(|child| child.fkind() == "class_body")
+        && java_type_refers_to(base, &spelling, qualified, code)
+}
+
+/// Resolve an explicitly qualified Java type or a simple type name supplied by
+/// a single-type import, the target package's wildcard import, or `java.lang`.
+fn java_type_refers_to(site: Node, spelling: &str, qualified: &str, code: &[u8]) -> bool {
+    let (package, simple) = qualified.rsplit_once('.').expect("qualified Java type");
+    if java_type_leaf(spelling) != simple {
+        return false;
+    }
+    if spelling == qualified
+        || (spelling.contains(char::is_whitespace)
+            && spelling
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .eq(qualified.chars()))
+    {
+        return true;
+    }
+    if spelling != simple {
+        return false;
+    }
+
+    let declares_type = |node: Node| {
+        matches!(
+            node.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "annotation_type_declaration"
+        ) && node
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(code).ok())
+            == Some(simple)
+    };
+    let mut scope = site;
+    while let Some(parent) = scope.parent() {
+        if declares_type(parent) {
+            return false;
+        }
+        if matches!(
+            parent.kind(),
+            "program" | "class_body" | "interface_body" | "block"
+        ) {
+            let mut cursor = parent.walk();
+            if parent.named_children(&mut cursor).any(|child| {
+                (parent.kind() != "block" || child.start_byte() < site.start_byte())
+                    && declares_type(child)
+            }) {
+                return false;
+            }
+        }
+        scope = parent;
+    }
+
+    let mut wildcard = package == "java.lang";
+    let mut cursor = scope.walk();
+    for import in scope
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "import_declaration")
+    {
+        let mut import_cursor = import.walk();
+        let Some(path) = import
+            .named_children(&mut import_cursor)
+            .find(|node| matches!(node.kind(), "identifier" | "scoped_identifier"))
+        else {
+            continue;
+        };
+        let Ok(path) = path.utf8_text(code) else {
+            continue;
+        };
+        let path: String = path.chars().filter(|c| !c.is_whitespace()).collect();
+        if import
+            .children(&mut import_cursor)
+            .any(|node| node.kind() == "asterisk")
+        {
+            wildcard |= path == package;
+        } else if path.rsplit('.').next() == Some(simple) {
+            return path == qualified;
+        }
+    }
+    wildcard
+}
+
+pub(crate) fn java_call_uses_lang_math(call: Node, code: &[u8]) -> bool {
+    let Some(object) = call.child_by_field_name("object") else {
+        return false;
+    };
+    let Ok(spelling) = object.utf8_text(code) else {
+        return false;
+    };
+    let leading_name = if object.kind() == "identifier" {
+        "Math"
+    } else {
+        "java"
+    };
+    java_type_refers_to(call, spelling, "java.lang.Math", code)
+        && resolve_java_var_declared_type(call, leading_name, code).is_none()
+}
+
+fn java_is_exists_call(call: Node, code: &[u8]) -> bool {
+    call.fkind() == "method_invocation"
+        && call
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(code).ok())
+            == Some("exists")
+        && call.child_by_field_name("arguments").is_some_and(|args| {
+            let mut cursor = args.walk();
+            args.named_children(&mut cursor)
+                .all(|arg| matches!(arg.kind(), "line_comment" | "block_comment"))
+        })
 }
 
 /// Whether a Java type is a *borrowed-owner* of the JDBC `Connection` it
@@ -8421,29 +8602,9 @@ fn java_call_receiver_decl_type(
     code: &[u8],
 ) -> Option<crate::ssa::type_facts::TypeKind> {
     let ty = java_receiver_declared_type(call, code)?;
-    #[cfg(feature = "dynamic")]
-    if let Some(kind) = java_declared_receiver_kind(&ty) {
-        return Some(kind);
-    }
-
-    #[cfg(feature = "dynamic")]
-    {
-        // A wrapping stream (`PrintStream`, `PrintWriter`, ...) can sit on the
-        // servlet response, so its declared type alone says nothing.  When the
-        // variable is bound once to a constructor chain that bottoms out in a
-        // file or memory stream (`new PrintStream(new FileOutputStream(f))`), it
-        // is a file writer.
-        (java_is_wrapping_stream_type(&ty) && java_receiver_wraps_file_stream(call, code))
-            .then_some(crate::ssa::type_facts::TypeKind::FileHandle)
-    }
-
-    #[cfg(not(feature = "dynamic"))]
-    {
-        java_receiver_kind_from_declared(call, &ty, code)
-    }
+    java_receiver_kind_from_declared(call, &ty, code)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// [`java_call_receiver_decl_type`] for a declared type text already looked
 /// up for `call`.
 fn java_receiver_kind_from_declared(
@@ -8451,6 +8612,9 @@ fn java_receiver_kind_from_declared(
     ty: &str,
     code: &[u8],
 ) -> Option<crate::ssa::type_facts::TypeKind> {
+    if java_type_refers_to(call, ty, "java.io.File", code) {
+        return Some(crate::ssa::type_facts::TypeKind::JavaIoFile);
+    }
     if let Some(kind) = java_declared_receiver_kind(ty) {
         return Some(kind);
     }
@@ -8618,14 +8782,14 @@ fn java_subtree_assigns(scope: Node, var: &str, code: &[u8]) -> bool {
 /// Declared type text of the receiver of a Java `method_invocation`: a plain
 /// identifier resolved through the enclosing scopes (formals, locals, `for` /
 /// `catch` / `try` bindings, fields), or `this.f` resolved against the
-/// enclosing class fields.  `None` for a static receiver (a class name binds
-/// no variable), a chained or otherwise computed receiver, `var` locals
-/// excepted: those return the literal text `var`.
+/// enclosing class fields. A directly constructed `java.io.File` also has a
+/// known receiver type. Static class and other computed receivers yield
+/// `None`. Inferred local declarations return the literal text `var`.
 pub(crate) fn java_receiver_declared_type(call: Node, code: &[u8]) -> Option<String> {
     if call.fkind() != "method_invocation" {
         return None;
     }
-    let obj = call.child_by_field_name("object")?;
+    let obj = unwrap_parens(call.child_by_field_name("object")?);
     match obj.fkind() {
         "identifier" => resolve_java_var_declared_type(call, &text_of(obj, code)?, code),
         "field_access"
@@ -8635,6 +8799,10 @@ pub(crate) fn java_receiver_declared_type(call: Node, code: &[u8]) -> Option<Str
         {
             let field = text_of(obj.child_by_field_name("field")?, code)?;
             resolve_java_field_declared_type(call, &field, code)
+        }
+        "object_creation_expression" => {
+            let ty = obj.child_by_field_name("type")?.utf8_text(code).ok()?;
+            java_type_refers_to(obj, ty, "java.io.File", code).then(|| "java.io.File".into())
         }
         _ => None,
     }

@@ -449,6 +449,92 @@ public class FixedText {
     );
 }
 
+#[test]
+fn java_map_get_is_not_resolved_to_an_unrelated_project_method() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("Other.java"),
+        r#"package sample.other;
+public class Other {
+    public String get(int index) { return "constant"; }
+}
+"#,
+    )
+    .unwrap();
+    let queries = r#"package sample;
+class Queries {
+    void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String input = request.getParameter("input");
+        java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+        map.put("clean", "constant");
+        map.put("input", input);
+        String value = (String) map.get("input");
+        statement.executeQuery("SELECT " + value);
+        value = (String) map.get("clean");
+        statement.executeQuery("SELECT " + value);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Queries.java"), queries).unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let sql_lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| diag.id.starts_with("taint-"))
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    assert_eq!(sql_lines, vec![9]);
+}
+
+#[test]
+fn java_map_helper_summary_follows_same_key_builder_write() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("Handler.java"),
+        r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, javax.servlet.http.HttpServletResponse response) throws Exception {
+        String input = request.getParameter("input");
+        String value = transform(input);
+        response.getWriter().write("Parameter: " + value);
+    }
+
+    private static String transform(String input) throws Exception {
+        StringBuilder builder = new StringBuilder(input);
+        java.util.HashMap<String, Object> map = new java.util.HashMap<>();
+        map.put("same", builder.toString());
+        String value = (String) map.get("same");
+        Behavior behavior = BehaviorFactory.create();
+        String result = behavior.transform(value);
+        return result;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    assert!(
+        diagnostics.iter().any(|diag| {
+            diag.line == 5
+                && diag.id.starts_with("taint-")
+                && diag
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|ev| ev.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        }),
+        "{diagnostics:?}"
+    );
+}
+
 /// TypeScript: router.ts reads req.query.url and forwards it to
 /// fetchRemote() in httpClient.ts, which passes it to fetch(), SSRF.
 #[test]

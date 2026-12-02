@@ -20,7 +20,9 @@ use crate::taint::path_state::is_redirect_safety_predicate_name;
 
 use crate::cfg::{BodyId, Cfg, FuncSummaries};
 use crate::labels::{Cap, SourceKind};
+use crate::ssa::heap::{HeapObjectId, HeapSlot};
 use crate::ssa::ir::{SsaBody, SsaOp, SsaValue, Terminator};
+use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 use crate::ssa::type_facts::{TypeFactResult, TypeKind, analyze_types_with_param_types};
 use crate::summary::GlobalSummaries;
 use crate::symbol::Lang;
@@ -163,6 +165,31 @@ struct ReturnReach {
     through_sanitizers: Option<HashSet<SsaValue>>,
 }
 
+#[derive(Default)]
+struct ReturnSideEffects {
+    receiver_calls: HashMap<SsaValue, SmallVec<[SsaValue; 2]>>,
+    map_calls: HashMap<SsaValue, (HeapObjectId, HeapSlot)>,
+    map_writes: HashMap<HeapObjectId, Vec<(HeapSlot, SsaValue)>>,
+}
+
+impl ReturnSideEffects {
+    fn extend_dependencies(&self, value: SsaValue, work: &mut Vec<SsaValue>) {
+        if let Some(calls) = self.receiver_calls.get(&value) {
+            work.extend(calls.iter().copied());
+        }
+        if let Some(&(object, key)) = self.map_calls.get(&value)
+            && let Some(writes) = self.map_writes.get(&object)
+        {
+            work.extend(writes.iter().filter_map(|&(written_key, store)| {
+                (key == written_key
+                    || key == HeapSlot::Elements
+                    || written_key == HeapSlot::Elements)
+                    .then_some(store)
+            }));
+        }
+    }
+}
+
 /// Node budget for [`return_reaching_param_values`].
 const RETURN_REACH_BUDGET: u32 = 512;
 
@@ -180,11 +207,12 @@ const RETURN_REACH_BUDGET: u32 = 512;
 /// The walk follows `Assign` and `Phi` operands, `FieldProj` receivers and
 /// `Call` receiver plus arguments.  It does not descend through a call whose
 /// CFG node carries a `Sanitizer` label: that call is a deliberate kill, the
-/// same one the intra-procedural transfer applies.  Two edges SSA does not
-/// carry as operands are added: a call made on a reached value as its receiver
+/// same one the intra-procedural transfer applies. It also follows edges SSA
+/// does not carry as operands: a call made on a reached value as its receiver
 /// (`sb.append(tail)` then `sb.toString()`, `lst.append(x)` then `lst`), and
 /// the prior object of a synthetic field-write base update (`obj.f = v` then
-/// `return obj`).
+/// `return obj`). For a modeled local Java map, it follows stores to the
+/// same object and a potentially equal key.
 ///
 /// With `stop_at_sanitizers` off the walk crosses sanitizer calls too, giving
 /// every parameter the value is built from at all.  The difference between the
@@ -198,7 +226,7 @@ fn return_reaching_param_values(
     cfg: &Cfg,
     rv: SsaValue,
     all_param_values: &HashSet<SsaValue>,
-    calls_by_receiver: &HashMap<SsaValue, SmallVec<[SsaValue; 2]>>,
+    side_effects: &ReturnSideEffects,
     stop_at_sanitizers: bool,
 ) -> Option<HashSet<SsaValue>> {
     let mut reached: HashSet<SsaValue> = HashSet::new();
@@ -244,9 +272,7 @@ fn return_reaching_param_values(
         if let Some((prior, _)) = ssa.field_writes.get(&v) {
             work.push(*prior);
         }
-        if let Some(calls) = calls_by_receiver.get(&v) {
-            work.extend(calls.iter().copied());
-        }
+        side_effects.extend_dependencies(v, &mut work);
     }
     Some(reached)
 }
@@ -1489,14 +1515,49 @@ pub fn extract_ssa_func_summary_full(
     // then crossing them.  Independent of the probe seed, so computed once.
     // `None` for a walk means it ran out of budget.
     let reach_by_block: HashMap<usize, ReturnReach> = {
-        let mut calls_by_receiver: HashMap<SsaValue, SmallVec<[SsaValue; 2]>> = HashMap::new();
+        let mut side_effects = ReturnSideEffects::default();
         for block in &ssa.blocks {
             for inst in &block.body {
                 if let SsaOp::Call {
-                    receiver: Some(r), ..
+                    callee,
+                    receiver: Some(r),
+                    ..
                 } = &inst.op
                 {
-                    calls_by_receiver.entry(*r).or_default().push(inst.value);
+                    // Use key-aware edges on known local maps. The original
+                    // receiver edges remain for all other calls.
+                    if lang == Lang::Java
+                        && let Some(objects) = probe_points_to.get(*r)
+                        && objects.len() == 1
+                        && let Some(&object) = objects.iter().next()
+                        && probe_points_to.is_local_java_map(*r, ssa, cfg)
+                        && let Some(op) = classify_container_op(callee, lang)
+                        && let Some(info) = cfg.node_weight(inst.cfg_node)
+                    {
+                        let (index_arg, is_store) = match op {
+                            ContainerOp::Store { index_arg, .. } => (index_arg, true),
+                            ContainerOp::Load { index_arg } => (index_arg, false),
+                            ContainerOp::Writeback { .. } => (None, true),
+                        };
+                        let key = index_arg
+                            .and_then(|index| info.call.arg_string_literals.get(index))
+                            .and_then(Option::as_deref)
+                            .map_or(HeapSlot::Elements, super::java_literal_slot);
+                        side_effects.map_calls.insert(inst.value, (object, key));
+                        if is_store {
+                            side_effects
+                                .map_writes
+                                .entry(object)
+                                .or_default()
+                                .push((key, inst.value));
+                        }
+                        continue;
+                    }
+                    side_effects
+                        .receiver_calls
+                        .entry(*r)
+                        .or_default()
+                        .push(inst.value);
                 }
             }
         }
@@ -1510,7 +1571,7 @@ pub fn extract_ssa_func_summary_full(
                             cfg,
                             *rv,
                             &all_param_values,
-                            &calls_by_receiver,
+                            &side_effects,
                             stop,
                         )
                     };

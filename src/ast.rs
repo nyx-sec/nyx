@@ -1322,6 +1322,8 @@ struct ParsedSource<'a> {
     /// read this one.
     rel_path: &'a Path,
     file_path_str: Cow<'a, str>,
+    /// Identifier positions and JS exports, built on the first weak-crypto match.
+    crypto_names: std::cell::OnceCell<crate::patterns::crypto_purpose::NameIndex>,
     /// Registers `bytes` as this thread's validated source (once, on parse) so
     /// node-text extraction can slice the pre-validated bytes as `&str` instead
     /// of re-validating each range. Kept last so its `Drop` clears the thread-
@@ -1449,7 +1451,6 @@ impl<'a> ParsedSource<'a> {
             path,
             rel_path,
             file_path_str: path.to_string_lossy(),
-            #[cfg(not(feature = "dynamic"))]
             crypto_names: std::cell::OnceCell::new(),
             #[cfg(not(feature = "dynamic"))]
             java_method_locals: Default::default(),
@@ -1758,7 +1759,6 @@ impl<'a> ParsedSource<'a> {
         {
             return None;
         }
-        #[cfg(not(feature = "dynamic"))]
         // Layer P: weak hash / insecure random whose every use is shown to
         // be a non-security use: an HTTP cache validator, a key of a memo
         // table the file creates, a timer delay, a sampling comparison, a
@@ -1768,13 +1768,19 @@ impl<'a> ParsedSource<'a> {
         // `patterns::crypto_purpose`.
         if let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id) {
             use crate::patterns::crypto_purpose as cp;
+            let value = vuln_node.unwrap_or(cap_node);
+            if meta.id == "java.crypto.math_random"
+                && !crate::cfg::java_call_uses_lang_math(value, self.bytes)
+            {
+                return None;
+            }
             let index = self
                 .crypto_names
                 .get_or_init(|| cp::NameIndex::build(self.tree.root_node(), self.bytes));
             if !cp::has_security_purpose(
                 kind,
                 cp::Lang::from_slug(self.lang_slug),
-                vuln_node.unwrap_or(cap_node),
+                value,
                 self.bytes,
                 index,
             ) {

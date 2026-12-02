@@ -160,6 +160,21 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
+    Pattern {
+        id: "java.crypto.math_random",
+        description: "java.lang.Math.random() is unsuitable for cryptographic use",
+        query: r#"(method_invocation
+                     object: [(identifier) (field_access)] @obj
+                       (#match? @obj "^(java[[:space:]]*[.][[:space:]]*lang[[:space:]]*[.][[:space:]]*)?Math$")
+                     name: (identifier) @id (#eq? @id "random")
+                     arguments: (argument_list) @args
+                       (#match? @args "^[(][[:space:]]*[)]$"))
+                   @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::Crypto,
+        confidence: Confidence::Medium,
+    },
     // Weak crypto algorithm passed to a `getInstance("…")` factory, keyed on
     // the algorithm string so the qualifier (`javax.crypto.Cipher` /
     // `java.security.MessageDigest` FQN or a bare class) does not matter — the

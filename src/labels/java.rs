@@ -223,6 +223,8 @@ pub static RULES: &[LabelRule] = &[
             "Files.newOutputStream",
             "Files.newBufferedReader",
             "Files.newBufferedWriter",
+            // `File.exists()` queries the path held by a `java.io.File` receiver.
+            "=java.io.File.exists",
             "FileInputStream",
             "FileOutputStream",
             "FileReader",
@@ -927,6 +929,8 @@ pub static RULES: &[LabelRule] = &[
             "FileReader",
             "FileWriter",
             "RandomAccessFile",
+            // `File.exists()` queries the path held by a `java.io.File` receiver.
+            "=java.io.File.exists",
             // Netty file-serving constructors: `new DefaultFileRegion(file,
             // pos, count)` and the chunked-write handlers open the file they
             // are given, so a request-chosen file is a path traversal.
