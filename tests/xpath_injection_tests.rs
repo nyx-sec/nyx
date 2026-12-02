@@ -16,6 +16,7 @@ mod common;
 
 use common::count_by_prefix;
 use nyx_scanner::commands::scan::Diag;
+use nyx_scanner::labels::{Cap, DataLabel};
 use nyx_scanner::utils::config::{AnalysisMode, Config};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,28 @@ fn xpath_test_config() -> Config {
     cfg.performance.batch_size = 64;
     cfg.performance.channel_multiplier = 1;
     cfg
+}
+
+fn xpath_sink_lines(path: &Path, source: &str) -> std::collections::BTreeSet<usize> {
+    let (cfg, _) = nyx_scanner::ast::build_cfg_for_file(path, &xpath_test_config())
+        .unwrap()
+        .unwrap();
+    cfg.bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|node| {
+            node.taint.labels.iter().any(|label| {
+                matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::XPATH_INJECTION))
+            })
+        })
+        .map(|node| {
+            source.as_bytes()[..node.ast.span.0]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1
+        })
+        .collect()
 }
 
 fn scan_dir(path: &Path) -> Vec<Diag> {
@@ -407,31 +430,10 @@ def patched_parser(factory):
         ("quoted_xpath.py", source),
         ("patched_xpath.py", monkeypatch),
     ];
-    let config = xpath_test_config();
     for (name, source) in sources {
         let path = dir.path().join(name);
         std::fs::write(&path, source).unwrap();
-        let (cfg, _) = nyx_scanner::ast::build_cfg_for_file(&path, &config)
-            .unwrap()
-            .unwrap();
-        let actual: std::collections::BTreeSet<_> = cfg
-            .bodies
-            .iter()
-            .flat_map(|body| body.graph.node_weights())
-            .filter(|node| {
-                node.taint.labels.iter().any(|label| {
-                    matches!(label, nyx_scanner::labels::DataLabel::Sink(caps)
-                        if caps.contains(nyx_scanner::labels::Cap::XPATH_INJECTION))
-                })
-            })
-            .map(|node| {
-                source.as_bytes()[..node.ast.span.0]
-                    .iter()
-                    .filter(|byte| **byte == b'\n')
-                    .count()
-                    + 1
-            })
-            .collect();
+        let actual = xpath_sink_lines(&path, source);
         let expected = source
             .lines()
             .enumerate()
@@ -449,6 +451,97 @@ def patched_parser(factory):
             && finding.line == raw_query_line
             && finding.id.starts_with(RULE_PREFIX)
     }));
+}
+
+#[test]
+fn python_xpath_quote_guard_rejects_the_interpolated_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+from urllib.parse import unquote_plus
+from base64 import b64decode
+
+def guards(root):
+    for field in request.form.keys():
+        value = field
+        break
+    if "\'" in value:
+        return None
+    try:
+        query = f".//item[@id='{value}']"
+        select(root, query)
+    except ValueError:
+        return None
+
+def cookies(root):
+    value = unquote_plus(request.cookies.get('id', 'missing'))
+    if "'" in value:
+        return None
+    select(root, path=f".//item[@id='{value}']")
+
+def decoded(root):
+    value = b64decode(request.args['id']).decode('utf-8')
+    if "'" in value:
+        return None
+    select(root, f".//item[@id='{value}']")
+
+def list_item(root):
+    values = request.args.getlist('id')
+    value = ""
+    if values:
+        value = values[0]
+    if "'" in value:
+        return None
+    select(root, f".//item[@id='{value}']")
+
+def raw(root):
+    value = unquote_plus(request.cookies.get('id', 'missing'))
+    select(root, f".//item[@id='{value}']")  # XPath sink
+
+def wrong_quote(root):
+    value = unquote_plus(request.cookies.get('id', 'missing'))
+    if '"' in value:
+        return None
+    select(root, f".//item[@id='{value}']")  # XPath sink
+
+def rebinding(root):
+    value = unquote_plus(request.cookies.get('id', 'missing'))
+    if "'" in value:
+        return None
+    value = unquote_plus(request.cookies.get('second_id', 'missing'))
+    select(root, f".//item[@id='{value}']")  # XPath sink
+
+def nonterminating(root):
+    value = unquote_plus(request.cookies.get('id', 'missing'))
+    if "'" in value:
+        print("invalid")
+    select(root, f".//item[@id='{value}']")  # XPath sink
+
+def arbitrary_string(root, value: str):
+    if "'" in value:
+        return None
+    select(root, f".//item[@id='{value}']")  # XPath sink
+
+def escaped_list(root, modify):
+    values = request.args.getlist('id')
+    modify(values)
+    value = ""
+    if values:
+        value = values[0]
+    if "'" in value:
+        return None
+    select(root, f".//item[@id='{value}']")  # XPath sink
+"#;
+    let path = dir.path().join("quoted_xpath_guard.py");
+    std::fs::write(&path, source).unwrap();
+    let actual = xpath_sink_lines(&path, source);
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath sink").then_some(i + 1))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]

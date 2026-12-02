@@ -246,31 +246,47 @@ impl PythonBindings {
         code: &[u8],
         mut predicate: impl FnMut(LocalValue<'tree>) -> bool,
     ) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                bindings.iter().all(|binding| match binding.kind {
+                    BindingKind::Value(span) => node_at_span(identifier, span)
+                        .is_some_and(|value| predicate(LocalValue::Assignment(value))),
+                    BindingKind::Iteration(span) => node_at_span(identifier, span)
+                        .is_some_and(|value| predicate(LocalValue::Iteration(value))),
+                    _ => false,
+                })
+            })
+    }
+
+    pub(super) fn local_unchanged_since(
+        &self,
+        identifier: Node,
+        start: usize,
+        code: &[u8],
+    ) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                bindings.iter().all(|binding| {
+                    binding.position < start || binding.position > identifier.start_byte()
+                })
+            })
+    }
+
+    fn local_bindings(&self, identifier: Node, code: &[u8]) -> Option<&[Binding]> {
         if identifier.kind() != "identifier" || self.has_non_ascii_identifiers {
-            return false;
+            return None;
         }
-        let Ok(name) = identifier.utf8_text(code) else {
-            return false;
-        };
+        let name = identifier.utf8_text(code).ok()?;
         if self.external_writes.contains(name) {
-            return false;
+            return None;
         }
         let scope = std::iter::successors(identifier.parent(), |node| node.parent())
             .find(|&node| is_scope(node));
-        let Some(bindings) = scope
+        scope
             .filter(|node| node.kind() == "function_definition")
             .and_then(|node| self.scopes.get(&node.id()))
             .and_then(|scope| scope.get(name))
-        else {
-            return false;
-        };
-        bindings.iter().all(|binding| match binding.kind {
-            BindingKind::Value(span) => node_at_span(identifier, span)
-                .is_some_and(|value| predicate(LocalValue::Assignment(value))),
-            BindingKind::Iteration(span) => node_at_span(identifier, span)
-                .is_some_and(|value| predicate(LocalValue::Iteration(value))),
-            _ => false,
-        })
+            .map(Vec::as_slice)
     }
 
     /// Resolve a name or attribute rooted in a visible absolute import.
