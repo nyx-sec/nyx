@@ -103,6 +103,42 @@ app.get('/order', (req, res) => {
 }
 
 #[test]
+fn guarded_nest_body_field_confines_only_the_checked_filename() {
+    let source = r#"
+import { Body, Controller, Post, UsePipes } from '@nestjs/common';
+import * as fs from 'node:fs';
+
+@Controller('files')
+class Files {
+    @Post('remove')
+    remove(@Body('name') name: string) {
+        const input = name || '';
+        const capture = (value: string) => () => value.trim();
+        const read = capture(input);
+        const filename = read();
+        fs.unlinkSync('/var/app/data/' + filename); // report
+        if (!/^(draft|archive)$/.test(String(filename))) return;
+        const checked = filename;
+        fs.unlinkSync('/var/app/data/' + checked); // clean
+        fs.unlinkSync('/var/app/data/' + checked + process.env.SUFFIX); // report
+    }
+
+    @Post('remove-through-pipe')
+    @UsePipes(CustomPipe)
+    piped(@Body('name') name: string) {
+        const input = name || '';
+        const capture = (value: string) => () => value.trim();
+        const read = capture(input);
+        const filename = read();
+        if (!/^(draft|archive)$/.test(String(filename))) return;
+        fs.unlinkSync('/var/app/data/' + filename); // report
+    }
+}
+"#;
+    assert_marked_sinks(source, "files.ts", Cap::FILE_IO);
+}
+
+#[test]
 fn net_connection_only_checks_imported_destination_operands() {
     let source = r#"
 import express from 'express';

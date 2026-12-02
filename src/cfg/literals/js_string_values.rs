@@ -1,5 +1,6 @@
 use crate::cfg::conditions::unwrap_parens;
 use crate::cfg::fast_kind::{FastKind, lookup_node};
+use crate::cfg::helpers::unwrap_ts_expression_wrappers;
 use crate::cfg::language::nest;
 use crate::labels::Kind;
 use tree_sitter::Node;
@@ -7,7 +8,7 @@ use tree_sitter::Node;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     String,
-    PlainQuery,
+    PlainRequestData,
 }
 
 /// The receiver is a string whenever a string method on it can complete.
@@ -18,7 +19,7 @@ pub(in crate::cfg) fn js_known_string_receiver(value: Node, code: &[u8]) -> bool
 
 fn value_kind(node: Node, code: &[u8], depth: u8) -> Option<Value> {
     let depth = depth.checked_sub(1)?;
-    let node = unwrap_parens(node);
+    let node = unwrap_ts_expression_wrappers(node);
     let classify = |node| value_kind(node, code, depth);
     match node.fkind() {
         "string" | "template_string" => Some(Value::String),
@@ -46,7 +47,7 @@ fn value_kind(node: Node, code: &[u8], depth: u8) -> Option<Value> {
                     return split_string_element(initializer, code, depth).then_some(Value::String);
                 }
                 let kind = classify(initializer)?;
-                if kind == Value::PlainQuery {
+                if kind == Value::PlainRequestData {
                     let body = containing_block(node)?;
                     if !binding_used_only_at(node, Some(declaration), body, code) {
                         return None;
@@ -54,12 +55,14 @@ fn value_kind(node: Node, code: &[u8], depth: u8) -> Option<Value> {
                 }
                 return Some(kind);
             }
-            if nest::is_plain_query_input(node, code) {
-                return Some(Value::PlainQuery);
+            if nest::is_plain_request_input(node, code) {
+                return Some(Value::PlainRequestData);
             }
             nest::is_string_input(node, code).then_some(Value::String)
         }
-        "member_expression" => nest::is_string_input(node, code).then_some(Value::String),
+        "member_expression" | "subscript_expression" => (nest::is_string_input(node, code)
+            || super::js_request_headers::is_express_scalar_header(node, code))
+        .then_some(Value::String),
         "call_expression" => {
             let callee = node.child_by_field_name("function")?;
             if intrinsic_string_call(node, code) {
@@ -87,7 +90,7 @@ fn combine(left: Value, right: Value) -> Value {
     if left == Value::String && right == Value::String {
         Value::String
     } else {
-        Value::PlainQuery
+        Value::PlainRequestData
     }
 }
 

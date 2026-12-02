@@ -5,8 +5,12 @@ use nyx_scanner::labels::Cap;
 use nyx_scanner::utils::config::AnalysisMode;
 
 fn assert_requests(source: &str) {
+    assert_requests_in_file("handler.js", source);
+}
+
+fn assert_requests_in_file(filename: &str, source: &str) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("handler.js"), source).unwrap();
+    std::fs::write(dir.path().join(filename), source).unwrap();
     let results = scan_fixture_dir(dir.path(), AnalysisMode::Full);
     for (line, marker) in source.lines().enumerate().filter_map(|(line, text)| {
         text.rsplit_once("// ")
@@ -190,6 +194,46 @@ app.get('/unstable-coercion', (req, res) => {
     if (!/^docs\.example\.invalid$/.test(new URL(String(raw)).hostname)) return;
     axios.request({url: String(raw), maxRedirects: 0}); // report
 });
+"#,
+    );
+}
+
+#[test]
+fn hostname_guard_follows_an_immutable_header_through_a_local_getter() {
+    assert_requests_in_file(
+        "handler.ts",
+        r#"
+import { Request, Response } from 'express';
+import * as socket from 'node:net';
+
+export const readHeader = (req: Request, res: Response) => {
+    const input = (req.headers.origin as string) || '';
+    const wrapper = {get value() { return input; }};
+    const data = wrapper.value;
+    let host = '';
+    try { host = new URL(String(data)).hostname; }
+    catch { return; }
+    if (!/^docs\.example\.invalid$/.test(host)) return;
+    const target = data;
+    socket.connect(443, new URL(String(target)).hostname); // clean
+};
+
+export const readOpaqueValue = (req: Request, res: Response) => {
+    const input = loadDestination(req.headers.origin);
+    const wrapper = {get value() { return input; }};
+    const data = wrapper.value;
+    if (new URL(String(data)).hostname !== 'docs.example.invalid') return;
+    socket.connect(443, new URL(String(data)).hostname); // report
+};
+
+export const observeGetter = (req: Request, res: Response) => {
+    const input = req.headers.origin || '';
+    const wrapper = {get value() { return input; }};
+    inspect(wrapper);
+    const data = wrapper.value;
+    if (new URL(String(data)).hostname !== 'docs.example.invalid') return;
+    socket.connect(443, new URL(String(data)).hostname); // report
+};
 "#,
     );
 }

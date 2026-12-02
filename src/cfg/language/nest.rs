@@ -646,12 +646,18 @@ pub(in crate::cfg) fn is_string_input(value: Node, code: &[u8]) -> bool {
     root.is_some_and(|root| validated_string_field(root, class_name, field, code))
 }
 
-/// Query values may be non-strings, but plain parsed query data cannot
-/// supply a callable trim method. Only a successful string trim is used.
-pub(in crate::cfg) fn is_plain_query_input(value: Node, code: &[u8]) -> bool {
-    let Some((route, _, "Query", call)) = input_binding(value, code) else {
+/// With the default HTTP parsers, query data and named body fields can
+/// contain non-strings but cannot provide their own callable trim method.
+pub(in crate::cfg) fn is_plain_request_input(value: Node, code: &[u8]) -> bool {
+    let Some((route, parameter, role, call)) = input_binding(value, code) else {
         return false;
     };
+    if role == "Body" {
+        return is_plain_body_field(&route, parameter, call, code);
+    }
+    if role != "Query" {
+        return false;
+    }
     matches!(
         extract_arg_string_literals(call, code).as_slice(),
         [Some(_)]
@@ -665,6 +671,90 @@ pub(in crate::cfg) fn is_plain_query_input(value: Node, code: &[u8]) -> bool {
                         decorator_call(decorator, code, &route.imports)
                             .is_some_and(|(name, _)| name == "UsePipes")
                     })
+            })
+}
+
+fn is_plain_body_field(
+    route: &NestRoute<'_, '_>,
+    parameter: Node,
+    call: Node,
+    code: &[u8],
+) -> bool {
+    let Some((params, args)) = parameter
+        .parent()
+        .zip(call.child_by_field_name("arguments"))
+    else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut arguments = args
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let Some(field) = arguments.next().and_then(|node| string_literal(node, code)) else {
+        return false;
+    };
+    if arguments.next().is_some()
+        || field.is_empty()
+        || !field
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || matches!(field, "__proto__" | "prototype" | "constructor")
+        || params
+            .named_children(&mut params.walk())
+            .filter(|param| !param.is_extra())
+            .count()
+            != 1
+        || route
+            .class
+            .named_children(&mut route.class.walk())
+            .any(|node| node.fkind() == "class_heritage")
+    {
+        return false;
+    }
+
+    let Some(method) = params.parent() else {
+        return false;
+    };
+    let Some(root) = std::iter::successors(Some(route.class), |node| node.parent()).last() else {
+        return false;
+    };
+    // Application-level configuration or request middleware can replace a
+    // parsed field before this route receives it.
+    let custom_pipeline = [
+        "NestFactory",
+        "APP_PIPE",
+        "APP_GUARD",
+        "APP_INTERCEPTOR",
+        "MiddlewareConsumer",
+        "useBodyParser",
+        "useGlobalPipes",
+        "useGlobalGuards",
+        "useGlobalInterceptors",
+    ];
+    if !js_host_guard::stable_builtins_except(root, code, |_| false)
+        || custom_pipeline
+            .iter()
+            .any(|name| code.windows(name.len()).any(|text| text == name.as_bytes()))
+    {
+        return false;
+    }
+    let standard_decorator = |decorator| {
+        decorator_call(decorator, code, &route.imports).is_some_and(|(name, _)| {
+            ROUTES.contains(&name) || matches!(name, "Controller" | "UseFilters")
+        })
+    };
+    std::iter::successors(method.prev_named_sibling(), |node| {
+        node.prev_named_sibling()
+    })
+    .take_while(|node| matches!(node.fkind(), "decorator" | "comment"))
+    .filter(|node| node.fkind() == "decorator")
+    .all(standard_decorator)
+        && [Some(route.class), route.class.parent()]
+            .into_iter()
+            .flatten()
+            .all(|node| {
+                node.children_by_field_name("decorator", &mut node.walk())
+                    .all(standard_decorator)
             })
 }
 

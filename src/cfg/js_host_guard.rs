@@ -143,7 +143,7 @@ fn checked_destination(call: Node, imports: &[RawJsImport], code: &[u8]) -> Opti
     }
 }
 
-fn module_function<'c>(
+pub(super) fn module_function<'c>(
     call: Node,
     imports: &'c [RawJsImport],
     code: &'c [u8],
@@ -184,7 +184,16 @@ fn module_function<'c>(
                         .take(4)
                         .any(|ancestor| ancestor.fkind() == "import_statement")
             })?;
-            if !namespace_uses_are_calls(binding, name, code) {
+            if std::iter::successors(binding.parent(), |node| node.parent())
+                .take(4)
+                .any(|node| {
+                    matches!(node.fkind(), "import_statement" | "import_specifier")
+                        && node
+                            .children(&mut node.walk())
+                            .any(|child| child.fkind() == "type")
+                })
+                || !namespace_uses_are_calls(binding, name, code)
+            {
                 return None;
             }
             (import.source_spec.as_str(), import.exported.as_str())
@@ -437,7 +446,10 @@ fn string_origin<'t>(
 }
 
 fn primitive_string(value: Node, imports: &[RawJsImport], code: &[u8]) -> bool {
-    if js_known_string_receiver(value, code) {
+    if js_known_string_receiver(value, code)
+        || local_getter_value(value, code)
+            .is_some_and(|value| js_known_string_receiver(value, code))
+    {
         return true;
     }
     if value.fkind() != "call_expression" {
@@ -470,6 +482,55 @@ fn primitive_string(value: Node, imports: &[RawJsImport], code: &[u8]) -> bool {
         ),
         _ => false,
     }
+}
+
+fn local_getter_value<'t>(read: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let (object, property) = member(read, code)?;
+    let name = identifier(object, code)?;
+    let binding = lexical_binding(object, code, true)?;
+    if !only_named_uses(
+        binding.parent()?.parent()?.parent()?,
+        name,
+        &[binding, object],
+        code,
+    ) {
+        return None;
+    }
+    let literal = unwrap_parens(binding.parent()?.child_by_field_name("value")?);
+    if literal.fkind() != "object" {
+        return None;
+    }
+    let entries = children(literal);
+    let [getter] = entries.as_slice() else {
+        return None;
+    };
+    if getter.fkind() != "method_definition"
+        || !getter
+            .children(&mut getter.walk())
+            .any(|child| child.fkind() == "get")
+        || !children(getter.child_by_field_name("parameters")?).is_empty()
+        || getter.child_by_field_name("name").is_none_or(|key| {
+            key.fkind() != "property_identifier" || node_str(key, code) != Some(property)
+        })
+    {
+        return None;
+    }
+    let body = children(getter.child_by_field_name("body")?);
+    let [statement] = body.as_slice() else {
+        return None;
+    };
+    if statement.fkind() != "return_statement" {
+        return None;
+    }
+    let returned = unwrap_parens(statement.named_child(0)?);
+    let name = identifier(returned, code)?;
+    // A getter with no parameters or locals resolves its one reference in
+    // the surrounding block. Require a private object and immutable value.
+    let origin = lexical_binding_at(name, literal, code, true)?;
+    if origin.fkind() != "identifier" {
+        return None;
+    }
+    origin.parent()?.child_by_field_name("value")
 }
 
 fn split_string(value: Node, code: &[u8]) -> bool {
@@ -534,12 +595,21 @@ fn data_object<'t, 'c>(
 
 fn lexical_binding<'t>(reference: Node<'t>, code: &[u8], constant: bool) -> Option<Node<'t>> {
     let name = node_str(reference, code)?;
-    let mut statement = local_statement(reference)?;
+    lexical_binding_at(name, reference, code, constant)
+}
+
+fn lexical_binding_at<'t>(
+    name: &str,
+    site: Node<'t>,
+    code: &[u8],
+    constant: bool,
+) -> Option<Node<'t>> {
+    let mut statement = local_statement(site)?;
     loop {
         let scope = statement.parent()?;
         if let Some(binding) = declaration_in(scope, name, code) {
             let value = binding.parent()?.child_by_field_name("value")?;
-            if value.end_byte() > reference.start_byte() || (constant && !is_const(binding)) {
+            if value.end_byte() > site.start_byte() || (constant && !is_const(binding)) {
                 return None;
             }
             // Destructuring is supported only for a single leading element.

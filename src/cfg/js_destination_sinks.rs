@@ -7,7 +7,8 @@ use super::literals::{
     destination_field_reading_source, extract_destination_field_pairs, find_call_node,
     is_unshadowed_string,
 };
-use super::{BodyCfg, NodeInfo, collect_js_declared_names};
+use super::lower::sink_labels::SinkSlots;
+use super::{BodyCfg, CalleeNesting, NodeInfo, collect_js_declared_names};
 use crate::labels::{Cap, DataLabel, Kind};
 use crate::resolve::RawJsImport;
 use tree_sitter::{Node, Tree};
@@ -79,6 +80,97 @@ pub(super) fn label_calls(bodies: &mut [BodyCfg], tree: &Tree, lang: &str, code:
             }
         }
     }
+}
+
+pub(super) fn suppress_confined_unlinks(
+    bodies: &mut [BodyCfg],
+    tree: &Tree,
+    lang: &str,
+    code: &[u8],
+) {
+    if !code
+        .windows(b"unlinkSync".len())
+        .any(|window| window == b"unlinkSync")
+    {
+        return;
+    }
+    let root = tree.root_node();
+    let imports: Vec<_> = crate::resolve::walk_js_top_level_imports(tree, code)
+        .into_iter()
+        .filter(|import| matches!(import.source_spec.as_str(), "fs" | "node:fs"))
+        .collect();
+    if imports.is_empty()
+        || root.has_error()
+        || !super::js_host_guard::stable_builtins_except(root, code, |_| false)
+    {
+        return;
+    }
+
+    for body in bodies {
+        for info in body.graph.node_weights_mut() {
+            if info.call.callee_nesting != CalleeNesting::Own
+                || !info.taint.labels.iter().any(
+                    |label| matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::FILE_IO)),
+                )
+            {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(call) = root
+                .descendant_for_byte_range(start, end)
+                .and_then(|node| find_call_node(node, lang))
+                .filter(|call| {
+                    info.call
+                        .callee_span
+                        .is_none_or(|span| span == (call.start_byte(), call.end_byte()))
+                })
+            else {
+                continue;
+            };
+            if confined_unlink(call, &imports, code).is_some() {
+                SinkSlots {
+                    labels: &mut info.taint.labels,
+                    payload_args: &mut info.call.sink_payload_args,
+                    gate_filters: &mut info.call.gate_filters,
+                    destination_uses: &mut info.call.destination_uses,
+                    reaching_uses: &mut info.call.sink_reaching_uses,
+                }
+                .strip_sink_cap(Cap::FILE_IO);
+            }
+        }
+    }
+}
+
+fn confined_unlink(call: Node, imports: &[RawJsImport], code: &[u8]) -> Option<()> {
+    if !call
+        .parent()
+        .is_some_and(|parent| parent.fkind() == "expression_statement")
+        || !matches!(
+            super::js_host_guard::module_function(call, imports, code),
+            Some(("fs", "default" | "*", Some("unlinkSync")) | ("fs", "unlinkSync", None))
+        )
+        || arg_at(call, 1).is_some()
+    {
+        return None;
+    }
+    let (prefix, filename) = js_concat(arg_at(call, 0)?)?;
+    if prefix.fkind() != "string" {
+        return None;
+    }
+    let prefix = node_str(prefix, code)?;
+    let directory = prefix
+        .get(1..prefix.len().checked_sub(1)?)?
+        .strip_prefix('/')?
+        .strip_suffix('/')?;
+    // unlinkSync unlinks the final name itself, including a symlink. The
+    // checked string occupies that entire name under a fixed POSIX directory.
+    (directory.split('/').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }) && guarded_literal_token(filename, code))
+    .then_some(())
 }
 
 fn arg_at(call: Node, position: usize) -> Option<Node> {
@@ -256,14 +348,8 @@ pub(super) fn sqlite_sink_call<'t>(
                     .map(unwrap_ts_expression_wrappers)
                     .is_some_and(|value| value.fkind() == "string")
                 || sqlite_order_by_operand(sql, code).is_some_and(|column| {
-                    (sqlite_quoted_identifier(column, code) || sqlite_allowed_token(column, code))
-                        && std::iter::successors(Some(call), |node| node.parent())
-                            .last()
-                            .is_some_and(|root| {
-                                super::js_host_guard::stable_builtins_except(root, code, |node| {
-                                    is_global_cache_initialization(node, code)
-                                })
-                            })
+                    (sqlite_quoted_identifier(column, code) || guarded_literal_token(column, code))
+                        && sqlite_builtins_stable(call, code)
                 })
             {
                 return None;
@@ -292,6 +378,16 @@ pub(super) fn sqlite_sink_call<'t>(
         }
         call = (receiver.fkind() == "call_expression").then_some(receiver)?;
     }
+}
+
+fn sqlite_builtins_stable(site: Node, code: &[u8]) -> bool {
+    std::iter::successors(Some(site), |node| node.parent())
+        .last()
+        .is_some_and(|root| {
+            super::js_host_guard::stable_builtins_except(root, code, |node| {
+                is_global_cache_initialization(node, code)
+            })
+        })
 }
 
 /// A literal, application-named cache property initialized with a
@@ -400,7 +496,7 @@ fn sqlite_quoted_identifier(column: Node, code: &[u8]) -> bool {
         })
 }
 
-fn sqlite_allowed_token(column: Node, code: &[u8]) -> bool {
+fn guarded_literal_token(column: Node, code: &[u8]) -> bool {
     let Some(init) = previous_const(column, code) else {
         return false;
     };
