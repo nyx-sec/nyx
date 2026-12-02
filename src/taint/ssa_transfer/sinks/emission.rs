@@ -676,36 +676,6 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             continue;
         }
 
-        // XPath resolver-binding suppression.  An XPath `evaluate` /
-        // `compile` sink whose receiver was provably bound to an
-        // `XPathVariableResolver` is treated as parameterised and the
-        // XPATH_INJECTION bit is stripped.  Mirrors the XXE config-fact
-        // shape above.  Only fires when the receiver also carries
-        // `TypeKind::XPathClient` (gates the suppression behind
-        // type-fact disambiguation so a generic `obj.evaluate(...)`
-        // matched as XPATH_INJECTION via name-only labelling does not
-        // accidentally clear).
-        if sink_caps.intersects(Cap::XPATH_INJECTION) {
-            if let SsaOp::Call {
-                receiver: Some(rv), ..
-            } = &inst.op
-            {
-                if let Some(xpc) = transfer.xpath_config {
-                    let receiver_is_xpath = transfer
-                        .type_facts
-                        .and_then(|tf| tf.get_type(*rv))
-                        .map(|kind| matches!(kind, crate::ssa::type_facts::TypeKind::XPathClient))
-                        .unwrap_or(false);
-                    if receiver_is_xpath && crate::ssa::xpath_config::xpath_safe(Some(*rv), xpc) {
-                        sink_caps &= !Cap::XPATH_INJECTION;
-                    }
-                }
-            }
-        }
-        if sink_caps.is_empty() {
-            continue;
-        }
-
         // Prototype-pollution suppression (flow-sensitive).
         // `Object.create(null)` produces a `NullPrototypeObject`-typed
         // value; subscript writes to such an object cannot pollute

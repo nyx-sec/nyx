@@ -62,9 +62,6 @@ pub struct OptimizeResult {
     pub xml_parser_config: xml_config::XmlParserConfigResult,
     /// XPath-receiver configuration facts: per-receiver SSA value
     /// `has_resolver` flag set by `setXPathVariableResolver` calls.
-    /// Consumed by the SSA taint engine to suppress XPATH_INJECTION on
-    /// `evaluate` / `compile` sinks whose receiver was provably bound
-    /// to a variable resolver (parameterised XPath shape).
     #[serde(default)]
     pub xpath_config: xpath_config::XPathConfigResult,
     /// Base-variable alias groups from copy propagation.

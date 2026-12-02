@@ -2,7 +2,7 @@ use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
-use crate::cfg::lower::calls::apply_arg_source_bindings;
+use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::control_flow::{build_preproc_group, try_lower_html_return};
 use crate::cfg::lower::emit::{
     build_alternative_chain, create_body_graph, lower_loop_update,
@@ -1833,6 +1833,22 @@ pub(in crate::cfg) fn build_sub<'a>(
                 analysis_rules,
                 preds,
             );
+            let effective_preds = if kind == StmtKind::Call
+                && lang == "java"
+                && let Some(last) = pre_emit_nested_sinks(
+                    g,
+                    ast,
+                    lang,
+                    code,
+                    enclosing_func,
+                    analysis_rules,
+                    &effective_preds,
+                    EdgeKind::Seq,
+                ) {
+                SmallVec::from_slice(&[last])
+            } else {
+                effective_preds
+            };
             let n = push_node(
                 g,
                 kind,

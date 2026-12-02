@@ -2535,8 +2535,8 @@ pub(in crate::cfg) fn push_node<'a>(
     #[cfg(feature = "dynamic")]
     // Java receivers typed only by a declaration (injected fields, formals,
     // locals bound to an untyped call).  Skipped when the node already has a
-    // sink: type-qualified resolution only runs on calls with none. Retain
-    // receiver types for XPath resolver facts and Java response-write checks.
+    // sink: type-qualified resolution only runs on calls with none. XPath
+    // and Java response-write sinks also retain their declared receiver type.
     let receiver_decl_type = match lang {
         "java"
             if java_xpath_call.is_some()
@@ -2556,8 +2556,8 @@ pub(in crate::cfg) fn push_node<'a>(
     #[cfg(not(feature = "dynamic"))]
     // Java receivers typed only by a declaration (injected fields, formals,
     // locals bound to an untyped call).  Skipped when the node already has a
-    // sink: type-qualified resolution only runs on calls with none. Retain
-    // receiver types for XPath resolver facts and Java response-write checks.
+    // sink: type-qualified resolution only runs on calls with none. XPath
+    // and Java response-write sinks also retain their declared receiver type.
     let mut receiver_decl_class = None;
 
     #[cfg(not(feature = "dynamic"))]

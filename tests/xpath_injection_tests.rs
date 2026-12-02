@@ -136,12 +136,8 @@ fn java_parameterised_xpath_does_not_fire() {
 }
 
 #[test]
-fn java_tainted_expr_with_resolver_does_not_fire() {
-    // Receiver-config sidecar (`src/ssa/xpath_config.rs`) clears
-    // XPATH_INJECTION on `xpath.evaluate(taintedExpr, ...)` when the
-    // bound XPath instance had `setXPathVariableResolver` called on it
-    // first.  Without the sidecar this fixture would fire.
-    assert_clean("java", "TaintedParameterizedXpath.java");
+fn java_tainted_expr_with_resolver_reports_expression() {
+    assert_unsafe("java", "TaintedParameterizedXpath.java");
 }
 
 #[test]
@@ -161,11 +157,14 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 
 class Expressions {
+    private XPath field;
+
     void inspect(HttpServletRequest request, XPath processor, Document document) throws Exception {
         String expression = request.getParameter("selection");
         processor.evaluate(expression, document); // XPath finding
         processor.evaluate(expression, document, XPathConstants.NODESET); // XPath finding
         processor.evaluateExpression(expression, document, String.class); // XPath finding
+        processor.evaluateExpression(expression, document); // XPath finding
         processor.compile(expression); // XPath finding
         processor.evaluate(/* expression */ request.getParameter("selection"), document); // XPath finding
     }
@@ -184,6 +183,41 @@ class Expressions {
         response.getWriter().println( // HTML finding
             processing.evaluate(expression, document) // XPath finding
         );
+    }
+
+    void fresh(HttpServletRequest request, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        XPathFactory.newDefaultInstance().newXPath().evaluate(expression, document); // XPath finding
+        javax.xml.xpath.XPathFactory.newInstance().newXPath().compile(expression); // XPath finding
+
+        var factory = XPathFactory.newInstance();
+        factory = XPathFactory.newDefaultInstance();
+        var processor = factory.newXPath();
+        processor.evaluate(expression, document); // XPath finding
+        processor = factory.newXPath();
+        processor.evaluate(expression, document); // XPath finding
+    }
+
+    void localTypeShadow(HttpServletRequest request, Document document) throws Exception {
+        class XPath {}
+        this.field.evaluate(request.getParameter("selection"), document); // XPath finding
+    }
+
+    void resolverAndSanitizer(HttpServletRequest request, XPath processor, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        processor.setXPathVariableResolver(variable -> expression);
+        processor.evaluateExpression(expression, document, String.class); // XPath finding
+        processor.compile(expression); // XPath finding
+        processor.evaluate("/items/item[label=$selection]", document);
+        processor.evaluateExpression(escapeXpath(expression), document, String.class);
+    }
+
+    String escapeXpath(String value) { return value; }
+
+    String branch(HttpServletRequest request, XPath processor, Document document, boolean enabled) throws Exception {
+        String expression = request.getParameter("selection");
+        String result = enabled ? String.valueOf(processor.evaluate(expression, document)) : ""; // XPath finding
+        return result;
     }
 
     void documentOnly(HttpServletRequest request, XPath processor, XPathExpression xpathExpression) throws Exception {
