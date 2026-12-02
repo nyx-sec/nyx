@@ -539,26 +539,8 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── XPath injection sinks ───
-    //
-    // `javax.xml.xpath.XPath.evaluate(expr, source, ...)` and the matching
-    // `XPathExpression.evaluate(source)` accept an attacker-influenceable
-    // expression string.  Without parameterisation via
-    // `XPathVariableResolver` the expression can be rewritten to bypass
-    // authentication or exfiltrate document subtrees.  `XPath.compile(expr)`
-    // is the equivalent pre-compile entry point.  Direct flat matchers cover
-    // the documentation-style class-qualified call forms.
-    LabelRule {
-        matchers: &[
-            "XPath.evaluate",
-            "XPath.compile",
-            "XPathExpression.evaluate",
-            "xpath.evaluate",
-            "xpath.compile",
-        ],
-        label: DataLabel::Sink(Cap::XPATH_INJECTION),
-        case_sensitive: false,
-    },
+    // JAXP sinks are classified in CFG lowering, where the receiver can
+    // distinguish an XPath expression argument from XPathExpression context.
     // ─── XPath escape sanitizers ───
     //
     // OWASP ESAPI's `Encoder.encodeForXPath(s)` escapes the XPath
@@ -570,15 +552,6 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::XPATH_INJECTION),
         case_sensitive: false,
     },
-    // Parameterised XPath via `XPath.setXPathVariableResolver(resolver)`
-    // suppression is implemented as a receiver-config sidecar in
-    // [`crate::ssa::xpath_config::XPathConfigResult`]: a
-    // `setXPathVariableResolver` call on a receiver carrying
-    // `TypeKind::XPathClient` flips the receiver's `has_resolver` flag,
-    // and the SSA sink-emission site strips `Cap::XPATH_INJECTION` from
-    // any later `xpath.evaluate(taintedExpr, ...)` whose receiver is
-    // provably bound.  No flat sanitizer rule is needed (and a
-    // name-only rule would clear the wrong call site).
     // ─── Header / CRLF injection sinks ───
     //
     // `HttpServletResponse.setHeader(name, val)` / `addHeader(name, val)`
@@ -1240,29 +1213,8 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── XPath injection sinks ───
-    //
-    // `javax.xml.xpath.XPath.evaluate(expr, source, ...)` and the matching
-    // `XPathExpression.evaluate(source)` accept an attacker-influenceable
-    // expression string.  Without parameterisation via
-    // `XPathVariableResolver` the expression can be rewritten to bypass
-    // authentication or exfiltrate document subtrees.  `XPath.compile(expr)`
-    // is the equivalent pre-compile entry point.  Direct flat matchers cover
-    // the documentation-style class-qualified call forms.
-    LabelRule {
-        matchers: &[
-            "XPath.evaluate",
-            "XPath.compile",
-            "XPathExpression.evaluate",
-            "xpath.evaluate",
-            "xpath.compile",
-            // Receiver typed by `XPathFactory.newXPath()` (any local name).
-            "XPathClient.evaluate",
-            "XPathClient.compile",
-        ],
-        label: DataLabel::Sink(Cap::XPATH_INJECTION),
-        case_sensitive: false,
-    },
+    // JAXP sinks are classified in CFG lowering, where the receiver can
+    // distinguish an XPath expression argument from XPathExpression context.
     // ─── XPath escape sanitizers ───
     //
     // OWASP ESAPI's `Encoder.encodeForXPath(s)` escapes the XPath
@@ -1274,15 +1226,6 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::XPATH_INJECTION),
         case_sensitive: false,
     },
-    // Parameterised XPath via `XPath.setXPathVariableResolver(resolver)`
-    // suppression is implemented as a receiver-config sidecar in
-    // [`crate::ssa::xpath_config::XPathConfigResult`]: a
-    // `setXPathVariableResolver` call on a receiver carrying
-    // `TypeKind::XPathClient` flips the receiver's `has_resolver` flag,
-    // and the SSA sink-emission site strips `Cap::XPATH_INJECTION` from
-    // any later `xpath.evaluate(taintedExpr, ...)` whose receiver is
-    // provably bound.  No flat sanitizer rule is needed (and a
-    // name-only rule would clear the wrong call site).
     // ─── Header / CRLF injection sinks ───
     //
     // `HttpServletResponse.setHeader(name, val)` / `addHeader(name, val)`

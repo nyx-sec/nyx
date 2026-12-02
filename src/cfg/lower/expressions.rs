@@ -1,5 +1,5 @@
 use crate::cfg::file::ternary_split_lang;
-use crate::cfg::lower::calls::apply_arg_source_bindings;
+use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::emit::{
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
 };
@@ -449,6 +449,20 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
             analysis_rules,
             &effective_preds,
         )
+    } else if kind == StmtKind::Call
+        && lang == "java"
+        && let Some(last) = pre_emit_nested_sinks(
+            g,
+            ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            &effective_preds,
+            EdgeKind::Seq,
+        )
+    {
+        (SmallVec::from_slice(&[last]), Vec::new(), Vec::new())
     } else {
         (effective_preds, Vec::new(), Vec::new())
     };
