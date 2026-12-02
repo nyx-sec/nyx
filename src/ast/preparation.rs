@@ -1,6 +1,8 @@
 //! Scan-local reuse of parsing and CFG construction across unindexed passes.
 
-use super::{ParsedFile, ParsedSource};
+use super::parsed_file::ParsedFile;
+use super::paths::scan_relative_path;
+use super::source::ParsedSource;
 use crate::cfg::{FileCfg, NodeInfo};
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
@@ -166,7 +168,7 @@ impl Preparation<'_> {
             snapshot.slug,
             bytes,
             path,
-            super::scan_relative_path(path, scan_root),
+            scan_relative_path(path, scan_root),
         );
         Some(ParsedFile {
             source,
