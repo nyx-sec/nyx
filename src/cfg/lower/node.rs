@@ -1930,14 +1930,24 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.retain(|l| !matches!(l, DataLabel::Source(_)));
     }
 
-    // Capture constant text for SSA constant propagation: when this node
-    // defines a variable from a syntactic literal (no identifier uses),
-    // extract the raw literal text from the AST.  Also capture the
-    // argument of a const-return (`return []`) so the SSA const-return
-    // synthesis can emit `Const(Some(text))` instead of `Const(None)`,
-    // surfacing the literal text to downstream container-literal
-    // detection.
-    let const_text = if rmw.is_some() {
+    let java_list_literal = if lang == "java"
+        && labels.is_empty()
+        && defines.is_some()
+        && extra_defines.is_empty()
+        && rmw.is_none()
+    {
+        java_literal_lists::assignment_reads_literal(ast, code)
+    } else {
+        None
+    };
+    // Preserve literal text for constant assignments and returns. The SSA
+    // constant operation also exposes the literal to collection analysis.
+    let const_text = if let Some(literal) = java_list_literal {
+        // This definition observes one literal slot. The list and all its
+        // writes retain their existing data flow.
+        uses.clear();
+        Some(literal.to_owned())
+    } else if rmw.is_some() {
         None
     } else if (defines.is_some() && uses.is_empty())
         || (kind == StmtKind::Return && uses.is_empty())
@@ -2006,17 +2016,14 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let mut callee = if kind == StmtKind::Call
-        || !labels.is_empty()
-        || header_call_propagates
-        || java_exists_call
-        || pathlib_operand.is_some()
-        || python_config_access.is_some()
-    {
-        Some(text.clone())
-    } else {
-        None
-    };
+    let mut callee = (java_list_literal.is_none()
+        && (kind == StmtKind::Call
+            || !labels.is_empty()
+            || header_call_propagates
+            || java_exists_call
+            || pathlib_operand.is_some()
+            || python_config_access.is_some()))
+    .then(|| text.clone());
     // C / C++ `cmp(a, b)` where `cmp` is a function-pointer variable or
     // parameter of the enclosing function.  The name stands for whatever the
     // pointer holds, so it must not resolve to an unrelated function that
