@@ -78,6 +78,16 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
+    if lang == "python"
+        && labels.is_empty()
+        && let Some(source) = scope
+            .and_then(|node| find_call_node(node, lang))
+            .and_then(|call| python_request::typed_accessor_source(call, code))
+        && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
+    {
+        labels.push(label);
+        text = format!("{source}.get");
+    }
 
     // Resolve Java sinks that depend on receiver and overload before looking
     // for nested labels, so an inline source or sanitizer keeps its own call.
@@ -1633,10 +1643,25 @@ pub(in crate::cfg) fn push_node<'a>(
     // Python call shapes the flat sink labels cannot tell apart from the
     // dangerous ones: `make_response(render_template(..))`, a JSON
     // `HttpResponse`, `yaml.load(f, Loader=yaml.SafeLoader)`.
+    let flask_html_body_uses = if lang == "python"
+        && inner_callee_span.is_none()
+        && !extra.is_some_and(|rules| {
+            rules.iter().any(|rule| {
+                matches!(rule.label, DataLabel::Sink(caps) if caps.contains(Cap::HTML_ESCAPE))
+            })
+        }) {
+        call_ast.and_then(|call| python_flask_html::make_response_tuple_body_uses(call, code))
+    } else {
+        None
+    };
+    if flask_html_body_uses.is_some() && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     if lang == "python"
         && let Some(cn) = call_ast
         && let Some(san) =
             python_shapes::safe_shape_sanitizer(&text, cn, code, extra, labels.as_slice())
+        && (flask_html_body_uses.is_none() || san != DataLabel::Sanitizer(Cap::HTML_ESCAPE))
     {
         labels.push(san);
     }
@@ -2016,12 +2041,20 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let python_imported_method = if lang == "python" && inner_callee_span.is_none() {
+        call_ast
+            .and_then(|call| python_request::imported_method(call, code))
+            .map(Box::new)
+    } else {
+        None
+    };
     let mut callee = (java_list_literal.is_none()
         && (kind == StmtKind::Call
             || !labels.is_empty()
             || header_call_propagates
             || java_exists_call
             || pathlib_operand.is_some()
+            || python_imported_method.is_some()
             || python_config_access.is_some()))
     .then(|| text.clone());
     // C / C++ `cmp(a, b)` where `cmp` is a function-pointer variable or
@@ -2200,6 +2233,8 @@ pub(in crate::cfg) fn push_node<'a>(
         || sink_payload_args.is_some()
         || c_header_call
         || python_config_access.is_some()
+        || python_imported_method.is_some()
+        || flask_html_body_uses.is_some()
         || pathlib_operand.is_some()
         || ldap_keyword_operand.is_some()
     {
@@ -2708,6 +2743,8 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_uses,
             receiver,
             python_config_access,
+            python_imported_method,
+            flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
@@ -2823,6 +2860,8 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_uses,
             receiver,
             python_config_access,
+            python_imported_method,
+            flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,

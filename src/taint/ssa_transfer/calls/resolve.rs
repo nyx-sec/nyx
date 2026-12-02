@@ -132,6 +132,36 @@ pub(in crate::taint::ssa_transfer) fn python_call_ldap_type(
     }
 }
 
+pub(in crate::taint::ssa_transfer) fn python_imported_method_source(
+    transfer: &SsaTaintTransfer,
+    target: &crate::cfg::PythonImportedMethod,
+) -> Cap {
+    use crate::symbol::FuncKind;
+
+    let Some(((module, class), summaries)) =
+        target.class.rsplit_once('.').zip(transfer.global_summaries)
+    else {
+        return Cap::empty();
+    };
+    let module = module.replace('.', "/");
+    let file = format!("{module}.py");
+    let package = format!("{module}/__init__.py");
+    let mut methods = summaries
+        .ssa_keys_by_qualified(Lang::Python, &file, &target.method)
+        .iter()
+        .chain(summaries.ssa_keys_by_qualified(Lang::Python, &package, &target.method))
+        .filter(|key| key.kind == FuncKind::Method && key.container == class);
+    let Some(method) = methods.next() else {
+        return Cap::empty();
+    };
+    if methods.next().is_some() {
+        return Cap::empty();
+    }
+    summaries
+        .get_ssa(method)
+        .map_or(Cap::empty(), |summary| summary.source_caps)
+}
+
 pub(in crate::taint::ssa_transfer) fn resolve_callee(
     transfer: &SsaTaintTransfer,
     callee: &str,

@@ -177,6 +177,124 @@ fn response_tuple_body<'tree>(expr: Node<'tree>, code: &[u8]) -> Option<Node<'tr
     Some(unwrap_parens(body))
 }
 
+pub(super) fn make_response_tuple_body_uses(call: Node, code: &[u8]) -> Option<Vec<String>> {
+    BINDINGS.with_borrow(|bindings| {
+        let bindings = bindings.as_ref()?;
+        let callee = bindings.qualify_imported_alias(call_target(call)?, code)?;
+        if !matches!(
+            callee.as_str(),
+            "flask.make_response" | "flask.helpers.make_response"
+        ) || bindings.attributes_may_be_written(&["make_response", "response_class"])
+        {
+            return None;
+        }
+        let args = call.child_by_field_name("arguments")?;
+        if args.has_error() {
+            return None;
+        }
+        let args = named(args)
+            .map(unwrap_parens)
+            .collect::<smallvec::SmallVec<[Node; 3]>>();
+        let tuple_parts;
+        let parts = if let [tuple] = args.as_slice() {
+            if tuple.fkind() != "tuple" {
+                return None;
+            }
+            tuple_parts = named(*tuple)
+                .map(unwrap_parens)
+                .collect::<smallvec::SmallVec<[Node; 3]>>();
+            tuple_parts.as_slice()
+        } else {
+            args.as_slice()
+        };
+        let plain_string = |node: Node| {
+            node.fkind() == "string" && !named(node).any(|n| n.fkind() == "interpolation")
+        };
+        let is_status = |node: Node| node.fkind() == "integer" || plain_string(node);
+        let (body, headers) = match parts {
+            [body, status] if is_status(*status) => (*body, None),
+            [body, headers] => (*body, Some(*headers)),
+            [body, status, headers] if is_status(*status) => (*body, Some(*headers)),
+            _ => return None,
+        };
+        if headers.is_some_and(|headers| {
+            !matches!(headers.fkind(), "dictionary" | "list" | "tuple")
+                || !named(headers).all(|entry| {
+                    let (key, value) = match (headers.fkind(), entry.fkind()) {
+                        ("dictionary", "pair") => (
+                            entry.child_by_field_name("key"),
+                            entry.child_by_field_name("value"),
+                        ),
+                        ("list" | "tuple", "list" | "tuple") if named(entry).count() == 2 => {
+                            (entry.named_child(0), entry.named_child(1))
+                        }
+                        _ => return false,
+                    };
+                    key.map(unwrap_parens).is_some_and(plain_string)
+                        && value.map(unwrap_parens).is_some_and(|value| {
+                            value.fkind() == "identifier" || plain_string(value)
+                        })
+                })
+        }) {
+            return None;
+        }
+        if headers.is_some_and(|headers| non_html_headers(headers, code)) {
+            return Some(Vec::new());
+        }
+        match body.fkind() {
+            "identifier" => Some(vec![written_name(body, code)?.to_owned()]),
+            "string" if plain_string(body) => Some(Vec::new()),
+            _ => None,
+        }
+    })
+}
+
+/// The preceding make_response already checked this response's body. An
+/// intervening statement or cleanup can modify it before Flask sends it.
+fn returns_checked_response(
+    ret: Node,
+    expr: Node,
+    preds: &[NodeIndex],
+    graph: &Cfg,
+    code: &[u8],
+) -> bool {
+    let [pred] = preds else {
+        return false;
+    };
+    let prior = &graph[*pred];
+    if prior.call.flask_html_body_uses.is_none() {
+        return false;
+    }
+    let has_cleanup = std::iter::successors(ret.parent(), |node| node.parent())
+        .take_while(|node| node.fkind() != "function_definition")
+        .any(|node| matches!(node.fkind(), "try_statement" | "with_statement"));
+    if has_cleanup {
+        return false;
+    }
+    let expr = unwrap_parens(expr);
+    let span_contains =
+        |node: Node| prior.ast.span.0 <= node.start_byte() && node.end_byte() <= prior.ast.span.1;
+    if expr.fkind() == "call" {
+        return span_contains(expr);
+    }
+    if expr.fkind() != "identifier" || prior.taint.defines.as_deref() != written_name(expr, code) {
+        return false;
+    }
+    let previous =
+        std::iter::successors(ret.prev_named_sibling(), |node| node.prev_named_sibling())
+            .find(|node| !node.is_extra());
+    previous.is_some_and(|stmt| {
+        span_contains(stmt)
+            && stmt.fkind() == "expression_statement"
+            && stmt
+                .named_child(0)
+                .filter(|assignment| assignment.fkind() == "assignment")
+                .and_then(|assignment| assignment.child_by_field_name("right"))
+                .map(unwrap_parens)
+                .is_some_and(|rhs| rhs.fkind() == "call")
+    })
+}
+
 fn is_non_html_body(expr: Node, code: &[u8], bindings: &PythonBindings, depth: u8) -> bool {
     if depth == 0 {
         return false;
@@ -466,6 +584,7 @@ pub(super) fn lower_return(
         };
         if let Some(expr) = ret.named_child(0)
             && is_flask_view(ret, code, bindings)
+            && !returns_checked_response(ret, expr, preds, graph, code)
         {
             let extra = analysis_rules.map(|rules| rules.extra_labels.as_slice());
             payload.read_response(expr, code, bindings, extra);

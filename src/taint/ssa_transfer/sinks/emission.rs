@@ -1149,6 +1149,19 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             }
             filter_iter.push((Cap::LDAP_INJECTION, Some(positions), None));
         }
+        let flask_body = info.call.flask_html_body_uses.is_some();
+        let flask_position = match &inst.op {
+            SsaOp::Call { args, .. } if flask_body => args.len().checked_sub(1).map(|idx| [idx]),
+            _ => None,
+        };
+        if let Some(position) = flask_position.as_ref()
+            && sink_caps.contains(Cap::HTML_ESCAPE)
+        {
+            for (caps, _, _) in &mut filter_iter {
+                caps.remove(Cap::HTML_ESCAPE);
+            }
+            filter_iter.push((Cap::HTML_ESCAPE, Some(position), None));
+        }
 
         if let Some(positions) = pathlib_filter.as_ref()
             && sink_caps.contains(Cap::FILE_IO)
@@ -1199,7 +1212,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 destination_override,
             );
             refine_exec_argv_array_shell_taint(inst, transfer.lang, &state, ssa, &mut tainted);
-            if let Some(ops) = &nested_operands {
+            if let Some(ops) = &nested_operands
+                && !(flask_body && filter_caps == Cap::HTML_ESCAPE)
+            {
                 operands::refine_sink_values(
                     ops,
                     info,
