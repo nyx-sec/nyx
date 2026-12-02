@@ -1,4 +1,4 @@
-use super::super as index;
+use crate::database::index;
 
 /// Helper: build a minimal CalleeSsaBody for DB tests.
 pub(super) fn make_test_callee_body(

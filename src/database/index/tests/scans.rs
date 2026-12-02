@@ -1,4 +1,4 @@
-use super::super as index;
+use crate::database::index;
 
 #[test]
 fn pass2_metrics_migrate_old_runs_and_round_trip_new_counts() {

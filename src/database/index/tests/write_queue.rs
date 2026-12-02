@@ -1,4 +1,4 @@
-use super::super as index;
+use crate::database::index;
 
 #[test]
 fn index_write_queue_serializes_parallel_writes() {

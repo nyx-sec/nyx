@@ -1,6 +1,6 @@
-use super::super as index;
 use super::bodies::{encoded_body_rows, make_test_callee_body};
 use super::summaries::make_test_ssa_summary;
+use crate::database::index;
 
 #[test]
 fn clear_and_vacuum_reset_tables() {

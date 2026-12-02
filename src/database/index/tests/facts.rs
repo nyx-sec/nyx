@@ -1,4 +1,4 @@
-use super::super as index;
+use crate::database::index;
 
 #[test]
 fn cross_package_imports_round_trip_via_replace_all_for_file() {

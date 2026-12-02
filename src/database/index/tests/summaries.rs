@@ -1,5 +1,5 @@
-use super::super as index;
 use super::bodies::{encoded_body_rows, make_test_callee_body};
+use crate::database::index;
 
 pub(super) fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSummary {
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};

@@ -1,5 +1,5 @@
-use super::super as index;
 use super::summaries::make_test_ssa_summary;
+use crate::database::index;
 
 #[test]
 fn indexer_should_scan_and_upsert_logic() {
