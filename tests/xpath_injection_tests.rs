@@ -351,6 +351,107 @@ def lxml_data():
 }
 
 #[test]
+fn python_lxml_proves_native_quote_replacement_in_the_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from flask import request
+from lxml import etree
+
+def queries(use_field, unrelated):
+    field = ""
+    for key in request.form.keys():
+        if "selected" in request.form.getlist(key):
+            field = key
+            break
+    if use_field:
+        label = field
+    else:
+        label = "default"
+    tree = etree.parse('items.xml')
+    quoted = f'.//item[@id=\'{label.replace('\'', '&apos;')}\']'
+    tree.xpath(quoted)
+    tree.xpath(_path=quoted)
+    raw = f".//item[@id='{label}']"
+    tree.xpath(raw)  # XPath finding
+    wrong = f'.//item[@id="{label.replace("\'", "&apos;")}"]'
+    tree.xpath(wrong)  # XPath finding
+    unrelated.xpath(quoted)  # XPath finding
+
+class CustomString(str):
+    def replace(self, old, new):
+        return self
+
+def custom_value(use_custom):
+    value = ""
+    for key in request.form.keys():
+        value = key
+        break
+    if use_custom:
+        value = CustomString(value)
+    tree = etree.parse('items.xml')
+    quoted = f".//item[@id='{value.replace("'", '&apos;')}']"
+    tree.xpath(quoted)  # XPath finding
+"#;
+    let monkeypatch = r#"
+from flask import request
+from lxml import etree
+
+def patched_parser(factory):
+    etree.parse = factory
+    for key in request.form.keys():
+        tree = etree.parse('items.xml')
+        quoted = f".//item[@id='{key.replace("'", '&apos;')}']"
+        tree.xpath(quoted)  # XPath finding
+"#;
+    let sources = [
+        ("quoted_xpath.py", source),
+        ("patched_xpath.py", monkeypatch),
+    ];
+    let config = xpath_test_config();
+    for (name, source) in sources {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let (cfg, _) = nyx_scanner::ast::build_cfg_for_file(&path, &config)
+            .unwrap()
+            .unwrap();
+        let actual: std::collections::BTreeSet<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|node| {
+                node.taint.labels.iter().any(|label| {
+                    matches!(label, nyx_scanner::labels::DataLabel::Sink(caps)
+                        if caps.contains(nyx_scanner::labels::Cap::XPATH_INJECTION))
+                })
+            })
+            .map(|node| {
+                source.as_bytes()[..node.ast.span.0]
+                    .iter()
+                    .filter(|byte| **byte == b'\n')
+                    .count()
+                    + 1
+            })
+            .collect();
+        let expected = source
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+            .collect();
+        assert_eq!(actual, expected, "{name}");
+    }
+    let raw_query_line = source
+        .lines()
+        .position(|line| line.contains("tree.xpath(raw)"))
+        .unwrap()
+        + 1;
+    assert!(scan_dir(dir.path()).iter().any(|finding| {
+        finding.path.ends_with("quoted_xpath.py")
+            && finding.line == raw_query_line
+            && finding.id.starts_with(RULE_PREFIX)
+    }));
+}
+
+#[test]
 fn python_xpath_reads_the_selected_dict_value() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"

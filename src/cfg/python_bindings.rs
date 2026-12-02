@@ -18,6 +18,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"pathlib",
             b"elementpath",
             b"configparser",
+            b"lxml",
         ]
         .into_iter()
         .any(mentions))
@@ -43,6 +44,8 @@ pub(crate) struct PythonBindings {
     scopes: HashMap<usize, HashMap<String, Vec<Binding>>>,
     imports: HashSet<String>,
     external_writes: HashSet<String>,
+    written_attributes: HashSet<String>,
+    uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
 }
@@ -56,9 +59,15 @@ struct Binding {
 enum BindingKind {
     Import(String),
     Value(Span),
+    Iteration(Span),
     Parameter(Span),
     ModuleFunction,
     Shadow,
+}
+
+pub(super) enum LocalValue<'tree> {
+    Assignment(Node<'tree>),
+    Iteration(Node<'tree>),
 }
 
 impl PythonBindings {
@@ -83,6 +92,16 @@ impl PythonBindings {
                 "import_statement" | "import_from_statement" => {
                     index.record_imports(node, parent, code);
                 }
+                "call" => {
+                    index.uses_attribute_setter |= node
+                        .child_by_field_name("function")
+                        .and_then(|function| {
+                            function.child_by_field_name("attribute").or(Some(function))
+                        })
+                        .is_some_and(|name| {
+                            matches!(name.utf8_text(code), Ok("setattr" | "delattr"))
+                        });
+                }
                 "assignment" => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let value = node.child_by_field_name("right");
@@ -100,9 +119,28 @@ impl PythonBindings {
                 }
                 "augmented_assignment" | "for_statement" | "for_in_clause" => {
                     if let Some(left) = node.child_by_field_name("left") {
-                        visit_targets(left, &mut |name| {
-                            index.record(parent, name, left.end_byte(), BindingKind::Shadow, code);
-                        });
+                        if node.kind() == "for_statement"
+                            && left.kind() == "identifier"
+                            && let Some(iterable) = node.child_by_field_name("right")
+                        {
+                            index.record(
+                                parent,
+                                left,
+                                left.end_byte(),
+                                BindingKind::Iteration(span(iterable)),
+                                code,
+                            );
+                        } else {
+                            visit_targets(left, &mut |name| {
+                                index.record(
+                                    parent,
+                                    name,
+                                    left.end_byte(),
+                                    BindingKind::Shadow,
+                                    code,
+                                );
+                            });
+                        }
                     }
                 }
                 "named_expression" | "as_pattern" => {
@@ -188,6 +226,51 @@ impl PythonBindings {
 
     pub(crate) fn imports_module(&self, module: &str) -> bool {
         self.imports.contains(module)
+    }
+
+    /// A proof that depends on native methods can rule out visible
+    /// attribute writes, including writes through aliases.
+    pub(super) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
+        self.uses_attribute_setter
+            || names
+                .iter()
+                .any(|name| self.written_attributes.contains(*name))
+    }
+
+    /// Check every possible origin of a local value, including writes from
+    /// different branches and prior loop iterations. Unsupported origins
+    /// (parameters, captures, imports, destructuring) fail the proof.
+    pub(super) fn all_local_values<'tree>(
+        &self,
+        identifier: Node<'tree>,
+        code: &[u8],
+        mut predicate: impl FnMut(LocalValue<'tree>) -> bool,
+    ) -> bool {
+        if identifier.kind() != "identifier" || self.has_non_ascii_identifiers {
+            return false;
+        }
+        let Ok(name) = identifier.utf8_text(code) else {
+            return false;
+        };
+        if self.external_writes.contains(name) {
+            return false;
+        }
+        let scope = std::iter::successors(identifier.parent(), |node| node.parent())
+            .find(|&node| is_scope(node));
+        let Some(bindings) = scope
+            .filter(|node| node.kind() == "function_definition")
+            .and_then(|node| self.scopes.get(&node.id()))
+            .and_then(|scope| scope.get(name))
+        else {
+            return false;
+        };
+        bindings.iter().all(|binding| match binding.kind {
+            BindingKind::Value(span) => node_at_span(identifier, span)
+                .is_some_and(|value| predicate(LocalValue::Assignment(value))),
+            BindingKind::Iteration(span) => node_at_span(identifier, span)
+                .is_some_and(|value| predicate(LocalValue::Iteration(value))),
+            _ => false,
+        })
     }
 
     /// Resolve a name or attribute rooted in a visible absolute import.
@@ -378,6 +461,15 @@ impl PythonBindings {
         kind: BindingKind,
         code: &[u8],
     ) {
+        if target.kind() == "attribute" {
+            if let Some(name) = target
+                .child_by_field_name("attribute")
+                .and_then(|node| node.utf8_text(code).ok())
+            {
+                self.written_attributes.insert(name.to_owned());
+            }
+            return;
+        }
         let Ok(name) = target.utf8_text(code) else {
             return;
         };
@@ -509,7 +601,7 @@ pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
 
 fn visit_targets<'t>(node: Node<'t>, use_name: &mut impl FnMut(Node<'t>)) {
     match node.kind() {
-        "identifier" => use_name(node),
+        "identifier" | "attribute" => use_name(node),
         "pattern_list"
         | "tuple_pattern"
         | "list_pattern"

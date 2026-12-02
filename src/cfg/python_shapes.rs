@@ -14,7 +14,7 @@
 //! dominates itself, the structural `cfg-unguarded-sink` one too, while the
 //! unsafe spellings keep their label.
 
-use super::python_bindings::{BINDINGS, PythonBindings, unparen};
+use super::python_bindings::{BINDINGS, LocalValue, PythonBindings, unparen};
 use super::{
     PythonLdapSearch, PythonValue, extract_const_keyword_arg, extract_const_string_arg,
     has_keyword_arg, text_of,
@@ -25,6 +25,31 @@ use tree_sitter::Node;
 
 /// A Flask request's form and query field names are user input.
 pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
+    let collection = flask_key_collection(iterable, code)?;
+    BINDINGS.with_borrow(|bindings| {
+        let bindings = bindings.as_ref()?;
+        if let Some(imported) = imported_flask_request_collection(collection, code, bindings) {
+            return Some(imported);
+        }
+        let receiver = collection.child_by_field_name("object")?;
+        let formal = bindings.parameter(receiver, code)?;
+        let annotation = formal.child_by_field_name("type")?;
+        let annotation = annotation.named_child(0).unwrap_or(annotation);
+        if !matches!(
+            bindings.qualify_imported_alias(annotation, code).as_deref(),
+            Some("flask.Request" | "flask.wrappers.Request")
+        ) {
+            return None;
+        }
+        let field = collection
+            .child_by_field_name("attribute")?
+            .utf8_text(code)
+            .ok()?;
+        flask_request_collection_source(field)
+    })
+}
+
+fn flask_key_collection<'tree>(iterable: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
     let call = unparen(iterable);
     if call.fkind() != "call" || call.has_error() {
         return None;
@@ -48,36 +73,28 @@ pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'
         return None;
     }
 
-    let collection = unparen(method.child_by_field_name("object")?);
-    BINDINGS.with_borrow(|bindings| {
-        let bindings = bindings.as_ref()?;
-        let qualified = bindings.qualify_imported_alias(collection, code);
-        let field = match qualified.as_deref().and_then(|path| path.rsplit_once('.')) {
-            Some(("flask.request" | "flask.globals.request", field)) => field,
-            _ => {
-                let receiver = collection.child_by_field_name("object")?;
-                let formal = bindings.parameter(receiver, code)?;
-                let annotation = formal.child_by_field_name("type")?;
-                let annotation = annotation.named_child(0).unwrap_or(annotation);
-                if !matches!(
-                    bindings.qualify_imported_alias(annotation, code).as_deref(),
-                    Some("flask.Request" | "flask.wrappers.Request")
-                ) {
-                    return None;
-                }
-                collection
-                    .child_by_field_name("attribute")?
-                    .utf8_text(code)
-                    .ok()?
-            }
-        };
-        match field {
-            "form" => Some("flask.request.form"),
-            "args" => Some("flask.request.args"),
-            "values" => Some("flask.request.values"),
-            _ => None,
-        }
-    })
+    Some(unparen(method.child_by_field_name("object")?))
+}
+
+fn imported_flask_request_collection(
+    collection: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<&'static str> {
+    let path = bindings.qualify_imported_alias(collection, code)?;
+    let ("flask.request" | "flask.globals.request", field) = path.rsplit_once('.')? else {
+        return None;
+    };
+    flask_request_collection_source(field)
+}
+
+fn flask_request_collection_source(field: &str) -> Option<&'static str> {
+    match field {
+        "form" => Some("flask.request.form"),
+        "args" => Some("flask.request.args"),
+        "values" => Some("flask.request.values"),
+        _ => None,
+    }
 }
 
 pub(in crate::cfg) fn elementpath_selector_gate(
@@ -93,58 +110,64 @@ pub(in crate::cfg) fn elementpath_selector_gate(
         }
         let callee = bindings.qualify_imported_alias(function, code)?;
         let gate = crate::labels::imported_elementpath_selector(&callee)?;
-        (!elementpath_quoted_attribute_value(call, code)).then_some(gate)
+        let quoted_argument = positional_args(call)
+            .filter(|args| args.len() <= 3 && !has_keyword_arg(call, "parser", code))
+            .and_then(|args| {
+                args.get(1)
+                    .copied()
+                    .or_else(|| keyword_arg_value(call, "path", code))
+            })
+            .filter(|expression| expression.fkind() == "string")
+            .and_then(|expression| xpath_quote_replacement_receiver(expression, code));
+        quoted_argument.is_none().then_some(gate)
     })
 }
 
 /// In a simple XPath attribute comparison, replacing the surrounding
 /// quote keeps a string substitution within its predicate value. Require
-/// the delimiter on both sides and no other dynamic parts.
-fn elementpath_quoted_attribute_value(call: Node, code: &[u8]) -> bool {
-    fn quote_replacement(call: Node, quote: char, code: &[u8]) -> bool {
+/// the delimiter on both sides and no other dynamic parts. The caller can
+/// inspect the receiver to establish that `replace` is Python's string method.
+fn xpath_quote_replacement_receiver<'tree>(
+    expression: Node<'tree>,
+    code: &[u8],
+) -> Option<Node<'tree>> {
+    fn quote_replacement_receiver<'tree>(
+        call: Node<'tree>,
+        quote: char,
+        code: &[u8],
+    ) -> Option<Node<'tree>> {
+        let function = call.child_by_field_name("function")?;
         if call.fkind() != "call"
-            || !call
-                .child_by_field_name("function")
-                .is_some_and(|func| func.fkind() == "attribute")
+            || function.fkind() != "attribute"
             || call_leaf(call, code) != Some("replace")
-            || !positional_args(call).is_some_and(|args| args.len() == 2)
-            || !call
-                .child_by_field_name("arguments")
-                .is_some_and(|args| args.named_child_count() == 2)
+            || positional_args(call)?.len() != 2
+            || call.child_by_field_name("arguments")?.named_child_count() != 2
         {
-            return false;
+            return None;
         }
         let (escaped, entity) = match quote {
             '\'' => ("\\'", "&apos;"),
             '"' => ("\\\"", "&quot;"),
-            _ => return false,
+            _ => return None,
         };
-        extract_const_string_arg(call, 0, code).is_some_and(|pattern| {
-            pattern == escaped || pattern.starts_with(quote) && pattern.len() == 1
-        }) && extract_const_string_arg(call, 1, code)
-            .is_some_and(|replacement| replacement == entity || replacement.is_empty())
+        let pattern = extract_const_string_arg(call, 0, code)?;
+        let replacement = extract_const_string_arg(call, 1, code)?;
+        if !(pattern == escaped || pattern.starts_with(quote) && pattern.len() == 1)
+            || !(replacement == entity || replacement.is_empty())
+        {
+            return None;
+        }
+        function.child_by_field_name("object")
     }
 
-    let Some(args) = positional_args(call) else {
-        return false;
-    };
-    if args.len() > 3 || has_keyword_arg(call, "parser", code) {
-        return false;
-    }
-    let Some(expression) = args
-        .get(1)
-        .copied()
-        .or_else(|| keyword_arg_value(call, "path", code))
-    else {
-        return false;
-    };
+    let expression = unparen(expression);
     if expression.fkind() != "string" {
-        return false;
+        return None;
     }
     let mut cursor = expression.walk();
     let pieces: smallvec::SmallVec<[Node; 5]> = expression.named_children(&mut cursor).collect();
     let [start, left, field, right, _] = pieces.as_slice() else {
-        return false;
+        return None;
     };
     if !matches!(start.utf8_text(code), Ok("f\"" | "f'" | "F\"" | "F'"))
         || left.fkind() != "string_content"
@@ -152,44 +175,124 @@ fn elementpath_quoted_attribute_value(call: Node, code: &[u8]) -> bool {
         || field.fkind() != "interpolation"
         || field.child_count() != 3
     {
-        return false;
+        return None;
     }
     let (Ok(left), Ok(right), Some(value)) = (
         left.utf8_text(code),
         right.utf8_text(code),
         field.child_by_field_name("expression"),
     ) else {
-        return false;
+        return None;
     };
     let Some(quote @ ('\'' | '"')) = left.chars().last() else {
-        return false;
+        return None;
     };
     let left = &left[..left.len() - 1];
     let left = left.strip_suffix('\\').unwrap_or(left);
-    let Some(right) = right
+    let right = right
         .strip_prefix('\\')
         .unwrap_or(right)
-        .strip_prefix(quote)
-    else {
-        return false;
-    };
-    let Some((path, attribute)) = left
-        .strip_suffix('=')
-        .and_then(|prefix| prefix.rsplit_once("[@"))
-    else {
-        return false;
-    };
+        .strip_prefix(quote)?;
+    let (path, attribute) = left.strip_suffix('=')?.rsplit_once("[@")?;
     // Restrict this to a plain path and attribute name. XPath comments,
     // additional operators and string expressions can change the context.
     let is_name_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.');
-    !path.is_empty()
-        && !attribute.is_empty()
-        && path
+    if path.is_empty()
+        || attribute.is_empty()
+        || !path
             .bytes()
             .all(|b| is_name_char(b) || matches!(b, b'/' | b'*'))
-        && attribute.bytes().all(is_name_char)
-        && right == "]"
-        && quote_replacement(value, quote, code)
+        || !attribute.bytes().all(is_name_char)
+        || right != "]"
+    {
+        return None;
+    }
+    quote_replacement_receiver(value, quote, code)
+}
+
+/// lxml consumes raw XPath 1.0, so an encoded delimiter stays inside the
+/// literal. Prove the parser, expression slot, and native string replacement
+/// independently. A method named `xpath` or `replace` alone proves nothing.
+pub(super) fn lxml_xpath_uses_quoted_value(call: Node, code: &[u8]) -> bool {
+    fn prove(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
+        if !bindings.imports_module("lxml")
+            || bindings.attributes_may_be_written(&[
+                "etree",
+                "parse",
+                "xpath",
+                "request",
+                "request_class",
+                "parameter_storage_class",
+                "form",
+                "args",
+                "values",
+                "keys",
+            ])
+        {
+            return None;
+        }
+        let function = call.child_by_field_name("function")?;
+        let tree = unparen(function.child_by_field_name("object")?);
+        let parser = unparen(bindings.assigned_value(tree, code).unwrap_or(tree));
+        if parser.fkind() != "call"
+            || parser.child_by_field_name("arguments")?.named_child_count() != 1
+            || positional_args(parser)?.len() != 1
+            || bindings
+                .qualify_imported_alias(parser.child_by_field_name("function")?, code)
+                .as_deref()
+                != Some("lxml.etree.parse")
+        {
+            return None;
+        }
+        let args = positional_args(call)?;
+        let expression = match (args.as_slice(), keyword_arg_value(call, "_path", code)) {
+            ([expression], None) => *expression,
+            ([], Some(expression)) => expression,
+            _ => return None,
+        };
+        let expression = bindings
+            .assigned_value(expression, code)
+            .unwrap_or(expression);
+        let value = xpath_quote_replacement_receiver(expression, code)?;
+        let mut remaining = 64;
+        is_native_xpath_string(value, code, bindings, &mut remaining).then_some(())
+    }
+
+    call_leaf(call, code) == Some("xpath")
+        && BINDINGS.with_borrow(|bindings| {
+            bindings
+                .as_ref()
+                .is_some_and(|bindings| prove(call, code, bindings).is_some())
+        })
+}
+
+fn is_native_xpath_string(
+    value: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    remaining: &mut u8,
+) -> bool {
+    let Some(budget) = remaining.checked_sub(1) else {
+        return false;
+    };
+    *remaining = budget;
+    let value = unparen(value);
+    match value.fkind() {
+        "string" => value.named_child(0).is_some_and(|start| {
+            matches!(start.utf8_text(code), Ok("'" | "\"" | "'''" | "\"\"\""))
+        }),
+        "identifier" => bindings.all_local_values(value, code, |origin| match origin {
+            LocalValue::Assignment(value) => {
+                is_native_xpath_string(value, code, bindings, remaining)
+            }
+            LocalValue::Iteration(iterable) => {
+                flask_key_collection(iterable, code).is_some_and(|collection| {
+                    imported_flask_request_collection(collection, code, bindings).is_some()
+                })
+            }
+        }),
+        _ => false,
+    }
 }
 
 pub(in crate::cfg) fn xpath_expression_keyword(call: Node, code: &[u8]) -> Option<&'static str> {
