@@ -1064,6 +1064,63 @@ fn python_match_source_attribute_subject_binding_fires() {
     );
 }
 
+#[test]
+fn python_flask_request_keys_flow_through_loop_binding() {
+    let src = r#"
+from flask import request, Request as IncomingRequest
+import flask as web
+
+def selected_form_key():
+    name = "default"
+    for key in request.form.keys():
+        if "selected" in request.form.getlist(key):
+            name = key
+            break
+    return open(name)
+
+def typed_query_key(incoming: IncomingRequest):
+    for key in incoming.args.keys():
+        return open(key)
+
+def aliased_values_key():
+    values = web.request.values
+    for key in (values.keys()):
+        return open(key)
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "python"), [11, 15, 20]);
+}
+
+#[test]
+fn python_flask_request_keys_require_request_identity_and_empty_arguments() {
+    let src = r#"
+from flask import request
+
+def local_mapping():
+    fields = {"fixed": "value"}
+    for key in fields.keys():
+        open(key)
+
+def shadowed_import(request):
+    for key in request.form.keys():
+        open(key)
+
+def rebound_import():
+    request = get_local_settings()
+    for key in request.form.keys():
+        open(key)
+
+def unsupported_arity():
+    for key in request.form.keys(multi=True):
+        open(key)
+
+def constant_sink():
+    for key in request.form.keys():
+        if "selected" in request.form.getlist(key):
+            open("default")
+"#;
+    assert_taint_clean("python", src);
+}
+
 // ── Branch and loop headers carry their condition only ─────────────────
 //
 // A sink call in an `if` / loop body is its own node.  The header must not

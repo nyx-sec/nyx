@@ -3,7 +3,9 @@ use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::apply_arg_source_bindings;
-use crate::cfg::lower::control_flow::{build_preproc_group, try_lower_html_return};
+use crate::cfg::lower::control_flow::{
+    build_preproc_group, try_build_python_for_else, try_lower_html_return,
+};
 use crate::cfg::lower::emit::{
     build_alternative_chain, create_body_graph, lower_loop_update,
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
@@ -385,6 +387,27 @@ pub(in crate::cfg) fn build_sub<'a>(
 
         //  WHILE / FOR: classic loop with a back edge.
         Kind::While | Kind::For => {
+            if let Some(exits) = try_build_python_for_else(
+                ast,
+                preds,
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            ) {
+                return exits;
+            }
+
             // C-style `for (init; cond; incr) body` loops (C/C++, JS/TS, Go
             // three-clause, PHP) attach `initializer`/`update` (or `increment`)
             // subtrees that the previous loop lowering ignored entirely - so a

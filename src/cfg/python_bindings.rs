@@ -42,6 +42,8 @@ pub(crate) struct PythonBindings {
     scopes: HashMap<usize, HashMap<String, Vec<Binding>>>,
     imports: HashSet<String>,
     external_writes: HashSet<String>,
+    written_attributes: HashSet<String>,
+    uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
 }
@@ -83,6 +85,17 @@ impl PythonBindings {
                 "import_statement" | "import_from_statement" => {
                     index.record_imports(node, parent, code);
                 }
+                "call" => {
+                    index.uses_attribute_setter |= node
+                        .child_by_field_name("function")
+                        .map(unparen)
+                        .is_some_and(|function| {
+                            let name = function
+                                .child_by_field_name("attribute")
+                                .unwrap_or(function);
+                            matches!(name.utf8_text(code), Ok("setattr" | "delattr"))
+                        });
+                }
                 "assignment" => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let value = node.child_by_field_name("right");
@@ -100,8 +113,15 @@ impl PythonBindings {
                 }
                 "augmented_assignment" | "for_statement" | "for_in_clause" => {
                     if let Some(left) = node.child_by_field_name("left") {
+                        // A for statement evaluates its iterable before it binds the target.
+                        let position = if node.kind() == "for_statement" {
+                            node.child_by_field_name("right")
+                                .map_or(left.end_byte(), |right| right.end_byte())
+                        } else {
+                            left.end_byte()
+                        };
                         visit_targets(left, &mut |name| {
-                            index.record(parent, name, left.end_byte(), BindingKind::Shadow, code);
+                            index.record(parent, name, position, BindingKind::Shadow, code);
                         });
                     }
                 }
@@ -203,6 +223,14 @@ impl PythonBindings {
 
     pub(crate) fn imports_module(&self, module: &str) -> bool {
         self.imports.contains(module)
+    }
+
+    /// Attribute writes may affect a receiver through an alias.
+    pub(super) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
+        self.uses_attribute_setter
+            || names
+                .iter()
+                .any(|name| self.written_attributes.contains(*name))
     }
 
     /// Resolve a name or attribute rooted in a visible absolute import.
@@ -415,6 +443,15 @@ impl PythonBindings {
         kind: BindingKind,
         code: &[u8],
     ) {
+        if target.kind() == "attribute" {
+            if let Some(name) = target
+                .child_by_field_name("attribute")
+                .and_then(|name| name.utf8_text(code).ok())
+            {
+                self.written_attributes.insert(name.to_owned());
+            }
+            return;
+        }
         let Ok(name) = target.utf8_text(code) else {
             return;
         };
@@ -456,7 +493,11 @@ impl PythonBindings {
         let mut loop_end = position;
         while let Some(scope) = current {
             current = scope.parent();
-            if matches!(scope.kind(), "for_statement" | "while_statement") {
+            let evaluates_once = scope.kind() == "for_statement"
+                && scope.child_by_field_name("right").is_some_and(|right| {
+                    right.start_byte() <= position && position < right.end_byte()
+                });
+            if matches!(scope.kind(), "for_statement" | "while_statement") && !evaluates_once {
                 loop_end = loop_end.max(scope.end_byte());
             }
             if !is_scope(scope) || (nested_scope && scope.kind() == "class_definition") {
@@ -549,7 +590,7 @@ pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
 
 fn visit_targets<'t>(node: Node<'t>, use_name: &mut impl FnMut(Node<'t>)) {
     match node.kind() {
-        "identifier" => use_name(node),
+        "identifier" | "attribute" => use_name(node),
         "pattern_list"
         | "tuple_pattern"
         | "list_pattern"
