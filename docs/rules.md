@@ -127,7 +127,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |
 
-### Java: 9 patterns
+### Java: 10 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -140,6 +140,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `java.reflection.method_invoke` | Medium | A | High |
 | `java.sqli.execute_concat` | Medium | B | Medium |
 | `java.crypto.insecure_random` | Low | A | Medium |
+| `java.crypto.math_random` | Low | A | Medium |
 
 ### JavaScript: 23 patterns
 
