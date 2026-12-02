@@ -145,7 +145,7 @@ fn java_type_declaration_named(node: Node, name: &str, code: &[u8]) -> bool {
 /// Check whether an enclosing class or interface could inherit a same-file
 /// member type that shadows an imported simple name. The hierarchy uses bare
 /// names, so this check can only veto a match.
-pub(in crate::cfg) fn java_same_file_member_type_may_shadow(
+pub(crate) fn java_same_file_member_type_may_shadow(
     mut site: Node,
     simple: &str,
     code: &[u8],
@@ -221,18 +221,18 @@ fn java_is_private(decl: Node) -> bool {
 }
 
 pub(crate) fn java_call_uses_lang_math(call: Node, code: &[u8]) -> bool {
+    java_call_uses_static_type(call, "java.lang.Math", code)
+}
+
+pub(crate) fn java_call_uses_static_type(call: Node, qualified: &str, code: &[u8]) -> bool {
     let Some(object) = call.child_by_field_name("object") else {
         return false;
     };
     let Ok(spelling) = object.utf8_text(code) else {
         return false;
     };
-    let leading_name = if object.kind() == "identifier" {
-        "Math"
-    } else {
-        "java"
-    };
-    java_type_refers_to(call, spelling, "java.lang.Math", code)
+    let leading_name = spelling.split('.').next().unwrap_or(spelling).trim();
+    java_type_refers_to(call, spelling, qualified, code)
         && resolve_java_var_declared_type(call, leading_name, code).is_none()
 }
 
