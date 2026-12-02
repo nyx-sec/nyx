@@ -21,9 +21,11 @@ mod events;
 #[cfg(not(feature = "dynamic"))]
 mod field_flow;
 mod inline;
+mod object_root;
 mod operands;
 #[cfg(not(feature = "dynamic"))]
 mod public_address;
+mod python_config;
 mod state;
 mod summary_extract;
 #[cfg(test)]
