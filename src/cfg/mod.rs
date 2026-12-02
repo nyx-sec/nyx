@@ -56,6 +56,7 @@ pub(crate) mod java_cookie;
 mod java_escaper;
 mod java_literal_lists;
 mod java_response;
+mod java_switch;
 mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]
