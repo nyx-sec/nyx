@@ -73,73 +73,26 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_hinted(
     call_ordinal: u32,
     arity_hint: Option<usize>,
 ) -> Option<Rc<ResolvedSummary>> {
-    #[cfg(feature = "dynamic")]
-    {
-        resolve_callee_full(
-            transfer,
-            callee,
-            caller_func,
-            call_ordinal,
-            arity_hint,
-            None,
-        )
-    }
-
-    #[cfg(not(feature = "dynamic"))]
-    {
-        resolve_callee_full(
-            transfer,
-            callee,
-            caller_func,
-            call_ordinal,
-            arity_hint,
-            None,
-            ReceiverDecl::default(),
-        )
-    }
-}
-
-#[cfg(feature = "dynamic")]
-/// Like [`resolve_callee_hinted`] but accepts an authoritative
-/// `receiver_type` (class/impl name) derived from the SSA receiver
-/// value's [`TypeKind::label_prefix`].  When supplied, qualified
-/// lookup uses this name first and refuses to fall through to a
-/// leaf-name collision on miss (see
-/// [`GlobalSummaries::resolve_callee`] step 1).
-pub(in crate::taint::ssa_transfer) fn resolve_callee_typed(
-    transfer: &SsaTaintTransfer,
-    callee: &str,
-    caller_func: &str,
-    call_ordinal: u32,
-    arity_hint: Option<usize>,
-    receiver: Option<SsaValue>,
-) -> Option<Rc<ResolvedSummary>> {
-    let receiver_type = receiver_type_prefix(transfer, receiver);
     resolve_callee_full(
         transfer,
         callee,
         caller_func,
         call_ordinal,
         arity_hint,
-        receiver_type,
+        None,
+        #[cfg(not(feature = "dynamic"))]
+        ReceiverDecl::default(),
     )
 }
 
-#[cfg(not(feature = "dynamic"))]
-/// Like [`resolve_callee_hinted`] but accepts an authoritative
-/// `receiver_type` (class/impl name) derived from the SSA receiver
-/// value's [`TypeKind::label_prefix`].  When supplied, qualified
-/// lookup uses this name first and refuses to fall through to a
-/// leaf-name collision on miss (see
-/// [`GlobalSummaries::resolve_callee`] step 1).
+/// Like [`resolve_callee_hinted`] but accepts an authoritative receiver type
+/// derived from SSA type facts. Qualified lookup uses this type first and
+/// refuses to fall through to a leaf-name collision on miss.
 ///
-/// `receiver_class` is the receiver's declared class
-/// ([`crate::cfg::CallMeta::receiver_decl_class`]), which keeps a call on
-/// another object from binding to the caller (see
-/// [`CalleeQuery::binds_to_caller`]).  Declared-type dispatch is off here:
-/// it only feeds sink detection ([`resolve_sink_info`]), since an
-/// implementation's summary must not replace the default propagation of an
-/// unresolved call, which keeps receiver and container taint on the result.
+/// In the non-dynamic build, `receiver_class` carries the receiver's declared
+/// class so lookup distinguishes calls on another object from calls on the
+/// caller. Declared-type dispatch is reserved for sink detection so unresolved
+/// calls retain their default taint propagation.
 pub(in crate::taint::ssa_transfer) fn resolve_callee_typed(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -147,7 +100,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_typed(
     call_ordinal: u32,
     arity_hint: Option<usize>,
     receiver: Option<SsaValue>,
-    receiver_class: Option<&str>,
+    #[cfg(not(feature = "dynamic"))] receiver_class: Option<&str>,
 ) -> Option<Rc<ResolvedSummary>> {
     let receiver_type = receiver_type_prefix(transfer, receiver);
     resolve_callee_full(
@@ -157,6 +110,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_typed(
         call_ordinal,
         arity_hint,
         receiver_type,
+        #[cfg(not(feature = "dynamic"))]
         ReceiverDecl {
             class: receiver_class,
             dispatch: false,
@@ -208,7 +162,6 @@ struct ResolveMemoEntry {
 }
 
 impl ResolveMemoEntry {
-    #[cfg(feature = "dynamic")]
     fn matches(
         &self,
         callee: &str,
@@ -216,28 +169,21 @@ impl ResolveMemoEntry {
         call_ordinal: u32,
         arity_hint: Option<usize>,
         receiver_type: Option<&str>,
+        #[cfg(not(feature = "dynamic"))] decl: ReceiverDecl<'_>,
     ) -> bool {
         self.call_ordinal == call_ordinal
             && self.arity_hint == arity_hint
             && self.receiver_type.as_deref() == receiver_type
-            && self.callee == callee
-            && self.caller_func == caller_func
-    }
-    #[cfg(not(feature = "dynamic"))]
-    fn matches(
-        &self,
-        callee: &str,
-        caller_func: &str,
-        call_ordinal: u32,
-        arity_hint: Option<usize>,
-        receiver_type: Option<&str>,
-        decl: ReceiverDecl<'_>,
-    ) -> bool {
-        self.call_ordinal == call_ordinal
-            && self.arity_hint == arity_hint
-            && self.receiver_type.as_deref() == receiver_type
-            && self.receiver_class.as_deref() == decl.class
-            && self.dispatch == decl.dispatch
+            && {
+                #[cfg(not(feature = "dynamic"))]
+                {
+                    self.receiver_class.as_deref() == decl.class && self.dispatch == decl.dispatch
+                }
+                #[cfg(feature = "dynamic")]
+                {
+                    true
+                }
+            }
             && self.callee == callee
             && self.caller_func == caller_func
     }
@@ -312,13 +258,13 @@ fn resolve_memo_disabled() -> bool {
     })
 }
 
-#[cfg(feature = "dynamic")]
 fn resolve_memo_key(
     callee: &str,
     caller_func: &str,
     call_ordinal: u32,
     arity_hint: Option<usize>,
     receiver_type: Option<&str>,
+    #[cfg(not(feature = "dynamic"))] decl: ReceiverDecl<'_>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
@@ -327,30 +273,11 @@ fn resolve_memo_key(
     call_ordinal.hash(&mut h);
     arity_hint.hash(&mut h);
     receiver_type.hash(&mut h);
-    h.finish()
-}
-
-#[cfg(not(feature = "dynamic"))]
-fn resolve_memo_key(
-    callee: &str,
-    caller_func: &str,
-    call_ordinal: u32,
-    arity_hint: Option<usize>,
-    receiver_type: Option<&str>,
-    decl: ReceiverDecl<'_>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
-    callee.hash(&mut h);
-    caller_func.hash(&mut h);
-    call_ordinal.hash(&mut h);
-    arity_hint.hash(&mut h);
-    receiver_type.hash(&mut h);
+    #[cfg(not(feature = "dynamic"))]
     decl.hash(&mut h);
     h.finish()
 }
 
-#[cfg(feature = "dynamic")]
 pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -358,68 +285,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
     call_ordinal: u32,
     arity_hint: Option<usize>,
     receiver_type: Option<&str>,
-) -> Option<Rc<ResolvedSummary>> {
-    // A callee the language lists in its label EXCLUDES is a library API
-    // (Java `System.out.println`, Express `app.get`), never project code,
-    // so its leaf name must not bind to a same-named project function such
-    // as a `println(PrintWriter, String)` helper in another class.
-    let head = callee.split(['(', '<']).next().unwrap_or(callee).trim();
-    if crate::labels::is_excluded(transfer.lang.as_str(), head.as_bytes()) {
-        return None;
-    }
-    let owner = std::ptr::from_ref(transfer) as usize;
-    let key = resolve_memo_key(callee, caller_func, call_ordinal, arity_hint, receiver_type);
-    let hit = RESOLVE_MEMO.with(|m| {
-        let frames = m.borrow();
-        let frame = frames.last().filter(|f| f.owner == owner)?;
-        let entry =
-            frame.entries.get(&key)?.iter().find(|e| {
-                e.matches(callee, caller_func, call_ordinal, arity_hint, receiver_type)
-            })?;
-        Some(entry.result.clone())
-    });
-    if let Some(result) = hit {
-        return result;
-    }
-
-    let result = resolve_callee_uncached(
-        transfer,
-        callee,
-        caller_func,
-        call_ordinal,
-        arity_hint,
-        receiver_type,
-    );
-
-    RESOLVE_MEMO.with(|m| {
-        let mut frames = m.borrow_mut();
-        if let Some(frame) = frames.last_mut().filter(|f| f.owner == owner) {
-            frame
-                .entries
-                .entry(key)
-                .or_default()
-                .push(ResolveMemoEntry {
-                    callee: callee.to_string(),
-                    caller_func: caller_func.to_string(),
-                    call_ordinal,
-                    arity_hint,
-                    receiver_type: receiver_type.map(str::to_string),
-                    result: result.clone(),
-                });
-        }
-    });
-    result
-}
-
-#[cfg(not(feature = "dynamic"))]
-pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
-    transfer: &SsaTaintTransfer,
-    callee: &str,
-    caller_func: &str,
-    call_ordinal: u32,
-    arity_hint: Option<usize>,
-    receiver_type: Option<&str>,
-    decl: ReceiverDecl<'_>,
+    #[cfg(not(feature = "dynamic"))] decl: ReceiverDecl<'_>,
 ) -> Option<Rc<ResolvedSummary>> {
     // A callee the language lists in its label EXCLUDES is a library API
     // (Java `System.out.println`, Express `app.get`), never project code,
@@ -436,6 +302,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
         call_ordinal,
         arity_hint,
         receiver_type,
+        #[cfg(not(feature = "dynamic"))]
         decl,
     );
     let hit = RESOLVE_MEMO.with(|m| {
@@ -448,6 +315,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
                 call_ordinal,
                 arity_hint,
                 receiver_type,
+                #[cfg(not(feature = "dynamic"))]
                 decl,
             )
         })?;
@@ -457,47 +325,60 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
         return result;
     }
 
-    // The name-based result does not depend on `dispatch`.  A dispatching
-    // lookup (sink detection) takes it through the memo entry of the plain
-    // lookup of the same call, which the transfer of that call shares, so
-    // the call is not resolved a second time.
-    let named = if decl.dispatch {
-        resolve_callee_full(
-            transfer,
-            callee,
-            caller_func,
-            call_ordinal,
-            arity_hint,
-            receiver_type,
-            ReceiverDecl {
-                dispatch: false,
-                ..decl
-            },
-        )
-    } else {
-        resolve_callee_uncached(
-            transfer,
-            callee,
-            caller_func,
-            call_ordinal,
-            arity_hint,
-            receiver_type,
-            decl.class,
-        )
+    #[cfg(feature = "dynamic")]
+    let result = resolve_callee_uncached(
+        transfer,
+        callee,
+        caller_func,
+        call_ordinal,
+        arity_hint,
+        receiver_type,
+    );
+
+    #[cfg(not(feature = "dynamic"))]
+    let result = {
+        // The name-based result does not depend on `dispatch`.  A dispatching
+        // lookup (sink detection) takes it through the memo entry of the plain
+        // lookup of the same call, which the transfer of that call shares, so
+        // the call is not resolved a second time.
+        let named = if decl.dispatch {
+            resolve_callee_full(
+                transfer,
+                callee,
+                caller_func,
+                call_ordinal,
+                arity_hint,
+                receiver_type,
+                ReceiverDecl {
+                    dispatch: false,
+                    ..decl
+                },
+            )
+        } else {
+            resolve_callee_uncached(
+                transfer,
+                callee,
+                caller_func,
+                call_ordinal,
+                arity_hint,
+                receiver_type,
+                decl.class,
+            )
+        };
+        named.or_else(|| {
+            // Name-based resolution found nothing; a declared receiver type can
+            // still name the implementations the call dispatches to.  An
+            // authoritative receiver type from type facts has already decided.
+            if receiver_type.is_some() {
+                return None;
+            }
+            if !decl.dispatch {
+                return None;
+            }
+            resolve_declared_dispatch(transfer, callee, caller_func, arity_hint, decl.class)
+                .map(Rc::new)
+        })
     };
-    let result = named.or_else(|| {
-        // Name-based resolution found nothing; a declared receiver type can
-        // still name the implementations the call dispatches to.  An
-        // authoritative receiver type from type facts has already decided.
-        if receiver_type.is_some() {
-            return None;
-        }
-        if !decl.dispatch {
-            return None;
-        }
-        resolve_declared_dispatch(transfer, callee, caller_func, arity_hint, decl.class)
-            .map(Rc::new)
-    });
 
     RESOLVE_MEMO.with(|m| {
         let mut frames = m.borrow_mut();
@@ -512,7 +393,9 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
                     call_ordinal,
                     arity_hint,
                     receiver_type: receiver_type.map(str::to_string),
+                    #[cfg(not(feature = "dynamic"))]
                     receiver_class: decl.class.map(str::to_string),
+                    #[cfg(not(feature = "dynamic"))]
                     dispatch: decl.dispatch,
                     result: result.clone(),
                 });
@@ -521,7 +404,6 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
     result
 }
 
-#[cfg(feature = "dynamic")]
 fn resolve_callee_uncached(
     transfer: &SsaTaintTransfer,
     callee: &str,
@@ -529,6 +411,7 @@ fn resolve_callee_uncached(
     call_ordinal: u32,
     arity_hint: Option<usize>,
     receiver_type: Option<&str>,
+    #[cfg(not(feature = "dynamic"))] receiver_class: Option<&str>,
 ) -> Option<Rc<ResolvedSummary>> {
     // -2) Import alias resolution: if the callee matches an aliased import
     // (e.g. `fetchUserCmd` → `getInput` from `./source`), resolve using the
@@ -554,44 +437,7 @@ fn resolve_callee_uncached(
         call_ordinal,
         arity_hint,
         receiver_type,
-    )
-    .map(Rc::new)
-}
-
-#[cfg(not(feature = "dynamic"))]
-fn resolve_callee_uncached(
-    transfer: &SsaTaintTransfer,
-    callee: &str,
-    caller_func: &str,
-    call_ordinal: u32,
-    arity_hint: Option<usize>,
-    receiver_type: Option<&str>,
-    receiver_class: Option<&str>,
-) -> Option<Rc<ResolvedSummary>> {
-    // -2) Import alias resolution: if the callee matches an aliased import
-    // (e.g. `fetchUserCmd` → `getInput` from `./source`), resolve using the
-    // original exported name instead.  This fires before all other resolution
-    // so that downstream steps see the canonical symbol name.
-    if let Some(bindings) = transfer.import_bindings {
-        if let Some(binding) = bindings.get(callee_leaf_name(callee)) {
-            // Recursively resolve using the original name, preserving the
-            // arity hint (the import alias does not change call arity).
-            return resolve_callee_hinted(
-                transfer,
-                &binding.original,
-                caller_func,
-                call_ordinal,
-                arity_hint,
-            );
-        }
-    }
-    resolve_callee_steps(
-        transfer,
-        callee,
-        caller_func,
-        call_ordinal,
-        arity_hint,
-        receiver_type,
+        #[cfg(not(feature = "dynamic"))]
         receiver_class,
     )
     .map(Rc::new)
