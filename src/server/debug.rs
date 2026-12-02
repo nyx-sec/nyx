@@ -1181,6 +1181,7 @@ fn type_kind_tag(k: &TypeKind) -> String {
         TypeKind::RequestBuilder => "RequestBuilder".into(),
         TypeKind::JpaCriteriaQuery => "JpaCriteriaQuery".into(),
         TypeKind::LdapClient => "LdapClient".into(),
+        TypeKind::Ldap3Connection => "Ldap3Connection".into(),
         TypeKind::XPathClient => "XPathClient".into(),
         TypeKind::XmlParser => "XmlParser".into(),
         TypeKind::Template => "Template".into(),

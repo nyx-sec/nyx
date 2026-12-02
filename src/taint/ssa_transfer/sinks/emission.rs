@@ -2,11 +2,12 @@ use crate::taint::ssa_transfer::calls::confinement::{
     apply_call_post_confinement, apply_call_return_confinement, apply_path_validator_confinement,
     open_redirect_confined_arg_names, sink_arg_wrapped_by_open_redirect_confiner,
 };
-use crate::taint::ssa_transfer::calls::resolve::{python_call_returns_ldap_client, resolve_callee};
+use crate::taint::ssa_transfer::calls::resolve::{python_call_ldap_type, resolve_callee};
 use crate::taint::ssa_transfer::sinks::labels::{
-    TqSinkFilter, is_type_safe_for_sink, literal_arg_call_has_tainted_subject_receiver,
-    resolve_sink_info, resolve_type_qualified_labels_with_args,
-    strip_receiver_incompatible_sink_caps, suppress_known_safe_callees,
+    TqSinkFilter, defining_inst, is_type_safe_for_sink,
+    literal_arg_call_has_tainted_subject_receiver, resolve_sink_info,
+    resolve_type_qualified_labels_with_args, strip_receiver_incompatible_sink_caps,
+    suppress_known_safe_callees,
 };
 use crate::taint::ssa_transfer::sinks::operands::{
     collect_tainted_sink_values, refine_exec_argv_array_shell_taint,
@@ -20,6 +21,42 @@ use crate::taint::ssa_transfer::sinks::safety::{
 };
 use crate::taint::ssa_transfer::worklist::PredStates;
 use crate::taint::ssa_transfer::*;
+
+/// Recover exact factory types even when the optional constraint engine is off.
+fn python_ldap_factory_value_type(
+    value: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    transfer: &SsaTaintTransfer,
+    budget: &mut u8,
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    *budget = budget.checked_sub(1)?;
+    let instruction = defining_inst(ssa, value)?;
+    let info = &cfg[instruction.cfg_node];
+    match &instruction.op {
+        SsaOp::Call { args, .. } => {
+            let arity = (!info.call.arg_uses.is_empty() || args.is_empty())
+                .then_some(info.call.arg_uses.len());
+            python_call_ldap_type(transfer, info.python_value.as_ref(), arity)
+        }
+        SsaOp::Assign(uses)
+            if uses.len() == 1 && info.python_value == Some(crate::cfg::PythonValue::Name) =>
+        {
+            python_ldap_factory_value_type(uses[0], ssa, cfg, transfer, budget)
+        }
+        SsaOp::Phi(inputs) => {
+            let (first, rest) = inputs.split_first()?;
+            let kind = python_ldap_factory_value_type(first.1, ssa, cfg, transfer, budget)?;
+            rest.iter()
+                .all(|(_, input)| {
+                    python_ldap_factory_value_type(*input, ssa, cfg, transfer, budget).as_ref()
+                        == Some(&kind)
+                })
+                .then_some(kind)
+        }
+        _ => None,
+    }
+}
 
 /// Collect events from a block.
 pub(in crate::taint::ssa_transfer) fn collect_block_events(
@@ -275,29 +312,53 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         // [`crate::taint::inject_external_type_facts`]) to participate.
         strip_receiver_incompatible_sink_caps(&mut sink_caps, inst, info, transfer, &state);
 
-        // A Python call used directly as the receiver has no separate SSA
-        // value. Use the same exact factory proof as for a named receiver.
+        // The immediate factory and the named SSA receiver use the same
+        // API proof. ldap3 and python-ldap place the filter at different slots.
         let ldap_search = match (&inst.op, info.python_value.as_ref()) {
-            (SsaOp::Call { .. }, Some(crate::cfg::PythonValue::LdapSearch(search)))
-                if search.factory == crate::cfg::PythonValue::LdapConstructor
-                    || python_call_returns_ldap_client(
-                        transfer,
-                        Some(&search.factory),
-                        search.arity,
-                    ) =>
-            {
-                Some(search)
+            (SsaOp::Call { receiver, .. }, Some(crate::cfg::PythonValue::LdapSearch(search))) => {
+                let kind = if let Some(factory) = search.factory.as_ref() {
+                    python_call_ldap_type(transfer, Some(factory), search.arity)
+                } else if let Some(value) = receiver {
+                    state
+                        .path_env
+                        .as_deref()
+                        .and_then(|env| env.get(*value).types.as_singleton())
+                        .or_else(|| transfer.type_facts?.get_type(*value).cloned())
+                        .or_else(|| {
+                            if state.path_env.is_some() {
+                                return None;
+                            }
+                            python_ldap_factory_value_type(*value, ssa, cfg, transfer, &mut 24)
+                        })
+                } else {
+                    None
+                };
+                match kind {
+                    Some(crate::ssa::type_facts::TypeKind::Ldap3Connection) => {
+                        Some((search.ldap3_filter_arg, search.arguments_unknown))
+                    }
+                    Some(crate::ssa::type_facts::TypeKind::LdapClient) => {
+                        Some((search.python_ldap_filter_arg, search.arguments_unknown))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };
-        if ldap_search.is_some() {
-            for label in
-                crate::labels::classify_all("python", "LdapClient.search", transfer.extra_labels)
-            {
-                if let DataLabel::Sink(caps) = label {
-                    sink_caps |= caps & Cap::LDAP_INJECTION;
-                }
+        if let Some((filter, unknown)) = ldap_search {
+            if filter.is_some() || unknown {
+                sink_caps |= Cap::LDAP_INJECTION;
+            } else {
+                sink_caps &= !Cap::LDAP_INJECTION;
             }
+        }
+
+        let pathlib_filter = match info.python_value {
+            Some(crate::cfg::PythonValue::PathlibSink(position)) => Some([position]),
+            _ => None,
+        };
+        if pathlib_filter.is_some() {
+            sink_caps |= Cap::FILE_IO;
         }
 
         // Type-qualified sink resolution: when normal sink resolution found nothing,
@@ -1102,7 +1163,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             let payload = tq_filters.first().and_then(|&(_, p)| p);
             smallvec::smallvec![(sink_caps, payload, None)]
         };
-        let ldap_filter = ldap_search.map(|search| [search.filter_arg]);
+        if ldap_search == Some((None, false)) {
+            for (caps, _, _) in &mut filter_iter {
+                *caps &= !Cap::LDAP_INJECTION;
+            }
+        }
+        let ldap_filter = ldap_search
+            .and_then(|(position, _)| position)
+            .map(|position| [position]);
         if let Some(positions) = ldap_filter.as_ref()
             && sink_caps.contains(Cap::LDAP_INJECTION)
         {
@@ -1110,6 +1178,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 *caps &= !Cap::LDAP_INJECTION;
             }
             filter_iter.push((Cap::LDAP_INJECTION, Some(positions), None));
+        }
+
+        if let Some(positions) = pathlib_filter.as_ref()
+            && sink_caps.contains(Cap::FILE_IO)
+        {
+            for (caps, _, _) in &mut filter_iter {
+                *caps &= !Cap::FILE_IO;
+            }
+            filter_iter.push((Cap::FILE_IO, Some(positions), None));
         }
 
         for (filter_caps, positions_override, destination_override) in filter_iter {
