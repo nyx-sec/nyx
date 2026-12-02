@@ -15,10 +15,7 @@
 //! unsafe spellings keep their label.
 
 use super::python_bindings::{BINDINGS, LocalValue, PythonBindings, unparen};
-use super::{
-    PythonLdapSearch, PythonValue, extract_const_keyword_arg, extract_const_string_arg,
-    has_keyword_arg, text_of,
-};
+use super::{PythonLdapSearch, PythonValue, extract_const_keyword_arg, has_keyword_arg, text_of};
 use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
@@ -122,14 +119,10 @@ pub(in crate::cfg) fn elementpath_selector_gate(
         else {
             return Some(gate);
         };
-        if expression.fkind() == "string"
-            && xpath_quote_replacement_receiver(expression, code).is_some()
-        {
-            return None;
-        }
-        let guarded = !bindings.attributes_may_be_written(&["select"])
-            && xpath_value_is_guarded(expression, code, bindings);
-        (!guarded).then_some(gate)
+        let safe = !bindings.attributes_may_be_written(&["select"])
+            && (xpath_value_has_native_replacement(expression, code, bindings)
+                || xpath_value_is_guarded(expression, code, bindings));
+        (!safe).then_some(gate)
     })
 }
 
@@ -137,27 +130,53 @@ pub(in crate::cfg) fn elementpath_selector_gate(
 /// quote keeps a string substitution within its predicate value. Require
 /// the delimiter on both sides and no other dynamic parts. The caller can
 /// inspect the receiver to establish that `replace` is Python's string method.
-fn xpath_quote_replacement_receiver<'tree>(
-    expression: Node<'tree>,
+fn xpath_value_has_native_replacement(
+    expression: Node,
     code: &[u8],
-) -> Option<Node<'tree>> {
-    let (quote, call) = xpath_quoted_interpolation(expression, code)?;
-    let function = call.child_by_field_name("function")?;
-    if call.fkind() != "call"
-        || function.fkind() != "attribute"
-        || call_leaf(call, code) != Some("replace")
-        || positional_args(call)?.len() != 2
-        || call.child_by_field_name("arguments")?.named_child_count() != 2
-    {
+    bindings: &PythonBindings,
+) -> bool {
+    (|| {
+        let (quote, call) = xpath_quoted_interpolation(expression, code)?;
+        let function = call.child_by_field_name("function")?;
+        if call.fkind() != "call"
+            || function.fkind() != "attribute"
+            || call_leaf(call, code) != Some("replace")
+        {
+            return None;
+        }
+        let args = positional_args(call)?;
+        let [pattern, replacement] = args.as_slice() else {
+            return None;
+        };
+        if call.child_by_field_name("arguments")?.named_child_count() != 2 {
+            return None;
+        }
+        let entity = if quote == '\'' { "&apos;" } else { "&quot;" };
+        let pattern = plain_string_body(*pattern, code)?;
+        let replacement = plain_string_body(*replacement, code)?;
+        if !quote_body_matches(pattern, quote) || !(replacement == entity || replacement.is_empty())
+        {
+            return None;
+        }
+        let receiver = function.child_by_field_name("object")?;
+        // A missing request field can return None. Its method lookup raises
+        // before the f-string can reach the query evaluator.
+        is_native_xpath_string(receiver, code, bindings, &mut 64, true).then_some(())
+    })()
+    .is_some()
+}
+
+fn plain_string_body<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    let node = unparen(node);
+    if node.fkind() != "string" || node.has_error() {
         return None;
     }
-    let entity = if quote == '\'' { "&apos;" } else { "&quot;" };
-    let pattern = extract_const_string_arg(call, 0, code)?;
-    let replacement = extract_const_string_arg(call, 1, code)?;
-    if !quote_body_matches(&pattern, quote) || !(replacement == entity || replacement.is_empty()) {
+    let text = node.utf8_text(code).ok()?;
+    let outer = text.chars().next()?;
+    if !matches!(outer, '\'' | '"') {
         return None;
     }
-    function.child_by_field_name("object")
+    text.strip_prefix(outer)?.strip_suffix(outer)
 }
 
 fn quote_body_matches(text: &str, quote: char) -> bool {
@@ -230,9 +249,8 @@ fn xpath_value_is_guarded(expression: Node, code: &[u8], bindings: &PythonBindin
     let Some((quote, value)) = xpath_quoted_interpolation(expression, code) else {
         return false;
     };
-    let mut remaining = 64;
     if value.fkind() != "identifier"
-        || !is_native_xpath_string(value, code, bindings, &mut remaining)
+        || !is_native_xpath_string(value, code, bindings, &mut 64, false)
     {
         return false;
     }
@@ -288,12 +306,8 @@ fn quote_rejection_returns(statement: Node, quote: char, name: Option<&str>, cod
             .filter(|node| !node.is_extra());
         let needle = unparen(operands.next()?);
         let subject = unparen(operands.next()?);
-        let literal = needle.utf8_text(code).ok()?;
-        let outer = literal.chars().next()?;
         if operands.next().is_some()
-            || needle.fkind() != "string"
-            || !matches!(outer, '\'' | '"')
-            || !quote_body_matches(literal.strip_prefix(outer)?.strip_suffix(outer)?, quote)
+            || !quote_body_matches(plain_string_body(needle, code)?, quote)
             || subject.fkind() != "identifier"
             || subject.utf8_text(code).ok() != name
         {
@@ -352,12 +366,9 @@ pub(super) fn lxml_xpath_uses_quoted_value(call: Node, code: &[u8]) -> bool {
         let expression = bindings
             .assigned_value(expression, code)
             .unwrap_or(expression);
-        if xpath_value_is_guarded(expression, code, bindings) {
-            return Some(());
-        }
-        let value = xpath_quote_replacement_receiver(expression, code)?;
-        let mut remaining = 64;
-        is_native_xpath_string(value, code, bindings, &mut remaining).then_some(())
+        (xpath_value_has_native_replacement(expression, code, bindings)
+            || xpath_value_is_guarded(expression, code, bindings))
+        .then_some(())
     }
 
     call_leaf(call, code) == Some("xpath")
@@ -373,6 +384,7 @@ fn is_native_xpath_string(
     code: &[u8],
     bindings: &PythonBindings,
     remaining: &mut u8,
+    allow_none: bool,
 ) -> bool {
     let Some(budget) = remaining.checked_sub(1) else {
         return false;
@@ -386,9 +398,10 @@ fn is_native_xpath_string(
         "string" => value.named_child(0).is_some_and(|start| {
             matches!(start.utf8_text(code), Ok("'" | "\"" | "'''" | "\"\"\""))
         }),
+        "none" => allow_none,
         "identifier" => bindings.all_local_values(value, code, |origin| match origin {
             LocalValue::Assignment(value) => {
-                is_native_xpath_string(value, code, bindings, remaining)
+                is_native_xpath_string(value, code, bindings, remaining, allow_none)
             }
             LocalValue::Iteration(iterable) => {
                 !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES)
@@ -397,7 +410,7 @@ fn is_native_xpath_string(
                     })
             }
         }),
-        "call" => native_xpath_string_call(value, code, bindings, remaining).is_some(),
+        "call" => native_xpath_string_call(value, code, bindings, remaining, allow_none).is_some(),
         "subscript" => native_flask_list_item(value, code, bindings).is_some(),
         _ => false,
     }
@@ -408,6 +421,8 @@ const FLASK_STRING_ATTRIBUTES: &[&str] = &[
     "request_class",
     "parameter_storage_class",
     "dict_storage_class",
+    "form_data_parser_class",
+    "make_form_data_parser",
     "form",
     "args",
     "values",
@@ -422,6 +437,7 @@ fn native_xpath_string_call(
     code: &[u8],
     bindings: &PythonBindings,
     remaining: &mut u8,
+    allow_none: bool,
 ) -> Option<()> {
     let function = call.child_by_field_name("function")?;
     let args = positional_args(call)?;
@@ -433,21 +449,29 @@ fn native_xpath_string_call(
         (Some("urllib.parse.unquote_plus"), [value])
             if !bindings.attributes_may_be_written(&["parse", "unquote_plus", "unquote"]) =>
         {
-            is_native_xpath_string(*value, code, bindings, remaining).then_some(())
+            is_native_xpath_string(*value, code, bindings, remaining, false).then_some(())
         }
         (
-            Some("flask.request.cookies.get" | "flask.globals.request.cookies.get"),
-            [_key, default],
-        ) if !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES) => {
-            is_native_xpath_string(*default, code, bindings, remaining).then_some(())
-        }
-        (_, [_encoding]) if call_leaf(call, code) == Some("decode") => {
+            Some(
+                "flask.request.args.get"
+                | "flask.request.cookies.get"
+                | "flask.request.form.get"
+                | "flask.globals.request.args.get"
+                | "flask.globals.request.cookies.get"
+                | "flask.globals.request.form.get",
+            ),
+            [_key, default @ ..],
+        ) if !bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES) => match default {
+            [] => allow_none.then_some(()),
+            [default] => is_native_xpath_string(*default, code, bindings, remaining, allow_none)
+                .then_some(()),
+            _ => None,
+        },
+        (_, [encoding]) if call_leaf(call, code) == Some("decode") => {
             // The stock decoder returns built-in bytes, whose UTF-8 decoder
             // returns an ordinary str. Other methods called decode prove little.
-            if !matches!(
-                extract_const_string_arg(call, 0, code).as_deref(),
-                Some("utf-8" | "utf8")
-            ) || bindings.attributes_may_be_written(&["b64decode", "a2b_base64"])
+            if !matches!(plain_string_body(*encoding, code), Some("utf-8" | "utf8"))
+                || bindings.attributes_may_be_written(&["b64decode", "a2b_base64", "binascii"])
             {
                 return None;
             }

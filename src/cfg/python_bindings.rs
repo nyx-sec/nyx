@@ -84,23 +84,15 @@ impl PythonBindings {
                 index.record(parent, target, node.end_byte(), kind, code);
             };
             match node.kind() {
-                "identifier" if !ascii_source => {
-                    index.has_non_ascii_identifiers |= code
-                        .get(node.byte_range())
-                        .is_some_and(|name| !name.is_ascii());
+                "identifier" => {
+                    if let Some(name) = code.get(node.byte_range()) {
+                        index.has_non_ascii_identifiers |= !ascii_source && !name.is_ascii();
+                        // A setter can be assigned or imported under another name.
+                        index.uses_attribute_setter |= matches!(name, b"setattr" | b"delattr");
+                    }
                 }
                 "import_statement" | "import_from_statement" => {
                     index.record_imports(node, parent, code);
-                }
-                "call" => {
-                    index.uses_attribute_setter |= node
-                        .child_by_field_name("function")
-                        .and_then(|function| {
-                            function.child_by_field_name("attribute").or(Some(function))
-                        })
-                        .is_some_and(|name| {
-                            matches!(name.utf8_text(code), Ok("setattr" | "delattr"))
-                        });
                 }
                 "assignment" => {
                     if let Some(left) = node.child_by_field_name("left") {

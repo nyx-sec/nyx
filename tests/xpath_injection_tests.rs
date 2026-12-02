@@ -545,6 +545,91 @@ def escaped_list(root, modify):
 }
 
 #[test]
+fn python_xpath_requires_exact_literals_and_native_replacement_methods() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from base64 import b64decode
+from elementpath import select
+from flask import request
+from lxml import etree
+
+def replacements(root, suffix):
+    tree = etree.parse('items.xml')
+    for label in request.form.keys():
+        select(root, f".//item[@id='{label.replace("'", '')}']")
+        tree.xpath(f".//item[@id='{label.replace("'", '')}']")
+        select(root, f'.//item[@id="{label.replace("\"", "&quot;")}"]')
+        tree.xpath(f'.//item[@id="{label.replace("\"", "&quot;")}"]')
+        select(root, f".//item[@id='{label.replace("'" + suffix, '')}']")  # XPath sink
+        tree.xpath(f".//item[@id='{label.replace("'" + suffix, '')}']")  # XPath sink
+        select(root, f".//item[@id='{label.replace("'", '&apos;' + suffix)}']")  # XPath sink
+        tree.xpath(f".//item[@id='{label.replace("'", '' + suffix)}']")  # XPath sink
+
+def arbitrary_value(root, value: str):
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def computed_encoding(root, suffix):
+    value = b64decode(request.args['id']).decode('utf-8' + suffix)
+    if "'" in value:
+        return None
+    select(root, f".//item[@id='{value}']")  # XPath sink
+    tree = etree.parse('items.xml')
+    tree.xpath(f".//item[@id='{value}']")  # XPath sink
+"#;
+    let patches = r#"
+from builtins import setattr as set_attribute
+from lxml import etree
+from flask import request
+
+def patched_parser(factory):
+    set_attribute(etree, 'parse', factory)
+    tree = etree.parse('items.xml')
+    for label in request.form.keys():
+        tree.xpath(f".//item[@id='{label.replace("'", '')}']")  # XPath sink
+"#;
+    for (name, source) in [
+        ("exact_literals.py", source),
+        ("aliased_setter.py", patches),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let expected = source
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.ends_with("# XPath sink").then_some(i + 1))
+            .collect();
+        assert_eq!(xpath_sink_lines(&path, source), expected, "{name}");
+    }
+}
+
+#[test]
+fn python_xpath_quote_guard_rejects_comprehension_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+from lxml import etree
+
+def guarded(root):
+    value = request.cookies.get('first', '')
+    if "'" in value:
+        return None
+    [(value := request.cookies.get('second', '')) for _ in range(1)]
+    select(root, f".//item[@id='{value}']")  # XPath sink
+    tree = etree.parse('items.xml')
+    tree.xpath(f".//item[@id='{value}']")  # XPath sink
+"#;
+    let path = dir.path().join("comprehension_rebinding.py");
+    std::fs::write(&path, source).unwrap();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath sink").then_some(i + 1))
+        .collect();
+    assert_eq!(xpath_sink_lines(&path, source), expected);
+}
+
+#[test]
 fn python_xpath_reads_the_selected_dict_value() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"
