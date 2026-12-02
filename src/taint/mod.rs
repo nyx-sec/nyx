@@ -2654,6 +2654,10 @@ fn lower_all_functions_from_bodies_inner(
             // sees the entry classification through cross-file lookups.
             let mut summary = summary;
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
+            summary.java_constant_return_owner = file_cfg
+                .java_constant_return_owners
+                .get(&body.meta.id)
+                .cloned();
             #[cfg(feature = "dynamic")]
             // Always insert the summary, even when all fields are empty/default.
             // An empty summary tells resolve_callee "this function exists and has
@@ -2668,6 +2672,7 @@ fn lower_all_functions_from_bodies_inner(
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
                 || summary.entry_kind.is_some()
+                || summary.java_constant_return_owner.is_some()
             {
                 summaries.insert(key.clone(), summary);
             }
@@ -2700,6 +2705,7 @@ fn lower_all_functions_from_bodies_inner(
                 || summary.points_to.returns_fresh_alloc
                 || summary.entry_kind.is_some()
                 || !summary.field_flow.is_empty()
+                || summary.java_constant_return_owner.is_some()
             {
                 summaries.insert(key.clone(), summary);
             }

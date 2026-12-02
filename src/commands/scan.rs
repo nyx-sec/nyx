@@ -8,10 +8,12 @@
 
 #![allow(clippy::type_complexity)]
 
+use crate::ast::preparation::{Capture, Preparation, PreparedFiles};
 pub(crate) use crate::ast::{
     analyse_file_fused, extract_summaries_with_cfg_node_count, run_rules_on_bytes,
     run_rules_on_file,
 };
+use crate::ast::{analyse_file_fused_with_preparation, run_pass2_rules_on_file};
 use crate::callgraph::{CallGraph, FileBatch};
 use crate::cli::{IndexMode, OutputFormat};
 use crate::commands::incremental::{
@@ -1675,6 +1677,7 @@ fn run_topo_batches(
     progress: Option<&Arc<ScanProgress>>,
     logs: Option<&Arc<ScanLogCollector>>,
     incr: Option<&Pass2Cache>,
+    prepared_files: Option<&PreparedFiles>,
 ) -> Vec<Diag> {
     let root_str = scan_root.map(|r| r.to_string_lossy());
     let root_str_ref = root_str.as_deref();
@@ -1686,6 +1689,7 @@ fn run_topo_batches(
     LAST_TOPO_NONRECURSIVE_REFINEMENTS.store(0, Ordering::Relaxed);
 
     let refine_nonrecursive = topo_refine_enabled();
+    let preparation = Preparation::reuse(prepared_files);
 
     for (batch_idx, batch) in batches.iter().enumerate() {
         if batch.has_mutual_recursion {
@@ -1853,7 +1857,14 @@ fn run_topo_batches(
                     };
                     let (res, trace) = incremental::traced(incr, || {
                         recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                            analyse_file_fused(&bytes, path, cfg, Some(global_summaries), scan_root)
+                            analyse_file_fused_with_preparation(
+                                &bytes,
+                                path,
+                                cfg,
+                                Some(global_summaries),
+                                scan_root,
+                                preparation,
+                            )
                         })
                     });
                     match res {
@@ -1945,6 +1956,7 @@ fn run_topo_batches(
                                 cfg,
                                 global_summaries,
                                 scan_root,
+                                preparation,
                             )
                         })
                     });
@@ -2403,7 +2415,14 @@ fn run_topo_batches(
                 };
                 let (res, trace) = incremental::traced(incr, || {
                     recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                        analyse_file_fused(&bytes, path, cfg, Some(global_summaries), scan_root)
+                        analyse_file_fused_with_preparation(
+                            &bytes,
+                            path,
+                            cfg,
+                            Some(global_summaries),
+                            scan_root,
+                            preparation,
+                        )
                     })
                 });
                 match res {
@@ -2489,7 +2508,7 @@ fn run_topo_batches(
                     cfg.scanner.enable_panic_recovery,
                     path,
                     logs,
-                    || run_rules_on_file(path, cfg, Some(global_summaries), scan_root),
+                    || run_pass2_rules_on_file(path, cfg, global_summaries, scan_root, preparation),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -2549,7 +2568,7 @@ fn run_topo_batches(
             }
             let (res, trace) = incremental::traced(incr, || {
                 recover_or_propagate(cfg.scanner.enable_panic_recovery, path, logs, || {
-                    run_rules_on_file(path, cfg, Some(global_summaries), scan_root)
+                    run_pass2_rules_on_file(path, cfg, global_summaries, scan_root, preparation)
                 })
             });
             let d = match res {
@@ -2606,8 +2625,8 @@ fn run_topo_batches(
 /// Walk the filesystem and perform a two-pass scan:
 ///
 ///  **Pass 1**: parse every file and extract function summaries.
-///  **Pass 2**: re-parse every file and run taint analysis with the
-///              merged cross-file summaries.
+///  **Pass 2**: run taint analysis with the merged cross-file summaries,
+///              reusing the retained syntax and local CFG of unchanged files.
 ///
 /// AST pattern queries are run during pass 2 (they don't depend on summaries).
 pub(crate) fn scan_filesystem(
@@ -2789,10 +2808,9 @@ pub(crate) fn scan_filesystem_with_observer(
     //   AST queries + local taint + CFG structural analyses.
     //   Summaries are collected for the cross-file merge.
     //
-    // Pass 2: re-run full analysis with global summaries injected.
-    //   This requires a second parse+CFG, but ONLY for taint-mode files
-    //   that need cross-file context.  For repos where most functions
-    //   don't have unresolved callees, pass 1 results are already correct.
+    // Pass 2: re-run full analysis with global summaries injected. A
+    //   bounded set of pass-1 syntax trees and local CFGs can be reused
+    //   when the file bytes still match the pass-1 inputs.
 
     // ── Pass 1: fused summary extraction + parallel merge ──────────────
     //
@@ -2814,6 +2832,10 @@ pub(crate) fn scan_filesystem_with_observer(
     let pass1_start = std::time::Instant::now();
     // Keep the pass-1 source snapshot for cross-file trace locations.
     let mut pass1_hashes = vec![None; all_paths.len()];
+    let capture = Capture::from_env();
+    let preparation = capture
+        .as_ref()
+        .map_or(Preparation::Fresh, Preparation::Record);
     let mut global_summaries: GlobalSummaries = {
         let _span = tracing::info_span!("pass1_fused", files = all_paths.len()).entered();
         let pb = make_progress_bar(
@@ -2834,7 +2856,16 @@ pub(crate) fn scan_filesystem_with_observer(
                         cfg.scanner.enable_panic_recovery,
                         path,
                         logs,
-                        || analyse_file_fused(&bytes, path, cfg, None, Some(root)),
+                        || {
+                            analyse_file_fused_with_preparation(
+                                &bytes,
+                                path,
+                                cfg,
+                                None,
+                                Some(root),
+                                preparation,
+                            )
+                        },
                     ) {
                         Ok(r) => {
                             *digest = Some(blake3::hash(&bytes));
@@ -2942,7 +2973,15 @@ pub(crate) fn scan_filesystem_with_observer(
                         cfg.scanner.enable_panic_recovery,
                         path,
                         logs,
-                        || crate::ast::analyse_file_fused_unindexed_pass1(&bytes, path, cfg, root),
+                        || {
+                            crate::ast::analyse_file_fused_unindexed_pass1(
+                                &bytes,
+                                path,
+                                cfg,
+                                root,
+                                preparation,
+                            )
+                        },
                     ) {
                         Ok((r, bodies)) => {
                             *digest = Some(blake3::hash(&bytes));
@@ -3162,6 +3201,7 @@ pub(crate) fn scan_filesystem_with_observer(
         if let Some(p) = progress {
             p.set_batches_total(total_batches);
         }
+        let prepared = capture.map(Capture::finish);
         let result = run_topo_batches(
             &batches,
             &orphans,
@@ -3173,7 +3213,10 @@ pub(crate) fn scan_filesystem_with_observer(
             progress,
             logs,
             None,
+            prepared.as_ref(),
         );
+        let (retained, reused) = prepared.as_ref().map_or((0, 0), PreparedFiles::counts);
+        tracing::info!(retained, reused, "pass 2 file preparations");
 
         pb.finish_and_clear();
         result
@@ -4121,6 +4164,7 @@ pub fn scan_with_index_parallel_observer(
         progress,
         logs,
         Some(&pass2_cache),
+        None,
     );
     pb2.finish_and_clear();
     let rewritten = pass2_cache.analysed_paths();

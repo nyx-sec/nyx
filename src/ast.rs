@@ -1306,6 +1306,8 @@ fn downgrade_severity(s: Severity) -> Severity {
 
 #[doc(hidden)]
 pub mod benchmark;
+pub(crate) mod preparation;
+use preparation::Preparation;
 
 #[cfg(feature = "dynamic")]
 /// Level 1: parsed tree + lang info. No CFG construction.
@@ -1422,40 +1424,38 @@ impl<'a> ParsedSource<'a> {
             }
             return Err(NyxError::Other("tree-sitter failed".into()));
         };
-        let file_path_str = path.to_string_lossy();
+        Ok(Some(Self::from_tree(
+            tree, ts_lang, lang_slug, bytes, path, rel_path,
+        )))
+    }
+
+    fn from_tree(
+        tree: tree_sitter::Tree,
+        ts_lang: Language,
+        lang_slug: &'static str,
+        bytes: &'a [u8],
+        path: &'a Path,
+        rel_path: &'a Path,
+    ) -> Self {
+        LAST_PARSE_TIMEOUT_MS.with(|c| c.set(None));
         // Validate the whole file as UTF-8 exactly once and register it so the
         // per-node `slice_str` fast path can skip re-validation. The guard's
         // registration is torn down when `ParsedSource` drops.
-        let _valid_source = crate::cfg::ValidSourceGuard::new(bytes);
-        #[cfg(feature = "dynamic")]
-        {
-            Ok(Some(Self {
-                tree,
-                ts_lang,
-                lang_slug,
-                bytes,
-                path,
-                rel_path,
-                file_path_str,
-                _valid_source,
-            }))
-        }
-
-        #[cfg(not(feature = "dynamic"))]
-        {
-            Ok(Some(Self {
-                tree,
-                ts_lang,
-                lang_slug,
-                bytes,
-                path,
-                rel_path,
-                file_path_str,
-                crypto_names: std::cell::OnceCell::new(),
-                java_method_locals: Default::default(),
-                java_reader_types: Default::default(),
-                _valid_source,
-            }))
+        Self {
+            tree,
+            ts_lang,
+            lang_slug,
+            bytes,
+            path,
+            rel_path,
+            file_path_str: path.to_string_lossy(),
+            #[cfg(not(feature = "dynamic"))]
+            crypto_names: std::cell::OnceCell::new(),
+            #[cfg(not(feature = "dynamic"))]
+            java_method_locals: Default::default(),
+            #[cfg(not(feature = "dynamic"))]
+            java_reader_types: Default::default(),
+            _valid_source: crate::cfg::ValidSourceGuard::new(bytes),
         }
     }
 
@@ -2068,7 +2068,7 @@ impl<'a> ParsedSource<'a> {
 /// Level 2: adds CFG graph, summaries, lang rules on top of ParsedSource.
 struct ParsedFile<'a> {
     source: ParsedSource<'a>,
-    file_cfg: FileCfg,
+    file_cfg: std::sync::Arc<FileCfg>,
     lang_rules: LangAnalysisRules,
     has_lang_rules: bool,
     /// Per-body SSA + const-prop + type-fact cache, lazily populated on first
@@ -2081,8 +2081,36 @@ struct ParsedFile<'a> {
 }
 
 impl<'a> ParsedFile<'a> {
-    /// Build CFG + lang rules from a parsed source.
+    fn try_prepare(
+        bytes: &'a [u8],
+        path: &'a Path,
+        cfg: &Config,
+        scan_root: Option<&Path>,
+        preparation: Preparation<'_>,
+    ) -> NyxResult<Option<Self>> {
+        if let Some(parsed) = preparation.load(bytes, path, scan_root) {
+            return Ok(Some(parsed));
+        }
+        Ok(ParsedSource::try_new(bytes, path, scan_root)?
+            .map(|source| Self::from_source(source, cfg)))
+    }
+
     fn from_source(source: ParsedSource<'a>, cfg: &Config) -> Self {
+        let (file_cfg, lang_rules, has_lang_rules) = Self::build_file_cfg(&source, cfg);
+        Self {
+            source,
+            file_cfg: std::sync::Arc::new(file_cfg),
+            lang_rules,
+            has_lang_rules,
+            body_const_facts_cache: OnceCell::new(),
+        }
+    }
+
+    /// Build CFG + lang rules from a parsed source.
+    fn build_file_cfg(
+        source: &ParsedSource<'_>,
+        cfg: &Config,
+    ) -> (FileCfg, LangAnalysisRules, bool) {
         let mut lang_rules = build_lang_rules(cfg, source.lang_slug);
         // Single-file scans rarely have a nearby package.json, so the
         // project-level `FrameworkContext` misses frameworks the file
@@ -2146,13 +2174,7 @@ impl<'a> ParsedFile<'a> {
             }
         }
 
-        Self {
-            source,
-            file_cfg,
-            lang_rules,
-            has_lang_rules,
-            body_const_facts_cache: OnceCell::new(),
-        }
+        (file_cfg, lang_rules, has_lang_rules)
     }
 
     /// Per-body const-fact cache, computed once on first request and shared
@@ -2695,6 +2717,9 @@ impl<'a> ParsedFile<'a> {
                 module_constant_collections: Some(&module_constant_collections),
             };
             for cf in cfg_analysis::run_all(&cfg_ctx) {
+                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                    continue;
+                }
                 // Layer C4 mirror at the CFG-emission point: Python
                 // `pickle.loads` / `yaml.load` / `shelve.open` calls
                 // wrapped inside a `unittest.TestCase` literal-bound
@@ -2875,6 +2900,9 @@ impl<'a> ParsedFile<'a> {
                 param_facts: Some(&param_facts),
             };
             for cf in cfg_analysis::run_all(&cfg_ctx) {
+                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                    continue;
+                }
                 if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
                 {
                     continue;
@@ -3237,8 +3265,8 @@ pub fn build_cfg_for_file(path: &Path, cfg: &Config) -> NyxResult<Option<(FileCf
         return Ok(None);
     };
     let lang = Lang::from_slug(source.lang_slug).unwrap_or(Lang::C);
-    let parsed = ParsedFile::from_source(source, cfg);
-    Ok(Some((parsed.file_cfg, lang)))
+    let (file_cfg, _, _) = ParsedFile::build_file_cfg(&source, cfg);
+    Ok(Some((file_cfg, lang)))
 }
 
 /// Benchmark/test hook: parse `bytes` and run **only** the AST pattern-query
@@ -9436,20 +9464,7 @@ pub fn run_rules_on_bytes(
 
     if needs_cfg {
         let parsed = ParsedFile::from_source(source, cfg);
-        out.extend(parsed.run_cfg_analyses(cfg, global_summaries, scan_root));
-        if cfg.scanner.mode == AnalysisMode::Full {
-            // Layer B: suppress AST findings where taint confirmed safety
-            let suppression = TaintSuppressionCtx::build(&parsed, &out);
-            let ast_findings = parsed.source.run_ast_queries(cfg);
-            out.extend(ast_findings.into_iter().filter(|d| {
-                !suppression.should_suppress(&d.id, d.line)
-                    && !suppression.is_redundant_ast_pattern(&d.id, d.line)
-            }));
-        }
-        if cfg.scanner.mode == AnalysisMode::Full {
-            out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
-        }
-        parsed.source.finalize_diags(&mut out, cfg);
+        out = run_parsed_cfg_rules(&parsed, cfg, global_summaries, scan_root);
     } else {
         // AST-only: no CFG construction (fast path preserved)
         out.extend(source.run_ast_queries(cfg));
@@ -9459,6 +9474,27 @@ pub fn run_rules_on_bytes(
     }
 
     Ok(out)
+}
+
+fn run_parsed_cfg_rules(
+    parsed: &ParsedFile<'_>,
+    cfg: &Config,
+    global_summaries: Option<&GlobalSummaries>,
+    scan_root: Option<&Path>,
+) -> Vec<Diag> {
+    let mut out = parsed.run_cfg_analyses(cfg, global_summaries, scan_root);
+    if cfg.scanner.mode == AnalysisMode::Full {
+        // Layer B: suppress AST findings where taint confirmed safety.
+        let suppression = TaintSuppressionCtx::build(parsed, &out);
+        let ast_findings = parsed.source.run_ast_queries(cfg);
+        out.extend(ast_findings.into_iter().filter(|d| {
+            !suppression.should_suppress(&d.id, d.line)
+                && !suppression.is_redundant_ast_pattern(&d.id, d.line)
+        }));
+        out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
+    }
+    parsed.source.finalize_diags(&mut out, cfg);
+    out
 }
 
 /// Convenience wrapper that reads the file then delegates to
@@ -9471,6 +9507,27 @@ pub fn run_rules_on_file(
 ) -> NyxResult<Vec<Diag>> {
     let bytes = std::fs::read(path)?;
     run_rules_on_bytes(&bytes, path, cfg, global_summaries, scan_root)
+}
+
+pub(crate) fn run_pass2_rules_on_file(
+    path: &Path,
+    cfg: &Config,
+    global_summaries: &GlobalSummaries,
+    scan_root: Option<&Path>,
+    preparation: Preparation<'_>,
+) -> NyxResult<Vec<Diag>> {
+    let bytes = std::fs::read(path)?;
+    if let Some(parsed) = preparation.load(&bytes, path, scan_root) {
+        let _span = tracing::debug_span!("run_rules", file = %path.display()).entered();
+        maybe_inject_test_panic(path);
+        return Ok(run_parsed_cfg_rules(
+            &parsed,
+            cfg,
+            Some(global_summaries),
+            scan_root,
+        ));
+    }
+    run_rules_on_bytes(&bytes, path, cfg, Some(global_summaries), scan_root)
 }
 
 //  Fused single-pass: extract summaries + run full analysis in one parse/CFG
@@ -9552,6 +9609,24 @@ pub fn analyse_file_fused(
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
 ) -> NyxResult<FusedResult> {
+    analyse_file_fused_with_preparation(
+        bytes,
+        path,
+        cfg,
+        global_summaries,
+        scan_root,
+        Preparation::Fresh,
+    )
+}
+
+pub(crate) fn analyse_file_fused_with_preparation(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    global_summaries: Option<&GlobalSummaries>,
+    scan_root: Option<&Path>,
+    preparation: Preparation<'_>,
+) -> NyxResult<FusedResult> {
     #[cfg(feature = "dynamic")]
     let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
 
@@ -9559,7 +9634,7 @@ pub fn analyse_file_fused(
     maybe_inject_test_panic(path);
 
     #[cfg(feature = "dynamic")]
-    let Some(source) = ParsedSource::try_new(bytes, path, scan_root)? else {
+    let Some(parsed) = ParsedFile::try_prepare(bytes, path, cfg, scan_root, preparation)? else {
         // Not a recognized tree-sitter language, try text-based patterns,
         // and surface a parse-timeout synthetic diag if that's what caused
         // try_new to return None.
@@ -9579,9 +9654,6 @@ pub fn analyse_file_fused(
             caller_scope_facts: vec![],
         });
     };
-
-    #[cfg(feature = "dynamic")]
-    let parsed = ParsedFile::from_source(source, cfg);
 
     #[cfg(feature = "dynamic")]
     let cfg_nodes = parsed.cfg_graph().node_count();
@@ -9778,6 +9850,7 @@ pub fn analyse_file_fused(
 
     #[cfg(feature = "dynamic")]
     {
+        preparation.record(&parsed);
         Ok(FusedResult {
             summaries,
             diags: out,
@@ -9800,6 +9873,7 @@ pub fn analyse_file_fused(
             global_summaries,
             scan_root,
             BodyExports::Complete,
+            preparation,
         )
     }
 }
@@ -9823,6 +9897,7 @@ pub(crate) fn analyse_file_fused_for_recursive_batch(
     cfg: &Config,
     global_summaries: &GlobalSummaries,
     scan_root: Option<&Path>,
+    preparation: Preparation<'_>,
 ) -> NyxResult<FusedResult> {
     analyse_file_fused_impl(
         bytes,
@@ -9831,6 +9906,7 @@ pub(crate) fn analyse_file_fused_for_recursive_batch(
         Some(global_summaries),
         scan_root,
         BodyExports::Skip,
+        preparation,
     )
 }
 
@@ -9842,6 +9918,7 @@ pub(crate) fn analyse_file_fused_unindexed_pass1(
     path: &Path,
     cfg: &Config,
     scan_root: &Path,
+    preparation: Preparation<'_>,
 ) -> NyxResult<(FusedResult, UnindexedBodyExports)> {
     let mut exports = Vec::new();
     let result = analyse_file_fused_impl(
@@ -9851,6 +9928,7 @@ pub(crate) fn analyse_file_fused_unindexed_pass1(
         None,
         Some(scan_root),
         BodyExports::UnindexedPass1(&mut exports),
+        preparation,
     )?;
     Ok((result, exports))
 }
@@ -9863,11 +9941,12 @@ fn analyse_file_fused_impl(
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
     body_exports: BodyExports<'_>,
+    preparation: Preparation<'_>,
 ) -> NyxResult<FusedResult> {
     let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
     maybe_inject_test_panic(path);
 
-    let Some(source) = ParsedSource::try_new(bytes, path, scan_root)? else {
+    let Some(parsed) = ParsedFile::try_prepare(bytes, path, cfg, scan_root, preparation)? else {
         // Not a recognized tree-sitter language, try text-based patterns,
         // and surface a parse-timeout synthetic diag if that's what caused
         // try_new to return None.
@@ -9888,7 +9967,6 @@ fn analyse_file_fused_impl(
         });
     };
 
-    let parsed = ParsedFile::from_source(source, cfg);
     let cfg_nodes = parsed.cfg_graph().node_count();
     let summaries = parsed.export_summaries_with_root(scan_root);
 
@@ -10077,6 +10155,7 @@ fn analyse_file_fused_impl(
         }
     };
 
+    preparation.record(&parsed);
     Ok(FusedResult {
         summaries,
         diags: out,
