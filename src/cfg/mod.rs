@@ -189,7 +189,10 @@ use lower::stores::collect_js_declared_names;
 use lower::stores::go_body_takes_address_of_name;
 #[cfg(feature = "dynamic")]
 use lower::with_dynamic::build_sub;
-pub use model::call::{CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigKey};
+pub use model::call::{
+    CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigInterpolation,
+    PythonConfigKey,
+};
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;
 pub use model::condition::{BinOp, CondArith, CondCall, CondVal, NullCheck};
