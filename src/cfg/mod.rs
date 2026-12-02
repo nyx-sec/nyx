@@ -51,6 +51,7 @@ mod go_peer_values;
 mod helpers;
 mod hierarchy;
 mod imports;
+pub(crate) mod java_cookie;
 #[cfg(not(feature = "dynamic"))]
 mod java_escaper;
 mod java_response;

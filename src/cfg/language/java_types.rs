@@ -85,6 +85,17 @@ pub(in crate::cfg) fn java_type_refers_to(
         if declares_type(parent) {
             return false;
         }
+        if let Some(params) = parent.child_by_field_name("type_parameters") {
+            let mut cursor = params.walk();
+            if params.named_children(&mut cursor).any(|param| {
+                let mut cursor = param.walk();
+                param.named_children(&mut cursor).any(|name| {
+                    name.fkind() == "type_identifier" && name.utf8_text(code).ok() == Some(simple)
+                })
+            }) {
+                return false;
+            }
+        }
         if matches!(
             parent.kind(),
             "program" | "class_body" | "interface_body" | "block"
