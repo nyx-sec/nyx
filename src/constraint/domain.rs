@@ -112,7 +112,7 @@ impl ConstValue {
 
 // ── TypeSet ─────────────────────────────────────────────────────────────
 
-/// Bitset over [`TypeKind`] variants (19 bits used of u32).
+/// Bitset over [`TypeKind`] variants (20 bits used of u32).
 ///
 /// The `Null` bit means "may be null".  A value known only by its static
 /// type (`String`, `HttpClient`, ...) carries that kind plus `Null`, so a
@@ -123,8 +123,8 @@ impl ConstValue {
 pub struct TypeSet(u32);
 
 impl TypeSet {
-    /// All 19 type bits set, no type constraint (Top).
-    pub const TOP: Self = Self(0x0007_FFFF);
+    /// All 20 type bits set, no type constraint (Top).
+    pub const TOP: Self = Self(0x000F_FFFF);
     /// No type bits, unsatisfiable (Bottom).
     pub const BOTTOM: Self = Self(0);
 
@@ -208,6 +208,7 @@ fn type_kind_index(kind: &TypeKind) -> u32 {
         TypeKind::RequestBuilder => 13,
         TypeKind::JpaCriteriaQuery => 14,
         TypeKind::LdapClient => 15,
+        TypeKind::Ldap3Connection => 19,
         TypeKind::XPathClient => 16,
         TypeKind::XmlParser => 17,
         TypeKind::Template => 18,
@@ -287,6 +288,7 @@ fn type_kind_from_index(idx: u32) -> Option<TypeKind> {
         16 => Some(TypeKind::XPathClient),
         17 => Some(TypeKind::XmlParser),
         18 => Some(TypeKind::Template),
+        19 => Some(TypeKind::Ldap3Connection),
         _ => None,
     }
 }
