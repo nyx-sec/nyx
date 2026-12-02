@@ -2,11 +2,96 @@
 
 use super::{language::java_types::java_type_refers_to, unwrap_parens};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use tree_sitter::Node;
 
 const MAX_STATEMENTS: usize = 64;
 const MAX_INSPECTED_NODES: usize = 1024;
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
+
+thread_local! {
+    static REPLAY_ALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLAY_ALLOWED.set(self.0);
+        }
+    }
+
+    // Java interprets Unicode escapes before tokenization, including in comments
+    // before the declaration. Tree-sitter works from the original source bytes.
+    let allowed = code
+        .windows("ArrayList".len())
+        .any(|bytes| bytes == b"ArrayList")
+        && !code.windows(2).any(|bytes| bytes == b"\\u")
+        && !root.has_error()
+        && !file_may_shadow_java_package(root, code);
+    let _restore = Restore(REPLAY_ALLOWED.replace(allowed));
+    build()
+}
+
+fn could_name_java(node: Node, code: &[u8]) -> bool {
+    // Identifier-ignorable characters include non-ASCII format characters and
+    // ASCII controls. Keep coarse flow when dropping those could expose `java`.
+    code[node.byte_range()]
+        .iter()
+        .copied()
+        .filter(|byte| byte.is_ascii_graphic())
+        .eq(b"java".iter().copied())
+}
+
+fn file_may_shadow_java_package(root: Node, code: &[u8]) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        match node.kind() {
+            "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration" => {
+                if node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| could_name_java(name, code))
+                {
+                    return true;
+                }
+            }
+            "type_parameter" => {
+                if node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "type_identifier" && could_name_java(child, code))
+                {
+                    return true;
+                }
+            }
+            "import_declaration" => {
+                if node
+                    .named_children(&mut cursor)
+                    .any(|child| match child.kind() {
+                        "asterisk" => true,
+                        "identifier" => could_name_java(child, code),
+                        "scoped_identifier" => child
+                            .child_by_field_name("name")
+                            .is_some_and(|name| could_name_java(name, code)),
+                        _ => false,
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        pending.extend(
+            node.named_children(&mut cursor)
+                .filter(|child| !child.is_extra()),
+        );
+    }
+    false
+}
 
 fn declaration(node: Node) -> Option<(Node, Node)> {
     if node.kind() != "local_variable_declaration" {
@@ -97,8 +182,7 @@ fn empty_array_list(expr: Node, code: &[u8]) -> Option<()> {
         ty = ty.named_child(0)?;
     }
     let spelling = ty.utf8_text(code).ok()?;
-    // The qualified construction avoids a short name that could be
-    // supplied by an inherited or same-package class.
+    // Require the qualified spelling after the file-level shadowing check.
     (ty.kind() == "scoped_type_identifier"
         && java_type_refers_to(ty, spelling, "java.util.ArrayList", code))
     .then_some(())
@@ -187,6 +271,9 @@ fn replay<'code>(
 /// A plain assignment gets a fixed string when its receiver was allocated
 /// in the same block and has only the supported, replayable operations.
 pub(super) fn assignment_reads_literal<'code>(ast: Node, code: &'code [u8]) -> Option<&'code str> {
+    if !REPLAY_ALLOWED.get() {
+        return None;
+    }
     let stmt = match ast.kind() {
         "expression_statement" | "local_variable_declaration" => ast,
         "assignment_expression" | "variable_declarator" => ast.parent()?,
@@ -214,10 +301,7 @@ pub(super) fn assignment_reads_literal<'code>(ast: Node, code: &'code [u8]) -> O
         if let Some((name, init)) = declaration(prior)
             && name.utf8_text(code).ok()? == list
         {
-            // Unicode escapes are processed before Java tokenization, even
-            // in comments, so the source AST alone can't prove this range.
-            let range = &code[prior.start_byte()..stmt.end_byte()];
-            if range.len() > MAX_SOURCE_BYTES || range.windows(2).any(|pair| pair == b"\\u") {
+            if stmt.end_byte() - prior.start_byte() > MAX_SOURCE_BYTES {
                 return None;
             }
             empty_array_list(init, code)?;
@@ -234,4 +318,84 @@ pub(super) fn assignment_reads_literal<'code>(ast: Node, code: &'code [u8]) -> O
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_literal(source: &str) -> Option<&str> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        let call = "values.get(0)";
+        let start = source.rfind(call).unwrap();
+        let mut stmt = root
+            .descendant_for_byte_range(start, start + call.len())
+            .unwrap();
+        while stmt.kind() != "local_variable_declaration" {
+            stmt = stmt.parent().unwrap();
+        }
+        with_file_scope(root, source.as_bytes(), || {
+            assignment_reads_literal(stmt, source.as_bytes())
+        })
+    }
+
+    #[test]
+    fn java_array_list_literal_read_respects_package_shadowing() {
+        let method = r#"
+            void inspect(String earlier) {
+                java.util.ArrayList<String> values = new java.util.ArrayList<>();
+                values.add(earlier);
+                values.add("fixed");
+                values.remove(0);
+                String result = values.get(0);
+            }
+        "#;
+        assert_eq!(
+            read_literal(&format!("class Fixture {{ {method} }}")),
+            Some("\"fixed\"")
+        );
+
+        let member = r#"
+            static class java {
+                static class util {
+                    static class ArrayList<T> {
+                        private T first;
+                        void add(T value) { if (first == null) first = value; }
+                        void remove(int index) {}
+                        T get(int index) { return first; }
+                    }
+                }
+            }
+        "#;
+        assert_eq!(
+            read_literal(&format!("class Fixture {{ {method} {member} }}")),
+            None
+        );
+    }
+
+    #[test]
+    fn java_array_list_literal_read_checks_unicode_escapes_before_allocation() {
+        let source = r#"
+            class Fixture {
+                void inspect() {
+                    java.util.List<String> values = new java.util.ArrayList<>();
+                    values.add("earlier");
+                    {
+                        // \u000a /*
+                        java.util.List<String> values = new java.util.ArrayList<>();
+                        values.add("fixed");
+                        // */
+                        String result = values.get(0);
+                    }
+                }
+            }
+        "#;
+        assert_eq!(read_literal(source), None);
+    }
 }

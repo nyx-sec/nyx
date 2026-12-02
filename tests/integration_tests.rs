@@ -357,13 +357,17 @@ fn cross_file_java_sqli() {
 fn java_jdbc_statement_batch_tracks_only_sql_text() {
     use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
 
-    let source = r#"import java.sql.PreparedStatement;
+    let source = r#"import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 
 class BatchQueries {
+    Statement jdbcField;
+    WorkQueue queueField;
+
     void queue(java.sql.Statement qualified, Statement imported, PreparedStatement prepared,
-               WorkQueue workQueue) throws SQLException {
+               Connection connection, WorkQueue workQueue, OtherConnection other) throws SQLException {
         String value = System.getenv("STATIC_ANALYSIS_INPUT");
         qualified.addBatch(value); // SQL sink
         imported.addBatch(/* SQL text */ System.getenv("STATIC_ANALYSIS_INPUT")); // SQL sink
@@ -371,10 +375,33 @@ class BatchQueries {
         prepared.setString(1, value);
         prepared.addBatch();
         workQueue.addBatch(value);
+        connection.createStatement().addBatch(value); // SQL sink
+        var inferred = connection.createStatement(1003, 1007);
+        inferred.addBatch(value); // SQL sink
+        ((java.sql.Statement) qualified).addBatch(value); // SQL sink
+        other.createStatement().addBatch(value);
+        var otherInferred = other.createStatement();
+        otherInferred.addBatch(value);
+
+        jdbcField.addBatch(value); // SQL sink
+        queueField.addBatch(value);
+        WorkQueue jdbcField = workQueue;
+        java.sql.Statement queueField = qualified;
+        jdbcField.addBatch(value);
+        queueField.addBatch(value); // SQL sink
+
+        {
+            class Statement {}
+            imported.addBatch(value); // SQL sink
+        }
     }
 
     interface WorkQueue {
         void addBatch(String item);
+    }
+
+    interface OtherConnection {
+        WorkQueue createStatement();
     }
 
     static class Custom {
@@ -492,11 +519,11 @@ fn java_jdbc_batch_proves_exact_private_static_helper() {
     use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
 
     let source = r#"class BatchQueries extends Base {
-    private static String fixedChoice(String input) {
+    private static String fixedChoice(java.lang.String input) {
         String result;
         int offset = 106;
         result = (7 * 18) + offset > 200 ? "fixed" : input;
-        return result;
+        return /* fixed after arithmetic */ (/* value */ result);
     }
 
     private static String dynamicChoice(String input) {
@@ -509,13 +536,16 @@ fn java_jdbc_batch_proves_exact_private_static_helper() {
 
     void queue(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
         String value = request.getHeader("value");
-        String choice = fixedChoice(value);
-        String fixedSql = "SELECT " + choice;
-        statement.addBatch(fixedSql);
+        {
+            class String {}
+            java.lang.String choice = fixedChoice(value);
+            java.lang.String fixedSql = "SELECT " + choice;
+            statement.addBatch(/* SQL text */ fixedSql);
+        }
 
         String changing = dynamicChoice(value);
         String dynamicSql = "SELECT " + changing;
-        statement.addBatch(dynamicSql); // SQL sink
+        statement.addBatch(/* SQL text */ dynamicSql); // SQL sink
 
         CharSequence other = request.getHeader("other");
         String selected = overloaded(other);

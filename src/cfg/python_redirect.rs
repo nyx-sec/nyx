@@ -85,6 +85,43 @@ fn protected_attribute(name: &str) -> bool {
     matches!(name, "parse" | "urlparse" | "redirect")
 }
 
+fn protected_module(node: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+    matches!(
+        bindings.qualify_imported_alias(node, code).as_deref(),
+        Some("flask" | "urllib" | "urllib.parse")
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Reflection {
+    AttributeWrite,
+    Namespace,
+}
+
+fn reflective_builtin(
+    mut function: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<Reflection> {
+    let classify = |name: &str| match name {
+        "setattr" | "delattr" => Some(Reflection::AttributeWrite),
+        "vars" => Some(Reflection::Namespace),
+        _ => None,
+    };
+    for _ in 0..8 {
+        function = unparen(function);
+        if let Some(kind) = function.utf8_text(code).ok().and_then(classify) {
+            return Some(kind);
+        }
+        let Some(value) = bindings.assigned_value(function, code) else {
+            break;
+        };
+        function = value;
+    }
+    let qualified = bindings.qualify_imported_alias(function, code)?;
+    classify(qualified.strip_prefix("builtins.")?)
+}
+
 fn has_rebound_import_attribute(call: Node, code: &[u8], bindings: &PythonBindings) -> bool {
     let root = std::iter::successors(Some(call), |n| n.parent())
         .last()
@@ -94,19 +131,42 @@ fn has_rebound_import_attribute(call: Node, code: &[u8], bindings: &PythonBindin
         let Some(node) = stack.pop() else {
             return false;
         };
-        if node.kind() == "call"
-            && let Some(function) = node.child_by_field_name("function")
-            && (matches!(function.utf8_text(code), Ok("setattr" | "delattr"))
-                || matches!(
-                    bindings.qualify_imported_alias(function, code).as_deref(),
-                    Some("builtins.setattr" | "builtins.delattr")
-                ))
-            && let Some(args) = node.child_by_field_name("arguments")
-            && children(args)
-                .get(1)
-                .is_some_and(|name| string_key(*name, code).is_none_or(protected_attribute))
+        // A module namespace can escape through an alias or be updated by
+        // methods as well as by an assignment to a subscript.
+        if node.kind() == "attribute"
+            && node
+                .child_by_field_name("attribute")
+                .is_some_and(|name| name.utf8_text(code) == Ok("__dict__"))
+            && node
+                .child_by_field_name("object")
+                .is_some_and(|object| protected_module(object, code, bindings))
         {
             return true;
+        }
+        if node.kind() == "call"
+            && let Some(function) = node.child_by_field_name("function")
+            && let Some(kind) = reflective_builtin(function, code, bindings)
+            && let Some(args) = node.child_by_field_name("arguments")
+        {
+            let args = children(args);
+            let protected_receiver = args
+                .first()
+                .is_some_and(|node| protected_module(*node, code, bindings));
+            match kind {
+                Reflection::Namespace if protected_receiver => return true,
+                Reflection::AttributeWrite
+                    if protected_receiver
+                        || args
+                            .iter()
+                            .any(|arg| matches!(arg.kind(), "list_splat" | "dictionary_splat"))
+                        || args.get(1).is_some_and(|name| {
+                            string_key(*name, code).is_none_or(protected_attribute)
+                        }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
         let targets = match node.kind() {
             "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
@@ -120,10 +180,13 @@ fn has_rebound_import_attribute(call: Node, code: &[u8], bindings: &PythonBindin
         for target in targets {
             visit_assignment_targets(target, &mut |target| {
                 rebound |= target.kind() == "attribute"
-                    && target
+                    && (target
                         .child_by_field_name("attribute")
                         .and_then(|n| n.utf8_text(code).ok())
-                        .is_some_and(protected_attribute);
+                        .is_some_and(protected_attribute)
+                        || target
+                            .child_by_field_name("object")
+                            .is_some_and(|object| protected_module(object, code, bindings)));
             });
         }
         if rebound {

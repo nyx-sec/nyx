@@ -6,7 +6,7 @@ use crate::taint::ssa_transfer::calls::promise::{
     try_apply_promise_callback, try_apply_promise_combinator,
 };
 use crate::taint::ssa_transfer::calls::resolve::{
-    python_call_returns_ldap_client, python_imported_method_source,
+    python_call_ldap_type, python_imported_method_source,
 };
 use crate::taint::ssa_transfer::flow::abstract_values::{
     forget_abstract_value, has_source_label_on_node,
@@ -65,18 +65,36 @@ pub(super) fn transfer_call(
     }
 
     if let Some(access) = info.call.python_config_access.as_deref()
-        && let Some(receiver) = *receiver
+        && let Some(parser) = *receiver
         && info.taint.labels.is_empty()
     {
-        // A ConfigParser stores values in individual entries. The generic
-        // container transfer merges every write into the receiver.
-        if let Some(taint) = python_config::apply(access, receiver, args, state, ssa) {
+        // Exact parser writes bypass the generic container transfer. Reads
+        // still include generic taint from operations such as mapping updates.
+        state.remove(inst.value);
+        if matches!(access, crate::cfg::PythonConfigAccess::Get { .. }) {
+            try_container_propagation(
+                inst,
+                info,
+                args,
+                receiver,
+                state,
+                transfer,
+                callee,
+                ssa,
+                #[cfg(not(feature = "dynamic"))]
+                None,
+            );
+        }
+        if let Some(mut taint) = python_config::apply(access, parser, args, state, ssa) {
+            if let Some(generic) = state.get(inst.value) {
+                python_config::merge_taint(&mut taint, generic);
+            }
             state.set(inst.value, taint);
-        } else {
-            state.remove(inst.value);
         }
         return ControlFlow::Continue(None);
     }
+    // Unmodeled calls can add a section through the receiver or a parser argument.
+    python_config::forget_section_absence(*receiver, args, state, ssa);
 
     // Phase 03 Promise plumbing: handle `.then(cb)`/`.catch(cb)`/
     // `.finally(cb)` and `Promise.resolve|all|allSettled|race(...)`
@@ -821,10 +839,10 @@ pub(super) fn transfer_call(
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
         && let Some(env) = state.path_env.as_mut()
-        && python_call_returns_ldap_client(transfer, info.python_value.as_ref(), arity_hint)
+        && let Some(ty) = python_call_ldap_type(transfer, info.python_value.as_ref(), arity_hint)
     {
         let mut fact = constraint::ValueFact::top();
-        fact.types = constraint::TypeSet::singleton(&crate::ssa::type_facts::TypeKind::LdapClient);
+        fact.types = constraint::TypeSet::singleton(&ty);
         Arc::make_mut(env).refine(inst.value, &fact);
     }
 
@@ -952,8 +970,7 @@ pub(super) fn transfer_call(
         // type (from SSA summary), inject it into the caller's path env
         // so downstream type-qualified resolution can use it.
         if let Some(ref rtype) = resolved.return_type
-            && (transfer.lang != Lang::Python
-                || *rtype != crate::ssa::type_facts::TypeKind::LdapClient)
+            && (transfer.lang != Lang::Python || !rtype.is_ldap_connection())
         {
             if let Some(env) = state.path_env.as_mut() {
                 use crate::constraint::domain::{TypeSet, ValueFact};
