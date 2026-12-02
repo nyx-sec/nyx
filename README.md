@@ -25,11 +25,13 @@ You can also teach Nyx about project-specific functions. For example, a custom r
 
 ## Quick start
 
-Install a [release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS or Windows, or use Cargo to install the published crate. [Build from source](docs/installation.md#build-from-source)
+Download a [prebuilt release binary](https://github.com/nyx-sec/nyx/releases) for Linux, macOS, or Windows and add it to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can install the binary for you.
 
 ```sh
-cargo install --locked nyx-scanner
+cargo binstall nyx-scanner
 ```
+
+See the [installation guide](docs/installation.md) for archive layouts and source builds.
 
 From your repository root, choose the terminal or browser workflow.
 
