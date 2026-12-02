@@ -71,14 +71,30 @@ pub enum PythonValue {
     Other,
     /// A scalar read from a known key of a fresh local dictionary.
     ConstantDictRead,
+    /// Synthetic argument slot for the proven pathlib receiver expression.
+    PathlibSink(usize),
+    Ldap3Constructor,
 }
 
-/// A search whose immediate receiver is a call with an exact lexical target.
+impl PythonValue {
+    pub(crate) fn ldap_constructor_type(&self) -> Option<crate::ssa::type_facts::TypeKind> {
+        use crate::ssa::type_facts::TypeKind;
+        match self {
+            Self::LdapConstructor => Some(TypeKind::LdapClient),
+            Self::Ldap3Constructor => Some(TypeKind::Ldap3Connection),
+            _ => None,
+        }
+    }
+}
+
+/// Exact search argument positions when no dynamic splat obscures the call.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonLdapSearch {
-    pub factory: PythonValue,
+    pub factory: Option<PythonValue>,
     pub arity: Option<usize>,
-    pub filter_arg: usize,
+    pub ldap3_filter_arg: Option<usize>,
+    pub python_ldap_filter_arg: Option<usize>,
+    pub arguments_unknown: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
