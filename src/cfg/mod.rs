@@ -93,10 +93,9 @@ use decorators::{extract_auth_decorators, extract_route_path_captures};
 pub(crate) use helpers::collect_tested_idents;
 pub(crate) use helpers::{
     HeaderExpr, RmwAssign, ValidSourceGuard, collect_idents, collect_idents_with_paths,
-    control_header_expr, find_condition_subtree, find_constructor_type_child, first_call_ident,
-    has_call_descendant, has_function_descendant, member_expr_text, member_expr_text_full,
-    node_str, rmw_assignment, rmw_statement, rmw_target_define, rmw_target_reads,
-    root_receiver_text, slice_str, subtree_has_call, text_of,
+    control_header_expr, find_condition_subtree, has_call_descendant, has_function_descendant,
+    member_expr_text, member_expr_text_full, node_str, rmw_assignment, rmw_statement,
+    rmw_target_reads, root_receiver_text, slice_str, subtree_has_call, text_of,
 };
 
 use imports::{
