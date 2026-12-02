@@ -388,6 +388,11 @@ pub(crate) fn build_cfg<'a>(
         hierarchy_edges,
         resolved_imports: Vec::new(),
         local_imports,
+        isolated_module_record_fields: if is_js_ts_lang(lang) {
+            language::js_properties::isolated_module_record_fields(tree.root_node(), code, lang)
+        } else {
+            HashMap::new()
+        },
         entry_kinds,
         safe_lookup_fields,
         class_constant_scalars,
