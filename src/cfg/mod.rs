@@ -68,6 +68,8 @@ mod nested_calls;
 mod params;
 pub(crate) mod python_bindings;
 pub(crate) mod python_flask_html;
+mod python_literal_collections;
+mod python_match;
 pub(crate) mod python_shapes;
 mod rust_receivers;
 pub mod safe_fields;

@@ -1543,6 +1543,10 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(san);
     }
 
+    if lang == "python" && python_flask_html::assignment_reads_constant_element(ast, code) {
+        labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
+    }
+
     // Shape-based sanitizer synthesis for Ruby ActiveRecord query methods.
     // The static label table marks `where` / `order` / `pluck` / `group` /
     // `having` / `joins` as `Sink(SQL_QUERY)` because their string-interpolation

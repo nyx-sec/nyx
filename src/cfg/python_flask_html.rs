@@ -128,6 +128,20 @@ fn is_flask_view(ret: Node, code: &[u8], bindings: &PythonBindings) -> bool {
     false
 }
 
+/// A fixed element read leaves the request taint on the container's other
+/// elements. Only the value assigned by this statement loses HTML taint.
+pub(super) fn assignment_reads_constant_element(ast: Node, code: &[u8]) -> bool {
+    let Some(read) = super::python_literal_collections::assignment_read(ast) else {
+        return false;
+    };
+    BINDINGS.with_borrow(|bindings| {
+        bindings.as_ref().is_some_and(|bindings| {
+            is_flask_view(ast, code, bindings)
+                && super::python_literal_collections::is_constant_read(read, code, bindings)
+        })
+    })
+}
+
 fn non_html_headers(headers: Node, code: &[u8]) -> bool {
     let entries = unwrap_parens(headers);
     let mut content_type = None;

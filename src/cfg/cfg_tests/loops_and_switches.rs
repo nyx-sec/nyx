@@ -895,6 +895,77 @@ fn python_match_cases_exclusive_with_bindings() {
     assert_eq!(bind.taint.uses, vec!["m".to_string()]);
 }
 
+#[test]
+fn python_match_resolves_adjacent_literal_string_index() {
+    for (index, expected) in [("0", "first"), ("1", "second"), ("-1", "third")] {
+        let src = format!(
+            "def f():\n    options = \"AéC\"\n    # Next code point\n    subject = options[{index}]\n    match subject:\n        case 'A':\n            first()\n        case 'B' | 'é':\n            second()\n        case _:\n            third()\n    after()\n"
+        );
+        let (cfg, entry) = parse_and_build(
+            src.as_bytes(),
+            "python",
+            Language::from(tree_sitter_python::LANGUAGE),
+        );
+        let reachable = forward_reach(&cfg, entry, &[]);
+        for callee in ["first", "second", "third", "after"] {
+            let found = reachable
+                .iter()
+                .any(|&n| cfg[n].call.callee.as_deref() == Some(callee));
+            assert_eq!(
+                found,
+                callee == expected || callee == "after",
+                "{index}: {callee}"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_match_keeps_dispatch_for_uncertain_bindings_or_guards() {
+    for (before, intervening, guard, subject) in [
+        ("", "", " if predicate()", "subject"),
+        ("", "    subject = dynamic()\n", "", "subject"),
+        ("", "", "", "subject,"),
+        ("    global subject\n", "", "", "subject"),
+        (
+            "    def set_subject():\n        nonlocal subject\n        subject = dynamic()\n",
+            "",
+            "",
+            "subject",
+        ),
+        ("    K = dynamic()\n", "", "", "subject"),
+    ] {
+        let src = format!(
+            "def f():\n{before}    options = 'BA'\n    subject = options[0]\n{intervening}    match {subject}:\n        case 'B'{guard}:\n            first()\n        case _:\n            second()\n"
+        );
+        let (cfg, entry) = parse_and_build(
+            src.as_bytes(),
+            "python",
+            Language::from(tree_sitter_python::LANGUAGE),
+        );
+        let reachable = forward_reach(&cfg, entry, &[]);
+        assert!(reachable.contains(&call_named(&cfg, "first")));
+        assert!(reachable.contains(&call_named(&cfg, "second")));
+    }
+}
+
+#[test]
+fn python_match_without_matching_case_preserves_fallthrough() {
+    let src = b"def f(flag):\n    if flag:\n        match 'B':\n            case 'A':\n                skipped()\n    after()\n";
+    let (cfg, _) = parse_and_build(src, "python", Language::from(tree_sitter_python::LANGUAGE));
+    let [header] = if_nodes(&cfg)[..] else {
+        panic!("expected only the enclosing if header");
+    };
+    let taken = cfg
+        .edges(header)
+        .find(|edge| matches!(edge.weight(), EdgeKind::True))
+        .expect("enclosing if true edge")
+        .target();
+    let reachable = forward_reach(&cfg, taken, &[]);
+    assert_ne!(taken, header);
+    assert!(reachable.contains(&call_named(&cfg, "after")));
+}
+
 /// Ruby `case`/`when`/`else`: `else` is the default arm and `when` arms
 /// are exclusive.
 #[test]
