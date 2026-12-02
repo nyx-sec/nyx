@@ -182,3 +182,66 @@ def only_status():
     assert_html_findings(source, AnalysisMode::Ast);
     assert_html_findings(source, AnalysisMode::Full);
 }
+
+#[test]
+fn flask_resolves_only_proven_local_collection_elements() {
+    let source = r#"
+from flask import Flask, request
+
+app = Flask(__name__)
+
+@app.route('/constant-cell')
+def constant_cell():
+    entries = {}
+    entries['safe'] = 'fixed'
+    entries['other'] = request.args.get('query')
+    value = entries['other']
+    value = entries['safe']
+    return f'<p>{value}</p>'
+
+@app.route('/tainted-cell')
+def tainted_cell():
+    entries = {}
+    entries['safe'] = 'fixed'
+    entries['other'] = request.args.get('query')
+    safe_value = entries['safe']
+    value = entries['other']
+    return f'<p>{safe_value} {value}</p>'  # xss
+
+@app.route('/shifted-list')
+def shifted_list():
+    value = 'no query'
+    query = request.args.get('query')
+    if query:
+        entries = []
+        entries.append('discard')
+        entries.append(query)
+        entries.append('fixed')
+        entries.pop(0)
+        value = entries[1]
+    return f'<p>{value}</p>'
+
+@app.route('/shifted-taint')
+def shifted_taint():
+    entries = ['discard', request.args.get('query'), 'fixed']
+    entries.pop(0)
+    value = entries[0]
+    return f'<p>{value}</p>'  # xss
+
+@app.route('/aliased-cell')
+def aliased_cell():
+    entries = {'slot': 'fixed', 'other': request.args.get('unrelated')}
+    alias = entries
+    alias['slot'] = request.args.get('query')
+    value = entries['slot']
+    return f'<p>{value}</p>'  # xss
+
+@app.route('/dynamic-key')
+def dynamic_key():
+    entries = {'slot': 'fixed'}
+    entries[request.args.get('key')] = request.args.get('query')
+    value = entries['slot']
+    return f'<p>{value}</p>'  # xss
+"#;
+    assert_html_findings(source, AnalysisMode::Full);
+}

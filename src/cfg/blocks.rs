@@ -2125,6 +2125,19 @@ pub(super) fn build_switch<'a>(
             cases.push((case, is_default_case(lang, case, code)));
         }
     }
+    if lang == "python"
+        && !cases.is_empty()
+        && let Some(selected) = super::python_match::select_case(ast, &cases, code)
+    {
+        let Some(selected) = selected else {
+            let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
+            connect_all(g, preds, pass, EdgeKind::Seq);
+            return vec![pass];
+        };
+        // The selected arm consumes dispatch unconditionally.
+        cases.clear();
+        cases.push((selected, true));
+    }
 
     // `break` inside a case: a switch-scoped list, or the enclosing loop's.
     let owns_break = switch_owns_break(lang);
