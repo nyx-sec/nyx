@@ -412,6 +412,82 @@ class BatchQueries {
 }
 
 #[test]
+fn java_fixed_char_switch_keeps_dynamic_and_fallthrough_flows() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"class SwitchQueries {
+    void fixed(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = "😀B";
+        char chosen = text.charAt(2);
+        switch (chosen) {
+            case 'A': value = request.getParameter("alternate"); break;
+            case 'B': value = "fixed"; break;
+            case 'C': case 'D': value = request.getParameter("alternate"); break;
+            default: value = request.getParameter("default");
+        }
+        statement.addBatch(value);
+    }
+
+    void dynamic(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = request.getParameter("selector");
+        char chosen = text.charAt(0);
+        switch (chosen) {
+            case 'A': break;
+            case 'B': value = "fixed"; break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+
+    void fallthrough(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value;
+        String text = "AB";
+        char chosen = text.charAt(1);
+        switch (chosen) {
+            case 'B': value = "fixed";
+            case 'C': value = request.getParameter("value"); break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+
+    void rewritten(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = "AB";
+        char chosen = text.charAt(0);
+        chosen++;
+        switch (chosen) {
+            case 'A': value = "fixed"; break;
+            case 'B': break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("SwitchQueries.java"), source).unwrap();
+    let findings = scan_no_index(project.path(), &Config::default()).unwrap();
+    let actual: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("// SQL finding").then_some(i + 1))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn java_jdbc_batch_proves_exact_private_static_helper() {
     use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
 
