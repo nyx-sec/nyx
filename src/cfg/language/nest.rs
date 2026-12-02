@@ -1,4 +1,23 @@
 use crate::cfg::*;
+use std::cell::Cell;
+
+thread_local! {
+    static DECORATOR_METADATA: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct DecoratorMetadataScope(bool);
+
+impl DecoratorMetadataScope {
+    pub(crate) fn enter(enabled: bool) -> Self {
+        Self(DECORATOR_METADATA.replace(enabled))
+    }
+}
+
+impl Drop for DecoratorMetadataScope {
+    fn drop(&mut self) {
+        DECORATOR_METADATA.set(self.0);
+    }
+}
 
 const ROUTES: &[&str] = &[
     "Get", "Post", "Put", "Patch", "Delete", "Options", "Head", "All",
@@ -10,21 +29,20 @@ type Imports<'a> = HashMap<&'a str, &'a str>;
 struct NestRoute<'a, 't> {
     imports: Imports<'a>,
     decorators: Vec<(&'a str, Node<'t>)>,
+    class: Node<'t>,
 }
 
-fn nest_imports<'a>(root: Node, code: &'a [u8]) -> Imports<'a> {
+fn named_imports<'a>(root: Node, code: &'a [u8], module: &str) -> Imports<'a> {
     let mut locals = HashMap::new();
     for statement in root.named_children(&mut root.walk()) {
         if statement.fkind() != "import_statement"
             || statement
                 .children(&mut statement.walk())
                 .any(|node| node.fkind() == "type")
-            || !matches!(
-                statement
-                    .child_by_field_name("source")
-                    .and_then(|source| source.utf8_text(code).ok()),
-                Some("'@nestjs/common'" | "\"@nestjs/common\"")
-            )
+            || !statement
+                .child_by_field_name("source")
+                .and_then(|source| source.utf8_text(code).ok())
+                .is_some_and(|source| source.trim_matches(['\'', '"']) == module)
         {
             continue;
         }
@@ -104,7 +122,7 @@ fn controller_route<'a, 't>(method: Node<'t>, code: &'a [u8]) -> Option<NestRout
     if decorators.is_empty() {
         return None;
     }
-    let imports = nest_imports(root, code);
+    let imports = named_imports(root, code, "@nestjs/common");
     let is_controller = [class, owner].into_iter().any(|declaration| {
         declaration
             .children_by_field_name("decorator", &mut declaration.walk())
@@ -126,6 +144,7 @@ fn controller_route<'a, 't>(method: Node<'t>, code: &'a [u8]) -> Option<NestRout
         .then_some(NestRoute {
             imports,
             decorators,
+            class,
         })
 }
 
@@ -357,4 +376,200 @@ pub(in crate::cfg) fn lower_html_return(
     *call_ordinal += 1;
     connect_all(graph, preds, sink, EdgeKind::Seq);
     vec![sink]
+}
+
+/// String input from Node's normal header representation or from a DTO
+/// property checked by Nest's default ValidationPipe at this route.
+pub(in crate::cfg) fn is_string_input(value: Node, code: &[u8]) -> bool {
+    let binding = if value.fkind() == "member_expression" {
+        value.child_by_field_name("object").unwrap_or(value)
+    } else {
+        value
+    };
+    let Some((route, parameter, role, call)) = input_binding(binding, code) else {
+        return false;
+    };
+    if role == "Headers" && value == binding {
+        let args = extract_arg_string_literals(call, code);
+        return matches!(args.as_slice(), [Some(name)] if !name.eq_ignore_ascii_case("set-cookie") && !name.contains('\\')
+            && (matches!(name.as_str(), "referer" | "authorization") || name.contains('-')));
+    }
+    if role != "Body"
+        || !has_no_arguments(call)
+        || !DECORATOR_METADATA.get()
+        || route.class.child_by_field_name("type_parameters").is_some()
+        || parameter
+            .parent()
+            .and_then(|params| params.parent())
+            .is_some_and(|method| method.child_by_field_name("type_parameters").is_some())
+        || !has_default_validation_pipe(&route, code)
+    {
+        return false;
+    }
+    let Some(field) = value
+        .child_by_field_name("property")
+        .and_then(|node| node.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some(class_name) = parameter
+        .child_by_field_name("type")
+        .and_then(|node| node.named_child(0))
+        .filter(|node| node.fkind() == "type_identifier")
+        .and_then(|node| node.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let root = std::iter::successors(value.parent(), |node| node.parent()).last();
+    root.is_some_and(|root| validated_string_field(root, class_name, field, code))
+}
+
+/// Query values may be non-strings, but plain parsed query data cannot
+/// supply a callable trim method. Only a successful string trim is used.
+pub(in crate::cfg) fn is_plain_query_input(value: Node, code: &[u8]) -> bool {
+    let Some((route, _, "Query", call)) = input_binding(value, code) else {
+        return false;
+    };
+    matches!(
+        extract_arg_string_literals(call, code).as_slice(),
+        [Some(_)]
+    ) && !route.decorators.iter().any(|(name, _)| *name == "UsePipes")
+        && ![Some(route.class), route.class.parent()]
+            .into_iter()
+            .flatten()
+            .any(|node| {
+                node.children_by_field_name("decorator", &mut node.walk())
+                    .any(|decorator| {
+                        decorator_call(decorator, code, &route.imports)
+                            .is_some_and(|(name, _)| name == "UsePipes")
+                    })
+            })
+}
+
+type InputBinding<'a, 't> = (NestRoute<'a, 't>, Node<'t>, &'a str, Node<'t>);
+
+fn input_binding<'a, 't>(binding: Node<'t>, code: &'a [u8]) -> Option<InputBinding<'a, 't>> {
+    let method = std::iter::successors(binding.parent(), |node| node.parent())
+        .find(|node| lookup_node("typescript", *node) == Kind::Function)?;
+    if !literals::js_has_single_read(binding, method.child_by_field_name("body")?, code) {
+        return None;
+    }
+    let route = controller_route(method, code)?;
+    let name = binding.utf8_text(code).ok()?;
+    let params = method.child_by_field_name("parameters")?;
+    let parameter = params.named_children(&mut params.walk()).find(|param| {
+        param
+            .child_by_field_name("pattern")
+            .filter(|node| node.fkind() == "identifier")
+            .and_then(|pattern| pattern.utf8_text(code).ok())
+            == Some(name)
+    })?;
+    if parameter.child_by_field_name("value").is_some() {
+        return None;
+    }
+    let mut cursor = parameter.walk();
+    let mut decorators = parameter.children_by_field_name("decorator", &mut cursor);
+    let (role, call) = decorator_call(decorators.next()?, code, &route.imports)?;
+    decorators
+        .next()
+        .is_none()
+        .then_some((route, parameter, role, call))
+}
+
+fn has_default_validation_pipe(route: &NestRoute<'_, '_>, code: &[u8]) -> bool {
+    let mut pipes = route
+        .decorators
+        .iter()
+        .filter(|(name, _)| *name == "UsePipes");
+    let Some((_, call)) = pipes.next() else {
+        return false;
+    };
+    if pipes.next().is_some() {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut args = args
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let Some(pipe) = args.next().filter(|pipe| pipe.fkind() == "new_expression") else {
+        return false;
+    };
+    args.next().is_none()
+        && pipe
+            .child_by_field_name("constructor")
+            .and_then(|ctor| ctor.utf8_text(code).ok())
+            .and_then(|local| route.imports.get(local).copied())
+            == Some("ValidationPipe")
+        && has_no_arguments(pipe)
+}
+
+fn has_no_arguments(call: Node) -> bool {
+    call.child_by_field_name("arguments").is_some_and(|args| {
+        args.named_children(&mut args.walk())
+            .all(|node| node.is_extra())
+    })
+}
+
+fn validated_string_field(root: Node, class_name: &str, field_name: &str, code: &[u8]) -> bool {
+    let imports = named_imports(root, code, "class-validator");
+    if imports.is_empty() {
+        return false;
+    }
+    for item in root.named_children(&mut root.walk()) {
+        let item = if item.fkind() == "export_statement" {
+            item.child_by_field_name("declaration").unwrap_or(item)
+        } else {
+            item
+        };
+        if item.fkind() != "class_declaration"
+            || item
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(code).ok())
+                != Some(class_name)
+        {
+            continue;
+        }
+        let Some(body) = item.child_by_field_name("body") else {
+            return false;
+        };
+        if item
+            .named_children(&mut item.walk())
+            .any(|node| node.fkind() == "class_heritage")
+            || body.named_children(&mut body.walk()).any(|member| {
+                member.fkind() == "method_definition"
+                    && member
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(code).ok())
+                        == Some("constructor")
+            })
+        {
+            return false;
+        }
+        return body.named_children(&mut body.walk()).any(|field| {
+            if field.fkind() != "public_field_definition"
+                || field
+                    .children(&mut field.walk())
+                    .any(|node| node.fkind() == "static")
+                || field
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(code).ok())
+                    != Some(field_name)
+            {
+                return false;
+            }
+            let mut cursor = field.walk();
+            let mut decorators = field.children_by_field_name("decorator", &mut cursor);
+            let Some(("IsString", call)) = decorators
+                .next()
+                .and_then(|node| decorator_call(node, code, &imports))
+            else {
+                return false;
+            };
+            decorators.next().is_none() && has_no_arguments(call)
+        });
+    }
+    false
 }

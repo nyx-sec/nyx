@@ -2159,7 +2159,8 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     // Carry verified sink labels onto the anchor for per-argument analysis.
-    if (java_response_format_sink
+    if (express_end_html_sink
+        || java_response_format_sink
         || java_batch_sink
         || java_xpath_call.is_some()
         || xpath_gate_labelled
@@ -2176,6 +2177,7 @@ pub(in crate::cfg) fn push_node<'a>(
         text: condition_text,
         vars: condition_vars,
         negated: condition_negated,
+        html_token_guard,
         arithmetic: cond_arith,
         null_check,
         #[cfg(not(feature = "dynamic"))]
@@ -2831,6 +2833,7 @@ pub(in crate::cfg) fn push_node<'a>(
         condition_text,
         condition_vars,
         condition_negated,
+        html_token_guard,
         null_check,
         cond_call,
         returned_idents: return_escapes.idents,
@@ -2954,6 +2957,7 @@ pub(in crate::cfg) fn push_node<'a>(
         condition_text,
         condition_vars,
         condition_negated,
+        html_token_guard,
         condition_tested_vars,
         null_check,
         ptr_equality,

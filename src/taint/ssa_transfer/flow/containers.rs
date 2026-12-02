@@ -615,6 +615,19 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
             true
         }
         ContainerOp::Load { index_arg } => {
+            // In `String(input).split(...).join(...)` the flattened op's
+            // receiver points at the root callee, not the split result.
+            // Read the nested receiver expression instead of that SSA value.
+            if matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                && crate::labels::bare_method_name(callee) == "join"
+                && let Some(taint) = operands::NestedOperands::new(info, transfer)
+                    .and_then(|ops| ops.split_receiver_taint(callee, inst, ssa, state))
+            {
+                if !taint.caps.is_empty() {
+                    state.set(inst.value, taint);
+                }
+                return true;
+            }
             let container_val = match resolve_container(receiver) {
                 Some(v) => v,
                 None => {

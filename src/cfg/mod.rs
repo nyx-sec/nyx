@@ -150,6 +150,7 @@ mod context;
 mod expressions;
 mod file;
 mod language;
+pub(crate) use language::nest::DecoratorMetadataScope;
 mod lower;
 mod model;
 mod summaries;

@@ -1,4 +1,5 @@
 use super::constant_values::extract_const_string_arg;
+use super::js_string_values::js_known_string_receiver;
 use crate::cfg::fast_kind::FastKind;
 use crate::cfg::helpers::text_of;
 use crate::labels::Cap;
@@ -272,64 +273,4 @@ pub(in crate::cfg) fn js_html_entity_encoding(mut call: Node, code: &[u8]) -> bo
         call = receiver;
     }
     escaped == 31 && js_known_string_receiver(call, code)
-}
-
-fn js_known_string_receiver(receiver: Node, code: &[u8]) -> bool {
-    if js_string_expression(receiver) {
-        return true;
-    }
-    if receiver.fkind() != "identifier" {
-        return false;
-    }
-    let Ok(name) = receiver.utf8_text(code) else {
-        return false;
-    };
-    let containing_statement =
-        std::iter::successors(receiver.parent(), |node| node.parent()).find(|node| {
-            node.parent()
-                .is_some_and(|parent| parent.fkind() == "statement_block")
-        });
-    let Some(statement) = containing_statement else {
-        return false;
-    };
-    for earlier in std::iter::successors(statement.prev_named_sibling(), |node| {
-        node.prev_named_sibling()
-    }) {
-        if earlier.fkind() != "lexical_declaration" {
-            continue;
-        }
-        for declaration in earlier.named_children(&mut earlier.walk()) {
-            let binding = declaration.child_by_field_name("name");
-            if binding.and_then(|binding| binding.utf8_text(code).ok()) != Some(name) {
-                continue;
-            }
-            if !earlier
-                .child_by_field_name("kind")
-                .is_some_and(|kind| kind.fkind() == "const")
-            {
-                return false;
-            }
-            return declaration
-                .child_by_field_name("value")
-                .is_some_and(js_string_expression);
-        }
-    }
-    false
-}
-
-fn js_string_expression(node: Node) -> bool {
-    let node = crate::cfg::conditions::unwrap_parens(node);
-    matches!(node.fkind(), "string" | "template_string")
-        || (node.fkind() == "binary_expression"
-            && node
-                .child_by_field_name("operator")
-                .is_some_and(|op| op.fkind() == "+")
-            && ["left", "right"].into_iter().any(|side| {
-                node.child_by_field_name(side).is_some_and(|value| {
-                    matches!(
-                        crate::cfg::conditions::unwrap_parens(value).fkind(),
-                        "string" | "template_string"
-                    )
-                })
-            }))
 }

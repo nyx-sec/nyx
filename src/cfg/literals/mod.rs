@@ -7,6 +7,7 @@ mod def_use;
 mod destinations;
 mod go_context;
 mod javascript_args;
+mod js_string_values;
 mod named_args;
 mod query_shapes;
 mod replace_sanitizers;
@@ -41,6 +42,9 @@ pub(super) use go_context::go_leading_arg_is_context;
 pub(super) use javascript_args::{
     is_object_create_null_call, js_arg_is_prototype_object, js_arg_is_string_valued,
     js_arg_is_structured_condition,
+};
+pub(in crate::cfg) use js_string_values::{
+    is_unshadowed_string, js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
     call_has_arg_at, extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,

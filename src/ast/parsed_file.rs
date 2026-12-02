@@ -98,6 +98,12 @@ impl<'a> ParsedFile<'a> {
         } else {
             None
         };
+        let decorator_metadata = matches!(source.lang_slug, "typescript" | "tsx")
+            && cfg
+                .module_graph
+                .as_ref()
+                .is_some_and(|graph| graph.emits_decorator_metadata(source.path));
+        let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
         let mut file_cfg = build_cfg(
             &source.tree,
             source.bytes,

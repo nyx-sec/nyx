@@ -4,6 +4,7 @@ use crate::taint::ssa_transfer::branch::path_safety::{
 use crate::taint::ssa_transfer::branch::validation::{
     apply_equality_literal_narrowing, apply_input_validator_branch_narrowing,
     apply_membership_result_narrowing, apply_validation_err_check_narrowing, clear_cap_alias_aware,
+    clear_value_cap,
 };
 use crate::taint::ssa_transfer::calls::confinement::apply_summary_confinement_narrowing;
 use crate::taint::ssa_transfer::*;
@@ -109,6 +110,19 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     ssa,
                     transfer.base_aliases,
                 );
+
+                if let Some(value) = cond_info
+                    .html_token_guard
+                    .as_deref()
+                    .and_then(|target| reaching_def_at_block_end(target, ssa, block.id))
+                {
+                    let matched = if cond_info.condition_negated {
+                        &mut false_state
+                    } else {
+                        &mut true_state
+                    };
+                    clear_value_cap(matched, value, Cap::HTML_ESCAPE);
+                }
 
                 // `dir === 'asc'`: on the equal edge `dir` holds the literal.
                 // A `dir === 'asc' || dir === 'desc'` chain is split into one
