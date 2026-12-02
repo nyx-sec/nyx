@@ -1645,6 +1645,20 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
 
+    if lang == "python"
+        && labels.iter().any(
+            |label| matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::OPEN_REDIRECT)),
+        )
+        && call_ast.is_some_and(|call| python_redirect::forwards_checked_https_origin(call, code))
+    {
+        for label in &mut labels {
+            if let DataLabel::Sink(caps) = label {
+                caps.remove(Cap::OPEN_REDIRECT);
+            }
+        }
+        labels.retain(|label| !matches!(label, DataLabel::Sink(caps) if caps.is_empty()));
+    }
+
     // Shape-based sanitizer synthesis for Ruby ActiveRecord query methods.
     // The static label table marks `where` / `order` / `pluck` / `group` /
     // `having` / `joins` as `Sink(SQL_QUERY)` because their string-interpolation
