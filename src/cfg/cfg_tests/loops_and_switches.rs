@@ -495,6 +495,102 @@ fn java_enhanced_for_back_edge() {
 }
 
 #[test]
+fn java_short_circuit_loop_preserves_branch_destinations() {
+    for (operator, body) in [
+        ("&&", ""),
+        ("||", "if (skip) continue; if (stop) break; work();"),
+    ] {
+        let source = format!(
+            "class Example {{ void inspect(boolean available, boolean enabled, boolean skip, boolean stop) {{
+                try {{ while (/* leading note */ available {operator} enabled) {{ {body} }} after(); }}
+                finally {{ cleanup(); }}
+            }} }}"
+        );
+        let (cfg, _) = java_cfg(source.as_bytes());
+        let condition = |name| {
+            if_nodes(&cfg)
+                .into_iter()
+                .find(|node| cfg[*node].condition_text.as_deref() == Some(name))
+                .unwrap()
+        };
+        let left = condition("available");
+        let right = condition("enabled");
+        let branch_target = |node, kind| {
+            cfg.edges(node)
+                .find(|edge| *edge.weight() == kind)
+                .unwrap()
+                .target()
+        };
+        let (evaluate_right, skip_right) = if operator == "&&" {
+            (EdgeKind::True, EdgeKind::False)
+        } else {
+            (EdgeKind::False, EdgeKind::True)
+        };
+        assert_eq!(branch_target(left, evaluate_right), right);
+        assert_ne!(branch_target(left, skip_right), right);
+
+        let body_entry = branch_target(right, EdgeKind::True);
+        let loop_exit = branch_target(right, EdgeKind::False);
+        assert_ne!(body_entry, loop_exit);
+        let after = call_named(&cfg, "after");
+        let post_loop = forward_reach(&cfg, loop_exit, &[]);
+        assert!(post_loop.contains(&after));
+        assert!(!post_loop.contains(&body_entry));
+        assert!(
+            calls_named(&cfg, "cleanup")
+                .iter()
+                .any(|node| forward_reach(&cfg, after, &[]).contains(node))
+        );
+        assert_loop_with_back_edge(&cfg, "Java short-circuit loop");
+    }
+}
+
+#[test]
+fn java_short_circuit_for_runs_clauses_in_order() {
+    let source = br#"class Example {
+        void inspect(boolean available, boolean enabled, boolean skip, boolean stop) {
+            for (first(), second(); available && enabled; tick(), tock()) {
+                if (skip) continue;
+                if (stop) break;
+                work();
+            }
+            after();
+        }
+    }"#;
+    let (cfg, entry) = java_cfg(source);
+    let node_of_kind = |kind| {
+        cfg.node_indices()
+            .find(|&node| cfg[node].kind == kind)
+            .unwrap()
+    };
+    let header = node_of_kind(StmtKind::Loop);
+    let first = call_named(&cfg, "first");
+    let second = call_named(&cfg, "second");
+    assert!(forward_reach(&cfg, entry, &[]).contains(&first));
+    assert!(forward_reach(&cfg, first, &[]).contains(&second));
+    assert!(forward_reach(&cfg, second, &[]).contains(&header));
+    assert!(!forward_reach(&cfg, entry, &[first]).contains(&header));
+    assert!(!forward_reach(&cfg, first, &[second]).contains(&header));
+
+    let tick = call_named(&cfg, "tick");
+    let tock = call_named(&cfg, "tock");
+    for source in [node_of_kind(StmtKind::Continue), call_named(&cfg, "work")] {
+        assert!(forward_reach(&cfg, source, &[]).contains(&tick));
+        assert!(forward_reach(&cfg, source, &[]).contains(&tock));
+        assert!(!forward_reach(&cfg, source, &[tick]).contains(&tock));
+    }
+    let after_break = forward_reach(&cfg, node_of_kind(StmtKind::Break), &[]);
+    assert!(after_break.contains(&call_named(&cfg, "after")));
+    assert!(!after_break.contains(&tick));
+    let back_edges: Vec<_> = cfg
+        .edges_directed(header, petgraph::Direction::Incoming)
+        .filter(|edge| *edge.weight() == EdgeKind::Back)
+        .map(|edge| edge.source())
+        .collect();
+    assert_eq!(back_edges, [tock]);
+}
+
+#[test]
 fn java_do_while_back_edge() {
     let src = b"class A { void f() { do { body(); } while (cond()); } }";
     let ts_lang = Language::from(tree_sitter_java::LANGUAGE);

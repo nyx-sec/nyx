@@ -57,6 +57,7 @@ mod java_escaper;
 mod java_literal_lists;
 mod java_response;
 mod java_switch;
+pub(crate) use java_switch::java_source_matches_raw_lexing;
 mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]

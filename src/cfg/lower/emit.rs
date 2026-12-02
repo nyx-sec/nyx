@@ -590,18 +590,12 @@ pub(in crate::cfg) fn build_alternative_chain<'a>(
     exits
 }
 
-/// Lower a C-style `for` loop's increment/update clause onto the back-edge
-/// path.  `back_sources` are the body/continue exits that would otherwise
-/// back-edge straight to the loop header.  When an `update_subtree` exists it
-/// is lowered from those sources and its exits are returned, so callers
-/// back-edge the update's exits to the header instead - making increment-clause
-/// side effects (assignments, sanitizer calls) visible to taint analysis.
-/// Without an update clause the input sources are returned unchanged, so the
-/// CFG is bit-identical to the pre-fix behaviour.
+/// Lower the update expressions in source order before returning to the header.
+/// The initial frontier contains the body and continue exits.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cfg) fn lower_loop_update<'a>(
-    update_subtree: Option<Node<'a>>,
-    back_sources: &[NodeIndex],
+    updates: &[Node<'a>],
+    mut exits: Vec<NodeIndex>,
     g: &mut Cfg,
     lang: &str,
     code: &'a [u8],
@@ -617,37 +611,33 @@ pub(in crate::cfg) fn lower_loop_update<'a>(
     next_body_id: &mut u32,
     current_body_id: BodyId,
 ) -> Vec<NodeIndex> {
-    let Some(update) = update_subtree else {
-        return back_sources.to_vec();
-    };
-    if back_sources.is_empty() {
-        return Vec::new();
+    if exits.is_empty() {
+        return exits;
     }
-    let update_exits = build_sub(
-        update,
-        back_sources,
-        g,
-        lang,
-        code,
-        summaries,
-        file_path,
-        enclosing_func,
-        call_ordinal,
-        analysis_rules,
-        break_targets,
-        continue_targets,
-        throw_targets,
-        bodies,
-        next_body_id,
-        current_body_id,
-    );
-    // If the update produced no CFG nodes (e.g. it was pure trivia), preserve
-    // the original back-edge sources so the loop still closes.
-    if update_exits.is_empty() {
-        back_sources.to_vec()
-    } else {
-        update_exits
+    for &update in updates {
+        let update_exits = build_sub(
+            update,
+            &exits,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        if !update_exits.is_empty() {
+            exits = update_exits;
+        }
     }
+    exits
 }
 
 /// Emit one `StmtKind::Call` node for `ast` (a call expression, or an

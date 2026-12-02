@@ -60,10 +60,12 @@ pub(super) fn is_boolean_operator(node: Node) -> Option<BoolOp> {
 
 /// Strip parenthesized_expression wrappers.
 pub(super) fn unwrap_parens(node: Node) -> Node {
-    if node.fkind() == "parenthesized_expression" {
-        if let Some(inner) = node.named_child(0) {
-            return unwrap_parens(inner);
-        }
+    if node.fkind() == "parenthesized_expression"
+        && let Some(inner) = node
+            .named_children(&mut node.walk())
+            .find(|child| !child.is_extra())
+    {
+        return unwrap_parens(inner);
     }
     node
 }

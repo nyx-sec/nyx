@@ -37,6 +37,67 @@ pub(in crate::cfg) fn try_lower_html_return(
     try_lower_spring_html_return(ast, preds, g, lang, code, enclosing_func, call_ordinal)
 }
 
+/// Give both outcomes of a Java short-circuit loop explicit destinations.
+pub(in crate::cfg) fn connect_java_loop_branches(
+    g: &mut Cfg,
+    true_exits: &mut Vec<NodeIndex>,
+    false_exits: &mut Vec<NodeIndex>,
+    body_start: usize,
+    loop_end: usize,
+    enclosing_func: Option<&str>,
+) {
+    // Even an empty body needs a True destination before the update or
+    // back edge. A False destination keeps the outer frontier sequential,
+    // so the SSA branch cannot confuse the loop body with the code after it.
+    for (frontier, kind, offset) in [
+        (true_exits, EdgeKind::True, body_start),
+        (false_exits, EdgeKind::False, loop_end),
+    ] {
+        let target = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            ast: AstMeta {
+                span: (offset, offset),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        connect_all(g, frontier, target, kind);
+        frontier.clear();
+        frontier.push(target);
+    }
+}
+
+pub(in crate::cfg) fn loop_clauses<'a>(
+    ast: Node<'a>,
+    lang: &str,
+) -> (SmallVec<[Node<'a>; 1]>, SmallVec<[Node<'a>; 1]>) {
+    if lang == "java" && ast.fkind() == "for_statement" {
+        return (
+            ast.children_by_field_name("init", &mut ast.walk())
+                .collect(),
+            ast.children_by_field_name("update", &mut ast.walk())
+                .collect(),
+        );
+    }
+    let clause_owner = ast
+        .child_by_field_name("body")
+        .is_none()
+        .then(|| {
+            ast.children(&mut ast.walk())
+                .find(|n| n.fkind() == "for_clause")
+        })
+        .flatten();
+    let init = ast
+        .child_by_field_name("initializer")
+        .or_else(|| ast.child_by_field_name("initialize"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
+    let update = ast
+        .child_by_field_name("update")
+        .or_else(|| ast.child_by_field_name("increment"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+    (init.into_iter().collect(), update.into_iter().collect())
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// An `if` / `else`: two branches that merge afterwards. One arm of [`build_sub`], kept out of its stack frame (see the
 /// note there).
@@ -565,30 +626,16 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
     // `for_clause` child (Go's three-clause form).  The init runs once
     // before the header; its exits become the header's predecessors so
     // its defs flow into both the condition and the body.
-    let clause_owner = ast
-        .child_by_field_name("body")
-        .is_none()
-        .then(|| {
-            let mut c = ast.walk();
-            ast.children(&mut c).find(|n| n.fkind() == "for_clause")
-        })
-        .flatten();
-    let init_subtree = ast
-        .child_by_field_name("initializer")
-        .or_else(|| ast.child_by_field_name("initialize"))
-        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
-    let update_subtree = ast
-        .child_by_field_name("update")
-        .or_else(|| ast.child_by_field_name("increment"))
-        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+    let (init_subtrees, update_subtrees) = loop_clauses(ast, lang);
 
     // Lower the initializer (if any) from `preds`; its exits become the
     // header's predecessors.  Empty / absent inits leave `preds`
     // bit-identical to the pre-fix behaviour.
-    let init_exits_owned = init_subtree.map(|init| {
-        build_sub(
+    let mut init_exits = std::borrow::Cow::Borrowed(preds);
+    for init in init_subtrees {
+        let exits = build_sub(
             init,
-            preds,
+            &init_exits,
             g,
             lang,
             code,
@@ -603,12 +650,12 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             bodies,
             next_body_id,
             current_body_id,
-        )
-    });
-    let mut header_preds: &[NodeIndex] = match &init_exits_owned {
-        Some(exits) if !exits.is_empty() => exits.as_slice(),
-        _ => preds,
-    };
+        );
+        if !exits.is_empty() {
+            init_exits = std::borrow::Cow::Owned(exits);
+        }
+    }
+    let mut header_preds: &[NodeIndex] = &init_exits;
 
     // JS/TS `for (const f of await this.list())`: the iterable call
     // runs once, before the first iteration.  Lower it as
@@ -715,7 +762,7 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
 
     if has_short_circuit {
         let cond_ast = cond_subtree.unwrap();
-        let (true_exits, false_exits) = build_condition_chain(
+        let (mut true_exits, mut false_exits) = build_condition_chain(
             cond_ast,
             &[header],
             EdgeKind::Seq,
@@ -727,7 +774,20 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             analysis_rules,
         );
 
-        // Wire body from true_exits
+        let explicit_branches =
+            lang == "java" && matches!(ast.fkind(), "while_statement" | "for_statement");
+        if explicit_branches {
+            connect_java_loop_branches(
+                g,
+                &mut true_exits,
+                &mut false_exits,
+                body.start_byte(),
+                ast.end_byte(),
+                enclosing_func,
+            );
+        }
+
+        // Lower the loop body from the successful condition.
         let body_first = NodeIndex::new(g.node_count());
         let body_exits = build_sub(
             body,
@@ -748,7 +808,7 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             current_body_id,
         );
         // Add True edges from condition chain to body
-        if body_first.index() < g.node_count() {
+        if !explicit_branches && body_first.index() < g.node_count() {
             connect_all(g, &true_exits, body_first, EdgeKind::True);
         }
 
@@ -758,8 +818,8 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
         let mut back_sources: Vec<NodeIndex> = body_exits;
         back_sources.extend(loop_continues.iter().copied());
         let back_sources = lower_loop_update(
-            update_subtree,
-            &back_sources,
+            &update_subtrees,
+            back_sources,
             g,
             lang,
             code,
@@ -809,8 +869,8 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
         let mut back_sources: Vec<NodeIndex> = body_exits;
         back_sources.extend(loop_continues.iter().copied());
         let back_sources = lower_loop_update(
-            update_subtree,
-            &back_sources,
+            &update_subtrees,
+            back_sources,
             g,
             lang,
             code,

@@ -24,17 +24,19 @@ impl Drop for SourceScope {
     }
 }
 
-fn source_can_use_raw_lexing(code: &[u8]) -> bool {
+/// Check that Java and the raw parser agree about source boundaries.
+pub(crate) fn java_source_matches_raw_lexing(code: &[u8]) -> bool {
     // Java translates Unicode escapes before lexing and ends line comments
-    // at a bare CR. The raw tree also stops scanning comments at NUL. It
-    // cannot prove the apparent declarations and groups are complete here.
-    let check = || {
-        !code.contains(&0)
-            && code.last() != Some(&b'\r')
-            && !code
-                .windows(2)
-                .any(|pair| pair == b"\\u" || (pair[0] == b'\r' && pair[1] != b'\n'))
-    };
+    // at bare CR. The raw parser stops scanning line comments at NUL.
+    !code.contains(&0)
+        && code.last() != Some(&b'\r')
+        && !code
+            .windows(2)
+            .any(|pair| pair == b"\\u" || (pair[0] == b'\r' && pair[1] != b'\n'))
+}
+
+fn source_can_use_raw_lexing(code: &[u8]) -> bool {
+    let check = || java_source_matches_raw_lexing(code);
     SOURCE_LEXING.with(|cached| {
         cached
             .borrow()
