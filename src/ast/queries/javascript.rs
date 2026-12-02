@@ -77,6 +77,92 @@ pub(super) fn is_js_assignment_of_constant(cap_node: tree_sitter::Node) -> bool 
         .is_some_and(is_js_constant_expr)
 }
 
+/// Recognize the literal option on a directly exported config object or a
+/// top-level config object bound to a name and then exported.
+pub(super) fn is_nextjs_production_source_maps_setting(
+    setting: tree_sitter::Node<'_>,
+    path: &std::path::Path,
+    code: &[u8],
+) -> bool {
+    use crate::cfg::node_str;
+
+    if !matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("next.config.js" | "next.config.mjs" | "next.config.ts" | "next.config.mts")
+    ) {
+        return false;
+    }
+    let Some(object) = setting.parent().filter(|node| node.kind() == "object") else {
+        return false;
+    };
+    let mut later = setting.next_named_sibling();
+    while let Some(property) = later {
+        let overwrites_setting = property
+            .child_by_field_name("key")
+            .or_else(|| property.child_by_field_name("name"))
+            .and_then(|key| node_str(key, code))
+            .is_some_and(|key| key.trim_matches(['\'', '"']) == "productionBrowserSourceMaps");
+        if overwrites_setting || property.kind() == "spread_element" {
+            return false;
+        }
+        later = property.next_named_sibling();
+    }
+
+    let mut program = object;
+    while let Some(parent) = program.parent() {
+        program = parent;
+    }
+    let mut cursor = program.walk();
+    let exported = program
+        .named_children(&mut cursor)
+        .filter_map(|statement| next_config_export_value(statement, code))
+        .last();
+    let Some(exported) = exported else {
+        return false;
+    };
+    if exported == object {
+        return true;
+    }
+    let Some(declarator) = object
+        .parent()
+        .filter(|node| node.kind() == "variable_declarator")
+    else {
+        return false;
+    };
+    exported.kind() == "identifier"
+        && declarator.parent().and_then(|node| node.parent()) == Some(program)
+        && declarator
+            .child_by_field_name("name")
+            .and_then(|name| node_str(name, code))
+            == node_str(exported, code)
+}
+
+fn next_config_export_value<'a>(
+    statement: tree_sitter::Node<'a>,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'a>> {
+    use crate::cfg::node_str;
+
+    if statement.kind() == "export_statement" && statement.child(1)?.kind() == "default" {
+        return statement.child_by_field_name("value").map(js_unwrap_parens);
+    }
+    if statement.kind() != "expression_statement" {
+        return None;
+    }
+    let assignment = statement.named_child(0)?;
+    let member = assignment.child_by_field_name("left")?;
+    if assignment.kind() != "assignment_expression"
+        || member.kind() != "member_expression"
+        || node_str(member.child_by_field_name("object")?, code) != Some("module")
+        || node_str(member.child_by_field_name("property")?, code) != Some("exports")
+    {
+        return None;
+    }
+    assignment
+        .child_by_field_name("right")
+        .map(js_unwrap_parens)
+}
+
 /// `true` when `expr` holds only when `name` is in an allowlist:
 /// `LIST.includes(name)`, `SET.has(name)`, `LIST.indexOf(name) !== -1`
 /// (or `> -1` / `>= 0`), `name === 'https://a.example'`, or a conjunction

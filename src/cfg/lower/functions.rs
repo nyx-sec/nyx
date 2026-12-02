@@ -186,6 +186,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         "rust" => Some(crate::labels::push_receiver_aliases(
             params::rust_receiver_alias_frame(ast, code),
         )),
+        "typescript" | "tsx" => Some(crate::labels::push_receiver_aliases(
+            params::hono_receiver_alias_frame(ast, code),
+        )),
         _ => None,
     };
 

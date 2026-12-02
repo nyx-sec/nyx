@@ -62,6 +62,7 @@ mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
+mod js_html_sanitizers;
 
 mod keyword_args;
 #[cfg(not(feature = "dynamic"))]

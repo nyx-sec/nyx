@@ -746,7 +746,8 @@ pub(super) fn inject_framework_param_sources(
     entry: NodeIndex,
     enclosing_func: Option<&str>,
 ) -> Vec<NodeIndex> {
-    let sources = rust_framework_param_sources(func_node, code, analysis_rules);
+    let mut sources = rust_framework_param_sources(func_node, code, analysis_rules);
+    sources.extend(super::language::nest::request_sources(func_node, code));
     if sources.is_empty() {
         return vec![entry];
     }
@@ -849,6 +850,52 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
     let type_node = param.child_by_field_name("type")?;
     let type_text = text_of(type_node, code)?;
     go_decl_type_to_kind(&type_text)
+}
+
+/// Response and request methods are Hono APIs only on a formal annotated
+/// with the Context imported from Hono. Other formals retain their normal
+/// classification and shadow same-named formals from enclosing functions.
+pub(super) fn hono_receiver_alias_frame(
+    function: Node<'_>,
+    code: &[u8],
+) -> crate::labels::ReceiverAliasFrame {
+    if crate::ssa::type_facts::file_import_path("Context").as_deref() != Some("hono") {
+        return Vec::new();
+    }
+    let mut shadowed = Vec::new();
+    super::collect_js_declared_names(function, code, true, &mut shadowed);
+    let mut frame: crate::labels::ReceiverAliasFrame =
+        shadowed.iter().cloned().map(|name| (name, None)).collect();
+    if let Some(parameter) = function.child_by_field_name("parameter")
+        && let Some(name) = node_str(parameter, code)
+    {
+        frame.push((name.to_owned(), None));
+    }
+    let Some(parameters) = function.child_by_field_name("parameters") else {
+        return frame;
+    };
+    let mut cursor = parameters.walk();
+    for parameter in parameters.named_children(&mut cursor) {
+        let binding = parameter
+            .child_by_field_name("pattern")
+            .unwrap_or(parameter);
+        if binding.fkind() != "identifier" {
+            continue;
+        }
+        let Some(name) = node_str(binding, code) else {
+            continue;
+        };
+        if shadowed.iter().any(|local| local == name) {
+            continue;
+        }
+        let is_context = parameter
+            .child_by_field_name("type")
+            .and_then(|annotation| annotation.named_child(0))
+            .and_then(|annotation| node_str(annotation, code))
+            == Some("Context");
+        frame.push((name.to_owned(), is_context.then_some("HonoContext")));
+    }
+    frame
 }
 
 /// Receiver-alias frame for a Go function / method / func literal: every
