@@ -298,6 +298,11 @@ fn python_redirect_keeps_findings_when_a_parser_attribute_is_written() {
     for mutation in [
         "urllib.parse.urlparse, unused = parser, None",
         "setattr(urllib.parse, 'urlparse', parser)",
+        "set_attribute = setattr; set_attribute(urllib.parse, 'urlparse', parser)",
+        "setattr(*(urllib.parse, 'urlparse', parser))",
+        "urllib.parse.__dict__['urlparse'] = parser",
+        "namespace = vars(urllib.parse); namespace['urlparse'] = parser",
+        "urllib.parse.urlsplit = parser",
     ] {
         let source = format!(
             r#"
@@ -315,7 +320,11 @@ def handler(parser):
         );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("parser_override.py"), source).unwrap();
-        assert_eq!(count_by_prefix(&scan_dir(dir.path()), RULE_PREFIX), 1);
+        assert_eq!(
+            count_by_prefix(&scan_dir(dir.path()), RULE_PREFIX),
+            1,
+            "{mutation}"
+        );
     }
 }
 
