@@ -1042,6 +1042,24 @@ pub(in crate::cfg) fn push_node<'a>(
             );
             if lang == "python" {
                 matches.extend(python_shapes::elementpath_selector_gate(cn, code));
+                if gate_callee_text.rsplit('.').next() == Some("xpath")
+                    && python_shapes::lxml_xpath_uses_quoted_value(cn, code)
+                {
+                    labels.retain_mut(|label| match label {
+                        DataLabel::Sink(caps) => {
+                            *caps &= !Cap::XPATH_INJECTION;
+                            !caps.is_empty()
+                        }
+                        _ => true,
+                    });
+                    matches.retain_mut(|gate| match &mut gate.label {
+                        DataLabel::Sink(caps) => {
+                            *caps &= !Cap::XPATH_INJECTION;
+                            !caps.is_empty()
+                        }
+                        _ => true,
+                    });
+                }
             }
 
             if lang == "java" && !matches.is_empty() {
