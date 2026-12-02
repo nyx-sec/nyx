@@ -283,6 +283,7 @@ impl ParsedFile<'_> {
         let module_constants = cfg_analysis::module_constant_names(&self.file_cfg.bodies);
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
+        let java_raw_lexing = std::cell::OnceCell::new();
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
             let body_taint: Vec<_> = taint_results
@@ -329,7 +330,12 @@ impl ParsedFile<'_> {
                 module_constant_collections: Some(&module_constant_collections),
             };
             for cf in cfg_analysis::run_all(&cfg_ctx) {
-                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                if cfg_analysis::java_sql::suppresses_finding(
+                    &cfg_ctx,
+                    &self.source.tree,
+                    &cf,
+                    &java_raw_lexing,
+                ) {
                     continue;
                 }
                 // Layer C4 mirror at the CFG-emission point: Python
@@ -512,7 +518,12 @@ impl ParsedFile<'_> {
                 param_facts: Some(&param_facts),
             };
             for cf in cfg_analysis::run_all(&cfg_ctx) {
-                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                if cfg_analysis::java_sql::suppresses_finding(
+                    &cfg_ctx,
+                    &self.source.tree,
+                    &cf,
+                    &java_raw_lexing,
+                ) {
                     continue;
                 }
                 if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
