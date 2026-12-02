@@ -1,0 +1,752 @@
+//! Finding collection from taint, control-flow, and state analyses.
+
+use super::diagnostics::{build_taint_diag, byte_offset_to_point, resolve_file_rel};
+use super::parsed_file::ParsedFile;
+#[cfg(not(feature = "dynamic"))]
+use super::paths::rust_cargo_build_or_test_only_file;
+use super::paths::{is_test_file, is_test_support_path};
+use super::queries::{
+    is_python_deser_inside_unittest_assertion, is_ruby_deser_inside_test_assertion,
+};
+#[cfg(not(feature = "dynamic"))]
+use super::suppression::proven_operator_only_sinks;
+use crate::cfg_analysis;
+use crate::commands::scan::Diag;
+use crate::evidence::{Evidence, SpanEvidence, StateEvidence};
+use crate::labels::{Cap, DataLabel};
+use crate::patterns::FindingCategory;
+use crate::state;
+use crate::summary::GlobalSummaries;
+use crate::symbol::Lang;
+use crate::utils::Config;
+use std::path::Path;
+
+/// Reliability rules that stay silent inside a C / C++ preprocessor group.
+fn is_preproc_silenced_rule(id: &str) -> bool {
+    matches!(
+        id,
+        "state-resource-leak"
+            | "state-resource-leak-possible"
+            | "state-double-close"
+            | "state-use-after-close"
+            | "cfg-resource-leak"
+            | "cfg-error-fallthrough"
+    ) || id.starts_with("cfg-unreachable-")
+}
+
+/// 1-based inclusive line ranges of every preprocessor conditional group
+/// (`#if`, `#ifdef`, `#elif`, `#else`) in a C / C++ tree.
+fn preproc_group_line_ranges(tree: &tree_sitter::Tree) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if matches!(
+            n.kind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
+        ) {
+            out.push((n.start_position().row + 1, n.end_position().row + 1));
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
+impl ParsedFile<'_> {
+    /// Run taint analysis, CFG structural analyses, and state-model analysis.
+    ///
+    /// Lowers SSA for the standalone path. Callers that already have a
+    /// pre-lowered result should use [`Self::run_cfg_analyses_with_lowered`].
+    pub(super) fn run_cfg_analyses(
+        &self,
+        cfg: &Config,
+        global_summaries: Option<&GlobalSummaries>,
+        scan_root: Option<&Path>,
+    ) -> Vec<Diag> {
+        // Reset before lowering: probes during lowering may publish
+        // path-safe-suppressed sink spans that state analysis consumes,
+        // and the SSA engine may publish all-validated sink spans that
+        // AST-pattern suppression consumes.  See the equivalent resets
+        // in `analyse_file_fused`.
+        crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
+        crate::taint::ssa_transfer::reset_all_validated_spans();
+        let (ssa_summaries, callee_bodies) =
+            self.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
+        self.run_cfg_analyses_with_lowered(
+            cfg,
+            global_summaries,
+            scan_root,
+            &ssa_summaries,
+            &callee_bodies,
+        )
+    }
+
+    /// Like [`run_cfg_analyses`] but takes pre-lowered SSA summaries +
+    /// callee bodies and threads them into [`taint::analyse_file_with_lowered`].
+    /// Used by [`analyse_file_fused`] to share the lowering with the SSA
+    /// artifact extractor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_cfg_analyses_with_lowered(
+        &self,
+        cfg: &Config,
+        global_summaries: Option<&GlobalSummaries>,
+        scan_root: Option<&Path>,
+        ssa_summaries: &std::collections::HashMap<
+            crate::symbol::FuncKey,
+            crate::summary::ssa_summary::SsaFuncSummary,
+        >,
+        callee_bodies: &std::collections::HashMap<
+            crate::symbol::FuncKey,
+            crate::taint::ssa_transfer::CalleeSsaBody,
+        >,
+    ) -> Vec<Diag> {
+        let mut out = Vec::new();
+        let caller_lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::Rust);
+
+        // ── Taint analysis ──────────────────────────────────────────────
+        tracing::debug!("Running taint analysis on: {}", self.source.path.display());
+        tracing::debug!("Func summaries: {:?}", self.local_summaries());
+        let scan_root_str = scan_root.map(|p| p.to_string_lossy());
+        let namespace = crate::symbol::namespace_with_package(
+            &self.source.file_path_str,
+            scan_root_str.as_deref(),
+            cfg.module_graph.as_deref(),
+        );
+        let extra = if self.lang_rules.extra_labels.is_empty() {
+            None
+        } else {
+            Some(self.lang_rules.extra_labels.as_slice())
+        };
+        // Phase-09 cross-package import lookup. Built per-file from the
+        // resolver's verdict; consumed by `resolve_callee_full` step 0.7
+        // when a flat-name lookup would otherwise miss.
+        let cross_package_imports = crate::taint::build_cross_package_func_keys(
+            &self.file_cfg.resolved_imports,
+            scan_root_str.as_deref(),
+            cfg.module_graph.as_deref(),
+            caller_lang,
+        );
+        let cross_package_imports_ref = if cross_package_imports.is_empty() {
+            None
+        } else {
+            Some(&cross_package_imports)
+        };
+        let taint_results = crate::taint::analyse_file_with_lowered(
+            &self.file_cfg,
+            self.local_summaries(),
+            global_summaries,
+            caller_lang,
+            &namespace,
+            &[],
+            extra,
+            ssa_summaries,
+            callee_bodies,
+            cross_package_imports_ref,
+        );
+        // Drain the path-safe-suppressed sink-span set published by the
+        // SSA taint engine.  Used below by the state-analysis pass to
+        // suppress `state-unauthed-access` on sinks the taint engine has
+        // already proved cannot reach a privileged location.
+        let path_safe_suppressed_spans =
+            crate::taint::ssa_transfer::take_path_safe_suppressed_spans();
+        #[cfg(feature = "dynamic")]
+        for finding in &taint_results {
+            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+
+            // Suppress internal redirect taint findings: res.redirect(`/path/...`)
+            // with an origin-locking prefix is server-relative, not an open
+            // redirect.
+            let sink_info = &body_cfg[finding.sink];
+            let sink_is_url = sink_info.taint.labels.iter().any(
+                |l| matches!(l, DataLabel::Sink(c) if c.intersects(Cap::SSRF | Cap::OPEN_REDIRECT)),
+            );
+            if sink_is_url
+                && crate::cfg_analysis::guards::redirect_target_origin_locked(
+                    sink_info,
+                    self.source.bytes,
+                )
+            {
+                continue;
+            }
+
+            // A flow analysed in a test file whose sink sits in another,
+            // non-test file: the test supplies mock inputs (`req.query = {..}`),
+            // which no attacker controls, and the production flow into that
+            // sink is reported from the production file's own sources.
+            if !cfg.scanner.include_nonprod
+                && let Some(loc) = finding.primary_location.as_ref()
+                && (is_test_file(self.source.rel_path)
+                    || is_test_support_path(self.source.rel_path))
+                && !is_test_file(Path::new(&loc.file_rel))
+                && !is_test_support_path(Path::new(&loc.file_rel))
+                && resolve_file_rel(&loc.file_rel, scan_root, self.source.path)
+                    != self.source.path.to_string_lossy()
+            {
+                continue;
+            }
+
+            if let Some(diag) = build_taint_diag(
+                finding,
+                body_cfg,
+                &self.source.tree,
+                self.source.path,
+                self.source.bytes,
+                scan_root,
+            ) {
+                out.push(diag);
+            }
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        let env_set_by_cargo_run = caller_lang == Lang::Rust
+            && !cfg.scanner.include_nonprod
+            && !taint_results.is_empty()
+            && rust_cargo_build_or_test_only_file(
+                self.source.tree.root_node(),
+                self.source.bytes,
+                self.source.path,
+            );
+
+        #[cfg(not(feature = "dynamic"))]
+        for finding in &taint_results {
+            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+
+            // Suppress internal redirect taint findings: res.redirect(`/path/...`)
+            // with an origin-locking prefix is server-relative, not an open
+            // redirect.
+            let sink_info = &body_cfg[finding.sink];
+            let sink_is_url = sink_info.taint.labels.iter().any(
+                |l| matches!(l, DataLabel::Sink(c) if c.intersects(Cap::SSRF | Cap::OPEN_REDIRECT)),
+            );
+            if sink_is_url
+                && crate::cfg_analysis::guards::redirect_target_origin_locked(
+                    sink_info,
+                    self.source.bytes,
+                )
+            {
+                continue;
+            }
+
+            // A flow analysed in a test file whose sink sits in another,
+            // non-test file: the test supplies mock inputs (`req.query = {..}`),
+            // which no attacker controls, and the production flow into that
+            // sink is reported from the production file's own sources.
+            if !cfg.scanner.include_nonprod
+                && let Some(loc) = finding.primary_location.as_ref()
+                && (is_test_file(self.source.rel_path)
+                    || is_test_support_path(self.source.rel_path))
+                && !is_test_file(Path::new(&loc.file_rel))
+                && !is_test_support_path(Path::new(&loc.file_rel))
+                && resolve_file_rel(&loc.file_rel, scan_root, self.source.path)
+                    != self.source.path.to_string_lossy()
+            {
+                continue;
+            }
+
+            // Environment values read by a Cargo build script or by a file
+            // compiled only for tests come from the developer or CI running
+            // cargo, not from a deployment.
+            if env_set_by_cargo_run
+                && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
+            {
+                continue;
+            }
+
+            if let Some(diag) = build_taint_diag(
+                finding,
+                body_cfg,
+                &self.source.tree,
+                self.source.path,
+                self.source.bytes,
+                scan_root,
+                caller_lang,
+            ) {
+                out.push(diag);
+            }
+        }
+
+        // ── CFG structural analyses (per body) ─────────────────────────
+        let taint_active = global_summaries.is_some() || !taint_results.is_empty();
+        // Pre-compute, per body, the set of variable names whose
+        // release / close calls live in a NESTED closure body inside
+        // that body (e.g. `socket.on("close", () => ws.close())`).
+        // Both the structural ResourceMisuse pass and the state-model
+        // leak pass consult it to suppress findings whose cleanup is
+        // registered as a callback the per-body CFG can't follow.
+        // Only descendants count — sibling methods on the same class
+        // don't share resource ownership.
+        let closure_released_per_body =
+            state::collect_closure_released_var_names(&self.file_cfg.bodies, caller_lang);
+        let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let module_constants = cfg_analysis::module_constant_names(&self.file_cfg.bodies);
+        let module_constant_collections =
+            cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
+        #[cfg(feature = "dynamic")]
+        for body in &self.file_cfg.bodies {
+            let body_taint: Vec<_> = taint_results
+                .iter()
+                .filter(|f| f.body_id == body.meta.id)
+                .cloned()
+                .collect();
+            let body_const_facts = self.body_const_facts(body);
+            // Parameters a closure or nested function can read from the
+            // functions around it (the top-level body has none).
+            let mut captured_params: Vec<String> = Vec::new();
+            let mut parent = body.meta.parent_body_id;
+            while let Some(pid) = parent {
+                let outer = self.file_cfg.body(pid);
+                if outer.meta.kind == crate::cfg::BodyKind::TopLevel {
+                    break;
+                }
+                captured_params.extend(outer.meta.params.iter().cloned());
+                parent = outer.meta.parent_body_id;
+            }
+            let cfg_ctx = cfg_analysis::AnalysisContext {
+                cfg: &body.graph,
+                entry: body.entry,
+                lang: caller_lang,
+                source_bytes: self.source.bytes,
+                func_summaries: self.local_summaries(),
+                global_summaries,
+                ssa_summaries: Some(ssa_summaries),
+                taint_findings: &body_taint,
+                analysis_rules: self.rules_ref(),
+                taint_active,
+                body_const_facts,
+                type_facts: body_const_facts.map(|f| &f.type_facts),
+                auth_decorators: &body.meta.auth_decorators,
+                closure_released_var_names: Some(
+                    closure_released_per_body
+                        .get(&body.meta.id)
+                        .unwrap_or(&empty_set),
+                ),
+                class_constant_scalars: Some(&self.file_cfg.class_constant_scalars),
+                body_params: &body.meta.params,
+                captured_params: &captured_params,
+                module_constants: Some(&module_constants),
+                module_constant_collections: Some(&module_constant_collections),
+            };
+            for cf in cfg_analysis::run_all(&cfg_ctx) {
+                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                    continue;
+                }
+                // Layer C4 mirror at the CFG-emission point: Python
+                // `pickle.loads` / `yaml.load` / `shelve.open` calls
+                // wrapped inside a `unittest.TestCase` literal-bound
+                // assertion fire `cfg-unguarded-sink` because the
+                // structural rule has no taint context.  Apply the
+                // same recogniser used by the AST-pattern layer so
+                // both sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "python"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_python_deser_inside_unittest_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                // Layer C5 mirror: Ruby `Marshal.load` / `YAML.load` /
+                // `Psych.load` inside Minitest / RSpec assertions also
+                // fire `cfg-unguarded-sink` from the structural rule
+                // (which has no taint context).  Apply the same
+                // recogniser used by the AST-pattern layer so both
+                // sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "ruby"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_ruby_deser_inside_test_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                let point = byte_offset_to_point(&self.source.tree, cf.span.0);
+                let cfg_confidence = Some(match cf.confidence {
+                    cfg_analysis::Confidence::High => crate::evidence::Confidence::High,
+                    cfg_analysis::Confidence::Medium => crate::evidence::Confidence::Medium,
+                    cfg_analysis::Confidence::Low => crate::evidence::Confidence::Low,
+                });
+                // Carry the sink node's resolved Sink caps onto the structural
+                // finding's evidence so downstream cap-classification (and the
+                // eval `cap_of`) buckets `cfg-unguarded-sink` under its real cap
+                // (sqli/cmdi/ssrf/…) instead of the catch-all `other`. Without
+                // this every taint-less structural sink finding fell through to
+                // `other`, hiding real recall (e.g. dvpwa `cur.execute` SQLi)
+                // and inflating the `other` bucket. Non-sink structural findings
+                // (resource-leak, auth-gap) carry no Sink label, so this is 0.
+                let cf_sink_caps: u32 = cf
+                    .evidence
+                    .first()
+                    .map(|&n| {
+                        cfg_ctx.cfg[n].taint.labels.iter().fold(0u32, |acc, l| {
+                            if let crate::labels::DataLabel::Sink(c) = l {
+                                acc | c.bits()
+                            } else {
+                                acc
+                            }
+                        })
+                    })
+                    .unwrap_or(0);
+                let cf_category = FindingCategory::for_structural_rule(&cf.rule_id);
+                out.push(Diag {
+                    path: self.source.path.to_string_lossy().into_owned(),
+                    line: point.row + 1,
+                    col: point.column + 1,
+                    severity: cf.severity,
+                    id: cf.rule_id,
+                    category: cf_category,
+                    path_validated: false,
+                    guard_kind: None,
+                    message: Some(cf.message),
+                    labels: vec![],
+                    confidence: cfg_confidence,
+                    evidence: Some(Evidence {
+                        source: None,
+                        sink: Some(SpanEvidence {
+                            path: self.source.path.to_string_lossy().into_owned(),
+                            line: (point.row + 1) as u32,
+                            col: (point.column + 1) as u32,
+                            kind: "sink".into(),
+                            snippet: None,
+                        }),
+                        sink_caps: cf_sink_caps,
+                        guards: vec![],
+                        sanitizers: vec![],
+                        state: None,
+                        notes: vec![],
+                        ..Default::default()
+                    }),
+                    rank_score: None,
+                    rank_reason: None,
+                    exposure: None,
+                    suppressed: false,
+                    suppression: None,
+                    triage_state: "open".to_string(),
+                    triage_note: String::new(),
+                    rollup: None,
+                    finding_id: String::new(),
+                    alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
+                });
+            }
+        }
+        #[cfg(not(feature = "dynamic"))]
+        let noreturn_functions =
+            cfg_analysis::error_handling::noreturn_function_names(&self.file_cfg.bodies);
+
+        #[cfg(not(feature = "dynamic"))]
+        // Sinks the taint engine proved read nothing but constants and
+        // proven operator-config reads: an operator-set value is no more an
+        // input than a literal, so the structural rule has nothing to report
+        // there.  A sink that also reads a formal, a call result or any other
+        // value the proof cannot account for is left to the rule.
+        let operator_only_sinks = proven_operator_only_sinks();
+
+        #[cfg(not(feature = "dynamic"))]
+        let input_bodies = cfg_analysis::input_reachable_bodies(
+            &self.file_cfg.bodies,
+            &self.file_cfg.entry_kinds,
+            &self.source.tree,
+            self.source.bytes,
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        let param_facts = cfg_analysis::FileFacts::default();
+
+        #[cfg(not(feature = "dynamic"))]
+        for body in &self.file_cfg.bodies {
+            let body_taint: Vec<_> = taint_results
+                .iter()
+                .filter(|f| f.body_id == body.meta.id)
+                .cloned()
+                .collect();
+            let body_const_facts = self.body_const_facts(body);
+            // Parameters a closure or nested function can read from the
+            // functions around it (the top-level body has none).
+            let mut captured_params: Vec<String> = Vec::new();
+            let mut parent = body.meta.parent_body_id;
+            while let Some(pid) = parent {
+                let outer = self.file_cfg.body(pid);
+                if outer.meta.kind == crate::cfg::BodyKind::TopLevel {
+                    break;
+                }
+                captured_params.extend(outer.meta.params.iter().cloned());
+                parent = outer.meta.parent_body_id;
+            }
+            let enclosing_names = cfg_analysis::enclosing_names(&self.file_cfg.bodies, body);
+            let cfg_ctx = cfg_analysis::AnalysisContext {
+                cfg: &body.graph,
+                entry: body.entry,
+                lang: caller_lang,
+                source_bytes: self.source.bytes,
+                func_summaries: self.local_summaries(),
+                global_summaries,
+                ssa_summaries: Some(ssa_summaries),
+                taint_findings: &body_taint,
+                analysis_rules: self.rules_ref(),
+                taint_active,
+                body_const_facts,
+                type_facts: body_const_facts.map(|f| &f.type_facts),
+                auth_decorators: &body.meta.auth_decorators,
+                closure_released_var_names: Some(
+                    closure_released_per_body
+                        .get(&body.meta.id)
+                        .unwrap_or(&empty_set),
+                ),
+                class_constant_scalars: Some(&self.file_cfg.class_constant_scalars),
+                body_params: &body.meta.params,
+                captured_params: &captured_params,
+                module_constants: Some(&module_constants),
+                module_constant_collections: Some(&module_constant_collections),
+                noreturn_functions: Some(&noreturn_functions),
+                tree: Some(&self.source.tree),
+                body_takes_input: input_bodies.contains(&body.meta.id),
+                enclosing_names: &enclosing_names,
+                param_facts: Some(&param_facts),
+            };
+            for cf in cfg_analysis::run_all(&cfg_ctx) {
+                if cfg_analysis::java_sql::suppresses_finding(&cfg_ctx, &self.source.tree, &cf) {
+                    continue;
+                }
+                if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
+                {
+                    continue;
+                }
+                // Layer C4 mirror at the CFG-emission point: Python
+                // `pickle.loads` / `yaml.load` / `shelve.open` calls
+                // wrapped inside a `unittest.TestCase` literal-bound
+                // assertion fire `cfg-unguarded-sink` because the
+                // structural rule has no taint context.  Apply the
+                // same recogniser used by the AST-pattern layer so
+                // both sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "python"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_python_deser_inside_unittest_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                // Layer C5 mirror: Ruby `Marshal.load` / `YAML.load` /
+                // `Psych.load` inside Minitest / RSpec assertions also
+                // fire `cfg-unguarded-sink` from the structural rule
+                // (which has no taint context).  Apply the same
+                // recogniser used by the AST-pattern layer so both
+                // sides agree on what counts as test-bound deser.
+                if cf.rule_id == "cfg-unguarded-sink"
+                    && self.source.lang_slug == "ruby"
+                    && let Some(node) = self
+                        .source
+                        .tree
+                        .root_node()
+                        .descendant_for_byte_range(cf.span.0, cf.span.1)
+                    && is_ruby_deser_inside_test_assertion(node, self.source.bytes)
+                {
+                    continue;
+                }
+                let point = byte_offset_to_point(&self.source.tree, cf.span.0);
+                let cfg_confidence = Some(match cf.confidence {
+                    cfg_analysis::Confidence::High => crate::evidence::Confidence::High,
+                    cfg_analysis::Confidence::Medium => crate::evidence::Confidence::Medium,
+                    cfg_analysis::Confidence::Low => crate::evidence::Confidence::Low,
+                });
+                // Carry the sink node's resolved Sink caps onto the structural
+                // finding's evidence so downstream cap-classification (and the
+                // eval `cap_of`) buckets `cfg-unguarded-sink` under its real cap
+                // (sqli/cmdi/ssrf/…) instead of the catch-all `other`. Without
+                // this every taint-less structural sink finding fell through to
+                // `other`, hiding real recall (e.g. dvpwa `cur.execute` SQLi)
+                // and inflating the `other` bucket. Non-sink structural findings
+                // (resource-leak, auth-gap) carry no Sink label, so this is 0.
+                let cf_sink_caps: u32 = cf
+                    .evidence
+                    .first()
+                    .map(|&n| {
+                        cfg_ctx.cfg[n].taint.labels.iter().fold(0u32, |acc, l| {
+                            if let crate::labels::DataLabel::Sink(c) = l {
+                                acc | c.bits()
+                            } else {
+                                acc
+                            }
+                        })
+                    })
+                    .unwrap_or(0);
+                let cf_category = if cf.quality {
+                    FindingCategory::Quality
+                } else {
+                    FindingCategory::for_structural_rule(&cf.rule_id)
+                };
+                out.push(Diag {
+                    path: self.source.path.to_string_lossy().into_owned(),
+                    line: point.row + 1,
+                    col: point.column + 1,
+                    severity: cf.severity,
+                    id: cf.rule_id,
+                    category: cf_category,
+                    path_validated: false,
+                    guard_kind: None,
+                    message: Some(cf.message),
+                    labels: vec![],
+                    confidence: cfg_confidence,
+                    evidence: Some(Evidence {
+                        source: None,
+                        sink: Some(SpanEvidence {
+                            path: self.source.path.to_string_lossy().into_owned(),
+                            line: (point.row + 1) as u32,
+                            col: (point.column + 1) as u32,
+                            kind: "sink".into(),
+                            snippet: None,
+                        }),
+                        sink_caps: cf_sink_caps,
+                        guards: vec![],
+                        sanitizers: vec![],
+                        state: None,
+                        notes: vec![],
+                        ..Default::default()
+                    }),
+                    rank_score: None,
+                    rank_reason: None,
+                    exposure: None,
+                    suppressed: false,
+                    suppression: None,
+                    triage_state: "open".to_string(),
+                    triage_note: String::new(),
+                    rollup: None,
+                    finding_id: String::new(),
+                    alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
+                });
+            }
+        }
+        // end for body in bodies (CFG structural analyses)
+
+        // ── State-model dataflow analysis (per body) ─────────────────────
+        if cfg.scanner.enable_state_analysis {
+            let resource_method_summaries =
+                state::build_resource_method_summaries(&self.file_cfg.bodies, caller_lang);
+            let mut all_state_findings = Vec::new();
+            for body in &self.file_cfg.bodies {
+                // When `NYX_POINTER_ANALYSIS=1` is set, derive a
+                // `var_name → PtrProxyHint` map from the body's
+                // points-to facts so the proxy-acquire transfer can
+                // suppress SymbolId attribution on field-aliased
+                // receivers (e.g. `m := c.mu; m.Lock()`).
+                let body_pointer_hints = self.body_const_facts(body).and_then(|f| {
+                    f.pointer_facts
+                        .as_ref()
+                        .map(|pf| pf.name_proxy_hints(&f.ssa))
+                });
+                let state_findings = state::run_state_analysis(
+                    &body.graph,
+                    body.entry,
+                    caller_lang,
+                    self.source.bytes,
+                    self.local_summaries(),
+                    global_summaries,
+                    cfg.scanner.enable_auth_analysis,
+                    &resource_method_summaries,
+                    &body.meta.auth_decorators,
+                    &path_safe_suppressed_spans,
+                    body_pointer_hints.as_ref(),
+                    Some(
+                        closure_released_per_body
+                            .get(&body.meta.id)
+                            .unwrap_or(&empty_set),
+                    ),
+                );
+
+                for sf in &state_findings {
+                    let point = byte_offset_to_point(&self.source.tree, sf.span.0);
+                    out.push(Diag {
+                        path: self.source.path.to_string_lossy().into_owned(),
+                        line: point.row + 1,
+                        col: point.column + 1,
+                        severity: sf.severity,
+                        id: sf.rule_id.clone(),
+                        category: FindingCategory::for_structural_rule(&sf.rule_id),
+                        path_validated: false,
+                        guard_kind: None,
+                        message: Some(sf.message.clone()),
+                        labels: vec![],
+                        confidence: None,
+                        evidence: Some(Evidence {
+                            source: None,
+                            sink: Some(SpanEvidence {
+                                path: self.source.path.to_string_lossy().into_owned(),
+                                line: (point.row + 1) as u32,
+                                col: (point.column + 1) as u32,
+                                kind: "sink".into(),
+                                snippet: None,
+                            }),
+                            guards: vec![],
+                            sanitizers: vec![],
+                            state: Some(StateEvidence {
+                                machine: sf.machine.into(),
+                                subject: sf.subject.clone(),
+                                from_state: sf.from_state.into(),
+                                to_state: sf.to_state.into(),
+                            }),
+                            notes: vec![],
+                            ..Default::default()
+                        }),
+                        rank_score: None,
+                        rank_reason: None,
+                        exposure: None,
+                        suppressed: false,
+                        suppression: None,
+                        triage_state: "open".to_string(),
+                        triage_note: String::new(),
+                        rollup: None,
+                        finding_id: String::new(),
+                        alternative_finding_ids: Vec::new(),
+                        stable_hash: 0,
+                    });
+                }
+
+                all_state_findings.extend(state_findings);
+            } // end for body in bodies (state analysis)
+
+            // Suppress cfg-resource-leak / cfg-auth-gap when state analysis
+            // already covers the same line (state analysis is more precise).
+            let state_lines: std::collections::HashSet<usize> = all_state_findings
+                .iter()
+                .map(|sf| byte_offset_to_point(&self.source.tree, sf.span.0).row + 1)
+                .collect();
+            if !all_state_findings.is_empty() {
+                out.retain(|d| {
+                    !((d.id == "cfg-resource-leak" || d.id == "cfg-auth-gap")
+                        && state_lines.contains(&d.line))
+                });
+            }
+        }
+
+        // C / C++ preprocessor groups are lowered as branch-and-merge so
+        // taint can follow their contents, but the lowering cannot tell which
+        // arm is compiled.  Resource-lifecycle and structural reliability
+        // rules need a faithful path structure (a `#if` that wraps only an
+        // `if` head, a free in one arm, a whole file wrapped in a guard), so
+        // they stay silent inside a group, as they were before groups were
+        // lowered.
+        if matches!(self.source.lang_slug, "c" | "cpp") {
+            let ranges = preproc_group_line_ranges(&self.source.tree);
+            if !ranges.is_empty() {
+                out.retain(|d| {
+                    !(is_preproc_silenced_rule(&d.id)
+                        && ranges.iter().any(|&(a, b)| d.line >= a && d.line <= b))
+                });
+            }
+        }
+
+        out
+    }
+}

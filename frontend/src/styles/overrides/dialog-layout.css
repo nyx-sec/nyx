@@ -1,0 +1,17 @@
+/* Code and scan dialogs on narrow screens */
+@media (max-width: 768px) {
+  .code-modal {
+    width: 100vw;
+    height: 100vh;
+    border-radius: 0;
+  }
+  .scan-modal {
+    width: 100vw;
+    margin: 0;
+    border-radius: 0;
+    max-height: 100vh;
+  }
+  .metric-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}

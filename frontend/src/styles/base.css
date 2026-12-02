@@ -1,0 +1,135 @@
+:root {
+  --bg: #f9f8f4;
+  --bg-secondary: #f2f0ea;
+  --bg-tertiary: #ebe7dc;
+  --bg-soft: #f2f0ea;
+  --surface: #ffffff;
+  --bg-hover: #f2f0ea;
+  --text: #0d0c0a;
+  --text-secondary: #3c3830;
+  --text-tertiary: #6c6660;
+  --muted: #6c6660;
+  --subtle: #9c9690;
+  --border: #e5e1d7;
+  --border-light: #ede9df;
+  --line: #e5e1d7;
+  --line-strong: #cac5b8;
+  --accent: #0b3d2a;
+  --accent-hover: #0f4e35;
+  --accent-light: #ecf3ee;
+  --accent-contrast: #ffffff;
+  --sev-high: #9d2f25;
+  --sev-high-bg: #f8ece9;
+  --sev-medium: #8c6310;
+  --sev-medium-bg: #f6eedb;
+  --sev-low: #1c5c38;
+  --sev-low-bg: #ecf3ee;
+  --success: #1c5c38;
+  --success-bg: #ecf3ee;
+  --green: #1c5c38;
+  --amber: #8c6310;
+  --red: #9d2f25;
+  --terminal-bg: #0d0e12;
+  --terminal-bar: #181a21;
+  --terminal-line: #2a2d37;
+  --terminal-text: #f4f2eb;
+  --terminal-muted: #9fa3ad;
+  --shadow: 0 1px 3px rgba(13, 12, 10, 0.07);
+  --shadow-lg: 0 20px 56px rgba(13, 12, 10, 0.13);
+  --radius: 8px;
+  --radius-sm: 4px;
+  --radius-lg: 12px;
+  --font:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 48px;
+
+  /* Typography scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.0625rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 2rem;
+
+  /* Font weights */
+  --weight-normal: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+  --font-medium: var(--weight-medium);
+  --font-semibold: var(--weight-semibold);
+  --font-bold: var(--weight-bold);
+
+  /* Confidence colors */
+  --conf-high: #1c5c38;
+  --conf-high-bg: #ecf3ee;
+  --conf-medium: #8c6310;
+  --conf-medium-bg: #f6eedb;
+  --conf-low: #6c6660;
+  --conf-low-bg: #f2f0ea;
+
+  /* Shadows (refined scale) */
+  --shadow-sm: 0 1px 3px rgba(13, 12, 10, 0.07);
+  --shadow-md: 0 4px 14px rgba(13, 12, 10, 0.09);
+  --shadow-xl: 0 20px 56px rgba(13, 12, 10, 0.13);
+
+  /* Transitions */
+  --transition-fast: 0.1s ease;
+  --transition-base: 0.15s ease;
+
+  /* Layout */
+  --sidebar-width: 200px;
+  --header-height: 47px;
+  --explorer-header-height: 96px;
+
+  /* Header frosted-glass bg (overridden per theme) */
+  --header-bg: rgba(249, 248, 244, 0.84);
+}
+
+/* ── Reset & Base ──────────────────────────────────────────────────── */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+html {
+  font-size: 16px;
+}
+body,
+button,
+input,
+select,
+textarea {
+  font-family: var(--font);
+}
+code,
+pre,
+samp {
+  font-family: var(--font-mono);
+}
+body {
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
