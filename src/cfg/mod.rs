@@ -165,10 +165,10 @@ use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
     java_call_receiver_decl_type, java_getconnection_receiver_is_borrowed, java_is_exists_call,
     java_local_initialization, java_stream_source_is_local, java_subtree_assigns,
-    java_type_refers_to, resolve_java_field_declared_type, resolve_java_var_declared_type,
+    resolve_java_field_declared_type, resolve_java_var_declared_type,
 };
 pub(crate) use language::java_types::{
-    java_call_uses_lang_math, java_receiver_declared_type, java_type_leaf,
+    java_call_uses_lang_math, java_receiver_declared_type, java_type_leaf, java_type_refers_to,
 };
 #[cfg(not(feature = "dynamic"))]
 use language::java_types::{java_decl_defines_var, java_local_initializer};

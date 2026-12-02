@@ -497,13 +497,15 @@ impl Builder<'_> {
         });
 
         // Positional arguments, indexed exactly like `extract_arg_uses`: one
-        // slot per named child of the argument list, keyword arguments
-        // skipped, and no positions at all once a splat appears.
+        // slot per argument, with comments and keyword arguments skipped,
+        // and no positions at all once a splat appears.
         let args_node = call.child_by_field_name("arguments");
         if let Some(args) = args_node {
             let children: Vec<Node> = {
                 let mut c = args.walk();
-                args.named_children(&mut c).collect()
+                args.named_children(&mut c)
+                    .filter(|child| !child.is_extra())
+                    .collect()
             };
             let positional = !children.iter().any(|ch| is_splat(ch.fkind()));
             let mut pos: u16 = 0;

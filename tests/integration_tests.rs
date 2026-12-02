@@ -354,6 +354,141 @@ fn cross_file_java_sqli() {
 }
 
 #[test]
+fn java_jdbc_statement_batch_tracks_only_sql_text() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
+
+class BatchQueries {
+    void queue(java.sql.Statement qualified, Statement imported, PreparedStatement prepared,
+               WorkQueue workQueue) throws SQLException {
+        String value = System.getenv("STATIC_ANALYSIS_INPUT");
+        qualified.addBatch(value); // SQL sink
+        imported.addBatch(/* SQL text */ System.getenv("STATIC_ANALYSIS_INPUT")); // SQL sink
+        imported.addBatch("SELECT 1");
+        prepared.setString(1, value);
+        prepared.addBatch();
+        workQueue.addBatch(value);
+    }
+
+    interface WorkQueue {
+        void addBatch(String item);
+    }
+
+    static class Custom {
+        interface Statement {
+            void addBatch(String item);
+        }
+
+        void queue(Statement statement) {
+            statement.addBatch(System.getenv("STATIC_ANALYSIS_INPUT"));
+        }
+    }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("BatchQueries.java"), source).unwrap();
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let mut sql_lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    sql_lines.sort_unstable();
+    sql_lines.dedup();
+
+    let expected: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| text.ends_with("// SQL sink").then_some(line + 1))
+        .collect();
+    assert_eq!(sql_lines, expected);
+}
+
+#[test]
+fn java_jdbc_batch_proves_exact_private_static_helper() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"class BatchQueries extends Base {
+    private static String fixedChoice(String input) {
+        String result;
+        int offset = 106;
+        result = (7 * 18) + offset > 200 ? "fixed" : input;
+        return result;
+    }
+
+    private static String dynamicChoice(String input) {
+        return input.length() > 5 ? "fixed" : input;
+    }
+
+    private static String overloaded(String input) { return "fixed"; }
+    private static String overloaded(CharSequence input) { return input.toString(); }
+    private static String choose(String input) { return "fixed"; }
+
+    void queue(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getHeader("value");
+        String choice = fixedChoice(value);
+        String fixedSql = "SELECT " + choice;
+        statement.addBatch(fixedSql);
+
+        String changing = dynamicChoice(value);
+        String dynamicSql = "SELECT " + changing;
+        statement.addBatch(dynamicSql); // SQL sink
+
+        CharSequence other = request.getHeader("other");
+        String selected = overloaded(other);
+        String overloadedSql = "SELECT " + selected;
+        statement.addBatch(overloadedSql); // SQL sink
+
+        String values[] = request.getParameterValues("values");
+        String arrayChoice = choose(values);
+        String arraySql = "SELECT " + arrayChoice;
+        statement.addBatch(arraySql); // SQL sink
+    }
+
+    static class Nested {
+        private static String choose(String input) { return input; }
+
+        void queue(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+            String value = request.getHeader("nested");
+            String selected = choose(value);
+            String nestedSql = "SELECT " + selected;
+            statement.addBatch(nestedSql); // SQL sink
+        }
+    }
+}
+
+class Base {
+    static String choose(String[] input) { return input[0]; }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("BatchQueries.java"), source).unwrap();
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let reported: std::collections::BTreeSet<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| text.ends_with("// SQL sink").then_some(line + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
 fn java_sql_constant_helper_and_feasible_branch() {
     use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
 

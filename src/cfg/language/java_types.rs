@@ -44,7 +44,7 @@ pub(in crate::cfg) fn java_empty_generic_map_constructor(call: Node, code: &[u8]
 
 /// Resolve an explicitly qualified Java type or a simple type name supplied by
 /// a single-type import, the target package's wildcard import, or `java.lang`.
-pub(in crate::cfg) fn java_type_refers_to(
+pub(crate) fn java_type_refers_to(
     site: Node,
     spelling: &str,
     qualified: &str,
@@ -167,6 +167,24 @@ pub(in crate::cfg) fn java_is_exists_call(call: Node, code: &[u8]) -> bool {
             args.named_children(&mut cursor)
                 .all(|arg| matches!(arg.kind(), "line_comment" | "block_comment"))
         })
+}
+
+/// Whether a JDBC statement queues SQL text through `addBatch(String)`.
+pub(in crate::cfg) fn java_statement_add_batch(call: Node, code: &[u8]) -> bool {
+    call.fkind() == "method_invocation"
+        && call
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(code).ok())
+            == Some("addBatch")
+        && call.child_by_field_name("arguments").is_some_and(|args| {
+            let mut cursor = args.walk();
+            args.named_children(&mut cursor)
+                .filter(|arg| !arg.is_extra())
+                .count()
+                == 1
+        })
+        && java_receiver_declared_type(call, code)
+            .is_some_and(|ty| java_type_refers_to(call, &ty, "java.sql.Statement", code))
 }
 
 /// Whether a Java type is a *borrowed-owner* of the JDBC `Connection` it
