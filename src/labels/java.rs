@@ -61,6 +61,7 @@ pub static RULES: &[LabelRule] = &[
         // The bare spellings cover `import static ...StringEscapeUtils.escapeHtml4;`.
         matchers: &[
             "HtmlUtils.htmlEscape",
+            "StringEscapeUtils.escapeHtml",
             "StringEscapeUtils.escapeHtml4",
             "escapeHtml4",
             "escapeHtml3",
@@ -759,6 +760,7 @@ pub static RULES: &[LabelRule] = &[
         // The bare spellings cover `import static ...StringEscapeUtils.escapeHtml4;`.
         matchers: &[
             "HtmlUtils.htmlEscape",
+            "StringEscapeUtils.escapeHtml",
             "StringEscapeUtils.escapeHtml4",
             "escapeHtml4",
             "escapeHtml3",

@@ -53,6 +53,7 @@ mod hierarchy;
 mod imports;
 #[cfg(not(feature = "dynamic"))]
 mod java_escaper;
+mod java_response;
 
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
@@ -2527,6 +2528,8 @@ pub struct FileCfg {
     /// identifier and would otherwise treat the binding as runtime-dynamic).
     /// Empty for non-Java files.
     pub class_constant_scalars: HashMap<String, String>,
+    /// Qualified owners of Java methods proven to return fixed string text.
+    pub(crate) java_constant_return_owners: HashMap<BodyId, String>,
 }
 
 impl FileCfg {
@@ -5102,6 +5105,23 @@ pub(super) fn push_node<'a>(
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
 
+    // Java resolves the output overload from its arguments and the servlet
+    // writer from its receiver. Attach this before looking for nested labels
+    // so an inline source or sanitizer cannot displace the output call.
+    let java_response_format_payload = if lang == "java"
+        && java_response::is_format_method(text.rsplit('.').next().unwrap_or(&text))
+    {
+        scope
+            .and_then(|s| find_call_node(s, lang))
+            .and_then(|c| java_response::format_payload(c, code))
+    } else {
+        None
+    };
+    let java_response_format_sink = java_response_format_payload.is_some();
+    if java_response_format_sink && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
+
     // `let v: Box<dyn Plugin> = toml::from_str(&s)?;` picks the concrete type
     // from the document exactly like the turbofish form, but the dyn target
     // sits on the declaration, not in the callee text.
@@ -5845,7 +5865,7 @@ pub(super) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args: Option<Vec<usize>> = None;
+    let mut sink_payload_args = java_response_format_payload;
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     // Gates run when no flat `Sink` label is already present, OR when a
@@ -6857,7 +6877,7 @@ pub(super) fn push_node<'a>(
     // call, the first call of a wrapper statement, or the node's own call.
     // It must still name that call (a member-source rewrite of `text` or a
     // label taken from the assignment target leaves no anchor).
-    let nested_calls = if callee.is_some()
+    let mut nested_calls = if callee.is_some()
         && matches!(
             lookup_node(lang, ast),
             Kind::CallWrapper
@@ -6883,6 +6903,17 @@ pub(super) fn push_node<'a>(
     } else {
         None
     };
+    // The nested-call builder classifies by callee text. Carry the verified
+    // formatter sink onto its anchor so that inline sources and sanitizers
+    // are handled per argument.
+    if java_response_format_sink
+        && let Some(tree) = nested_calls.as_mut()
+        && let Some(anchor) = tree.anchor
+    {
+        let formatter = &mut tree.calls[usize::from(anchor)];
+        formatter.label_sink = true;
+        formatter.labelled = true;
+    }
 
     #[cfg(feature = "dynamic")]
     // Extract condition metadata for If nodes.  Python `elif_clause` and PHP
@@ -7907,6 +7938,15 @@ fn java_type_stream_root(type_text: &str) -> JavaStreamRoot {
 /// enclosing `from`: a block-level declaration or a try-with-resources
 /// binding.  Formals, fields and loop variables have none.
 fn java_local_initializer<'a>(from: Node<'a>, var: &str, code: &[u8]) -> Option<Node<'a>> {
+    java_local_initialization(from, var, code).map(|(init, _)| init)
+}
+
+/// The local initializer and the scope where the binding is declared.
+fn java_local_initialization<'a>(
+    from: Node<'a>,
+    var: &str,
+    code: &[u8],
+) -> Option<(Node<'a>, Node<'a>)> {
     let mut cur = from;
     while let Some(parent) = cur.parent() {
         match parent.fkind() {
@@ -7923,7 +7963,7 @@ fn java_local_initializer<'a>(from: Node<'a>, var: &str, code: &[u8]) -> Option<
                                 .and_then(|n| n.utf8_text(code).ok())
                                 == Some(var)
                         {
-                            return d.child_by_field_name("value");
+                            return d.child_by_field_name("value").map(|value| (value, parent));
                         }
                     }
                 }
@@ -7938,7 +7978,9 @@ fn java_local_initializer<'a>(from: Node<'a>, var: &str, code: &[u8]) -> Option<
                                 .and_then(|n| n.utf8_text(code).ok())
                                 == Some(var)
                         {
-                            return res.child_by_field_name("value");
+                            return res
+                                .child_by_field_name("value")
+                                .map(|value| (value, parent));
                         }
                     }
                 }
@@ -17261,6 +17303,20 @@ pub(crate) fn build_cfg<'a>(
     // value.  Empty for other languages.
     let class_constant_scalars =
         safe_fields::collect_class_constant_scalars(tree.root_node(), lang, code);
+    let java_constant_return_owners = if lang == "java" {
+        bodies
+            .iter()
+            .filter_map(|body| {
+                body.meta.func_key.as_ref()?;
+                let (start, end) = body.meta.span;
+                let method = tree.root_node().descendant_for_byte_range(start, end)?;
+                let owner = crate::cfg_analysis::java_sql::constant_return_owner(method, code)?;
+                Some((body.meta.id, owner))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     FileCfg {
         bodies,
@@ -17273,6 +17329,7 @@ pub(crate) fn build_cfg<'a>(
         entry_kinds,
         safe_lookup_fields,
         class_constant_scalars,
+        java_constant_return_owners,
     }
 }
 

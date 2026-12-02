@@ -1341,7 +1341,11 @@ fn clause_coverage(clause: Node, lang: &str, code: &[u8]) -> CatchCoverage {
                         };
                         // `Exception` is java.lang's unless the file
                         // declares or imports another class of that name.
-                        if !text.contains('.') && java_file_rebinds_type(clause, name, code) {
+                        if !text.contains('.')
+                            && java_file_rebinds_type(clause, name, code, |path| {
+                                path.starts_with("java.lang.")
+                            })
+                        {
                             continue;
                         }
                         cover = cover.max(this);
@@ -1450,7 +1454,6 @@ fn collect_python_except_names(node: Node, code: &[u8], out: &mut Vec<String>) {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// The root of the tree `node` belongs to.
 fn tree_root(node: Node) -> Node {
     let mut cur = node;
@@ -1460,17 +1463,21 @@ fn tree_root(node: Node) -> Node {
     cur
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Whether the Java file declares a top-level type named `name` or imports
-/// one (`import a.b.Exception;`), so the simple name is not java.lang's.
-fn java_file_rebinds_type(node: Node, name: &str, code: &[u8]) -> bool {
+/// one from outside the expected library.
+pub(super) fn java_file_rebinds_type(
+    node: Node,
+    name: &str,
+    code: &[u8],
+    expected_import: impl Fn(&str) -> bool,
+) -> bool {
     let root = tree_root(node);
     let mut cursor = root.walk();
     root.named_children(&mut cursor)
         .any(|top| match top.fkind() {
             "import_declaration" => text_of(top, code).is_some_and(|t| {
-                let t = t.trim_end_matches(';').trim();
-                t.rsplit(['.', ' ']).next() == Some(name) && !t.contains("java.lang.")
+                let path = t.trim_start_matches("import").trim_end_matches(';').trim();
+                path.rsplit(['.', ' ']).next() == Some(name) && !expected_import(path)
             }),
             "class_declaration"
             | "interface_declaration"

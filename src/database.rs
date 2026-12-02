@@ -4086,6 +4086,7 @@ fn ssa_summaries_round_trip() {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -4128,6 +4129,7 @@ fn ssa_summaries_round_trip() {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -4171,6 +4173,7 @@ fn ssa_summaries_round_trip() {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -4216,6 +4219,7 @@ fn ssa_summaries_round_trip() {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -4400,6 +4404,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4441,6 +4446,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4490,6 +4496,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4531,6 +4538,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4606,6 +4614,7 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
             receiver_to_return: None,
             receiver_to_sink: Cap::empty(),
@@ -4644,6 +4653,7 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
             receiver_to_return: None,
             receiver_to_sink: Cap::empty(),
@@ -4723,6 +4733,7 @@ fn clear_drops_ssa_summaries_table() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4764,6 +4775,7 @@ fn clear_drops_ssa_summaries_table() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -5295,6 +5307,7 @@ fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSummary {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -5329,6 +5342,7 @@ fn make_test_ssa_summary() -> crate::summary::ssa_summary::SsaFuncSummary {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,

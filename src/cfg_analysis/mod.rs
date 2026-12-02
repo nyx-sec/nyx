@@ -50,6 +50,7 @@ pub mod auth;
 pub mod dominators;
 pub mod error_handling;
 pub mod guards;
+pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]
 mod param_basis;
 

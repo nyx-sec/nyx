@@ -353,6 +353,102 @@ fn cross_file_java_sqli() {
     validate_expectations(&diags, &dir);
 }
 
+#[test]
+fn java_sql_constant_helper_and_feasible_branch() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("FixedText.java"),
+        r#"package sample.helpers;
+public class FixedText {
+    public String text(String name) { return "constant"; }
+}
+"#,
+    )
+    .unwrap();
+    let main = r#"class Queries {
+    org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+    private class Choice {
+        public String select(String input) {
+            int offset = 106;
+            String value = (7 * 18) + offset > 200 ? "fixed" : input;
+            return value;
+        }
+    }
+    void query(javax.servlet.http.HttpServletRequest request) {
+        sample.helpers.FixedText fixed = new sample.helpers.FixedText();
+        String part = fixed.text("word");
+        String choice;
+        int offset = 196;
+        if ((500 / 42) + offset > 200) choice = part;
+        else choice = request.getParameter("column");
+        try {
+            String externalSql = "SELECT " + choice;
+            jdbcTemplate.batchUpdate(externalSql);
+        } catch (RuntimeException error) {
+            return;
+        }
+        String selected = new Choice().select(request.getHeader("name"));
+        String nestedSql = "SELECT " + selected;
+        jdbcTemplate.execute(nestedSql);
+    }
+    void requestQuery(javax.servlet.http.HttpServletRequest request) {
+        java.util.Map<String, String[]> map = request.getParameterMap();
+        String selected = "fixed";
+        if (!map.isEmpty()) {
+            String[] values = map.get("column");
+            if (values != null) selected = values[0];
+        }
+        String requestSql = "SELECT " + selected;
+        jdbcTemplate.execute(requestSql);
+    }
+    void unknownQuery(javax.servlet.http.HttpServletRequest request, UnknownChooser chooser) {
+        String part = chooser.select(request.getParameter("column"));
+        String unresolvedSql = "SELECT " + part;
+        jdbcTemplate.execute(unresolvedSql);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Queries.java"), main).unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let sql_findings: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+                && (diag.id.starts_with("taint-") || diag.id == "cfg-unguarded-sink")
+        })
+        .collect();
+    let line = |call| main.lines().position(|l| l.contains(call)).unwrap() + 1;
+    assert!(
+        sql_findings
+            .iter()
+            .all(|d| d.line != line("batchUpdate(externalSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .all(|d| d.line != line("execute(nestedSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("execute(requestSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("execute(unresolvedSql)")),
+        "{sql_findings:?}"
+    );
+}
+
 /// TypeScript: router.ts reads req.query.url and forwards it to
 /// fetchRemote() in httpClient.ts, which passes it to fetch(), SSRF.
 #[test]

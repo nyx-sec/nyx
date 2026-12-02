@@ -11336,6 +11336,93 @@ fn escape_inside_pass_through_formatter_covers_only_its_argument_java() {
 }
 
 #[test]
+fn java_servlet_writer_format_and_printf_report_html_payloads() {
+    let src = br#"import java.io.PrintWriter;
+import java.util.Locale;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+class Echo {
+  void echo(HttpServletRequest req, HttpServletResponse resp, Locale locale) throws Exception {
+    String value = req.getParameter("value");
+    resp.getWriter().format(value, "constant");
+    resp.getWriter().format(java.util.Locale.US, value, "constant");
+    PrintWriter out = resp.getWriter();
+    out.printf("%s %s", HtmlUtils.htmlEscape(value), value);
+    PrintWriter alias = out;
+    alias.printf(locale, "%s", req.getParameter("other"));
+  }
+}
+"#;
+    let file_cfg = parse_lang(src, "java", tree_sitter_java::LANGUAGE.into());
+    let findings = analyse_file(
+        &file_cfg,
+        &file_cfg.summaries,
+        None,
+        Lang::Java,
+        "Echo.java",
+        &[],
+        None,
+    );
+    let mut lines: Vec<_> = findings
+        .iter()
+        .filter(|f| f.effective_sink_caps.contains(Cap::HTML_ESCAPE) && !f.path_validated)
+        .map(|f| {
+            let start = file_cfg.body(f.body_id).graph[f.sink]
+                .classification_span()
+                .0;
+            src[..start].iter().filter(|&&b| b == b'\n').count() + 1
+        })
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines, vec![8, 9, 11, 13], "{findings:?}");
+}
+
+#[test]
+fn java_servlet_writer_format_and_printf_skip_encoded_values_and_non_response_writers() {
+    let src = br#"import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.Locale;
+import javax.servlet.ServletResponse;
+import javax.servlet.http.HttpServletRequest;
+import example.ServletResponseWrapper;
+class Echo {
+  void echo(HttpServletRequest req, ServletResponse resp, HttpServletResponse other, ServletResponseWrapper imported) throws Exception {
+    String value = req.getParameter("value");
+    var locale = Locale.forLanguageTag(value);
+    String encoded = org.apache.commons.lang.StringEscapeUtils.escapeHtml(value);
+    resp.getWriter().format("%s", HtmlUtils.htmlEscape(value));
+    resp.getWriter().printf(locale, encoded, HtmlUtils.htmlEscape(value));
+    resp.getWriter().format(Locale.forLanguageTag(value), "%s", "constant");
+    resp.getWriter().format((Locale) null, "%s", HtmlUtils.htmlEscape(value));
+    resp.getWriter().printf("<p>%s</p>", org.apache.commons.lang.StringEscapeUtils.escapeHtml(value));
+    var buffer = new PrintWriter(new StringWriter());
+    buffer.format("%s", value);
+    other.getWriter().printf(Locale.US, "%s", value);
+    imported.getWriter().format("%s", value);
+    System.out.printf("%s", value);
+    String.format("%s", value);
+    PrintWriter changed = resp.getWriter();
+    changed = buffer;
+    changed.printf("%s", value);
+  }
+}
+class HttpServletResponse {
+  PrintWriter getWriter() {
+    return new PrintWriter(new StringWriter());
+  }
+}
+"#;
+    let findings = analyse_src(src, Lang::Java);
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.effective_sink_caps.contains(Cap::HTML_ESCAPE)),
+        "{findings:?}"
+    );
+}
+
+#[test]
 fn container_write_around_inline_source_keeps_container_taint_java() {
     // `parts.add(req.getParameter("x"))` is modelled as one op whose callee
     // is the inline source and whose outer call is the container write; the

@@ -533,6 +533,7 @@ fn ssa_summary_serde_round_trip_identity() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -565,6 +566,7 @@ fn ssa_summary_serde_round_trip_identity() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -610,6 +612,7 @@ fn ssa_summary_serde_round_trip_strip_bits() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -645,6 +648,7 @@ fn ssa_summary_serde_round_trip_strip_bits() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -687,6 +691,7 @@ fn ssa_summary_serde_round_trip_add_bits() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -719,6 +724,7 @@ fn ssa_summary_serde_round_trip_add_bits() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -768,6 +774,7 @@ fn ssa_summary_serde_round_trip_all_variants() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -807,6 +814,7 @@ fn ssa_summary_serde_round_trip_all_variants() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -860,6 +868,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -892,6 +901,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -931,6 +941,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -964,6 +975,7 @@ fn global_summaries_insert_ssa_exact_key_replacement() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1027,6 +1039,7 @@ fn global_summaries_merge_with_ssa_entries() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1059,6 +1072,7 @@ fn global_summaries_merge_with_ssa_entries() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1094,6 +1108,7 @@ fn global_summaries_merge_with_ssa_entries() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1126,6 +1141,7 @@ fn global_summaries_merge_with_ssa_entries() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1186,6 +1202,7 @@ fn global_summaries_is_empty_considers_ssa() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -1221,6 +1238,7 @@ fn global_summaries_is_empty_considers_ssa() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -1262,6 +1280,7 @@ fn ssa_summary_serde_round_trip_param_to_sink_param() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1294,6 +1313,7 @@ fn ssa_summary_serde_round_trip_param_to_sink_param() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1351,6 +1371,7 @@ fn ssa_summary_serde_round_trip_container_fields() {
         param_to_container_store: vec![(1, 0)],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1383,6 +1404,7 @@ fn ssa_summary_serde_round_trip_container_fields() {
         param_to_container_store: vec![(1, 0)],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1450,6 +1472,7 @@ fn ssa_summary_serde_round_trip_return_abstract() {
             bits: BitFact::top(),
             path: PathFact::top(),
         }),
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -1490,6 +1513,7 @@ fn ssa_summary_serde_round_trip_return_abstract() {
             bits: BitFact::top(),
             path: PathFact::top(),
         }),
+        java_constant_return_owner: None,
         source_to_callback: vec![],
 
         receiver_to_return: None,
@@ -2113,6 +2137,7 @@ fn global_summaries_resolve_body_requires_body_present() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -2148,6 +2173,7 @@ fn global_summaries_resolve_body_requires_body_present() {
             param_to_container_store: vec![],
             return_type: None,
             return_abstract: None,
+            java_constant_return_owner: None,
             source_to_callback: vec![],
 
             receiver_to_return: None,
@@ -4742,6 +4768,7 @@ fn cf4_return_path_transform_serde_round_trip() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
         receiver_to_return: None,
         receiver_to_sink: Cap::empty(),
@@ -4782,6 +4809,7 @@ fn cf4_return_path_transform_serde_round_trip() {
         param_to_container_store: vec![],
         return_type: None,
         return_abstract: None,
+        java_constant_return_owner: None,
         source_to_callback: vec![],
         receiver_to_return: None,
         receiver_to_sink: Cap::empty(),
