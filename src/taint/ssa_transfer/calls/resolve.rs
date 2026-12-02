@@ -50,21 +50,29 @@ fn shift_self_formal(resolved: &mut ResolvedSummary) {
     }
 }
 
-pub(in crate::taint::ssa_transfer) fn python_call_returns_ldap_client(
+pub(in crate::taint::ssa_transfer) fn python_call_ldap_type(
     transfer: &SsaTaintTransfer,
     shape: Option<&crate::cfg::PythonValue>,
     arity: Option<usize>,
-) -> bool {
+) -> Option<crate::ssa::type_facts::TypeKind> {
     use crate::cfg::PythonValue;
-    use crate::ssa::type_facts::TypeKind;
 
     let matches_signature = |key: &FuncKey| {
         key.lang == Lang::Python
             && key.container.is_empty()
             && arity.is_none_or(|arity| key.arity.is_some_and(|params| params >= arity))
     };
+    let ldap_type = |summary: &crate::summary::ssa_summary::SsaFuncSummary| {
+        summary
+            .return_type
+            .clone()
+            .filter(|kind| kind.is_ldap_connection())
+    };
     let global = transfer.global_summaries;
     match shape {
+        Some(value @ (PythonValue::LdapConstructor | PythonValue::Ldap3Constructor)) => {
+            value.ldap_constructor_type()
+        }
         Some(PythonValue::LocalCall(name)) => {
             let scoped = |keys: &[&FuncKey]| {
                 let mut candidates = keys.iter().copied().filter(|key| matches_signature(key));
@@ -83,32 +91,44 @@ pub(in crate::taint::ssa_transfer) fn python_call_returns_ldap_client(
                         .and_then(|summaries| summaries.get(key))
                         .or_else(|| global.and_then(|summaries| summaries.get_ssa(key)))
                 })
-                .is_some_and(|summary| summary.return_type == Some(TypeKind::LdapClient))
+                .and_then(ldap_type)
         }
         Some(PythonValue::ImportedCall(path)) => {
-            let Some((module, name)) = path.rsplit_once('.') else {
-                return false;
+            use std::path::Path;
+
+            let global = global?;
+            let target = path.trim_start_matches('.');
+            let relative_depth = path.len() - target.len();
+            let (module, name) = target.rsplit_once('.').unwrap_or(("", target));
+            let base = if relative_depth > 0 {
+                let mut package = Path::new(transfer.namespace);
+                for _ in 0..relative_depth {
+                    package = package.parent()?;
+                }
+                package
+            } else if module.is_empty() {
+                return None;
+            } else {
+                Path::new("")
             };
-            let Some(global) = global else {
-                return false;
-            };
-            let module = module.replace('.', "/");
-            let file = format!("{module}.py");
-            let package = format!("{module}/__init__.py");
-            let mut candidates = global
-                .ssa_keys_by_qualified(Lang::Python, &file, name)
-                .iter()
-                .chain(global.ssa_keys_by_qualified(Lang::Python, &package, name))
+            let module_path = base.join(module.replace('.', "/"));
+            let file = (!module.is_empty()).then(|| module_path.with_extension("py"));
+            let package = module_path.join("__init__.py");
+            let mut candidates = file
+                .as_ref()
+                .into_iter()
+                .chain(std::iter::once(&package))
+                .flat_map(|candidate| {
+                    global.ssa_keys_by_qualified(Lang::Python, &candidate.to_string_lossy(), name)
+                })
                 .filter(|key| matches_signature(key));
-            let Some(key) = candidates.next() else {
-                return false;
-            };
-            candidates.next().is_none()
-                && global
-                    .get_ssa(key)
-                    .is_some_and(|summary| summary.return_type == Some(TypeKind::LdapClient))
+            let key = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            global.get_ssa(key).and_then(ldap_type)
         }
-        _ => false,
+        _ => None,
     }
 }
 

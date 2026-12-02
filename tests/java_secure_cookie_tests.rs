@@ -62,11 +62,25 @@ class CookieServlet {
 import jakarta.servlet.http.HttpServletResponseWrapper;
 
 class CookieServlet {
-    void restored(HttpServletResponseWrapper response) {
+    void versionDependentEmpty(HttpServletResponseWrapper response) {
         Cookie cookie = new Cookie("theme", "dark");
         cookie.setSecure(false);
         cookie.setAttribute("sEcUrE", "");
         response.addCookie(cookie);
+    }
+
+    void versionDependentTrue(HttpServletResponseWrapper response) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        cookie.setAttribute("Secure", "TRUE");
+        response.addCookie(cookie);
+    }
+
+    void explicitAfterVersionDependentAttribute(HttpServletResponseWrapper response) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setAttribute("Secure", "");
+        cookie.setSecure(false);
+        response.addCookie(cookie); // insecure
     }
 
     void removed(HttpServletResponseWrapper response) {
@@ -191,6 +205,115 @@ class CookieServlet {
             cookie.setSecure(false);
             response.addCookie(cookie);
         }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn checks_lexically_bound_servlet_types() {
+    assert_insecure_cookie_lines(
+        r#"import javax.servlet.http.Cookie;
+import javax.servlet.http.HttpServletResponse;
+
+class CookieServlet {
+    private final HttpServletResponse response;
+    private final Preferences preferences = new Preferences();
+
+    CookieServlet(HttpServletResponse response) { this.response = response; }
+
+    void laterServletLocal(HttpServletResponse actual) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        preferences.addCookie(cookie);
+        HttpServletResponse preferences = actual;
+    }
+
+    void laterUnrelatedLocal(Preferences actual) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        response.addCookie(cookie); // insecure
+        Preferences response = actual;
+    }
+
+    void unrelatedLoopLocal(Preferences actual, boolean repeat) {
+        for (Preferences response = actual; repeat;) {
+            Cookie cookie = new Cookie("theme", "dark");
+            cookie.setSecure(false);
+            response.addCookie(cookie);
+            break;
+        }
+    }
+
+    void servletLoopLocal(HttpServletResponse actual, boolean repeat) {
+        for (HttpServletResponse current = actual; repeat;) {
+            Cookie cookie = new Cookie("theme", "dark");
+            cookie.setSecure(false);
+            current.addCookie(cookie); // insecure
+            break;
+        }
+    }
+
+    void patternLocal(Object candidate) {
+        if (candidate instanceof Preferences response) {
+            Cookie cookie = new Cookie("theme", "dark");
+            cookie.setSecure(false);
+            response.addCookie(cookie);
+        }
+    }
+
+    void patternGuard(Object candidate) {
+        if (!(candidate instanceof Preferences response)) return;
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        response.addCookie(cookie);
+    }
+
+    void typeNameDeclaredAfterParameter(HttpServletResponse actual) {
+        class HttpServletResponse {}
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        actual.addCookie(cookie); // insecure
+    }
+
+    void qualifiedMemberCookie(Owner owner, HttpServletResponse actual) {
+        Cookie cookie = owner.new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        actual.addCookie(cookie);
+    }
+
+    static class Preferences {
+        void addCookie(Cookie cookie) {}
+    }
+
+    static class Owner {
+        class Cookie extends javax.servlet.http.Cookie {
+            Cookie(String name, String value) { super(name, value); }
+            @Override public void setSecure(boolean secure) {}
+        }
+    }
+}
+
+class Base {
+    static class HttpServletResponse {
+        void addCookie(Cookie cookie) {}
+    }
+}
+
+class Intermediate extends Base {}
+
+class InheritedResponse extends Intermediate {
+    void send(HttpServletResponse response) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        response.addCookie(cookie);
+    }
+
+    void qualified(javax.servlet.http.HttpServletResponse response) {
+        Cookie cookie = new Cookie("theme", "dark");
+        cookie.setSecure(false);
+        response.addCookie(cookie); // insecure
     }
 }
 "#,

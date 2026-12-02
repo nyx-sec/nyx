@@ -2,9 +2,11 @@
 
 use super::conditions::unwrap_parens;
 use super::fast_kind::{FastKind, lookup_node};
+use super::language::java_types::{
+    java_receiver_declared_type_node, java_same_file_member_type_may_shadow,
+};
 use super::{
-    find_call_node, find_call_node_deep, java_local_initialization, java_receiver_declared_type,
-    java_subtree_assigns, java_type_refers_to, resolve_java_var_declared_type,
+    find_call_node, find_call_node_deep, java_type_refers_to, resolve_java_var_declared_type,
 };
 use crate::labels::Kind;
 use tree_sitter::Node;
@@ -94,32 +96,38 @@ fn receiver_is(call: Node, expected: &str, code: &[u8]) -> bool {
     let Some(receiver) = call.child_by_field_name("object").map(unwrap_parens) else {
         return false;
     };
-    if let Some(ty) = java_receiver_declared_type(call, code) {
-        if ty != "var" {
-            return java_type_refers_to(call, &ty, expected, code);
-        }
-        let Some(value) = stable_local_value(receiver, code) else {
+    if let Some(ty) = java_receiver_declared_type_node(call, code) {
+        let Ok(spelling) = ty.utf8_text(code) else {
             return false;
         };
-        return created_by_factory(value, expected, code);
+        if spelling != "var" {
+            return type_matches(ty, spelling, expected, code);
+        }
+        // Java fixes a var local's type at its declaration, even if the
+        // variable is subsequently assigned a different value of that type.
+        return ty
+            .parent()
+            .filter(|declaration| declaration.fkind() == "local_variable_declaration")
+            .and_then(|declaration| declaration.child_by_field_name("declarator"))
+            .and_then(|declarator| declarator.child_by_field_name("value"))
+            .is_some_and(|value| expression_has_type(value, expected, code));
     }
-    if receiver.fkind() == "cast_expression" {
-        return receiver
+    expression_has_type(receiver, expected, code)
+}
+
+fn type_matches(site: Node, spelling: &str, expected: &str, code: &[u8]) -> bool {
+    java_type_refers_to(site, spelling, expected, code)
+        && (spelling.contains('.') || !java_same_file_member_type_may_shadow(site, spelling, code))
+}
+
+fn expression_has_type(value: Node, expected: &str, code: &[u8]) -> bool {
+    let value = unwrap_parens(value);
+    if value.fkind() == "cast_expression" {
+        return value
             .child_by_field_name("type")
-            .and_then(|ty| ty.utf8_text(code).ok())
-            .is_some_and(|ty| java_type_refers_to(receiver, ty, expected, code));
+            .and_then(|ty| ty.utf8_text(code).ok().map(|spelling| (ty, spelling)))
+            .is_some_and(|(ty, spelling)| type_matches(ty, spelling, expected, code));
     }
-    created_by_factory(receiver, expected, code)
-}
-
-fn stable_local_value<'tree>(receiver: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
-    let name = receiver.utf8_text(code).ok()?;
-    let (value, block) = java_local_initialization(receiver, name, code)?;
-    (value.end_byte() <= receiver.start_byte() && !java_subtree_assigns(block, name, code))
-        .then(|| unwrap_parens(value))
-}
-
-fn created_by_factory(value: Node, expected: &str, code: &[u8]) -> bool {
     match expected {
         XPATH => {
             method(value, code) == Some("newXPath")
@@ -134,7 +142,7 @@ fn created_by_factory(value: Node, expected: &str, code: &[u8]) -> bool {
                 .child_by_field_name("object")
                 .and_then(|class| class.utf8_text(code).ok())
                 .is_some_and(|class| {
-                    java_type_refers_to(value, class, XPATH_FACTORY, code)
+                    type_matches(value, class, XPATH_FACTORY, code)
                         && resolve_java_var_declared_type(
                             value,
                             class.split('.').next().unwrap_or(class).trim(),

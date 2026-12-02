@@ -195,11 +195,7 @@ pub struct SsaTaintTransfer<'a> {
     /// additive: `None` falls back to the existing flat / gated XXE
     /// classification.
     pub xml_parser_config: Option<&'a crate::ssa::xml_config::XmlParserConfigResult>,
-    /// XPath-receiver config facts.  Used to suppress XPATH_INJECTION at
-    /// `evaluate` / `compile` sinks whose receiver was provably bound to
-    /// an `XPathVariableResolver` (parameterised-XPath shape).  Strictly
-    /// additive: `None` falls back to the existing flat / gated XPATH
-    /// classification.
+    /// XPath-receiver configuration facts carried with the SSA analysis.
     pub xpath_config: Option<&'a crate::ssa::xpath_config::XPathConfigResult>,
     /// Precise per-function SSA summaries for intra-file callee resolution.
     /// Checked before legacy FuncSummary resolution.
