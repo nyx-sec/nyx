@@ -9633,270 +9633,33 @@ pub(crate) fn analyse_file_fused_with_preparation(
     scan_root: Option<&Path>,
     preparation: Preparation<'_>,
 ) -> NyxResult<FusedResult> {
-    #[cfg(feature = "dynamic")]
-    let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
-
-    #[cfg(feature = "dynamic")]
-    maybe_inject_test_panic(path);
-
-    #[cfg(feature = "dynamic")]
-    let Some(parsed) = ParsedFile::try_prepare(bytes, path, cfg, scan_root, preparation)? else {
-        // Not a recognized tree-sitter language, try text-based patterns,
-        // and surface a parse-timeout synthetic diag if that's what caused
-        // try_new to return None.
-        let mut diags = scan_text_based_patterns(bytes, path, cfg);
-        if let Some(timeout_ms) = take_last_parse_timeout_ms() {
-            diags.push(parse_timeout_diag(path, timeout_ms));
-        }
-        return Ok(FusedResult {
-            summaries: vec![],
-            diags,
-            ssa_summaries: vec![],
-            cfg_nodes: 0,
-            ssa_bodies: vec![],
-            auth_summaries: vec![],
-            router_facts: None,
-            cross_package_imports: None,
-            caller_scope_facts: vec![],
-        });
-    };
-
-    #[cfg(feature = "dynamic")]
-    let cfg_nodes = parsed.cfg_graph().node_count();
-
-    #[cfg(feature = "dynamic")]
-    let summaries = parsed.export_summaries_with_root(scan_root);
-
-    #[cfg(feature = "dynamic")]
-    let mut out = Vec::new();
-
-    #[cfg(feature = "dynamic")]
-    let needs_cfg = matches!(
-        cfg.scanner.mode,
-        AnalysisMode::Full | AnalysisMode::Cfg | AnalysisMode::Taint
-    );
-
-    #[cfg(feature = "dynamic")]
-    let (ssa_summaries, ssa_bodies) = if needs_cfg {
-        // Lower SSA exactly once and feed both the taint engine and the
-        // SSA-artifact extractor.  Pre-fix, both consumers re-lowered the
-        // same `FileCfg` independently, `lower_all_functions_from_bodies`
-        // accounted for ~20% of `analyse_file_fused` wall-clock on the
-        // bench corpus.
-        //
-        // Reset the path-safe-suppressed span set BEFORE lowering: the
-        // per-parameter probes inside the lowering phase publish spans
-        // (`record_path_safe_suppressed_span`), and the state-analysis
-        // pass downstream relies on those spans surviving until
-        // `take_path_safe_suppressed_spans` drains the set inside
-        // `run_cfg_analyses_with_lowered`.  The all-validated span set
-        // (cap-agnostic, AST-pattern suppression evidence) follows the
-        // same lifecycle and is drained inside `TaintSuppressionCtx`.
-        crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
-        crate::taint::ssa_transfer::reset_all_validated_spans();
-        let (lowered_summaries, lowered_bodies) =
-            parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
-        out.extend(parsed.run_cfg_analyses_with_lowered(
-            cfg,
-            global_summaries,
-            scan_root,
-            &lowered_summaries,
-            &lowered_bodies,
-        ));
-        let eligible_bodies = crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies);
-        let summaries_vec: Vec<_> = lowered_summaries.into_iter().collect();
-        (summaries_vec, eligible_bodies)
-    } else {
-        (vec![], vec![])
-    };
-
-    #[cfg(feature = "dynamic")]
-    let mut auth_summaries: Vec<(
-        crate::symbol::FuncKey,
-        auth_analysis::model::AuthCheckSummary,
-    )> = Vec::new();
-
-    #[cfg(feature = "dynamic")]
-    let mut caller_scope_facts: Vec<auth_analysis::caller_scope::CallerScopeEdge> = Vec::new();
-
-    #[cfg(feature = "dynamic")]
-    // Per-file router-dep facts for cross-file FastAPI propagation.
-    // Extracted unconditionally for Python files so pass 1 can persist
-    // them into `GlobalSummaries.router_facts_by_module` even on Cfg /
-    // Taint modes (the auth analysis itself runs only under Full, but
-    // the index has to be populated by the time pass 2 launches).
-    let router_facts_for_this_file = if parsed.source.lang_slug == "python" {
-        auth_analysis::router_facts::module_id_for_storage(parsed.source.path).map(|module_id| {
-            let facts = auth_analysis::router_facts::extract_router_facts_for_python(
-                &parsed.source.tree,
-                parsed.source.bytes,
-            );
-            (module_id, facts)
-        })
-    } else {
-        None
-    };
-
-    #[cfg(feature = "dynamic")]
-    if cfg.scanner.mode == AnalysisMode::Full || cfg.scanner.mode == AnalysisMode::Ast {
-        let ast_findings = parsed.source.run_ast_queries(cfg);
-        // Layer B only applies when taint had the opportunity to evaluate
-        if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
-            let suppression = TaintSuppressionCtx::build(&parsed, &out);
-            out.extend(ast_findings.into_iter().filter(|d| {
-                !suppression.should_suppress(&d.id, d.line)
-                    && !suppression.is_redundant_ast_pattern(&d.id, d.line)
-            }));
-        } else {
-            out.extend(ast_findings);
-        }
-        // Build the AuthorizationModel exactly once per file when Full
-        // mode needs both diagnostics AND per-file summaries; pre-fix
-        // the diag path and the summary path each ran their own
-        // `extract::extract_authorization_model`, duplicating
-        // `collect_top_level_units` + every framework extractor's AST
-        // walk.  See `auth_analysis::run_auth_analysis_with_model` for
-        // measured savings.
-        let auth_rules = auth_analysis::config::build_auth_rules(cfg, parsed.source.lang_slug);
-        if auth_rules.enabled {
-            // Resolve cross-file router-deps for the current file (Python only).
-            // The resolved map lives on `AuthorizationModel.cross_file_router_deps`
-            // BEFORE `FlaskExtractor::extract` runs, so the in-extractor merge
-            // sees both inline router-deps and the cross-file lift in one pass.
-            let cross_file_router_deps = if parsed.source.lang_slug == "python"
-                && let Some(gs) = global_summaries
-                && let Some(child_module_id) =
-                    auth_analysis::router_facts::module_id_for_path(parsed.source.path)
-            {
-                let resolved = gs.resolve_cross_file_router_deps(&child_module_id);
-                if resolved.is_empty() {
-                    None
-                } else {
-                    Some(resolved)
-                }
-            } else {
-                None
-            };
-            let auth_model = auth_analysis::extract::extract_authorization_model(
-                parsed.source.lang_slug,
-                cfg.framework_ctx.as_ref(),
-                &parsed.source.tree,
-                parsed.source.bytes,
-                parsed.source.path,
-                &auth_rules,
-                cross_file_router_deps.as_ref(),
-            );
-            // Extract summaries from the **base** model (pre var-types,
-            // pre-helper-lifting) so the persisted per-file summary
-            // carries only the helper's own intrinsic auth checks,
-            // matching the legacy `extract_auth_summaries_by_key` path
-            // bit-for-bit.
-            if cfg.scanner.mode == AnalysisMode::Full {
-                auth_summaries = auth_analysis::extract_auth_summaries_from_model(
-                    &auth_model,
-                    parsed.source.lang_slug,
-                    parsed.source.path,
-                    scan_root,
-                );
-                // Harvest cross-file caller-scope edges from the same base
-                // model so pass 1 can record, per callee leaf, whether
-                // every caller across the index is an authorized route
-                // handler.  Pass 2 lifts route-level auth onto private
-                // helpers reached only from authorized routes in other
-                // files.  See `auth_analysis::caller_scope`.
-                caller_scope_facts = auth_analysis::harvest_caller_scope_facts(
-                    &auth_model,
-                    parsed.source.lang_slug,
-                    &parsed.source.tree,
-                    parsed.source.bytes,
-                );
-            }
-            if parsed.source.reports_auth_findings(cfg) {
-                let var_types = parsed.collect_file_var_types();
-                out.extend(auth_analysis::run_auth_analysis_with_model(
-                    auth_model,
-                    &parsed.source.tree,
-                    parsed.source.lang_slug,
-                    parsed.source.path,
-                    &auth_rules,
-                    var_types.as_ref(),
-                    global_summaries,
-                    scan_root,
-                ));
-            }
-        }
-    }
-
-    #[cfg(feature = "dynamic")]
-    parsed.source.finalize_diags(&mut out, cfg);
-
-    #[cfg(feature = "dynamic")]
-    let cross_package_imports_for_this_file = if parsed.file_cfg.resolved_imports.is_empty() {
-        None
-    } else {
-        let scan_root_str = scan_root.map(|p| p.to_string_lossy());
-        let ns = crate::symbol::namespace_with_package(
-            &parsed.source.file_path_str,
-            scan_root_str.as_deref(),
-            cfg.module_graph.as_deref(),
-        );
-        let caller_lang = Lang::from_slug(parsed.source.lang_slug).unwrap_or(Lang::Rust);
-        let map = crate::taint::build_cross_package_func_keys(
-            &parsed.file_cfg.resolved_imports,
-            scan_root_str.as_deref(),
-            cfg.module_graph.as_deref(),
-            caller_lang,
-        );
-        if map.is_empty() {
-            None
-        } else {
-            Some((ns, std::sync::Arc::new(map)))
-        }
-    };
-
-    #[cfg(feature = "dynamic")]
-    {
-        preparation.record(&parsed);
-        Ok(FusedResult {
-            summaries,
-            diags: out,
-            ssa_summaries,
-            cfg_nodes,
-            ssa_bodies,
-            auth_summaries,
-            router_facts: router_facts_for_this_file,
-            cross_package_imports: cross_package_imports_for_this_file,
-            caller_scope_facts,
-        })
-    }
-
-    #[cfg(not(feature = "dynamic"))]
-    {
-        analyse_file_fused_impl(
-            bytes,
-            path,
-            cfg,
-            global_summaries,
-            scan_root,
-            BodyExports::Complete,
-            preparation,
-        )
-    }
+    analyse_file_fused_impl(
+        bytes,
+        path,
+        cfg,
+        global_summaries,
+        scan_root,
+        FusedPass::Report(preparation),
+    )
 }
 
 #[cfg(not(feature = "dynamic"))]
 type UnindexedBodyExports = Vec<(crate::symbol::FuncKey, crate::taint::UnindexedCalleeBody)>;
 
-#[cfg(not(feature = "dynamic"))]
-enum BodyExports<'a> {
-    Complete,
-    UnindexedPass1(&'a mut UnindexedBodyExports),
-    Skip,
+enum FusedPass<'a> {
+    Report(Preparation<'a>),
+    Summarize {
+        preparation: Preparation<'a>,
+        #[cfg(not(feature = "dynamic"))]
+        deferred_bodies: &'a mut UnindexedBodyExports,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    Recursive(Preparation<'a>),
 }
 
 #[cfg(not(feature = "dynamic"))]
-/// Recursive refinement consumes the diagnostics and summaries produced with
-/// local callee bodies but never exports the bodies themselves.
+/// Recursive refinement consumes diagnostics and summaries but never exports
+/// the local callee bodies.
 pub(crate) fn analyse_file_fused_for_recursive_batch(
     bytes: &[u8],
     path: &Path,
@@ -9911,14 +9674,30 @@ pub(crate) fn analyse_file_fused_for_recursive_batch(
         cfg,
         Some(global_summaries),
         scan_root,
-        BodyExports::Skip,
-        preparation,
+        FusedPass::Recursive(preparation),
+    )
+}
+
+#[cfg(feature = "dynamic")]
+pub(crate) fn analyse_file_fused_unindexed_pass1(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    scan_root: &Path,
+    preparation: Preparation<'_>,
+) -> NyxResult<FusedResult> {
+    analyse_file_fused_impl(
+        bytes,
+        path,
+        cfg,
+        None,
+        Some(scan_root),
+        FusedPass::Summarize { preparation },
     )
 }
 
 #[cfg(not(feature = "dynamic"))]
 /// Only the in-memory pass-1 driver can receive deferred body snapshots.
-/// The public extraction result and all persisted rows always have full snapshots.
 pub(crate) fn analyse_file_fused_unindexed_pass1(
     bytes: &[u8],
     path: &Path,
@@ -9933,22 +9712,28 @@ pub(crate) fn analyse_file_fused_unindexed_pass1(
         cfg,
         None,
         Some(scan_root),
-        BodyExports::UnindexedPass1(&mut exports),
-        preparation,
+        FusedPass::Summarize {
+            preparation,
+            deferred_bodies: &mut exports,
+        },
     )?;
     Ok((result, exports))
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn analyse_file_fused_impl(
     bytes: &[u8],
     path: &Path,
     cfg: &Config,
     global_summaries: Option<&GlobalSummaries>,
     scan_root: Option<&Path>,
-    body_exports: BodyExports<'_>,
-    preparation: Preparation<'_>,
+    pass: FusedPass<'_>,
 ) -> NyxResult<FusedResult> {
+    let (preparation, report_findings) = match &pass {
+        FusedPass::Report(preparation) => (*preparation, true),
+        FusedPass::Summarize { preparation, .. } => (*preparation, false),
+        #[cfg(not(feature = "dynamic"))]
+        FusedPass::Recursive(preparation) => (*preparation, true),
+    };
     let _span = tracing::debug_span!("analyse_fused", file = %path.display()).entered();
     maybe_inject_test_panic(path);
 
@@ -9956,9 +9741,13 @@ fn analyse_file_fused_impl(
         // Not a recognized tree-sitter language, try text-based patterns,
         // and surface a parse-timeout synthetic diag if that's what caused
         // try_new to return None.
-        let mut diags = scan_text_based_patterns(bytes, path, cfg);
-        if let Some(timeout_ms) = take_last_parse_timeout_ms() {
-            diags.push(parse_timeout_diag(path, timeout_ms));
+        let parse_timeout = take_last_parse_timeout_ms();
+        let mut diags = Vec::new();
+        if report_findings {
+            diags = scan_text_based_patterns(bytes, path, cfg);
+            if let Some(timeout_ms) = parse_timeout {
+                diags.push(parse_timeout_diag(path, timeout_ms));
+            }
         }
         return Ok(FusedResult {
             summaries: vec![],
@@ -10002,22 +9791,32 @@ fn analyse_file_fused_impl(
         crate::taint::ssa_transfer::reset_all_validated_spans();
         let (lowered_summaries, lowered_bodies) =
             parsed.lower_ssa_for_fused(global_summaries, scan_root, cfg.module_graph.as_deref());
-        out.extend(parsed.run_cfg_analyses_with_lowered(
-            cfg,
-            global_summaries,
-            scan_root,
-            &lowered_summaries,
-            &lowered_bodies,
-        ));
-        let eligible_bodies = match body_exports {
-            BodyExports::Complete => {
-                crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies)
-            }
-            BodyExports::UnindexedPass1(exports) => {
-                *exports = crate::taint::unindexed_pass1_bodies(&parsed.file_cfg, lowered_bodies);
+        if report_findings {
+            out.extend(parsed.run_cfg_analyses_with_lowered(
+                cfg,
+                global_summaries,
+                scan_root,
+                &lowered_summaries,
+                &lowered_bodies,
+            ));
+        } else {
+            // SSA summary probes can record diagnostic evidence even when we
+            // skip the consumers. Do not carry those spans into another file.
+            crate::taint::ssa_transfer::reset_path_safe_suppressed_spans();
+            crate::taint::ssa_transfer::reset_all_validated_spans();
+        }
+        let eligible_bodies = match pass {
+            #[cfg(not(feature = "dynamic"))]
+            FusedPass::Summarize {
+                deferred_bodies, ..
+            } => {
+                *deferred_bodies =
+                    crate::taint::unindexed_pass1_bodies(&parsed.file_cfg, lowered_bodies);
                 Vec::new()
             }
-            BodyExports::Skip => Vec::new(),
+            #[cfg(not(feature = "dynamic"))]
+            FusedPass::Recursive(_) => Vec::new(),
+            _ => crate::taint::build_eligible_bodies(&parsed.file_cfg, lowered_bodies),
         };
         let summaries_vec: Vec<_> = lowered_summaries.into_iter().collect();
         (summaries_vec, eligible_bodies)
@@ -10049,16 +9848,18 @@ fn analyse_file_fused_impl(
     };
 
     if cfg.scanner.mode == AnalysisMode::Full || cfg.scanner.mode == AnalysisMode::Ast {
-        let ast_findings = parsed.source.run_ast_queries(cfg);
-        // Layer B only applies when taint had the opportunity to evaluate
-        if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
-            let suppression = TaintSuppressionCtx::build(&parsed, &out);
-            out.extend(ast_findings.into_iter().filter(|d| {
-                !suppression.should_suppress(&d.id, d.line)
-                    && !suppression.is_redundant_ast_pattern(&d.id, d.line)
-            }));
-        } else {
-            out.extend(ast_findings);
+        if report_findings {
+            let ast_findings = parsed.source.run_ast_queries(cfg);
+            // Layer B only applies when taint had the opportunity to evaluate
+            if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
+                let suppression = TaintSuppressionCtx::build(&parsed, &out);
+                out.extend(ast_findings.into_iter().filter(|d| {
+                    !suppression.should_suppress(&d.id, d.line)
+                        && !suppression.is_redundant_ast_pattern(&d.id, d.line)
+                }));
+            } else {
+                out.extend(ast_findings);
+            }
         }
         // Build the AuthorizationModel exactly once per file when Full
         // mode needs both diagnostics AND per-file summaries; pre-fix
@@ -10121,7 +9922,7 @@ fn analyse_file_fused_impl(
                     parsed.source.bytes,
                 );
             }
-            if parsed.source.reports_auth_findings(cfg) {
+            if report_findings && parsed.source.reports_auth_findings(cfg) {
                 let var_types = parsed.collect_file_var_types();
                 out.extend(auth_analysis::run_auth_analysis_with_model(
                     auth_model,
@@ -10136,7 +9937,9 @@ fn analyse_file_fused_impl(
             }
         }
     }
-    parsed.source.finalize_diags(&mut out, cfg);
+    if report_findings {
+        parsed.source.finalize_diags(&mut out, cfg);
+    }
 
     let cross_package_imports_for_this_file = if parsed.file_cfg.resolved_imports.is_empty() {
         None
@@ -10173,6 +9976,63 @@ fn analyse_file_fused_impl(
         cross_package_imports: cross_package_imports_for_this_file,
         caller_scope_facts,
     })
+}
+
+#[test]
+fn unindexed_pass1_keeps_cross_file_artifacts_without_reporting() {
+    let fixture_root = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures");
+    let cfg = Config::default();
+    let java = fixture_root.join("cross_file_java_sqli/UserController.java");
+    let router =
+        fixture_root.join("auth_analysis_fastapi_cross_file_include_router/routes/__init__.py");
+    let template = fixture_root.join("ejs_xss/search.ejs");
+    for path in [&java, &router, &template] {
+        let bytes = std::fs::read(path).expect("fixture source");
+        let full = analyse_file_fused(&bytes, path, &cfg, None, Some(&fixture_root))
+            .expect("full per-file analysis");
+        let first = analyse_file_fused_unindexed_pass1(
+            &bytes,
+            path,
+            &cfg,
+            &fixture_root,
+            Preparation::Fresh,
+        )
+        .expect("pass-1 summaries");
+        #[cfg(not(feature = "dynamic"))]
+        let (first, deferred_bodies) = first;
+
+        assert!(first.diags.is_empty());
+        let coarse = |summaries: &[FuncSummary]| {
+            let mut values: Vec<_> = summaries
+                .iter()
+                .map(|summary| serde_json::to_string(summary).unwrap())
+                .collect();
+            values.sort_unstable();
+            values
+        };
+        assert_eq!(coarse(&first.summaries), coarse(&full.summaries));
+        assert_eq!(
+            first.ssa_summaries.into_iter().collect::<HashMap<_, _>>(),
+            full.ssa_summaries.into_iter().collect::<HashMap<_, _>>()
+        );
+        if path == &java {
+            assert!(!first.summaries.is_empty());
+            #[cfg(feature = "dynamic")]
+            assert_eq!(first.ssa_bodies.len(), full.ssa_bodies.len());
+            #[cfg(not(feature = "dynamic"))]
+            assert!(!deferred_bodies.is_empty());
+        } else if path == &router {
+            let (_, facts) = first.router_facts.expect("FastAPI router facts");
+            let (_, full_facts) = full.router_facts.expect("full FastAPI router facts");
+            assert!(!facts.include_router_edges.is_empty());
+            assert_eq!(facts.include_router_edges, full_facts.include_router_edges);
+        } else {
+            assert!(
+                !full.diags.is_empty(),
+                "template fallback must still report"
+            );
+        }
+    }
 }
 
 //  Text-based pattern scanning (non-tree-sitter files)

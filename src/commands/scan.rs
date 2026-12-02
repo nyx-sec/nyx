@@ -2804,9 +2804,8 @@ pub(crate) fn scan_filesystem_with_observer(
 
     // ── Taint mode: two-pass with fused pass 1 ──────────────────────────
     //
-    // Pass 1 (fused): parse + CFG (once!) → extract summaries + run
-    //   AST queries + local taint + CFG structural analyses.
-    //   Summaries are collected for the cross-file merge.
+    // Pass 1: parse and build local CFGs, then extract summaries and facts
+    //   for the cross-file merge. The final diagnostics come from pass 2.
     //
     // Pass 2: re-run full analysis with global summaries injected. A
     //   bounded set of pass-1 syntax trees and local CFGs can be reused
@@ -2857,12 +2856,11 @@ pub(crate) fn scan_filesystem_with_observer(
                         path,
                         logs,
                         || {
-                            analyse_file_fused_with_preparation(
+                            crate::ast::analyse_file_fused_unindexed_pass1(
                                 &bytes,
                                 path,
                                 cfg,
-                                None,
-                                Some(root),
+                                root,
                                 preparation,
                             )
                         },
