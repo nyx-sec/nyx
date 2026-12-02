@@ -191,6 +191,13 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == crate::patterns::COOKIE_SECURE_RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                crate::cfg::java_cookie::explicit_secure_state(call, self.bytes) == Some(false)
+            })
+        {
+            return None;
+        }
         // Layer B: PHP `include $var` where $var is a formal parameter
         // of the immediately enclosing function/method/closure and is
         // not reassigned before the include.  This is the canonical

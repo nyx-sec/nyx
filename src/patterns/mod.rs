@@ -64,6 +64,8 @@ pub mod rust;
 pub mod rust_cast;
 pub mod typescript;
 
+pub(crate) use java::COOKIE_SECURE_RULE_ID;
+
 use crate::evidence::Confidence;
 use console::style;
 use once_cell::sync::Lazy;

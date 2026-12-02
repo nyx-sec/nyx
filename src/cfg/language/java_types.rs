@@ -67,23 +67,22 @@ pub(in crate::cfg) fn java_type_refers_to(
         return false;
     }
 
-    let declares_type = |node: Node| {
-        matches!(
-            node.kind(),
-            "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
-                | "annotation_type_declaration"
-        ) && node
-            .child_by_field_name("name")
-            .and_then(|name| name.utf8_text(code).ok())
-            == Some(simple)
-    };
+    let declares_type = |node| java_type_declaration_named(node, simple, code);
     let mut scope = site;
     while let Some(parent) = scope.parent() {
         if declares_type(parent) {
             return false;
+        }
+        if let Some(params) = parent.child_by_field_name("type_parameters") {
+            let mut cursor = params.walk();
+            if params.named_children(&mut cursor).any(|param| {
+                let mut cursor = param.walk();
+                param.named_children(&mut cursor).any(|name| {
+                    name.fkind() == "type_identifier" && name.utf8_text(code).ok() == Some(simple)
+                })
+            }) {
+                return false;
+            }
         }
         if matches!(
             parent.kind(),
@@ -127,6 +126,98 @@ pub(in crate::cfg) fn java_type_refers_to(
         }
     }
     wildcard
+}
+
+fn java_type_declaration_named(node: Node, name: &str, code: &[u8]) -> bool {
+    matches!(
+        node.fkind(),
+        "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+    ) && node
+        .child_by_field_name("name")
+        .and_then(|n| n.utf8_text(code).ok())
+        == Some(name)
+}
+
+/// Check whether an enclosing class or interface could inherit a same-file
+/// member type that shadows an imported simple name. The hierarchy uses bare
+/// names, so this check can only veto a match.
+pub(in crate::cfg) fn java_same_file_member_type_may_shadow(
+    mut site: Node,
+    simple: &str,
+    code: &[u8],
+) -> bool {
+    let mut enclosing = Vec::new();
+    while let Some(parent) = site.parent() {
+        let mut cursor = parent.walk();
+        if matches!(site.fkind(), "class_body" | "interface_body")
+            && parent.child_by_field_name("body") == Some(site)
+            && parent.named_children(&mut cursor).any(|child| {
+                matches!(
+                    child.fkind(),
+                    "superclass" | "super_interfaces" | "extends_interfaces"
+                )
+            })
+            && let Some(name) = parent
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(code).ok())
+        {
+            enclosing.push(name);
+        }
+        site = parent;
+    }
+    if enclosing.is_empty() {
+        return false;
+    }
+
+    let edges = hierarchy::collect_hierarchy_edges(site, "java", code);
+    let mut supers = HashSet::new();
+    while let Some(container) = enclosing.pop() {
+        for (child, parent) in &edges {
+            if child == container && supers.insert(parent.as_str()) {
+                enclosing.push(parent.as_str());
+            }
+        }
+    }
+    if supers.is_empty() {
+        return false;
+    }
+
+    let mut pending = vec![site];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        if matches!(node.fkind(), "class_body" | "interface_body")
+            && node
+                .parent()
+                .and_then(|p| p.child_by_field_name("name"))
+                .and_then(|n| n.utf8_text(code).ok())
+                .is_some_and(|name| supers.contains(name))
+            && node.named_children(&mut cursor).any(|child| {
+                java_type_declaration_named(child, simple, code) && !java_is_private(child)
+            })
+        {
+            return true;
+        }
+        pending.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+fn java_is_private(decl: Node) -> bool {
+    let mut cursor = decl.walk();
+    let Some(modifiers) = decl
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+    else {
+        return false;
+    };
+    modifiers.fkind() == "modifiers"
+        && modifiers
+            .children(&mut cursor)
+            .any(|modifier| modifier.fkind() == "private")
 }
 
 pub(crate) fn java_call_uses_lang_math(call: Node, code: &[u8]) -> bool {
@@ -845,6 +936,99 @@ pub(crate) fn java_receiver_declared_type(call: Node, code: &[u8]) -> Option<Str
     }
 }
 
+/// The type syntax of a receiver variable, so its name can be resolved at the
+/// declaration site. Flow-scoped pattern variables are left unresolved.
+pub(in crate::cfg) fn java_receiver_declared_type_node<'a>(
+    call: Node<'a>,
+    code: &[u8],
+) -> Option<Node<'a>> {
+    let object = unwrap_parens(call.child_by_field_name("object")?);
+    match object.fkind() {
+        "identifier" => {
+            let name = object.utf8_text(code).ok()?;
+            if java_pattern_may_shadow(call, name, code) {
+                return None;
+            }
+            resolve_java_var_type_node(call, name, code)
+        }
+        "field_access" if object.child_by_field_name("object")?.fkind() == "this" => {
+            let name = object.child_by_field_name("field")?.utf8_text(code).ok()?;
+            let mut scope = call.parent();
+            while let Some(parent) = scope {
+                if matches!(
+                    parent.fkind(),
+                    "class_body" | "interface_body" | "enum_body"
+                ) {
+                    return java_field_type_node(parent, name, code);
+                }
+                scope = parent.parent();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn java_pattern_may_shadow(mut site: Node, name: &str, code: &[u8]) -> bool {
+    while let Some(parent) = site.parent() {
+        let mut cursor = parent.walk();
+        let shadows = match parent.fkind() {
+            "if_statement" | "while_statement" | "for_statement" | "do_statement" => parent
+                .child_by_field_name("condition")
+                .is_some_and(|condition| java_has_named_pattern(condition, name, code)),
+            "block" | "constructor_body" | "switch_block_statement_group" => parent
+                .named_children(&mut cursor)
+                .take_while(|stmt| *stmt != site)
+                .any(|stmt| java_preceding_pattern_may_bind(stmt, name, code)),
+            "switch_rule" => parent.named_children(&mut cursor).any(|child| {
+                child.fkind() == "switch_label" && java_has_named_pattern(child, name, code)
+            }),
+            _ => false,
+        };
+        if shadows {
+            return true;
+        }
+        site = parent;
+    }
+    false
+}
+
+fn java_preceding_pattern_may_bind(statement: Node, name: &str, code: &[u8]) -> bool {
+    match statement.fkind() {
+        "if_statement" | "while_statement" | "for_statement" | "do_statement" => statement
+            .child_by_field_name("condition")
+            .is_some_and(|condition| java_has_named_pattern(condition, name, code)),
+        "labeled_statement" => {
+            let mut cursor = statement.walk();
+            statement
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .last()
+                .is_some_and(|child| java_preceding_pattern_may_bind(child, name, code))
+        }
+        "switch_label" => java_has_named_pattern(statement, name, code),
+        _ => false,
+    }
+}
+
+fn java_has_named_pattern(pattern: Node, name: &str, code: &[u8]) -> bool {
+    let mut cursor = pattern.walk();
+    let binding = match pattern.fkind() {
+        "instanceof_expression" => pattern.child_by_field_name("name"),
+        "type_pattern" | "record_pattern_component" => pattern
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra())
+            .last(),
+        "lambda_expression" | "class_body" => return false,
+        _ => None,
+    };
+    binding
+        .is_some_and(|node| node.fkind() == "identifier" && node.utf8_text(code).ok() == Some(name))
+        || pattern
+            .named_children(&mut cursor)
+            .any(|child| java_has_named_pattern(child, name, code))
+}
+
 /// Declared type of field `var` in the class enclosing `from` (the inner
 /// class first, then outer classes).
 pub(in crate::cfg) fn resolve_java_field_declared_type(
@@ -857,9 +1041,9 @@ pub(in crate::cfg) fn resolve_java_field_declared_type(
         if matches!(
             parent.fkind(),
             "class_body" | "interface_body" | "enum_body"
-        ) && let Some(t) = java_field_declared_type(parent, var, code)
+        ) && let Some(t) = java_field_type_node(parent, var, code)
         {
-            return Some(t);
+            return text_of(t, code);
         }
         cur = parent;
     }
@@ -899,11 +1083,15 @@ pub(in crate::cfg) fn resolve_java_var_declared_type(
     var: &str,
     code: &[u8],
 ) -> Option<String> {
+    text_of(resolve_java_var_type_node(from, var, code)?, code)
+}
+
+fn resolve_java_var_type_node<'a>(from: Node<'a>, var: &str, code: &[u8]) -> Option<Node<'a>> {
     let mut cur = from;
     while let Some(parent) = cur.parent() {
         match parent.fkind() {
             "method_declaration" | "constructor_declaration" | "lambda_expression" => {
-                if let Some(t) = java_param_declared_type(parent, var, code) {
+                if let Some(t) = java_param_type_node(parent, var, code) {
                     return Some(t);
                 }
                 // An untyped lambda formal (`jdbc -> jdbc.update(..)`) may
@@ -914,16 +1102,22 @@ pub(in crate::cfg) fn resolve_java_var_declared_type(
                     return None;
                 }
             }
-            // `for (T x : xs)` and `catch (T e)` bind their own variable.
-            "enhanced_for_statement" => {
-                if parent
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(code).ok())
-                    == Some(var)
+            "for_statement" => {
+                if let Some(init) = parent.child_by_field_name("init")
+                    && let Some(ty) = java_local_type_node(init, from, var, code)
                 {
-                    return parent
-                        .child_by_field_name("type")
-                        .and_then(|t| text_of(t, code));
+                    return Some(ty);
+                }
+            }
+            // The enhanced-for variable is scoped to the loop body.
+            "enhanced_for_statement" => {
+                if parent.child_by_field_name("body") == Some(cur)
+                    && parent
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(code).ok())
+                        == Some(var)
+                {
+                    return parent.child_by_field_name("type");
                 }
             }
             "catch_clause" => {
@@ -939,8 +1133,7 @@ pub(in crate::cfg) fn resolve_java_var_declared_type(
                     let mut c2 = fp.walk();
                     return fp
                         .named_children(&mut c2)
-                        .find(|c| c.fkind() == "catch_type")
-                        .and_then(|t| text_of(t, code));
+                        .find(|c| c.fkind() == "catch_type");
                 }
             }
             // `try (T x = ...) { ... }`
@@ -954,20 +1147,23 @@ pub(in crate::cfg) fn resolve_java_var_declared_type(
                                 .and_then(|n| n.utf8_text(code).ok())
                                 == Some(var)
                         {
-                            return res
-                                .child_by_field_name("type")
-                                .and_then(|t| text_of(t, code));
+                            return res.child_by_field_name("type");
                         }
                     }
                 }
             }
             "block" | "constructor_body" => {
-                if let Some(t) = java_block_local_declared_type(parent, var, code) {
+                let mut cursor = parent.walk();
+                if let Some(t) = parent
+                    .named_children(&mut cursor)
+                    .take_while(|declaration| declaration.start_byte() <= from.start_byte())
+                    .find_map(|declaration| java_local_type_node(declaration, from, var, code))
+                {
                     return Some(t);
                 }
             }
             "class_body" | "interface_body" | "enum_body" => {
-                if let Some(t) = java_field_declared_type(parent, var, code) {
+                if let Some(t) = java_field_type_node(parent, var, code) {
                     return Some(t);
                 }
             }
@@ -980,7 +1176,7 @@ pub(in crate::cfg) fn resolve_java_var_declared_type(
 
 /// Declared type of formal parameter `var` on a Java method / constructor /
 /// lambda node, if present.
-fn java_param_declared_type(method: Node, var: &str, code: &[u8]) -> Option<String> {
+fn java_param_type_node<'a>(method: Node<'a>, var: &str, code: &[u8]) -> Option<Node<'a>> {
     let params = method.child_by_field_name("parameters")?;
     let mut cursor = params.walk();
     for fp in params.named_children(&mut cursor) {
@@ -992,9 +1188,7 @@ fn java_param_declared_type(method: Node, var: &str, code: &[u8]) -> Option<Stri
             .and_then(|n| n.utf8_text(code).ok())
             == Some(var)
         {
-            return fp
-                .child_by_field_name("type")
-                .and_then(|t| text_of(t, code));
+            return fp.child_by_field_name("type");
         }
     }
     None
@@ -1015,30 +1209,31 @@ fn java_lambda_binds_untyped(lambda: Node, var: &str, code: &[u8]) -> bool {
         .any(|p| p.fkind() == "identifier" && p.utf8_text(code).ok() == Some(var))
 }
 
-/// Declared type of `var` among the direct `local_variable_declaration`
-/// children of a Java block, if declared there.
-fn java_block_local_declared_type(block: Node, var: &str, code: &[u8]) -> Option<String> {
-    let mut cursor = block.walk();
-    for child in block.named_children(&mut cursor) {
-        if child.fkind() == "local_variable_declaration" && java_decl_defines_var(child, var, code)
-        {
-            return child
-                .child_by_field_name("type")
-                .and_then(|t| text_of(t, code));
-        }
+/// A local is in scope starting at its declarator, including its own initializer.
+fn java_local_type_node<'a>(
+    decl: Node<'a>,
+    from: Node,
+    var: &str,
+    code: &[u8],
+) -> Option<Node<'a>> {
+    if decl.fkind() != "local_variable_declaration" {
+        return None;
     }
-    None
+    let mut cursor = decl.walk();
+    decl.named_children(&mut cursor)
+        .filter(|child| child.fkind() == "variable_declarator")
+        .filter_map(|child| child.child_by_field_name("name"))
+        .any(|name| name.start_byte() < from.start_byte() && name.utf8_text(code).ok() == Some(var))
+        .then(|| decl.child_by_field_name("type"))?
 }
 
 /// Declared type of field `var` among the `field_declaration` members of a
 /// Java class / interface / enum body, if declared there.
-fn java_field_declared_type(body: Node, var: &str, code: &[u8]) -> Option<String> {
+fn java_field_type_node<'a>(body: Node<'a>, var: &str, code: &[u8]) -> Option<Node<'a>> {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
         if child.fkind() == "field_declaration" && java_decl_defines_var(child, var, code) {
-            return child
-                .child_by_field_name("type")
-                .and_then(|t| text_of(t, code));
+            return child.child_by_field_name("type");
         }
     }
     None
