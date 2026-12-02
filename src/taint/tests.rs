@@ -11423,6 +11423,114 @@ class HttpServletResponse {
 }
 
 #[test]
+fn java_map_literal_keys_isolate_values_after_casted_reads() {
+    let src = r#"
+class Example {
+  void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+    String input = request.getParameter("value");
+    java.util.HashMap<String,Object> map = new java.util.HashMap<String,Object>();
+    map.put("clean-key", "constant");
+    map.put("input-key", input);
+    String value = (String) map.get("input-key");
+    statement.executeQuery("SELECT " + value);
+    value = (String) map.get("clean-key");
+    statement.executeQuery("SELECT " + value);
+  }
+}
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "java"), vec![9]);
+}
+
+#[test]
+fn java_map_unknown_keys_keep_taint_across_aliases() {
+    let src = r#"
+class Example {
+  void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement, String key) throws Exception {
+    String input = request.getParameter("value");
+    java.util.Map<String,Object> knownWrite = new java.util.HashMap<>();
+    java.util.Map<String,Object> knownAlias = knownWrite;
+    knownAlias.put("input-key", input);
+    String unknownResult = (String) knownWrite.get(key);
+    statement.executeQuery("SELECT " + unknownResult);
+
+    java.util.Map<String,Object> unknownWrite = new java.util.HashMap<>();
+    java.util.Map<String,Object> unknownAlias = unknownWrite;
+    String prefix = "input";
+    unknownAlias.put(prefix + "-key", input);
+    String knownResult = (String) unknownWrite.get("input-key");
+    statement.executeQuery("SELECT " + knownResult);
+  }
+}
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "java"), vec![9, 16]);
+}
+
+#[test]
+fn java_map_copy_constructor_keeps_taint() {
+    let src = br#"
+class Example {
+  void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+    String input = request.getParameter("value");
+    java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+    map.put("input-key", input);
+    java.util.HashMap<String,Object> copy = new java.util.HashMap<>(map);
+    String value = (String) copy.get("input-key");
+    statement.executeQuery("SELECT " + value);
+  }
+}
+"#;
+    let findings = analyse_src(src, Lang::Java);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.effective_sink_caps.contains(Cap::SQL_QUERY)),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn java_map_literal_keys_isolate_values_in_helper_returns() {
+    let src = r#"
+class Example {
+  void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+    String input = request.getParameter("value");
+    String clean = readClean(input);
+    statement.executeQuery("SELECT " + clean);
+    String tainted = readTainted(input);
+    statement.executeQuery("SELECT " + tainted);
+    String escaped = readEscaped(input);
+    statement.executeQuery("SELECT " + escaped);
+  }
+
+  private static String readClean(String input) {
+    java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+    map.put("clean-key", "constant");
+    map.put("input-key", input);
+    String value = (String) map.get("input-key");
+    value = (String) map.get("clean-key");
+    return value;
+  }
+
+  private static String readTainted(String input) {
+    java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+    map.put("input-key", input);
+    String value = (String) map.get("input-key");
+    return value;
+  }
+
+  private static String readEscaped(String input) {
+    java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+    map.put("input-key", input);
+    java.util.HashMap<String,Object> copy = new java.util.HashMap<>(map);
+    String value = (String) copy.get("input-key");
+    return value;
+  }
+}
+"#;
+    assert_eq!(lang_taint_sink_lines(src, "java"), vec![8, 10]);
+}
+
+#[test]
 fn container_write_around_inline_source_keeps_container_taint_java() {
     // `parts.add(req.getParameter("x"))` is modelled as one op whose callee
     // is the inline source and whose outer call is the container write; the

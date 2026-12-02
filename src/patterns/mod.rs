@@ -50,7 +50,6 @@
 
 pub mod c;
 pub mod cpp;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod crypto_purpose;
 
 pub mod ejs;

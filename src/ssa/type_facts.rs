@@ -317,6 +317,8 @@ pub enum TypeKind {
     /// rules in `labels/java.rs` take the statement at arg 0 and treat the
     /// rest as bind values, row mappers or result classes.
     JdbcTemplate,
+    /// `java.io.File` carries a path used by receiver-only operations such as `exists()`.
+    JavaIoFile,
 }
 
 /// structural carrier for a recognised DTO type.  Maps
@@ -355,6 +357,7 @@ impl TypeKind {
             Self::HttpResponse => Some("HttpResponse"),
             Self::DatabaseConnection => Some("DatabaseConnection"),
             Self::FileHandle => Some("FileHandle"),
+            Self::JavaIoFile => Some("java.io.File"),
             Self::Url => Some("URL"),
             Self::RequestBuilder => Some("RequestBuilder"),
             Self::JpaCriteriaQuery => Some("JpaCriteriaQuery"),
@@ -725,7 +728,7 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             | "BufferedReader" | "BufferedWriter" => Some(TypeKind::FileHandle),
             // Phase 13 — `java.nio.file.Paths.get(...)` returns a `Path`,
             // and `java.io.File(...)` is the legacy stdlib path handle.
-            // Tagging the receiver as `FileHandle` lets the type-qualified
+            // Tagging the Path receiver as `FileHandle` lets the type-qualified
             // resolver rewrite chained ops like `.normalize()` /
             // `.toAbsolutePath()` on the returned value via the new
             // `FileHandle.*` matchers.  `get` matched on its own would
@@ -734,6 +737,7 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
             "get" if callee == "Paths.get" || callee.ends_with(".Paths.get") => {
                 Some(TypeKind::FileHandle)
             }
+            "File" if callee == "java.io.File" => Some(TypeKind::JavaIoFile),
             "File" => Some(TypeKind::FileHandle),
             "getWriter" | "getOutputStream" => Some(TypeKind::HttpResponse),
             // JPA / Hibernate Criteria API factory methods.  These are
