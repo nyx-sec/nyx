@@ -2287,6 +2287,41 @@ pub(super) fn build_switch<'a>(
         dispatch_preds = vec![n];
     }
 
+    if lang == "java"
+        && let Some(selected) = super::java_switch::select_case(ast, &cases, code)
+    {
+        let mut frontier = dispatch_preds;
+        if let Some(selected) = selected {
+            // Enter the matching label, but always keep the following colon
+            // groups reachable by normal fallthrough until an abrupt exit.
+            for &(case, _) in &cases[selected..] {
+                if frontier.is_empty() {
+                    break;
+                }
+                frontier = build_sub(
+                    case_body(case, lang),
+                    &frontier,
+                    g,
+                    lang,
+                    code,
+                    summaries,
+                    file_path,
+                    enclosing_func,
+                    call_ordinal,
+                    analysis_rules,
+                    &mut switch_breaks,
+                    continue_targets,
+                    throw_targets,
+                    bodies,
+                    next_body_id,
+                    current_body_id,
+                );
+            }
+        }
+        switch_breaks.extend(frontier);
+        return switch_breaks;
+    }
+
     // Grammar didn't expose recognisable case nodes, fall back to a single
     // header + Block-style walk so nodes still get linked.
     if cases.is_empty() {

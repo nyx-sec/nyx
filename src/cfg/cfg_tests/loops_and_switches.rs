@@ -1123,6 +1123,136 @@ fn java_colon_switch_default_detected() {
     assert_eq!(if_nodes(&cfg).len(), 1);
 }
 
+#[test]
+fn java_fixed_char_switch_enters_selected_group_and_falls_through() {
+    let source = r#"class S {
+        void run() {
+            String text = "😀B";
+            char chosen = text.charAt(2);
+            switch (chosen) {
+                case 'A': skipped(); break;
+                case 'B': selected();
+                case 'C': fallen(); break;
+                default: skipped();
+            }
+            after();
+        }
+    }"#;
+    let (cfg, _) = java_cfg(source.as_bytes());
+    let selected = call_named(&cfg, "selected");
+    let reachable = forward_reach(&cfg, selected, &[]);
+    assert!(reachable.contains(&call_named(&cfg, "fallen")));
+    assert!(reachable.contains(&call_named(&cfg, "after")));
+    assert!(
+        !cfg.node_indices()
+            .any(|n| cfg[n].call.callee.as_deref() == Some("skipped"))
+    );
+}
+
+#[test]
+fn java_fixed_char_switch_evaluates_selector_before_default() {
+    let source = r#"class S {
+        void run() {
+            switch ("😀B".charAt(1)) {
+                case 'A': skipped(); break;
+                default: selected();
+                case 'B': fallen(); break;
+            }
+            after();
+        }
+    }"#;
+    let (cfg, _) = java_cfg(source.as_bytes());
+    let selector = cfg
+        .node_indices()
+        .find(|&n| {
+            cfg[n]
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|name| name.ends_with("charAt"))
+        })
+        .expect("selector call remains in the graph");
+    let reachable = forward_reach(&cfg, selector, &[]);
+    assert!(reachable.contains(&call_named(&cfg, "selected")));
+    assert!(reachable.contains(&call_named(&cfg, "fallen")));
+    assert!(reachable.contains(&call_named(&cfg, "after")));
+    assert!(
+        !cfg.node_indices()
+            .any(|n| cfg[n].call.callee.as_deref() == Some("skipped"))
+    );
+}
+
+#[test]
+fn java_fixed_char_switch_leaves_bare_cr_source_unpruned() {
+    let src = b"class S { void run() { String text = \"AB\"; char chosen = text.charAt(0);\n\
+        // line comment\rchosen = 'B';\n\
+        switch (chosen) { case 'A': first(); break; case 'B': second(); break; } } }";
+    let (cfg, _) = java_cfg(src);
+    assert_eq!(if_nodes(&cfg).len(), 2);
+    call_named(&cfg, "first");
+    call_named(&cfg, "second");
+}
+
+#[test]
+fn java_fixed_char_switch_lexical_fallback_is_scoped_to_each_file() {
+    for (comment, expected_dispatches) in [
+        ("// ordinary comment\r\n", 0),
+        ("// Unicode escape: \\u0041\n", 4),
+        ("// ordinary comment\n", 0),
+    ] {
+        let source = format!(
+            "class S {{ void run() {{ {comment}
+                switch (\"A\".charAt(0)) {{ case 'A': first(); break; case 'B': second(); break; }}
+                switch (\"B\".charAt(0)) {{ case 'A': third(); break; case 'B': fourth(); break; }}
+            }} }}"
+        );
+        let (cfg, _) = java_cfg(source.as_bytes());
+        assert_eq!(if_nodes(&cfg).len(), expected_dispatches);
+        call_named(&cfg, "first");
+        call_named(&cfg, "fourth");
+    }
+}
+
+#[test]
+fn java_fixed_char_switch_preserves_paths_with_finally() {
+    for (source, expected) in [
+        (
+            r#"class S { void run(boolean more) {
+                while (more) {
+                    switch ("A".charAt(0)) {
+                        case 'A': try { continue; } finally { break; }
+                    }
+                    afterSwitch();
+                }
+            } }"#,
+            "afterSwitch",
+        ),
+        (
+            r#"class S { void run(boolean more) {
+                while (more) {
+                    try {
+                        switch ("A".charAt(0)) { case 'A': continue; }
+                    } finally { cleanup(); }
+                }
+            } }"#,
+            "cleanup",
+        ),
+    ] {
+        let (cfg, _) = java_cfg(source.as_bytes());
+        let selector = cfg
+            .node_indices()
+            .find(|&n| {
+                cfg[n]
+                    .call
+                    .callee
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("charAt"))
+            })
+            .expect("selector call");
+        assert!(forward_reach(&cfg, selector, &[]).contains(&call_named(&cfg, expected)));
+    }
+}
+
 /// `case String s ->` binds `s` and synthesizes no `==` condition.
 #[test]
 fn java_type_pattern_case_binds_without_condition() {
