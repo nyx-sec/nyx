@@ -174,6 +174,17 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == crate::patterns::python_cookie::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::python_cookie::has_insecure_cookie(
+                    call,
+                    self.python_bindings(),
+                    self.bytes,
+                )
+            })
+        {
+            return None;
+        }
         // Layer B: PHP `include $var` where $var is a formal parameter
         // of the immediately enclosing function/method/closure and is
         // not reassigned before the include.  This is the canonical
@@ -352,13 +363,30 @@ impl ParsedSource<'_> {
             {
                 return None;
             }
+            let source = match meta.id {
+                "py.crypto.weak_digest"
+                    if !crate::patterns::python::matches_weak_digest_factory(
+                        value,
+                        self.bytes,
+                        self.python_bindings(),
+                    ) =>
+                {
+                    return None;
+                }
+                "py.crypto.insecure_random" => crate::patterns::python::weak_random_source(
+                    value,
+                    self.bytes,
+                    self.python_bindings(),
+                )?,
+                _ => cp::ValueSource::Expression(value),
+            };
             let index = self
                 .crypto_names
                 .get_or_init(|| cp::NameIndex::build(self.tree.root_node(), self.bytes));
             if !cp::has_security_purpose(
                 kind,
                 cp::Lang::from_slug(self.lang_slug),
-                value,
+                source,
                 self.bytes,
                 index,
             ) {
@@ -383,6 +411,21 @@ impl ParsedSource<'_> {
         if meta.id == "py.xss.jinja_from_string"
             && self.lang_slug == "python"
             && is_python_sandboxed_jinja_from_string(cap_node, self.bytes)
+        {
+            return None;
+        }
+        // A formatted Flask response whose interpolations are escaped does
+        // not need the syntactic make_response fallback.
+        if meta.id == "py.xss.make_response_format"
+            && vuln_node
+                .or_else(|| find_enclosing_call(cap_node))
+                .is_some_and(|call| {
+                    crate::cfg::python_flask_html::make_response_body_is_safe(
+                        call,
+                        self.bytes,
+                        self.python_bindings(),
+                    )
+                })
         {
             return None;
         }

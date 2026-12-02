@@ -153,6 +153,7 @@ pub(super) struct ParsedSource<'a> {
     /// Identifier positions and JS exports, built on the first weak-hash or
     /// insecure-random match (Layer P).
     pub(super) crypto_names: std::cell::OnceCell<crate::patterns::crypto_purpose::NameIndex>,
+    python_bindings: std::cell::OnceCell<crate::cfg::python_bindings::PythonBindings>,
     /// Java pattern layer J: per-file memo of the local-variable walks behind
     /// the reflective-call recognizer, so many calls on one local walk its
     /// method once per check.
@@ -258,12 +259,19 @@ impl<'a> ParsedSource<'a> {
             rel_path,
             file_path_str: path.to_string_lossy(),
             crypto_names: std::cell::OnceCell::new(),
+            python_bindings: std::cell::OnceCell::new(),
             #[cfg(not(feature = "dynamic"))]
             java_method_locals: Default::default(),
             #[cfg(not(feature = "dynamic"))]
             java_reader_types: Default::default(),
             _valid_source: crate::cfg::ValidSourceGuard::new(bytes),
         }
+    }
+
+    pub(super) fn python_bindings(&self) -> &crate::cfg::python_bindings::PythonBindings {
+        self.python_bindings.get_or_init(|| {
+            crate::cfg::python_bindings::PythonBindings::build(self.tree.root_node(), self.bytes)
+        })
     }
 
     /// Whether auth-analysis findings are reported for this file.  Go

@@ -1,9 +1,8 @@
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::language::ruby::mark_implicit_return;
+use crate::cfg::language::spring::try_lower_spring_html_return;
 #[cfg(not(feature = "dynamic"))]
-use crate::cfg::language::spring::{
-    try_lower_spring_html_return, try_lower_spring_redirect_return,
-};
+use crate::cfg::language::spring::try_lower_spring_redirect_return;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::lower::calls::apply_arg_source_bindings;
 #[cfg(not(feature = "dynamic"))]
@@ -11,6 +10,32 @@ use crate::cfg::lower::calls::awaited_call;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::lower::emit::{build_alternative_chain, lower_loop_update};
 use crate::cfg::*;
+
+/// Lower a framework handler's implicit HTML response as a taint sink.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cfg) fn try_lower_html_return(
+    ast: Node,
+    preds: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+) -> Vec<NodeIndex> {
+    if lang == "python" {
+        return python_flask_html::lower_return(
+            ast,
+            preds,
+            g,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+    }
+    try_lower_spring_html_return(ast, preds, g, lang, code, enclosing_func, call_ordinal)
+}
 
 #[cfg(not(feature = "dynamic"))]
 /// An `if` / `else`: two branches that merge afterwards. One arm of [`build_sub`], kept out of its stack frame (see the
@@ -734,7 +759,7 @@ pub(in crate::cfg) fn build_return_arm<'a>(
             call_ordinal,
             analysis_rules,
         );
-        let post_jsx = try_lower_spring_html_return(
+        let post_jsx = try_lower_html_return(
             ast,
             &post_jsx,
             g,
@@ -742,6 +767,7 @@ pub(in crate::cfg) fn build_return_arm<'a>(
             code,
             enclosing_func,
             call_ordinal,
+            analysis_rules,
         );
         let ret = push_node(
             g,
@@ -825,7 +851,7 @@ pub(in crate::cfg) fn build_return_arm<'a>(
             call_ordinal,
             analysis_rules,
         );
-        effective_preds = try_lower_spring_html_return(
+        effective_preds = try_lower_html_return(
             ast,
             &effective_preds,
             g,
@@ -833,6 +859,7 @@ pub(in crate::cfg) fn build_return_arm<'a>(
             code,
             enclosing_func,
             call_ordinal,
+            analysis_rules,
         );
         let ret = push_node(
             g,

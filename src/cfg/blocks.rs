@@ -301,7 +301,7 @@ fn collect_rust_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>
 /// Capture names of a Python `case` pattern.  A bare name captures; a dotted
 /// name (`Color.RED`), a class name, a keyword name and a mapping key are
 /// matched against, never bound.
-fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+pub(super) fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
         "dotted_name" => {
             if n.named_child_count() == 1
