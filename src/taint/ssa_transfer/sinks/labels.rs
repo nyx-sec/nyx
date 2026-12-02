@@ -488,7 +488,12 @@ pub(in crate::taint::ssa_transfer) fn literal_arg_call_has_tainted_subject_recei
     if transfer.type_facts.is_none() && state.path_env.is_none() {
         return false;
     }
-    let is_subject = |k: &TypeKind| matches!(k, TypeKind::FileHandle | TypeKind::HttpClient);
+    let is_subject = |k: &TypeKind| {
+        matches!(
+            k,
+            TypeKind::FileHandle | TypeKind::PathlibPath | TypeKind::HttpClient
+        )
+    };
     let typed = receiver_candidates_for_type_lookup(*rv, Some(ssa), transfer.lang)
         .iter()
         .find_map(|cand| {

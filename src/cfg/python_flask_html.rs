@@ -1,34 +1,14 @@
 //! Flask treats strings returned from a view as HTML response bodies.
 
 use super::fast_kind::FastKind;
-use super::python_bindings::PythonBindings;
+use super::python_bindings::{BINDINGS, PythonBindings};
 use super::{
     AstMeta, CallMeta, Cfg, EdgeKind, NodeInfo, StmtKind, TaintMeta, connect_all,
     first_member_label, first_member_text, member_expr_text, member_expr_text_full, unwrap_parens,
 };
 use crate::labels::{Cap, DataLabel, LangAnalysisRules, RuntimeLabelRule, classify_all};
 use petgraph::graph::NodeIndex;
-use std::cell::RefCell;
 use tree_sitter::Node;
-
-thread_local! {
-    static BINDINGS: RefCell<Option<PythonBindings>> = const { RefCell::new(None) };
-}
-
-pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -> R {
-    // Most Python files have neither a view nor an explicit Flask response.
-    let bindings = (code.windows(5).any(|word| word == b"flask")
-        || code.windows(13).any(|word| word == b"make_response"))
-    .then(|| PythonBindings::build(root, code));
-    struct Restore(Option<PythonBindings>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BINDINGS.with(|active| active.replace(self.0.take()));
-        }
-    }
-    let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
-    f()
-}
 
 fn named(node: Node) -> impl Iterator<Item = Node> {
     let mut cursor = node.walk();

@@ -159,7 +159,9 @@ pub(in crate::cfg) fn chain_level_is_gated(
     call: Node,
     code: &[u8],
 ) -> bool {
-    !crate::labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| false).is_empty()
+    (lang == "python" && crate::cfg::python_shapes::elementpath_selector_gate(call, code).is_some())
+        || !crate::labels::classify_gated_sink(lang, callee, |_| None, |_| None, |_| false)
+            .is_empty()
         || !classify_gates_at_call(lang, callee, call, code).is_empty()
 }
 

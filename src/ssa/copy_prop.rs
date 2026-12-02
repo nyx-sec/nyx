@@ -23,6 +23,15 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                 if uses.len() == 1 {
                     let src = uses[0];
                     let info = &cfg[inst.cfg_node];
+                    // Flattened Python expressions can mention just one
+                    // binding without returning that binding's value.
+                    if info
+                        .python_value
+                        .as_ref()
+                        .is_some_and(|shape| *shape != crate::cfg::PythonValue::Name)
+                    {
+                        continue;
+                    }
                     // A constant-index element read (`parts[0]`) is a value of
                     // its own: branch checks and the synthetic element-read
                     // calls name it, so it must stay distinct from `parts`.

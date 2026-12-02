@@ -201,7 +201,7 @@ fn type_kind_index(kind: &TypeKind) -> u32 {
         TypeKind::DatabaseConnection => 8,
         // Java File needs a more specific static label prefix, while path
         // constraints continue to treat it as the broad file-handle type.
-        TypeKind::FileHandle | TypeKind::JavaIoFile => 9,
+        TypeKind::FileHandle | TypeKind::JavaIoFile | TypeKind::PathlibPath => 9,
         TypeKind::Url => 10,
         TypeKind::HttpClient => 11,
         TypeKind::LocalCollection => 12,

@@ -2,7 +2,7 @@ use crate::taint::ssa_transfer::calls::confinement::{
     apply_call_post_confinement, apply_call_return_confinement, apply_path_validator_confinement,
     open_redirect_confined_arg_names, sink_arg_wrapped_by_open_redirect_confiner,
 };
-use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
+use crate::taint::ssa_transfer::calls::resolve::{python_call_returns_ldap_client, resolve_callee};
 use crate::taint::ssa_transfer::sinks::labels::{
     TqSinkFilter, is_type_safe_for_sink, literal_arg_call_has_tainted_subject_receiver,
     resolve_sink_info, resolve_type_qualified_labels_with_args,
@@ -274,6 +274,31 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         // closure-captured receivers (parent body → child body via
         // [`crate::taint::inject_external_type_facts`]) to participate.
         strip_receiver_incompatible_sink_caps(&mut sink_caps, inst, info, transfer, &state);
+
+        // A Python call used directly as the receiver has no separate SSA
+        // value. Use the same exact factory proof as for a named receiver.
+        let ldap_search = match (&inst.op, info.python_value.as_ref()) {
+            (SsaOp::Call { .. }, Some(crate::cfg::PythonValue::LdapSearch(search)))
+                if search.factory == crate::cfg::PythonValue::LdapConstructor
+                    || python_call_returns_ldap_client(
+                        transfer,
+                        Some(&search.factory),
+                        search.arity,
+                    ) =>
+            {
+                Some(search)
+            }
+            _ => None,
+        };
+        if ldap_search.is_some() {
+            for label in
+                crate::labels::classify_all("python", "LdapClient.search", transfer.extra_labels)
+            {
+                if let DataLabel::Sink(caps) = label {
+                    sink_caps |= caps & Cap::LDAP_INJECTION;
+                }
+            }
+        }
 
         // Type-qualified sink resolution: when normal sink resolution found nothing,
         // try using the receiver's inferred type to construct a qualified callee name.
@@ -849,7 +874,11 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         // its call nesting, defer to a per-value pass after the tainted values
         // are collected: each value then keeps the caps that survive the calls
         // actually wrapping it, sanitizers and callee summaries alike.
-        let nested_operands = operands::NestedOperands::for_sink(info, transfer);
+        let nested_operands = if ldap_search.is_some() && sink_caps == Cap::LDAP_INJECTION {
+            operands::NestedOperands::for_call_chain(info, transfer)
+        } else {
+            operands::NestedOperands::for_sink(info, transfer)
+        };
 
         #[cfg(not(feature = "dynamic"))]
         // That strip is node-wide: one sanitizing wrapper anywhere in the
@@ -859,8 +888,12 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         // its call nesting, defer to a per-value pass after the tainted values
         // are collected: each value then keeps the caps that survive the calls
         // actually wrapping it, sanitizers and callee summaries alike.
-        let nested_operands = operands::NestedOperands::for_sink(info, transfer)
-            .map(|ops| ops.with_values(inst, ssa, cfg));
+        let nested_operands = if ldap_search.is_some() && sink_caps == Cap::LDAP_INJECTION {
+            operands::NestedOperands::for_call_chain(info, transfer)
+        } else {
+            operands::NestedOperands::for_sink(info, transfer)
+        }
+        .map(|ops| ops.with_values(inst, ssa, cfg));
 
         if nested_operands.is_none() {
             sink_caps &= !arg_callee_strip;
@@ -1038,7 +1071,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             } else {
                 smallvec::SmallVec::new()
             };
-        let filter_iter: smallvec::SmallVec<[FilterEntry<'_>; 2]> = if multi_gate {
+        let mut filter_iter: smallvec::SmallVec<[FilterEntry<'_>; 2]> = if multi_gate {
             info.call
                 .gate_filters
                 .iter()
@@ -1069,6 +1102,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             let payload = tq_filters.first().and_then(|&(_, p)| p);
             smallvec::smallvec![(sink_caps, payload, None)]
         };
+        let ldap_filter = ldap_search.map(|search| [search.filter_arg]);
+        if let Some(positions) = ldap_filter.as_ref()
+            && sink_caps.contains(Cap::LDAP_INJECTION)
+        {
+            for (caps, _, _) in &mut filter_iter {
+                *caps &= !Cap::LDAP_INJECTION;
+            }
+            filter_iter.push((Cap::LDAP_INJECTION, Some(positions), None));
+        }
 
         for (filter_caps, positions_override, destination_override) in filter_iter {
             let mut filter_caps = filter_caps;

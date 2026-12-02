@@ -60,12 +60,34 @@ pub enum RhsShape {
     CastView,
 }
 
+/// Shape of the whole value assigned or returned by a Python expression.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonValue {
+    Name,
+    LocalCall(Box<str>),
+    ImportedCall(Box<str>),
+    LdapConstructor,
+    LdapSearch(Box<PythonLdapSearch>),
+    Other,
+}
+
+/// A search whose immediate receiver is a call with an exact lexical target.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonLdapSearch {
+    pub factory: PythonValue,
+    pub arity: Option<usize>,
+    pub filter_arg: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     pub kind: StmtKind,
     pub call: CallMeta,
     pub taint: TaintMeta,
     pub ast: AstMeta,
+    /// Retains the expression shape after SSA lowering flattens operands.
+    #[serde(default)]
+    pub python_value: Option<PythonValue>,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).

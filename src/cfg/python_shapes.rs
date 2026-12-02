@@ -14,10 +14,266 @@
 //! dominates itself, the structural `cfg-unguarded-sink` one too, while the
 //! unsafe spellings keep their label.
 
-use super::{extract_const_keyword_arg, text_of};
+use super::python_bindings::{BINDINGS, PythonBindings, unparen};
+use super::{
+    PythonLdapSearch, PythonValue, extract_const_keyword_arg, extract_const_string_arg,
+    has_keyword_arg, text_of,
+};
 use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
+
+pub(in crate::cfg) fn elementpath_selector_gate(
+    call: Node,
+    code: &[u8],
+) -> Option<crate::labels::GateMatch> {
+    let function = call.child_by_field_name("function")?;
+    BINDINGS.with(|active| {
+        let active = active.borrow();
+        let bindings = active.as_ref()?;
+        if !bindings.imports_module("elementpath") {
+            return None;
+        }
+        let callee = bindings.qualify_imported_alias(function, code)?;
+        let gate = crate::labels::imported_elementpath_selector(&callee)?;
+        (!elementpath_quoted_attribute_value(call, code)).then_some(gate)
+    })
+}
+
+/// In a simple XPath attribute comparison, replacing the surrounding
+/// quote keeps a string substitution within its predicate value. Require
+/// the delimiter on both sides and no other dynamic parts.
+fn elementpath_quoted_attribute_value(call: Node, code: &[u8]) -> bool {
+    fn quote_replacement(call: Node, quote: char, code: &[u8]) -> bool {
+        if call.fkind() != "call"
+            || !call
+                .child_by_field_name("function")
+                .is_some_and(|func| func.fkind() == "attribute")
+            || call_leaf(call, code) != Some("replace")
+            || !positional_args(call).is_some_and(|args| args.len() == 2)
+            || !call
+                .child_by_field_name("arguments")
+                .is_some_and(|args| args.named_child_count() == 2)
+        {
+            return false;
+        }
+        let (escaped, entity) = match quote {
+            '\'' => ("\\'", "&apos;"),
+            '"' => ("\\\"", "&quot;"),
+            _ => return false,
+        };
+        extract_const_string_arg(call, 0, code).is_some_and(|pattern| {
+            pattern == escaped || pattern.starts_with(quote) && pattern.len() == 1
+        }) && extract_const_string_arg(call, 1, code)
+            .is_some_and(|replacement| replacement == entity || replacement.is_empty())
+    }
+
+    let Some(args) = positional_args(call) else {
+        return false;
+    };
+    if args.len() > 3 || has_keyword_arg(call, "parser", code) {
+        return false;
+    }
+    let Some(expression) = args
+        .get(1)
+        .copied()
+        .or_else(|| keyword_arg_value(call, "path", code))
+    else {
+        return false;
+    };
+    if expression.fkind() != "string" {
+        return false;
+    }
+    let mut cursor = expression.walk();
+    let pieces: smallvec::SmallVec<[Node; 5]> = expression.named_children(&mut cursor).collect();
+    let [start, left, field, right, _] = pieces.as_slice() else {
+        return false;
+    };
+    if !matches!(start.utf8_text(code), Ok("f\"" | "f'" | "F\"" | "F'"))
+        || left.fkind() != "string_content"
+        || right.fkind() != "string_content"
+        || field.fkind() != "interpolation"
+        || field.child_count() != 3
+    {
+        return false;
+    }
+    let (Ok(left), Ok(right), Some(value)) = (
+        left.utf8_text(code),
+        right.utf8_text(code),
+        field.child_by_field_name("expression"),
+    ) else {
+        return false;
+    };
+    let Some(quote @ ('\'' | '"')) = left.chars().last() else {
+        return false;
+    };
+    let left = &left[..left.len() - 1];
+    let left = left.strip_suffix('\\').unwrap_or(left);
+    let Some(right) = right
+        .strip_prefix('\\')
+        .unwrap_or(right)
+        .strip_prefix(quote)
+    else {
+        return false;
+    };
+    let Some((path, attribute)) = left
+        .strip_suffix('=')
+        .and_then(|prefix| prefix.rsplit_once("[@"))
+    else {
+        return false;
+    };
+    // Restrict this to a plain path and attribute name. XPath comments,
+    // additional operators and string expressions can change the context.
+    let is_name_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.');
+    !path.is_empty()
+        && !attribute.is_empty()
+        && path
+            .bytes()
+            .all(|b| is_name_char(b) || matches!(b, b'/' | b'*'))
+        && attribute.bytes().all(is_name_char)
+        && right == "]"
+        && quote_replacement(value, quote, code)
+}
+
+pub(in crate::cfg) fn xpath_expression_keyword(call: Node, code: &[u8]) -> Option<&'static str> {
+    let function = call.child_by_field_name("function")?;
+    let leaf = function
+        .child_by_field_name("attribute")
+        .unwrap_or(function);
+    if leaf.utf8_text(code).ok() == Some("xpath") {
+        return Some("_path");
+    }
+    elementpath_selector_gate(call, code)?
+        .object_destination_fields
+        .first()
+        .copied()
+}
+
+// Match the call whose operands will be retained when the node is lowered.
+pub(in crate::cfg) fn xpath_source_call<'t>(
+    ast: Node<'t>,
+    outer: Node<'t>,
+    code: &'t [u8],
+    extra: Option<&[RuntimeLabelRule]>,
+) -> Option<Node<'t>> {
+    if xpath_expression_keyword(outer, code).is_some() {
+        return Some(outer);
+    }
+    if !ast.utf8_text(code).ok()?.contains("xpath")
+        && !BINDINGS.with(|active| {
+            active
+                .borrow()
+                .as_ref()
+                .is_some_and(|bindings| bindings.imports_module("elementpath"))
+        })
+    {
+        return None;
+    }
+    if let Some((inner, _)) = super::find_chained_gated_sink_call(outer, "python", code)
+        && xpath_expression_keyword(inner, code).is_some()
+    {
+        return Some(inner);
+    }
+    let function = outer
+        .child_by_field_name("function")?
+        .utf8_text(code)
+        .ok()?;
+    if classify_all("python", function, extra)
+        .iter()
+        .any(|label| matches!(label, DataLabel::Sink(_)))
+    {
+        return None;
+    }
+    let (_, label, inner) = super::find_inner_sink_call(ast, "python", code, extra)?;
+    (label == DataLabel::Sink(Cap::XPATH_INJECTION)
+        && xpath_expression_keyword(inner, code).is_some())
+    .then_some(inner)
+}
+
+pub(super) fn ldap_value_shape(ast: Node, code: &[u8]) -> Option<PythonValue> {
+    BINDINGS.with_borrow(|bindings| {
+        let bindings = bindings
+            .as_ref()
+            .filter(|bindings| bindings.track_ldap_values)?;
+        Some(value_shape(ast, code, bindings))
+    })
+}
+
+fn value_shape(mut ast: Node, code: &[u8], bindings: &PythonBindings) -> PythonValue {
+    if matches!(ast.kind(), "expression_statement" | "return_statement") {
+        let Some(child) = ast.named_child(0) else {
+            return PythonValue::Other;
+        };
+        ast = child;
+    }
+    if ast.kind() == "assignment" {
+        let Some(value) = ast.child_by_field_name("right") else {
+            return PythonValue::Other;
+        };
+        if !ast
+            .child_by_field_name("left")
+            .is_some_and(|n| n.kind() == "identifier")
+        {
+            return PythonValue::Other;
+        }
+        ast = value;
+    }
+    let ast = unparen(ast);
+    match ast.kind() {
+        "identifier" => PythonValue::Name,
+        "call" => ldap_search(ast, code, bindings)
+            .map(|search| PythonValue::LdapSearch(Box::new(search)))
+            .or_else(|| factory_shape(ast, code, bindings))
+            .unwrap_or(PythonValue::Other),
+        _ => PythonValue::Other,
+    }
+}
+
+fn factory_shape(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<PythonValue> {
+    let target = call.child_by_field_name("function")?;
+    if let Some(path) = bindings.qualify_imported_alias(target, code) {
+        return Some(match path.as_str() {
+            "ldap.initialize" | "ldap3.Connection" | "ldap3.core.connection.Connection" => {
+                PythonValue::LdapConstructor
+            }
+            _ => PythonValue::ImportedCall(path.into_boxed_str()),
+        });
+    }
+    let local = bindings.qualify_module_function(target, code)?;
+    Some(PythonValue::LocalCall(local.into()))
+}
+
+fn ldap_search(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<PythonLdapSearch> {
+    let target = call.child_by_field_name("function")?;
+    if target
+        .child_by_field_name("attribute")?
+        .utf8_text(code)
+        .ok()?
+        != "search"
+    {
+        return None;
+    }
+    let receiver = unparen(target.child_by_field_name("object")?);
+    if receiver.kind() != "call" {
+        return None;
+    }
+    let factory = factory_shape(receiver, code, bindings)?;
+    let arity = positional_args(receiver).map(|args| args.len());
+    let positional = positional_args(call)?.len();
+    let filter_arg = if has_keyword_arg(call, "search_filter", code) {
+        // CFG appends this keyword to the positional groups.
+        positional
+    } else if positional >= 2 {
+        1
+    } else {
+        return None;
+    };
+    Some(PythonLdapSearch {
+        factory,
+        arity,
+        filter_arg,
+    })
+}
 
 /// Positional arguments of a Python call: every named child of the argument
 /// list except keyword arguments and comments. `None` when a `*args` or
@@ -37,7 +293,11 @@ fn positional_args(call: Node) -> Option<Vec<Node>> {
 }
 
 /// Value node of the keyword argument `name`.
-fn keyword_arg_value<'a>(call: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+pub(in crate::cfg) fn keyword_arg_value<'a>(
+    call: Node<'a>,
+    name: &str,
+    code: &[u8],
+) -> Option<Node<'a>> {
     let args = call.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     for child in args.named_children(&mut cursor) {

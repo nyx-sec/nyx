@@ -121,6 +121,24 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let mut bindings: Vec<(usize, String)> = Vec::new();
     let mut uses_only: Vec<String> = Vec::new();
 
+    if lang == "python" {
+        for call in python_pathlib::nested_path_sinks(ast, code) {
+            let node = push_node(
+                g,
+                StmtKind::Call,
+                call,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            connect_all(g, &effective_preds, node, EdgeKind::Seq);
+            effective_preds.clear();
+            effective_preds.push(node);
+        }
+    }
+
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
             None
@@ -184,7 +202,11 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     // (`repo.createQueryBuilder('u').where(<cond>).getMany()`): `push_node`
     // reads the argument positions from that inner call, so the sources are
     // bound there too.
-    let call_ast = js_rebound_chain_sink_call(outer_call, lang, code, extra).unwrap_or(outer_call);
+    let call_ast = if lang == "python" {
+        python_shapes::xpath_source_call(ast, outer_call, code, extra).unwrap_or(outer_call)
+    } else {
+        js_rebound_chain_sink_call(outer_call, lang, code, extra).unwrap_or(outer_call)
+    };
     let Some(args_node) = call_ast.child_by_field_name("arguments") else {
         return (effective_preds, bindings, uses_only);
     };
@@ -192,7 +214,10 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     // Collect children first (can't borrow cursor across mutable graph ops).
     let children: Vec<_> = {
         let mut cursor = args_node.walk();
-        args_node.named_children(&mut cursor).collect()
+        args_node
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra())
+            .collect()
     };
 
     // Bail on spread/splat arguments where positional mapping is unreliable.
@@ -203,7 +228,6 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     for child in &children {
         let k = child.fkind();
         if k == "spread_element"
-            || k == "dictionary_splat"
             || k == "list_splat"
             || k == "splat_argument"
             || k == "hash_splat_argument"
@@ -211,10 +235,28 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             return (effective_preds, bindings, uses_only);
         }
     }
-    let children: Vec<_> = children
+    let mut children: Vec<_> = children
         .into_iter()
-        .filter(|c| !matches!(c.fkind(), "keyword_argument" | "named_argument"))
+        .filter(|c| {
+            !matches!(
+                c.fkind(),
+                "keyword_argument" | "dictionary_splat" | "named_argument"
+            )
+        })
         .collect();
+    if lang == "python"
+        && let Some(keyword) =
+            python_shapes::xpath_expression_keyword(call_ast, code).or_else(|| {
+                matches!(
+                    python_shapes::ldap_value_shape(ast, code),
+                    Some(PythonValue::LdapSearch(_))
+                )
+                .then_some("search_filter")
+            })
+        && let Some(value) = python_shapes::keyword_arg_value(call_ast, keyword, code)
+    {
+        children.push(value);
+    }
 
     let pointer_on = crate::pointer::is_enabled();
 

@@ -168,6 +168,131 @@ fn python_baseline_constant_filter_does_not_fire() {
     assert_clean("python", "baseline_constant_ldap.py");
 }
 
+#[test]
+fn python_search_recovers_ldap_receiver_from_factory_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("services")).unwrap();
+    std::fs::write(root.join("services/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("services/directory.py"),
+        r#"
+from ldap3 import Connection as DirectoryConnection
+
+def make_connection():
+    dial = DirectoryConnection
+    client = dial('directory.example.invalid')
+    client.bind()
+    return client
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/catalog.py"),
+        "def make_connection():\n    return Catalog()\n",
+    )
+    .unwrap();
+    let callers = r#"
+import ldap3 as ldap_api
+import services.directory
+import services.catalog
+from services.directory import make_connection as imported_connection
+from flask import request
+from ldap3.utils.conv import escape_filter_chars
+
+def direct_factory():
+    return ldap_api.Connection('directory.example.invalid')
+
+def named_factory(flag):
+    if flag:
+        client = ldap_api.Connection('primary.example.invalid')
+    else:
+        client = ldap_api.Connection('replica.example.invalid')
+    alias = client
+    return alias
+
+def factory_with_argument(endpoint):
+    return ldap_api.Connection(endpoint)
+
+def mixed_factory(flag):
+    if flag:
+        return ldap_api.Connection('directory.example.invalid')
+    return Catalog()
+
+def falling_through_factory(flag):
+    if flag:
+        return ldap_api.Connection('directory.example.invalid')
+
+def unrelated_factory():
+    client = ldap_api.Connection('directory.example.invalid')
+    return [client]
+
+def shadowed_factory(ldap_api):
+    return ldap_api.Connection('directory.example.invalid')
+
+def recognized_searches():
+    value = request.args.get('name')
+    client = direct_factory()
+    client.search('ou=users', value)  # expect LDAP
+    client = named_factory(request.args.get('replica'))
+    client.search('ou=users', value)  # expect LDAP
+    client = imported_connection()
+    client.search('ou=users', value)  # expect LDAP
+    client = services.directory.make_connection()
+    client.search('ou=users', value)  # expect LDAP
+    direct_factory().search('ou=users', value)  # expect LDAP
+    services.directory.make_connection().search('ou=users', value)  # expect LDAP
+    imported_connection().search('ou=users', search_filter=value)  # expect LDAP
+
+def returned_search():
+    value = request.args.get('name')
+    return direct_factory().search('ou=users', value)  # expect LDAP
+
+def other_searches(catalog, choice):
+    value = request.args.get('name')
+    services.catalog.make_connection().search('ou=users', value)
+    catalog.search('ou=users', value)
+    client = mixed_factory(choice)
+    client.search('ou=users', value)
+    client = falling_through_factory(choice)
+    client.search('ou=users', value)
+    client = unrelated_factory()
+    client.search('ou=users', value)
+    client = shadowed_factory(catalog)
+    client.search('ou=users', value)
+
+def safe_searches():
+    client = direct_factory()
+    client.search('ou=users', '(uid=alice)')
+    escaped = escape_filter_chars(request.args.get('name'))
+    client.search('ou=users', escaped)
+    direct_factory().search('ou=users', escaped)
+    endpoint = request.args.get('endpoint')
+    safe_filter = '(uid=alice)'
+    factory_with_argument(endpoint).search('ou=users', safe_filter)
+    factory_with_argument(endpoint).search('ou=users', escape_filter_chars(endpoint))
+    factory_with_argument(endpoint).search('ou=users', search_filter=escape_filter_chars(endpoint))
+"#;
+    std::fs::write(root.join("routes.py"), callers).unwrap();
+
+    let expected: Vec<_> = callers
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("# expect LDAP"))
+        .map(|(i, _)| i + 1)
+        .collect();
+    let mut actual: Vec<_> = scan_dir(root)
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| {
+            assert!(d.path.ends_with("routes.py"), "unexpected finding: {d:?}");
+            d.line
+        })
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 // ── PHP ──────────────────────────────────────────────────────────────────
 
 #[test]

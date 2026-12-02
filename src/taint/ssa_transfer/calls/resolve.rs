@@ -50,6 +50,68 @@ fn shift_self_formal(resolved: &mut ResolvedSummary) {
     }
 }
 
+pub(in crate::taint::ssa_transfer) fn python_call_returns_ldap_client(
+    transfer: &SsaTaintTransfer,
+    shape: Option<&crate::cfg::PythonValue>,
+    arity: Option<usize>,
+) -> bool {
+    use crate::cfg::PythonValue;
+    use crate::ssa::type_facts::TypeKind;
+
+    let matches_signature = |key: &FuncKey| {
+        key.lang == Lang::Python
+            && key.container.is_empty()
+            && arity.is_none_or(|arity| key.arity.is_some_and(|params| params >= arity))
+    };
+    let global = transfer.global_summaries;
+    match shape {
+        Some(PythonValue::LocalCall(name)) => {
+            let scoped = |keys: &[&FuncKey]| {
+                let mut candidates = keys.iter().copied().filter(|key| matches_signature(key));
+                let key = candidates.next()?;
+                candidates.next().is_none().then(|| {
+                    let mut key = key.clone();
+                    key.set_namespace(transfer.namespace);
+                    key
+                })
+            };
+            let key = with_indexed_local_candidates(name, Lang::Python, scoped).flatten();
+            key.as_ref()
+                .and_then(|key| {
+                    transfer
+                        .ssa_summaries
+                        .and_then(|summaries| summaries.get(key))
+                        .or_else(|| global.and_then(|summaries| summaries.get_ssa(key)))
+                })
+                .is_some_and(|summary| summary.return_type == Some(TypeKind::LdapClient))
+        }
+        Some(PythonValue::ImportedCall(path)) => {
+            let Some((module, name)) = path.rsplit_once('.') else {
+                return false;
+            };
+            let Some(global) = global else {
+                return false;
+            };
+            let module = module.replace('.', "/");
+            let file = format!("{module}.py");
+            let package = format!("{module}/__init__.py");
+            let mut candidates = global
+                .ssa_keys_by_qualified(Lang::Python, &file, name)
+                .iter()
+                .chain(global.ssa_keys_by_qualified(Lang::Python, &package, name))
+                .filter(|key| matches_signature(key));
+            let Some(key) = candidates.next() else {
+                return false;
+            };
+            candidates.next().is_none()
+                && global
+                    .get_ssa(key)
+                    .is_some_and(|summary| summary.return_type == Some(TypeKind::LdapClient))
+        }
+        _ => false,
+    }
+}
+
 pub(in crate::taint::ssa_transfer) fn resolve_callee(
     transfer: &SsaTaintTransfer,
     callee: &str,

@@ -18,7 +18,7 @@ use super::{
 };
 use crate::taint::path_state::is_redirect_safety_predicate_name;
 
-use crate::cfg::{BodyId, Cfg, FuncSummaries};
+use crate::cfg::{BodyId, Cfg, FuncSummaries, PythonValue, StmtKind};
 use crate::labels::{Cap, SourceKind};
 use crate::ssa::heap::{HeapObjectId, HeapSlot};
 use crate::ssa::ir::{SsaBody, SsaOp, SsaValue, Terminator};
@@ -1468,12 +1468,24 @@ pub fn extract_ssa_func_summary_full(
     // Assign/Phi propagation are sufficient for the JDBC chain
     // `Statement s = conn.createStatement(); s.execute(q);` to type `s`
     // as `DatabaseConnection`.
-    let local_type_facts: Option<TypeFactResult> = param_types.map(|pt| {
-        let empty_consts = crate::ssa::const_prop::ConstValues::default();
-        analyze_types_with_param_types(ssa, cfg, &empty_consts, Some(lang), pt)
-    });
+    let has_ldap_constructor = lang == Lang::Python
+        && cfg
+            .node_weights()
+            .any(|node| node.python_value == Some(PythonValue::LdapConstructor));
+    let local_type_facts: Option<TypeFactResult> = (param_types.is_some() || has_ldap_constructor)
+        .then(|| {
+            let empty_consts = crate::ssa::const_prop::ConstValues::default();
+            analyze_types_with_param_types(
+                ssa,
+                cfg,
+                &empty_consts,
+                Some(lang),
+                param_types.unwrap_or_default(),
+            )
+        });
     let local_type_facts_ref: Option<&TypeFactResult> = local_type_facts.as_ref();
-    let probe_const_values = crate::ssa::const_prop::const_propagate(ssa).values;
+    let probe_const_prop = crate::ssa::const_prop::const_propagate(ssa);
+    let probe_const_values = probe_const_prop.values;
     let probe_points_to = crate::ssa::heap::analyze_points_to(ssa, cfg, Some(lang));
     use crate::summary::SinkSite;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
@@ -2908,7 +2920,13 @@ pub fn extract_ssa_func_summary_full(
     );
 
     // Infer return type: scan return-reaching blocks for constructor calls.
-    let return_type = infer_summary_return_type(ssa, lang);
+    let return_type = local_type_facts_ref
+        .filter(|_| has_ldap_constructor)
+        .filter(|facts| {
+            python_returns_ldap_client(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
+        })
+        .map(|_| TypeKind::LdapClient)
+        .or_else(|| infer_summary_return_type(ssa, lang));
 
     // Detect source_to_callback: internal source taint flowing to calls of
     // parameter functions (e.g., `fn apply(f) { let x = source(); f(x); }`).
@@ -3518,6 +3536,41 @@ fn detect_source_to_callback_from_states(
     }
 
     result
+}
+
+/// A Python factory provides an LDAP receiver only when every normal exit
+/// returns a trusted construction or a binding with that SSA type.
+fn python_returns_ldap_client(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    facts: &TypeFactResult,
+    unreachable: &HashSet<crate::ssa::ir::BlockId>,
+) -> bool {
+    let mut has_return = false;
+    for block in &ssa.blocks {
+        let Terminator::Return(value) = block.terminator else {
+            continue;
+        };
+        // SCCP does not visit exception edges. Keep catch returns in the
+        // proof when the function has an exception handler.
+        if ssa.exception_edges.is_empty() && unreachable.contains(&block.id) {
+            continue;
+        }
+        let shape = block.body.iter().rev().find_map(|inst| {
+            let info = cfg.node_weight(inst.cfg_node)?;
+            (info.kind == StmtKind::Return)
+                .then_some(info.python_value.as_ref())
+                .flatten()
+        });
+        match shape {
+            Some(PythonValue::LdapConstructor) => {}
+            Some(PythonValue::Name)
+                if value.is_some_and(|v| facts.is_type(v, &TypeKind::LdapClient)) => {}
+            _ => return false,
+        }
+        has_return = true;
+    }
+    has_return
 }
 
 /// Infer the return type of a function from its SSA body by checking whether

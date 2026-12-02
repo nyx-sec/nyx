@@ -228,7 +228,7 @@ fn captured_before(node: Node, start: usize, name: &str, code: &[u8]) -> bool {
 
 /// True for a read whose selected element is a fixed scalar. The literal
 /// allocation, mutations and read have to be in the same statement suite.
-pub(super) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+pub(crate) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
     let Some((base, key)) = subscript(expr) else {
         return false;
     };
