@@ -1,11 +1,9 @@
 use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
-use crate::cfg::language::spring::{
-    try_lower_spring_html_return, try_lower_spring_redirect_return,
-};
+use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::apply_arg_source_bindings;
-use crate::cfg::lower::control_flow::build_preproc_group;
+use crate::cfg::lower::control_flow::{build_preproc_group, try_lower_html_return};
 use crate::cfg::lower::emit::{
     build_alternative_chain, create_body_graph, lower_loop_update,
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
@@ -665,7 +663,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     call_ordinal,
                     analysis_rules,
                 );
-                let post_jsx = try_lower_spring_html_return(
+                let post_jsx = try_lower_html_return(
                     ast,
                     &post_jsx,
                     g,
@@ -673,6 +671,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     code,
                     enclosing_func,
                     call_ordinal,
+                    analysis_rules,
                 );
                 let ret = push_node(
                     g,
@@ -757,7 +756,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     call_ordinal,
                     analysis_rules,
                 );
-                effective_preds = try_lower_spring_html_return(
+                effective_preds = try_lower_html_return(
                     ast,
                     &effective_preds,
                     g,
@@ -765,6 +764,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     code,
                     enclosing_func,
                     call_ordinal,
+                    analysis_rules,
                 );
                 let ret = push_node(
                     g,

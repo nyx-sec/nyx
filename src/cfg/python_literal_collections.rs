@@ -1,0 +1,288 @@
+//! Exact element values of fresh local Python containers. The proof stops if
+//! the container escapes or its mutations cannot be replayed in one suite.
+
+use super::{python_bindings::PythonBindings, unwrap_parens};
+use std::collections::HashMap;
+use tree_sitter::Node;
+
+fn named(node: Node) -> impl Iterator<Item = Node> {
+    node.named_children(&mut node.walk())
+        .filter(|child| !child.is_extra())
+        .collect::<smallvec::SmallVec<[Node; 6]>>()
+        .into_iter()
+}
+
+fn references(node: Node, name: &str, code: &[u8]) -> bool {
+    if node.kind() == "identifier" {
+        return node.utf8_text(code).ok() == Some(name);
+    }
+    named(node).any(|child| references(child, name, code))
+}
+
+fn subscript(node: Node) -> Option<(Node, Node)> {
+    let node = unwrap_parens(node);
+    if node.kind() != "subscript" {
+        return None;
+    }
+    let base = node.child_by_field_name("value")?;
+    let mut keys = named(node).filter(|child| child.id() != base.id());
+    let index = keys.next()?;
+    (base.kind() == "identifier" && keys.next().is_none()).then_some((base, index))
+}
+
+fn name_is(node: Node, name: &str, code: &[u8]) -> bool {
+    node.kind() == "identifier" && node.utf8_text(code).ok() == Some(name)
+}
+
+fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    let node = unwrap_parens(node);
+    let raw = (node.kind() == "string").then(|| node.utf8_text(code).ok())??;
+    let quote = raw.as_bytes().first().copied()? as char;
+    let value = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    (matches!(quote, '\'' | '"') && !value.contains(['\\', '\'', '"', '\n', '\r'])).then_some(value)
+}
+
+fn index_value(node: Node, len: usize, code: &[u8]) -> Option<usize> {
+    let node = unwrap_parens(node);
+    if !matches!(node.kind(), "integer" | "unary_operator") {
+        return None;
+    }
+    let index: isize = node.utf8_text(code).ok()?.parse().ok()?;
+    let normalized = if index < 0 {
+        len.checked_sub(index.unsigned_abs())?
+    } else {
+        index as usize
+    };
+    (normalized < len).then_some(normalized)
+}
+
+fn constant(node: Node) -> bool {
+    let node = unwrap_parens(node);
+    match node.kind() {
+        "string" => !named(node).any(|part| part.kind() == "interpolation"),
+        "integer" | "float" | "true" | "false" | "none" => true,
+        _ => false,
+    }
+}
+
+enum Collection<'a> {
+    Dict(HashMap<&'a str, bool>),
+    List(Vec<bool>),
+}
+
+impl<'a> Collection<'a> {
+    fn new(node: Node, code: &'a [u8]) -> Option<Self> {
+        match node.kind() {
+            "dictionary" => {
+                let mut entries = HashMap::new();
+                for pair in named(node) {
+                    let key = string_key(pair.child_by_field_name("key")?, code)?;
+                    let value = pair.child_by_field_name("value")?;
+                    entries.insert(key, constant(value));
+                }
+                Some(Self::Dict(entries))
+            }
+            "list" => {
+                let mut entries = Vec::new();
+                for item in named(node) {
+                    if item.kind() == "list_splat" {
+                        return None;
+                    }
+                    entries.push(constant(item));
+                }
+                Some(Self::List(entries))
+            }
+            _ => None,
+        }
+    }
+
+    fn read_is_constant(&self, key: Node, code: &[u8]) -> Option<bool> {
+        match self {
+            Self::Dict(entries) => entries.get(string_key(key, code)?).copied(),
+            Self::List(entries) => entries.get(index_value(key, entries.len(), code)?).copied(),
+        }
+    }
+
+    fn write(&mut self, key: Node, value: Node, code: &'a [u8]) -> Option<()> {
+        match self {
+            Self::Dict(entries) => {
+                entries.insert(string_key(key, code)?, constant(value));
+            }
+            Self::List(entries) => {
+                let index = index_value(key, entries.len(), code)?;
+                entries[index] = constant(value);
+            }
+        }
+        Some(())
+    }
+
+    fn list_call(&mut self, call: Node, name: &str, code: &[u8]) -> Option<()> {
+        let Self::List(entries) = self else {
+            return None;
+        };
+        let function = call.child_by_field_name("function")?;
+        if function.kind() != "attribute"
+            || !name_is(function.child_by_field_name("object")?, name, code)
+        {
+            return None;
+        }
+        let method = function
+            .child_by_field_name("attribute")?
+            .utf8_text(code)
+            .ok()?;
+        let mut args = named(call.child_by_field_name("arguments")?);
+        let arg = args.next()?;
+        if args.next().is_some() {
+            return None;
+        }
+        match method {
+            "append"
+                if !references(arg, name, code)
+                    && !matches!(
+                        arg.kind(),
+                        "list_splat" | "dictionary_splat" | "keyword_argument"
+                    ) =>
+            {
+                entries.push(constant(arg));
+            }
+            "pop" => {
+                let index = index_value(arg, entries.len(), code)?;
+                entries.remove(index);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn replay(&mut self, stmt: Node, name: &str, code: &'a [u8]) -> Option<()> {
+        if !references(stmt, name, code) {
+            return Some(());
+        }
+        if stmt.kind() != "expression_statement" {
+            return None;
+        }
+        let expr = stmt.named_child(0)?;
+        if expr.kind() == "call" {
+            return self.list_call(expr, name, code);
+        }
+        let (left, right) = plain_assignment(expr)?;
+        if let Some((base, key)) = subscript(left)
+            && name_is(base, name, code)
+            && !references(right, name, code)
+        {
+            return self.write(key, right, code);
+        }
+        // A standalone read of a known element never passes the container
+        // itself to another operation. It may precede the read we care about.
+        let (base, key) = subscript(right)?;
+        if left.kind() == "identifier"
+            && !name_is(left, name, code)
+            && name_is(base, name, code)
+            && self.read_is_constant(key, code).is_some()
+        {
+            return Some(());
+        }
+        None
+    }
+}
+
+fn plain_assignment(node: Node) -> Option<(Node, Node)> {
+    if node.kind() != "assignment" || node.child_by_field_name("type").is_some() {
+        return None;
+    }
+    Some((
+        node.child_by_field_name("left")?,
+        node.child_by_field_name("right")?,
+    ))
+}
+
+fn suite_statement(mut node: Node) -> Option<Node> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "block" {
+            return Some(node);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn has_non_ascii_identifier(node: Node, code: &[u8]) -> bool {
+    if node.kind() == "identifier" {
+        return !node.utf8_text(code).is_ok_and(str::is_ascii);
+    }
+    named(node).any(|child| has_non_ascii_identifier(child, code))
+}
+
+fn captured_before(node: Node, start: usize, name: &str, code: &[u8]) -> bool {
+    if node.start_byte() >= start {
+        return false;
+    }
+    if matches!(
+        node.kind(),
+        "function_definition" | "class_definition" | "lambda"
+    ) {
+        return references(node, name, code);
+    }
+    named(node).any(|child| captured_before(child, start, name, code))
+}
+
+/// True for a read whose selected element is a fixed scalar. The literal
+/// allocation, mutations and read have to be in the same statement suite.
+pub(super) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+    let Some((base, key)) = subscript(expr) else {
+        return false;
+    };
+    let result = (|| {
+        let name = base.utf8_text(code).ok()?;
+        let init = bindings.assigned_value(base, code)?;
+        let mut state = Collection::new(unwrap_parens(init), code)?;
+        let first = suite_statement(init)?;
+        let last = suite_statement(expr)?;
+        // Chained assignments expose the same fresh container under another
+        // name at allocation time, outside the replay.
+        let (allocated, initializer) = plain_assignment(first.named_child(0)?)?;
+        if !name_is(allocated, name, code) || initializer.id() != init.id() {
+            return None;
+        }
+        if first.parent()?.id() != last.parent()?.id() || first.end_byte() >= last.start_byte() {
+            return None;
+        }
+        let scope = std::iter::successors(first.parent(), |node| node.parent())
+            .find(|node| node.kind() == "function_definition")?;
+        // Python normalizes identifiers before binding. A distinct spelling
+        // might refer to the same object even when the syntax differs.
+        if !scope.utf8_text(code).ok()?.is_ascii() && has_non_ascii_identifier(scope, code) {
+            return None;
+        }
+        if captured_before(
+            scope.child_by_field_name("body")?,
+            first.start_byte(),
+            name,
+            code,
+        ) {
+            return None;
+        }
+        // Bound the replay for pathological suites. An incomplete walk is no proof.
+        let mut later = first.next_named_sibling();
+        for _ in 0..64 {
+            let stmt = later?;
+            if stmt.id() == last.id() {
+                return state.read_is_constant(key, code);
+            }
+            state.replay(stmt, name, code)?;
+            later = stmt.next_named_sibling();
+        }
+        None
+    })();
+    result == Some(true)
+}
+
+pub(super) fn assignment_read(node: Node) -> Option<Node> {
+    let expr = if node.kind() == "expression_statement" {
+        node.named_child(0)?
+    } else {
+        node
+    };
+    let (left, right) = plain_assignment(expr)?;
+    (left.kind() == "identifier" && subscript(right).is_some()).then_some(right)
+}

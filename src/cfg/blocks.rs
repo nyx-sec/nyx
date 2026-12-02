@@ -301,7 +301,7 @@ fn collect_rust_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>
 /// Capture names of a Python `case` pattern.  A bare name captures; a dotted
 /// name (`Color.RED`), a class name, a keyword name and a mapping key are
 /// matched against, never bound.
-fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+pub(super) fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
         "dotted_name" => {
             if n.named_child_count() == 1
@@ -2124,6 +2124,19 @@ pub(super) fn build_switch<'a>(
             }
             cases.push((case, is_default_case(lang, case, code)));
         }
+    }
+    if lang == "python"
+        && !cases.is_empty()
+        && let Some(selected) = super::python_match::select_case(ast, &cases, code)
+    {
+        let Some(selected) = selected else {
+            let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
+            connect_all(g, preds, pass, EdgeKind::Seq);
+            return vec![pass];
+        };
+        // The selected arm consumes dispatch unconditionally.
+        cases.clear();
+        cases.push((selected, true));
     }
 
     // `break` inside a case: a switch-scoped list, or the enclosing loop's.

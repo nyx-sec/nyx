@@ -561,6 +561,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Set when the hoist block below rewrites `text` to a member expression
     // found inside the node rather than the node's own callee.
     let mut text_from_member_label = false;
+    let mut member_sink_in_callback = false;
 
     // For declarations/assignments whose RHS is a member expression (not a call),
     // try to classify the member expression text as a source.
@@ -587,7 +588,7 @@ pub(in crate::cfg) fn push_node<'a>(
         && (is_bare_return
             || (matches!(lookup_node(lang, ast), Kind::CallWrapper | Kind::Assignment)
                 && !rhs_is_function_literal(ast, lang)))
-        && let Some(found) = first_member_label(ast, lang, code, extra)
+        && let Some((found, member)) = helpers::first_member_label_with_node(ast, lang, code, extra)
         && (!is_bare_return || matches!(found, DataLabel::Source(_)))
         && !is_koa_json_body_node(ast, lang, code, &found)
     {
@@ -611,8 +612,14 @@ pub(in crate::cfg) fn push_node<'a>(
         // from inside `http.get`'s callback as provenance for the `.on` node,
         // and that unrelated `'ok'` literal then masqueraded as a constant
         // payload and suppressed a real SSRF finding.
-        if hoisted_is_sink && let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
-            hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
+        if hoisted_is_sink {
+            member_sink_in_callback = matches!(lang, "javascript" | "typescript" | "tsx")
+                && std::iter::successors(member.parent(), |node| node.parent())
+                    .take_while(|node| node.id() != ast.id())
+                    .any(|node| lookup_node(lang, node) == Kind::Function);
+            if let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
+                hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
+            }
         }
         // Update text so the callee name reflects the source.
         // Preserve the original callee in outer_callee so inter-procedural
@@ -819,28 +826,29 @@ pub(in crate::cfg) fn push_node<'a>(
     // gate classification + arg-use extraction.  Rebind to the inner call
     // so its sink fires and its args are checked.
     //
-    // Only fires when:
-    //   * `labels.is_empty()` (the outer call is non-classified)
-    //   * the chain has a real inner call_expression
-    //   * that inner callee actually matches a gate matcher for this lang
-    //
-    // Motivated by CVE-2025-64430 (Parse Server SSRF).
-    //
     // A Source the node picked up only from a member read inside the call
     // (`.where(req.query.name).getMany()`, hoisted by the block above) does
     // not make the outer call a classified callee: the chain is rebound and
     // the hoisted Source stays on the node.
+    // A Sink lifted from a JS/TS callback belongs to that callback's own CFG.
+    // Prefer a gated receiver call and bind its arguments to its own sink.
     let only_hoisted_source = text_from_member_label
         && !labels.is_empty()
         && labels.iter().all(|l| matches!(l, DataLabel::Source(_)));
-    if (labels.is_empty() || only_hoisted_source)
+    if (labels.is_empty() || only_hoisted_source || member_sink_in_callback)
         && let Some(outer) = call_ast
         && let Some((inner, inner_callee_text)) = find_chained_gated_sink_call(outer, lang, code)
             .or_else(|| find_chained_inner_call(outer, lang, code))
+        && (!member_sink_in_callback || inner.id() != outer.id())
         && literals::chain_level_is_gated(lang, &inner_callee_text, inner, code)
     {
         call_ast = Some(inner);
-        if !only_hoisted_source {
+        if member_sink_in_callback {
+            labels.clear();
+            hoisted_sink = None;
+            text_from_member_label = false;
+            outer_callee.get_or_insert(text);
+        } else if !only_hoisted_source {
             outer_callee = Some(text.clone());
         }
         text = inner_callee_text;
@@ -1533,6 +1541,10 @@ pub(in crate::cfg) fn push_node<'a>(
             python_shapes::safe_shape_sanitizer(&text, cn, code, extra, labels.as_slice())
     {
         labels.push(san);
+    }
+
+    if lang == "python" && python_flask_html::assignment_reads_constant_element(ast, code) {
+        labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
 
     // Shape-based sanitizer synthesis for Ruby ActiveRecord query methods.

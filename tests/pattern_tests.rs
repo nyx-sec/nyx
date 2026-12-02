@@ -9,7 +9,7 @@
 
 use nyx_scanner::patterns::{self, PatternTier, Severity};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tree_sitter::{Language, Query, QueryCursor, StreamingIterator};
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -550,7 +550,20 @@ fn assert_negative_no_security_match(lang: &str, fixture_file: &str) {
         return;
     }
     let source = std::fs::read(&path).expect("read fixture");
-    let matched = run_patterns(lang, &source);
+    let matched = if lang == "python" {
+        // Python rules can use broad query candidates and resolve the import
+        // and use at the match site. Assert against the emitted findings.
+        nyx_scanner::ast::bench_run_ast_queries(
+            &source,
+            Path::new("src/negative.py"),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .into_iter()
+        .map(|diag| diag.id)
+        .collect()
+    } else {
+        run_patterns(lang, &source)
+    };
     let security_ids = get_security_pattern_ids(lang);
 
     let false_positives: Vec<_> = matched.intersection(&security_ids).collect();

@@ -61,6 +61,12 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
+    // The raw query is reflected when a Flask view writes it into HTML.
+    LabelRule {
+        matchers: &["request.query_string"],
+        label: DataLabel::Source(Cap::HTML_ESCAPE),
+        case_sensitive: false,
+    },
     // Session stores: session cookies / DRF / Django auth carry auth material
     // the operator did not intend to leak.  `infer_source_kind` maps `session`
     // callees to `SourceKind::Cookie` (Sensitive) so flowing into an outbound
