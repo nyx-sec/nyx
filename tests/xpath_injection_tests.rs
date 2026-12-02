@@ -283,6 +283,63 @@ class Expressions {
     );
 }
 
+#[test]
+fn java_short_circuit_loop_preserves_request_name_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
+import javax.servlet.http.HttpServletRequest;
+import javax.xml.xpath.XPath;
+import javax.xml.xpath.XPathExpressionException;
+
+class ParameterNames {
+    void readRequestNames(HttpServletRequest request, XPath selector)
+            throws XPathExpressionException {
+        String expression = "/items";
+        boolean searching = true;
+        Enumeration<String> names = request.getParameterNames();
+        while (names.hasMoreElements() && searching) {
+            String name = (String) names.nextElement();
+            String[] values = request.getParameterValues(name);
+            if (values != null) {
+                for (int index = 0; index < values.length && searching; index++) {
+                    if ("match".equals(values[index])) {
+                        expression = name;
+                        searching = false;
+                    }
+                }
+            }
+        }
+        selector.compile(expression); // request name
+    }
+
+    void readFixedNames(XPath selector) throws XPathExpressionException {
+        String expression = "/items";
+        boolean searching = true;
+        Enumeration<String> names = Collections.enumeration(List.of("/names"));
+        while (names.hasMoreElements() && searching) {
+            expression = (String) names.nextElement();
+            searching = false;
+        }
+        selector.compile(expression);
+    }
+}
+"#;
+    std::fs::write(dir.path().join("ParameterNames.java"), source).unwrap();
+    let expected_line = source
+        .lines()
+        .position(|line| line.ends_with("// request name"))
+        .unwrap()
+        + 1;
+    let matching_lines: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|diag| diag.id.starts_with(RULE_PREFIX))
+        .map(|diag| diag.line)
+        .collect();
+    assert_eq!(matching_lines, [expected_line].into());
+}
+
 // ── Python ───────────────────────────────────────────────────────────────
 
 #[test]

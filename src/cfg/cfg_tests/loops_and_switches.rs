@@ -387,6 +387,57 @@ fn java_enhanced_for_back_edge() {
 }
 
 #[test]
+fn java_short_circuit_loop_preserves_branch_destinations() {
+    for (operator, body) in [
+        ("&&", ""),
+        ("||", "if (skip) continue; if (stop) break; work();"),
+    ] {
+        let source = format!(
+            "class Example {{ void inspect(boolean available, boolean enabled, boolean skip, boolean stop) {{
+                try {{ while (available {operator} enabled) {{ {body} }} after(); }}
+                finally {{ cleanup(); }}
+            }} }}"
+        );
+        let (cfg, _) = java_cfg(source.as_bytes());
+        let condition = |name| {
+            if_nodes(&cfg)
+                .into_iter()
+                .find(|node| cfg[*node].condition_text.as_deref() == Some(name))
+                .unwrap()
+        };
+        let left = condition("available");
+        let right = condition("enabled");
+        let branch_target = |node, kind| {
+            cfg.edges(node)
+                .find(|edge| *edge.weight() == kind)
+                .unwrap()
+                .target()
+        };
+        let (evaluate_right, skip_right) = if operator == "&&" {
+            (EdgeKind::True, EdgeKind::False)
+        } else {
+            (EdgeKind::False, EdgeKind::True)
+        };
+        assert_eq!(branch_target(left, evaluate_right), right);
+        assert_ne!(branch_target(left, skip_right), right);
+
+        let body_entry = branch_target(right, EdgeKind::True);
+        let loop_exit = branch_target(right, EdgeKind::False);
+        assert_ne!(body_entry, loop_exit);
+        let after = call_named(&cfg, "after");
+        let post_loop = forward_reach(&cfg, loop_exit, &[]);
+        assert!(post_loop.contains(&after));
+        assert!(!post_loop.contains(&body_entry));
+        assert!(
+            calls_named(&cfg, "cleanup")
+                .iter()
+                .any(|node| forward_reach(&cfg, after, &[]).contains(node))
+        );
+        assert_loop_with_back_edge(&cfg, "Java short-circuit loop");
+    }
+}
+
+#[test]
 fn java_do_while_back_edge() {
     let src = b"class A { void f() { do { body(); } while (cond()); } }";
     let ts_lang = Language::from(tree_sitter_java::LANGUAGE);

@@ -68,28 +68,15 @@ fn constant_query(
     {
         return false;
     }
-    let (start, end) = info.classification_span();
-    let Some(mut call) = tree.root_node().descendant_for_byte_range(start, end) else {
-        return false;
-    };
-    if call.kind() == "expression_statement" {
-        let Some(expression) = call.named_child(0) else {
-            return false;
-        };
-        call = expression;
-    }
-    let Some(stmt) = call.parent().filter(|p| p.kind() == "expression_statement") else {
-        return false;
-    };
-    if call.kind() != "method_invocation" {
-        return false;
-    }
     let mut proof = Proof {
         code,
         globals,
         steps: MAX_STEPS,
     };
     let result = (|| {
+        let (start, end) = info.classification_span();
+        let site = tree.root_node().descendant_for_byte_range(start, end)?;
+        let (call, stmt) = query_call_and_statement(site)?;
         // Receiver evaluation happens before the SQL argument.
         if let Some(receiver) = call.child_by_field_name("object")
             && proof.has_local_write(receiver)?
@@ -101,6 +88,40 @@ fn constant_query(
         proof.expression(sql, &locals, 0)
     })();
     result == Some(Value::Text)
+}
+
+fn query_call_and_statement(site: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let call = match site.kind() {
+        "expression_statement" => site.named_child(0)?,
+        "local_variable_declaration" => site
+            .child_by_field_name("declarator")?
+            .child_by_field_name("value")?,
+        "variable_declarator" => site.child_by_field_name("value")?,
+        "method_invocation" => site,
+        _ => return None,
+    };
+    if call.kind() != "method_invocation" {
+        return None;
+    }
+    let parent = call.parent()?;
+    let stmt = match parent.kind() {
+        "expression_statement" => parent,
+        "variable_declarator" if parent.child_by_field_name("value") == Some(call) => {
+            let stmt = parent
+                .parent()
+                .filter(|node| node.kind() == "local_variable_declaration")?;
+            // The locals at the statement are valid before this initializer
+            // only if no earlier declarator can write to them.
+            let mut cursor = stmt.walk();
+            let mut declarators = stmt.children_by_field_name("declarator", &mut cursor);
+            if declarators.next() != Some(parent) || declarators.next().is_some() {
+                return None;
+            }
+            stmt
+        }
+        _ => return None,
+    };
+    Some((call, stmt))
 }
 
 /// Return the qualified class name only for methods whose explicit returns
@@ -710,4 +731,89 @@ fn binary<'a>(operator: &str, left: Value<'a>, right: Value<'a>) -> Option<Value
         _ => None,
     };
     result.map(Value::Int)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::{AstMeta, CallMeta, TaintMeta};
+
+    #[test]
+    fn proves_fixed_sql_only_at_direct_single_initializers() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        for (before_call, statement, call, expected) in [
+            (
+                "int bound = 86; String sql = (7 * 42) - bound > 200 ? \"fixed\" : input;",
+                "Object result = jdbc.queryForObject(sql, Object.class);",
+                "jdbc.queryForObject(sql, Object.class)",
+                true,
+            ),
+            (
+                "String sql = input;",
+                "Object result = jdbc.queryForObject(sql, Object.class);",
+                "jdbc.queryForObject(sql, Object.class)",
+                false,
+            ),
+            (
+                "String sql = \"fixed\";",
+                "Object first = (sql = input), result = jdbc.queryForObject(sql, Object.class);",
+                "jdbc.queryForObject(sql, Object.class)",
+                false,
+            ),
+            (
+                "String sql = \"fixed\";",
+                "Object result = wrap(sql = input, jdbc.queryForObject(sql, Object.class));",
+                "jdbc.queryForObject(sql, Object.class)",
+                false,
+            ),
+            (
+                "String sql = \"fixed\"; sql = input;",
+                "Object result = jdbc.queryForObject(sql, Object.class);",
+                "jdbc.queryForObject(sql, Object.class)",
+                false,
+            ),
+            (
+                "String sql = \"fixed\";",
+                "Object result = ((sql = input) == null ? jdbc : jdbc).queryForObject(sql, Object.class);",
+                "((sql = input) == null ? jdbc : jdbc).queryForObject(sql, Object.class)",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "class Queries {{ void query(String input) {{ {before_call} {statement} }} }}"
+            );
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(!tree.root_node().has_error(), "{source}");
+            let span = |text: &str| {
+                let start = source.find(text).unwrap();
+                (start, start + text.len())
+            };
+            for callee_span in [None, Some(span(call))] {
+                let info = NodeInfo {
+                    ast: AstMeta {
+                        span: span(statement),
+                        ..Default::default()
+                    },
+                    call: CallMeta {
+                        callee_span,
+                        sink_payload_args: Some(vec![0]),
+                        ..Default::default()
+                    },
+                    taint: TaintMeta {
+                        labels: smallvec::smallvec![DataLabel::Sink(Cap::SQL_QUERY)],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                assert_eq!(
+                    constant_query(&tree, source.as_bytes(), &info, None),
+                    expected,
+                    "{source} {callee_span:?}"
+                );
+            }
+        }
+    }
 }

@@ -603,6 +603,7 @@ public class FixedText {
         String selected = new Choice().select(request.getHeader("name"));
         String nestedSql = "SELECT " + selected;
         jdbcTemplate.execute(nestedSql);
+        String row = jdbcTemplate.queryForObject(nestedSql, String.class);
     }
     void requestQuery(javax.servlet.http.HttpServletRequest request) {
         java.util.Map<String, String[]> map = request.getParameterMap();
@@ -613,6 +614,7 @@ public class FixedText {
         }
         String requestSql = "SELECT " + selected;
         jdbcTemplate.execute(requestSql);
+        String row = jdbcTemplate.queryForObject(requestSql, String.class);
     }
     void unknownQuery(javax.servlet.http.HttpServletRequest request, UnknownChooser chooser) {
         String part = chooser.select(request.getParameter("column"));
@@ -649,7 +651,19 @@ public class FixedText {
     assert!(
         sql_findings
             .iter()
+            .all(|d| d.line != line("queryForObject(nestedSql,")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
             .any(|d| d.line == line("execute(requestSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("queryForObject(requestSql,")),
         "{sql_findings:?}"
     );
     assert!(

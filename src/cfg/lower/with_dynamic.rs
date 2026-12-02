@@ -3,7 +3,9 @@ use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::apply_arg_source_bindings;
-use crate::cfg::lower::control_flow::{build_preproc_group, try_lower_html_return};
+use crate::cfg::lower::control_flow::{
+    build_preproc_group, connect_java_loop_branches, try_lower_html_return,
+};
 use crate::cfg::lower::emit::{
     build_alternative_chain, create_body_graph, lower_loop_update,
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
@@ -497,7 +499,7 @@ pub(in crate::cfg) fn build_sub<'a>(
 
             if has_short_circuit {
                 let cond_ast = cond_subtree.unwrap();
-                let (true_exits, false_exits) = build_condition_chain(
+                let (mut true_exits, mut false_exits) = build_condition_chain(
                     cond_ast,
                     &[header],
                     EdgeKind::Seq,
@@ -509,7 +511,20 @@ pub(in crate::cfg) fn build_sub<'a>(
                     analysis_rules,
                 );
 
-                // Wire body from true_exits
+                let explicit_branches =
+                    lang == "java" && matches!(ast.fkind(), "while_statement" | "for_statement");
+                if explicit_branches {
+                    connect_java_loop_branches(
+                        g,
+                        &mut true_exits,
+                        &mut false_exits,
+                        body.start_byte(),
+                        ast.end_byte(),
+                        enclosing_func,
+                    );
+                }
+
+                // Lower the loop body from the successful condition.
                 let body_first = NodeIndex::new(g.node_count());
                 let body_exits = build_sub(
                     body,
@@ -530,7 +545,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     current_body_id,
                 );
                 // Add True edges from condition chain to body
-                if body_first.index() < g.node_count() {
+                if !explicit_branches && body_first.index() < g.node_count() {
                     connect_all(g, &true_exits, body_first, EdgeKind::True);
                 }
 

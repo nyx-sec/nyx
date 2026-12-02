@@ -37,6 +37,36 @@ pub(in crate::cfg) fn try_lower_html_return(
     try_lower_spring_html_return(ast, preds, g, lang, code, enclosing_func, call_ordinal)
 }
 
+/// Give both outcomes of a Java short-circuit loop explicit destinations.
+pub(in crate::cfg) fn connect_java_loop_branches(
+    g: &mut Cfg,
+    true_exits: &mut Vec<NodeIndex>,
+    false_exits: &mut Vec<NodeIndex>,
+    body_start: usize,
+    loop_end: usize,
+    enclosing_func: Option<&str>,
+) {
+    // Even an empty body needs a True destination before the update or
+    // back edge. A False destination keeps the outer frontier sequential,
+    // so the SSA branch cannot confuse the loop body with the code after it.
+    for (frontier, kind, offset) in [
+        (true_exits, EdgeKind::True, body_start),
+        (false_exits, EdgeKind::False, loop_end),
+    ] {
+        let target = g.add_node(NodeInfo {
+            kind: StmtKind::Seq,
+            ast: AstMeta {
+                span: (offset, offset),
+                enclosing_func: enclosing_func.map(str::to_owned),
+            },
+            ..Default::default()
+        });
+        connect_all(g, frontier, target, kind);
+        frontier.clear();
+        frontier.push(target);
+    }
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// An `if` / `else`: two branches that merge afterwards. One arm of [`build_sub`], kept out of its stack frame (see the
 /// note there).
@@ -579,7 +609,7 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
 
     if has_short_circuit {
         let cond_ast = cond_subtree.unwrap();
-        let (true_exits, false_exits) = build_condition_chain(
+        let (mut true_exits, mut false_exits) = build_condition_chain(
             cond_ast,
             &[header],
             EdgeKind::Seq,
@@ -591,7 +621,20 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             analysis_rules,
         );
 
-        // Wire body from true_exits
+        let explicit_branches =
+            lang == "java" && matches!(ast.fkind(), "while_statement" | "for_statement");
+        if explicit_branches {
+            connect_java_loop_branches(
+                g,
+                &mut true_exits,
+                &mut false_exits,
+                body.start_byte(),
+                ast.end_byte(),
+                enclosing_func,
+            );
+        }
+
+        // Lower the loop body from the successful condition.
         let body_first = NodeIndex::new(g.node_count());
         let body_exits = build_sub(
             body,
@@ -612,7 +655,7 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             current_body_id,
         );
         // Add True edges from condition chain to body
-        if body_first.index() < g.node_count() {
+        if !explicit_branches && body_first.index() < g.node_count() {
             connect_all(g, &true_exits, body_first, EdgeKind::True);
         }
 
