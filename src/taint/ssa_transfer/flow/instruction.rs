@@ -996,8 +996,10 @@ pub(in crate::taint) fn transfer_inst(
                 let src_fact = env_arc.get(uses[0]);
                 let do_copy = !src_fact.is_top()
                     && !(transfer.lang == Lang::Python
-                        && src_fact.types.as_singleton()
-                            == Some(crate::ssa::type_facts::TypeKind::LdapClient)
+                        && src_fact
+                            .types
+                            .as_singleton()
+                            .is_some_and(|kind| kind.is_ldap_connection())
                         && cfg[inst.cfg_node].python_value != Some(crate::cfg::PythonValue::Name));
                 // Cast/assertion type narrowing.
                 //

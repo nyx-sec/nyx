@@ -92,6 +92,49 @@ def clears_only_removed_options_and_sections():
     config.remove_section('private')
     removed = config.get('private', 'name', fallback='fixed.txt')
     Path(removed).read_text()
+
+def interpolation_selects_referenced_options():
+    config = Parser()
+    config.add_section('files')
+    value = request.args.get('name')
+    config.set('DEFAULT', 'name', value)
+    config.set('DEFAULT', 'default_ref', '%(name)s')
+    config.set('files', 'name', 'fixed.txt')
+    config.set('files', 'other', value)
+    config.set('files', 'ref', '%(NAME)s')
+    config.set('files', 'escaped', '%%(other)s')
+    config.set('files', 'nested', '%(link)s')
+    config.set('files', 'link', '%(other)s')
+    fixed = config.get('files', 'ref')
+    Path(fixed).read_text()
+    default_ref = config.get('files', 'default_ref')
+    Path(default_ref).read_text()
+    escaped = config.get('files', 'escaped')
+    Path(escaped).read_text()
+    nested = config.get('files', 'nested')
+    Path(nested).read_text()  # finding
+
+def missing_sections_do_not_inherit_defaults(flag):
+    config = Parser()
+    config.add_section('files')
+    value = request.args.get('name')
+    config.set('DEFAULT', 'name', value)
+    if flag:
+        config.remove_section('files')
+    maybe_present = config.get('files', 'name', fallback='fixed.txt')
+    Path(maybe_present).read_text()  # finding
+    config.remove_section('files')
+    removed = config.get('files', 'name', fallback='fixed.txt')
+    Path(removed).read_text()
+    config.add_section('files')
+    restored = config.get('files', 'name', fallback='fixed.txt')
+    Path(restored).read_text()  # finding
+    config.clear()
+    cleared = config.get('files', 'name', fallback='fixed.txt')
+    Path(cleared).read_text()
+    config.read_dict({'files': {}})
+    loaded = config.get('files', 'name', fallback='fixed.txt')
+    Path(loaded).read_text()  # finding
 "#;
     let dirname = tempfile::tempdir().unwrap();
     std::fs::write(dirname.path().join("views.py"), source).unwrap();

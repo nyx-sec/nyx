@@ -92,6 +92,45 @@ pub(in crate::cfg) fn nearest_enclosing_call<'a>(n: Node<'a>, lang: &str) -> Opt
     }
 }
 
+/// Emit recognized nested sinks, keeping the edge into the enclosing expression.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cfg) fn pre_emit_nested_sinks(
+    g: &mut Cfg,
+    ast: Node,
+    lang: &str,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+    analysis_rules: Option<&LangAnalysisRules>,
+    preds: &[NodeIndex],
+    pred_edge: EdgeKind,
+) -> Option<NodeIndex> {
+    let nested_sinks = match lang {
+        "python" => python_pathlib::nested_path_sinks(ast, code),
+        "java" => java_xpath::nested_sinks(ast, code),
+        _ => Vec::new(),
+    };
+    let mut last = None;
+    for call in nested_sinks {
+        let node = push_node(
+            g,
+            StmtKind::Call,
+            call,
+            lang,
+            code,
+            enclosing_func,
+            0,
+            analysis_rules,
+        );
+        if let Some(previous) = last {
+            g.add_edge(previous, node, EdgeKind::Seq);
+        } else {
+            connect_all(g, preds, node, pred_edge);
+        }
+        last = Some(node);
+    }
+    last
+}
+
 /// Step 1 (`pre_emit_arg_source_nodes`): scan the AST, create Source nodes,
 /// wire them to `preds`, and return (effective_preds, synth_bindings,
 /// uses_only_synth_names).
@@ -121,25 +160,18 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let mut bindings: Vec<(usize, String)> = Vec::new();
     let mut uses_only: Vec<String> = Vec::new();
 
-    let nested_sinks = match lang {
-        "python" => python_pathlib::nested_path_sinks(ast, code),
-        "java" => java_xpath::nested_sinks(ast, code),
-        _ => Vec::new(),
-    };
-    for call in nested_sinks {
-        let node = push_node(
-            g,
-            StmtKind::Call,
-            call,
-            lang,
-            code,
-            enclosing_func,
-            0,
-            analysis_rules,
-        );
-        connect_all(g, &effective_preds, node, EdgeKind::Seq);
+    if let Some(last) = pre_emit_nested_sinks(
+        g,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        analysis_rules,
+        preds,
+        EdgeKind::Seq,
+    ) {
         effective_preds.clear();
-        effective_preds.push(node);
+        effective_preds.push(last);
     }
 
     let extra = analysis_rules.and_then(|r| {
@@ -188,7 +220,15 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
         }
     }
 
-    let Some(outer_call) = find_call_node(ast, lang) else {
+    let outer_call = find_call_node(ast, lang).or_else(|| {
+        if lang == "java" {
+            java_xpath::primary_call(ast, code)
+                .filter(|call| java_xpath::expression_sink(*call, code))
+        } else {
+            None
+        }
+    });
+    let Some(outer_call) = outer_call else {
         return (effective_preds, bindings, uses_only);
     };
     // `echo isset($_GET['c']) ? .. : ..`: `isset` / `empty` are not the node's
@@ -223,41 +263,51 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             .collect()
     };
 
-    // Bail on spread/splat arguments where positional mapping is unreliable.
-    // Keyword arguments sit outside the positional numbering (`arg_uses`
-    // skips them, see `extract_arg_uses`), so they are skipped rather than
-    // bailing: `check_output("ls " + request.args["d"], shell=True)` still
-    // binds its positional source.
-    for child in &children {
-        let k = child.fkind();
-        if k == "spread_element"
-            || k == "list_splat"
-            || k == "splat_argument"
-            || k == "hash_splat_argument"
-        {
-            return (effective_preds, bindings, uses_only);
-        }
+    let xpath_keyword_value = if lang == "python"
+        && let Some(keyword) = python_shapes::xpath_expression_keyword(call_ast, code)
+        && let python_shapes::XPathKeywordArgument::Value(value) =
+            python_shapes::xpath_keyword_argument(call_ast, keyword, code)
+    {
+        Some(value)
+    } else {
+        None
+    };
+    let pathlib_receiver = (lang == "python")
+        .then(|| python_pathlib::sink_receiver(call_ast, code))
+        .flatten();
+    let ldap_filter = if lang == "python"
+        && let Some((_, value)) = python_shapes::ldap_filter_keyword(call_ast, code)
+        && matches!(
+            python_shapes::ldap_value_shape(ast, code),
+            Some(PythonValue::LdapSearch(_))
+        ) {
+        Some(value)
+    } else {
+        None
+    };
+    let synthetic_arg = xpath_keyword_value.or(pathlib_receiver).or(ldap_filter);
+
+    // Synthetic operands retain their slots even when a splat hides positional arguments.
+    let positional_splat = children.iter().any(|child| {
+        matches!(
+            child.fkind(),
+            "spread_element" | "list_splat" | "splat_argument" | "hash_splat_argument"
+        )
+    });
+    if positional_splat && synthetic_arg.is_none() {
+        return (effective_preds, bindings, uses_only);
     }
     let mut children: Vec<_> = children
         .into_iter()
         .filter(|c| {
-            !matches!(
-                c.fkind(),
-                "keyword_argument" | "dictionary_splat" | "named_argument"
-            )
+            !positional_splat
+                && !matches!(
+                    c.fkind(),
+                    "keyword_argument" | "dictionary_splat" | "named_argument"
+                )
         })
         .collect();
-    if lang == "python"
-        && let Some(keyword) =
-            python_shapes::xpath_expression_keyword(call_ast, code).or_else(|| {
-                matches!(
-                    python_shapes::ldap_value_shape(ast, code),
-                    Some(PythonValue::LdapSearch(_))
-                )
-                .then_some("search_filter")
-            })
-        && let Some(value) = python_shapes::keyword_arg_value(call_ast, keyword, code)
-    {
+    if let Some(value) = synthetic_arg {
         children.push(value);
     }
 

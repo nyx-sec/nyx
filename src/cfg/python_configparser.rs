@@ -1,7 +1,8 @@
 use super::python_bindings::{BINDINGS, PythonBindings, unparen};
 use super::python_literal_collections::string_key;
-use super::{PythonConfigAccess, PythonConfigKey};
+use super::{PythonConfigAccess, PythonConfigInterpolation, PythonConfigKey};
 use smallvec::SmallVec;
+use std::collections::BTreeSet;
 use tree_sitter::Node;
 
 fn arguments(call: Node) -> Option<SmallVec<[Node; 3]>> {
@@ -45,6 +46,23 @@ fn bound_string<'a>(expr: Node, code: &'a [u8], bindings: &PythonBindings) -> Op
     None
 }
 
+fn interpolation_references(mut text: &str) -> Option<BTreeSet<Box<str>>> {
+    let mut options = BTreeSet::new();
+    while let Some((_, after_percent)) = text.split_once('%') {
+        if let Some(rest) = after_percent.strip_prefix('%') {
+            text = rest;
+        } else {
+            let (name, rest) = after_percent.strip_prefix('(')?.split_once(')')?;
+            text = rest.strip_prefix('s')?;
+            if name.is_empty() {
+                return None;
+            }
+            options.insert(name.to_lowercase().into_boxed_str());
+        }
+    }
+    Some(options)
+}
+
 /// Match the outer call so a nested read is never mistaken for a wrapper's result.
 pub(super) fn access(ast: Node, outer: Node, code: &[u8]) -> Option<PythonConfigAccess> {
     let mut expr = ast;
@@ -64,7 +82,7 @@ pub(super) fn access(ast: Node, outer: Node, code: &[u8]) -> Option<PythonConfig
         .ok()?;
     if !matches!(
         method,
-        "get" | "set" | "remove_option" | "remove_section" | "clear"
+        "get" | "set" | "add_section" | "remove_option" | "remove_section" | "clear"
     ) {
         return None;
     }
@@ -113,14 +131,24 @@ pub(super) fn access(ast: Node, outer: Node, code: &[u8]) -> Option<PythonConfig
             ("set", [section, option, value])
                 if matches!(unparen(*value).kind(), "identifier" | "string") =>
             {
-                let may_interpolate = interpolate
-                    && !bound_string(*value, code, bindings)
-                        .is_some_and(|text| !text.contains('%'));
+                let interpolation = if interpolate {
+                    bound_string(*value, code, bindings)
+                        .and_then(interpolation_references)
+                        .map_or(
+                            PythonConfigInterpolation::Unknown,
+                            PythonConfigInterpolation::References,
+                        )
+                } else {
+                    PythonConfigInterpolation::References(BTreeSet::new())
+                };
                 Some(PythonConfigAccess::Set {
                     key: key(*section, *option)?,
-                    may_interpolate,
+                    interpolation,
                 })
             }
+            ("add_section", [section]) => Some(PythonConfigAccess::AddSection(
+                bound_string(*section, code, bindings)?.into(),
+            )),
             ("remove_option", [section, option]) => {
                 Some(PythonConfigAccess::RemoveOption(key(*section, *option)?))
             }
