@@ -722,7 +722,8 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some((start, end)) = inner_callee_span
         && let Some(inner) = ast.descendant_for_byte_range(start, end)
         && inner.byte_range() == (start..end)
-        && python_shapes::xpath_expression_keyword(inner, code).is_some()
+        && (python_shapes::xpath_expression_keyword(inner, code).is_some()
+            || python_pathlib::sink_receiver(inner, code).is_some())
     {
         call_ast = Some(inner);
     }
@@ -876,7 +877,8 @@ pub(in crate::cfg) fn push_node<'a>(
     let mut sink_payload_args = java_response_format_payload;
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
-    let mut xpath_keyword_uses = None;
+    let mut xpath_keyword_arg = None;
+    let mut xpath_gate_labelled = false;
     // Gates run when no flat `Sink` label is already present, OR when a
     // matching gate restricts the payload-arg set on top of an existing flat
     // sink.  Source / Sanitizer labels are orthogonal — a callee like
@@ -1078,20 +1080,31 @@ pub(in crate::cfg) fn push_node<'a>(
                     } else {
                         None
                     };
-                    // A literal XPath expression supplied by keyword still
-                    // occupies the payload role, even with no identifiers.
-                    // Carry an empty destination filter so data bound by
-                    // other keywords cannot reach the flat XPath sink.
-                    let xpath_keyword_payload = py_arity.is_some()
-                        && gm.label == DataLabel::Sink(Cap::XPATH_INJECTION)
-                        && gm
-                            .object_destination_fields
-                            .iter()
-                            .any(|kw| has_keyword_arg(cn, kw, code));
+                    let xpath_keyword = (lang == "python"
+                        && gm.label == DataLabel::Sink(Cap::XPATH_INJECTION))
+                    .then(|| python_shapes::xpath_expression_keyword(cn, code))
+                    .flatten();
+                    let xpath_argument =
+                        xpath_keyword.map(|kw| python_shapes::xpath_keyword_argument(cn, kw, code));
+                    let xpath_value = match xpath_argument {
+                        Some(python_shapes::XPathKeywordArgument::Value(value)) => Some(value),
+                        _ => None,
+                    };
+                    let positional_payload =
+                        py_arity.is_some_and(|arity| gm.payload_args.iter().any(|&p| p < arity));
+                    let xpath_splat_payload = xpath_keyword.is_some()
+                        && xpath_value.is_none()
+                        && (py_arity.is_none()
+                            || (!positional_payload
+                                && matches!(
+                                    xpath_argument,
+                                    Some(python_shapes::XPathKeywordArgument::Unresolved)
+                                )));
                     if let Some(arity) = py_arity
                         && gm.payload_args != crate::labels::ALL_ARGS_PAYLOAD
                         && gm.payload_args.iter().all(|&p| p >= arity)
-                        && !xpath_keyword_payload
+                        && xpath_value.is_none()
+                        && !xpath_splat_payload
                         && extract_destination_kwarg_pairs(cn, gm.object_destination_fields, code)
                             .is_empty()
                     {
@@ -1143,7 +1156,20 @@ pub(in crate::cfg) fn push_node<'a>(
                     // a specific destination field.
                     let mut dest_uses: Option<Vec<String>> = None;
                     let mut dest_fields: Vec<String> = Vec::new();
-                    if !gm.object_destination_fields.is_empty() {
+                    if xpath_keyword.is_some() {
+                        if let Some(value) = xpath_value {
+                            // The dedicated group holds just the expression,
+                            // including sources with no named SSA definition.
+                            let pos = py_arity.unwrap_or(0);
+                            xpath_keyword_arg = Some((value, pos));
+                            payload_vec.clear();
+                            payload_vec.push(pos);
+                        } else if xpath_splat_payload {
+                            payload_vec.clear();
+                        }
+                        xpath_gate_labelled = true;
+                        sink_reaching_uses = None;
+                    } else if !gm.object_destination_fields.is_empty() {
                         let mut all_pairs: Vec<(String, String)> = Vec::new();
                         let mut had_object_match = false;
                         for &pos in gm.payload_args {
@@ -1184,26 +1210,9 @@ pub(in crate::cfg) fn push_node<'a>(
                         if let Some(arity) = py_arity {
                             payload_vec.retain(|&p| p < arity);
                         }
-                        let mut kwarg_pairs =
+                        let kwarg_pairs =
                             extract_destination_kwarg_pairs(cn, gm.object_destination_fields, code);
-                        if xpath_keyword_payload {
-                            xpath_keyword_uses =
-                                Some(kwarg_pairs.iter().map(|(_, name)| name.clone()).collect());
-                            if let Some(arity) = py_arity
-                                && let Some(keyword) =
-                                    python_shapes::xpath_expression_keyword(cn, code)
-                                && let Some(value) =
-                                    python_shapes::keyword_arg_value(cn, keyword, code)
-                                && matches!(
-                                    first_member_label(value, lang, code, extra),
-                                    Some(DataLabel::Source(_))
-                                )
-                            {
-                                kwarg_pairs
-                                    .push((keyword.to_owned(), arg_source_placeholder(arity)));
-                            }
-                        }
-                        if xpath_keyword_payload || !kwarg_pairs.is_empty() {
+                        if !kwarg_pairs.is_empty() {
                             let arity = extract_arg_uses(cn, code).len();
                             if !payload_vec.contains(&arity) {
                                 payload_vec.push(arity);
@@ -1215,7 +1224,7 @@ pub(in crate::cfg) fn push_node<'a>(
                             }
                         }
 
-                        if had_object_match || xpath_keyword_payload || !all_pairs.is_empty() {
+                        if had_object_match || !all_pairs.is_empty() {
                             let (fields, vars): (Vec<String>, Vec<String>) =
                                 all_pairs.into_iter().unzip();
                             dest_uses = Some(vars);
@@ -1227,15 +1236,6 @@ pub(in crate::cfg) fn push_node<'a>(
                         crate::labels::DataLabel::Sink(c) => c,
                         _ => crate::labels::Cap::empty(),
                     };
-                    if lang == "python"
-                        && label_caps == Cap::XPATH_INJECTION
-                        && python_shapes::xpath_expression_keyword(cn, code).is_some()
-                    {
-                        // Argument groups now belong to this call even when it
-                        // is wrapped. Keep synthetic sources in those groups.
-                        sink_reaching_uses = None;
-                    }
-
                     for &p in &payload_vec {
                         if !union_payload.contains(&p) {
                             union_payload.push(p);
@@ -1910,14 +1910,36 @@ pub(in crate::cfg) fn push_node<'a>(
     // its sink label after SSA resolves the receiver type.
     let java_exists_call =
         lang == "java" && call_ast.is_some_and(|call| java_is_exists_call(call, code));
-    let python_path_call = lang == "python"
-        && matches!(kind, StmtKind::If | StmtKind::Loop)
-        && call_ast.is_some_and(|call| python_pathlib::is_path_sink_call(call, code));
+    let pathlib_operand = call_ast.filter(|_| lang == "python").and_then(|call| {
+        let receiver = python_pathlib::sink_receiver(call, code)?;
+        Some((receiver, python_positional_arity(call).unwrap_or(0)))
+    });
+    if pathlib_operand.is_some() {
+        // The receiver-only sink is emitted after SSA computes its taint.
+        // A flat FILE_IO label would also treat ordinary method args as paths.
+        labels.retain_mut(|label| match label {
+            DataLabel::Sink(caps) => {
+                *caps &= !crate::labels::Cap::FILE_IO;
+                !caps.is_empty()
+            }
+            _ => true,
+        });
+    }
+    let ldap_value = (lang == "python")
+        .then(|| python_shapes::ldap_value_shape(ast, code))
+        .flatten();
+    let ldap_keyword_operand = match ldap_value {
+        Some(PythonValue::LdapSearch(_)) => call_ast.and_then(|call| {
+            let (_, value) = python_shapes::ldap_filter_keyword(call, code)?;
+            Some((value, python_positional_arity(call).unwrap_or(0)))
+        }),
+        _ => None,
+    };
     let mut callee = if kind == StmtKind::Call
         || !labels.is_empty()
         || header_call_propagates
         || java_exists_call
-        || python_path_call
+        || pathlib_operand.is_some()
     {
         Some(text.clone())
     } else {
@@ -1963,20 +1985,28 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             anchor_span.map(|s| (s, text.as_str()))
         };
-        nested_calls::build_nested_call_tree(ast, lang, code, anchor, extra)
+        nested_calls::build_nested_call_tree(
+            ast,
+            lang,
+            code,
+            anchor,
+            xpath_keyword_arg
+                .or(pathlib_operand)
+                .or(ldap_keyword_operand),
+            extra,
+        )
     } else {
         None
     };
-    // The nested-call builder classifies by callee text. Carry the verified
-    // formatter sink onto its anchor so that inline sources and sanitizers
-    // are handled per argument.
-    if java_response_format_sink
+    // Carry the verified sink onto its anchor so that inline sources and
+    // sanitizers are handled per argument.
+    if (java_response_format_sink || xpath_gate_labelled || pathlib_operand.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
-        let formatter = &mut tree.calls[usize::from(anchor)];
-        formatter.label_sink = true;
-        formatter.labelled = true;
+        let sink = &mut tree.calls[usize::from(anchor)];
+        sink.label_sink = true;
+        sink.labelled = true;
     }
 
     let ConditionFacts {
@@ -2070,10 +2100,12 @@ pub(in crate::cfg) fn push_node<'a>(
         && matches!(lang, "c" | "cpp");
 
     let python_value = if lang == "python" {
-        if python_literal_collections::assignment_reads_constant_key(ast, code) {
+        if let Some((_, position)) = pathlib_operand {
+            Some(PythonValue::PathlibSink(position))
+        } else if python_literal_collections::assignment_reads_constant_key(ast, code) {
             Some(PythonValue::ConstantDictRead)
         } else {
-            python_shapes::ldap_value_shape(ast, code)
+            ldap_value
         }
     } else {
         None
@@ -2082,7 +2114,12 @@ pub(in crate::cfg) fn push_node<'a>(
         // The `isset` call is not the callee, so its arguments are not the
         // echo's arguments.
         Vec::new()
-    } else if kind == StmtKind::Call || sink_payload_args.is_some() || c_header_call {
+    } else if kind == StmtKind::Call
+        || sink_payload_args.is_some()
+        || c_header_call
+        || pathlib_operand.is_some()
+        || ldap_keyword_operand.is_some()
+    {
         call_ast
             .or(narrowed_query_call)
             .map(|cn| extract_arg_uses(cn, code))
@@ -2090,21 +2127,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
-    // An explicit XPath expression keyword gets its own SSA operand.
-    // The generic implicit-argument group omits identifiers that also
-    // occur positionally, as in `elementpath.select(value, path=value)`.
-    if let Some(uses) = xpath_keyword_uses {
-        arg_uses.push(uses);
-    }
-    if matches!(python_value, Some(PythonValue::LdapSearch(_)))
-        && let Some(call) = call_ast
-        && let Some((_, uses)) = extract_kwargs(call, code)
-            .into_iter()
-            .find(|(name, _)| name == "search_filter")
+    // The argument keeps its own group even if the same identifier
+    // appears in another role, as in `select(value, path=value)`.
+    if let Some((value, _)) = xpath_keyword_arg
+        .or(pathlib_operand)
+        .or(ldap_keyword_operand)
     {
-        arg_uses.push(uses);
+        let mut idents = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(value, code, &mut idents, &mut paths);
+        paths.extend(idents);
+        arg_uses.push(paths);
     }
-
     // String-literal values at each positional argument, parallel to
     // `arg_uses`.  Populated whenever there is a call AST so downstream
     // passes (static-map, symex, sink suppression) can consume literals
@@ -2201,13 +2235,14 @@ pub(in crate::cfg) fn push_node<'a>(
     };
 
     // Check whether all arguments are syntactic literals (for taint sink suppression).
-    let all_args_literal = if kind == StmtKind::Call && !rust_call_rebound {
-        call_ast
-            .map(|cn| has_only_literal_args(cn, code))
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let all_args_literal =
+        if kind == StmtKind::Call && !rust_call_rebound && pathlib_operand.is_none() {
+            call_ast
+                .map(|cn| has_only_literal_args(cn, code))
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
     // Extract per-argument inner call callees for interprocedural sanitizer resolution.
     // Also extracted for non-Call kinds (e.g. Assign whose RHS is a call like
@@ -2500,8 +2535,8 @@ pub(in crate::cfg) fn push_node<'a>(
         "java" if labels.iter().all(html_escape_only_sink_or_non_sink) => {
             call_ast.and_then(|cn| java_call_receiver_decl_type(cn, code))
         }
-        "python" if call_ast.is_some_and(|cn| python_pathlib::is_path_sink_call(cn, code)) => {
-            call_ast.and_then(|cn| python_pathlib::call_receiver_type(cn, code))
+        "python" if pathlib_operand.is_some() => {
+            Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
@@ -2525,8 +2560,8 @@ pub(in crate::cfg) fn push_node<'a>(
             receiver_decl_class = java_dispatch_class_name(&ty);
             java_receiver_kind_from_declared(cn, &ty, code)
         }),
-        "python" if call_ast.is_some_and(|cn| python_pathlib::is_path_sink_call(cn, code)) => {
-            call_ast.and_then(|cn| python_pathlib::call_receiver_type(cn, code))
+        "python" if pathlib_operand.is_some() => {
+            Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))

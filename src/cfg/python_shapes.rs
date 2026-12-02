@@ -149,6 +149,63 @@ pub(in crate::cfg) fn xpath_expression_keyword(call: Node, code: &[u8]) -> Optio
         .copied()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum XPathKeywordArgument<'tree> {
+    Value(Node<'tree>),
+    Unresolved,
+    Absent,
+}
+
+/// Resolve an explicit XPath keyword or an unpacked dictionary with literal keys.
+pub(super) fn xpath_keyword_argument<'tree>(
+    call: Node<'tree>,
+    keyword: &str,
+    code: &[u8],
+) -> XPathKeywordArgument<'tree> {
+    if let Some(value) = keyword_arg_value(call, keyword, code) {
+        return XPathKeywordArgument::Value(value);
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return XPathKeywordArgument::Absent;
+    };
+    let mut result = XPathKeywordArgument::Absent;
+    for splat in args
+        .named_children(&mut args.walk())
+        .filter(|arg| arg.fkind() == "dictionary_splat")
+    {
+        let literal_value = (|| {
+            let dictionary = unparen(
+                splat
+                    .named_children(&mut splat.walk())
+                    .find(|child| !child.is_extra())?,
+            );
+            if dictionary.fkind() != "dictionary" {
+                return None;
+            }
+            let mut value = None;
+            for pair in dictionary
+                .named_children(&mut dictionary.walk())
+                .filter(|child| !child.is_extra())
+            {
+                let key = super::python_literal_collections::string_key(
+                    pair.child_by_field_name("key")?,
+                    code,
+                )?;
+                if key == keyword {
+                    value = Some(pair.child_by_field_name("value")?);
+                }
+            }
+            Some(value)
+        })();
+        match literal_value {
+            Some(Some(value)) => return XPathKeywordArgument::Value(value),
+            Some(None) => {}
+            None => result = XPathKeywordArgument::Unresolved,
+        }
+    }
+    result
+}
+
 // Match the call whose operands will be retained when the node is lowered.
 pub(in crate::cfg) fn xpath_source_call<'t>(
     ast: Node<'t>,
@@ -200,6 +257,14 @@ pub(super) fn ldap_value_shape(ast: Node, code: &[u8]) -> Option<PythonValue> {
 }
 
 fn value_shape(mut ast: Node, code: &[u8], bindings: &PythonBindings) -> PythonValue {
+    let coroutine_return = ast.kind() == "return_statement"
+        && std::iter::successors(ast.parent(), |node| node.parent())
+            .find(|node| node.kind() == "function_definition")
+            .is_some_and(|function| {
+                function
+                    .child(0)
+                    .is_some_and(|child| child.kind() == "async")
+            });
     if matches!(ast.kind(), "expression_statement" | "return_statement") {
         let Some(child) = ast.named_child(0) else {
             return PythonValue::Other;
@@ -220,10 +285,14 @@ fn value_shape(mut ast: Node, code: &[u8], bindings: &PythonBindings) -> PythonV
     }
     let ast = unparen(ast);
     match ast.kind() {
-        "identifier" => PythonValue::Name,
+        "identifier" if !coroutine_return => PythonValue::Name,
         "call" => ldap_search(ast, code, bindings)
             .map(|search| PythonValue::LdapSearch(Box::new(search)))
-            .or_else(|| factory_shape(ast, code, bindings))
+            .or_else(|| {
+                (!coroutine_return)
+                    .then(|| factory_shape(ast, code, bindings))
+                    .flatten()
+            })
             .unwrap_or(PythonValue::Other),
         _ => PythonValue::Other,
     }
@@ -233,8 +302,9 @@ fn factory_shape(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<P
     let target = call.child_by_field_name("function")?;
     if let Some(path) = bindings.qualify_imported_alias(target, code) {
         return Some(match path.as_str() {
-            "ldap.initialize" | "ldap3.Connection" | "ldap3.core.connection.Connection" => {
-                PythonValue::LdapConstructor
+            "ldap.initialize" => PythonValue::LdapConstructor,
+            "ldap3.Connection" | "ldap3.core.connection.Connection" => {
+                PythonValue::Ldap3Constructor
             }
             _ => PythonValue::ImportedCall(path.into_boxed_str()),
         });
@@ -254,24 +324,28 @@ fn ldap_search(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<Pyt
         return None;
     }
     let receiver = unparen(target.child_by_field_name("object")?);
-    if receiver.kind() != "call" {
-        return None;
-    }
-    let factory = factory_shape(receiver, code, bindings)?;
+    let factory = factory_shape(receiver, code, bindings);
     let arity = positional_args(receiver).map(|args| args.len());
-    let positional = positional_args(call)?.len();
-    let filter_arg = if has_keyword_arg(call, "search_filter", code) {
-        // CFG appends this keyword to the positional groups.
-        positional
-    } else if positional >= 2 {
-        1
-    } else {
-        return None;
+    let positional = super::python_positional_arity(call);
+    let keyword = ldap_filter_keyword(call, code).map(|(name, _)| name);
+    let filter_arg = |name, index| {
+        if keyword == Some(name) {
+            Some(positional.unwrap_or(0))
+        } else {
+            let positional = positional?;
+            (index < positional).then_some(index)
+        }
     };
     Some(PythonLdapSearch {
         factory,
         arity,
-        filter_arg,
+        ldap3_filter_arg: filter_arg("search_filter", 1),
+        python_ldap_filter_arg: filter_arg("filterstr", 2),
+        arguments_unknown: positional.is_none()
+            || call.child_by_field_name("arguments").is_some_and(|args| {
+                args.named_children(&mut args.walk())
+                    .any(|arg| arg.kind() == "dictionary_splat")
+            }),
     })
 }
 
@@ -290,6 +364,23 @@ fn positional_args(call: Node) -> Option<Vec<Node>> {
         }
     }
     Some(out)
+}
+
+/// Give an explicit filter keyword its own argument slot.
+pub(super) fn ldap_filter_keyword<'t>(
+    call: Node<'t>,
+    code: &[u8],
+) -> Option<(&'static str, Node<'t>)> {
+    if !call
+        .child_by_field_name("function")
+        .and_then(|target| target.child_by_field_name("attribute"))
+        .is_some_and(|name| name.utf8_text(code) == Ok("search"))
+    {
+        return None;
+    }
+    ["search_filter", "filterstr"]
+        .into_iter()
+        .find_map(|name| Some((name, keyword_arg_value(call, name, code)?)))
 }
 
 /// Value node of the keyword argument `name`.

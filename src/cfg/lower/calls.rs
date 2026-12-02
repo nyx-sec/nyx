@@ -220,41 +220,51 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             .collect()
     };
 
-    // Bail on spread/splat arguments where positional mapping is unreliable.
-    // Keyword arguments sit outside the positional numbering (`arg_uses`
-    // skips them, see `extract_arg_uses`), so they are skipped rather than
-    // bailing: `check_output("ls " + request.args["d"], shell=True)` still
-    // binds its positional source.
-    for child in &children {
-        let k = child.fkind();
-        if k == "spread_element"
-            || k == "list_splat"
-            || k == "splat_argument"
-            || k == "hash_splat_argument"
-        {
-            return (effective_preds, bindings, uses_only);
-        }
+    let xpath_keyword_value = if lang == "python"
+        && let Some(keyword) = python_shapes::xpath_expression_keyword(call_ast, code)
+        && let python_shapes::XPathKeywordArgument::Value(value) =
+            python_shapes::xpath_keyword_argument(call_ast, keyword, code)
+    {
+        Some(value)
+    } else {
+        None
+    };
+    let pathlib_receiver = (lang == "python")
+        .then(|| python_pathlib::sink_receiver(call_ast, code))
+        .flatten();
+    let ldap_filter = if lang == "python"
+        && let Some((_, value)) = python_shapes::ldap_filter_keyword(call_ast, code)
+        && matches!(
+            python_shapes::ldap_value_shape(ast, code),
+            Some(PythonValue::LdapSearch(_))
+        ) {
+        Some(value)
+    } else {
+        None
+    };
+    let synthetic_arg = xpath_keyword_value.or(pathlib_receiver).or(ldap_filter);
+
+    // Synthetic operands retain their slots even when a splat hides positional arguments.
+    let positional_splat = children.iter().any(|child| {
+        matches!(
+            child.fkind(),
+            "spread_element" | "list_splat" | "splat_argument" | "hash_splat_argument"
+        )
+    });
+    if positional_splat && synthetic_arg.is_none() {
+        return (effective_preds, bindings, uses_only);
     }
     let mut children: Vec<_> = children
         .into_iter()
         .filter(|c| {
-            !matches!(
-                c.fkind(),
-                "keyword_argument" | "dictionary_splat" | "named_argument"
-            )
+            !positional_splat
+                && !matches!(
+                    c.fkind(),
+                    "keyword_argument" | "dictionary_splat" | "named_argument"
+                )
         })
         .collect();
-    if lang == "python"
-        && let Some(keyword) =
-            python_shapes::xpath_expression_keyword(call_ast, code).or_else(|| {
-                matches!(
-                    python_shapes::ldap_value_shape(ast, code),
-                    Some(PythonValue::LdapSearch(_))
-                )
-                .then_some("search_filter")
-            })
-        && let Some(value) = python_shapes::keyword_arg_value(call_ast, keyword, code)
-    {
+    if let Some(value) = synthetic_arg {
         children.push(value);
     }
 

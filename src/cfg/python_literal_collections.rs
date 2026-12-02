@@ -24,7 +24,8 @@ fn references(node: Node, name: &str, code: &[u8]) -> bool {
 
 fn subscript(node: Node) -> Option<(Node, Node)> {
     let node = unwrap_parens(node);
-    if node.kind() != "subscript" {
+    // Even one index becomes a tuple when the brackets contain a comma.
+    if node.kind() != "subscript" || node.children(&mut node.walk()).any(|n| n.kind() == ",") {
         return None;
     }
     let base = node.child_by_field_name("value")?;
@@ -37,7 +38,7 @@ fn name_is(node: Node, name: &str, code: &[u8]) -> bool {
     node.kind() == "identifier" && node.utf8_text(code).ok() == Some(name)
 }
 
-fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unwrap_parens(node);
     let raw = (node.kind() == "string").then(|| node.utf8_text(code).ok())??;
     let quote = raw.as_bytes().first().copied()? as char;

@@ -54,6 +54,7 @@ struct Binding {
 
 enum BindingKind {
     Import(String),
+    RelativeImport(String),
     Value(Span),
     Parameter(Span),
     ModuleFunction,
@@ -105,14 +106,29 @@ impl PythonBindings {
                     }
                 }
                 "named_expression" | "as_pattern" => {
-                    let field = if node.kind() == "named_expression" {
-                        "name"
+                    let (field, context) = if node.kind() == "named_expression" {
+                        // Comprehension walrus targets and definitions'
+                        // default expressions belong to the enclosing scope.
+                        let mut context = parent;
+                        for scope in std::iter::successors(Some(parent), |n| n.parent())
+                            .filter(|n| is_scope(*n))
+                        {
+                            if !is_comprehension(scope)
+                                && scope
+                                    .child_by_field_name("body")
+                                    .is_none_or(|body| node.end_byte() > body.start_byte())
+                            {
+                                break;
+                            }
+                            context = scope.parent().unwrap_or(scope);
+                        }
+                        ("name", context)
                     } else {
-                        "alias"
+                        ("alias", parent)
                     };
                     if let Some(target) = node.child_by_field_name(field) {
                         visit_targets(target, &mut |name| {
-                            record(&mut index, name, BindingKind::Shadow);
+                            index.record(context, name, node.end_byte(), BindingKind::Shadow, code);
                         });
                     }
                 }
@@ -213,6 +229,7 @@ impl PythonBindings {
     }
 
     /// Resolve an imported callable through a bounded chain of simple aliases.
+    /// Package-relative targets retain their leading dots.
     pub(super) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
         fn resolve(
             bindings: &PythonBindings,
@@ -235,10 +252,17 @@ impl PythonBindings {
                 path.push_str(attr);
                 return Some(path);
             }
-            bindings.qualify_imported(expression, code).or_else(|| {
-                let value = bindings.assigned_value(expression, code)?;
-                resolve(bindings, value, code, remaining - 1)
-            })
+            if expression.kind() != "identifier" {
+                return None;
+            }
+            match &bindings.resolve(expression, code)?.kind {
+                BindingKind::Import(path) | BindingKind::RelativeImport(path) => Some(path.clone()),
+                BindingKind::Value(span) => {
+                    let value = node_at_span(expression, *span)?;
+                    resolve(bindings, value, code, remaining - 1)
+                }
+                _ => None,
+            }
         }
 
         if self.has_non_ascii_identifiers {
@@ -342,6 +366,20 @@ impl PythonBindings {
                 continue;
             };
             let kind = match module {
+                Some(module) if module.kind() == "relative_import" => {
+                    let Ok(module) = module.utf8_text(code) else {
+                        continue;
+                    };
+                    let mut qualified: String = module
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    if !qualified.ends_with('.') {
+                        qualified.push('.');
+                    }
+                    qualified.push_str(path);
+                    BindingKind::RelativeImport(qualified)
+                }
                 Some(module) if module.kind() != "dotted_name" => BindingKind::Shadow,
                 Some(module) => {
                     let Ok(module) = module.utf8_text(code) else {
@@ -481,11 +519,14 @@ fn span(node: Node) -> Span {
 fn is_scope(node: Node) -> bool {
     matches!(
         node.kind(),
-        "module"
-            | "function_definition"
-            | "class_definition"
-            | "lambda"
-            | "list_comprehension"
+        "module" | "function_definition" | "class_definition" | "lambda"
+    ) || is_comprehension(node)
+}
+
+fn is_comprehension(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "list_comprehension"
             | "dictionary_comprehension"
             | "set_comprehension"
             | "generator_expression"
