@@ -167,10 +167,11 @@ use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
     java_call_receiver_decl_type, java_getconnection_receiver_is_borrowed, java_is_exists_call,
     java_local_initialization, java_stream_source_is_local, java_subtree_assigns,
-    resolve_java_field_declared_type, resolve_java_var_declared_type,
+    java_type_refers_to, resolve_java_field_declared_type, resolve_java_var_declared_type,
 };
 pub(crate) use language::java_types::{
-    java_call_uses_lang_math, java_receiver_declared_type, java_type_leaf, java_type_refers_to,
+    java_call_uses_lang_math, java_declared_type_refers_to, java_receiver_declared_type,
+    java_type_leaf,
 };
 #[cfg(not(feature = "dynamic"))]
 use language::java_types::{java_decl_defines_var, java_local_initializer};
@@ -190,7 +191,10 @@ use lower::stores::collect_js_declared_names;
 use lower::stores::go_body_takes_address_of_name;
 #[cfg(feature = "dynamic")]
 use lower::with_dynamic::build_sub;
-pub use model::call::{CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigKey};
+pub use model::call::{
+    CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigInterpolation,
+    PythonConfigKey,
+};
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;
 pub use model::condition::{BinOp, CondArith, CondCall, CondVal, NullCheck};
