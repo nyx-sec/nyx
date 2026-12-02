@@ -5,7 +5,9 @@ use crate::taint::ssa_transfer::calls::inline_analysis::inline_analyse_callee;
 use crate::taint::ssa_transfer::calls::promise::{
     try_apply_promise_callback, try_apply_promise_combinator,
 };
-use crate::taint::ssa_transfer::calls::resolve::python_call_returns_ldap_client;
+use crate::taint::ssa_transfer::calls::resolve::{
+    python_call_returns_ldap_client, python_imported_method_source,
+};
 use crate::taint::ssa_transfer::flow::abstract_values::{
     forget_abstract_value, has_source_label_on_node,
 };
@@ -444,6 +446,21 @@ pub(super) fn transfer_call(
     // Check for source labels first
     let mut return_bits = Cap::empty();
     let mut return_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+    let imported_source = info
+        .call
+        .python_imported_method
+        .as_ref()
+        .map_or(Cap::empty(), |target| {
+            python_imported_method_source(transfer, target)
+        });
+    if !has_source_label && !imported_source.is_empty() {
+        return_bits |= imported_source;
+        return_origins.push(TaintOrigin {
+            node: inst.cfg_node,
+            source_kind: crate::labels::infer_source_kind(imported_source, callee),
+            source_span: None,
+        });
+    }
 
     // Phase 08 / Phase 14 — URL-builder path-arg taint propagation.
     // Per-language `(base, path)` URL builders that don't carry a
@@ -2349,7 +2366,7 @@ pub(super) fn transfer_call(
             VarTaint {
                 caps: return_bits,
                 origins: return_origins,
-                uses_summary: resolved_callee,
+                uses_summary: resolved_callee || !imported_source.is_empty(),
             },
         );
     }

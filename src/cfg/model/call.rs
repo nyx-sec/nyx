@@ -47,6 +47,13 @@ pub struct PythonConfigKey {
     pub option: Box<str>,
 }
 
+/// An instance call whose receiver was built at an exact imported class path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonImportedMethod {
+    pub class: Box<str>,
+    pub method: Box<str>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
@@ -92,6 +99,8 @@ pub struct CallMeta {
     pub receiver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_config_access: Option<Box<PythonConfigAccess>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_imported_method: Option<Box<PythonImportedMethod>>,
     /// For gated sinks: which argument positions carry the tainted payload.
     /// When `Some`, only variables from these `arg_uses` positions are checked
     /// for taint.  `None` = all arguments are payload (default).

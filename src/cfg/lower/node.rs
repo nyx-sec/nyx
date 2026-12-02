@@ -78,6 +78,16 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
+    if lang == "python"
+        && labels.is_empty()
+        && let Some(source) = scope
+            .and_then(|node| find_call_node(node, lang))
+            .and_then(|call| python_request::typed_accessor_source(call, code))
+        && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
+    {
+        labels.push(label);
+        text = format!("{source}.get");
+    }
 
     // Resolve Java sinks that depend on receiver and overload before looking
     // for nested labels, so an inline source or sanitizer keeps its own call.
@@ -1994,12 +2004,20 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let python_imported_method = if lang == "python" && inner_callee_span.is_none() {
+        call_ast
+            .and_then(|call| python_request::imported_method(call, code))
+            .map(Box::new)
+    } else {
+        None
+    };
     let mut callee = (java_list_literal.is_none()
         && (kind == StmtKind::Call
             || !labels.is_empty()
             || header_call_propagates
             || java_exists_call
             || python_path_call
+            || python_imported_method.is_some()
             || python_config_access.is_some()))
     .then(|| text.clone());
     // C / C++ `cmp(a, b)` where `cmp` is a function-pointer variable or
@@ -2164,6 +2182,7 @@ pub(in crate::cfg) fn push_node<'a>(
         || sink_payload_args.is_some()
         || c_header_call
         || python_config_access.is_some()
+        || python_imported_method.is_some()
     {
         call_ast
             .or(narrowed_query_call)
@@ -2672,6 +2691,7 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_uses,
             receiver,
             python_config_access,
+            python_imported_method,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
@@ -2787,6 +2807,7 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_uses,
             receiver,
             python_config_access,
+            python_imported_method,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
