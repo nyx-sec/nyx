@@ -18,6 +18,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"pathlib",
             b"elementpath",
             b"configparser",
+            b"lxml",
         ]
         .into_iter()
         .any(mentions))
@@ -59,9 +60,15 @@ enum BindingKind {
     Import(String),
     RelativeImport(String),
     Value(Span),
+    Iteration(Span),
     Parameter(Span),
     ModuleFunction,
     Shadow,
+}
+
+pub(super) enum LocalValue<'tree> {
+    Assignment(Node<'tree>),
+    Iteration(Node<'tree>),
 }
 
 impl PythonBindings {
@@ -78,10 +85,12 @@ impl PythonBindings {
                 index.record(parent, target, node.end_byte(), kind, code);
             };
             match node.kind() {
-                "identifier" if !ascii_source => {
-                    index.has_non_ascii_identifiers |= code
-                        .get(node.byte_range())
-                        .is_some_and(|name| !name.is_ascii());
+                "identifier" => {
+                    if let Some(name) = code.get(node.byte_range()) {
+                        index.has_non_ascii_identifiers |= !ascii_source && !name.is_ascii();
+                        // A setter can be assigned or imported under another name.
+                        index.uses_attribute_setter |= matches!(name, b"setattr" | b"delattr");
+                    }
                 }
                 "import_statement" | "import_from_statement" => {
                     index.record_imports(node, parent, code);
@@ -114,15 +123,20 @@ impl PythonBindings {
                 }
                 "augmented_assignment" | "for_statement" | "for_in_clause" => {
                     if let Some(left) = node.child_by_field_name("left") {
-                        // A for statement evaluates its iterable before it binds the target.
-                        let position = if node.kind() == "for_statement" {
-                            node.child_by_field_name("right")
-                                .map_or(left.end_byte(), |right| right.end_byte())
-                        } else {
-                            left.end_byte()
-                        };
+                        // A for statement evaluates its iterable before binding its target.
+                        let iterable = (node.kind() == "for_statement")
+                            .then(|| node.child_by_field_name("right"))
+                            .flatten();
+                        let position = iterable.map_or(left.end_byte(), |right| right.end_byte());
                         visit_targets(left, &mut |name| {
-                            index.record(parent, name, position, BindingKind::Shadow, code);
+                            let kind = if left.kind() == "identifier" {
+                                iterable.map_or(BindingKind::Shadow, |right| {
+                                    BindingKind::Iteration(span(right))
+                                })
+                            } else {
+                                BindingKind::Shadow
+                            };
+                            index.record(parent, name, position, kind, code);
                         });
                     }
                 }
@@ -226,12 +240,65 @@ impl PythonBindings {
         self.imports.contains(module)
     }
 
-    /// Attribute writes may affect a receiver through an alias.
+    /// A proof that depends on native methods can rule out visible
+    /// attribute writes, including writes through aliases.
     pub(super) fn attributes_may_be_written(&self, names: &[&str]) -> bool {
         self.uses_attribute_setter
             || names
                 .iter()
                 .any(|name| self.written_attributes.contains(*name))
+    }
+
+    /// Check every possible origin of a local value, including writes from
+    /// different branches and prior loop iterations. Unsupported origins
+    /// (parameters, captures, imports, destructuring) fail the proof.
+    pub(super) fn all_local_values<'tree>(
+        &self,
+        identifier: Node<'tree>,
+        code: &[u8],
+        mut predicate: impl FnMut(LocalValue<'tree>) -> bool,
+    ) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                bindings.iter().all(|binding| match binding.kind {
+                    BindingKind::Value(span) => node_at_span(identifier, span)
+                        .is_some_and(|value| predicate(LocalValue::Assignment(value))),
+                    BindingKind::Iteration(span) => node_at_span(identifier, span)
+                        .is_some_and(|value| predicate(LocalValue::Iteration(value))),
+                    _ => false,
+                })
+            })
+    }
+
+    pub(super) fn local_unchanged_since(
+        &self,
+        identifier: Node,
+        start: usize,
+        code: &[u8],
+    ) -> bool {
+        self.local_bindings(identifier, code)
+            .is_some_and(|bindings| {
+                bindings.iter().all(|binding| {
+                    binding.position < start || binding.position > identifier.start_byte()
+                })
+            })
+    }
+
+    fn local_bindings(&self, identifier: Node, code: &[u8]) -> Option<&[Binding]> {
+        if identifier.kind() != "identifier" || self.has_non_ascii_identifiers {
+            return None;
+        }
+        let name = identifier.utf8_text(code).ok()?;
+        if self.external_writes.contains(name) {
+            return None;
+        }
+        let scope = std::iter::successors(identifier.parent(), |node| node.parent())
+            .find(|&node| is_scope(node));
+        scope
+            .filter(|node| node.kind() == "function_definition")
+            .and_then(|node| self.scopes.get(&node.id()))
+            .and_then(|scope| scope.get(name))
+            .map(Vec::as_slice)
     }
 
     /// Resolve a name or attribute rooted in a visible absolute import.
@@ -447,7 +514,7 @@ impl PythonBindings {
         if target.kind() == "attribute" {
             if let Some(name) = target
                 .child_by_field_name("attribute")
-                .and_then(|name| name.utf8_text(code).ok())
+                .and_then(|node| node.utf8_text(code).ok())
             {
                 self.written_attributes.insert(name.to_owned());
             }
