@@ -1,7 +1,7 @@
 use super::anon_fn_name;
 use super::conditions::unwrap_parens;
 use crate::cfg::fast_kind::{FastKind, lookup_node};
-use crate::labels::{DataLabel, Kind, classify, lookup};
+use crate::labels::{Cap, DataLabel, Kind, classify, lookup};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use tree_sitter::Node;
@@ -1027,6 +1027,16 @@ pub(crate) fn first_member_label(
     code: &[u8],
     extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> Option<DataLabel> {
+    first_member_label_with_node(n, lang, code, extra_labels).map(|(label, _)| label)
+}
+
+/// Like [`first_member_label`], with the AST node that supplied the label.
+pub(super) fn first_member_label_with_node<'a>(
+    n: Node<'a>,
+    lang: &str,
+    code: &[u8],
+    extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<(DataLabel, Node<'a>)> {
     match n.fkind() {
         "member_expression" | "attribute" | "selector_expression" => {
             if let Some(full) = member_expr_text_full(n, code) {
@@ -1058,7 +1068,7 @@ pub(crate) fn first_member_label(
                             || (matches!(lbl, DataLabel::Source(_))
                                 && long_source_path_ok(candidate))
                         {
-                            return Some(lbl);
+                            return Some((lbl, n));
                         }
                     }
                     match candidate.rsplit_once('.') {
@@ -1089,15 +1099,15 @@ pub(crate) fn first_member_label(
                 if let Some(txt) = text_of(obj, code)
                     && let Some(lbl @ DataLabel::Source(_)) = classify(lang, &txt, extra_labels)
                 {
-                    return Some(lbl);
+                    return Some((lbl, obj));
                 }
                 // Recurse into the object for nested member accesses, but
                 // keep the same Source-only restriction as above by passing
                 // through the dedicated source-only walker.
-                if let Some(lbl @ DataLabel::Source(_)) =
-                    first_member_label(obj, lang, code, extra_labels)
+                if let Some(source @ (DataLabel::Source(_), _)) =
+                    first_member_label_with_node(obj, lang, code, extra_labels)
                 {
-                    return Some(lbl);
+                    return Some(source);
                 }
             }
             // Suppress further descent into this subscript node, the outer
@@ -1120,29 +1130,32 @@ pub(crate) fn first_member_label(
     // page's own origin parts, which are not redirect input) must not hide a
     // full source later in the same expression, so keep scanning and union
     // the caps of every source seen.
-    let mut partial: Option<crate::labels::Cap> = None;
+    let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
-        let lbl = first_member_label(child, lang, code, extra_labels);
-        if assign_target == Some(child.id()) && !matches!(lbl, Some(DataLabel::Sink(_))) {
+        let label = first_member_label_with_node(child, lang, code, extra_labels);
+        if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
         }
-        match lbl {
-            Some(DataLabel::Source(c)) if c != crate::labels::Cap::all() => {
-                partial = Some(partial.map_or(c, |p| p | c));
+        match label {
+            Some((DataLabel::Source(c), member)) if c != Cap::all() => {
+                partial = Some(partial.map_or((c, member), |(caps, first)| (caps | c, first)));
             }
-            Some(DataLabel::Source(c)) => {
-                return Some(DataLabel::Source(partial.map_or(c, |p| p | c)));
+            Some((DataLabel::Source(c), member)) => {
+                return Some((
+                    DataLabel::Source(partial.map_or(c, |(caps, _)| caps | c)),
+                    member,
+                ));
             }
             Some(other) => {
                 return match partial {
-                    Some(p) => Some(DataLabel::Source(p)),
+                    Some((caps, member)) => Some((DataLabel::Source(caps), member)),
                     None => Some(other),
                 };
             }
             None => {}
         }
     }
-    partial.map(DataLabel::Source)
+    partial.map(|(caps, member)| (DataLabel::Source(caps), member))
 }
 
 /// Locate the inner sink CALL node whose `Sink` label [`first_member_label`]
