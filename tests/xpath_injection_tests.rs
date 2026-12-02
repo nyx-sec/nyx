@@ -209,7 +209,8 @@ class Expressions {
         processor.evaluateExpression(expression, document, String.class); // XPath finding
         processor.compile(expression); // XPath finding
         processor.evaluate("/items/item[label=$selection]", document);
-        processor.evaluateExpression(escapeXpath(expression), document, String.class);
+        // This helper returns the input verbatim despite its name.
+        processor.evaluateExpression(escapeXpath(expression), document, String.class); // XPath finding
     }
 
     String escapeXpath(String value) { return value; }
