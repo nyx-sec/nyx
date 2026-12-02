@@ -269,6 +269,13 @@ def alias_write(root):
     alias['fixed'] = provided
     name = values['fixed']
     select(root, f".//item[@name='{name}']")  # XPath finding
+
+def tuple_key_write(root):
+    provided = request.args.get('name')
+    values = {'name': provided}
+    values['name',] = 'example'
+    name = values['name']
+    select(root, f".//item[@name='{name}']")  # XPath finding
 "#;
     std::fs::write(dir.path().join("dict_lookup.py"), source).unwrap();
     let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
@@ -282,6 +289,54 @@ def alias_write(root):
         .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
         .collect();
     assert_eq!(reported, expected);
+}
+
+#[test]
+fn python_xpath_tracks_expression_keyword_sources_without_bound_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+from lxml import etree
+
+def expression():
+    value = request.args.get('expression')
+    return value
+
+def selections(root):
+    query = request.args.get('expression')
+    select(root, **{'path': query})  # XPath finding
+    select(root, path=expression())  # XPath finding
+    select(root, **{'path': expression()})  # XPath finding
+    select(root, **{'path': expression(), 'path': './/item'})
+    select(root, **{'path': './/item[@id=$label]', 'variables': {'label': expression()}})
+    options = {'path': query}
+    select(root, **options)  # XPath finding
+
+def lxml_paths():
+    root = etree.Element('items')
+    root.xpath(_path=expression())  # XPath finding
+    root.xpath(**{'_path': expression()})  # XPath finding
+    root.xpath(**{'_path': './/item[@id=$label]', 'label': expression()})
+"#;
+    std::fs::write(dir.path().join("xpath_keywords.py"), source).unwrap();
+    let diags = scan_dir(dir.path());
+    let reported: std::collections::BTreeSet<_> = diags
+        .iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(
+        reported,
+        expected,
+        "{:?}",
+        diags.iter().map(|d| (d.line, &d.id)).collect::<Vec<_>>()
+    );
 }
 
 #[test]
