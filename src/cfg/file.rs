@@ -357,14 +357,20 @@ pub(crate) fn build_cfg<'a>(
     let class_constant_scalars =
         safe_fields::collect_class_constant_scalars(tree.root_node(), lang, code);
     let java_constant_return_owners = if lang == "java" {
+        let raw_lexing = std::cell::OnceCell::new();
         bodies
             .iter()
             .filter_map(|body| {
+                if raw_lexing.get() == Some(&false) {
+                    return None;
+                }
                 body.meta.func_key.as_ref()?;
                 let (start, end) = body.meta.span;
                 let method = tree.root_node().descendant_for_byte_range(start, end)?;
                 let owner = crate::cfg_analysis::java_sql::constant_return_owner(method, code)?;
-                Some((body.meta.id, owner))
+                raw_lexing
+                    .get_or_init(|| crate::cfg_analysis::java_sql::source_can_use_raw_lexing(code))
+                    .then_some((body.meta.id, owner))
             })
             .collect()
     } else {

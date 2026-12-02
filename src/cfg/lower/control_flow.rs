@@ -67,6 +67,37 @@ pub(in crate::cfg) fn connect_java_loop_branches(
     }
 }
 
+pub(in crate::cfg) fn loop_clauses<'a>(
+    ast: Node<'a>,
+    lang: &str,
+) -> (SmallVec<[Node<'a>; 1]>, SmallVec<[Node<'a>; 1]>) {
+    if lang == "java" && ast.fkind() == "for_statement" {
+        return (
+            ast.children_by_field_name("init", &mut ast.walk())
+                .collect(),
+            ast.children_by_field_name("update", &mut ast.walk())
+                .collect(),
+        );
+    }
+    let clause_owner = ast
+        .child_by_field_name("body")
+        .is_none()
+        .then(|| {
+            ast.children(&mut ast.walk())
+                .find(|n| n.fkind() == "for_clause")
+        })
+        .flatten();
+    let init = ast
+        .child_by_field_name("initializer")
+        .or_else(|| ast.child_by_field_name("initialize"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
+    let update = ast
+        .child_by_field_name("update")
+        .or_else(|| ast.child_by_field_name("increment"))
+        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+    (init.into_iter().collect(), update.into_iter().collect())
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// An `if` / `else`: two branches that merge afterwards. One arm of [`build_sub`], kept out of its stack frame (see the
 /// note there).
@@ -459,30 +490,16 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
     // `for_clause` child (Go's three-clause form).  The init runs once
     // before the header; its exits become the header's predecessors so
     // its defs flow into both the condition and the body.
-    let clause_owner = ast
-        .child_by_field_name("body")
-        .is_none()
-        .then(|| {
-            let mut c = ast.walk();
-            ast.children(&mut c).find(|n| n.fkind() == "for_clause")
-        })
-        .flatten();
-    let init_subtree = ast
-        .child_by_field_name("initializer")
-        .or_else(|| ast.child_by_field_name("initialize"))
-        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
-    let update_subtree = ast
-        .child_by_field_name("update")
-        .or_else(|| ast.child_by_field_name("increment"))
-        .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+    let (init_subtrees, update_subtrees) = loop_clauses(ast, lang);
 
     // Lower the initializer (if any) from `preds`; its exits become the
     // header's predecessors.  Empty / absent inits leave `preds`
     // bit-identical to the pre-fix behaviour.
-    let init_exits_owned = init_subtree.map(|init| {
-        build_sub(
+    let mut init_exits = std::borrow::Cow::Borrowed(preds);
+    for init in init_subtrees {
+        let exits = build_sub(
             init,
-            preds,
+            &init_exits,
             g,
             lang,
             code,
@@ -497,12 +514,12 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
             bodies,
             next_body_id,
             current_body_id,
-        )
-    });
-    let mut header_preds: &[NodeIndex] = match &init_exits_owned {
-        Some(exits) if !exits.is_empty() => exits.as_slice(),
-        _ => preds,
-    };
+        );
+        if !exits.is_empty() {
+            init_exits = std::borrow::Cow::Owned(exits);
+        }
+    }
+    let mut header_preds: &[NodeIndex] = &init_exits;
 
     // JS/TS `for (const f of await this.list())`: the iterable call
     // runs once, before the first iteration.  Lower it as
@@ -665,8 +682,8 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
         let mut back_sources: Vec<NodeIndex> = body_exits;
         back_sources.extend(loop_continues.iter().copied());
         let back_sources = lower_loop_update(
-            update_subtree,
-            &back_sources,
+            &update_subtrees,
+            back_sources,
             g,
             lang,
             code,
@@ -716,8 +733,8 @@ pub(in crate::cfg) fn build_while_for_arm<'a>(
         let mut back_sources: Vec<NodeIndex> = body_exits;
         back_sources.extend(loop_continues.iter().copied());
         let back_sources = lower_loop_update(
-            update_subtree,
-            &back_sources,
+            &update_subtrees,
+            back_sources,
             g,
             lang,
             code,

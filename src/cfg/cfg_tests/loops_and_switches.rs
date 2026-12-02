@@ -438,6 +438,51 @@ fn java_short_circuit_loop_preserves_branch_destinations() {
 }
 
 #[test]
+fn java_short_circuit_for_runs_clauses_in_order() {
+    let source = br#"class Example {
+        void inspect(boolean available, boolean enabled, boolean skip, boolean stop) {
+            for (first(), second(); available && enabled; tick(), tock()) {
+                if (skip) continue;
+                if (stop) break;
+                work();
+            }
+            after();
+        }
+    }"#;
+    let (cfg, entry) = java_cfg(source);
+    let node_of_kind = |kind| {
+        cfg.node_indices()
+            .find(|&node| cfg[node].kind == kind)
+            .unwrap()
+    };
+    let header = node_of_kind(StmtKind::Loop);
+    let first = call_named(&cfg, "first");
+    let second = call_named(&cfg, "second");
+    assert!(forward_reach(&cfg, entry, &[]).contains(&first));
+    assert!(forward_reach(&cfg, first, &[]).contains(&second));
+    assert!(forward_reach(&cfg, second, &[]).contains(&header));
+    assert!(!forward_reach(&cfg, entry, &[first]).contains(&header));
+    assert!(!forward_reach(&cfg, first, &[second]).contains(&header));
+
+    let tick = call_named(&cfg, "tick");
+    let tock = call_named(&cfg, "tock");
+    for source in [node_of_kind(StmtKind::Continue), call_named(&cfg, "work")] {
+        assert!(forward_reach(&cfg, source, &[]).contains(&tick));
+        assert!(forward_reach(&cfg, source, &[]).contains(&tock));
+        assert!(!forward_reach(&cfg, source, &[tick]).contains(&tock));
+    }
+    let after_break = forward_reach(&cfg, node_of_kind(StmtKind::Break), &[]);
+    assert!(after_break.contains(&call_named(&cfg, "after")));
+    assert!(!after_break.contains(&tick));
+    let back_edges: Vec<_> = cfg
+        .edges_directed(header, petgraph::Direction::Incoming)
+        .filter(|edge| *edge.weight() == EdgeKind::Back)
+        .map(|edge| edge.source())
+        .collect();
+    assert_eq!(back_edges, [tock]);
+}
+
+#[test]
 fn java_do_while_back_edge() {
     let src = b"class A { void f() { do { body(); } while (cond()); } }";
     let ts_lang = Language::from(tree_sitter_java::LANGUAGE);

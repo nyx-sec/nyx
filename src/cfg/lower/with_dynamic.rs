@@ -4,7 +4,7 @@ use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::apply_arg_source_bindings;
 use crate::cfg::lower::control_flow::{
-    build_preproc_group, connect_java_loop_branches, try_lower_html_return,
+    build_preproc_group, connect_java_loop_branches, loop_clauses, try_lower_html_return,
 };
 use crate::cfg::lower::emit::{
     build_alternative_chain, create_body_graph, lower_loop_update,
@@ -397,30 +397,16 @@ pub(in crate::cfg) fn build_sub<'a>(
             // `for_clause` child (Go's three-clause form).  The init runs once
             // before the header; its exits become the header's predecessors so
             // its defs flow into both the condition and the body.
-            let clause_owner = ast
-                .child_by_field_name("body")
-                .is_none()
-                .then(|| {
-                    let mut c = ast.walk();
-                    ast.children(&mut c).find(|n| n.fkind() == "for_clause")
-                })
-                .flatten();
-            let init_subtree = ast
-                .child_by_field_name("initializer")
-                .or_else(|| ast.child_by_field_name("initialize"))
-                .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("initializer")));
-            let update_subtree = ast
-                .child_by_field_name("update")
-                .or_else(|| ast.child_by_field_name("increment"))
-                .or_else(|| clause_owner.and_then(|fc| fc.child_by_field_name("update")));
+            let (init_subtrees, update_subtrees) = loop_clauses(ast, lang);
 
             // Lower the initializer (if any) from `preds`; its exits become the
             // header's predecessors.  Empty / absent inits leave `preds`
             // bit-identical to the pre-fix behaviour.
-            let init_exits_owned = init_subtree.map(|init| {
-                build_sub(
+            let mut header_preds = std::borrow::Cow::Borrowed(preds);
+            for init in init_subtrees {
+                let exits = build_sub(
                     init,
-                    preds,
+                    &header_preds,
                     g,
                     lang,
                     code,
@@ -435,12 +421,11 @@ pub(in crate::cfg) fn build_sub<'a>(
                     bodies,
                     next_body_id,
                     current_body_id,
-                )
-            });
-            let header_preds: &[NodeIndex] = match &init_exits_owned {
-                Some(exits) if !exits.is_empty() => exits.as_slice(),
-                _ => preds,
-            };
+                );
+                if !exits.is_empty() {
+                    header_preds = std::borrow::Cow::Owned(exits);
+                }
+            }
 
             let header = push_node(
                 g,
@@ -452,7 +437,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                 0,
                 analysis_rules,
             );
-            connect_all(g, header_preds, header, EdgeKind::Seq);
+            connect_all(g, &header_preds, header, EdgeKind::Seq);
 
             // Check for short-circuit condition
             let cond_subtree = ast.child_by_field_name("condition");
@@ -555,8 +540,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                 let mut back_sources: Vec<NodeIndex> = body_exits;
                 back_sources.extend(loop_continues.iter().copied());
                 let back_sources = lower_loop_update(
-                    update_subtree,
-                    &back_sources,
+                    &update_subtrees,
+                    back_sources,
                     g,
                     lang,
                     code,
@@ -606,8 +591,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                 let mut back_sources: Vec<NodeIndex> = body_exits;
                 back_sources.extend(loop_continues.iter().copied());
                 let back_sources = lower_loop_update(
-                    update_subtree,
-                    &back_sources,
+                    &update_subtrees,
+                    back_sources,
                     g,
                     lang,
                     code,
