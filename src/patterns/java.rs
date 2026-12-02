@@ -1,13 +1,26 @@
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 
+pub(crate) const COOKIE_SECURE_RULE_ID: &str = "java.config.insecure_cookie_secure";
+
 /// Java AST patterns.
 ///
 /// Taint rules cover `Runtime.exec` (command injection) and
 /// `executeQuery`/`executeUpdate`/`prepareStatement` (SQL sinks).
 /// AST patterns here focus on **deserialization**, **reflection**,
-/// **SQL with concatenation** (Tier B heuristic), and **weak crypto**.
+/// **SQL with concatenation** (Tier B heuristic), **weak crypto**, and cookie settings.
 pub const PATTERNS: &[Pattern] = &[
+    Pattern {
+        id: COOKIE_SECURE_RULE_ID,
+        description: "Cookie has Secure explicitly disabled when passed to servlet addCookie",
+        query: r#"(method_invocation
+                     name: (identifier) @id (#eq? @id "addCookie"))
+                   @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::InsecureConfig,
+        confidence: Confidence::High,
+    },
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "java.deser.readobject",
