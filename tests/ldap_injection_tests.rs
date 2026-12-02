@@ -169,6 +169,39 @@ fn python_baseline_constant_filter_does_not_fire() {
 }
 
 #[test]
+fn python_search_reads_the_selected_dict_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from flask import request
+from ldap3 import Connection
+
+def search():
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    name = values['provided']
+    name = values['fixed']
+    client = Connection('directory.example.invalid')
+    client.search('ou=people', f'(cn={name})')
+    name = values['provided']
+    client.search('ou=people', f'(cn={name})')  # LDAP finding
+"#;
+    std::fs::write(dir.path().join("dict_lookup.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
 fn python_search_recovers_ldap_receiver_from_factory_returns() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

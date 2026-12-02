@@ -2070,7 +2070,11 @@ pub(in crate::cfg) fn push_node<'a>(
         && matches!(lang, "c" | "cpp");
 
     let python_value = if lang == "python" {
-        python_shapes::ldap_value_shape(ast, code)
+        if python_literal_collections::assignment_reads_constant_key(ast, code) {
+            Some(PythonValue::ConstantDictRead)
+        } else {
+            python_shapes::ldap_value_shape(ast, code)
+        }
     } else {
         None
     };

@@ -69,6 +69,8 @@ pub enum PythonValue {
     LdapConstructor,
     LdapSearch(Box<PythonLdapSearch>),
     Other,
+    /// A scalar read from a known key of a fresh local dictionary.
+    ConstantDictRead,
 }
 
 /// A search whose immediate receiver is a call with an exact lexical target.

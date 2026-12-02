@@ -235,6 +235,56 @@ def lxml_data():
 }
 
 #[test]
+fn python_xpath_reads_the_selected_dict_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from elementpath import select
+from flask import request
+
+def local_values(root):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    name = values['provided']
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")
+    name = values['provided']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+
+def unknown_write(root, key):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values[key] = provided
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+
+def alias_write(root):
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    alias = values
+    alias['fixed'] = provided
+    name = values['fixed']
+    select(root, f".//item[@name='{name}']")  # XPath finding
+"#;
+    std::fs::write(dir.path().join("dict_lookup.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
 fn python_xpath_ignores_elementpath_spelling_without_an_import() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

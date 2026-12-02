@@ -1,7 +1,10 @@
 //! Exact element values of fresh local Python containers. The proof stops if
 //! the container escapes or its mutations cannot be replayed in one suite.
 
-use super::{python_bindings::PythonBindings, unwrap_parens};
+use super::{
+    python_bindings::{BINDINGS, PythonBindings},
+    unwrap_parens,
+};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -285,4 +288,17 @@ pub(super) fn assignment_read(node: Node) -> Option<Node> {
     };
     let (left, right) = plain_assignment(expr)?;
     (left.kind() == "identifier" && subscript(right).is_some()).then_some(right)
+}
+
+pub(super) fn assignment_reads_constant_key(node: Node, code: &[u8]) -> bool {
+    let Some(read) = assignment_read(node) else {
+        return false;
+    };
+    // Lists use integer indexes. A string key limits this proof to dict reads.
+    subscript(read).is_some_and(|(_, key)| string_key(key, code).is_some())
+        && BINDINGS.with_borrow(|bindings| {
+            bindings
+                .as_ref()
+                .is_some_and(|bindings| is_constant_read(read, code, bindings))
+        })
 }
