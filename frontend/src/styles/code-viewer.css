@@ -1,0 +1,85 @@
+/* ── Code Viewer Modal ────────────────────────────────────────────── */
+.code-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.code-modal {
+  background: var(--bg);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xl);
+  width: 90vw;
+  max-width: 1100px;
+  height: 85vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.code-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+.code-modal-title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-modal-body {
+  flex: 1;
+  overflow-y: auto;
+}
+.code-viewer-body {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.6;
+}
+.code-viewer-body .code-line[aria-current='location'] .line-number {
+  color: var(--terminal-text);
+  font-weight: bold;
+  text-decoration: underline;
+}
+.code-line.highlight-source {
+  border-left: 4px solid var(--success);
+  background: var(--success-bg);
+}
+.code-line.highlight-sink {
+  border-left: 4px solid var(--sev-high);
+  background: var(--sev-high-bg);
+}
+.code-line.highlight-finding {
+  background: var(--sev-medium-bg);
+}
+.code-line.highlight-flow {
+  background: var(--accent-light);
+}
+
+/* Syntax token colors */
+.tok-keyword {
+  color: var(--accent);
+  font-weight: var(--weight-medium);
+}
+.tok-string {
+  color: var(--green);
+}
+.tok-comment {
+  color: var(--text-tertiary);
+  font-style: italic;
+}
+.tok-number {
+  color: var(--amber);
+}
+.tok-function {
+  color: var(--accent);
+}
