@@ -82,14 +82,20 @@ impl Capture {
             .saturating_add(cfg_nodes.saturating_mul(std::mem::size_of::<NodeInfo>() + 256))
             .saturating_add(rules_weight)
             .max(MIN_PREPARATION_WEIGHT);
-        if self
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(weight)
-            })
-            .is_err()
-        {
-            return;
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
+        loop {
+            let Some(updated) = remaining.checked_sub(weight) else {
+                return;
+            };
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                updated,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => remaining = actual,
+            }
         }
         let snapshot = Snapshot {
             digest: blake3::hash(source.bytes),
