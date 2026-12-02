@@ -23,6 +23,63 @@ use crate::cfg::fast_kind::FastKind;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule, classify_all};
 use tree_sitter::Node;
 
+/// A Flask request's form and query field names are user input.
+pub(super) fn flask_request_key_source(iterable: Node, code: &[u8]) -> Option<&'static str> {
+    let call = unparen(iterable);
+    if call.fkind() != "call" || call.has_error() {
+        return None;
+    }
+    let method = unparen(call.child_by_field_name("function")?);
+    if method.fkind() != "attribute"
+        || method
+            .child_by_field_name("attribute")?
+            .utf8_text(code)
+            .ok()?
+            != "keys"
+    {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    if args.fkind() != "argument_list"
+        || args
+            .named_children(&mut args.walk())
+            .any(|arg| !arg.is_extra())
+    {
+        return None;
+    }
+
+    let collection = unparen(method.child_by_field_name("object")?);
+    BINDINGS.with_borrow(|bindings| {
+        let bindings = bindings.as_ref()?;
+        let qualified = bindings.qualify_imported_alias(collection, code);
+        let field = match qualified.as_deref().and_then(|path| path.rsplit_once('.')) {
+            Some(("flask.request" | "flask.globals.request", field)) => field,
+            _ => {
+                let receiver = collection.child_by_field_name("object")?;
+                let formal = bindings.parameter(receiver, code)?;
+                let annotation = formal.child_by_field_name("type")?;
+                let annotation = annotation.named_child(0).unwrap_or(annotation);
+                if !matches!(
+                    bindings.qualify_imported_alias(annotation, code).as_deref(),
+                    Some("flask.Request" | "flask.wrappers.Request")
+                ) {
+                    return None;
+                }
+                collection
+                    .child_by_field_name("attribute")?
+                    .utf8_text(code)
+                    .ok()?
+            }
+        };
+        match field {
+            "form" => Some("flask.request.form"),
+            "args" => Some("flask.request.args"),
+            "values" => Some("flask.request.values"),
+            _ => None,
+        }
+    })
+}
+
 pub(in crate::cfg) fn elementpath_selector_gate(
     call: Node,
     code: &[u8],
