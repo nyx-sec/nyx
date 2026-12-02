@@ -244,15 +244,23 @@ pub(crate) fn root_member_receiver(n: Node, code: &[u8]) -> Option<String> {
     None
 }
 
-/// Callee text for a call's `function` node.  For JS/TS this applies
-/// [`js_canonical_callee`] first; every other case is the node's source
-/// text.
+/// Callee text for a call's `function` node. JS/TS applies [`js_canonical_callee`],
+/// and Java resolves standard `File` constructors to their qualified name.
 pub(crate) fn call_fn_callee_text(func: Node, lang: &str, code: &[u8]) -> Option<String> {
     if matches!(lang, "javascript" | "typescript" | "tsx") {
         let text = js_canonical_callee(func, code).or_else(|| text_of(func, code))?;
         return Some(js_json_call_as_send(func, text, code));
     }
-    text_of(func, code)
+    let text = text_of(func, code)?;
+    if lang == "java"
+        && func
+            .parent()
+            .is_some_and(|node| node.kind() == "object_creation_expression")
+        && super::java_type_refers_to(func, &text, "java.io.File", code)
+    {
+        return Some("java.io.File".to_string());
+    }
+    Some(text)
 }
 
 /// `res.json(x)` is not an XSS sink because it is sent as

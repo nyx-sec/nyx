@@ -7257,13 +7257,29 @@ pub(super) fn transfer_inst(
             let caller_func = info.ast.enclosing_func.as_deref().unwrap_or("");
 
             let mut resolved_callee = false;
+            // A proven JDK map operation uses the heap model. Project methods
+            // with the same leaf name (e.g. SomeOtherClass.get) cannot be its
+            // target and would mask the container transfer.
+            let local_java_map_call = transfer.lang == Lang::Java
+                && receiver.is_some_and(|r| {
+                    transfer
+                        .points_to
+                        .is_some_and(|pts| pts.is_local_java_map(r, ssa, cfg))
+                })
+                && [Some(callee.as_str()), info.call.outer_callee.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| {
+                        crate::ssa::pointsto::classify_container_op(name, Lang::Java).is_some()
+                    });
 
             // Context-sensitive inline analysis: attempt before summary fallback.
             // Only for intra-file calls when context sensitivity is enabled.
             // Only claims resolution when the inline result produces non-empty
             // return taint, otherwise falls through to summary for cases like
             // receiver-only method calls where summary propagation is needed.
-            if transfer.inline_cache.is_some() && transfer.context_depth < 1 {
+            if !local_java_map_call && transfer.inline_cache.is_some() && transfer.context_depth < 1
+            {
                 if let Some(result) =
                     inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
                 {
@@ -7346,34 +7362,35 @@ pub(super) fn transfer_inst(
             // no call of this node, so its text must not bind to a same-leaf
             // project function (`MailPit.search`); the wrapping call is
             // resolved through `outer_callee` below.
-            let callee_summary = if info.call.callee_nesting == CalleeNesting::Hoisted {
-                None
-            } else {
-                #[cfg(feature = "dynamic")]
-                {
-                    resolve_callee_typed(
-                        transfer,
-                        callee,
-                        caller_func,
-                        info.call.call_ordinal,
-                        arity_hint,
-                        *receiver,
-                    )
-                }
+            let callee_summary =
+                if local_java_map_call || info.call.callee_nesting == CalleeNesting::Hoisted {
+                    None
+                } else {
+                    #[cfg(feature = "dynamic")]
+                    {
+                        resolve_callee_typed(
+                            transfer,
+                            callee,
+                            caller_func,
+                            info.call.call_ordinal,
+                            arity_hint,
+                            *receiver,
+                        )
+                    }
 
-                #[cfg(not(feature = "dynamic"))]
-                {
-                    resolve_callee_typed(
-                        transfer,
-                        callee,
-                        caller_func,
-                        info.call.call_ordinal,
-                        arity_hint,
-                        *receiver,
-                        info.call.receiver_decl_class.as_deref(),
-                    )
-                }
-            };
+                    #[cfg(not(feature = "dynamic"))]
+                    {
+                        resolve_callee_typed(
+                            transfer,
+                            callee,
+                            caller_func,
+                            info.call.call_ordinal,
+                            arity_hint,
+                            *receiver,
+                            info.call.receiver_decl_class.as_deref(),
+                        )
+                    }
+                };
 
             // Capture container fields and return type regardless of whether
             // inline analysis handled the call
@@ -7549,7 +7566,7 @@ pub(super) fn transfer_inst(
             // `storeInto(req.query.input, items)` → callee="req.query.input"),
             // the outer_callee preserves the original. Resolve it too for
             // container fields that depend on the wrapping function's summary.
-            if resolved_container_store.is_empty() {
+            if !local_java_map_call && resolved_container_store.is_empty() {
                 if let Some(ref oc) = info.call.outer_callee {
                     if let Some(ref resolved) = resolve_callee_hinted(
                         transfer,
@@ -7595,9 +7612,10 @@ pub(super) fn transfer_inst(
             // A setter whose argument holds a classified source
             // (`$o->setEmail($_POST['email'])`) has the source as its callee
             // and itself as the outer callee.
-            if callee_summary
-                .as_ref()
-                .is_none_or(|r| r.field_flow.param_to_self_field.is_empty())
+            if !local_java_map_call
+                && callee_summary
+                    .as_ref()
+                    .is_none_or(|r| r.field_flow.param_to_self_field.is_empty())
                 && let Some(oc) = info.call.outer_callee.as_ref()
             {
                 let outer = match resolve_callee_hinted(
@@ -7765,7 +7783,7 @@ pub(super) fn transfer_inst(
             // failed and explicit labels are absent, try constructing a type-qualified
             // callee name from the receiver's inferred type (e.g., client.send →
             // HttpClient.send when client is typed as HttpClient).
-            if !resolved_callee && info.taint.labels.is_empty() {
+            if !local_java_map_call && !resolved_callee && info.taint.labels.is_empty() {
                 let declared = info.call.receiver_decl_type.as_ref();
                 if (receiver.is_some()
                     && (transfer.type_facts.is_some() || state.path_env.is_some()))
@@ -12734,6 +12752,26 @@ fn resolve_container_index(index_val: SsaValue, transfer: &SsaTaintTransfer) -> 
         .unwrap_or(HeapSlot::Elements)
 }
 
+/// Use Java's explicitly captured literals for indexed methods. The SSA
+/// argument group contains every identifier in the expression: for
+/// `map.put(prefix + "-suffix", value)` a constant on `prefix` does
+/// not identify the key. Escapes, text blocks and noncanonical numeric
+/// spellings also need the coarse slot because the literal metadata is
+/// shared with string keys and records their source spelling.
+fn java_literal_slot(literal: &str) -> HeapSlot {
+    if literal.contains(['\\', '\n', '\r']) || matches!(literal, "true" | "false" | "null") {
+        return HeapSlot::Elements;
+    }
+    if let [digit @ b'0'..=b'9', rest @ ..] = literal.as_bytes() {
+        let index = usize::from(digit - b'0');
+        if rest.is_empty() && index < crate::ssa::heap::MAX_TRACKED_INDICES {
+            return HeapSlot::Index(index as u64);
+        }
+        return HeapSlot::Elements;
+    }
+    HeapSlot::Key(crate::ssa::heap::hash_const_key(literal))
+}
+
 /// Resolve the `HeapSlot` for a container operation given its `index_arg`.
 ///
 /// When `index_arg` is `Some(idx_pos)`, applies `arg_offset` and resolves
@@ -12744,7 +12782,8 @@ fn resolve_container_index(index_val: SsaValue, transfer: &SsaTaintTransfer) -> 
 ///      `map.get("keyB")`, which carries no SSA value because it is not a
 ///      variable — the dominant OWASP shape).
 ///
-/// Otherwise returns `HeapSlot::Elements`.
+/// Java uses the literal channel exclusively, since its grouped SSA uses can
+/// describe an expression's operand. Otherwise returns `HeapSlot::Elements`.
 fn resolve_op_slot(
     index_arg: Option<usize>,
     arg_offset: usize,
@@ -12755,6 +12794,13 @@ fn resolve_op_slot(
 ) -> HeapSlot {
     if let Some(idx_pos) = index_arg {
         let effective = idx_pos + arg_offset;
+        if transfer.lang == Lang::Java {
+            return arg_string_literals
+                .get(effective)
+                .and_then(Option::as_deref)
+                .map_or(HeapSlot::Elements, java_literal_slot);
+        }
+
         // 1. Variable index/key channel: an SSA value that const-props to an
         //    int/string.  Only claim resolution when it yields a *precise*
         //    slot — a literal key/index often surfaces here as an SSA value
