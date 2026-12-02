@@ -302,6 +302,13 @@ pub(crate) fn build_cfg<'a>(
                 js_command_output::label_captured_reads(&mut bodies, tree, code);
             }
         }
+        if local_imports
+            .values()
+            .any(|module| matches!(module.as_str(), "net" | "node:net"))
+        {
+            js_destination_sinks::label_calls(&mut bodies, tree, lang, code);
+        }
+        js_host_guard::suppress_checked_destinations(&mut bodies, tree, lang, code);
         local_imports
     } else {
         // Empty for every language but Python, whose view holds dotted paths.

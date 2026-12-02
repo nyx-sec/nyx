@@ -1,0 +1,195 @@
+mod common;
+
+use common::scan_fixture_dir;
+use nyx_scanner::labels::Cap;
+use nyx_scanner::utils::config::AnalysisMode;
+
+fn assert_requests(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("handler.js"), source).unwrap();
+    let results = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    for (line, marker) in source.lines().enumerate().filter_map(|(line, text)| {
+        text.rsplit_once("// ")
+            .map(|(_, marker)| (line + 1, marker))
+    }) {
+        let ssrf = results.iter().any(|diag| {
+            diag.line == line
+                && (diag.id.starts_with("taint-") || diag.id == "cfg-unguarded-sink")
+                && diag
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.sink_caps & Cap::SSRF.bits() != 0)
+        });
+        assert_eq!(ssrf, marker == "report", "line {line}\n{results:#?}");
+    }
+}
+
+#[test]
+fn hostname_guard_applies_to_the_forwarded_destination() {
+    assert_requests(
+        r#"
+const http = require('http');
+const axios = require('axios');
+const socket = require('node:net');
+const app = require('express')();
+
+app.get('/forward', (req, res) => {
+    const raw = String(req.query.url).split(',').join('');
+    let hostname = '';
+    try { hostname = new URL(String(raw)).hostname; }
+    catch { return; }
+    if (!/^(api\.example\.invalid|docs\.example\.invalid)$/.test(hostname)) return;
+    const destination = raw;
+    http.get(destination); // clean
+    const settings = {url: String(destination), maxRedirects: 0, timeout: 5000};
+    axios.request(settings); // clean
+    socket.connect(443, new URL(String(destination)).hostname); // clean
+
+    http.get(String(req.query.other)); // report
+    http.get(destination + String(req.query.suffix)); // report
+    axios.request({url: String(destination)}); // report
+    axios.request({url: String(destination), maxRedirects: 0, baseURL: req.query.base}); // report
+});
+
+app.get('/equal', (req, res) => {
+    const raw = String(req.query.url);
+    const parsed = new URL(raw);
+    const hostname = parsed.hostname;
+    if (hostname !== 'api.example.invalid') return;
+    http.get(raw); // clean
+});
+
+app.get('/positive', (req, res) => {
+    const raw = String(req.query.url);
+    const parsed = new URL(raw);
+    if (/^docs\.example\.invalid$/.test(parsed.hostname)) {
+        http.get(raw); // clean
+    }
+    http.get(raw); // report
+});
+"#,
+    );
+}
+
+#[test]
+fn hostname_guard_requires_an_exact_match_and_a_rejecting_path() {
+    assert_requests(
+        r#"
+const http = require('http');
+const axios = require('axios');
+const app = require('express')();
+
+app.get('/prefix', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs\.example\.invalid/.test(new URL(raw).hostname)) return;
+    http.get(raw); // report
+});
+app.get('/wildcard', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs.example.invalid$/.test(new URL(raw).hostname)) return;
+    http.get(raw); // report
+});
+app.get('/multiline', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs\.example\.invalid$/m.test(new URL(raw).hostname)) return;
+    http.get(raw); // report
+});
+app.get('/catch', (req, res) => {
+    const raw = String(req.query.url);
+    let hostname = 'docs.example.invalid';
+    try { hostname = new URL(raw).hostname; } catch {}
+    if (!/^docs\.example\.invalid$/.test(hostname)) return;
+    http.get(raw); // report
+});
+app.get('/fallthrough', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) res.status(403);
+    http.get(raw); // report
+});
+app.get('/different-binding', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) return;
+    {
+        const raw = String(req.query.other);
+        http.get(raw); // report
+    }
+});
+app.get('/mutated-config', (req, res) => {
+    const raw = String(req.query.url);
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) return;
+    const settings = {url: raw, maxRedirects: 0};
+    settings.url = String(req.query.other);
+    axios.request(settings); // report
+});
+"#,
+    );
+}
+
+#[test]
+fn hostname_guard_rejects_shadowed_string_and_url_builtins() {
+    for (binding, conversion) in [
+        ("const String = (value) => value;", "String(raw)"),
+        (
+            "const URL = (value) => ({hostname: 'docs.example.invalid'});",
+            "raw",
+        ),
+    ] {
+        assert_requests(&format!(
+            r#"
+const http = require('http');
+const app = require('express')();
+app.get('/', (req, res) => {{
+    const raw = req.query.url;
+    {binding}
+    if (!/^docs\.example\.invalid$/.test(new URL({conversion}).hostname)) return;
+    http.get(raw); // report
+}});
+"#,
+        ));
+    }
+}
+
+#[test]
+fn hostname_guard_can_follow_a_proven_primitive_from_preprocessing() {
+    assert_requests(
+        r#"
+const http = require('http');
+const axios = require('axios');
+const socket = require('net');
+const util = require('node:util');
+const app = require('express')();
+
+app.get('/normalize', (req, res) => {
+    const raw = String(req.query.url).normalize('NFC');
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) return;
+    http.get(raw); // clean
+});
+
+app.get('/replace', (req, res) => {
+    const raw = String(req.query.url).replace(/\u0000/g, '');
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) return;
+    socket.connect(443, new URL(raw).hostname); // clean
+});
+
+app.get('/format', (req, res) => {
+    const raw = util.format('%s', req.query.url);
+    if (!/^docs\.example\.invalid$/.test(new URL(raw).hostname)) return;
+    http.get(raw); // clean
+});
+
+app.get('/split', (req, res) => {
+    const [raw] = String(req.query.url).split(',');
+    const host = new URL(String(raw)).hostname;
+    if (!/^docs\.example\.invalid$/.test(host)) return;
+    socket.connect({host, port: 443}); // clean
+    socket.connect({host, port: req.query.port}); // report
+});
+
+app.get('/unstable-coercion', (req, res) => {
+    const raw = makeObject(req.query.url);
+    if (!/^docs\.example\.invalid$/.test(new URL(String(raw)).hostname)) return;
+    axios.request({url: String(raw), maxRedirects: 0}); // report
+});
+"#,
+    );
+}

@@ -167,6 +167,194 @@ class Unrelated {
 }
 
 #[test]
+fn nest_stream_checks_only_the_body_of_a_managed_html_response() {
+    let source = r#"import { Controller, Get, Head, Header, Query, Res, StreamableFile as Reply } from '@nestjs/common';
+import { Buffer } from 'node:buffer';
+import { StreamableFile as OtherReply } from './unrelated';
+import escapeHtml from 'escape-html';
+
+@Controller()
+class Page {
+    @Get('/html')
+    page(@Query('message') message: string) {
+        return new Reply(Buffer.from('<p>' + message + '</p>', 'utf8'), { type: 'text/html; charset=utf-8' }); // html sink
+    }
+
+    @Get('/type-override')
+    @Header('Content-Type', 'text/plain')
+    typeOverride(@Query('message') message: string) {
+        return new Reply(Buffer.from(message), { type: 'text/html' });
+    }
+
+    @Get('/dynamic-header')
+    @Header('Content-Type', configuredType())
+    dynamicType(@Query('message') message: string) {
+        return new Reply(Buffer.from(message), { type: 'text/html' });
+    }
+
+    @Get('/html-override')
+    @Header('content-type', 'text/html')
+    htmlOverride(@Query('message') message: string, @Res({ passthrough: true }) response: unknown) {
+        return new Reply(Buffer.from(message), { type: 'text/plain' }); // html sink
+    }
+
+    @Get('/header-only')
+    @Header('content-type', 'text/html')
+    headerOnly(@Query('message') message: string) {
+        return new Reply(Buffer.from(message)); // html sink
+    }
+
+    @Get('/runtime-override')
+    runtimeOverride(@Query('message') message: string, @Res({ passthrough: true }) response: any) {
+        response.setHeader('Content-Type', 'text/plain');
+        return new Reply(Buffer.from(message), { type: 'text/html' });
+    }
+
+    @Get('/attachment')
+    attachment(@Query('message') message: string) {
+        return new Reply(Buffer.from(message), { type: 'text/html', disposition: 'attachment' });
+    }
+
+    @Get('/default')
+    defaultType(@Query('message') message: string) {
+        return new Reply(Buffer.from(message));
+    }
+
+    @Get('/encoded')
+    encoded(@Query('message') message: string) {
+        const safe = escapeHtml(message);
+        return new Reply(Buffer.from('<p>' + safe + '</p>'), { type: 'text/html' });
+    }
+
+    @Get('/metadata')
+    metadata(@Query('type') type: string) {
+        return new Reply(Buffer.from('fixed'), { type: 'text/html', length: type.length });
+    }
+
+    @Get('/manual')
+    manual(@Query('message') message: string, @Res() response: unknown) {
+        return new Reply(Buffer.from(message), { type: 'text/html' });
+    }
+
+    @Head('/head')
+    head(@Query('message') message: string) {
+        return new Reply(Buffer.from(message), { type: 'text/html' });
+    }
+
+    @Get('/unrelated')
+    unrelated(@Query('message') message: string) {
+        return new OtherReply(Buffer.from(message), { type: 'text/html' });
+    }
+}
+"#;
+    assert_nest_sink_lines(source, Cap::HTML_ESCAPE, "// html sink");
+}
+
+#[test]
+fn nest_stream_requires_the_imported_constructor_and_node_buffer() {
+    let source = r#"import { Controller, Get, Query, StreamableFile } from '@nestjs/common';
+
+@Controller()
+class Page {
+    @Get()
+    page(@Query('message') message: string) {
+        SHADOW
+        return new StreamableFile(Buffer.from(message), { type: 'text/html' }); MARKER
+    }
+}
+"#;
+    for (shadow, marker) in [
+        ("", "// html sink"),
+        (
+            "class StreamableFile { constructor(...args: any[]) {} }",
+            "",
+        ),
+        (
+            "const Buffer = { from(_value: string) { return 'fixed'; } };",
+            "",
+        ),
+    ] {
+        let fixture = source.replace("SHADOW", shadow).replace("MARKER", marker);
+        assert_nest_sink_lines(&fixture, Cap::HTML_ESCAPE, "// html sink");
+    }
+}
+
+#[test]
+fn nest_file_paths_track_request_decorators_and_keep_containment_guards() {
+    let source = r#"import { Body, Controller, Get, Headers, Param, Query as FromQuery } from '@nestjs/common';
+import { Query as OtherQuery } from './unrelated';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+@Controller()
+class Files {
+    @Get('/query')
+    fromQuery(@FromQuery('name') value: string) {
+        return fs.readFileSync(path.resolve('/data', value), 'utf8'); // file sink
+    }
+
+    @Get('/body')
+    fromBody(@Body() data: { name: string }) {
+        const file = path.resolve('/data', data.name);
+        return fs.readFileSync(file, 'utf8'); // file sink
+    }
+
+    @Get('/header')
+    fromHeader(@Headers('x-name') value: string) {
+        const file = path.resolve('/data', value);
+        return fs.readFileSync(file, 'utf8'); // file sink
+    }
+
+    @Get('/param/:name')
+    fromParam(@Param('name') value: string) {
+        const file = path.resolve('/data', value);
+        return fs.readFileSync(file, 'utf8'); // file sink
+    }
+
+    @Get('/checked/:name')
+    checked(@Param('name') value: string) {
+        const file = path.resolve('/data', value);
+        if (!file.startsWith('/data/')) throw new Error('invalid path');
+        return fs.readFileSync(file, 'utf8');
+    }
+
+    @Get('/custom')
+    custom(@OtherQuery('name') value: string) {
+        const file = path.resolve('/data', value);
+        return fs.readFileSync(file, 'utf8');
+    }
+
+    @Get('/pipe')
+    piped(@FromQuery('name', FixedPathPipe) value: string) {
+        return fs.readFileSync(value, 'utf8');
+    }
+}
+"#;
+    assert_nest_sink_lines(source, Cap::FILE_IO, "// file sink");
+}
+
+fn assert_nest_sink_lines(source: &str, caps: Cap, marker: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pages.ts"), source).unwrap();
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let actual: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & caps.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| text.ends_with(marker).then_some(line + 1))
+        .collect();
+    assert_eq!(actual, expected, "{findings:#?}");
+}
+
+#[test]
 fn html_escape_chain_needs_complete_global_encoding_on_a_known_string() {
     let source = r#"import express from 'express';
 const app = express();

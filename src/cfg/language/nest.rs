@@ -168,32 +168,37 @@ pub(in crate::cfg) fn request_sources(
                 return None;
             }
             // Optional pipes can change a value before it reaches the handler.
-            let is_source = parameter
+            let role = parameter
                 .children_by_field_name("decorator", &mut parameter.walk())
-                .any(|decorator| {
-                    let Some((name, call)) = decorator_call(decorator, code, &route.imports) else {
-                        return false;
-                    };
-                    let Some(args) = call.child_by_field_name("arguments") else {
-                        return false;
-                    };
+                .find_map(|decorator| {
+                    let (name, call) = decorator_call(decorator, code, &route.imports)?;
+                    let args = call.child_by_field_name("arguments")?;
                     let mut cursor = args.walk();
                     let mut args = args
                         .named_children(&mut cursor)
                         .filter(|node| !node.is_extra());
-                    REQUEST_PARAMS.contains(&name)
+                    (REQUEST_PARAMS.contains(&name)
                         && args
                             .next()
-                            .is_none_or(|arg| arg.fkind() == "string" && args.next().is_none())
-                });
+                            .is_none_or(|arg| arg.fkind() == "string" && args.next().is_none()))
+                    .then_some(name)
+                })?;
+            let mut caps = Cap::HTML_ESCAPE;
+            if matches!(role, "Body" | "Headers" | "Param" | "Query")
+                && parameter
+                    .children_by_field_name("decorator", &mut parameter.walk())
+                    .take(2)
+                    .count()
+                    == 1
+            {
+                caps |= Cap::FILE_IO;
+            }
             let name = binding.utf8_text(code).ok()?;
-            is_source.then(|| {
-                (
-                    name.into(),
-                    Cap::HTML_ESCAPE,
-                    (parameter.start_byte(), parameter.end_byte()),
-                )
-            })
+            Some((
+                name.into(),
+                caps,
+                (parameter.start_byte(), parameter.end_byte()),
+            ))
         })
         .collect()
 }
@@ -205,24 +210,34 @@ fn html_type(value: &str) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
 }
 
-fn html_header(decorators: &[(&str, Node)], code: &[u8]) -> bool {
-    let mut html = false;
+/// A missing value means the header is unset. Missing proof means a dynamic
+/// header name or value, or more than one setting for the same header.
+fn response_header(decorators: &[(&str, Node)], name: &str, code: &[u8]) -> Option<Option<String>> {
+    let mut value = None;
     for (_, call) in decorators.iter().filter(|(name, _)| *name == "Header") {
         let args = extract_arg_string_literals(*call, code);
-        let [Some(header), content_type] = args.as_slice() else {
-            return false;
+        let [Some(header), argument] = args.as_slice() else {
+            return None;
         };
-        if header.eq_ignore_ascii_case("content-type") {
-            if html || !content_type.as_deref().is_some_and(html_type) {
-                return false;
+        if header.contains('\\') {
+            return None;
+        }
+        if header.eq_ignore_ascii_case(name) {
+            if value.is_some() {
+                return None;
             }
-            html = true;
+            value = Some(argument.clone()?);
         }
     }
-    html
+    Some(value)
 }
 
-fn uses_managed_response(method: Node, route: &NestRoute<'_, '_>, code: &[u8]) -> bool {
+fn uses_managed_response(
+    method: Node,
+    route: &NestRoute<'_, '_>,
+    stream: bool,
+    code: &[u8],
+) -> bool {
     if route
         .decorators
         .iter()
@@ -239,9 +254,24 @@ fn uses_managed_response(method: Node, route: &NestRoute<'_, '_>, code: &[u8]) -
                     .any(|decorator| {
                         decorator_call(decorator, code, &route.imports).is_some_and(
                             |(name, call)| {
-                                name == "Next"
-                                    || (matches!(name, "Res" | "Response")
-                                        && !response_passthrough(call, code))
+                                if name == "Next" {
+                                    return true;
+                                }
+                                if !matches!(name, "Res" | "Response") {
+                                    return false;
+                                }
+                                if !response_passthrough(call, code) {
+                                    return true;
+                                }
+                                // A used passthrough response may set headers dynamically.
+                                stream
+                                    && !param.child_by_field_name("pattern").is_some_and(
+                                        |binding| {
+                                            method.child_by_field_name("body").is_some_and(|body| {
+                                                literals::js_has_single_read(binding, body, code)
+                                            })
+                                        },
+                                    )
                             },
                         )
                     })
@@ -279,6 +309,182 @@ fn response_passthrough(call: Node, code: &[u8]) -> bool {
         && field
             .child_by_field_name("value")
             .is_some_and(|value| value.fkind() == "true")
+}
+
+fn string_literal<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    if node.fkind() != "string" {
+        return None;
+    }
+    let raw = node_str(node, code)?;
+    raw.get(1..raw.len().checked_sub(1)?)
+}
+
+fn inline_disposition(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("inline"))
+}
+
+fn stream_html_options(
+    options: Option<Node>,
+    content_type: Option<&str>,
+    disposition: Option<&str>,
+    code: &[u8],
+) -> bool {
+    let mut options_html = None;
+    let mut options_inline = None;
+    if let Some(options) = options {
+        if options.fkind() != "object" {
+            return false;
+        }
+        for field in options
+            .named_children(&mut options.walk())
+            .filter(|node| !node.is_extra())
+        {
+            let Some(key) = field.child_by_field_name("key") else {
+                return false;
+            };
+            let key = match key.fkind() {
+                "property_identifier" => key.utf8_text(code).ok(),
+                "string" => string_literal(key, code),
+                _ => None,
+            };
+            let value = field
+                .child_by_field_name("value")
+                .and_then(|value| string_literal(value, code));
+            match key {
+                Some("type") if options_html.is_none() => {
+                    options_html = Some(value.is_some_and(html_type));
+                }
+                Some("disposition") if options_inline.is_none() => {
+                    options_inline = Some(value.is_some_and(inline_disposition));
+                }
+                Some("length") => {}
+                _ => return false,
+            }
+        }
+    }
+    // Nest's adapters only apply stream options when the corresponding
+    // response header has not already been set.
+    content_type.map_or(options_html.unwrap_or(false), html_type)
+        && disposition.map_or(options_inline.unwrap_or(true), inline_disposition)
+}
+
+fn stream_bindings_are_stable(root: Node, constructor: &str, code: &[u8]) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let kind = node.fkind();
+        if kind == "with_statement" {
+            return false;
+        }
+        if matches!(
+            kind,
+            "identifier"
+                | "type_identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) {
+            let Some(name) = node_str(node, code) else {
+                return false;
+            };
+            if name == "eval" || name.contains("\\u") {
+                return false;
+            }
+            if name == constructor || name == "Buffer" {
+                let Some(parent) = node.parent() else {
+                    return false;
+                };
+                let stable = match (name == constructor, parent.fkind()) {
+                    (_, _) if kind == "type_identifier" => !matches!(
+                        parent.fkind(),
+                        "class_declaration" | "abstract_class_declaration"
+                    ),
+                    (true, "import_specifier") => true,
+                    (true, "new_expression") => {
+                        parent.child_by_field_name("constructor") == Some(node)
+                    }
+                    (false, "import_specifier") => {
+                        std::iter::successors(Some(parent), |n| n.parent())
+                            .find(|n| n.fkind() == "import_statement")
+                            .and_then(|import| import.child_by_field_name("source"))
+                            .and_then(|source| string_literal(source, code))
+                            .is_some_and(|module| matches!(module, "node:buffer" | "buffer"))
+                            && parent.child_by_field_name("name") == Some(node)
+                    }
+                    (false, "member_expression") => {
+                        parent.child_by_field_name("object") == Some(node)
+                            && parent.parent().is_some_and(|call| {
+                                call.fkind() == "call_expression"
+                                    && call.child_by_field_name("function") == Some(parent)
+                            })
+                    }
+                    _ => false,
+                };
+                if !stable {
+                    return false;
+                }
+            }
+        }
+        pending.extend(node.named_children(&mut node.walk()));
+    }
+    true
+}
+
+fn stream_html_payload<'t>(
+    expr: Node<'t>,
+    route: &NestRoute<'_, '_>,
+    content_type: Option<&str>,
+    code: &[u8],
+) -> Option<Node<'t>> {
+    let constructor = expr.child_by_field_name("constructor")?;
+    let name = constructor.utf8_text(code).ok()?;
+    if route.imports.get(name) != Some(&"StreamableFile") {
+        return None;
+    }
+    let args = expr.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut args = args
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let buffer = args
+        .next()
+        .filter(|node| node.fkind() == "call_expression")?;
+    let options = args.next();
+    if args.next().is_some() {
+        return None;
+    }
+    let callee = buffer.child_by_field_name("function")?;
+    if callee.fkind() != "member_expression"
+        || callee.child_by_field_name("object")?.utf8_text(code).ok()? != "Buffer"
+        || callee
+            .child_by_field_name("property")?
+            .utf8_text(code)
+            .ok()?
+            != "from"
+    {
+        return None;
+    }
+    let args = buffer.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut args = args
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    let payload = args
+        .next()
+        .filter(|node| node.fkind() != "spread_element")?;
+    if args
+        .next()
+        .is_some_and(|encoding| !matches!(string_literal(encoding, code), Some("utf8" | "utf-8")))
+        || args.next().is_some()
+    {
+        return None;
+    }
+    let disposition = response_header(&route.decorators, "content-disposition", code)?;
+    let root = std::iter::successors(Some(expr), |node| node.parent()).last()?;
+    (stream_html_options(options, content_type, disposition.as_deref(), code)
+        && stream_bindings_are_stable(root, name, code))
+    .then_some(payload)
 }
 
 fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>) {
@@ -345,11 +551,27 @@ pub(in crate::cfg) fn lower_html_return(
     else {
         return preds.to_vec();
     };
-    if !html_header(&route.decorators, code) || !uses_managed_response(method, &route, code) {
+    let Some(content_type) = response_header(&route.decorators, "content-type", code) else {
+        return preds.to_vec();
+    };
+    let expr = conditions::unwrap_parens(expr);
+    let stream = expr.fkind() == "new_expression";
+    if !uses_managed_response(method, &route, stream, code) {
         return preds.to_vec();
     }
+    let payload = if stream {
+        stream_html_payload(expr, &route, content_type.as_deref(), code)
+    } else {
+        content_type
+            .as_deref()
+            .is_some_and(html_type)
+            .then_some(expr)
+    };
+    let Some(payload) = payload else {
+        return preds.to_vec();
+    };
     let mut uses = Vec::new();
-    collect_html_uses(expr, code, &mut uses);
+    collect_html_uses(payload, code, &mut uses);
     if uses.is_empty() {
         return preds.to_vec();
     }

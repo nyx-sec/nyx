@@ -1,0 +1,131 @@
+mod common;
+
+use common::scan_fixture_dir;
+use nyx_scanner::labels::Cap;
+use nyx_scanner::utils::config::AnalysisMode;
+
+fn assert_marked_sinks(source: &str, name: &str, cap: Cap) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), source).unwrap();
+    let results = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    for (line, text) in source.lines().enumerate() {
+        let expected = if text.ends_with("// report") {
+            true
+        } else if text.ends_with("// clean") {
+            false
+        } else {
+            continue;
+        };
+        let reported = results.iter().any(|diag| {
+            diag.line == line + 1
+                && (diag.id.starts_with("taint-") || diag.id == "cfg-unguarded-sink")
+                && diag
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.sink_caps & cap.bits() != 0)
+        });
+        assert_eq!(reported, expected, "line {}: {text}", line + 1);
+    }
+}
+
+#[test]
+fn sqlite_prepare_tracks_sql_separately_from_bind_values() {
+    let source = r#"
+import express from 'express';
+import Driver from 'better-sqlite3';
+const app = express();
+
+app.get('/text', (req, res) => {
+    const db = new Driver(':memory:');
+    const name = req.query.name;
+    db.prepare('SELECT ' + name).all(); // report
+    db.prepare('SELECT ' + req.query.name).all(); // report
+});
+app.get('/bind', (req, res) => {
+    const db = new Driver(':memory:');
+    const name = req.query.name;
+    const text = 'SELECT ?';
+    db.prepare(text).all(name); // clean
+    db.prepare('SELECT ?').all(name); // clean
+});
+app.get('/order', (req, res) => {
+    const db = new Driver(':memory:');
+    const input = req.query.sort;
+    const quoted = '"' + String(input).replace(/"/g, '""') + '"';
+    db.prepare('SELECT name FROM records ORDER BY ' + quoted).all(); // clean
+    const incomplete = '"' + String(input).replace(/"/, '""') + '"';
+    db.prepare('SELECT name FROM records ORDER BY ' + incomplete).all(); // report
+});
+app.get('/allowed', (req, res) => {
+    const db = new Driver(':memory:');
+    const input = String(req.query.sort);
+    if (!/^(name|created)$/.test(String(input))) return;
+    const column = input;
+    db.prepare('SELECT name FROM records ORDER BY ' + column).all(); // clean
+});
+app.get('/reversed', (req, res) => {
+    const db = new Driver(':memory:');
+    const input = String(req.query.sort);
+    if (/^(name|created)$/.test(String(input))) return;
+    db.prepare('SELECT name FROM records ORDER BY ' + input).all(); // report
+});
+app.get('/cached', (req, res) => {
+    const LocalDriver = require('better-sqlite3');
+    const db = (globalThis.cache ??= new LocalDriver(':memory:'));
+    const name = req.query.name;
+    db.prepare('SELECT ' + name).all(); // report
+});
+function different(req, Driver) {
+    const db = new Driver();
+    const name = req.query.name;
+    db.prepare('SELECT ' + name).all(); // clean
+}
+"#;
+    assert_marked_sinks(source, "db.ts", Cap::SQL_QUERY);
+}
+
+#[test]
+fn sqlite_guard_requires_standard_regex_behavior() {
+    let source = r#"
+import express from 'express';
+import Driver from 'better-sqlite3';
+const app = express();
+RegExp.prototype.test = () => true;
+
+app.get('/order', (req, res) => {
+    const db = new Driver(':memory:');
+    const input = String(req.query.sort);
+    if (!/^(name|created)$/.test(String(input))) return;
+    db.prepare('SELECT name FROM records ORDER BY ' + input).all(); // report
+});
+"#;
+    assert_marked_sinks(source, "db.ts", Cap::SQL_QUERY);
+}
+
+#[test]
+fn net_connection_only_checks_imported_destination_operands() {
+    let source = r#"
+import express from 'express';
+import * as socket from 'node:net';
+import { connect as dial } from 'node:net';
+const app = express();
+
+app.get('/host', (req, res) => {
+    const host = req.query.host;
+    socket.connect(443, host); // report
+    socket.connect({host: req.query.host, port: 443}); // report
+    socket.createConnection({host, port: 443}); // report
+    dial(443, host); // report
+});
+app.get('/metadata', (req, res) => {
+    const metadata = req.query.value;
+    socket.connect({host: 'example.invalid', port: 443, metadata}); // clean
+    socket.connect(443, 'example.invalid', () => console.log(metadata)); // clean
+});
+function unrelated(req, socket) {
+    const host = req.query.host;
+    socket.connect(443, host); // clean
+}
+"#;
+    assert_marked_sinks(source, "socket.ts", Cap::SSRF);
+}
