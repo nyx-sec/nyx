@@ -326,6 +326,57 @@ def safe_searches():
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn python_search_resolves_package_relative_factories_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("services/nested")).unwrap();
+    let factory = r#"from ldap3 import Connection
+
+def make_connection():
+    return Connection('directory.example.invalid')
+"#;
+    let decoy = "def make_connection():\n    return Catalog()\n";
+    for (path, source) in [
+        ("directory.py", decoy),
+        ("services/__init__.py", factory),
+        ("services/directory.py", factory),
+        ("services/nested/__init__.py", ""),
+        ("services/nested/catalog.py", decoy),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let callers = r#"from ..directory import make_connection as sibling_factory
+from .. import make_connection as package_factory
+from .. import directory
+from .catalog import make_connection as decoy_factory
+from flask import request
+
+def search():
+    query = request.args.get('query')
+    client = sibling_factory()
+    client.search('ou=users', query)  # LDAP finding
+    package_factory().search('ou=users', query)  # LDAP finding
+    directory.make_connection().search('ou=users', query)  # LDAP finding
+    decoy_factory().search('ou=users', query)
+"#;
+    std::fs::write(root.join("services/nested/routes.py"), callers).unwrap();
+    let expected: std::collections::BTreeSet<_> = callers
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    let reported: std::collections::BTreeSet<_> = scan_dir(root)
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| {
+            assert!(d.path.ends_with("routes.py"), "unexpected finding: {d:?}");
+            d.line
+        })
+        .collect();
+    assert_eq!(reported, expected);
+}
+
 // ── PHP ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -449,4 +500,59 @@ fn go_escape_filter_sanitizes() {
 #[test]
 fn go_baseline_constant_filter_does_not_fire() {
     assert_clean("go", "baseline_constant_ldap.go");
+}
+
+#[test]
+fn python_search_checks_the_filter_for_each_receiver_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from flask import request
+from ldap import initialize
+from ldap3 import Connection
+
+def make_ldap3():
+    return Connection('directory.example.invalid')
+
+def make_python_ldap():
+    return initialize('ldap://directory.example.invalid')
+
+async def make_coroutine():
+    client = Connection('directory.example.invalid')
+    return client
+
+def test_search():
+    value = request.args.get('filter')
+    client = make_ldap3()
+    client.search(value, '(cn=fixed)')
+    client.search('ou=people', '(cn=fixed)', value)
+    client.search('ou=people', value)  # LDAP finding
+    client.search(search_base='ou=people', search_filter=value)  # LDAP finding
+    make_ldap3().search('ou=people', search_filter=request.args.get('filter'))  # LDAP finding
+    old = make_python_ldap()
+    old.search(value, 2, '(cn=fixed)')
+    old.search('ou=people', 2, value)  # LDAP finding
+    old.search('ou=people', 2, filterstr=value)  # LDAP finding
+    make_python_ldap().search('ou=people', 2, filterstr=value)  # LDAP finding
+    make_coroutine().search('ou=people', value)
+"#;
+    std::fs::write(dir.path().join("arguments.py"), source).unwrap();
+    let expected: std::collections::BTreeSet<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    for constraint_solving in [true, false] {
+        let mut config = ldap_test_config();
+        config.analysis.engine.constraint_solving = constraint_solving;
+        let reported = nyx_scanner::scan_no_index(dir.path(), &config)
+            .unwrap()
+            .into_iter()
+            .filter(|diag| diag.id.starts_with(RULE_PREFIX))
+            .map(|diag| diag.line)
+            .collect();
+        assert_eq!(
+            expected, reported,
+            "constraint solving {constraint_solving}"
+        );
+    }
 }

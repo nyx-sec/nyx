@@ -5,7 +5,7 @@ use crate::taint::ssa_transfer::calls::inline_analysis::inline_analyse_callee;
 use crate::taint::ssa_transfer::calls::promise::{
     try_apply_promise_callback, try_apply_promise_combinator,
 };
-use crate::taint::ssa_transfer::calls::resolve::python_call_returns_ldap_client;
+use crate::taint::ssa_transfer::calls::resolve::python_call_ldap_type;
 use crate::taint::ssa_transfer::flow::abstract_values::{
     forget_abstract_value, has_source_label_on_node,
 };
@@ -822,10 +822,10 @@ pub(super) fn transfer_call(
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
         && let Some(env) = state.path_env.as_mut()
-        && python_call_returns_ldap_client(transfer, info.python_value.as_ref(), arity_hint)
+        && let Some(ty) = python_call_ldap_type(transfer, info.python_value.as_ref(), arity_hint)
     {
         let mut fact = constraint::ValueFact::top();
-        fact.types = constraint::TypeSet::singleton(&crate::ssa::type_facts::TypeKind::LdapClient);
+        fact.types = constraint::TypeSet::singleton(&ty);
         Arc::make_mut(env).refine(inst.value, &fact);
     }
 
@@ -953,8 +953,7 @@ pub(super) fn transfer_call(
         // type (from SSA summary), inject it into the caller's path env
         // so downstream type-qualified resolution can use it.
         if let Some(ref rtype) = resolved.return_type
-            && (transfer.lang != Lang::Python
-                || *rtype != crate::ssa::type_facts::TypeKind::LdapClient)
+            && (transfer.lang != Lang::Python || !rtype.is_ldap_connection())
         {
             if let Some(env) = state.path_env.as_mut() {
                 use crate::constraint::domain::{TypeSet, ValueFact};
