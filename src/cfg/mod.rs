@@ -73,6 +73,7 @@ pub(crate) mod python_bindings;
 mod python_configparser;
 pub(crate) mod python_flask_html;
 mod python_literal_collections;
+mod python_request;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
 mod python_pathlib;
@@ -195,7 +196,7 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub use model::call::{
     CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigInterpolation,
-    PythonConfigKey,
+    PythonConfigKey, PythonImportedMethod,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;

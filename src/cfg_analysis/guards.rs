@@ -3849,7 +3849,13 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
     let sink_func = sink_info.ast.enclosing_func.as_deref();
 
     // Collect the variables the sink reads at its payload positions.
-    let payload_uses = sink_payload_uses(ctx.lang, sink_info);
+    let payload_uses = if sink_caps == Cap::HTML_ESCAPE
+        && let Some(body) = &sink_info.call.flask_html_body_uses
+    {
+        Some(body.iter().map(String::as_str).collect())
+    } else {
+        sink_payload_uses(ctx.lang, sink_info)
+    };
     let reaches_payload = |name: &str| match &payload_uses {
         Some(uses) => uses.contains(&name),
         None => sink_info.taint.uses.iter().any(|u| u == name),
