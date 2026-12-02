@@ -1929,11 +1929,19 @@ pub(in crate::cfg) fn push_node<'a>(
     let python_path_call = lang == "python"
         && matches!(kind, StmtKind::If | StmtKind::Loop)
         && call_ast.is_some_and(|call| python_pathlib::is_path_sink_call(call, code));
+    let python_config_access = if lang == "python" {
+        call_ast
+            .and_then(|call| python_configparser::access(ast, call, code))
+            .map(Box::new)
+    } else {
+        None
+    };
     let mut callee = if kind == StmtKind::Call
         || !labels.is_empty()
         || header_call_propagates
         || java_exists_call
         || python_path_call
+        || python_config_access.is_some()
     {
         Some(text.clone())
     } else {
@@ -2097,7 +2105,11 @@ pub(in crate::cfg) fn push_node<'a>(
         // The `isset` call is not the callee, so its arguments are not the
         // echo's arguments.
         Vec::new()
-    } else if kind == StmtKind::Call || sink_payload_args.is_some() || c_header_call {
+    } else if kind == StmtKind::Call
+        || sink_payload_args.is_some()
+        || c_header_call
+        || python_config_access.is_some()
+    {
         call_ast
             .or(narrowed_query_call)
             .map(|cn| extract_arg_uses(cn, code))
@@ -2600,6 +2612,7 @@ pub(in crate::cfg) fn push_node<'a>(
             call_ordinal,
             arg_uses,
             receiver,
+            python_config_access,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
@@ -2714,6 +2727,7 @@ pub(in crate::cfg) fn push_node<'a>(
             call_ordinal,
             arg_uses,
             receiver,
+            python_config_access,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,

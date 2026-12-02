@@ -25,6 +25,28 @@ pub enum CalleeNesting {
     Hoisted,
 }
 
+/// Exact-key operations on a parser from Python's standard library.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PythonConfigAccess {
+    Get {
+        key: PythonConfigKey,
+        interpolate: bool,
+    },
+    Set {
+        key: PythonConfigKey,
+        may_interpolate: bool,
+    },
+    RemoveOption(PythonConfigKey),
+    RemoveSection(Box<str>),
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct PythonConfigKey {
+    pub section: Box<str>,
+    pub option: Box<str>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
@@ -68,6 +90,8 @@ pub struct CallMeta {
     /// `tainted.foo()`).  `None` for non-method calls or complex receivers
     /// (member expressions, call expressions, etc.).
     pub receiver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_config_access: Option<Box<PythonConfigAccess>>,
     /// For gated sinks: which argument positions carry the tainted payload.
     /// When `Some`, only variables from these `arg_uses` positions are checked
     /// for taint.  `None` = all arguments are payload (default).

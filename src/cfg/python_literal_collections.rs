@@ -37,7 +37,7 @@ fn name_is(node: Node, name: &str, code: &[u8]) -> bool {
     node.kind() == "identifier" && node.utf8_text(code).ok() == Some(name)
 }
 
-fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unwrap_parens(node);
     let raw = (node.kind() == "string").then(|| node.utf8_text(code).ok())??;
     let quote = raw.as_bytes().first().copied()? as char;

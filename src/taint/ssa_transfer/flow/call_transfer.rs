@@ -62,6 +62,20 @@ pub(super) fn transfer_call(
         return ControlFlow::Break(());
     }
 
+    if let Some(access) = info.call.python_config_access.as_deref()
+        && let Some(receiver) = *receiver
+        && info.taint.labels.is_empty()
+    {
+        // A ConfigParser stores values in individual entries. The generic
+        // container transfer merges every write into the receiver.
+        if let Some(taint) = python_config::apply(access, receiver, args, state, ssa) {
+            state.set(inst.value, taint);
+        } else {
+            state.remove(inst.value);
+        }
+        return ControlFlow::Continue(None);
+    }
+
     // Phase 03 Promise plumbing: handle `.then(cb)`/`.catch(cb)`/
     // `.finally(cb)` and `Promise.resolve|all|allSettled|race(...)`
     // before the rest of the Call arm.  Returning early avoids
@@ -210,7 +224,6 @@ pub(super) fn transfer_call(
         }
         None => (args, receiver),
     };
-
     // Chain-wrapper sanitiser detection.  Computed up-front so
     // both the container-element-write hook and the outer-
     // callee taint suppression block below can consult it.

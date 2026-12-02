@@ -17,6 +17,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
             b"make_response",
             b"pathlib",
             b"elementpath",
+            b"configparser",
         ]
         .into_iter()
         .any(mentions))
