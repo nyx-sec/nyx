@@ -938,3 +938,147 @@ fn cpp_sanitize_helper_clears_cap() {
 fn cpp_baseline_constant_expr_does_not_fire() {
     assert_clean("cpp", "baseline_constant_xpath.cpp");
 }
+
+#[test]
+fn python_xpath_configparser_requires_a_native_string_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let lookups = r#"
+from configparser import ConfigParser as Parser, RawConfigParser
+from elementpath import select
+from flask import request
+
+def default_lookup(root):
+    label = request.args.get('label', '')
+    settings = Parser()
+    settings.add_section('display')
+    settings.set('display', 'label', label)
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")
+
+def unproven_stored_object(root, label):
+    settings = Parser()
+    settings.add_section('display')
+    settings.set('display', 'label', label)
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def string_fallback(root):
+    settings = Parser()
+    value = settings.get('display', 'label', fallback='missing')
+    select(root, f".//item[@id='{value.replace("'", '')}']")
+
+def object_fallback(root, label):
+    settings = Parser()
+    value = settings.get('display', 'label', fallback=label)
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def raw_option(root, label):
+    settings = Parser()
+    settings.add_section('display')
+    settings.set('display', 'label', label)
+    value = settings.get('display', 'label', raw=True)
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def raw_parser(root):
+    settings = RawConfigParser()
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def custom_parser(root):
+    settings = Parser(interpolation=None)
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def other_receiver(root, settings):
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+
+def escaped_parser(root, observe):
+    settings = Parser()
+    observe(settings)
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+"#;
+    let patched = r#"
+import configparser
+from elementpath import select
+
+def patched_lookup(root, getter):
+    configparser.ConfigParser.get = getter
+    settings = configparser.ConfigParser()
+    value = settings.get('display', 'label')
+    select(root, f".//item[@id='{value.replace("'", '')}']")  # XPath sink
+"#;
+    for (name, source) in [
+        ("configparser_lookups.py", lookups),
+        ("configparser_patched.py", patched),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let expected = source
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.ends_with("# XPath sink").then_some(i + 1))
+            .collect();
+        assert_eq!(xpath_sink_lines(&path, source), expected, "{name}");
+    }
+}
+
+#[test]
+fn python_xpath_preserves_native_strings_through_branches_and_path_splits() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+import elementpath
+from flask import request
+
+def native(root, flag):
+    value = request.args.get('name', '')
+    selected = 'fixed' if flag else value
+    elementpath.select(root, f"/items/item[@name='{selected.replace("'", '&apos;')}']")
+    parts = request.path.split('/')
+    segment = parts[1]
+    elementpath.select(root, f"/items/item[@name='{segment.replace("'", '&apos;')}']")
+
+    items = ['other']
+    items.append(value)
+    items.pop(0)
+    retained = items[0]
+    elementpath.select(root, f"/items/item[@name='{retained.replace("'", '&apos;')}']")
+    fields = {'selected': value}
+    chosen = fields['selected']
+    elementpath.select(root, f"/items/item[@name='{chosen.replace("'", '&apos;')}']")
+
+class Other:
+    def __init__(self, value):
+        self.value = value
+
+    def replace(self, pattern, replacement):
+        return self.value
+
+def not_proven(root, flag):
+    value = request.args.get('name', '')
+    selected = Other(value) if flag else value
+    elementpath.select(root, f"/items/item[@name='{selected.replace("'", '&apos;')}']")  # XPath finding
+    parts = request.path.split('/')
+    parts[1] = Other(value)
+    segment = parts[1]
+    elementpath.select(root, f"/items/item[@name='{segment.replace("'", '&apos;')}']")  # XPath finding
+    fields = {'selected': value}
+    alias = fields
+    alias['selected'] = Other(value)
+    chosen = fields['selected']
+    elementpath.select(root, f"/items/item[@name='{chosen.replace("'", '&apos;')}']")  # XPath finding
+"#;
+    std::fs::write(dir.path().join("xpath_native_sequences.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# XPath finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
