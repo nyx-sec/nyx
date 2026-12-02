@@ -435,8 +435,27 @@ fn is_native_xpath_string(
                     })
             }
         }),
+        "conditional_expression" => {
+            let mut cursor = value.walk();
+            let mut parts = value
+                .named_children(&mut cursor)
+                .filter(|part| !part.is_extra());
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(consequence), Some(_), Some(alternative), None)
+                    if is_native_xpath_string(consequence, code, bindings, remaining, allow_none)
+                        && is_native_xpath_string(alternative, code, bindings, remaining, allow_none)
+            )
+        }
         "call" => native_xpath_string_call(value, code, bindings, remaining, allow_none).is_some(),
-        "subscript" => native_flask_list_item(value, code, bindings).is_some(),
+        "subscript" => {
+            native_flask_list_item(value, code, bindings).is_some()
+                || native_flask_split_item(value, code, bindings).is_some()
+                || super::python_literal_collections::assigned_selected_value(value, code, bindings)
+                    .is_some_and(|stored| {
+                        is_native_xpath_string(stored, code, bindings, remaining, allow_none)
+                    })
+        }
         _ => false,
     }
 }
@@ -464,6 +483,13 @@ fn native_xpath_string_call(
     remaining: &mut u8,
     allow_none: bool,
 ) -> Option<()> {
+    if super::python_configparser::native_string_get(call, code, bindings, |value| {
+        is_native_xpath_string(value, code, bindings, remaining, true)
+    })
+    .is_some()
+    {
+        return Some(());
+    }
     let function = call.child_by_field_name("function")?;
     let args = positional_args(call)?;
     if args.len() != call.child_by_field_name("arguments")?.named_child_count() {
@@ -586,6 +612,63 @@ fn native_flask_list_item(value: Node, code: &[u8], bindings: &PythonBindings) -
         }
     }
     None
+}
+
+/// A stock Flask request path is a string, and its split creates a fresh
+/// list of strings. For a named list, require the read immediately after
+/// creation so no call, alias or write can replace one of its elements.
+fn native_flask_split_item(value: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
+    if bindings.attributes_may_be_written(FLASK_STRING_ATTRIBUTES)
+        || bindings.attributes_may_be_written(&["path", "split"])
+        || !value
+            .child_by_field_name("subscript")
+            .is_some_and(|index| index.kind() == "integer")
+        || value
+            .children_by_field_name("subscript", &mut value.walk())
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let list = unparen(value.child_by_field_name("value")?);
+    let split = if list.kind() == "identifier" {
+        let initializer = bindings.constant_candidate(list, code)?;
+        let assignment = initializer.parent().filter(|n| n.kind() == "assignment")?;
+        let init_statement = assignment
+            .parent()
+            .filter(|n| n.kind() == "expression_statement")?;
+        let read = value.parent().filter(|n| n.kind() == "assignment")?;
+        if read.child_by_field_name("right") != Some(value) {
+            return None;
+        }
+        let read_statement = read
+            .parent()
+            .filter(|n| n.kind() == "expression_statement")?;
+        let next_statement = std::iter::successors(init_statement.next_named_sibling(), |n| {
+            n.next_named_sibling()
+        })
+        .find(|n| !n.is_extra())?;
+        if next_statement != read_statement {
+            return None;
+        }
+        initializer
+    } else {
+        list
+    };
+    let function = split.child_by_field_name("function")?;
+    if !matches!(
+        bindings.qualify_imported_alias(function, code).as_deref(),
+        Some("flask.request.path.split" | "flask.globals.request.path.split")
+    ) {
+        return None;
+    }
+    let args = split.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut arguments = args
+        .named_children(&mut cursor)
+        .filter(|arg| !arg.is_extra());
+    let separator = arguments.next()?;
+    (arguments.next().is_none() && plain_string_body(separator, code).is_some()).then_some(())
 }
 
 pub(in crate::cfg) fn xpath_expression_keyword(call: Node, code: &[u8]) -> Option<&'static str> {
