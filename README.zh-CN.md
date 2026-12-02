@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/nyx-readme-header.png" alt="NYX" width="640"/>
 
-**本地优先的安全扫描器，支持沙箱动态验证。在本地扫描代码仓库，在浏览器中审查告警，无需云服务或账号。**
+**Nyx Scanner 是用 Rust 编写的开源、本地优先的静态应用安全测试（SAST）扫描器，支持多种语言的跨文件污点分析。**
 
 [![crates.io](https://img.shields.io/crates/v/nyx-scanner.svg)](https://crates.io/crates/nyx-scanner)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
@@ -9,7 +9,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
 [![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
 
-[English](./README.md) · 简体中文
+[English](./README.md) · 简体中文 · [语言指南](docs/languages.md) · [隐私与安全](docs/privacy.md)
 </div>
 
 <p align="center"><img src="assets/screenshots/demo.gif" alt="审查者在 Nyx 中追踪从请求参数到 readFile 的数据流，查看源码，并将这条告警标记为调查中。" width="900"/></p>

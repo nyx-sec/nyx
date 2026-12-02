@@ -1,5 +1,5 @@
 name: 'Nyx Security Scanner'
-description: 'Run the Nyx multi-language vulnerability scanner on your codebase. Supports Linux and macOS runners (x86_64 and ARM64).'
+description: 'Run Nyx Scanner, an open-source SAST scanner with cross-file taint analysis. Supports Linux and macOS runners (x86_64 and ARM64).'
 author: 'Eli Peter'
 
 branding:
@@ -40,7 +40,7 @@ outputs:
     description: 'Path to SARIF results file (empty if format is not sarif)'
     value: ${{ steps.scan.outputs.sarif-file }}
   exit-code:
-    description: 'Nyx exit code (0 = clean, 1 = threshold breached)'
+    description: 'Nyx exit code. A configured severity gate or scan error can produce a nonzero code.'
     value: ${{ steps.scan.outputs.exit-code }}
   nyx-version:
     description: 'Installed nyx version'

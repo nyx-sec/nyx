@@ -276,6 +276,11 @@ jobs:
           sarif_file: ${{ steps.nyx.outputs.sarif-file }}
 ```
 
+If you set the action input `fail-on: HIGH`, the scan step can fail after
+writing the SARIF file. To upload that report while keeping the severity
+gate, add `if: ${{ !cancelled() && steps.nyx.outputs.sarif-file != '' }}`
+to the upload step.
+
 ---
 
 ## Exit Codes

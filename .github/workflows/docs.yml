@@ -8,6 +8,7 @@ on:
       - "book.toml"
       - ".github/workflows/docs.yml"
       - "assets/screenshots/**"
+      - "assets/benchmarks/**"
   workflow_dispatch:
 
 permissions:

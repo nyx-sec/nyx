@@ -23,7 +23,7 @@ On Linux and macOS the archive contains `target/<target>/release/nyx`. Extract i
 
 ## Verify the download
 
-The release workflow publishes `SHA256SUMS`, Sigstore bundles, and GitHub build attestations. For example, verify the Linux x86_64 archive with GitHub CLI:
+The release workflow publishes `SHA256SUMS`, Sigstore bundles, GitHub build attestations, and a CycloneDX SBOM. For example, verify the Linux x86_64 archive with GitHub CLI:
 
 ```bash
 gh attestation verify nyx-x86_64-unknown-linux-gnu.zip --repo nyx-sec/nyx
@@ -41,7 +41,7 @@ Expand-Archive -Path nyx-x86_64-pc-windows-msvc.zip -DestinationPath .
 
 ## Build from source
 
-Compiling Nyx 0.9.0 requires Rust 1.89 or later. To compile the published crate and install the executable with Cargo, run:
+Use the Rust toolchain minimum listed in the [crate manifest](https://github.com/nyx-sec/nyx/blob/master/Cargo.toml). To compile the published crate and install the executable with Cargo, run:
 
 ```bash
 cargo install --locked nyx-scanner

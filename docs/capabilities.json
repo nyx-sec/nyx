@@ -1,0 +1,313 @@
+{
+  "schema_version": 1,
+  "name": "Nyx Scanner",
+  "description": "Nyx Scanner is an open-source, local-first SAST scanner written in Rust, with cross-file taint analysis for multiple languages.",
+  "license": "GPL-3.0-or-later",
+  "links": {
+    "homepage": "https://nyxsec.dev/scanner",
+    "repository": "https://github.com/nyx-sec/nyx",
+    "documentation": "https://nyxsec.dev/docs/nyx/",
+    "releases": "https://github.com/nyx-sec/nyx/releases",
+    "crate": "https://crates.io/crates/nyx-scanner",
+    "security_policy": "https://github.com/nyx-sec/nyx/security/policy"
+  },
+  "analysis": {
+    "category": "Static application security testing (SAST)",
+    "implementation_language": "Rust",
+    "parser": "Tree-sitter",
+    "default_scan_mode": "full",
+    "scan_modes": ["full", "ast", "cfg", "taint"],
+    "detectors": ["AST patterns", "Authorization checks", "Control-flow analysis", "SSA taint analysis", "Resource state analysis"],
+    "static_scan": "nyx scan . --no-verify",
+    "engine_configuration": "nyx scan --explain-engine",
+    "default_build_features": ["serve", "dynamic"],
+    "optional_solver_features": ["smt", "smt-system-z3"]
+  },
+  "language_tiers": [
+    {
+      "id": "stable",
+      "name": "Stable",
+      "description": "Broad source and sink coverage, rules that distinguish argument roles, and regression tests for how values flow through functions. Framework coverage varies by language."
+    },
+    {
+      "id": "preview",
+      "name": "Preview",
+      "description": "Common library calls and direct flows are covered. An indirect call or a write through an aliased pointer can break the trace."
+    }
+  ],
+  "languages": [
+    {
+      "id": "python",
+      "name": "Python",
+      "tier": "stable",
+      "extensions": ["py"],
+      "description": "Scan Python code for security issues. Nyx follows Flask and Django request data through helper modules to operations such as SQL execution and file access.",
+      "libraries_or_frameworks": ["Flask", "Django"],
+      "highlights": [
+        "Follows Flask and Django request data into project helpers.",
+        "Distinguishes separate calls to the same helper when one receives request data and the other receives a constant.",
+        "Accounts for the shell option at recognized subprocess calls."
+      ],
+      "limitations": ["Authorization checks depend on recognized views, ORM calls, and guard patterns. Project-specific permission helpers can require configuration."],
+      "example": {
+        "summary": "Scan a Python service from its root. When a SQL finding crosses modules, review the request source and query location in the JSON trace, then check that request values are bound as parameters.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/tests/cross_file_context_tests.rs"
+      }
+    },
+    {
+      "id": "javascript",
+      "name": "JavaScript",
+      "tier": "stable",
+      "extensions": ["js", "jsx", "mjs", "cjs"],
+      "description": "Scan JavaScript and JSX with Nyx. Follow input through Node.js handlers or browser code and review SQL, redirect, and cross-site scripting findings.",
+      "libraries_or_frameworks": ["Express", "Koa", "Fastify"],
+      "highlights": [
+        "Models request input from recognized Express, Koa, and Fastify handlers.",
+        "Follows callbacks and HTML sanitizers across files.",
+        "Uses the attribute name when deciding whether a DOM write via setAttribute needs validation."
+      ],
+      "limitations": ["Computed property names can make traces less precise. Standalone authorization analysis focuses on server-side code."],
+      "example": {
+        "summary": "Scan a Node.js application and review both ends of an open-redirect finding. Check whether every handler that reaches the redirect validates the destination.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/tests/fixtures/cross_file_js_redirect/README.md"
+      }
+    },
+    {
+      "id": "typescript",
+      "name": "TypeScript",
+      "tier": "stable",
+      "extensions": ["ts", "tsx", "mts", "cts"],
+      "description": "Scan TypeScript and TSX with Nyx. Follow data through typed application code, server routes, and module boundaries to review security findings.",
+      "libraries_or_frameworks": ["Express", "Fastify"],
+      "highlights": [
+        "Uses a TSX grammar for source files that contain JSX.",
+        "Exercises discriminated unions, generics, decorated parameters, and interface dispatch in static fixtures.",
+        "Supports prototype-pollution checks for modeled property writes and deep-merge helpers."
+      ],
+      "limitations": ["Values involving any types or as any casts are handled conservatively. The analyzer may keep taint when a more precise type would help resolve the flow."],
+      "example": {
+        "summary": "Scan a TypeScript service before exporting its findings to code scanning. Review reported property writes where an externally supplied key reaches a merge or assignment.",
+        "command": "nyx scan . --no-verify --format sarif > nyx.sarif",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/typescript.rs"
+      }
+    },
+    {
+      "id": "go",
+      "name": "Go",
+      "tier": "stable",
+      "extensions": ["go"],
+      "description": "Scan Go services with Nyx. Follow net/http, Gin, and Echo request input across handlers and helpers and review URL and resource-handling findings.",
+      "libraries_or_frameworks": ["net/http", "Gin", "Echo"],
+      "highlights": [
+        "Distinguishes the URL argument from other arguments at recognized HTTP client calls.",
+        "Models request inputs on typed request and framework contexts.",
+        "Exercises branch feasibility through switch cases and URL escaping in symbolic-execution fixtures."
+      ],
+      "limitations": ["Calls through implicitly satisfied interfaces can lose precision when Nyx cannot enumerate their implementations."],
+      "example": {
+        "summary": "Scan a Go web service after changing its outbound-request helper. Review any SSRF finding and check how the handler restricts the destination before passing it to the client.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/go.rs"
+      }
+    },
+    {
+      "id": "java",
+      "name": "Java",
+      "tier": "stable",
+      "extensions": ["java"],
+      "description": "Scan Java applications with Nyx. Follow Spring request data through helpers to JPA or Hibernate queries, filesystem operations, and other modeled APIs.",
+      "libraries_or_frameworks": ["Spring", "JPA", "Hibernate"],
+      "highlights": [
+        "Follows recognized input through Spring applications and checks JPA and Hibernate query sinks.",
+        "Uses inferred receiver types and API argument roles, including the path passed to Files.write.",
+        "Exercises URL encoding and switch branches in static analysis fixtures."
+      ],
+      "limitations": ["Calls on unusual builder chains depend on whether the analyzer can infer the receiver type. The Java static parser covers .java source files."],
+      "example": {
+        "summary": "Scan a Spring project after reviewing data-access changes. For a reported flow into a query, inspect the controller and repository call to see which value reaches the query text.",
+        "command": "nyx scan . --no-verify --format sarif > nyx.sarif",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/tests/indexed_parity_tests.rs"
+      }
+    },
+    {
+      "id": "php",
+      "name": "PHP",
+      "tier": "stable",
+      "extensions": ["php"],
+      "description": "Scan PHP and Laravel projects with Nyx. Follow request input into raw database queries, outbound requests, and file operations.",
+      "libraries_or_frameworks": ["PDO", "Laravel"],
+      "highlights": [
+        "Separates SQL text from values bound to prepared PDO queries.",
+        "Models raw Laravel Eloquent queries and the Laravel HTTP facade.",
+        "Exercises closures and path validation across functions in static fixtures."
+      ],
+      "limitations": ["Coverage depends on the APIs Nyx recognizes. Custom database wrappers can require rules for their argument roles, and PHP is outside the standalone framework authorization pass."],
+      "example": {
+        "summary": "Scan a PHP application while reviewing a migration to prepared statements. Inspect the reported SQL sinks and verify that user-controlled values reach bound parameters.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/php.rs"
+      }
+    },
+    {
+      "id": "ruby",
+      "name": "Ruby",
+      "tier": "stable",
+      "extensions": ["rb"],
+      "description": "Scan Ruby and Rails applications with Nyx. Review ownership checks, OpenURI calls, and how data flows through Ruby exception-handling paths.",
+      "libraries_or_frameworks": ["Rails", "OpenURI"],
+      "highlights": [
+        "Recognizes URI.open and OpenURI.open_uri as outbound request sinks.",
+        "Tracks exception edges through begin, rescue, and ensure.",
+        "Reads Rails authorization filters, including literal only and except action lists."
+      ],
+      "limitations": ["Rails filter coverage relies on action lists Nyx can read statically. Filter actions computed at runtime can leave guard coverage uncertain."],
+      "example": {
+        "summary": "Scan a Rails application after changing a controller filter. For a missing-ownership finding, review the reported controller action and check where it authorizes the database record.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/extract/rails.rs"
+      }
+    },
+    {
+      "id": "rust",
+      "name": "Rust",
+      "tier": "stable",
+      "extensions": ["rs"],
+      "description": "Scan Rust services with Nyx. Review security findings in Axum and Actix handlers, sqlx queries, HTTP client calls, and filesystem operations.",
+      "libraries_or_frameworks": ["Axum", "Actix Web", "sqlx", "reqwest"],
+      "highlights": [
+        "Distinguishes text passed to sqlx queries from values bound to them.",
+        "Models filesystem paths and written bytes as different argument roles.",
+        "Exercises path-check helpers that return an Option and callers that branch on it."
+      ],
+      "limitations": ["Native calls through FFI can take the flow outside the Rust code the analyzer can follow."],
+      "example": {
+        "summary": "Scan a Rust service whose handlers share a filesystem helper. Use the source-to-sink trace to check whether a reported path was validated before the filesystem call.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/rust.rs"
+      }
+    },
+    {
+      "id": "c",
+      "name": "C",
+      "tier": "preview",
+      "extensions": ["c"],
+      "description": "Scan C source with Nyx Preview support. Review direct flows into modeled stdio and libcurl calls and look for resource-handling errors.",
+      "libraries_or_frameworks": ["stdio", "libcurl"],
+      "highlights": [
+        "Distinguishes format strings from ordinary arguments at modeled stdio calls such as fprintf.",
+        "Tracks recognized resource lifecycle transitions such as closing the same resource twice."
+      ],
+      "limitations": ["Indirect calls, arbitrary pointer aliasing, and array element updates can break traces. The scanner skips ambiguous .h headers."],
+      "example": {
+        "summary": "Scan a C application and review findings at logging calls. Check whether the reported argument controls the format string or is passed as data.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/c.rs"
+      }
+    },
+    {
+      "id": "cpp",
+      "name": "C++",
+      "tier": "preview",
+      "extensions": ["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh", "h++"],
+      "description": "Scan C++ source and C++-specific headers with Nyx Preview support. Follow direct flows through class methods and modeled standard library containers.",
+      "libraries_or_frameworks": ["C++ standard library", "libcurl"],
+      "highlights": [
+        "Summarizes inline member functions so modeled calls can follow their flows.",
+        "Tracks values through modeled std::vector, std::string, and map operations.",
+        "Recognizes common C++ header extensions such as .hpp and .hh."
+      ],
+      "limitations": ["Indirect dispatch, deep pointer aliasing, and arbitrary array mutations can leave gaps. The shared .h extension is outside automatic C++ parsing."],
+      "example": {
+        "summary": "Scan a C++ application during review of a class that stores input for later use. Inspect the finding trace for a modeled container write and read before reviewing the flagged operation.",
+        "command": "nyx scan . --no-verify --format json",
+        "source": "https://github.com/nyx-sec/nyx/blob/master/src/labels/cpp.rs"
+      }
+    }
+  ],
+  "features": [
+    {
+      "id": "cross-file-taint",
+      "name": "Cross-file taint analysis",
+      "description": "A two-pass static scan builds per-function summaries and uses the call graph to follow resolved flows from sources to sinks across files. Findings can carry a source, sink, and the path between them.",
+      "docs": "how-it-works.md",
+      "implementation": ["src/commands/scan.rs", "src/summary", "src/callgraph.rs", "src/taint"]
+    },
+    {
+      "id": "advanced-analysis",
+      "name": "Path and call analysis",
+      "description": "The configured defaults enable context-sensitive inlining, abstract interpretation, field-sensitive points-to analysis, bounded constraint solving, and symbolic execution. Backwards analysis and the Z3 solver depend on options or build features.",
+      "docs": "advanced-analysis.md",
+      "implementation": ["src/utils/analysis_options.rs", "src/abstract_interp", "src/constraint", "src/pointer", "src/symex"]
+    },
+    {
+      "id": "incremental-index",
+      "name": "Incremental project index",
+      "description": "Nyx stores analysis state in a local SQLite index. Indexed scans can reuse findings when source contents, analysis settings, and the cross-file summaries used by the analysis still match.",
+      "docs": "how-it-works.md#the-pipeline",
+      "implementation": ["src/database.rs", "src/summary/deps.rs", "tests/incremental_pass2_tests.rs"]
+    },
+    {
+      "id": "authorization",
+      "name": "Framework authorization checks",
+      "description": "Full and AST scans check for missing ownership or permission checks in recognized Python, JavaScript, TypeScript, Go, Java, Ruby, and Rust routes and data-access patterns. Standalone findings are review leads with Low confidence.",
+      "docs": "auth.md",
+      "implementation": ["src/auth_analysis", "tests/auth_cross_file_caller_scope_tests.rs"]
+    },
+    {
+      "id": "resource-state",
+      "name": "Resource state and control flow",
+      "description": "The state and control-flow passes flag modeled lifecycle errors such as leaks, double closes, and use after close. Coverage depends on recognized resources and operations.",
+      "docs": "detectors/state.md",
+      "implementation": ["src/state", "src/cfg_analysis"]
+    },
+    {
+      "id": "custom-rules",
+      "name": "Built-in and custom rules",
+      "description": "Inspect rules with nyx rules list or in the browser. Use project configuration to model named sources, sinks, and sanitizers and to adjust supported rule settings.",
+      "docs": "rules.md",
+      "implementation": ["src/commands/rules.rs", "src/labels", "src/utils/config.rs"]
+    },
+    {
+      "id": "surface-map",
+      "name": "Surface map",
+      "description": "Inspect recognized entry points and their reachable destinations with nyx surface or in the browser. The report describes the detected surface and its coverage.",
+      "docs": "cli.md#nyx-surface",
+      "implementation": ["src/commands/surface.rs", "src/surface", "tests/surface_cross_lang.rs"]
+    },
+    {
+      "id": "browser-triage",
+      "name": "Local browser review and triage",
+      "description": "Run nyx serve to review finding evidence, compare browser scan runs, and record decisions. Triage sync can write decisions to .nyx/triage.json for sharing through version control.",
+      "docs": "serve.md",
+      "implementation": ["src/commands/serve.rs", "src/server/security.rs", "src/server/triage_sync.rs", "frontend"]
+    },
+    {
+      "id": "dynamic-verification",
+      "name": "Dynamic verification",
+      "description": "Default builds request a sandboxed runtime check for eligible Medium- and High-confidence findings. A verdict describes what the harness observed. Coverage depends on the finding, entry point, runtime, toolchain, and backend.",
+      "docs": "dynamic.md",
+      "implementation": ["Cargo.toml", "src/commands/scan.rs", "src/dynamic"]
+    }
+  ],
+  "outputs": [
+    {"id": "console", "name": "Terminal report", "flag": "--format console"},
+    {"id": "json", "name": "JSON", "flag": "--format json"},
+    {"id": "sarif", "name": "SARIF 2.1.0", "flag": "--format sarif"}
+  ],
+  "privacy": {
+    "static_analysis": "Static analysis and browser review run locally without a hosted analysis service or account.",
+    "browser_binding": "http://127.0.0.1:9700",
+    "browser_security": "Nyx serve accepts loopback bindings and requires a valid Host header. Mutating requests require a CSRF token.",
+    "storage": "The index and browser scan history use local SQLite. Project triage can sync to .nyx/triage.json. Dynamic verification can store a local event log and artifacts in the platform cache.",
+    "network": "Installation and CI uploads are separate from static scanning. The dynamic verification Docker backend may fetch toolchain images."
+  },
+  "limitations": [
+    "Language tiers describe static coverage. Availability of framework rules and runtime checks varies by language and finding class.",
+    "Calls through reflection, unresolved dispatch, foreign-function boundaries, or deep pointer aliases can end a trace.",
+    "Analysis also has explicit budgets. Some findings carry engine notes when a bound is reached.",
+    "A clean report covers the code and rules analyzed. Dependency advisories, deployed IAM policies, and runtime configuration fall outside source-analysis coverage.",
+    "The dynamic process backend provides weaker isolation than Docker. A dynamic verdict applies to the harness conditions and leaves application-context review to the reader."
+  ]
+}

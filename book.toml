@@ -1,7 +1,7 @@
 [book]
-title = "Nyx"
+title = "Nyx Scanner"
 authors = ["Eli Peter"]
-description = " Multi-language static analysis with cross-file taint tracking. Scan your repo, triage findings in your browser, commit triage state with your code. No cloud, no account."
+description = "Nyx Scanner is an open-source, local-first SAST scanner written in Rust, with cross-file taint analysis for multiple languages."
 language = "en"
 src = "docs"
 

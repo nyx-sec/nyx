@@ -19,7 +19,7 @@ body:
     id: repro
     attributes:
       label: Reproduction
-      description: Minimal source snippet or repo + the exact `nyx` command you ran. The smaller, the better — ideally a single file.
+      description: Share a minimal public or anonymized source sample and the exact command. Include each file if a cross-file flow is necessary.
       render: shell
     validations:
       required: true
@@ -33,7 +33,7 @@ body:
     id: actual
     attributes:
       label: Actual behavior
-      description: Include the finding (or lack of finding), error output, or stack trace.
+      description: Include the rule ID, relevant locations, and sanitized error text. Remove secrets and private source from attached reports.
     validations:
       required: true
   - type: input
@@ -41,7 +41,7 @@ body:
     attributes:
       label: Nyx version
       description: Output of `nyx --version`.
-      placeholder: "nyx 0.7.0"
+      placeholder: "nyx X.Y.Z"
     validations:
       required: true
   - type: input

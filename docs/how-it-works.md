@@ -38,7 +38,7 @@ When a method call has a receiver typed as a super-class, trait, or interface, h
 
 A separate field-sensitive points-to pass tracks abstract locations down to the field level, so `c.mu.Lock()` is a lock on `Field(c, mu)` rather than on `c` as a whole. That distinction lets the resource-lifecycle and taint passes tell `obj.field = tainted; sink(obj.other_field)` apart from the conservative whole-variable approximation. Subscript reads and writes (`arr[i]`, `map[k] = v`) lower to synthetic `__index_get__` / `__index_set__` calls so the same container model handles them. Set `NYX_POINTER_ANALYSIS=0` to fall back to the pre-pointer-pass behaviour for baseline comparison.
 
-Dynamic verification comes last. After ranking and dedupe, default builds verify Medium and High confidence findings unless `--no-verify` or `scanner.verify = false` is set. The verifier derives a small harness from the finding, runs it in a sandbox against curated payloads, and stores the result on `evidence.dynamic_verdict`. The verdict describes the behavior observed in that harness. A `NotConfirmed` finding stays open for review. [Verdict meanings](dynamic.md#verdicts)
+Dynamic verification comes last. After ranking and deduplication, default builds request verification for eligible Medium- and High-confidence findings. Use `--no-verify` to run a static-only scan. The verifier runs a derived harness and records the result in `evidence.dynamic_verdict`. Each verdict describes the behavior observed under the harness conditions. A `NotConfirmed` finding stays open for review. [Verdict meanings](dynamic.md#verdicts)
 
 ## Optional analyses on top
 
@@ -74,4 +74,4 @@ Findings whose engine notes indicate a bound was hit can be filtered with `--req
 
 Each finding identifies a rule and a code location. Taint findings can include source and sink locations and the recorded flow between them. State findings can describe a resource transition. Ranking, verification, and analysis limits contribute additional fields when available.
 
-For the JSON shape and SARIF mapping, see [output.md](output.md).
+[Output formats](output.md) describes the JSON and SARIF schemas. [Known limitations](limitations.md) describes where coverage can be incomplete.

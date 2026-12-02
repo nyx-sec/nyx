@@ -6,10 +6,17 @@ constructs that can hide a finding in real code.
 
 ## Tier Summary
 
+<!-- capabilities:languages:start -->
 | Support tier | Languages | What to expect |
 | --- | --- | --- |
-| Stable | Python, JavaScript, TypeScript, Go, Java, PHP, Ruby, Rust | Broad source and sink coverage, rules that distinguish argument roles, and regression tests for how values flow through functions. Framework coverage varies by language. |
-| Preview | C, C++ | Common library calls and direct flows are covered. An indirect call or a write through an aliased pointer can break the trace. |
+| Stable | [Python](languages/python.md), [JavaScript](languages/javascript.md), [TypeScript](languages/typescript.md), [Go](languages/go.md), [Java](languages/java.md), [PHP](languages/php.md), [Ruby](languages/ruby.md), [Rust](languages/rust.md) | Broad source and sink coverage, rules that distinguish argument roles, and regression tests for how values flow through functions. Framework coverage varies by language. |
+| Preview | [C](languages/c.md), [C++](languages/cpp.md) | Common library calls and direct flows are covered. An indirect call or a write through an aliased pointer can break the trace. |
+<!-- capabilities:languages:end -->
+
+The [capabilities JSON](capabilities.json) lists the static file extensions,
+example frameworks, and coverage limits for each language. [Dynamic
+verification coverage](dynamic.md#capability-coverage) depends on the finding,
+toolchain, and entry point.
 
 ## Rule Coverage
 

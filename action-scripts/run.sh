@@ -50,7 +50,8 @@ try:
         runs = data.get('runs', [])
         print(len(runs[0].get('results', [])) if runs else 0)
     else:
-        print(len(data) if isinstance(data, list) else 0)
+        findings = data.get('findings', []) if isinstance(data, dict) else data
+        print(len(findings) if isinstance(findings, list) else 0)
 except Exception:
     print(0)
 " "$1" "$2" 2>/dev/null || echo "0"
@@ -81,7 +82,7 @@ fi
 if [[ "$NYX_EXIT" -eq 0 ]]; then
   echo "::notice::Nyx scan completed. Findings: ${FINDING_COUNT}"
 else
-  echo "::warning::Nyx scan found issues meeting threshold. Findings: ${FINDING_COUNT}"
+  echo "::warning::Nyx scan returned exit code ${NYX_EXIT}. Findings: ${FINDING_COUNT}"
 fi
 
 exit "$NYX_EXIT"

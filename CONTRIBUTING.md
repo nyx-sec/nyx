@@ -291,6 +291,10 @@ Adding a new language requires changes across several modules. Use an existing l
 
 9. Write unit tests and add test fixtures.
 
+10. Update [the capability catalog](docs/capabilities.json) and run
+    `python3 scripts/check-public-docs.py --write` with Python 3.11 or newer.
+    Run `mdbook build` to check the generated guides.
+
 ---
 
 ## Testing

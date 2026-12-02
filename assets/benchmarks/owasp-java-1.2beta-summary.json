@@ -1,0 +1,351 @@
+{
+  "all_categories": {
+    "cases": 2740,
+    "nyx": {
+      "false_positive_rate": 0.1471698113207547,
+      "fn": 562,
+      "fp": 195,
+      "precision": 0.8139312977099237,
+      "recall": 0.602826855123675,
+      "tn": 1130,
+      "tp": 853
+    },
+    "semgrep": {
+      "false_positive_rate": 0.41660377358490563,
+      "fn": 297,
+      "fp": 552,
+      "precision": 0.6694610778443114,
+      "recall": 0.7901060070671378,
+      "tn": 773,
+      "tp": 1118
+    }
+  },
+  "by_cwe": {
+    "22": {
+      "cases": 268,
+      "category": "pathtraver",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.23703703703703705,
+        "fn": 80,
+        "fp": 32,
+        "precision": 0.6235294117647059,
+        "recall": 0.39849624060150374,
+        "tn": 103,
+        "tp": 53
+      },
+      "semgrep": {
+        "false_positive_rate": 0.7851851851851852,
+        "fn": 13,
+        "fp": 106,
+        "precision": 0.5309734513274337,
+        "recall": 0.9022556390977443,
+        "tn": 29,
+        "tp": 120
+      }
+    },
+    "78": {
+      "cases": 251,
+      "category": "cmdi",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.24,
+        "fn": 34,
+        "fp": 30,
+        "precision": 0.7540983606557377,
+        "recall": 0.7301587301587301,
+        "tn": 95,
+        "tp": 92
+      },
+      "semgrep": {
+        "false_positive_rate": 0.872,
+        "fn": 9,
+        "fp": 109,
+        "precision": 0.5176991150442478,
+        "recall": 0.9285714285714286,
+        "tn": 16,
+        "tp": 117
+      }
+    },
+    "79": {
+      "cases": 455,
+      "category": "xss",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.07655502392344497,
+        "fn": 138,
+        "fp": 16,
+        "precision": 0.8709677419354839,
+        "recall": 0.43902439024390244,
+        "tn": 193,
+        "tp": 108
+      },
+      "semgrep": {
+        "false_positive_rate": 0.5167464114832536,
+        "fn": 44,
+        "fp": 108,
+        "precision": 0.6516129032258065,
+        "recall": 0.8211382113821138,
+        "tn": 101,
+        "tp": 202
+      }
+    },
+    "89": {
+      "cases": 504,
+      "category": "sqli",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.45689655172413796,
+        "fn": 72,
+        "fp": 106,
+        "precision": 0.6535947712418301,
+        "recall": 0.7352941176470589,
+        "tn": 126,
+        "tp": 200
+      },
+      "semgrep": {
+        "false_positive_rate": 0.7327586206896551,
+        "fn": 19,
+        "fp": 170,
+        "precision": 0.5981087470449172,
+        "recall": 0.9301470588235294,
+        "tn": 62,
+        "tp": 253
+      }
+    },
+    "90": {
+      "cases": 59,
+      "category": "ldapi",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.34375,
+        "fn": 6,
+        "fp": 11,
+        "precision": 0.65625,
+        "recall": 0.7777777777777778,
+        "tn": 21,
+        "tp": 21
+      },
+      "semgrep": {
+        "false_positive_rate": 0.875,
+        "fn": 1,
+        "fp": 28,
+        "precision": 0.48148148148148145,
+        "recall": 0.9629629629629629,
+        "tn": 4,
+        "tp": 26
+      }
+    },
+    "327": {
+      "cases": 246,
+      "category": "crypto",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 33,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.7461538461538462,
+        "tn": 116,
+        "tp": 97
+      },
+      "semgrep": {
+        "false_positive_rate": 0.0,
+        "fn": 130,
+        "fp": 0,
+        "precision": null,
+        "recall": 0.0,
+        "tn": 116,
+        "tp": 0
+      }
+    },
+    "328": {
+      "cases": 236,
+      "category": "hash",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 40,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.689922480620155,
+        "tn": 107,
+        "tp": 89
+      },
+      "semgrep": {
+        "false_positive_rate": 0.0,
+        "fn": 40,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.689922480620155,
+        "tn": 107,
+        "tp": 89
+      }
+    },
+    "330": {
+      "cases": 493,
+      "category": "weakrand",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 25,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.8853211009174312,
+        "tn": 275,
+        "tp": 193
+      },
+      "semgrep": {
+        "false_positive_rate": 0.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tn": 275,
+        "tp": 218
+      }
+    },
+    "501": {
+      "cases": 126,
+      "category": "trustbound",
+      "mapped": {
+        "nyx": false,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 83,
+        "fp": 0,
+        "precision": null,
+        "recall": 0.0,
+        "tn": 43,
+        "tp": 0
+      },
+      "semgrep": {
+        "false_positive_rate": 0.4186046511627907,
+        "fn": 40,
+        "fp": 18,
+        "precision": 0.7049180327868853,
+        "recall": 0.5180722891566265,
+        "tn": 25,
+        "tp": 43
+      }
+    },
+    "614": {
+      "cases": 67,
+      "category": "securecookie",
+      "mapped": {
+        "nyx": false,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 36,
+        "fp": 0,
+        "precision": null,
+        "recall": 0.0,
+        "tn": 31,
+        "tp": 0
+      },
+      "semgrep": {
+        "false_positive_rate": 0.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tn": 31,
+        "tp": 36
+      }
+    },
+    "643": {
+      "cases": 35,
+      "category": "xpathi",
+      "mapped": {
+        "nyx": true,
+        "semgrep": true
+      },
+      "nyx": {
+        "false_positive_rate": 0.0,
+        "fn": 15,
+        "fp": 0,
+        "precision": null,
+        "recall": 0.0,
+        "tn": 20,
+        "tp": 0
+      },
+      "semgrep": {
+        "false_positive_rate": 0.65,
+        "fn": 1,
+        "fp": 13,
+        "precision": 0.5185185185185185,
+        "recall": 0.9333333333333333,
+        "tn": 7,
+        "tp": 14
+      }
+    }
+  },
+  "coverage": {
+    "nyx_file_walk_count": 2793,
+    "semgrep_scanned_paths": 2793
+  },
+  "raw_findings": {
+    "nyx": 1388,
+    "semgrep": 2284
+  },
+  "shared_categories": {
+    "cases": 2547,
+    "nyx": {
+      "false_positive_rate": 0.15587529976019185,
+      "fn": 443,
+      "fp": 195,
+      "precision": 0.8139312977099237,
+      "recall": 0.658179012345679,
+      "tn": 1056,
+      "tp": 853
+    },
+    "semgrep": {
+      "false_positive_rate": 0.42685851318944845,
+      "fn": 257,
+      "fp": 534,
+      "precision": 0.6605212968849332,
+      "recall": 0.8016975308641975,
+      "tn": 717,
+      "tp": 1039
+    }
+  },
+  "unscored_findings": {
+    "nyx": {
+      "different_cwe": 94,
+      "unlabeled_file": 20,
+      "unmapped_rule": 202
+    },
+    "semgrep": {
+      "different_cwe": 282,
+      "unlabeled_file": 3
+    }
+  }
+}

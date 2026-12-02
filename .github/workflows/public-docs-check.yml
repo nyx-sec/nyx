@@ -1,0 +1,20 @@
+name: Public documentation checks
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  capabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python3 scripts/check-public-docs.py
+      - run: python3 -m unittest discover -s benchmarks/owasp-java

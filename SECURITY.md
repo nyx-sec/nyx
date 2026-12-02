@@ -86,3 +86,5 @@ There is no paid bug bounty program. Credit, a thank-you in the advisory, and a 
 ## Security model recap
 
 Nyx runs locally. The browser UI binds to `127.0.0.1` by default, requires a matching `Host` header, and uses a CSRF token on every mutating request. Scan review and triage run locally without an account. If you find a way around any of those defaults, that's a security issue and we want to hear about it.
+
+See [privacy and release trust](docs/privacy.md) for local storage, network boundaries, runtime verification and release provenance. For untrusted source, start with `nyx scan . --no-verify`.

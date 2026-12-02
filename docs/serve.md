@@ -31,6 +31,8 @@ a fast static-only result. See [Dynamic verification](dynamic.md) for details.
 
 Release binaries include the browser app. It reads scan results and triage decisions from the local server. The project’s SQLite index holds scan history. When triage sync is enabled, Nyx also writes decisions to `.nyx/triage.json` in the project root.
 
+Static scans and browser review run on your machine without an account. Run `nyx index status .` to locate the project index. Dynamic verification can keep a local event log and cache artifacts, and its Docker backend may fetch toolchain images. [Privacy and trust](privacy.md) · [Dynamic verification storage](dynamic.md#event-log)
+
 ## Local API access
 
 The server accepts loopback addresses only. Every request needs a loopback `Host` header. A port in that header must match the listening port. Mutating requests with an external origin are rejected.

@@ -8,6 +8,34 @@ nyx scan ./my-project --no-verify
 
 This runs the static checks and prints findings to the terminal. The first indexed scan builds a SQLite database in your platform's local data directory. Run `nyx index status ./my-project` to find its path. Later scans can reuse findings when the source, analysis settings, and cross-file dependencies still match. In a default build, omitting `--no-verify` also requests runtime verification for eligible Medium- and High-confidence findings.
 
+## Try a scan in 60 seconds
+
+After installation, copy this into a POSIX shell. The sample is scanned as
+text and requires no Python interpreter or application dependencies.
+
+```sh
+demo=$(mktemp -d)
+cat > "$demo/password.py" <<'PYTHON'
+import hashlib
+
+
+def hash_password(password):
+    return hashlib.sha1(password.encode()).hexdigest()
+PYTHON
+nyx scan "$demo" --no-verify --index off --quiet
+```
+
+Expected output with Nyx 0.9.0, with the temporary directory name omitted:
+
+```text
+password.py
+  ● [LOW] Hashlib.sha1() uses a weak hash algorithm
+      5:12  py.crypto.sha1  ·  Score 11  ·  Confidence Medium
+```
+
+Use the [cross-file example](features/cross-file-analysis.md) to inspect
+a source-to-sink trace next.
+
 ## What a finding looks like
 
 <p align="center"><img src="assets/screenshots/cli-scan.png" alt="Nyx reports seven issues in ledger-service and shows that the output filters hid one Quality finding." width="900"/></p>
