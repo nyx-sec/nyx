@@ -1643,10 +1643,25 @@ pub(in crate::cfg) fn push_node<'a>(
     // Python call shapes the flat sink labels cannot tell apart from the
     // dangerous ones: `make_response(render_template(..))`, a JSON
     // `HttpResponse`, `yaml.load(f, Loader=yaml.SafeLoader)`.
+    let flask_html_body_uses = if lang == "python"
+        && inner_callee_span.is_none()
+        && !extra.is_some_and(|rules| {
+            rules.iter().any(|rule| {
+                matches!(rule.label, DataLabel::Sink(caps) if caps.contains(Cap::HTML_ESCAPE))
+            })
+        }) {
+        call_ast.and_then(|call| python_flask_html::make_response_tuple_body_uses(call, code))
+    } else {
+        None
+    };
+    if flask_html_body_uses.is_some() && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     if lang == "python"
         && let Some(cn) = call_ast
         && let Some(san) =
             python_shapes::safe_shape_sanitizer(&text, cn, code, extra, labels.as_slice())
+        && (flask_html_body_uses.is_none() || san != DataLabel::Sanitizer(Cap::HTML_ESCAPE))
     {
         labels.push(san);
     }
@@ -2183,6 +2198,7 @@ pub(in crate::cfg) fn push_node<'a>(
         || c_header_call
         || python_config_access.is_some()
         || python_imported_method.is_some()
+        || flask_html_body_uses.is_some()
     {
         call_ast
             .or(narrowed_query_call)
@@ -2692,6 +2708,7 @@ pub(in crate::cfg) fn push_node<'a>(
             receiver,
             python_config_access,
             python_imported_method,
+            flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,
@@ -2808,6 +2825,7 @@ pub(in crate::cfg) fn push_node<'a>(
             receiver,
             python_config_access,
             python_imported_method,
+            flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
             kwargs,

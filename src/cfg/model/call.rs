@@ -101,6 +101,10 @@ pub struct CallMeta {
     pub python_config_access: Option<Box<PythonConfigAccess>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_imported_method: Option<Box<PythonImportedMethod>>,
+    /// Body identifiers of a literal tuple passed to Flask make_response.
+    /// The HTML sink uses these names while other consumers keep all arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flask_html_body_uses: Option<Vec<String>>,
     /// For gated sinks: which argument positions carry the tainted payload.
     /// When `Some`, only variables from these `arg_uses` positions are checked
     /// for taint.  `None` = all arguments are payload (default).

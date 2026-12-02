@@ -184,6 +184,47 @@ def only_status():
 }
 
 #[test]
+fn make_response_tuple_keeps_header_taint_out_of_the_html_body() {
+    let source = r#"
+from flask import Flask, make_response, request
+from flask.helpers import make_response as response_from
+
+app = Flask(__name__)
+
+@app.route('/header')
+def header():
+    body = ''
+    value = request.args.get('value')
+    body += 'fixed body'
+    body = make_response((body, {'X-Display-Name': value}))
+    return body
+
+@app.route('/body')
+def reflected_body():
+    value = request.args.get('value')
+    body = value
+    return response_from((body, 200, {'X-Display-Name': 'fixed'}))  # xss
+
+@app.route('/header-used-as-html')
+def reflected_header():
+    value = request.args.get('value')
+    response = make_response(('fixed body', {'X-Display-Name': value}))
+    text = response.headers['X-Display-Name']
+    return text  # xss
+
+@app.route('/other-helper')
+def custom_response():
+    def make_response(parts):
+        return parts[1]['X-Display-Name']
+    body = ''
+    value = request.args.get('value')
+    body += 'fixed body'
+    return make_response((body, {'X-Display-Name': value}))  # xss
+"#;
+    assert_html_findings(source, AnalysisMode::Full);
+}
+
+#[test]
 fn flask_resolves_only_proven_local_collection_elements() {
     let source = r#"
 from flask import Flask, request

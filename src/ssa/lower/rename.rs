@@ -480,6 +480,18 @@ pub(super) fn rename_variables(
                 SsaOp::Nop
             };
 
+            // Preserve this projection separately so copy propagation can
+            // rewrite the value without losing its role as the HTML body.
+            if let SsaOp::Call { args, .. } = &mut op
+                && let Some(body) = &info.call.flask_html_body_uses
+            {
+                args.push(
+                    body.iter()
+                        .filter_map(|name| var_stacks.get(name)?.last().copied())
+                        .collect(),
+                );
+            }
+
             if !info.elem_reads.is_empty() && !nop_nodes.contains(&node) {
                 project_const_index_reads(
                     &mut op, info, var_stacks, block_idx, block_id, next_value, ssa_blocks,
