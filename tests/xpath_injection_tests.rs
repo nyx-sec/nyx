@@ -136,12 +136,163 @@ fn java_parameterised_xpath_does_not_fire() {
 }
 
 #[test]
-fn java_tainted_expr_with_resolver_does_not_fire() {
-    // Receiver-config sidecar (`src/ssa/xpath_config.rs`) clears
-    // XPATH_INJECTION on `xpath.evaluate(taintedExpr, ...)` when the
-    // bound XPath instance had `setXPathVariableResolver` called on it
-    // first.  Without the sidecar this fixture would fire.
-    assert_clean("java", "TaintedParameterizedXpath.java");
+fn java_tainted_expr_with_resolver_reports_expression() {
+    assert_unsafe("java", "TaintedParameterizedXpath.java");
+}
+
+#[test]
+fn java_jaxp_models_the_expression_at_each_call_site() {
+    use nyx_scanner::labels::Cap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"import java.io.StringReader;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.xml.xpath.XPath;
+import javax.xml.xpath.XPathConstants;
+import javax.xml.xpath.XPathExpression;
+import javax.xml.xpath.XPathFactory;
+import org.w3c.dom.Document;
+import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
+
+class Expressions {
+    private XPath field;
+
+    void inspect(HttpServletRequest request, XPath processor, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        processor.evaluate(expression, document); // XPath finding
+        processor.evaluate(expression, document, XPathConstants.NODESET); // XPath finding
+        processor.evaluateExpression(expression, document, String.class); // XPath finding
+        processor.evaluateExpression(expression, document); // XPath finding
+        processor.compile(expression); // XPath finding
+        processor.evaluate(/* expression */ request.getParameter("selection"), document); // XPath finding
+    }
+
+    NodeList chained(HttpServletRequest request, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        javax.xml.xpath.XPath processing = XPathFactory.newInstance().newXPath();
+        NodeList result = (NodeList) processing.compile(expression).evaluate(document, XPathConstants.NODESET); // XPath finding
+        return result;
+    }
+
+    void nested(HttpServletRequest request, HttpServletResponse response, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        var factory = XPathFactory.newInstance();
+        var processing = factory.newXPath();
+        response.getWriter().println( // HTML finding
+            processing.evaluate(expression, document) // XPath finding
+        );
+    }
+
+    void fresh(HttpServletRequest request, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        XPathFactory.newDefaultInstance().newXPath().evaluate(expression, document); // XPath finding
+        javax.xml.xpath.XPathFactory.newInstance().newXPath().compile(expression); // XPath finding
+
+        var factory = XPathFactory.newInstance();
+        factory = XPathFactory.newDefaultInstance();
+        var processor = factory.newXPath();
+        processor.evaluate(expression, document); // XPath finding
+        processor = factory.newXPath();
+        processor.evaluate(expression, document); // XPath finding
+    }
+
+    void localTypeShadow(HttpServletRequest request, Document document) throws Exception {
+        class XPath {}
+        this.field.evaluate(request.getParameter("selection"), document); // XPath finding
+    }
+
+    void resolverAndSanitizer(HttpServletRequest request, XPath processor, Document document) throws Exception {
+        String expression = request.getParameter("selection");
+        processor.setXPathVariableResolver(variable -> expression);
+        processor.evaluateExpression(expression, document, String.class); // XPath finding
+        processor.compile(expression); // XPath finding
+        processor.evaluate("/items/item[label=$selection]", document);
+        // This helper returns the input verbatim despite its name.
+        processor.evaluateExpression(escapeXpath(expression), document, String.class); // XPath finding
+    }
+
+    String escapeXpath(String value) { return value; }
+
+    String branch(HttpServletRequest request, XPath processor, Document document, boolean enabled) throws Exception {
+        String expression = request.getParameter("selection");
+        String result = enabled ? String.valueOf(processor.evaluate(expression, document)) : ""; // XPath finding
+        return result;
+    }
+
+    void documentOnly(HttpServletRequest request, XPath processor, XPathExpression xpathExpression) throws Exception {
+        InputSource document = new InputSource(new StringReader(request.getParameter("document")));
+        processor.evaluate("/items/item", document);
+        processor.evaluate("/items/item", document, XPathConstants.NODESET);
+        processor.evaluateExpression("/items/item", document);
+        processor.evaluateExpression("/items/item", document, String.class);
+        xpathExpression.evaluate(document);
+        xpathExpression.evaluate(document, XPathConstants.NODESET);
+        xpathExpression.evaluateExpression(document);
+        xpathExpression.evaluateExpression(document, String.class);
+        processor.compile("/items/item").evaluate(document, XPathConstants.NODESET);
+    }
+
+    void unrelated(HttpServletRequest request, Selector xpath, Document document) {
+        xpath.evaluate(request.getParameter("selection"), document);
+    }
+
+    <XPath extends Selector> void typeParameter(HttpServletRequest request, XPath xpath, Document document) {
+        xpath.evaluate(request.getParameter("selection"), document);
+    }
+
+    void shadowedFactory(HttpServletRequest request, LocalFactory XPathFactory, Document document) {
+        var processor = XPathFactory.newInstance().newXPath();
+        processor.evaluate(request.getParameter("selection"), document);
+    }
+
+    interface Selector {
+        String evaluate(String expression, Document document);
+    }
+
+    interface LocalFactory {
+        LocalFactory newInstance();
+        Selector newXPath();
+    }
+
+    static class LocalClass {
+        interface XPath extends Selector {}
+
+        void test(HttpServletRequest request, XPath xpath, Document document) {
+            xpath.evaluate(request.getParameter("selection"), document);
+        }
+    }
+}
+"#;
+    std::fs::write(dir.path().join("Expressions.java"), source).unwrap();
+    let diagnostics = scan_dir(dir.path());
+    let actual_lines = |cap: Cap| -> std::collections::BTreeSet<_> {
+        diagnostics
+            .iter()
+            .filter(|diag| {
+                diag.evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.sink_caps & cap.bits() != 0)
+            })
+            .map(|diag| diag.line)
+            .collect()
+    };
+    let expected_lines = |marker| -> std::collections::BTreeSet<_> {
+        source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.ends_with(marker).then_some(line + 1))
+            .collect()
+    };
+    assert_eq!(
+        actual_lines(Cap::XPATH_INJECTION),
+        expected_lines("// XPath finding")
+    );
+    assert_eq!(
+        actual_lines(Cap::HTML_ESCAPE),
+        expected_lines("// HTML finding")
+    );
 }
 
 // ── Python ───────────────────────────────────────────────────────────────
