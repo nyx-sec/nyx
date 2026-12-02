@@ -45,6 +45,7 @@ pub(crate) struct PythonBindings {
     imports: HashSet<String>,
     external_writes: HashSet<String>,
     written_attributes: HashSet<String>,
+    written_attribute_receivers: Vec<Span>,
     uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
@@ -235,6 +236,28 @@ impl PythonBindings {
             || names
                 .iter()
                 .any(|name| self.written_attributes.contains(*name))
+    }
+
+    pub(super) fn instance_attributes_may_be_written(
+        &self,
+        constructor: Node,
+        code: &[u8],
+    ) -> bool {
+        self.written_attribute_receivers.iter().any(|&span| {
+            let Some(mut receiver) = node_at_span(constructor, span).map(unparen) else {
+                return false;
+            };
+            for _ in 0..8 {
+                if receiver == constructor {
+                    return true;
+                }
+                let Some(value) = self.constant_candidate(receiver, code) else {
+                    break;
+                };
+                receiver = unparen(value);
+            }
+            false
+        })
     }
 
     /// Check every possible origin of a local value, including writes from
@@ -483,6 +506,9 @@ impl PythonBindings {
                 .and_then(|node| node.utf8_text(code).ok())
             {
                 self.written_attributes.insert(name.to_owned());
+            }
+            if let Some(receiver) = target.child_by_field_name("object") {
+                self.written_attribute_receivers.push(span(receiver));
             }
             return;
         }

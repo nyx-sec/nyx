@@ -179,7 +179,13 @@ pub(super) fn imported_method(call: Node, code: &[u8]) -> Option<PythonImportedM
             if receiver.kind() == "call" {
                 let ctor = receiver.child_by_field_name("function")?;
                 let class = bindings.qualify_imported_alias(ctor, code)?;
-                if bindings.attributes_may_be_written(&[method]) {
+                if bindings.attributes_may_be_written(&[method])
+                    || class
+                        .split('.')
+                        .skip(1)
+                        .any(|part| bindings.attributes_may_be_written(&[part]))
+                    || bindings.instance_attributes_may_be_written(receiver, code)
+                {
                     return None;
                 }
                 return Some(PythonImportedMethod {
