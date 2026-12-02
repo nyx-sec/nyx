@@ -4,7 +4,7 @@
 
 use super::conditions::comparison_parts;
 use super::fast_kind::{FastKind, lookup_node};
-use super::helpers::node_str;
+use super::helpers::{node_str, unwrap_ts_expression_wrappers};
 use super::literals::{find_call_node, is_unshadowed_string, js_known_string_receiver};
 use super::lower::sink_labels::SinkSlots;
 use super::{BodyCfg, CalleeNesting, conditions::unwrap_parens};
@@ -13,11 +13,28 @@ use crate::resolve::RawJsImport;
 use smallvec::SmallVec;
 use tree_sitter::{Node, Tree};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestData {
+    /// A scalar string, possibly missing. A missing value cannot pass the
+    /// absolute URL check.
+    String,
+    /// Parser-produced data with inert coercion. The provenance checker
+    /// excludes other request reads that could share mutable references.
+    Plain,
+}
+
+struct HostProof<'a> {
+    imports: &'a [RawJsImport],
+    code: &'a [u8],
+    request_data: &'a dyn for<'t> Fn(Node<'t>) -> Option<RequestData>,
+}
+
 pub(super) fn suppress_checked_destinations(
     bodies: &mut [BodyCfg],
     tree: &Tree,
     lang: &str,
     code: &[u8],
+    request_data: impl for<'t> Fn(Node<'t>) -> Option<RequestData>,
 ) {
     let root = tree.root_node();
     if !code.windows(8).any(|s| s == b"hostname")
@@ -27,6 +44,11 @@ pub(super) fn suppress_checked_destinations(
         return;
     }
     let imports = crate::resolve::walk_js_top_level_imports(tree, code);
+    let proof = HostProof {
+        imports: &imports,
+        code,
+        request_data: &request_data,
+    };
     for body in bodies {
         for info in body.graph.node_weights_mut() {
             if info.call.callee_nesting != CalleeNesting::Own
@@ -50,7 +72,7 @@ pub(super) fn suppress_checked_destinations(
             else {
                 continue;
             };
-            if checked_destination(call, &imports, code).is_some() {
+            if checked_destination(call, &proof).is_some() {
                 SinkSlots {
                     labels: &mut info.taint.labels,
                     payload_args: &mut info.call.sink_payload_args,
@@ -71,9 +93,10 @@ enum Client {
     Socket,
 }
 
-fn checked_destination(call: Node, imports: &[RawJsImport], code: &[u8]) -> Option<()> {
+fn checked_destination(call: Node, proof: &HostProof) -> Option<()> {
+    let code = proof.code;
     let site = local_statement(call)?;
-    let client = client(call, imports, code)?;
+    let client = client(call, proof.imports, code)?;
     let args = arguments(call)?;
     let destination = match (client, args.as_slice()) {
         (Client::NodeHttp, [url]) => *url,
@@ -108,10 +131,10 @@ fn checked_destination(call: Node, imports: &[RawJsImport], code: &[u8]) -> Opti
 
     let same_destination = |test, successful| {
         let hostname = allowlist_operand(test, successful, code)?;
-        let checked = hostname_input(hostname, test, imports, code)?;
+        let checked = hostname_input(hostname, test, proof)?;
         let destination = match client {
-            Client::Socket => hostname_input(destination, test, imports, code)?,
-            Client::NodeHttp | Client::Axios => string_origin(destination, imports, code)?,
+            Client::Socket => hostname_input(destination, test, proof)?,
+            Client::NodeHttp | Client::Axios => string_origin(destination, false, proof)?,
         };
         (checked == destination).then_some(())
     };
@@ -314,16 +337,16 @@ fn dns_name(host: &str) -> bool {
 fn hostname_input<'t>(
     expression: Node<'t>,
     guard: Node<'t>,
-    imports: &[RawJsImport],
-    code: &[u8],
+    proof: &HostProof,
 ) -> Option<Node<'t>> {
-    let mut expression = unwrap_parens(expression);
+    let code = proof.code;
+    let mut expression = unwrap_ts_expression_wrappers(expression);
     for _ in 0..12 {
         if let Some((url, "hostname")) = member(expression, code) {
             let url = unwrap_parens(url);
             let constructor = if let Some(name) = identifier(url, code) {
                 let binding = lexical_binding(url, code, true)?;
-                let scope = binding.parent()?.parent()?.parent()?;
+                let scope = binding_scope(binding)?;
                 // The fresh URL object exposes only this one read of the
                 // hostname, so no property write or object escape intervenes.
                 if !only_named_uses(scope, name, &[binding, url], code) {
@@ -333,7 +356,7 @@ fn hostname_input<'t>(
             } else {
                 url
             };
-            return string_origin(url_input(constructor, code)?, imports, code);
+            return string_origin(url_input(constructor, code)?, true, proof);
         }
         let name = match expression.fkind() {
             "identifier" | "shorthand_property_identifier" => node_str(expression, code)?,
@@ -364,21 +387,11 @@ fn hostname_try_assignment<'t>(
     if !exits(handler.child_by_field_name("body")?) {
         return None;
     }
-    let statements = children(tried.child_by_field_name("body")?);
-    let [statement] = statements.as_slice() else {
-        return None;
-    };
-    if statement.fkind() != "expression_statement" {
-        return None;
-    }
-    let assignment = statement.named_child(0)?;
-    if assignment.fkind() != "assignment_expression" {
-        return None;
-    }
+    let assignment = block_assignment(tried.child_by_field_name("body")?)?;
     let written = assignment.child_by_field_name("left")?;
     if lexical_binding(written, code, false) != Some(binding)
         || !only_named_uses(
-            binding.parent()?.parent()?.parent()?,
+            binding_scope(binding)?,
             name,
             &[binding, written, read],
             code,
@@ -406,38 +419,48 @@ fn url_input<'t>(constructor: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
 
 fn string_origin<'t>(
     expression: Node<'t>,
-    imports: &[RawJsImport],
-    code: &[u8],
+    coerces_to_string: bool,
+    proof: &HostProof,
 ) -> Option<Node<'t>> {
-    let mut expression = unwrap_parens(expression);
-    let mut coercion = false;
+    let code = proof.code;
+    let mut expression = unwrap_ts_expression_wrappers(expression);
+    let mut explicit_string_call = false;
     for _ in 0..12 {
         if matches!(
             expression.fkind(),
             "identifier" | "shorthand_property_identifier"
         ) {
-            let binding = lexical_binding(expression, code, true)?;
+            let binding = lexical_binding(expression, code, false)?;
+            if !is_const(binding) {
+                if !coerces_to_string && !explicit_string_call {
+                    return None;
+                }
+                parsed_or_fallback(binding, proof)?;
+                return Some(binding);
+            }
             if binding.fkind() == "array_pattern" {
                 return split_string(binding.parent()?.child_by_field_name("value")?, code)
                     .then_some(binding);
             }
-            let initializer = unwrap_parens(binding.parent()?.child_by_field_name("value")?);
-            // A conversion stored in an immutable binding is evaluated just
-            // once, even when its input is an arbitrary object.
+            let initializer =
+                unwrap_ts_expression_wrappers(binding.parent()?.child_by_field_name("value")?);
             if initializer.fkind() == "identifier" {
                 expression = initializer;
                 continue;
             }
-            return primitive_string(initializer, imports, code).then_some(binding);
+            return match value_kind(initializer, proof, 12)? {
+                RequestData::String => Some(binding),
+                // HTTP clients also accept non-string values. Require the
+                // eventual client input to undergo the same string conversion.
+                RequestData::Plain if coerces_to_string || explicit_string_call => {
+                    plain_binding_uses(binding, &[], 0, code, 12).then_some(binding)
+                }
+                _ => None,
+            };
         }
-        if !coercion
-            && expression.fkind() == "call_expression"
-            && let Some(callee) = expression.child_by_field_name("function")
-            && identifier(callee, code) == Some("String")
-            && is_unshadowed_string(callee, code)
-        {
-            expression = unwrap_parens(sole_argument(expression)?);
-            coercion = true;
+        if !explicit_string_call && let Some(argument) = intrinsic_string_input(expression, code) {
+            expression = unwrap_ts_expression_wrappers(argument);
+            explicit_string_call = true;
             continue;
         }
         return None;
@@ -445,11 +468,454 @@ fn string_origin<'t>(
     None
 }
 
-fn primitive_string(value: Node, imports: &[RawJsImport], code: &[u8]) -> bool {
-    if js_known_string_receiver(value, code)
-        || local_getter_value(value, code)
-            .is_some_and(|value| js_known_string_receiver(value, code))
+fn intrinsic_string_input<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let callee = call.child_by_field_name("function")?;
+    if call.fkind() != "call_expression"
+        || identifier(callee, code) != Some("String")
+        || !is_unshadowed_string(callee, code)
     {
+        return None;
+    }
+    sole_argument(call)
+}
+
+fn value_kind(node: Node, proof: &HostProof, depth: u8) -> Option<RequestData> {
+    let depth = depth.checked_sub(1)?;
+    let code = proof.code;
+    let node = unwrap_ts_expression_wrappers(node);
+    if primitive_string(node, proof.imports, code) {
+        return Some(RequestData::String);
+    }
+    if let Some(kind) = (proof.request_data)(node) {
+        return Some(kind);
+    }
+    match node.fkind() {
+        "binary_expression"
+            if matches!(
+                node.child_by_field_name("operator")?.fkind(),
+                "||" | "??" | "&&"
+            ) =>
+        {
+            let left = value_kind(node.child_by_field_name("left")?, proof, depth)?;
+            let right = value_kind(node.child_by_field_name("right")?, proof, depth)?;
+            Some(
+                if left == RequestData::String && right == RequestData::String {
+                    RequestData::String
+                } else {
+                    RequestData::Plain
+                },
+            )
+        }
+        "identifier" | "shorthand_property_identifier" => {
+            let binding = lexical_binding(node, code, true)?;
+            let origin = binding.parent()?.child_by_field_name("value")?;
+            let kind = value_kind(origin, proof, depth)?;
+            (kind == RequestData::String
+                || only_named_uses(
+                    binding_scope(binding)?,
+                    node_str(node, code)?,
+                    &[binding, node],
+                    code,
+                ))
+            .then_some(kind)
+        }
+        "member_expression" => {
+            if let Some(origin) = local_getter_value(node, code) {
+                return value_kind(origin, proof, depth)
+                    .filter(|kind| *kind == RequestData::String);
+            }
+            value_kind(frozen_property_value(node, code)?, proof, depth)
+        }
+        "call_expression" => {
+            if local_join(node, code).is_none() {
+                let (input, coerced) = string_transform_input(node, code)?;
+                if !coerced {
+                    value_kind(input, proof, depth)?;
+                }
+            }
+            Some(RequestData::String)
+        }
+        _ => None,
+    }
+}
+
+fn frozen_property_value<'t>(read: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let (object, property) = member(read, code)?;
+    let name = identifier(object, code)?;
+    let binding = lexical_binding(object, code, true)?;
+    if !only_named_uses(binding_scope(binding)?, name, &[binding, object], code) {
+        return None;
+    }
+    // Freeze is shallow. The selected field must itself be a proved
+    // string or plain value and its aliases must stay confined.
+    let freeze = unwrap_ts_expression_wrappers(binding.parent()?.child_by_field_name("value")?);
+    let literal = intrinsic_method_input(freeze, "Object", "freeze", code)?;
+    let fields = data_object(literal, code, &[property])?;
+    Some(fields.first()?.1)
+}
+
+fn intrinsic_method_input<'t>(
+    call: Node<'t>,
+    builtin: &str,
+    method: &str,
+    code: &[u8],
+) -> Option<Node<'t>> {
+    let (receiver, callee_method) = member(call.child_by_field_name("function")?, code)?;
+    if call.fkind() != "call_expression"
+        || callee_method != method
+        || identifier(receiver, code) != Some(builtin)
+        || !descendants(file_root(call)?).all(|node| {
+            if !is_name(node, builtin, code) {
+                return !(node.fkind() == "property_identifier"
+                    && node_str(node, code) == Some(builtin))
+                    && string_literal(node, code) != Some(builtin);
+            }
+            let Some(callee) = node.parent() else {
+                return false;
+            };
+            member(callee, code) == Some((node, method))
+                && callee.parent().is_some_and(|call| {
+                    call.fkind() == "call_expression"
+                        && call.child_by_field_name("function") == Some(callee)
+                })
+        })
+    {
+        return None;
+    }
+    sole_argument(call)
+}
+
+fn string_transform_input<'t>(call: Node<'t>, code: &[u8]) -> Option<(Node<'t>, bool)> {
+    if let Some(receiver) = string_transform_receiver(call, code) {
+        return Some((receiver, false));
+    }
+    let callee = call.child_by_field_name("function")?;
+    let name = identifier(callee, code)?;
+    let scope = local_statement(call)?.parent()?;
+    let (helper, body) = if let Some(binding) = lexical_binding(callee, code, true) {
+        if binding_scope(binding)? != scope {
+            return None;
+        }
+        let arrow = unwrap_ts_expression_wrappers(binding.parent()?.child_by_field_name("value")?);
+        (arrow, sync_arrow_body(arrow)?)
+    } else {
+        let function = children(scope).into_iter().find(|candidate| {
+            candidate.fkind() == "function_declaration"
+                && candidate
+                    .child_by_field_name("name")
+                    .and_then(|name| identifier(name, code))
+                    == Some(name)
+        })?;
+        if !only_named_uses(
+            scope,
+            name,
+            &[function.child_by_field_name("name")?, callee],
+            code,
+        ) || function
+            .children(&mut function.walk())
+            .any(|node| node.fkind() == "async")
+        {
+            return None;
+        }
+        let statements = children(function.child_by_field_name("body")?);
+        let [returned] = statements.as_slice() else {
+            return None;
+        };
+        if returned.fkind() != "return_statement" {
+            return None;
+        }
+        (function, returned.named_child(0)?)
+    };
+    let parameter = sole_parameter(helper)?;
+    let receiver = string_transform_receiver(unwrap_parens(body), code)?;
+    let converted = intrinsic_string_input(receiver, code);
+    (identifier(unwrap_parens(converted.unwrap_or(receiver)), code)?
+        == identifier(parameter, code)?)
+    .then_some((sole_argument(call)?, converted.is_some()))
+}
+
+fn string_transform_receiver<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    if call.fkind() != "call_expression" {
+        return None;
+    }
+    let (receiver, method) = member(call.child_by_field_name("function")?, code)?;
+    let args = arguments(call)?;
+    match (method, args.as_slice()) {
+        ("trim", []) => Some(receiver),
+        ("normalize", [form])
+            if matches!(
+                string_literal(*form, code),
+                Some("NFC" | "NFD" | "NFKC" | "NFKD")
+            ) =>
+        {
+            Some(receiver)
+        }
+        _ => None,
+    }
+}
+
+fn sync_arrow_body(arrow: Node) -> Option<Node> {
+    (arrow.fkind() == "arrow_function"
+        && !arrow
+            .children(&mut arrow.walk())
+            .any(|node| node.fkind() == "async"))
+    .then(|| arrow.child_by_field_name("body"))
+    .flatten()
+}
+
+fn sole_parameter(function: Node) -> Option<Node> {
+    if let Some(parameter) = function.child_by_field_name("parameter") {
+        return Some(parameter);
+    }
+    let params = children(function.child_by_field_name("parameters")?);
+    let [parameter] = params.as_slice() else {
+        return None;
+    };
+    if parameter.child_by_field_name("value").is_some() {
+        return None;
+    }
+    Some(
+        parameter
+            .child_by_field_name("pattern")
+            .unwrap_or(*parameter),
+    )
+}
+
+fn local_join(call: Node, code: &[u8]) -> Option<()> {
+    let (receiver, "join") = member(call.child_by_field_name("function")?, code)? else {
+        return None;
+    };
+    match arguments(call)?.as_slice() {
+        [] => {}
+        [separator] if separator.fkind() == "string" => {}
+        _ => return None,
+    }
+    let name = identifier(receiver, code)?;
+    let binding = lexical_binding(receiver, code, true)?;
+    let initializer =
+        unwrap_ts_expression_wrappers(binding.parent()?.child_by_field_name("value")?);
+    if initializer.fkind() == "array"
+        && initializer
+            .children(&mut initializer.walk())
+            .all(|node| node.is_extra() || matches!(node.fkind(), "[" | "]"))
+    {
+        return joined_drained_split(call, receiver, binding, code);
+    }
+    joined_filtered_split(initializer, code)?;
+    only_named_uses(binding_scope(binding)?, name, &[binding, receiver], code).then_some(())
+}
+
+fn joined_filtered_split(initializer: Node, code: &[u8]) -> Option<()> {
+    let (split, "filter") = member(initializer.child_by_field_name("function")?, code)? else {
+        return None;
+    };
+    let arrow = sole_argument(initializer)?;
+    let parameter = sole_parameter(arrow)?;
+    let body = unwrap_parens(sync_arrow_body(arrow)?);
+    let (operand, operator, limit) = comparison_parts(body, code)?;
+    let (token, "length") = member(operand, code)? else {
+        return None;
+    };
+    (operator == ">"
+        && limit.fkind() == "number"
+        && node_str(limit, code) == Some("0")
+        && identifier(token, code)? == identifier(parameter, code)?
+        && split_string(split, code))
+    .then_some(())
+}
+
+fn joined_drained_split(call: Node, receiver: Node, binding: Node, code: &[u8]) -> Option<()> {
+    let statement = local_statement(call)?;
+    let loop_statement = previous_statements(statement).next()?;
+    if loop_statement.fkind() != "while_statement" {
+        return None;
+    }
+    let (pending, "length") = member(
+        unwrap_parens(loop_statement.child_by_field_name("condition")?),
+        code,
+    )?
+    else {
+        return None;
+    };
+    let pending_name = identifier(pending, code)?;
+    let pending_binding = lexical_binding(pending, code, true)?;
+    let split = pending_binding.parent()?.child_by_field_name("value")?;
+    if !split_string(split, code) {
+        return None;
+    }
+
+    let statements = children(loop_statement.child_by_field_name("body")?);
+    let [pushed] = statements.as_slice() else {
+        return None;
+    };
+    if pushed.fkind() != "expression_statement" {
+        return None;
+    }
+    let push = pushed.named_child(0)?;
+    let (collected, "push") = member(push.child_by_field_name("function")?, code)? else {
+        return None;
+    };
+    let name = identifier(receiver, code)?;
+    if identifier(collected, code) != Some(name) {
+        return None;
+    }
+    let mut shift = unwrap_parens(sole_argument(push)?);
+    if shift.fkind() == "binary_expression" {
+        if shift.child_by_field_name("operator")?.fkind() != "??"
+            || string_literal(shift.child_by_field_name("right")?, code) != Some("")
+        {
+            return None;
+        }
+        shift = unwrap_parens(shift.child_by_field_name("left")?);
+    }
+    let (shifted, "shift") = member(shift.child_by_field_name("function")?, code)? else {
+        return None;
+    };
+    (identifier(shifted, code) == Some(pending_name)
+        && arguments(shift)?.is_empty()
+        && binding.end_byte() < loop_statement.start_byte()
+        && only_named_uses(
+            binding_scope(binding)?,
+            name,
+            &[binding, receiver, collected],
+            code,
+        )
+        && only_named_uses(
+            binding_scope(pending_binding)?,
+            pending_name,
+            &[pending_binding, pending, shifted],
+            code,
+        ))
+    .then_some(())
+}
+
+fn plain_binding_uses(
+    binding: Node,
+    writes: &[Node],
+    initialized_at: usize,
+    code: &[u8],
+    depth: u8,
+) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    let Some(name) = identifier(binding, code) else {
+        return false;
+    };
+    let Some(scope) = binding_scope(binding) else {
+        return false;
+    };
+    descendants(scope).all(|node| {
+        if !is_name(node, name, code) || node == binding || writes.contains(&node) {
+            return true;
+        }
+        if node.start_byte() < initialized_at {
+            return false;
+        }
+        let Some((expression, parent)) = outer_expression(node) else {
+            return false;
+        };
+        if parent.fkind() == "variable_declarator" {
+            return parent.child_by_field_name("value") == Some(expression)
+                && parent.child_by_field_name("name").is_some_and(|alias| {
+                    is_const(alias) && plain_binding_uses(alias, &[], 0, code, depth)
+                });
+        }
+        parent.fkind() == "arguments"
+            && parent.parent().is_some_and(|consumer| {
+                intrinsic_string_input(consumer, code) == Some(expression)
+                    || url_input(consumer, code) == Some(expression)
+            })
+    })
+}
+
+fn outer_expression(node: Node) -> Option<(Node, Node)> {
+    let mut expression = node;
+    loop {
+        let parent = expression.parent()?;
+        if unwrap_ts_expression_wrappers(parent) != node {
+            return Some((expression, parent));
+        }
+        expression = parent;
+    }
+}
+
+fn parsed_or_fallback(binding: Node, proof: &HostProof) -> Option<()> {
+    let code = proof.code;
+    let declaration = binding.parent()?.parent()?;
+    if declaration.child_by_field_name("kind")?.fkind() != "let"
+        || binding.parent()?.child_by_field_name("value").is_some()
+    {
+        return None;
+    }
+    let tried = std::iter::successors(declaration.next_named_sibling(), |n| n.next_named_sibling())
+        .find(|n| !n.is_extra())?;
+    if tried.fkind() != "try_statement" || tried.child_by_field_name("finalizer").is_some() {
+        return None;
+    }
+    let normal = block_assignment(tried.child_by_field_name("body")?)?;
+    let caught = block_assignment(
+        tried
+            .child_by_field_name("handler")?
+            .child_by_field_name("body")?,
+    )?;
+    let written = [
+        normal.child_by_field_name("left")?,
+        caught.child_by_field_name("left")?,
+    ];
+    let name = identifier(binding, code)?;
+    if !written.iter().all(|n| identifier(*n, code) == Some(name)) {
+        return None;
+    }
+
+    let fallback = unwrap_ts_expression_wrappers(caught.child_by_field_name("right")?);
+    let result = unwrap_ts_expression_wrappers(normal.child_by_field_name("right")?);
+    if result.fkind() != "binary_expression"
+        || result.child_by_field_name("operator")?.fkind() != "||"
+    {
+        return None;
+    }
+    let (parsed, "value") = member(unwrap_parens(result.child_by_field_name("left")?), code)?
+    else {
+        return None;
+    };
+    let arg = unwrap_ts_expression_wrappers(intrinsic_method_input(parsed, "JSON", "parse", code)?);
+    let alternate = unwrap_ts_expression_wrappers(result.child_by_field_name("right")?);
+    let input = identifier(arg, code)?;
+    if identifier(fallback, code) != Some(input) || identifier(alternate, code) != Some(input) {
+        return None;
+    }
+    let input_binding = lexical_binding_at(input, tried, code, true)?;
+    if !only_named_uses(
+        binding_scope(input_binding)?,
+        input,
+        &[input_binding, arg, alternate, fallback],
+        code,
+    ) {
+        return None;
+    }
+    value_kind(
+        input_binding.parent()?.child_by_field_name("value")?,
+        proof,
+        12,
+    )?;
+    plain_binding_uses(binding, &written, tried.end_byte(), code, 12).then_some(())
+}
+
+fn block_assignment(block: Node) -> Option<Node> {
+    let statements = children(block);
+    let [statement] = statements.as_slice() else {
+        return None;
+    };
+    if statement.fkind() != "expression_statement" {
+        return None;
+    }
+    let assignment = statement.named_child(0)?;
+    (assignment.fkind() == "assignment_expression").then_some(assignment)
+}
+
+fn primitive_string(value: Node, imports: &[RawJsImport], code: &[u8]) -> bool {
+    if js_known_string_receiver(value, code) {
         return true;
     }
     if value.fkind() != "call_expression" {
@@ -470,12 +936,6 @@ fn primitive_string(value: Node, imports: &[RawJsImport], code: &[u8]) -> bool {
             }
             _ => false,
         }),
-        "normalize" => sole_argument(value).is_some_and(|argument| {
-            matches!(
-                string_literal(argument, code),
-                Some("NFC" | "NFD" | "NFKC" | "NFKD")
-            ) && js_known_string_receiver(receiver, code)
-        }),
         "format" => matches!(
             module_function(value, imports, code),
             Some(("util", "default" | "*", Some("format")))
@@ -488,12 +948,7 @@ fn local_getter_value<'t>(read: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     let (object, property) = member(read, code)?;
     let name = identifier(object, code)?;
     let binding = lexical_binding(object, code, true)?;
-    if !only_named_uses(
-        binding.parent()?.parent()?.parent()?,
-        name,
-        &[binding, object],
-        code,
-    ) {
+    if !only_named_uses(binding_scope(binding)?, name, &[binding, object], code) {
         return None;
     }
     let literal = unwrap_parens(binding.parent()?.child_by_field_name("value")?);
@@ -554,12 +1009,7 @@ fn data_object<'t, 'c>(
     let mut object = unwrap_parens(expression);
     if let Some(name) = identifier(object, code) {
         let binding = lexical_binding(object, code, true)?;
-        if !only_named_uses(
-            binding.parent()?.parent()?.parent()?,
-            name,
-            &[binding, object],
-            code,
-        ) {
+        if !only_named_uses(binding_scope(binding)?, name, &[binding, object], code) {
             return None;
         }
         object = unwrap_parens(binding.parent()?.child_by_field_name("value")?);
@@ -608,8 +1058,10 @@ fn lexical_binding_at<'t>(
     loop {
         let scope = statement.parent()?;
         if let Some(binding) = declaration_in(scope, name, code) {
-            let value = binding.parent()?.child_by_field_name("value")?;
-            if value.end_byte() > site.start_byte() || (constant && !is_const(binding)) {
+            let value = binding.parent()?.child_by_field_name("value");
+            if value.unwrap_or(binding).end_byte() > site.start_byte()
+                || (constant && (!is_const(binding) || value.is_none()))
+            {
                 return None;
             }
             // Destructuring is supported only for a single leading element.
@@ -642,10 +1094,22 @@ fn lexical_binding_at<'t>(
 fn declaration_in<'t>(scope: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
     children(scope)
         .into_iter()
-        .filter(|node| matches!(node.fkind(), "lexical_declaration" | "variable_declaration"))
-        .flat_map(children)
+        .flat_map(|node| match node.fkind() {
+            "lexical_declaration" | "variable_declaration" => children(node),
+            "function_declaration"
+            | "generator_function_declaration"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "enum_declaration"
+            | "internal_module" => smallvec::smallvec![node],
+            _ => SmallVec::new(),
+        })
         .filter_map(|node| node.child_by_field_name("name"))
         .find(|binding| descendants(*binding).any(|node| is_name(node, name, code)))
+}
+
+fn binding_scope(binding: Node) -> Option<Node> {
+    binding.parent()?.parent()?.parent()
 }
 
 fn is_const(binding: Node) -> bool {
@@ -752,8 +1216,10 @@ fn intrinsic_uses(node: Node, name: &str, kind: &str, field: &str, code: &[u8]) 
 fn local_statement(node: Node) -> Option<Node> {
     std::iter::successors(Some(node), |n| n.parent())
         .take_while(|n| {
-            !matches!(n.fkind(), "switch_statement" | "with_statement")
-                && lookup_node("typescript", *n) != Kind::Function
+            !matches!(
+                n.fkind(),
+                "for_statement" | "for_in_statement" | "switch_statement" | "with_statement"
+            ) && lookup_node("typescript", *n) != Kind::Function
         })
         .find(|n| {
             n.parent()
@@ -817,9 +1283,45 @@ fn member<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str)>
 mod tests {
     use super::*;
 
+    fn assert_host_proofs(
+        source: &[u8],
+        request_data: impl for<'t> Fn(Node<'t>) -> Option<RequestData>,
+        expected: &[bool],
+    ) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let imports = crate::resolve::walk_js_top_level_imports(&tree, source);
+        let proof = HostProof {
+            imports: &imports,
+            code: source,
+            request_data: &request_data,
+        };
+        let mut calls: Vec<_> = descendants(tree.root_node())
+            .filter(|node| {
+                node.fkind() == "call_expression"
+                    && matches!(
+                        node.child_by_field_name("function")
+                            .and_then(|callee| node_str(callee, source)),
+                        Some("socket.connect" | "http.get")
+                    )
+            })
+            .collect();
+        calls.sort_unstable_by_key(Node::start_byte);
+        let actual: Vec<_> = calls
+            .iter()
+            .map(|call| checked_destination(*call, &proof).is_some())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn checked_socket_options_use_the_hostname_binding() {
-        let source = br"
+        assert_host_proofs(
+            br"
             import * as socket from 'node:net';
             function handler(input) {
                 const raw = String(input);
@@ -828,29 +1330,162 @@ mod tests {
                 socket.connect({host, port: 443});
                 socket.connect({host, port: input});
             }
-        ";
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_javascript::LANGUAGE.into())
-            .unwrap();
-        let tree = parser.parse(source, None).unwrap();
-        let imports = crate::resolve::walk_js_top_level_imports(&tree, source);
-        let calls: Vec<_> = descendants(tree.root_node())
-            .filter(|node| {
-                node.fkind() == "call_expression"
-                    && node
-                        .child_by_field_name("function")
-                        .and_then(|callee| node_str(callee, source))
-                        == Some("socket.connect")
-            })
-            .collect();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| checked_destination(**call, &imports, source).is_some())
-                .count(),
-            1
+            ",
+            |_| None,
+            &[true, false],
+        );
+    }
+
+    #[test]
+    fn parser_data_requires_provenance_and_actual_coercion() {
+        for (initialization, plain, coercion, expected) in [
+            ("const data = input;", true, true, true),
+            ("const data = input;", true, false, false),
+            (
+                "const record = Object.freeze({payload: input}); const data = record.payload;",
+                true,
+                true,
+                true,
+            ),
+            (
+                "const record = Object.freeze({payload: input}); const data = record.payload;",
+                false,
+                true,
+                false,
+            ),
+            (
+                "const record = Object.freeze({payload: input}); inspect(record); const data = record.payload;",
+                true,
+                true,
+                false,
+            ),
+            (
+                "const record = Object.freeze({payload: input}); inspect(input); const data = record.payload;",
+                true,
+                true,
+                false,
+            ),
+            (
+                "const trim = (value) => value.trim(); const data = trim(input);",
+                true,
+                false,
+                true,
+            ),
+            (
+                "const trim = (value) => value.trim(); const data = trim(input);",
+                false,
+                false,
+                false,
+            ),
+            (
+                "const trim = (value) => value.trim(); inspect(input); const data = trim(input);",
+                true,
+                false,
+                false,
+            ),
+        ] {
+            let destination = if coercion { "String(target)" } else { "target" };
+            let source = format!(
+                r"
+                import * as http from 'node:http';
+                function handler(request) {{
+                    const input = (request.body && request.body.url) || '';
+                    {initialization}
+                    const host = new URL(String(data)).hostname;
+                    if (host !== 'docs.example.invalid') return;
+                    const target = data;
+                    http.get({destination});
+                }}
+                "
+            );
+            assert_host_proofs(
+                source.as_bytes(),
+                |node| {
+                    (plain
+                        && matches!(
+                            node_str(node, source.as_bytes()),
+                            Some("request.body" | "request.body.url")
+                        ))
+                    .then_some(RequestData::Plain)
+                },
+                &[expected],
+            );
+        }
+    }
+
+    #[test]
+    fn json_fallback_requires_two_confined_plain_assignments() {
+        for (parse, fallback, extra, expected) in [
+            ("JSON.parse(input).value || input", "input", "", true),
+            (
+                "JSON.parse(input, restore).value || input",
+                "input",
+                "",
+                false,
+            ),
+            ("JSON.parse(input).value || input", "other", "", false),
+            (
+                "JSON.parse(input).value || input",
+                "input",
+                "inspect(data);",
+                false,
+            ),
+            (
+                "JSON.parse(input).value || input",
+                "input",
+                "data = other;",
+                false,
+            ),
+        ] {
+            let source = format!(
+                r"
+                import * as socket from 'node:net';
+                function handler(request, other) {{
+                    const input = request.body.url || '';
+                    let data;
+                    try {{ data = {parse}; }}
+                    catch {{ data = {fallback}; }}
+                    let host = '';
+                    try {{ host = new URL(String(data)).hostname; }}
+                    catch {{ return; }}
+                    if (host !== 'docs.example.invalid') return;
+                    {extra}
+                    const target = data;
+                    socket.connect(443, new URL(String(target)).hostname);
+                }}
+                "
+            );
+            assert_host_proofs(
+                source.as_bytes(),
+                |node| {
+                    (node_str(node, source.as_bytes()) == Some("request.body.url"))
+                        .then_some(RequestData::Plain)
+                },
+                &[expected],
+            );
+        }
+    }
+    #[test]
+    fn a_shadow_cannot_inherit_the_outer_value_proof() {
+        assert_host_proofs(
+            br"
+            import * as http from 'node:http';
+            function handler(input, candidates) {
+                const normalize = (value) => String(value).trim();
+                {
+                    function normalize(value) { return value; }
+                    const url = normalize(input);
+                    if (new URL(String(url)).hostname !== 'docs.example.invalid') return;
+                    http.get(url);
+                }
+
+                const url = String(input);
+                if (new URL(url).hostname !== 'docs.example.invalid') return;
+                for (const url of candidates) http.get(url);
+            }
+            ",
+            |_| None,
+            &[false, false],
         );
     }
 }

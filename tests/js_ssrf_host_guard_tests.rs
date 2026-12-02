@@ -237,3 +237,63 @@ export const observeGetter = (req: Request, res: Response) => {
 "#,
     );
 }
+
+#[test]
+fn hostname_guard_follows_a_local_string_conversion_and_private_arrays() {
+    assert_requests(
+        r#"
+const http = require('node:http');
+const app = require('express')();
+
+app.get('/normalized', (req, res) => {
+    function normalize(input) { return String(input).normalize('NFC'); }
+    const raw = normalize(req.query.url);
+    if (new URL(raw).hostname !== 'docs.example.invalid') return;
+    http.get(raw); // clean
+});
+
+app.get('/filtered', (req, res) => {
+    const parts = String(req.query.url).split(',').filter((part) => part.length > 0);
+    const raw = parts.join(',');
+    if (new URL(raw).hostname !== 'docs.example.invalid') return;
+    http.get(raw); // clean
+});
+
+app.get('/copied', (req, res) => {
+    const parts = String(req.query.url).split(',');
+    const copy = [];
+    while (parts.length) { copy.push(parts.shift() ?? ''); }
+    const raw = copy.join(',');
+    if (new URL(raw).hostname !== 'docs.example.invalid') return;
+    http.get(raw); // clean
+});
+
+app.get('/opaque-array', (req, res) => {
+    const parts = String(req.query.url).split(',').filter((part) => part.length > 0);
+    inspect(parts);
+    const raw = parts.join(',');
+    if (new URL(raw).hostname !== 'docs.example.invalid') return;
+    http.get(raw); // report
+});
+"#,
+    );
+}
+
+#[test]
+fn a_typescript_assertion_does_not_prove_the_runtime_body_value() {
+    assert_requests_in_file(
+        "handler.ts",
+        r#"
+import { Request, Response } from 'express';
+import * as socket from 'node:net';
+
+export const handler = (req: Request, res: Response) => {
+    const input = (req.body?.url as string) || '';
+    const trim = (value: string): string => value.trim();
+    const data = trim(input);
+    if (new URL(String(data)).hostname !== 'docs.example.invalid') return;
+    socket.connect(443, new URL(String(data)).hostname); // report
+};
+"#,
+    );
+}

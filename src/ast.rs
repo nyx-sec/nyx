@@ -51,6 +51,15 @@ pub(crate) use scan::{
 #[cfg(feature = "serve")]
 pub(crate) use source::SUPPORTED_LANGUAGE_EXTENSIONS;
 pub use source::{extensions_for_lang, lang_slug_for_path, take_last_parse_timeout_ms};
+
+pub(crate) fn js_http_route_tree(
+    bytes: &[u8],
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<tree_sitter::Tree> {
+    let source = source::ParsedSource::try_new(bytes, path, Some(root)).ok()??;
+    matches!(source.lang_slug, "javascript" | "typescript" | "tsx").then_some(source.tree)
+}
 pub(crate) use summaries::extract_summaries_with_cfg_node_count;
 pub use summaries::{
     ExtractedFileSummaries, build_cfg_for_file, extract_all_summaries_from_bytes,

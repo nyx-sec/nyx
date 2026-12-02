@@ -203,7 +203,6 @@ pub fn build_index_with_observer(
     {
         let idx = Indexer::from_pool(project_name, &pool)?;
         idx.clear()?;
-        idx.reconcile_analysis_cache_key(&config.analysis_cache_key())?;
     }
 
     tracing::debug!("Cleaned index for: {}", project_name);
@@ -233,6 +232,11 @@ pub fn build_index_with_observer(
             );
         }
     }
+    let owned_cfg_with_routes =
+        crate::commands::scan::with_js_http_contracts(project_path, &paths, config);
+    let config = owned_cfg_with_routes.as_ref().unwrap_or(config);
+    Indexer::from_pool(project_name, &pool)?
+        .reconcile_analysis_cache_key(&config.analysis_cache_key())?;
     if let Some(p) = progress {
         p.record_walk_ms(walk_start.elapsed().as_millis() as u64);
         p.set_files_discovered(paths.len() as u64);

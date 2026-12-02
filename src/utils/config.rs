@@ -951,6 +951,10 @@ pub struct Config {
     /// pre-resolver behaviour" rather than as a hard error.
     #[serde(skip)]
     pub module_graph: Option<std::sync::Arc<crate::resolve::ModuleGraph>>,
+    /// Request contracts tied to the selected JavaScript route files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
 }
 
 impl Config {
@@ -993,6 +997,7 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
         });
         blake3::hash(inputs.to_string().as_bytes())
             .to_hex()
