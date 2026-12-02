@@ -211,7 +211,10 @@ fn c_int_literal(node: Node, code: &[u8]) -> Option<i64> {
 /// `binary_expression` (C-family, Go, Java, JS/TS, PHP, Rust), Ruby
 /// `binary`, and a single Python `comparison_operator` (`f is None`;
 /// chained `a < b < c` is rejected).
-fn comparison_parts<'a>(node: Node<'a>, code: &[u8]) -> Option<(Node<'a>, String, Node<'a>)> {
+pub(super) fn comparison_parts<'a>(
+    node: Node<'a>,
+    code: &[u8],
+) -> Option<(Node<'a>, String, Node<'a>)> {
     match node.fkind() {
         "binary_expression" | "binary" => {
             let left = node.child_by_field_name("left")?;

@@ -115,7 +115,7 @@ impl PythonBindings {
                             });
                             record(&mut index, left, kind);
                         } else {
-                            visit_targets(left, &mut |name| {
+                            visit_assignment_targets(left, &mut |name| {
                                 record(&mut index, name, BindingKind::Shadow);
                             });
                         }
@@ -128,7 +128,7 @@ impl PythonBindings {
                             .then(|| node.child_by_field_name("right"))
                             .flatten();
                         let position = iterable.map_or(left.end_byte(), |right| right.end_byte());
-                        visit_targets(left, &mut |name| {
+                        visit_assignment_targets(left, &mut |name| {
                             let kind = if left.kind() == "identifier" {
                                 iterable.map_or(BindingKind::Shadow, |right| {
                                     BindingKind::Iteration(span(right))
@@ -162,7 +162,7 @@ impl PythonBindings {
                         ("alias", parent)
                     };
                     if let Some(target) = node.child_by_field_name(field) {
-                        visit_targets(target, &mut |name| {
+                        visit_assignment_targets(target, &mut |name| {
                             index.record(context, name, node.end_byte(), BindingKind::Shadow, code);
                         });
                     }
@@ -201,7 +201,7 @@ impl PythonBindings {
                                 _ => Some(param),
                             };
                             if let Some(target) = target {
-                                visit_targets(target, &mut |name| {
+                                visit_assignment_targets(target, &mut |name| {
                                     index.record(
                                         node,
                                         name,
@@ -224,7 +224,7 @@ impl PythonBindings {
                 "delete_statement" => {
                     let mut cursor = node.walk();
                     for target in node.named_children(&mut cursor) {
-                        visit_targets(target, &mut |name| {
+                        visit_assignment_targets(target, &mut |name| {
                             record(&mut index, name, BindingKind::Shadow);
                         });
                     }
@@ -656,9 +656,9 @@ pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn visit_targets<'t>(node: Node<'t>, use_name: &mut impl FnMut(Node<'t>)) {
+pub(super) fn visit_assignment_targets<'t>(node: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
     match node.kind() {
-        "identifier" | "attribute" => use_name(node),
+        "identifier" | "attribute" => visit(node),
         "pattern_list"
         | "tuple_pattern"
         | "list_pattern"
@@ -671,7 +671,7 @@ fn visit_targets<'t>(node: Node<'t>, use_name: &mut impl FnMut(Node<'t>)) {
         | "parenthesized_expression" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                visit_targets(child, use_name);
+                visit_assignment_targets(child, visit);
             }
         }
         _ => {}
