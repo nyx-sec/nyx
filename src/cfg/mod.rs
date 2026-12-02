@@ -75,6 +75,7 @@ mod python_literal_collections;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
 mod python_pathlib;
+mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_receivers;
 pub mod safe_fields;

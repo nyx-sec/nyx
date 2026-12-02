@@ -192,6 +192,134 @@ fn python_startswith_guard_sanitizes() {
 }
 
 #[test]
+fn python_redirect_requires_https_and_authority_on_every_path() {
+    let source = r#"
+import flask
+from urllib.parse import urlparse as parse_location
+
+def guarded():
+    target = flask.request.args.get('target')
+    try:
+        parsed = parse_location(target)
+        if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+            return 'rejected'
+    except ValueError:
+        return 'invalid'
+    return flask.redirect(target)
+
+def guarded_without_catch():
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.scheme != 'https' or parsed.netloc != 'approved.example':
+        return 'rejected'
+    flask.redirect(target)
+    return flask.redirect(flask.request.args.get('other'))  # redirect finding
+
+def scheme_only():
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.scheme != 'https':
+        return 'rejected'
+    return flask.redirect(target)  # redirect finding
+
+def host_only():
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.netloc not in ['approved.example']:
+        return 'rejected'
+    return flask.redirect(target)  # redirect finding
+
+def rebound():
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+        return 'rejected'
+    target = flask.request.args.get('other')
+    return flask.redirect(target)  # redirect finding
+
+def different_value():
+    target = flask.request.args.get('target')
+    checked = flask.request.args.get('checked')
+    parsed = parse_location(checked)
+    if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+        return 'rejected'
+    return flask.redirect(target)  # redirect finding
+
+def shadowed_parser(parse_location):
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+        return 'rejected'
+    return flask.redirect(target)  # redirect finding
+
+def exception_bypass():
+    target = flask.request.args.get('target')
+    try:
+        parsed = parse_location(target)
+        if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+            return 'rejected'
+    except ValueError:
+        pass
+    return flask.redirect(target)  # redirect finding
+
+def unsafe_scheme_check():
+    target = flask.request.args.get('target')
+    parsed = parse_location(target)
+    if parsed.netloc not in ['approved.example'] and parsed.scheme != 'https':
+        return 'rejected'
+    return flask.redirect(target)  # redirect finding
+
+def bypassed_guard(enabled):
+    target = flask.request.args.get('target')
+    if enabled:
+        parsed = parse_location(target)
+        if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+            return 'rejected'
+        return flask.redirect(target)
+    return flask.redirect(target)  # redirect finding
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("checked_redirects.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|diag| diag.id.starts_with(RULE_PREFIX))
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# redirect finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn python_redirect_keeps_findings_when_a_parser_attribute_is_written() {
+    for mutation in [
+        "urllib.parse.urlparse, unused = parser, None",
+        "setattr(urllib.parse, 'urlparse', parser)",
+    ] {
+        let source = format!(
+            r#"
+import flask
+import urllib.parse
+
+def handler(parser):
+    {mutation}
+    target = flask.request.args.get('target')
+    parsed = urllib.parse.urlparse(target)
+    if parsed.netloc not in ['approved.example'] or parsed.scheme != 'https':
+        return 'rejected'
+    return flask.redirect(target)
+"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("parser_override.py"), source).unwrap();
+        assert_eq!(count_by_prefix(&scan_dir(dir.path()), RULE_PREFIX), 1);
+    }
+}
+
+#[test]
 fn python_redirect_is_not_reported_as_ssrf() {
     // A redirect makes no server-side request: the unsafe fixture must
     // surface as an open redirect only, never under the SSRF cap as well.
