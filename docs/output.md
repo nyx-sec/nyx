@@ -249,13 +249,14 @@ emitted as artifacts.
 
 ### GitHub Code Scanning integration
 
-Save this workflow under `.github/workflows/nyx.yml` in a repository with GitHub Code Scanning enabled.
+Save this workflow as `.github/workflows/nyx.yml` in a repository with GitHub Code Scanning enabled. The Nyx action downloads the prebuilt release binary, runs the scan, and exposes the SARIF file for the upload step.
 
 ```yaml
 name: Nyx
 on: [push, pull_request]
 
 permissions:
+  actions: read
   contents: read
   security-events: write
 
@@ -264,14 +265,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Nyx
-        run: cargo install --locked nyx-scanner
-      - name: Scan
-        run: nyx scan . --no-verify --format sarif > results.sarif
+      - name: Scan with Nyx
+        id: nyx
+        uses: nyx-sec/nyx@v0.9.0
+        with:
+          args: --no-verify
       - name: Upload SARIF
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: results.sarif
+          sarif_file: ${{ steps.nyx.outputs.sarif-file }}
 ```
 
 ---
