@@ -1,4 +1,5 @@
 use super::*;
+use crate::cfg::helpers::first_call_ident;
 
 #[test]
 fn first_call_ident_skips_lambda_body() {
