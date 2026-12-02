@@ -1371,3 +1371,42 @@ $on = curl_setopt($ch, CURLOPT_FOLLOWLOCATION, $follow);
     assert_eq!(consts("zero"), vec![None, opt(), Some("0".to_string())]);
     assert_eq!(consts("on"), vec![None, opt(), None]);
 }
+
+#[test]
+fn module_record_fields_require_direct_non_escaping_accesses() {
+    let language = Language::from(tree_sitter_typescript::LANGUAGE_TYPESCRIPT);
+    let source = |extra: &str| {
+        format!(
+            "import type {{ Request }} from 'express';
+             const record = {{ note: 'a', title: 'b' }};
+             function save(req: Request) {{ record.note = req.body.note; }}
+             function read() {{ return record.note + record.title; }}
+             {extra}"
+        )
+    };
+    let direct = source("");
+    let cfg = parse_to_file_cfg(direct.as_bytes(), "typescript", language.clone());
+    assert_eq!(
+        cfg.isolated_module_record_fields["record"],
+        ["record.note", "record.title"]
+    );
+    for extra in [
+        "export { record };",
+        "function use() { const alias = record; return alias.note; }",
+        "function send() { observe(record.note); }",
+        "function replace() { const record = { note: 'x' }; record.note = 'y'; }",
+        "function readShadow() { class record { static note = 'fixed'; } return '' + record.note; }",
+        "function use(key: string) { return record[key]; }",
+        "function erase() { delete (record.note); }",
+        "function replace(next: { note: string }) { ({ note: record.note } = next); }",
+        "record.note = 'another';",
+        "function evaluate(code: string) { eval(code); }",
+    ] {
+        let code = source(extra);
+        let cfg = parse_to_file_cfg(code.as_bytes(), "typescript", language.clone());
+        assert!(
+            cfg.isolated_module_record_fields.is_empty(),
+            "unexpected record isolation for {extra}"
+        );
+    }
+}

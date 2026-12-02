@@ -1938,6 +1938,16 @@ fn analyse_multi_body(
                     }
                 }
             }
+            // A direct write also produces a coarse SSA value for its root.
+            // Only export the individual fields of records proven not to escape.
+            for (record, fields) in &file_cfg.isolated_module_record_fields {
+                keys.remove(&ssa_transfer::BindingKey::new(record, BodyId(0)));
+                keys.extend(
+                    fields
+                        .iter()
+                        .map(|field| ssa_transfer::BindingKey::new(field, BodyId(0))),
+                );
+            }
             keys
         };
 

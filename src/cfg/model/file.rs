@@ -208,6 +208,8 @@ pub struct FileCfg {
     /// in `crate::ssa::type_facts::constructor_type` (via the
     /// `FILE_IMPORTS_TLS` thread-local set around per-body SSA passes).
     pub local_imports: HashMap<String, String>,
+    /// JS/TS module-local object bindings with independently tracked own fields.
+    pub(crate) isolated_module_record_fields: HashMap<String, Vec<String>>,
     /// Class fields whose `.get(...)` lookups are bounded to a finite
     /// set of literal string values.  Populated for Java
     /// `final ... = Map.of(literal, literal, ...)` declarations; empty

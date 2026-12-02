@@ -471,3 +471,158 @@ pub(in crate::cfg) fn js_rebound_chain_sink_call<'a>(
         .is_empty()
         .then_some(inner)
 }
+
+/// Own data fields of module-local records that cannot be reached through
+/// another binding. Each accepted access is a direct reference inside a body.
+pub(in crate::cfg) fn isolated_module_record_fields(
+    root: Node,
+    code: &[u8],
+    lang: &str,
+) -> HashMap<String, Vec<String>> {
+    if root.has_error()
+        || !root
+            .named_children(&mut root.walk())
+            .any(|node| matches!(node.fkind(), "import_statement" | "export_statement"))
+    {
+        return HashMap::new();
+    }
+    let mut candidates = HashMap::new();
+    for declaration in root.named_children(&mut root.walk()) {
+        if declaration.fkind() != "lexical_declaration"
+            || declaration
+                .child_by_field_name("kind")
+                .map(|kind| kind.fkind())
+                != Some("const")
+        {
+            continue;
+        }
+        for declarator in declaration.named_children(&mut declaration.walk()) {
+            let Some(binding) = declarator
+                .child_by_field_name("name")
+                .filter(|name| name.fkind() == "identifier")
+            else {
+                continue;
+            };
+            let Some(record) = declarator
+                .child_by_field_name("value")
+                .filter(|value| value.fkind() == "object")
+            else {
+                continue;
+            };
+            let Some(name) = text_of(binding, code) else {
+                continue;
+            };
+            let fields: Option<HashSet<&str>> = record
+                .named_children(&mut record.walk())
+                .filter(|child| !child.is_extra())
+                .map(|pair| {
+                    let key = pair.child_by_field_name("key")?;
+                    let value = pair.child_by_field_name("value")?;
+                    let name = key.utf8_text(code).ok()?;
+                    (pair.fkind() == "pair"
+                        && key.fkind() == "property_identifier"
+                        && !pp_is_dangerous_proto_key(name)
+                        && matches!(
+                            value.fkind(),
+                            "string" | "number" | "true" | "false" | "null"
+                        ))
+                    .then_some(name)
+                })
+                .collect();
+            if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
+                candidates.insert(name, (binding.id(), fields));
+            }
+        }
+    }
+    // Escaped identifiers can refer to the candidates under different spellings.
+    if candidates.is_empty() || code.windows(2).any(|pair| pair == b"\\u") {
+        return HashMap::new();
+    }
+    let mut pending = vec![(root, false)];
+    while let Some((node, in_body)) = pending.pop() {
+        if node.fkind() == "with_statement" {
+            return HashMap::new();
+        }
+        if matches!(
+            node.fkind(),
+            "identifier"
+                | "type_identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) && let Ok(name) = node.utf8_text(code)
+        {
+            if name == "eval" {
+                return HashMap::new();
+            }
+            if let Some((decl, fields)) = candidates.get(name)
+                && *decl != node.id()
+            {
+                let direct_field = in_body
+                    && node.parent().is_some_and(|member| {
+                        member.fkind() == "member_expression"
+                            && member.child_by_field_name("object") == Some(node)
+                            && member.child_by_field_name("optional_chain").is_none()
+                            && member
+                                .child_by_field_name("property")
+                                .and_then(|key| key.utf8_text(code).ok())
+                                .is_some_and(|field| fields.contains(field))
+                            && supported_record_field_use(member)
+                    });
+                if !direct_field {
+                    candidates.remove(name);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let in_body = in_body || lookup_node(lang, node) == Kind::Function;
+        pending.extend(
+            node.named_children(&mut node.walk())
+                .map(|child| (child, in_body)),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .map(|(name, (_, fields))| {
+            let mut paths: Vec<_> = fields
+                .iter()
+                .map(|field| format!("{name}.{field}"))
+                .collect();
+            paths.sort_unstable();
+            (name, paths)
+        })
+        .collect()
+}
+
+/// Only consume fields as strings or assign to them directly. Passing a field
+/// value to another binding or unknown operation can expose mutable objects.
+fn supported_record_field_use(mut expression: Node) -> bool {
+    while let Some(parent) = expression.parent() {
+        match parent.fkind() {
+            "parenthesized_expression" => expression = parent,
+            "assignment_expression" => {
+                return parent.child_by_field_name("left") == Some(expression)
+                    && parent
+                        .parent()
+                        .is_some_and(|stmt| stmt.fkind() == "expression_statement");
+            }
+            "binary_expression" => {
+                return parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.fkind() == "+");
+            }
+            "template_substitution" => {
+                return parent
+                    .parent()
+                    .and_then(|template| template.parent())
+                    .is_some_and(|owner| {
+                        !matches!(owner.fkind(), "call_expression" | "tagged_template")
+                    });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
