@@ -1074,7 +1074,6 @@ fn java_fixed_char_switch_evaluates_selector_before_default() {
     );
 }
 
-/// `case String s ->` binds `s` and synthesizes no `==` condition.
 #[test]
 fn java_fixed_char_switch_leaves_bare_cr_source_unpruned() {
     let src = b"class S { void run() { String text = \"AB\"; char chosen = text.charAt(0);\n\
@@ -1084,6 +1083,26 @@ fn java_fixed_char_switch_leaves_bare_cr_source_unpruned() {
     assert_eq!(if_nodes(&cfg).len(), 2);
     call_named(&cfg, "first");
     call_named(&cfg, "second");
+}
+
+#[test]
+fn java_fixed_char_switch_lexical_fallback_is_scoped_to_each_file() {
+    for (comment, expected_dispatches) in [
+        ("// ordinary comment\r\n", 0),
+        ("// Unicode escape: \\u0041\n", 4),
+        ("// ordinary comment\n", 0),
+    ] {
+        let source = format!(
+            "class S {{ void run() {{ {comment}
+                switch (\"A\".charAt(0)) {{ case 'A': first(); break; case 'B': second(); break; }}
+                switch (\"B\".charAt(0)) {{ case 'A': third(); break; case 'B': fourth(); break; }}
+            }} }}"
+        );
+        let (cfg, _) = java_cfg(source.as_bytes());
+        assert_eq!(if_nodes(&cfg).len(), expected_dispatches);
+        call_named(&cfg, "first");
+        call_named(&cfg, "fourth");
+    }
 }
 
 #[test]
@@ -1126,6 +1145,7 @@ fn java_fixed_char_switch_preserves_paths_with_finally() {
     }
 }
 
+/// `case String s ->` binds `s` and synthesizes no `==` condition.
 #[test]
 fn java_type_pattern_case_binds_without_condition() {
     let (cfg, _) = java_cfg(

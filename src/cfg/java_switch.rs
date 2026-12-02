@@ -1,8 +1,47 @@
 //! Resolve literal-backed `String.charAt` selectors in Java colon switches.
 
 use super::{java_type_refers_to, unwrap_parens};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use tree_sitter::Node;
+
+thread_local! {
+    // Check lazily so Java files without an eligible selector incur no source scan.
+    static SOURCE_LEXING: RefCell<Option<OnceCell<bool>>> = const { RefCell::new(None) };
+}
+
+pub(super) struct SourceScope(Option<OnceCell<bool>>);
+
+impl SourceScope {
+    pub(super) fn enter() -> Self {
+        Self(SOURCE_LEXING.with(|cached| cached.replace(Some(OnceCell::new()))))
+    }
+}
+
+impl Drop for SourceScope {
+    fn drop(&mut self) {
+        SOURCE_LEXING.with(|cached| cached.replace(self.0.take()));
+    }
+}
+
+fn source_can_use_raw_lexing(code: &[u8]) -> bool {
+    // Java translates Unicode escapes before lexing and ends line comments
+    // at a bare CR. The raw tree also stops scanning comments at NUL. It
+    // cannot prove the apparent declarations and groups are complete here.
+    let check = || {
+        !code.contains(&0)
+            && code.last() != Some(&b'\r')
+            && !code
+                .windows(2)
+                .any(|pair| pair == b"\\u" || (pair[0] == b'\r' && pair[1] != b'\n'))
+    };
+    SOURCE_LEXING.with(|cached| {
+        cached
+            .borrow()
+            .as_ref()
+            .map_or_else(check, |result| *result.get_or_init(check))
+    })
+}
 
 /// The case group whose label matches, or a proven no-match when there is no
 /// default. The caller retains the source-order fallthrough from this group.
@@ -22,15 +61,8 @@ pub(super) fn select_case(
     }
     let selector = unwrap_parens(statement.child_by_field_name("condition")?);
     let value = char_at_selector(statement, selector, code)?;
-    // Java translates Unicode escapes before lexing and ends line comments
-    // at a bare CR. The raw tree also stops scanning comments at NUL. It
-    // cannot prove the apparent declarations and groups are complete here.
     if inside_try_with_cleanup(statement)
-        || code.contains(&0)
-        || code.last() == Some(&b'\r')
-        || code
-            .windows(2)
-            .any(|pair| pair == b"\\u" || (pair[0] == b'\r' && pair[1] != b'\n'))
+        || !source_can_use_raw_lexing(code)
         || body
             .named_children(&mut body.walk())
             .filter(|child| !child.is_extra())

@@ -32,6 +32,7 @@ pub(crate) fn build_cfg<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
 
