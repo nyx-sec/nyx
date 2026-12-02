@@ -69,20 +69,20 @@ fn constant(node: Node) -> bool {
     }
 }
 
-enum Collection<'a> {
-    Dict(HashMap<&'a str, bool>),
-    List(Vec<bool>),
+enum Collection<'tree, 'code> {
+    Dict(HashMap<&'code str, Node<'tree>>),
+    List(Vec<Node<'tree>>),
 }
 
-impl<'a> Collection<'a> {
-    fn new(node: Node, code: &'a [u8]) -> Option<Self> {
+impl<'tree, 'code> Collection<'tree, 'code> {
+    fn new(node: Node<'tree>, code: &'code [u8]) -> Option<Self> {
         match node.kind() {
             "dictionary" => {
                 let mut entries = HashMap::new();
                 for pair in named(node) {
                     let key = string_key(pair.child_by_field_name("key")?, code)?;
                     let value = pair.child_by_field_name("value")?;
-                    entries.insert(key, constant(value));
+                    entries.insert(key, value);
                 }
                 Some(Self::Dict(entries))
             }
@@ -92,7 +92,7 @@ impl<'a> Collection<'a> {
                     if item.kind() == "list_splat" {
                         return None;
                     }
-                    entries.push(constant(item));
+                    entries.push(item);
                 }
                 Some(Self::List(entries))
             }
@@ -100,27 +100,27 @@ impl<'a> Collection<'a> {
         }
     }
 
-    fn read_is_constant(&self, key: Node, code: &[u8]) -> Option<bool> {
+    fn read(&self, key: Node, code: &[u8]) -> Option<Node<'tree>> {
         match self {
             Self::Dict(entries) => entries.get(string_key(key, code)?).copied(),
             Self::List(entries) => entries.get(index_value(key, entries.len(), code)?).copied(),
         }
     }
 
-    fn write(&mut self, key: Node, value: Node, code: &'a [u8]) -> Option<()> {
+    fn write(&mut self, key: Node, value: Node<'tree>, code: &'code [u8]) -> Option<()> {
         match self {
             Self::Dict(entries) => {
-                entries.insert(string_key(key, code)?, constant(value));
+                entries.insert(string_key(key, code)?, value);
             }
             Self::List(entries) => {
                 let index = index_value(key, entries.len(), code)?;
-                entries[index] = constant(value);
+                entries[index] = value;
             }
         }
         Some(())
     }
 
-    fn list_call(&mut self, call: Node, name: &str, code: &[u8]) -> Option<()> {
+    fn list_call(&mut self, call: Node<'tree>, name: &str, code: &[u8]) -> Option<()> {
         let Self::List(entries) = self else {
             return None;
         };
@@ -147,7 +147,7 @@ impl<'a> Collection<'a> {
                         "list_splat" | "dictionary_splat" | "keyword_argument"
                     ) =>
             {
-                entries.push(constant(arg));
+                entries.push(arg);
             }
             "pop" => {
                 let index = index_value(arg, entries.len(), code)?;
@@ -158,7 +158,7 @@ impl<'a> Collection<'a> {
         Some(())
     }
 
-    fn replay(&mut self, stmt: Node, name: &str, code: &'a [u8]) -> Option<()> {
+    fn replay(&mut self, stmt: Node<'tree>, name: &str, code: &'code [u8]) -> Option<()> {
         if !references(stmt, name, code) {
             return Some(());
         }
@@ -182,7 +182,7 @@ impl<'a> Collection<'a> {
         if left.kind() == "identifier"
             && !name_is(left, name, code)
             && name_is(base, name, code)
-            && self.read_is_constant(key, code).is_some()
+            && self.read(key, code).is_some()
         {
             return Some(());
         }
@@ -230,55 +230,71 @@ fn captured_before(node: Node, start: usize, name: &str, code: &[u8]) -> bool {
     named(node).any(|child| captured_before(child, start, name, code))
 }
 
-/// True for a read whose selected element is a fixed scalar. The literal
-/// allocation, mutations and read have to be in the same statement suite.
+/// The last value stored in one exact slot of a fresh local collection.
+fn selected_value<'t>(expr: Node<'t>, code: &[u8], bindings: &PythonBindings) -> Option<Node<'t>> {
+    let (base, key) = subscript(expr)?;
+    let name = base.utf8_text(code).ok()?;
+    let init = bindings.assigned_value(base, code)?;
+    let mut state = Collection::new(unwrap_parens(init), code)?;
+    let first = suite_statement(init)?;
+    let last = suite_statement(expr)?;
+    // Chained assignments expose the same fresh container under another
+    // name at allocation time, outside the replay.
+    let (allocated, initializer) = plain_assignment(first.named_child(0)?)?;
+    if !name_is(allocated, name, code) || initializer.id() != init.id() {
+        return None;
+    }
+    if first.parent()?.id() != last.parent()?.id() || first.end_byte() >= last.start_byte() {
+        return None;
+    }
+    let scope = std::iter::successors(first.parent(), |node| node.parent())
+        .find(|node| node.kind() == "function_definition")?;
+    // Python normalizes identifiers before binding. A distinct spelling
+    // might refer to the same object even when the syntax differs.
+    if !scope.utf8_text(code).ok()?.is_ascii() && has_non_ascii_identifier(scope, code) {
+        return None;
+    }
+    if captured_before(
+        scope.child_by_field_name("body")?,
+        first.start_byte(),
+        name,
+        code,
+    ) {
+        return None;
+    }
+    // Bound the replay for pathological suites. An incomplete walk is no proof.
+    let mut later = first.next_named_sibling();
+    for _ in 0..64 {
+        let stmt = later?;
+        if stmt.id() == last.id() {
+            return state.read(key, code);
+        }
+        state.replay(stmt, name, code)?;
+        later = stmt.next_named_sibling();
+    }
+    None
+}
+
 pub(crate) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
-    let Some((base, key)) = subscript(expr) else {
-        return false;
-    };
-    let result = (|| {
-        let name = base.utf8_text(code).ok()?;
-        let init = bindings.assigned_value(base, code)?;
-        let mut state = Collection::new(unwrap_parens(init), code)?;
-        let first = suite_statement(init)?;
-        let last = suite_statement(expr)?;
-        // Chained assignments expose the same fresh container under another
-        // name at allocation time, outside the replay.
-        let (allocated, initializer) = plain_assignment(first.named_child(0)?)?;
-        if !name_is(allocated, name, code) || initializer.id() != init.id() {
-            return None;
-        }
-        if first.parent()?.id() != last.parent()?.id() || first.end_byte() >= last.start_byte() {
-            return None;
-        }
-        let scope = std::iter::successors(first.parent(), |node| node.parent())
-            .find(|node| node.kind() == "function_definition")?;
-        // Python normalizes identifiers before binding. A distinct spelling
-        // might refer to the same object even when the syntax differs.
-        if !scope.utf8_text(code).ok()?.is_ascii() && has_non_ascii_identifier(scope, code) {
-            return None;
-        }
-        if captured_before(
-            scope.child_by_field_name("body")?,
-            first.start_byte(),
-            name,
-            code,
-        ) {
-            return None;
-        }
-        // Bound the replay for pathological suites. An incomplete walk is no proof.
-        let mut later = first.next_named_sibling();
-        for _ in 0..64 {
-            let stmt = later?;
-            if stmt.id() == last.id() {
-                return state.read_is_constant(key, code);
-            }
-            state.replay(stmt, name, code)?;
-            later = stmt.next_named_sibling();
-        }
-        None
-    })();
-    result == Some(true)
+    selected_value(expr, code, bindings).is_some_and(constant)
+}
+
+/// Prove the stored expression for a standalone assignment. A read nested
+/// in a larger expression can be preceded by an unseen same-statement write.
+pub(super) fn assigned_selected_value<'t>(
+    expr: Node<'t>,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<Node<'t>> {
+    let assignment = expr.parent()?;
+    let (target, value) = plain_assignment(assignment)?;
+    if value != expr
+        || target.kind() != "identifier"
+        || assignment.parent()?.kind() != "expression_statement"
+    {
+        return None;
+    }
+    selected_value(expr, code, bindings)
 }
 
 pub(super) fn assignment_read(node: Node) -> Option<Node> {
