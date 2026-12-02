@@ -66,7 +66,7 @@ fn classify_gated_into(
 
 /// Gated-rule pass that also reports each hit's payload positions, so a
 /// caller that attaches the label can restrict the sink to the same args
-/// a flat-rule [`SinkGate`] would (see [`GatedLabelRule::payload_args`]).
+/// a flat-rule [`SinkGate`](super::SinkGate) would (see [`GatedLabelRule::payload_args`]).
 /// Hits are deduped by label; the first rule to contribute a label wins.
 pub fn classify_gated_matches(
     lang: &str,
