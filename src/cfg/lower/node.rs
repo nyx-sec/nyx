@@ -156,6 +156,16 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(src);
     }
 
+    if lang == "python"
+        && labels.is_empty()
+        && let Some(HeaderExpr::Iterable(iterable)) = header
+        && let Some(source) = python_shapes::flask_request_key_source(iterable, code)
+        && let Some(label @ DataLabel::Source(_)) = classify(lang, source, extra)
+    {
+        labels.push(label);
+        text = format!("{source}.keys");
+    }
+
     // Rust chain-text classification.  The default `text` for a Rust
     // CallMethod is `{root_receiver}.{method}`, where `root_receiver`
     // is the leftmost identifier after walking through every nested
