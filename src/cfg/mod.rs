@@ -69,7 +69,9 @@ mod params;
 pub(crate) mod python_bindings;
 pub(crate) mod python_flask_html;
 mod python_literal_collections;
+pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
 mod python_match;
+mod python_pathlib;
 pub(crate) mod python_shapes;
 mod rust_receivers;
 pub mod safe_fields;
@@ -195,7 +197,8 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, RhsShape, StmtKind,
+    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PythonLdapSearch, PythonValue,
+    RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

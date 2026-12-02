@@ -125,7 +125,7 @@ pub(crate) fn build_cfg<'a>(
         HashMap::new()
     };
     let exits = if lang == "python" {
-        python_flask_html::with_bindings(tree.root_node(), code, || {
+        python_bindings::with_bindings(tree.root_node(), code, || {
             if python_imports.is_empty() {
                 build_top_level()
             } else {

@@ -121,6 +121,24 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let mut bindings: Vec<(usize, String)> = Vec::new();
     let mut uses_only: Vec<String> = Vec::new();
 
+    if lang == "python" {
+        for call in python_pathlib::nested_path_sinks(ast, code) {
+            let node = push_node(
+                g,
+                StmtKind::Call,
+                call,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            connect_all(g, &effective_preds, node, EdgeKind::Seq);
+            effective_preds.clear();
+            effective_preds.push(node);
+        }
+    }
+
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {
             None
@@ -184,7 +202,11 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     // (`repo.createQueryBuilder('u').where(<cond>).getMany()`): `push_node`
     // reads the argument positions from that inner call, so the sources are
     // bound there too.
-    let call_ast = js_rebound_chain_sink_call(outer_call, lang, code, extra).unwrap_or(outer_call);
+    let call_ast = if lang == "python" {
+        python_shapes::xpath_source_call(ast, outer_call, code, extra).unwrap_or(outer_call)
+    } else {
+        js_rebound_chain_sink_call(outer_call, lang, code, extra).unwrap_or(outer_call)
+    };
     let Some(args_node) = call_ast.child_by_field_name("arguments") else {
         return (effective_preds, bindings, uses_only);
     };
@@ -192,29 +214,59 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     // Collect children first (can't borrow cursor across mutable graph ops).
     let children: Vec<_> = {
         let mut cursor = args_node.walk();
-        args_node.named_children(&mut cursor).collect()
+        args_node
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra())
+            .collect()
     };
 
-    // Bail on spread/splat arguments where positional mapping is unreliable.
-    // Keyword arguments sit outside the positional numbering (`arg_uses`
-    // skips them, see `extract_arg_uses`), so they are skipped rather than
-    // bailing: `check_output("ls " + request.args["d"], shell=True)` still
-    // binds its positional source.
-    for child in &children {
-        let k = child.fkind();
-        if k == "spread_element"
-            || k == "dictionary_splat"
-            || k == "list_splat"
-            || k == "splat_argument"
-            || k == "hash_splat_argument"
-        {
-            return (effective_preds, bindings, uses_only);
-        }
+    let xpath_keyword_value = if lang == "python"
+        && let Some(keyword) = python_shapes::xpath_expression_keyword(call_ast, code)
+        && let python_shapes::XPathKeywordArgument::Value(value) =
+            python_shapes::xpath_keyword_argument(call_ast, keyword, code)
+    {
+        Some(value)
+    } else {
+        None
+    };
+    let pathlib_receiver = (lang == "python")
+        .then(|| python_pathlib::sink_receiver(call_ast, code))
+        .flatten();
+    let ldap_filter = if lang == "python"
+        && let Some((_, value)) = python_shapes::ldap_filter_keyword(call_ast, code)
+        && matches!(
+            python_shapes::ldap_value_shape(ast, code),
+            Some(PythonValue::LdapSearch(_))
+        ) {
+        Some(value)
+    } else {
+        None
+    };
+    let synthetic_arg = xpath_keyword_value.or(pathlib_receiver).or(ldap_filter);
+
+    // Synthetic operands retain their slots even when a splat hides positional arguments.
+    let positional_splat = children.iter().any(|child| {
+        matches!(
+            child.fkind(),
+            "spread_element" | "list_splat" | "splat_argument" | "hash_splat_argument"
+        )
+    });
+    if positional_splat && synthetic_arg.is_none() {
+        return (effective_preds, bindings, uses_only);
     }
-    let children: Vec<_> = children
+    let mut children: Vec<_> = children
         .into_iter()
-        .filter(|c| !matches!(c.fkind(), "keyword_argument" | "named_argument"))
+        .filter(|c| {
+            !positional_splat
+                && !matches!(
+                    c.fkind(),
+                    "keyword_argument" | "dictionary_splat" | "named_argument"
+                )
+        })
         .collect();
+    if let Some(value) = synthetic_arg {
+        children.push(value);
+    }
 
     let pointer_on = crate::pointer::is_enabled();
 

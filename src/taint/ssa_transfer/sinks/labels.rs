@@ -440,7 +440,7 @@ fn classify_type_qualified_sink(
 /// The instruction that defines `v`. The value table names the defining block,
 /// so only that block is searched; a hand-built body whose table disagrees with
 /// its block layout falls back to scanning every block.
-fn defining_inst(body: &SsaBody, v: SsaValue) -> Option<&SsaInst> {
+pub(super) fn defining_inst(body: &SsaBody, v: SsaValue) -> Option<&SsaInst> {
     fn in_block(b: &SsaBlock, v: SsaValue) -> Option<&SsaInst> {
         b.phis
             .iter()
@@ -488,7 +488,12 @@ pub(in crate::taint::ssa_transfer) fn literal_arg_call_has_tainted_subject_recei
     if transfer.type_facts.is_none() && state.path_env.is_none() {
         return false;
     }
-    let is_subject = |k: &TypeKind| matches!(k, TypeKind::FileHandle | TypeKind::HttpClient);
+    let is_subject = |k: &TypeKind| {
+        matches!(
+            k,
+            TypeKind::FileHandle | TypeKind::PathlibPath | TypeKind::HttpClient
+        )
+    };
     let typed = receiver_candidates_for_type_lookup(*rv, Some(ssa), transfer.lang)
         .iter()
         .find_map(|cand| {
@@ -781,8 +786,8 @@ pub(crate) fn receiver_incompatible_sink_caps(
     // don't silently drop real sinks.
     if sink_caps.intersects(Cap::LDAP_INJECTION) {
         match kind {
-            TypeKind::LdapClient => {}                 // compatible
-            TypeKind::Unknown | TypeKind::Object => {} // could be ldap
+            TypeKind::LdapClient | TypeKind::Ldap3Connection => {} // compatible
+            TypeKind::Unknown | TypeKind::Object => {}             // could be ldap
             _ => {
                 remove |= Cap::LDAP_INJECTION;
             }

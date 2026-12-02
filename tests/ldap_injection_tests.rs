@@ -168,6 +168,215 @@ fn python_baseline_constant_filter_does_not_fire() {
     assert_clean("python", "baseline_constant_ldap.py");
 }
 
+#[test]
+fn python_search_reads_the_selected_dict_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from flask import request
+from ldap3 import Connection
+
+def search():
+    provided = request.args.get('name')
+    values = {}
+    values['fixed'] = 'example'
+    values['provided'] = provided
+    name = values['provided']
+    name = values['fixed']
+    client = Connection('directory.example.invalid')
+    client.search('ou=people', f'(cn={name})')
+    name = values['provided']
+    client.search('ou=people', f'(cn={name})')  # LDAP finding
+"#;
+    std::fs::write(dir.path().join("dict_lookup.py"), source).unwrap();
+    let reported: std::collections::BTreeSet<_> = scan_dir(dir.path())
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| d.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn python_search_recovers_ldap_receiver_from_factory_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("services")).unwrap();
+    std::fs::write(root.join("services/__init__.py"), "").unwrap();
+    std::fs::write(
+        root.join("services/directory.py"),
+        r#"
+from ldap3 import Connection as DirectoryConnection
+
+def make_connection():
+    dial = DirectoryConnection
+    client = dial('directory.example.invalid')
+    client.bind()
+    return client
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/catalog.py"),
+        "def make_connection():\n    return Catalog()\n",
+    )
+    .unwrap();
+    let callers = r#"
+import ldap3 as ldap_api
+import services.directory
+import services.catalog
+from services.directory import make_connection as imported_connection
+from flask import request
+from ldap3.utils.conv import escape_filter_chars
+
+def direct_factory():
+    return ldap_api.Connection('directory.example.invalid')
+
+def named_factory(flag):
+    if flag:
+        client = ldap_api.Connection('primary.example.invalid')
+    else:
+        client = ldap_api.Connection('replica.example.invalid')
+    alias = client
+    return alias
+
+def factory_with_argument(endpoint):
+    return ldap_api.Connection(endpoint)
+
+def mixed_factory(flag):
+    if flag:
+        return ldap_api.Connection('directory.example.invalid')
+    return Catalog()
+
+def falling_through_factory(flag):
+    if flag:
+        return ldap_api.Connection('directory.example.invalid')
+
+def unrelated_factory():
+    client = ldap_api.Connection('directory.example.invalid')
+    return [client]
+
+def shadowed_factory(ldap_api):
+    return ldap_api.Connection('directory.example.invalid')
+
+def recognized_searches():
+    value = request.args.get('name')
+    client = direct_factory()
+    client.search('ou=users', value)  # expect LDAP
+    client = named_factory(request.args.get('replica'))
+    client.search('ou=users', value)  # expect LDAP
+    client = imported_connection()
+    client.search('ou=users', value)  # expect LDAP
+    client = services.directory.make_connection()
+    client.search('ou=users', value)  # expect LDAP
+    direct_factory().search('ou=users', value)  # expect LDAP
+    services.directory.make_connection().search('ou=users', value)  # expect LDAP
+    imported_connection().search('ou=users', search_filter=value)  # expect LDAP
+
+def returned_search():
+    value = request.args.get('name')
+    return direct_factory().search('ou=users', value)  # expect LDAP
+
+def other_searches(catalog, choice):
+    value = request.args.get('name')
+    services.catalog.make_connection().search('ou=users', value)
+    catalog.search('ou=users', value)
+    client = mixed_factory(choice)
+    client.search('ou=users', value)
+    client = falling_through_factory(choice)
+    client.search('ou=users', value)
+    client = unrelated_factory()
+    client.search('ou=users', value)
+    client = shadowed_factory(catalog)
+    client.search('ou=users', value)
+
+def safe_searches():
+    client = direct_factory()
+    client.search('ou=users', '(uid=alice)')
+    escaped = escape_filter_chars(request.args.get('name'))
+    client.search('ou=users', escaped)
+    direct_factory().search('ou=users', escaped)
+    endpoint = request.args.get('endpoint')
+    safe_filter = '(uid=alice)'
+    factory_with_argument(endpoint).search('ou=users', safe_filter)
+    factory_with_argument(endpoint).search('ou=users', escape_filter_chars(endpoint))
+    factory_with_argument(endpoint).search('ou=users', search_filter=escape_filter_chars(endpoint))
+"#;
+    std::fs::write(root.join("routes.py"), callers).unwrap();
+
+    let expected: Vec<_> = callers
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("# expect LDAP"))
+        .map(|(i, _)| i + 1)
+        .collect();
+    let mut actual: Vec<_> = scan_dir(root)
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| {
+            assert!(d.path.ends_with("routes.py"), "unexpected finding: {d:?}");
+            d.line
+        })
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn python_search_resolves_package_relative_factories_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("services/nested")).unwrap();
+    let factory = r#"from ldap3 import Connection
+
+def make_connection():
+    return Connection('directory.example.invalid')
+"#;
+    let decoy = "def make_connection():\n    return Catalog()\n";
+    for (path, source) in [
+        ("directory.py", decoy),
+        ("services/__init__.py", factory),
+        ("services/directory.py", factory),
+        ("services/nested/__init__.py", ""),
+        ("services/nested/catalog.py", decoy),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let callers = r#"from ..directory import make_connection as sibling_factory
+from .. import make_connection as package_factory
+from .. import directory
+from .catalog import make_connection as decoy_factory
+from flask import request
+
+def search():
+    query = request.args.get('query')
+    client = sibling_factory()
+    client.search('ou=users', query)  # LDAP finding
+    package_factory().search('ou=users', query)  # LDAP finding
+    directory.make_connection().search('ou=users', query)  # LDAP finding
+    decoy_factory().search('ou=users', query)
+"#;
+    std::fs::write(root.join("services/nested/routes.py"), callers).unwrap();
+    let expected: std::collections::BTreeSet<_> = callers
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    let reported: std::collections::BTreeSet<_> = scan_dir(root)
+        .into_iter()
+        .filter(|d| d.id.starts_with(RULE_PREFIX))
+        .map(|d| {
+            assert!(d.path.ends_with("routes.py"), "unexpected finding: {d:?}");
+            d.line
+        })
+        .collect();
+    assert_eq!(reported, expected);
+}
+
 // ── PHP ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -291,4 +500,59 @@ fn go_escape_filter_sanitizes() {
 #[test]
 fn go_baseline_constant_filter_does_not_fire() {
     assert_clean("go", "baseline_constant_ldap.go");
+}
+
+#[test]
+fn python_search_checks_the_filter_for_each_receiver_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+from flask import request
+from ldap import initialize
+from ldap3 import Connection
+
+def make_ldap3():
+    return Connection('directory.example.invalid')
+
+def make_python_ldap():
+    return initialize('ldap://directory.example.invalid')
+
+async def make_coroutine():
+    client = Connection('directory.example.invalid')
+    return client
+
+def test_search():
+    value = request.args.get('filter')
+    client = make_ldap3()
+    client.search(value, '(cn=fixed)')
+    client.search('ou=people', '(cn=fixed)', value)
+    client.search('ou=people', value)  # LDAP finding
+    client.search(search_base='ou=people', search_filter=value)  # LDAP finding
+    make_ldap3().search('ou=people', search_filter=request.args.get('filter'))  # LDAP finding
+    old = make_python_ldap()
+    old.search(value, 2, '(cn=fixed)')
+    old.search('ou=people', 2, value)  # LDAP finding
+    old.search('ou=people', 2, filterstr=value)  # LDAP finding
+    make_python_ldap().search('ou=people', 2, filterstr=value)  # LDAP finding
+    make_coroutine().search('ou=people', value)
+"#;
+    std::fs::write(dir.path().join("arguments.py"), source).unwrap();
+    let expected: std::collections::BTreeSet<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("# LDAP finding").then_some(i + 1))
+        .collect();
+    for constraint_solving in [true, false] {
+        let mut config = ldap_test_config();
+        config.analysis.engine.constraint_solving = constraint_solving;
+        let reported = nyx_scanner::scan_no_index(dir.path(), &config)
+            .unwrap()
+            .into_iter()
+            .filter(|diag| diag.id.starts_with(RULE_PREFIX))
+            .map(|diag| diag.line)
+            .collect();
+        assert_eq!(
+            expected, reported,
+            "constraint solving {constraint_solving}"
+        );
+    }
 }

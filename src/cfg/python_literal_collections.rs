@@ -1,7 +1,10 @@
 //! Exact element values of fresh local Python containers. The proof stops if
 //! the container escapes or its mutations cannot be replayed in one suite.
 
-use super::{python_bindings::PythonBindings, unwrap_parens};
+use super::{
+    python_bindings::{BINDINGS, PythonBindings},
+    unwrap_parens,
+};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -21,7 +24,8 @@ fn references(node: Node, name: &str, code: &[u8]) -> bool {
 
 fn subscript(node: Node) -> Option<(Node, Node)> {
     let node = unwrap_parens(node);
-    if node.kind() != "subscript" {
+    // Even one index becomes a tuple when the brackets contain a comma.
+    if node.kind() != "subscript" || node.children(&mut node.walk()).any(|n| n.kind() == ",") {
         return None;
     }
     let base = node.child_by_field_name("value")?;
@@ -34,7 +38,7 @@ fn name_is(node: Node, name: &str, code: &[u8]) -> bool {
     node.kind() == "identifier" && node.utf8_text(code).ok() == Some(name)
 }
 
-fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn string_key<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let node = unwrap_parens(node);
     let raw = (node.kind() == "string").then(|| node.utf8_text(code).ok())??;
     let quote = raw.as_bytes().first().copied()? as char;
@@ -228,7 +232,7 @@ fn captured_before(node: Node, start: usize, name: &str, code: &[u8]) -> bool {
 
 /// True for a read whose selected element is a fixed scalar. The literal
 /// allocation, mutations and read have to be in the same statement suite.
-pub(super) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+pub(crate) fn is_constant_read(expr: Node, code: &[u8], bindings: &PythonBindings) -> bool {
     let Some((base, key)) = subscript(expr) else {
         return false;
     };
@@ -285,4 +289,17 @@ pub(super) fn assignment_read(node: Node) -> Option<Node> {
     };
     let (left, right) = plain_assignment(expr)?;
     (left.kind() == "identifier" && subscript(right).is_some()).then_some(right)
+}
+
+pub(super) fn assignment_reads_constant_key(node: Node, code: &[u8]) -> bool {
+    let Some(read) = assignment_read(node) else {
+        return false;
+    };
+    // Lists use integer indexes. A string key limits this proof to dict reads.
+    subscript(read).is_some_and(|(_, key)| string_key(key, code).is_some())
+        && BINDINGS.with_borrow(|bindings| {
+            bindings
+                .as_ref()
+                .is_some_and(|bindings| is_constant_read(read, code, bindings))
+        })
 }

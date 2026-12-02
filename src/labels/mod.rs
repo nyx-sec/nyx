@@ -56,6 +56,7 @@ pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,
 };
 pub use matching::{bare_method_name, normalize_chained_call_for_classify};
+pub(crate) use python::imported_elementpath_selector;
 pub use receivers::go_request_receiver_prefix;
 pub(crate) use receivers::{
     ReceiverAliasFrame, ReceiverAliasScope, clear_receiver_aliases, push_receiver_aliases,

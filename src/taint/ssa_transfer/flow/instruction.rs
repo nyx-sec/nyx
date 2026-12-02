@@ -994,7 +994,13 @@ pub(in crate::taint) fn transfer_inst(
                 // Read first (immutable, no clone), decide whether any
                 // mutation is needed, then `make_mut` once.
                 let src_fact = env_arc.get(uses[0]);
-                let do_copy = !src_fact.is_top();
+                let do_copy = !src_fact.is_top()
+                    && !(transfer.lang == Lang::Python
+                        && src_fact
+                            .types
+                            .as_singleton()
+                            .is_some_and(|kind| kind.is_ldap_connection())
+                        && cfg[inst.cfg_node].python_value != Some(crate::cfg::PythonValue::Name));
                 // Cast/assertion type narrowing.
                 //
                 // If this Assign's CFG node is a cast/type-assertion expression,

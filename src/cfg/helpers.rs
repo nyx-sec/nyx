@@ -764,7 +764,14 @@ fn find_inner_call_impl<'a>(
                     _ => None,
                 };
                 if let Some(ref id) = ident
-                    && let Some(lbl) = classify(lang, id, extra)
+                    && let Some(lbl) = classify(lang, id, extra).or_else(|| {
+                        if lang == "python" {
+                            super::python_shapes::elementpath_selector_gate(c, code)
+                                .map(|g| g.label)
+                        } else {
+                            None
+                        }
+                    })
                     && accept(&lbl)
                 {
                     return Some((id.clone(), lbl, c));

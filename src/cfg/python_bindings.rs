@@ -1,7 +1,39 @@
 //! Conservative Python bindings for rules that need library or receiver identity.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
+
+thread_local! {
+    pub(super) static BINDINGS: RefCell<Option<PythonBindings>> = const { RefCell::new(None) };
+}
+
+pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -> R {
+    let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
+    let track_ldap_values = mentions(b"ldap") || mentions(b"search");
+    let bindings = (track_ldap_values
+        || [
+            b"flask".as_slice(),
+            b"make_response",
+            b"pathlib",
+            b"elementpath",
+        ]
+        .into_iter()
+        .any(mentions))
+    .then(|| {
+        let mut bindings = PythonBindings::build(root, code);
+        bindings.track_ldap_values = track_ldap_values;
+        bindings
+    });
+    struct Restore(Option<PythonBindings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDINGS.with(|active| active.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
+    f()
+}
 
 type Span = (usize, usize);
 
@@ -10,6 +42,8 @@ pub(crate) struct PythonBindings {
     scopes: HashMap<usize, HashMap<String, Vec<Binding>>>,
     imports: HashSet<String>,
     external_writes: HashSet<String>,
+    has_non_ascii_identifiers: bool,
+    pub(super) track_ldap_values: bool,
 }
 
 struct Binding {
@@ -20,14 +54,17 @@ struct Binding {
 
 enum BindingKind {
     Import(String),
+    RelativeImport(String),
     Value(Span),
     Parameter(Span),
+    ModuleFunction,
     Shadow,
 }
 
 impl PythonBindings {
     pub(crate) fn build(root: Node, code: &[u8]) -> Self {
         let mut index = Self::default();
+        let ascii_source = code.is_ascii();
         let mut work = vec![root];
         while let Some(node) = work.pop() {
             let Some(parent) = node.parent() else {
@@ -38,6 +75,11 @@ impl PythonBindings {
                 index.record(parent, target, node.end_byte(), kind, code);
             };
             match node.kind() {
+                "identifier" if !ascii_source => {
+                    index.has_non_ascii_identifiers |= code
+                        .get(node.byte_range())
+                        .is_some_and(|name| !name.is_ascii());
+                }
                 "import_statement" | "import_from_statement" => {
                     index.record_imports(node, parent, code);
                 }
@@ -64,14 +106,29 @@ impl PythonBindings {
                     }
                 }
                 "named_expression" | "as_pattern" => {
-                    let field = if node.kind() == "named_expression" {
-                        "name"
+                    let (field, context) = if node.kind() == "named_expression" {
+                        // Comprehension walrus targets and definitions'
+                        // default expressions belong to the enclosing scope.
+                        let mut context = parent;
+                        for scope in std::iter::successors(Some(parent), |n| n.parent())
+                            .filter(|n| is_scope(*n))
+                        {
+                            if !is_comprehension(scope)
+                                && scope
+                                    .child_by_field_name("body")
+                                    .is_none_or(|body| node.end_byte() > body.start_byte())
+                            {
+                                break;
+                            }
+                            context = scope.parent().unwrap_or(scope);
+                        }
+                        ("name", context)
                     } else {
-                        "alias"
+                        ("alias", parent)
                     };
                     if let Some(target) = node.child_by_field_name(field) {
                         visit_targets(target, &mut |name| {
-                            record(&mut index, name, BindingKind::Shadow);
+                            index.record(context, name, node.end_byte(), BindingKind::Shadow, code);
                         });
                     }
                 }
@@ -90,7 +147,13 @@ impl PythonBindings {
                 }
                 "function_definition" | "class_definition" | "lambda" => {
                     if let Some(name) = node.child_by_field_name("name") {
-                        record(&mut index, name, BindingKind::Shadow);
+                        let kind =
+                            if node.kind() == "function_definition" && parent.kind() == "module" {
+                                BindingKind::ModuleFunction
+                            } else {
+                                BindingKind::Shadow
+                            };
+                        record(&mut index, name, kind);
                     }
                     if let Some(params) = node.child_by_field_name("parameters") {
                         let mut cursor = params.walk();
@@ -165,6 +228,74 @@ impl PythonBindings {
         }
     }
 
+    /// Resolve an imported callable through a bounded chain of simple aliases.
+    /// Package-relative targets retain their leading dots.
+    pub(super) fn qualify_imported_alias(&self, expression: Node, code: &[u8]) -> Option<String> {
+        fn resolve(
+            bindings: &PythonBindings,
+            expression: Node,
+            code: &[u8],
+            remaining: u8,
+        ) -> Option<String> {
+            if remaining == 0 {
+                return None;
+            }
+            let expression = unparen(expression);
+            if expression.kind() == "attribute" {
+                let object = expression.child_by_field_name("object")?;
+                let attr = expression
+                    .child_by_field_name("attribute")?
+                    .utf8_text(code)
+                    .ok()?;
+                let mut path = resolve(bindings, object, code, remaining - 1)?;
+                path.push('.');
+                path.push_str(attr);
+                return Some(path);
+            }
+            if expression.kind() != "identifier" {
+                return None;
+            }
+            match &bindings.resolve(expression, code)?.kind {
+                BindingKind::Import(path) | BindingKind::RelativeImport(path) => Some(path.clone()),
+                BindingKind::Value(span) => {
+                    let value = node_at_span(expression, *span)?;
+                    resolve(bindings, value, code, remaining - 1)
+                }
+                _ => None,
+            }
+        }
+
+        if self.has_non_ascii_identifiers {
+            return None;
+        }
+        resolve(self, expression, code, 8)
+    }
+
+    /// A statically visible module-level function, with its original name.
+    pub(super) fn qualify_module_function<'a>(
+        &self,
+        expression: Node,
+        code: &'a [u8],
+    ) -> Option<&'a str> {
+        let mut expression = unparen(expression);
+        if self.has_non_ascii_identifiers {
+            return None;
+        }
+        for _ in 0..8 {
+            if expression.kind() != "identifier" {
+                return None;
+            }
+            if matches!(
+                self.resolve(expression, code)?.kind,
+                BindingKind::ModuleFunction
+            ) {
+                return expression.utf8_text(code).ok();
+            }
+            expression = unparen(self.assigned_value(expression, code)?);
+        }
+        None
+    }
+
     /// Recover a simple value assignment that dominates the identifier use.
     pub(crate) fn assigned_value<'t>(&self, expression: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
         let expression = unparen(expression);
@@ -175,6 +306,19 @@ impl PythonBindings {
             return None;
         };
         node_at_span(expression, (start, end))
+    }
+
+    /// Python normalizes identifiers before binding. A source-spelling
+    /// lookup cannot prove a unique value when normalization can alias names.
+    pub(crate) fn constant_candidate<'t>(
+        &self,
+        expression: Node<'t>,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers {
+            return None;
+        }
+        self.assigned_value(expression, code)
     }
 
     /// The formal declaration when this use still resolves to a parameter.
@@ -222,6 +366,20 @@ impl PythonBindings {
                 continue;
             };
             let kind = match module {
+                Some(module) if module.kind() == "relative_import" => {
+                    let Ok(module) = module.utf8_text(code) else {
+                        continue;
+                    };
+                    let mut qualified: String = module
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    if !qualified.ends_with('.') {
+                        qualified.push('.');
+                    }
+                    qualified.push_str(path);
+                    BindingKind::RelativeImport(qualified)
+                }
                 Some(module) if module.kind() != "dotted_name" => BindingKind::Shadow,
                 Some(module) => {
                     let Ok(module) = module.utf8_text(code) else {
@@ -361,11 +519,14 @@ fn span(node: Node) -> Span {
 fn is_scope(node: Node) -> bool {
     matches!(
         node.kind(),
-        "module"
-            | "function_definition"
-            | "class_definition"
-            | "lambda"
-            | "list_comprehension"
+        "module" | "function_definition" | "class_definition" | "lambda"
+    ) || is_comprehension(node)
+}
+
+fn is_comprehension(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "list_comprehension"
             | "dictionary_comprehension"
             | "set_comprehension"
             | "generator_expression"
