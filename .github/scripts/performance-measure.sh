@@ -84,10 +84,12 @@ prepare() {
     if ! grep -qx 'name = "pipeline"' "$work/base/Cargo.toml"; then
       printf '\n[[bench]]\nname = "pipeline"\nharness = false\n' >> "$work/base/Cargo.toml"
     fi
+    # The shared harness uses the public hooks, but each adapter depends on
+    # its revision's private AST layout and must stay with that source tree.
     if [[ ! -f "$work/base/src/ast/benchmark.rs" ]]; then
       printf '\n#[doc(hidden)]\npub mod benchmark;\n' >> "$work/base/src/ast.rs"
+      extract "$head" src/ast/benchmark.rs "$work/base"
     fi
-    extract "$head" src/ast/benchmark.rs "$work/base"
   fi
 }
 
