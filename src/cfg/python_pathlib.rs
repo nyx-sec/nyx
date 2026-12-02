@@ -25,7 +25,7 @@ pub(super) fn is_path_sink_call(call: Node, code: &[u8]) -> bool {
     receiver_and_method(call, code).is_some_and(|(_, method)| {
         matches!(
             method,
-            "exists" | "read_text" | "read_bytes" | "write_text" | "write_bytes"
+            "exists" | "open" | "read_text" | "read_bytes" | "write_text" | "write_bytes"
         )
     })
 }
@@ -86,9 +86,9 @@ pub(super) fn expression_type(expr: Node, code: &[u8]) -> Option<TypeKind> {
     })
 }
 
-pub(super) fn call_receiver_type(call: Node, code: &[u8]) -> Option<TypeKind> {
+pub(super) fn sink_receiver<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     let (receiver, _) = receiver_and_method(call, code)?;
-    expression_type(receiver, code)
+    (is_path_sink_call(call, code) && expression_type(receiver, code).is_some()).then_some(receiver)
 }
 
 /// Emit nested filesystem calls at their own spans so the wrapper's arguments

@@ -67,6 +67,28 @@ def local_collection(value, key):
     exec(source)
     eval(options['user'])  # finding
     eval(options[key])  # finding
+
+def tuple_key_write(value):
+    options = {'selected': value}
+    options['selected',] = '1 + 2'
+    code = options['selected']
+    exec(code)  # finding
+
+def rebind_in_comprehension(values):
+    code = '1 + 2'
+    [(code := value) for value in values]
+    exec(code)  # finding
+
+def keep_comprehension_loop_target_local(values):
+    code = '1 + 2'
+    [code for code in values]
+    eval(code)
+
+def rebind_in_default(value):
+    code = '1 + 2'
+    def identity(arg=(code := value)):
+        return arg
+    eval(code)  # finding
 "#,
     );
 }
