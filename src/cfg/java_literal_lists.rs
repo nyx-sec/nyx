@@ -68,7 +68,7 @@ fn file_may_shadow_java_package(root: Node, code: &[u8]) -> bool {
                     return true;
                 }
             }
-            "import_declaration" => {
+            "import_declaration"
                 if node
                     .named_children(&mut cursor)
                     .any(|child| match child.kind() {
@@ -78,10 +78,9 @@ fn file_may_shadow_java_package(root: Node, code: &[u8]) -> bool {
                             .child_by_field_name("name")
                             .is_some_and(|name| could_name_java(name, code)),
                         _ => false,
-                    })
-                {
-                    return true;
-                }
+                    }) =>
+            {
+                return true;
             }
             _ => {}
         }
