@@ -700,6 +700,125 @@ fn java_map_helper_summary_follows_same_key_builder_write() {
     );
 }
 
+#[test]
+fn java_array_list_reads_track_shifted_slots_in_helper_returns() {
+    let project = tempfile::tempdir().unwrap();
+    let source = r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String input = request.getParameter("term");
+        String clean = cleanValue(input);
+        statement.executeQuery("SELECT " + clean);
+        String tainted = new Values().requestValue(input);
+        statement.executeQuery("SELECT " + tainted);
+    }
+
+    private static String cleanValue(String input) {
+        String result = "default";
+        if (input != null) {
+            java.util.List<String> values = new java.util.ArrayList<>();
+            values.add("first");
+            values.add(input);
+            values.add("last");
+            values.remove(0);
+            result = values.get(1);
+        }
+        return result;
+    }
+
+    private static class Values {
+        String requestValue(String input) {
+            String result = "default";
+            if (input != null) {
+                java.util.List<String> values = new java.util.ArrayList<>();
+                values.add("first");
+                values.add(input);
+                values.add("last");
+                values.remove(0);
+                result = values.get(0);
+            }
+            return result;
+        }
+    }
+}
+"#;
+    std::fs::write(project.path().join("Handler.java"), source).unwrap();
+
+    assert_eq!(java_list_sql_taint_lines(project.path()), vec![7]);
+}
+
+#[test]
+fn java_array_list_reads_keep_coarse_taint_when_operations_are_unknown() {
+    let project = tempfile::tempdir().unwrap();
+    let source = r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement, int index) throws Exception {
+        String input = request.getParameter("term");
+        java.util.List<String> shifted = new java.util.ArrayList<>();
+        shifted.add("first");
+        shifted.add(input);
+        shifted.add("last");
+        shifted.remove(0);
+        String unknownIndex = shifted.get(index);
+        statement.executeQuery("SELECT " + unknownIndex);
+
+        java.util.List<String> aliased = new java.util.ArrayList<>();
+        aliased.add("first");
+        aliased.add(input);
+        aliased.add("last");
+        aliased.remove(0);
+        java.util.List<String> alias = aliased;
+        alias.set(1, input);
+        String aliasedValue = aliased.get(1);
+        statement.executeQuery("SELECT " + aliasedValue);
+
+        java.util.List<String> byValue = new java.util.ArrayList<>();
+        byValue.add(input);
+        byValue.add("last");
+        byValue.add("0");
+        byValue.remove("0");
+        String remaining = byValue.get(0);
+        statement.executeQuery("SELECT " + remaining);
+
+        java.util.List<String> escaped = new java.util.ArrayList<>();
+        escaped.add(input);
+        escaped.add("last");
+        escaped.remove(0);
+        replaceFirst(escaped, input);
+        String escapedValue = escaped.get(0);
+        statement.executeQuery("SELECT " + escapedValue);
+
+    }
+
+    private static void replaceFirst(java.util.List<String> values, String input) {
+        values.set(0, input);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Handler.java"), source).unwrap();
+
+    assert_eq!(
+        java_list_sql_taint_lines(project.path()),
+        vec![10, 20, 28, 36]
+    );
+}
+
+fn java_list_sql_taint_lines(path: &std::path::Path) -> Vec<usize> {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let diagnostics = scan_no_index(path, &Config::default()).unwrap();
+    let mut lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| diag.id.starts_with("taint-"))
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
 /// TypeScript: router.ts reads req.query.url and forwards it to
 /// fetchRemote() in httpClient.ts, which passes it to fetch(), SSRF.
 #[test]

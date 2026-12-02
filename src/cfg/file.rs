@@ -132,6 +132,8 @@ pub(crate) fn build_cfg<'a>(
                 crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
             }
         })
+    } else if lang == "java" {
+        java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), build_top_level)
     } else {
