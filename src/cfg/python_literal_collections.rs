@@ -24,7 +24,8 @@ fn references(node: Node, name: &str, code: &[u8]) -> bool {
 
 fn subscript(node: Node) -> Option<(Node, Node)> {
     let node = unwrap_parens(node);
-    if node.kind() != "subscript" {
+    // Even one index becomes a tuple when the brackets contain a comma.
+    if node.kind() != "subscript" || node.children(&mut node.walk()).any(|n| n.kind() == ",") {
         return None;
     }
     let base = node.child_by_field_name("value")?;

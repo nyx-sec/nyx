@@ -97,3 +97,30 @@ def open_file():
 "#,
     );
 }
+
+#[test]
+fn pathlib_uses_the_receiver_for_contents_and_open_modes() {
+    assert_path_findings(
+        r#"
+from flask import request
+from pathlib import Path
+
+def fixed_paths():
+    contents = request.args.get('contents')
+    path = Path('/srv/library/index')
+    path.write_text(contents)
+    Path('/srv/library/index').write_text(request.args.get('contents'))
+    path.open(contents)
+    return str(Path('/srv/library/index').write_text(contents))
+
+def dynamic_paths():
+    name = request.args.get('name')
+    path = Path(name)
+    path.write_text('fixed')  # path finding
+    Path(name).write_text('fixed')  # path finding
+    Path(request.args.get('name')).write_text('fixed')  # path finding
+    (Path('/srv/library') / name).open('r')  # path finding
+    return str(Path(name).open('r'))  # path finding
+"#,
+    );
+}
