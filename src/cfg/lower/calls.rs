@@ -248,7 +248,9 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let call_ast = if lang == "python" {
         python_shapes::xpath_source_call(ast, outer_call, code, extra).unwrap_or(outer_call)
     } else {
-        js_rebound_chain_sink_call(outer_call, lang, code, extra).unwrap_or(outer_call)
+        js_destination_sinks::sqlite_sink_call(outer_call, lang, code)
+            .or_else(|| js_rebound_chain_sink_call(outer_call, lang, code, extra))
+            .unwrap_or(outer_call)
     };
     let Some(args_node) = call_ast.child_by_field_name("arguments") else {
         return (effective_preds, bindings, uses_only);

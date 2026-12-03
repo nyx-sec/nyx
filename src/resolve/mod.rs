@@ -526,8 +526,11 @@ pub struct RawJsImport {
 /// [`ModuleGraph`], so it can run at CFG-build time before the resolver
 /// has populated its tables.
 pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<RawJsImport> {
+    walk_js_root_imports(tree.root_node(), code)
+}
+
+pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
     let mut out = Vec::new();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {

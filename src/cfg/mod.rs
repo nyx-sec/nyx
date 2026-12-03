@@ -62,7 +62,16 @@ mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
+mod js_destination_sinks;
+mod js_host_guard;
 mod js_html_sanitizers;
+mod js_http_context;
+mod js_http_route_proof;
+#[doc(hidden)]
+pub use js_http_context::JsHttpContracts;
+pub(crate) use js_http_context::{
+    JsHttpRequestScope, collect_contracts as collect_js_http_contracts,
+};
 
 mod keyword_args;
 #[cfg(not(feature = "dynamic"))]

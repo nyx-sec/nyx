@@ -944,6 +944,22 @@ pub(in crate::cfg) fn push_node<'a>(
         inner_callee_span = Some((inner.start_byte(), inner.end_byte()));
     }
 
+    // The typed prepare call owns the SQL operand even when the statement
+    // subsequently binds values through .all(), .get(), or .run().
+    let sqlite_prepare_sink =
+        call_ast.and_then(|outer| js_destination_sinks::sqlite_sink_call(outer, lang, code));
+    if let Some(inner) = sqlite_prepare_sink
+        && let Some((name, _)) = call_node_ident_with_span(inner, lang, code)
+    {
+        if call_ast != Some(inner) {
+            outer_callee.get_or_insert(text);
+        }
+        text = name;
+        call_ast = Some(inner);
+        inner_callee_span = Some((inner.start_byte(), inner.end_byte()));
+        labels.push(DataLabel::Sink(Cap::SQL_QUERY));
+    }
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -955,7 +971,11 @@ pub(in crate::cfg) fn push_node<'a>(
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
     let mut sink_payload_args = java_response_format_payload.or_else(|| {
-        (java_batch_sink || java_xpath_call.is_some() || express_end_html_sink).then(|| vec![0])
+        (java_batch_sink
+            || java_xpath_call.is_some()
+            || express_end_html_sink
+            || sqlite_prepare_sink.is_some())
+        .then(|| vec![0])
     });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
@@ -2180,6 +2200,7 @@ pub(in crate::cfg) fn push_node<'a>(
     if (express_end_html_sink
         || java_response_format_sink
         || java_batch_sink
+        || sqlite_prepare_sink.is_some()
         || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
         || xpath_gate_labelled

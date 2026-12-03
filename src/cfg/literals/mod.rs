@@ -7,6 +7,7 @@ mod def_use;
 mod destinations;
 mod go_context;
 mod javascript_args;
+mod js_request_headers;
 mod js_string_values;
 mod named_args;
 mod query_shapes;

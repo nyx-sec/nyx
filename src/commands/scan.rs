@@ -555,6 +555,28 @@ pub(crate) fn ensure_module_graph(root: &Path, cfg: &Config) -> Option<Config> {
     Some(c)
 }
 
+/// Resolve request contracts from the files this scan will analyze. Rebuild
+/// them on every scan so a changed parser or mount invalidates cached facts
+/// for handlers whose own bytes did not change.
+pub(crate) fn with_js_http_contracts(
+    root: &Path,
+    files: &[std::path::PathBuf],
+    cfg: &Config,
+) -> Option<Config> {
+    let routes = cfg
+        .module_graph
+        .as_deref()
+        .filter(|_| cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .map(|graph| crate::cfg::collect_js_http_contracts(root, files, graph))
+        .filter(|routes| !routes.is_empty());
+    if routes.is_none() && cfg.js_http_contracts.is_none() {
+        return None;
+    }
+    let mut cfg = cfg.clone();
+    cfg.js_http_contracts = routes.map(std::sync::Arc::new);
+    Some(cfg)
+}
+
 /// Snapshot classpath resources admitted by the same walk as the Java sources.
 pub(crate) fn with_java_resources(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
     let resources = crate::utils::java_resources::JavaResources::from_paths(paths);

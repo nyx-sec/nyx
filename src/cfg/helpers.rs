@@ -2245,7 +2245,7 @@ pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
 #[cfg(feature = "dynamic")]
 /// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
 /// `x!`, `<T>x`) that do not change the runtime value.
-fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
+pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
     loop {
         let inner = match n.fkind() {
             "parenthesized_expression"
