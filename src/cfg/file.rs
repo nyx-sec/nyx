@@ -251,6 +251,9 @@ pub(crate) fn build_cfg<'a>(
     // Nested functions are pushed before their parents during build_sub,
     // so the Vec may be out of order before this sort.
     bodies.sort_by_key(|b| b.meta.id);
+    if lang == "python" {
+        python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
+    }
 
     // Leading identifiers of URL-building strings (`API + id`) resolve against
     // the file's module-level string constants, now that every body exists.

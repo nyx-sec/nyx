@@ -632,11 +632,13 @@ fn analyse_file_with_lowered_inner(
     //    `--context-sensitive / --no-context-sensitive` CLI flag).
     let context_sensitive = crate::utils::analysis_options::current().context_sensitive;
     let inline_cache = std::cell::RefCell::new(std::collections::HashMap::new());
-    let callee_bodies_ref = if context_sensitive && !callee_bodies.is_empty() {
-        Some(callee_bodies)
-    } else {
-        None
-    };
+    // Python's returned-closure summaries also use each body's capture names.
+    let callee_bodies_ref =
+        if (context_sensitive || caller_lang == Lang::Python) && !callee_bodies.is_empty() {
+            Some(callee_bodies)
+        } else {
+            None
+        };
     let inline_cache_ref = if context_sensitive {
         Some(&inline_cache)
     } else {

@@ -285,7 +285,20 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     } else {
         None
     };
-    let synthetic_arg = xpath_keyword_value.or(pathlib_receiver).or(ldap_filter);
+    let django_content = if lang == "python"
+        && let Some(body) = python_shapes::django_html_write_payload(call_ast, code)
+        && body
+            .parent()
+            .is_some_and(|arg| arg.fkind() == "keyword_argument")
+    {
+        Some(body)
+    } else {
+        None
+    };
+    let synthetic_arg = xpath_keyword_value
+        .or(pathlib_receiver)
+        .or(ldap_filter)
+        .or(django_content);
 
     // Synthetic operands retain their slots even when a splat hides positional arguments.
     let positional_splat = children.iter().any(|child| {
