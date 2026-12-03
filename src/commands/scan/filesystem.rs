@@ -98,6 +98,8 @@ pub(crate) fn scan_filesystem_with_observer(
     // `Arc` on `Config::module_graph`.
     let owned_cfg_with_graph = ensure_module_graph(root, cfg);
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
+    let owned_cfg_with_resources = super::with_java_resources(&all_paths, cfg);
+    let cfg = owned_cfg_with_resources.as_ref().unwrap_or(cfg);
 
     if let Some(flag) = preview_tier_seen {
         if all_paths.iter().any(|p| is_preview_tier_path(p)) {

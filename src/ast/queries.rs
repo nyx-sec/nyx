@@ -2,6 +2,7 @@
 
 mod c_family;
 mod java;
+mod java_classpath_crypto;
 mod javascript;
 mod literals;
 mod php;
@@ -78,7 +79,7 @@ impl ParsedSource<'_> {
                     .captures
                     .iter()
                     .find(|c| c.index == slot.primary_capture_index)
-                    && let Some(diag) = self.ast_query_diag(&slot.meta, cap.node, vuln)
+                    && let Some(diag) = self.ast_query_diag(&slot.meta, cap.node, vuln, cfg)
                 {
                     out.push(diag);
                 }
@@ -106,7 +107,7 @@ impl ParsedSource<'_> {
                     .find(|c| Some(c.index) == vuln_idx)
                     .map(|c| c.node);
                 if let Some(cap) = m.captures.iter().find(|c| c.index == 0)
-                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln)
+                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln, cfg)
                 {
                     out.push(diag);
                 }
@@ -128,12 +129,26 @@ impl ParsedSource<'_> {
     /// `java.cmdi.runtime_exec` is the `getRuntime` name inside the
     /// zero-arg receiver call, whose enclosing call is not the `exec`
     /// call being judged.
-    fn ast_query_diag(
+    fn ast_query_diag<'tree>(
         &self,
         meta: &crate::patterns::Pattern,
-        cap_node: tree_sitter::Node,
-        vuln_node: Option<tree_sitter::Node>,
+        cap_node: tree_sitter::Node<'tree>,
+        mut vuln_node: Option<tree_sitter::Node<'tree>>,
+        cfg: &Config,
     ) -> Option<Diag> {
+        if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
+            let call = cap_node.parent()?;
+            if !java_classpath_crypto::matches(
+                call,
+                self.bytes,
+                self.path,
+                cfg.java_resources.as_deref()?,
+            ) {
+                return None;
+            }
+            vuln_node = Some(call);
+        }
+
         let layer_a_node = vuln_node
             .filter(|v| find_enclosing_call(*v) == Some(*v))
             .unwrap_or(cap_node);

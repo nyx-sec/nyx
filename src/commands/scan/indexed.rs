@@ -144,6 +144,8 @@ pub fn scan_with_index_parallel_observer(
     // non-indexed path (`scan_filesystem_with_observer`).
     let owned_cfg_with_graph = ensure_module_graph(scan_root, cfg);
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
+    let owned_cfg_with_resources = super::with_java_resources(&files, cfg);
+    let cfg = owned_cfg_with_resources.as_ref().unwrap_or(cfg);
     let ui_sources = cfg
         .module_graph
         .as_deref()
