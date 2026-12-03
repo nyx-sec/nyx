@@ -198,15 +198,6 @@ pub fn build_index_with_observer(
     let owned_cfg_with_graph = crate::commands::scan::ensure_module_graph(project_path, config);
     let config = owned_cfg_with_graph.as_ref().unwrap_or(config);
 
-    tracing::debug!("Building index for: {}", project_name);
-    let pool = Indexer::init(db_path)?;
-    {
-        let idx = Indexer::from_pool(project_name, &pool)?;
-        idx.clear()?;
-    }
-
-    tracing::debug!("Cleaned index for: {}", project_name);
-
     if let Some(p) = progress {
         p.set_stage(ScanStage::Discovering);
     }
@@ -232,11 +223,6 @@ pub fn build_index_with_observer(
             );
         }
     }
-    let owned_cfg_with_routes =
-        crate::commands::scan::with_js_http_contracts(project_path, &paths, config);
-    let config = owned_cfg_with_routes.as_ref().unwrap_or(config);
-    Indexer::from_pool(project_name, &pool)?
-        .reconcile_analysis_cache_key(&config.analysis_cache_key())?;
     if let Some(p) = progress {
         p.record_walk_ms(walk_start.elapsed().as_millis() as u64);
         p.set_files_discovered(paths.len() as u64);
@@ -252,6 +238,22 @@ pub fn build_index_with_observer(
             None,
         );
     }
+
+    let owned_cfg_with_routes =
+        crate::commands::scan::with_js_http_contracts(project_path, &paths, config);
+    let config = owned_cfg_with_routes.as_ref().unwrap_or(config);
+    let owned_cfg_with_resources = crate::commands::scan::with_java_resources(&paths, config);
+    let config = owned_cfg_with_resources.as_ref().unwrap_or(config);
+
+    tracing::debug!("Building index for: {}", project_name);
+    let pool = Indexer::init(db_path)?;
+    {
+        let idx = Indexer::from_pool(project_name, &pool)?;
+        idx.clear()?;
+        idx.reconcile_analysis_cache_key(&config.analysis_cache_key())?;
+    }
+
+    tracing::debug!("Cleaned index for: {}", project_name);
 
     let pb = if show_progress {
         let pb = ProgressBar::new(paths.len() as u64);

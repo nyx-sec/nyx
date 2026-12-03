@@ -37,7 +37,7 @@ use crate::utils::config::Config;
 use crate::utils::project::get_project_info;
 use console::{Style, style};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -575,6 +575,17 @@ pub(crate) fn with_js_http_contracts(
     let mut cfg = cfg.clone();
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
     Some(cfg)
+}
+
+/// Snapshot classpath resources admitted by the same walk as the Java sources.
+pub(crate) fn with_java_resources(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
+    let resources = crate::utils::java_resources::JavaResources::from_paths(paths);
+    if resources.is_none() && cfg.java_resources.is_none() {
+        return None;
+    }
+    let mut owned = cfg.clone();
+    owned.java_resources = resources.map(Arc::new);
+    Some(owned)
 }
 
 /// Does `path` belong to a Preview-tier language (C or C++)?

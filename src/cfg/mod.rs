@@ -186,8 +186,8 @@ use language::java_types::{
     java_type_refers_to, resolve_java_field_declared_type, resolve_java_var_declared_type,
 };
 pub(crate) use language::java_types::{
-    java_call_uses_lang_math, java_declared_type_refers_to, java_receiver_declared_type,
-    java_type_leaf,
+    java_call_uses_lang_math, java_call_uses_static_type, java_declared_type_refers_to,
+    java_receiver_declared_type, java_same_file_member_type_may_shadow, java_type_leaf,
 };
 #[cfg(not(feature = "dynamic"))]
 use language::java_types::{java_decl_defines_var, java_local_initializer};

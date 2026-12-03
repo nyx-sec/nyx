@@ -955,6 +955,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Literal Java classpath resources discovered in the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub java_resources: Option<std::sync::Arc<crate::utils::java_resources::JavaResources>>,
 }
 
 impl Config {
@@ -998,6 +1002,7 @@ impl Config {
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
+            "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });
         blake3::hash(inputs.to_string().as_bytes())
             .to_hex()
