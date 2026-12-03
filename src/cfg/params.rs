@@ -747,7 +747,24 @@ pub(super) fn inject_framework_param_sources(
     enclosing_func: Option<&str>,
 ) -> Vec<NodeIndex> {
     let mut sources = rust_framework_param_sources(func_node, code, analysis_rules);
-    sources.extend(super::language::nest::request_sources(func_node, code));
+    let nest_sources = super::language::nest::request_sources(func_node, code);
+    if !nest_sources.is_empty() {
+        let existing_request_params =
+            super::extract_route_path_captures(func_node, "typescript", code);
+        sources.extend(nest_sources.into_iter().map(|(binding, caps, span)| {
+            // The explicit definition shadows the original SSA parameter. Retain
+            // its full request-source capabilities when the existing model seeds it.
+            let caps = if existing_request_params
+                .iter()
+                .any(|param| param.eq_ignore_ascii_case(&binding))
+            {
+                crate::labels::Cap::all()
+            } else {
+                caps
+            };
+            (binding, caps, span)
+        }));
+    }
     if sources.is_empty() {
         return vec![entry];
     }

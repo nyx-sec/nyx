@@ -143,7 +143,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `java.crypto.insecure_random` | Low | A | Medium |
 | `java.crypto.math_random` | Low | A | Medium |
 
-### JavaScript: 23 patterns
+### JavaScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -165,6 +165,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `js.xss.outer_html` | Medium | A | High |
 | `js.config.insecure_session_samesite` | Low | A | High |
 | `js.config.insecure_session_secure` | Low | A | Medium |
+| `js.config.nextjs_production_source_maps` | Low | B | High |
 | `js.crypto.hardcoded_key` | Low | A | Medium |
 | `js.crypto.math_random` | Low | A | Medium |
 | `js.crypto.weak_hash` | Low | A | Medium |
@@ -246,7 +247,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rs.quality.todo` | Low | A | High |
 | `rs.quality.unwrap` | Low | A | High |
 
-### TypeScript: 23 patterns
+### TypeScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -266,6 +267,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `ts.xss.outer_html` | Medium | A | High |
 | `ts.config.insecure_session_samesite` | Low | A | High |
 | `ts.config.insecure_session_secure` | Low | A | Medium |
+| `ts.config.nextjs_production_source_maps` | Low | B | High |
 | `ts.crypto.hardcoded_key` | Low | A | Medium |
 | `ts.crypto.math_random` | Low | A | Medium |
 | `ts.crypto.weak_hash` | Low | A | Medium |
