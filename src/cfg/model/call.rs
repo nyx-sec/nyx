@@ -61,6 +61,14 @@ pub struct PythonImportedMethod {
     pub method: Box<str>,
 }
 
+/// A zero-argument call to a nested function returned by a same-file factory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonReturnedClosure {
+    pub(crate) callee: FuncKey,
+    pub(crate) factory_span: (usize, usize),
+    pub(crate) factory_params: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
@@ -108,6 +116,8 @@ pub struct CallMeta {
     pub python_config_access: Option<Box<PythonConfigAccess>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_imported_method: Option<Box<PythonImportedMethod>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_returned_closure: Option<Box<PythonReturnedClosure>>,
     /// Body identifiers of a literal tuple passed to Flask make_response.
     /// The HTML sink uses these names while other consumers keep all arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]

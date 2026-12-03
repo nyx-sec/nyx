@@ -888,7 +888,7 @@ fn ldap_search(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<Pyt
 /// Positional arguments of a Python call: every named child of the argument
 /// list except keyword arguments and comments. `None` when a `*args` or
 /// `**kwargs` splat is present, since positions are no longer reliable.
-fn positional_args(call: Node) -> Option<Vec<Node>> {
+pub(super) fn positional_args(call: Node) -> Option<Vec<Node>> {
     let args = call.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     let mut out = Vec::new();
@@ -1027,7 +1027,11 @@ fn response_body_is_safe(
             }
         }
     }
-    let content_type = ["content_type", "mimetype"]
+    response_content_type(leaf, call, code).is_some_and(|ct| response_content_type_is_non_html(&ct))
+}
+
+fn response_content_type(leaf: &str, call: Node, code: &[u8]) -> Option<String> {
+    ["content_type", "mimetype"]
         .iter()
         .find_map(|kw| extract_const_keyword_arg(call, kw, code))
         .or_else(|| {
@@ -1039,8 +1043,47 @@ fn response_body_is_safe(
             (second.fkind() == "string")
                 .then(|| text_of(second, code))
                 .flatten()
-        });
-    content_type.is_some_and(|ct| response_content_type_is_non_html(&ct))
+        })
+}
+
+/// Django's response stream writes append to the response body.
+pub(super) fn django_html_write_payload<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let method = call.child_by_field_name("function")?;
+    if method.child_by_field_name("attribute")?.utf8_text(code) != Ok("write") {
+        return None;
+    }
+    let receiver = method.child_by_field_name("object")?;
+    BINDINGS.with_borrow(|active| {
+        let bindings = active.as_ref()?;
+        let ctor = follow_assigned_aliases(receiver, code, bindings)?;
+        if ctor.fkind() != "call"
+            || !matches!(
+                bindings
+                    .qualify_imported_alias(ctor.child_by_field_name("function")?, code)
+                    .as_deref(),
+                Some("django.http.HttpResponse" | "django.http.response.HttpResponse")
+            )
+            || bindings.attributes_may_be_written(&["HttpResponse", "write"])
+        {
+            return None;
+        }
+        if response_content_type("HttpResponse", ctor, code)
+            .is_some_and(|ct| response_content_type_is_non_html(&ct))
+            && !has_keyword_arg(ctor, "headers", code)
+            && positional_args(ctor).is_some_and(|args| args.len() < 6)
+            && !bindings.instance_attributes_may_be_written(ctor, code)
+            && !bindings.instance_items_may_be_written(ctor, code)
+        {
+            return None;
+        }
+        let payload = match positional_args(call)?.as_slice() {
+            [] => keyword_arg_value(call, "content", code),
+            [value] => Some(*value),
+            _ => None,
+        }?;
+        (!super::python_html_tokens::django_write_checks_tokens(call, payload, code, bindings))
+            .then_some(payload)
+    })
 }
 
 /// Calls that start a SQLAlchemy statement.

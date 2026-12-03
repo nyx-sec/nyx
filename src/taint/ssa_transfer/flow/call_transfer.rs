@@ -12,7 +12,7 @@ use crate::taint::ssa_transfer::flow::abstract_values::{
     forget_abstract_value, has_source_label_on_node,
 };
 use crate::taint::ssa_transfer::flow::aliases::{
-    propagate_sanitization_to_aliases, propagate_taint_to_aliases,
+    find_inst_for_value, propagate_sanitization_to_aliases, propagate_taint_to_aliases,
 };
 #[cfg(feature = "dynamic")]
 use crate::taint::ssa_transfer::flow::containers::find_container_receiver;
@@ -62,6 +62,15 @@ pub(super) fn transfer_call(
     // not data-flow operations.
     if text_facts.excluded {
         return ControlFlow::Break(());
+    }
+
+    if let Some(closure) = info.call.python_returned_closure.as_deref() {
+        let returned = returned_closure_taint(closure, *receiver, state, transfer, ssa);
+        state.remove(inst.value);
+        if let Some(taint) = returned {
+            state.set(inst.value, taint);
+        }
+        return ControlFlow::Continue(None);
     }
 
     if let Some(access) = info.call.python_config_access.as_deref()
@@ -2422,6 +2431,81 @@ fn collect_named_args_taint(
         }
     }
     (caps, origins)
+}
+
+/// Apply the nested function's capture-to-return summary to HTML taint
+/// from the factory invocation that created this callable.
+fn returned_closure_taint(
+    closure: &crate::cfg::PythonReturnedClosure,
+    receiver: Option<SsaValue>,
+    state: &SsaTaintState,
+    transfer: &SsaTaintTransfer,
+    ssa: &SsaBody,
+) -> Option<VarTaint> {
+    use crate::summary::ssa_summary::TaintTransform;
+
+    let mut value = receiver?;
+    let factory_args = loop {
+        let inst = find_inst_for_value(value, ssa)?;
+        match &inst.op {
+            SsaOp::Assign(uses) if uses.len() == 1 && uses[0].0 < value.0 => value = uses[0],
+            SsaOp::Call { args, .. }
+                if inst.span.0 <= closure.factory_span.0
+                    && inst.span.1 >= closure.factory_span.1 =>
+            {
+                break args;
+            }
+            _ => return None,
+        }
+    };
+
+    let mut key = closure.callee.clone();
+    key.set_namespace(transfer.namespace);
+    let summary = transfer.ssa_summaries?.get(&key)?;
+    let body = &transfer.callee_bodies?.get(&key)?.ssa;
+    let mut caps = Cap::empty();
+    let mut origins = SmallVec::new();
+    for inst in &body.block(body.entry).body {
+        let SsaOp::Param { index } = inst.op else {
+            continue;
+        };
+        if !body.synthetic_externals.contains(&inst.value) {
+            continue;
+        }
+        let Some((_, transform)) = summary
+            .param_to_return
+            .iter()
+            .find(|(idx, _)| *idx == index)
+        else {
+            continue;
+        };
+        let Some(argument) = closure
+            .factory_params
+            .iter()
+            .position(|param| Some(param) == inst.var_name.as_ref())
+        else {
+            continue;
+        };
+        let (arg_caps, arg_origins) = collect_args_taint(factory_args, &None, state, &[argument]);
+        // The returned-callable model covers HTML escaping. Other sink
+        // domains have their own requirements for refining captured values.
+        let arg_caps = arg_caps & Cap::HTML_ESCAPE;
+        let contribution = match transform {
+            TaintTransform::Identity | TaintTransform::AddBits(_) => arg_caps,
+            TaintTransform::StripBits(strip) => arg_caps & !*strip,
+        };
+        if !contribution.is_empty() {
+            caps |= contribution;
+            for origin in arg_origins {
+                push_origin_bounded(&mut origins, origin);
+            }
+        }
+    }
+    (!caps.is_empty()).then_some(VarTaint {
+        caps,
+        origins,
+        uses_summary: true,
+    })
 }
 
 /// Collect taint from call arguments.
