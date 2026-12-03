@@ -15,6 +15,7 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
         || [
             b"flask".as_slice(),
             b"make_response",
+            b"django",
             b"pathlib",
             b"elementpath",
             b"configparser",
@@ -46,6 +47,7 @@ pub(crate) struct PythonBindings {
     external_writes: HashSet<String>,
     written_attributes: HashSet<String>,
     written_attribute_receivers: Vec<Span>,
+    written_subscript_receivers: Vec<Span>,
     uses_attribute_setter: bool,
     has_non_ascii_identifiers: bool,
     pub(super) track_ldap_values: bool,
@@ -63,7 +65,7 @@ enum BindingKind {
     Value(Span),
     Iteration(Span),
     Parameter(Span),
-    ModuleFunction,
+    ModuleFunction(Span),
     Shadow,
 }
 
@@ -109,6 +111,7 @@ impl PythonBindings {
                 }
                 "assignment" => {
                     if let Some(left) = node.child_by_field_name("left") {
+                        index.record_subscript_write(left, code);
                         let value = node.child_by_field_name("right");
                         if left.kind() == "identifier" {
                             let kind = value.map_or(BindingKind::Shadow, |value| {
@@ -124,6 +127,7 @@ impl PythonBindings {
                 }
                 "augmented_assignment" | "for_statement" | "for_in_clause" => {
                     if let Some(left) = node.child_by_field_name("left") {
+                        index.record_subscript_write(left, code);
                         // A for statement evaluates its iterable before binding its target.
                         let iterable = (node.kind() == "for_statement")
                             .then(|| node.child_by_field_name("right"))
@@ -185,7 +189,7 @@ impl PythonBindings {
                     if let Some(name) = node.child_by_field_name("name") {
                         let kind =
                             if node.kind() == "function_definition" && parent.kind() == "module" {
-                                BindingKind::ModuleFunction
+                                BindingKind::ModuleFunction(span(node))
                             } else {
                                 BindingKind::Shadow
                             };
@@ -225,6 +229,7 @@ impl PythonBindings {
                 "delete_statement" => {
                     let mut cursor = node.walk();
                     for target in node.named_children(&mut cursor) {
+                        index.record_subscript_write(target, code);
                         visit_assignment_targets(target, &mut |name| {
                             record(&mut index, name, BindingKind::Shadow);
                         });
@@ -255,7 +260,15 @@ impl PythonBindings {
         constructor: Node,
         code: &[u8],
     ) -> bool {
-        self.written_attribute_receivers.iter().any(|&span| {
+        self.instance_receivers_match(&self.written_attribute_receivers, constructor, code)
+    }
+
+    pub(super) fn instance_items_may_be_written(&self, constructor: Node, code: &[u8]) -> bool {
+        self.instance_receivers_match(&self.written_subscript_receivers, constructor, code)
+    }
+
+    fn instance_receivers_match(&self, receivers: &[Span], constructor: Node, code: &[u8]) -> bool {
+        receivers.iter().any(|&span| {
             let Some(mut receiver) = node_at_span(constructor, span).map(unparen) else {
                 return false;
             };
@@ -270,6 +283,21 @@ impl PythonBindings {
             }
             false
         })
+    }
+
+    fn record_subscript_write(&mut self, target: Node, code: &[u8]) {
+        let target = unparen(target);
+        if target.kind() != "subscript" {
+            return;
+        }
+        if let Some(base) = target.child_by_field_name("value").map(unparen) {
+            let receiver = base
+                .child_by_field_name("attribute")
+                .filter(|name| name.utf8_text(code) == Ok("headers"))
+                .and_then(|_| base.child_by_field_name("object"))
+                .unwrap_or(base);
+            self.written_subscript_receivers.push(span(receiver));
+        }
     }
 
     /// Check every possible origin of a local value, including writes from
@@ -396,6 +424,17 @@ impl PythonBindings {
         expression: Node,
         code: &'a [u8],
     ) -> Option<&'a str> {
+        self.module_function(expression, code)?
+            .child_by_field_name("name")?
+            .utf8_text(code)
+            .ok()
+    }
+
+    pub(super) fn module_function<'tree>(
+        &self,
+        expression: Node<'tree>,
+        code: &[u8],
+    ) -> Option<Node<'tree>> {
         let mut expression = unparen(expression);
         if self.has_non_ascii_identifiers {
             return None;
@@ -404,15 +443,16 @@ impl PythonBindings {
             if expression.kind() != "identifier" {
                 return None;
             }
-            if matches!(
-                self.resolve(expression, code)?.kind,
-                BindingKind::ModuleFunction
-            ) {
-                return expression.utf8_text(code).ok();
+            if let BindingKind::ModuleFunction(span) = self.resolve(expression, code)?.kind {
+                return node_at_span(expression, span);
             }
             expression = unparen(self.assigned_value(expression, code)?);
         }
         None
+    }
+
+    pub(super) fn may_write_nonlocal(&self, name: &str) -> bool {
+        self.external_writes.contains(name)
     }
 
     /// Recover a simple value assignment that dominates the identifier use.
@@ -438,6 +478,59 @@ impl PythonBindings {
             return None;
         }
         self.assigned_value(expression, code)
+    }
+
+    pub(super) fn same_binding(&self, left: Node, right: Node, code: &[u8]) -> bool {
+        !self.has_non_ascii_identifiers
+            && left.kind() == "identifier"
+            && right.kind() == "identifier"
+            && self
+                .resolve(left, code)
+                .zip(self.resolve(right, code))
+                .is_some_and(|(left, right)| std::ptr::eq(left, right))
+    }
+
+    pub(super) fn unshadowed_builtin(&self, identifier: Node, name: &str, code: &[u8]) -> bool {
+        !self.has_non_ascii_identifiers
+            && identifier.kind() == "identifier"
+            && identifier.utf8_text(code) == Ok(name)
+            && !self.external_writes.contains(name)
+            && std::iter::successors(identifier.parent(), |node| node.parent()).all(|scope| {
+                self.scopes.get(&scope.id()).is_none_or(|bindings| {
+                    !bindings.contains_key(name) && !bindings.contains_key("*")
+                })
+            })
+    }
+
+    /// Recover the RHS of an exact, flat unpacking with the expected arity.
+    pub(super) fn unpacked_value<'t>(
+        &self,
+        identifier: Node<'t>,
+        arity: usize,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        let binding = self.resolve(identifier, code)?;
+        let end = binding.position;
+        let token = node_at_span(identifier, (end.checked_sub(1)?, end))?;
+        let assignment = std::iter::successors(Some(token), |node| node.parent())
+            .find(|node| node.kind() == "assignment" && node.end_byte() == end)?;
+        let target = assignment.child_by_field_name("left")?;
+        if !matches!(target.kind(), "pattern_list" | "tuple_pattern") {
+            return None;
+        }
+        let items: Vec<_> = target
+            .named_children(&mut target.walk())
+            .filter(|node| !node.is_extra())
+            .collect();
+        (items.len() == arity
+            && items.iter().all(|node| node.kind() == "identifier")
+            && items
+                .iter()
+                .filter(|node| node.utf8_text(code) == identifier.utf8_text(code))
+                .count()
+                == 1)
+            .then(|| assignment.child_by_field_name("right"))
+            .flatten()
     }
 
     /// The formal declaration when this use still resolves to a parameter.

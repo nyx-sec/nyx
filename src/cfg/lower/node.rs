@@ -89,6 +89,21 @@ pub(in crate::cfg) fn push_node<'a>(
         text = format!("{source}.get");
     }
 
+    let django_html_write_payload = if lang == "python"
+        && !labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(_)))
+    {
+        scope
+            .and_then(|node| find_call_node(node, lang))
+            .and_then(|call| python_shapes::django_html_write_payload(call, code))
+    } else {
+        None
+    };
+    if django_html_write_payload.is_some() {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
+
     // Resolve Java sinks that depend on receiver and overload before looking
     // for nested labels, so an inline source or sanitizer keeps its own call.
     let java_method = (lang == "java").then(|| text.rsplit('.').next().unwrap_or(&text));
@@ -1657,6 +1672,9 @@ pub(in crate::cfg) fn push_node<'a>(
     if flask_html_body_uses.is_some() && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
         labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
     }
+    if django_html_write_payload.is_some() {
+        sink_payload_args = Some(vec![0]);
+    }
     if lang == "python"
         && let Some(cn) = call_ast
         && let Some(san) =
@@ -2113,6 +2131,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Carry verified sink labels onto the anchor for per-argument analysis.
     if (java_response_format_sink
         || java_batch_sink
+        || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
         || xpath_gate_labelled
         || pathlib_operand.is_some())
@@ -2245,6 +2264,15 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    if arg_uses.is_empty()
+        && let Some(value) = django_html_write_payload
+    {
+        let mut idents = Vec::new();
+        let mut paths = Vec::new();
+        collect_idents_with_paths(value, code, &mut idents, &mut paths);
+        paths.extend(idents);
+        arg_uses.push(paths);
+    }
     // The argument keeps its own group even if the same identifier
     // appears in another role, as in `select(value, path=value)`.
     if let Some((value, _)) = xpath_keyword_arg
@@ -2744,6 +2772,7 @@ pub(in crate::cfg) fn push_node<'a>(
             receiver,
             python_config_access,
             python_imported_method,
+            python_returned_closure: None,
             flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
@@ -2861,6 +2890,7 @@ pub(in crate::cfg) fn push_node<'a>(
             receiver,
             python_config_access,
             python_imported_method,
+            python_returned_closure: None,
             flask_html_body_uses,
             sink_payload_args,
             sink_reaching_uses,
