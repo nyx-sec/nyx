@@ -6,6 +6,7 @@ pub(in crate::cfg) struct ConditionFacts {
     pub(in crate::cfg) text: Option<String>,
     pub(in crate::cfg) vars: Vec<String>,
     pub(in crate::cfg) negated: bool,
+    pub(in crate::cfg) html_token_guard: Option<Box<str>>,
     pub(in crate::cfg) arithmetic: Option<CondArith>,
     pub(in crate::cfg) null_check: Option<NullCheck>,
     #[cfg(not(feature = "dynamic"))]
@@ -47,6 +48,7 @@ pub(in crate::cfg) fn condition_facts(ast: Node, lang: &str, code: &[u8]) -> Con
         text,
         vars,
         negated,
+        html_token_guard: js_html_token_guard(inner, lang, code),
         arithmetic: branch_matches_condition
             .then(|| build_cond_arith(cond, lang, code, 0))
             .flatten(),
@@ -58,6 +60,74 @@ pub(in crate::cfg) fn condition_facts(ast: Node, lang: &str, code: &[u8]) -> Con
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     }
+}
+
+/// A full-match regex over literal ASCII tokens constrains the string passed
+/// to `test`. `String(x)` constrains `x` itself only when it is a primitive
+/// string and `String` resolves to the built-in conversion.
+fn js_html_token_guard(condition: Node, lang: &str, code: &[u8]) -> Option<Box<str>> {
+    use crate::cfg::literals::{is_unshadowed_string, js_known_string_receiver};
+
+    if !matches!(lang, "javascript" | "typescript" | "tsx") {
+        return None;
+    }
+    let condition = super::super::conditions::unwrap_parens(condition);
+    let member = condition
+        .child_by_field_name("function")
+        .filter(|node| node.fkind() == "member_expression")?;
+    if member
+        .child_by_field_name("property")?
+        .utf8_text(code)
+        .ok()?
+        != "test"
+        || member.child_by_field_name("optional_chain").is_some()
+    {
+        return None;
+    }
+    let regex = member.child_by_field_name("object")?;
+    if regex.fkind() != "regex" || regex.child_by_field_name("flags").is_some() {
+        return None;
+    }
+    let pattern = regex.child_by_field_name("pattern")?.utf8_text(code).ok()?;
+    let body = pattern.strip_prefix('^')?.strip_suffix('$')?;
+    let valid_token = |token: &str| {
+        !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let group = body
+        .strip_prefix("(?:")
+        .or_else(|| body.strip_prefix('('))
+        .and_then(|inner| inner.strip_suffix(')'));
+    if !valid_token(body) && !group.is_some_and(|group| group.split('|').all(valid_token)) {
+        return None;
+    }
+    let conversion = sole_js_argument(condition)?;
+    let callee = conversion.child_by_field_name("function")?;
+    let subject = sole_js_argument(conversion)?;
+    if callee.fkind() != "identifier"
+        || callee.utf8_text(code).ok()? != "String"
+        || subject.fkind() != "identifier"
+        || !is_unshadowed_string(callee, code)
+        || !js_known_string_receiver(subject, code)
+    {
+        return None;
+    }
+    Some(subject.utf8_text(code).ok()?.into())
+}
+
+fn sole_js_argument(call: Node) -> Option<Node> {
+    if call.fkind() != "call_expression" || call.child_by_field_name("optional_chain").is_some() {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let mut args = arguments
+        .named_children(&mut cursor)
+        .filter(|arg| !arg.is_extra());
+    let argument = args.next()?;
+    args.next().is_none().then_some(argument)
 }
 
 #[cfg(not(feature = "dynamic"))]

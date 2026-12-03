@@ -7,6 +7,7 @@ mod def_use;
 mod destinations;
 mod go_context;
 mod javascript_args;
+mod js_string_values;
 mod named_args;
 mod query_shapes;
 mod replace_sanitizers;
@@ -42,6 +43,9 @@ pub(super) use javascript_args::{
     is_object_create_null_call, js_arg_is_prototype_object, js_arg_is_string_valued,
     js_arg_is_structured_condition,
 };
+pub(in crate::cfg) use js_string_values::{
+    is_unshadowed_string, js_has_single_read, js_known_string_receiver,
+};
 pub(super) use named_args::{
     call_has_arg_at, extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,
     extract_ruby_kw_arg_positions, has_keyword_arg, has_object_arg_property,
@@ -55,7 +59,7 @@ pub(super) use query_shapes::{
     parameterized_query_shape, ruby_statement_ar_queries_safe,
 };
 pub(super) use replace_sanitizers::{
-    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer,
+    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
 pub(super) use rust_macros::is_rust_format_style_macro;

@@ -25,7 +25,7 @@ use java::{java_execute_concat_may_be_sql, java_invoke_may_be_reflective};
 use java::{java_invoke_target_named_by_literal, java_readobject_receiver_is_format_reader};
 use javascript::{
     is_js_allowlisted_origin_header, is_js_assignment_of_constant, is_js_cookie_options_pair,
-    is_js_error_shorthand_a_message,
+    is_js_error_shorthand_a_message, is_nextjs_production_source_maps_setting,
 };
 use literals::{find_enclosing_call, is_call_all_args_literal};
 use php::{
@@ -196,6 +196,14 @@ impl ParsedSource<'_> {
                 crate::cfg::java_cookie::explicit_secure_state(call, self.bytes) == Some(false)
             })
         {
+            return None;
+        }
+        if matches!(
+            meta.id,
+            "js.config.nextjs_production_source_maps" | "ts.config.nextjs_production_source_maps"
+        ) && !vuln_node.is_some_and(|setting| {
+            is_nextjs_production_source_maps_setting(setting, self.rel_path, self.bytes)
+        }) {
             return None;
         }
         // Layer B: PHP `include $var` where $var is a formal parameter

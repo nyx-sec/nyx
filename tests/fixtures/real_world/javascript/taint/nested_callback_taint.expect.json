@@ -1,15 +1,13 @@
 {
-  "description": "SSRF via req.body.payload flowing into http.request through string concatenation in nested callbacks.",
-  "tags": ["taint", "ssrf", "express", "http.request", "callback"],
+  "description": "A fixed absolute HTTP origin remains fixed when concatenated with request input in a nested callback.",
+  "tags": ["taint", "ssrf", "express", "http.request", "callback", "locked-origin"],
   "modes": ["full"],
   "expected": [
     {
       "rule_id": "taint-unsanitised-flow",
-      "severity": null,
-      "must_match": true,
+      "must_not_match": true,
       "line_range": [4, 16],
-      "evidence_contains": [],
-      "notes": "req.body.payload flows into http.request via string concat — SSRF"
+      "notes": "The literal origin includes the slash that starts the path, so request input cannot change the scheme, host, or port."
     }
   ]
 }

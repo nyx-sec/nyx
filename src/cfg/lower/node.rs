@@ -26,7 +26,9 @@ use crate::cfg::language::java_types::{
 use crate::cfg::language::java_types::{
     java_dispatch_class_name, java_receiver_kind_from_declared,
 };
-use crate::cfg::language::js_properties::{is_koa_json_body_assignment, is_koa_json_body_node};
+use crate::cfg::language::js_properties::{
+    fastify_send_uses_default_json, is_koa_json_body_assignment, is_koa_json_body_node,
+};
 use crate::cfg::language::jsx::jsx_text_content_interp_present;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::language::php_filters::php_filter_arg_codes;
@@ -78,6 +80,28 @@ pub(in crate::cfg) fn push_node<'a>(
 
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
+    let express_end_html_sink = matches!(lang, "javascript" | "typescript" | "tsx")
+        && text == "res.end"
+        && analysis_rules.is_some_and(|rules| {
+            rules
+                .frameworks
+                .contains(&crate::utils::project::DetectedFramework::Express)
+        })
+        && scope
+            .and_then(|node| find_call_node(node, lang))
+            .is_some_and(|call| language::js_properties::express_end_sends_html(call, code));
+    if express_end_html_sink && !labels.contains(&DataLabel::Sink(Cap::HTML_ESCAPE)) {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && js_html_sanitizers::is_whole_default_policy_value(
+            ast,
+            inner_text_span.unwrap_or((ast.start_byte(), ast.end_byte())),
+        )
+        && !labels.contains(&DataLabel::Sanitizer(Cap::HTML_ESCAPE))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
+    }
     if lang == "python"
         && labels.is_empty()
         && let Some(source) = scope
@@ -915,8 +939,9 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload
-        .or_else(|| (java_batch_sink || java_xpath_call.is_some()).then(|| vec![0]));
+    let mut sink_payload_args = java_response_format_payload.or_else(|| {
+        (java_batch_sink || java_xpath_call.is_some() || express_end_html_sink).then(|| vec![0])
+    });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;
@@ -1507,6 +1532,13 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && call_ast.is_some_and(|call| literals::js_html_entity_encoding(call, code))
+        && !labels.contains(&DataLabel::Sanitizer(Cap::HTML_ESCAPE))
+    {
+        labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
+    }
+
     // Pattern-based sanitizer synthesis: recognise a Rust
     // `param.replace(LIT, LIT)[.replace(LIT, LIT)]*` chain that provably strips
     // path-traversal or HTML metacharacters.  The CFG collapses the whole
@@ -1565,6 +1597,22 @@ pub(in crate::cfg) fn push_node<'a>(
             }
         }
         labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+    }
+
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && text == "reply.send"
+        && labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::HTML_ESCAPE)))
+        && call_ast.is_some_and(|call| fastify_send_uses_default_json(call, code))
+    {
+        labels.retain_mut(|label| match label {
+            DataLabel::Sink(caps) => {
+                *caps &= !Cap::HTML_ESCAPE;
+                !caps.is_empty()
+            }
+            _ => true,
+        });
     }
 
     // Express `res.sendFile(p, { root })` / `res.download(p, { root })`: the
@@ -2111,7 +2159,8 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     // Carry verified sink labels onto the anchor for per-argument analysis.
-    if (java_response_format_sink
+    if (express_end_html_sink
+        || java_response_format_sink
         || java_batch_sink
         || java_xpath_call.is_some()
         || xpath_gate_labelled
@@ -2128,6 +2177,7 @@ pub(in crate::cfg) fn push_node<'a>(
         text: condition_text,
         vars: condition_vars,
         negated: condition_negated,
+        html_token_guard,
         arithmetic: cond_arith,
         null_check,
         #[cfg(not(feature = "dynamic"))]
@@ -2783,6 +2833,7 @@ pub(in crate::cfg) fn push_node<'a>(
         condition_text,
         condition_vars,
         condition_negated,
+        html_token_guard,
         null_check,
         cond_call,
         returned_idents: return_escapes.idents,
@@ -2906,6 +2957,7 @@ pub(in crate::cfg) fn push_node<'a>(
         condition_text,
         condition_vars,
         condition_negated,
+        html_token_guard,
         condition_tested_vars,
         null_check,
         ptr_equality,

@@ -188,20 +188,21 @@ pub(in crate::taint::ssa_transfer) fn clear_cap_alias_aware(
     to_clear.sort_by_key(|v| v.0);
     to_clear.dedup_by_key(|v| v.0);
     for val in to_clear {
-        if let Some(taint) = state.get(val).cloned() {
-            let new_caps = taint.caps & !cap;
-            if new_caps.is_empty() {
-                state.remove(val);
-            } else {
-                state.set(
-                    val,
-                    VarTaint {
-                        caps: new_caps,
-                        origins: taint.origins,
-                        uses_summary: taint.uses_summary,
-                    },
-                );
-            }
+        clear_value_cap(state, val, cap);
+    }
+}
+
+pub(in crate::taint::ssa_transfer) fn clear_value_cap(
+    state: &mut SsaTaintState,
+    value: SsaValue,
+    cap: Cap,
+) {
+    if let Some(mut taint) = state.get(value).cloned() {
+        taint.caps.remove(cap);
+        if taint.caps.is_empty() {
+            state.remove(value);
+        } else {
+            state.set(value, taint);
         }
     }
 }

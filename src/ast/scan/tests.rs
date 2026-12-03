@@ -3,6 +3,71 @@ use super::*;
 use crate::patterns::Severity;
 
 #[test]
+fn nextjs_production_source_maps_require_enabled_exported_config() {
+    for (file, source, expected) in [
+        (
+            "next.config.js",
+            "const options = { productionBrowserSourceMaps: true }; module.exports = options;",
+            true,
+        ),
+        (
+            "next.config.mjs",
+            "export default { 'productionBrowserSourceMaps': true };",
+            true,
+        ),
+        (
+            "next.config.ts",
+            "const options: NextConfig = { productionBrowserSourceMaps: true }; export default options;",
+            true,
+        ),
+        (
+            "next.config.js",
+            "module.exports = { productionBrowserSourceMaps: false };",
+            false,
+        ),
+        (
+            "next.config.js",
+            "const options = { productionBrowserSourceMaps: true }; module.exports = {};",
+            false,
+        ),
+        (
+            "next.config.js",
+            "module.exports = { productionBrowserSourceMaps: true, ...options };",
+            false,
+        ),
+        (
+            "next.config.js",
+            "module.exports = { productionBrowserSourceMaps: true, productionBrowserSourceMaps: false };",
+            false,
+        ),
+        (
+            "options.js",
+            "module.exports = { productionBrowserSourceMaps: true };",
+            false,
+        ),
+    ] {
+        let output = analyse_file_fused(
+            source.as_bytes(),
+            Path::new(file),
+            &Config::default(),
+            None,
+            None,
+        )
+        .expect("configuration analysis");
+        let matching: Vec<_> = output
+            .diags
+            .iter()
+            .filter(|finding| {
+                finding
+                    .id
+                    .ends_with(".config.nextjs_production_source_maps")
+            })
+            .collect();
+        assert_eq!(matching.len(), usize::from(expected), "{file}: {source}");
+    }
+}
+
+#[test]
 fn unindexed_pass1_keeps_cross_file_artifacts_without_reporting() {
     let fixture_root = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures");
     let cfg = Config::default();

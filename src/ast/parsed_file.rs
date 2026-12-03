@@ -91,12 +91,19 @@ impl<'a> ParsedFile<'a> {
         }
         let has_lang_rules = !lang_rules.extra_labels.is_empty()
             || !lang_rules.terminators.is_empty()
-            || !lang_rules.event_handlers.is_empty();
+            || !lang_rules.event_handlers.is_empty()
+            || !lang_rules.frameworks.is_empty();
         let rules_ref = if has_lang_rules {
             Some(&lang_rules)
         } else {
             None
         };
+        let decorator_metadata = matches!(source.lang_slug, "typescript" | "tsx")
+            && cfg
+                .module_graph
+                .as_ref()
+                .is_some_and(|graph| graph.emits_decorator_metadata(source.path));
+        let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
         let mut file_cfg = build_cfg(
             &source.tree,
             source.bytes,

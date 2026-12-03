@@ -23,10 +23,11 @@
 //!   field is tainted ([`emit_param_field_sinks`]).
 
 use super::object_root::object_root;
+use super::operands::operand_named;
 use super::state::{FieldCell, FieldTaintKey, SsaTaintState};
 use super::{
-    SsaTaintEvent, SsaTaintTransfer, emit_ssa_taint_events, inst_use_values,
-    pick_primary_sink_sites, push_origin_bounded, resolve_callee_hinted, ssa_value_validated_bits,
+    SsaTaintEvent, SsaTaintTransfer, emit_ssa_taint_events, pick_primary_sink_sites,
+    push_origin_bounded, resolve_callee_hinted, ssa_value_validated_bits,
 };
 use crate::cfg::{Cfg, NodeInfo};
 use crate::labels::{Cap, SourceKind};
@@ -97,16 +98,6 @@ pub(super) fn store_field(
         state.field_taint.remove(idx);
     }
     state.add_field(key, taint, validated_must, validated_may);
-}
-
-/// The operand of `inst` whose variable is `name`.
-pub(super) fn operand_named(inst: &SsaInst, ssa: &SsaBody, name: &str) -> Option<SsaValue> {
-    inst_use_values(inst).into_iter().find(|v| {
-        ssa.value_defs
-            .get(v.0 as usize)
-            .and_then(|d| d.var_name.as_deref())
-            == Some(name)
-    })
 }
 
 /// Source caps of an operand occurrence that is a PHP superglobal read

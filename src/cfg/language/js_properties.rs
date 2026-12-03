@@ -399,7 +399,7 @@ pub(in crate::cfg) fn is_koa_json_body_assignment(
     let Some(rhs) = assign.child_by_field_name("right") else {
         return false;
     };
-    if !matches!(rhs.fkind(), "object" | "array") {
+    if !is_json_container_literal(rhs) {
         return false;
     }
     // With an HTML content type set in the same function, the body is
@@ -408,6 +408,114 @@ pub(in crate::cfg) fn is_koa_json_body_assignment(
     member_expr_text(lhs, code).is_some_and(|t| {
         t.eq_ignore_ascii_case("ctx.body") || t.eq_ignore_ascii_case("ctx.response.body")
     }) && !scope_sets_html_content_type(assign, code)
+}
+
+fn is_json_container_literal(node: Node) -> bool {
+    matches!(unwrap_parens(node).fkind(), "object" | "array")
+}
+
+/// A conventional Express handler may write its HTML body directly with
+/// ServerResponse.end after setting the same response's content type.
+pub(in crate::cfg) fn express_end_sends_html(call: Node, code: &[u8]) -> bool {
+    let Some(statement) = call
+        .parent()
+        .filter(|node| matches!(node.fkind(), "expression_statement" | "return_statement"))
+    else {
+        return false;
+    };
+    let Some(body) = statement
+        .parent()
+        .filter(|node| node.fkind() == "statement_block")
+    else {
+        return false;
+    };
+    let Some(handler) = body
+        .parent()
+        .filter(|node| node.child_by_field_name("body") == Some(body))
+    else {
+        return false;
+    };
+    let Some(params) = handler.child_by_field_name("parameters") else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    let mut params = params
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra());
+    for expected in ["req", "res"] {
+        let Some(param) = params.next() else {
+            return false;
+        };
+        let binding = param
+            .child_by_field_name("pattern")
+            .or_else(|| param.child_by_field_name("name"))
+            .unwrap_or(param);
+        if binding.fkind() != "identifier" || binding.utf8_text(code).ok() != Some(expected) {
+            return false;
+        }
+    }
+    let set_type = std::iter::successors(statement.prev_named_sibling(), |node| {
+        node.prev_named_sibling()
+    })
+    .find(|node| !node.is_extra())
+    .filter(|node| node.fkind() == "expression_statement")
+    .and_then(|node| node.named_child(0))
+    .filter(|node| node.fkind() == "call_expression");
+    let Some(set_type) = set_type else {
+        return false;
+    };
+    let setter = set_type
+        .child_by_field_name("function")
+        .and_then(|node| member_expr_text(node, code));
+    let args = extract_arg_string_literals(set_type, code);
+    match (setter.as_deref(), args.as_slice()) {
+        (Some("res.set" | "res.header" | "res.setHeader"), [Some(header), Some(value)])
+            if header.eq_ignore_ascii_case("content-type") =>
+        {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        }
+        (Some("res.type"), [Some(value)]) => matches!(value.as_str(), "html" | "text/html"),
+        _ => false,
+    }
+}
+
+/// Fastify serializes literal objects and arrays as JSON by default.
+/// Retain the HTML label if the handler changes the response representation.
+pub(in crate::cfg) fn fastify_send_uses_default_json(call: Node, code: &[u8]) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let payload = args
+        .named_children(&mut cursor)
+        .find(|arg| arg.fkind() != "comment");
+    if !payload.is_some_and(is_json_container_literal) || scope_sets_html_content_type(call, code) {
+        return false;
+    }
+
+    let mut nodes = vec![helpers::js_response_scope(call)];
+    while let Some(node) = nodes.pop() {
+        if let Some(callee) = node.child_by_field_name("function")
+            && let Some(name) = call_fn_callee_text(callee, "javascript", code)
+            && matches!(
+                name.as_str(),
+                "reply.type"
+                    | "reply.header"
+                    | "reply.headers"
+                    | "reply.serializer"
+                    | "reply.raw.setHeader"
+                    | "reply.raw.writeHead"
+            )
+        {
+            return false;
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+    }
+    true
 }
 
 /// `location` properties that name the page's own origin.
@@ -470,4 +578,159 @@ pub(in crate::cfg) fn js_rebound_chain_sink_call<'a>(
     classify_all(lang, &outer_text, extra)
         .is_empty()
         .then_some(inner)
+}
+
+/// Own data fields of module-local records that cannot be reached through
+/// another binding. Each accepted access is a direct reference inside a body.
+pub(in crate::cfg) fn isolated_module_record_fields(
+    root: Node,
+    code: &[u8],
+    lang: &str,
+) -> HashMap<String, Vec<String>> {
+    if root.has_error()
+        || !root
+            .named_children(&mut root.walk())
+            .any(|node| matches!(node.fkind(), "import_statement" | "export_statement"))
+    {
+        return HashMap::new();
+    }
+    let mut candidates = HashMap::new();
+    for declaration in root.named_children(&mut root.walk()) {
+        if declaration.fkind() != "lexical_declaration"
+            || declaration
+                .child_by_field_name("kind")
+                .map(|kind| kind.fkind())
+                != Some("const")
+        {
+            continue;
+        }
+        for declarator in declaration.named_children(&mut declaration.walk()) {
+            let Some(binding) = declarator
+                .child_by_field_name("name")
+                .filter(|name| name.fkind() == "identifier")
+            else {
+                continue;
+            };
+            let Some(record) = declarator
+                .child_by_field_name("value")
+                .filter(|value| value.fkind() == "object")
+            else {
+                continue;
+            };
+            let Some(name) = text_of(binding, code) else {
+                continue;
+            };
+            let fields: Option<HashSet<&str>> = record
+                .named_children(&mut record.walk())
+                .filter(|child| !child.is_extra())
+                .map(|pair| {
+                    let key = pair.child_by_field_name("key")?;
+                    let value = pair.child_by_field_name("value")?;
+                    let name = key.utf8_text(code).ok()?;
+                    (pair.fkind() == "pair"
+                        && key.fkind() == "property_identifier"
+                        && !pp_is_dangerous_proto_key(name)
+                        && matches!(
+                            value.fkind(),
+                            "string" | "number" | "true" | "false" | "null"
+                        ))
+                    .then_some(name)
+                })
+                .collect();
+            if let Some(fields) = fields.filter(|fields| !fields.is_empty()) {
+                candidates.insert(name, (binding.id(), fields));
+            }
+        }
+    }
+    // Escaped identifiers can refer to the candidates under different spellings.
+    if candidates.is_empty() || code.windows(2).any(|pair| pair == b"\\u") {
+        return HashMap::new();
+    }
+    let mut pending = vec![(root, false)];
+    while let Some((node, in_body)) = pending.pop() {
+        if node.fkind() == "with_statement" {
+            return HashMap::new();
+        }
+        if matches!(
+            node.fkind(),
+            "identifier"
+                | "type_identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ) && let Ok(name) = node.utf8_text(code)
+        {
+            if name == "eval" {
+                return HashMap::new();
+            }
+            if let Some((decl, fields)) = candidates.get(name)
+                && *decl != node.id()
+            {
+                let direct_field = in_body
+                    && node.parent().is_some_and(|member| {
+                        member.fkind() == "member_expression"
+                            && member.child_by_field_name("object") == Some(node)
+                            && member.child_by_field_name("optional_chain").is_none()
+                            && member
+                                .child_by_field_name("property")
+                                .and_then(|key| key.utf8_text(code).ok())
+                                .is_some_and(|field| fields.contains(field))
+                            && supported_record_field_use(member)
+                    });
+                if !direct_field {
+                    candidates.remove(name);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let in_body = in_body || lookup_node(lang, node) == Kind::Function;
+        pending.extend(
+            node.named_children(&mut node.walk())
+                .map(|child| (child, in_body)),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .map(|(name, (_, fields))| {
+            let mut paths: Vec<_> = fields
+                .iter()
+                .map(|field| format!("{name}.{field}"))
+                .collect();
+            paths.sort_unstable();
+            (name, paths)
+        })
+        .collect()
+}
+
+/// Only consume fields as strings or assign to them directly. Passing a field
+/// value to another binding or unknown operation can expose mutable objects.
+fn supported_record_field_use(mut expression: Node) -> bool {
+    while let Some(parent) = expression.parent() {
+        match parent.fkind() {
+            "parenthesized_expression" => expression = parent,
+            "assignment_expression" => {
+                return parent.child_by_field_name("left") == Some(expression)
+                    && parent
+                        .parent()
+                        .is_some_and(|stmt| stmt.fkind() == "expression_statement");
+            }
+            "binary_expression" => {
+                return parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.fkind() == "+");
+            }
+            "template_substitution" => {
+                return parent
+                    .parent()
+                    .and_then(|template| template.parent())
+                    .is_some_and(|owner| {
+                        !matches!(owner.fkind(), "call_expression" | "tagged_template")
+                    });
+            }
+            _ => return false,
+        }
+    }
+    false
 }
