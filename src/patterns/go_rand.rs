@@ -24,8 +24,8 @@
 //! * the value of a `Set-Cookie`, CSP or secret-named header, gin's
 //!   `SetCookie(name, value, ..)` or a `SetToken(v)` style setter,
 //! * a SQL bind value whose column names a secret,
-//! * an argument of a `crypto/...` (other than `crypto/rand`) or
-//!   `golang.org/x/crypto/...` function, a JWT `SignedString` key or an
+//! * a key, nonce, salt or entropy argument of a supported cryptographic API,
+//!   a JWT `SignedString` key or an
 //!   AEAD nonce.
 //!
 //! Comparisons, delays, lengths, elements picked from a list of values and
@@ -107,7 +107,8 @@ impl GoRandIndex {
                 facts: &facts,
                 work: Vec::new(),
                 seen: HashSet::new(),
-                entered: HashSet::new(),
+                entered: HashMap::new(),
+                shuffle: matches!(start, Start::Shuffle(_)),
                 budget: BUDGET,
                 found: false,
             };
@@ -480,12 +481,80 @@ impl<'t, 'c> Facts<'t, 'c> {
 
     /// The import path the identifier `ident` names as a package qualifier.
     fn import_path(&self, ident: Node<'t>) -> Option<&str> {
-        if ident.kind() != "identifier" {
+        if !matches!(ident.kind(), "identifier" | "package_identifier") {
             return None;
         }
         let name = self.text(ident)?;
         let (_, path) = self.imports.iter().find(|(n, _)| n == name)?;
         self.binding(ident).is_none().then_some(path.as_str())
+    }
+
+    /// Type of a local receiver whose declaration or construction is visible.
+    fn local_receiver_type(&self, receiver: Node<'t>) -> Option<&'c str> {
+        let mut ty = receiver;
+        for _ in 0..8 {
+            ty = match ty.kind() {
+                "type_identifier" => return self.text(ty),
+                "identifier" => {
+                    let Some(binding) = self.binding(ty) else {
+                        ty = *self.package_values.get(self.text(ty)?)?;
+                        continue;
+                    };
+                    if binding.kind() == "parameter_list" {
+                        let param = parameter_names(binding)
+                            .into_iter()
+                            .find(|n| self.text(*n) == self.text(ty))?;
+                        param.parent()?.child_by_field_name("type")?
+                    } else if let Some(explicit) = binding.child_by_field_name("type") {
+                        explicit
+                    } else {
+                        self.bound_value(ty)?
+                    }
+                }
+                "call_expression" => {
+                    let callee = ty.child_by_field_name("function")?;
+                    if callee.kind() != "identifier" || self.binding(callee).is_some() {
+                        return None;
+                    }
+                    let name = self.text(callee)?;
+                    if name == "new" && !self.functions.contains_key(name) {
+                        let arg = ty.child_by_field_name("arguments")?.named_child(0)?;
+                        return matches!(arg.kind(), "identifier" | "type_identifier")
+                            .then(|| self.text(arg))
+                            .flatten();
+                    }
+                    let [declaration] = self.functions.get(name)?.as_slice() else {
+                        return None;
+                    };
+                    declaration.child_by_field_name("result")?
+                }
+                "composite_literal" => ty.child_by_field_name("type")?,
+                "pointer_type" | "parenthesized_expression" => ty.named_child(0)?,
+                "unary_expression" => ty.child_by_field_name("operand")?,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    fn can_call_method(&self, method: Node<'t>, call: Node<'t>) -> bool {
+        let Some(formals) = method.child_by_field_name("receiver") else {
+            return true;
+        };
+        let Some(receiver) = call
+            .child_by_field_name("function")
+            .and_then(|f| f.child_by_field_name("operand"))
+        else {
+            return false;
+        };
+        let Some(actual) = self.local_receiver_type(receiver) else {
+            return false;
+        };
+        let expected = formals
+            .named_child(0)
+            .and_then(|p| p.child_by_field_name("type"))
+            .and_then(|t| self.local_receiver_type(t));
+        expected == Some(actual)
     }
 
     /// Whether `expr` is a constant alphabet: a string literal, or a
@@ -585,9 +654,11 @@ struct Walk<'f, 't, 'c> {
     /// an in-file function, the result index that holds it.
     work: Vec<(Node<'t>, u8, Option<usize>)>,
     /// Bindings, functions and channels already followed.
-    seen: HashSet<(usize, String)>,
-    /// Functions entered through a parameter.
-    entered: HashSet<usize>,
+    seen: HashSet<(usize, String, usize)>,
+    /// Return only to call sites whose actual argument carried the value.
+    entered: HashMap<usize, Vec<Node<'t>>>,
+    /// Reordering a collection changes its order, not each element's bytes.
+    shuffle: bool,
     budget: u32,
     found: bool,
 }
@@ -692,7 +763,7 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
         let binding = self.facts.binding(ident);
         if !self
             .seen
-            .insert((binding.map_or(0, |b| b.id()), name.clone()))
+            .insert((binding.map_or(0, |b| b.id()), name.clone(), after))
         {
             return;
         }
@@ -711,6 +782,8 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             None => (0, usize::MAX),
         };
         let first = occurrences.partition_point(|o| o.start_byte() < from);
+        let block = std::iter::successors(Some(ident), |n| n.parent())
+            .find(|n| n.kind() == "statement_list");
         for &occ in &occurrences[first..] {
             if occ.start_byte() >= to {
                 break;
@@ -723,9 +796,112 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             }
             let same = self.facts.binding(occ).map(|b| b.id()) == binding.map(|b| b.id());
             if same {
+                if block.is_some_and(|block| self.overwritten_in_block(occ, block)) {
+                    break;
+                }
                 self.work.push((occ, hop, None));
             }
         }
+    }
+
+    /// The order of iteration can feed a new value through an accumulator
+    /// or a positional store. Sending each element separately consumes only
+    /// the pre-existing value.
+    fn follow_ordered_writes(&mut self, element: Node<'t>, clause: Node<'t>, hop: u8) {
+        let Some(body) = clause.parent().and_then(|n| n.child_by_field_name("body")) else {
+            return;
+        };
+        let Some(uses) = self.facts.idents.get(self.text(element)) else {
+            return;
+        };
+        let first = uses.partition_point(|n| n.start_byte() < body.start_byte());
+        for &usage in &uses[first..] {
+            if usage.start_byte() >= body.end_byte() || !self.charge(2) {
+                break;
+            }
+            if self.facts.binding(usage) != self.facts.binding(element) {
+                continue;
+            }
+            for parent in std::iter::successors(usage.parent(), |n| n.parent()).take(MAX_CLIMB) {
+                if !self.charge(1) {
+                    return;
+                }
+                match parent.kind() {
+                    "call_expression" => {
+                        if parent.child_by_field_name("function").is_some_and(|f| {
+                            matches!(self.text(f), "append" | "copy")
+                                || f.child_by_field_name("field").is_some_and(|n| {
+                                    matches!(
+                                        self.text(n),
+                                        "Write" | "WriteByte" | "WriteRune" | "WriteString"
+                                    )
+                                })
+                        }) {
+                            self.work.push((usage, hop + 1, None));
+                            break;
+                        }
+                    }
+                    "assignment_statement" => {
+                        if parent.child_by_field_name("left").is_some_and(|left| {
+                            list_items(left)
+                                .into_iter()
+                                .any(|n| n.kind() == "index_expression")
+                        }) || parent
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "+=")
+                        {
+                            self.work.push((usage, hop + 1, None));
+                        }
+                        break;
+                    }
+                    "statement_list" | "short_var_declaration" | "return_statement" => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// An unconditional replacement by a distinct variable or a literal
+    /// stops this definition. A branch, compound update or self-read may
+    /// preserve it. A tainted replacement reaches the target independently.
+    fn overwritten_in_block(&self, ident: Node<'t>, block: Node<'t>) -> bool {
+        let Some(left) = ident.parent() else {
+            return false;
+        };
+        let Some(stmt) = left.parent() else {
+            return false;
+        };
+        if stmt.kind() != "assignment_statement"
+            || stmt.parent() != Some(block)
+            || stmt.child_by_field_name("left") != Some(left)
+            || stmt
+                .child_by_field_name("operator")
+                .is_none_or(|op| op.kind() != "=")
+        {
+            return false;
+        }
+        let targets = list_items(left);
+        let Some(rhs) = stmt.child_by_field_name("right") else {
+            return false;
+        };
+        let values = list_items(rhs);
+        if values.len() != targets.len() {
+            return false;
+        }
+        targets.iter().position(|&t| t == ident).is_some_and(|i| {
+            let value = values[i];
+            (value.kind() == "identifier" && self.text(value) != self.text(ident))
+                || matches!(
+                    value.kind(),
+                    "int_literal"
+                        | "float_literal"
+                        | "interpreted_string_literal"
+                        | "raw_string_literal"
+                        | "true"
+                        | "false"
+                        | "nil"
+                )
+        })
     }
 
     /// Walk up from `start`, which holds the value, until a use ends the
@@ -842,7 +1018,11 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
                         // the index of a slice is not random.
                         let vars = list_items(left);
                         if let [_, element] = vars.as_slice() {
-                            self.follow_var(*element, element.end_byte(), hop + 1);
+                            if self.shuffle {
+                                self.follow_ordered_writes(*element, parent, hop);
+                            } else {
+                                self.follow_var(*element, element.end_byte(), hop + 1);
+                            }
                         }
                     }
                     return;
@@ -996,6 +1176,36 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
                 let text = self.text(t);
                 text.rsplit('.').next().unwrap_or(text).to_owned()
             });
+        if type_name.as_deref() == Some("Cookie") && key_text == "Value" {
+            // An ordinary preference cookie needs no unpredictability. A
+            // literal name can establish a session, CSRF or signing purpose.
+            let Some(body) = entry.parent() else { return };
+            let standard_cookie = body
+                .parent()
+                .and_then(|lit| lit.child_by_field_name("type"))
+                .and_then(|ty| ty.child_by_field_name("package"))
+                .is_some_and(|pkg| self.facts.import_path(pkg) == Some("net/http"));
+            if !standard_cookie {
+                return;
+            }
+            let mut cursor = body.walk();
+            let sensitive_cookie = body.named_children(&mut cursor).take(32).any(|field| {
+                let name = field
+                    .child_by_field_name("key")
+                    .and_then(|k| k.named_child(0));
+                let value = field
+                    .child_by_field_name("value")
+                    .and_then(|v| v.named_child(0));
+                name.is_some_and(|n| self.text(n) == "Name")
+                    && value
+                        .and_then(|v| string_content(v, code))
+                        .is_some_and(|n| names_secret(n) || super::go_cookie::is_session_name(n))
+            });
+            if sensitive_cookie {
+                self.evidence();
+            }
+            return;
+        }
         if let Some(ty) = type_name
             && matches!(key.kind(), "identifier" | "field_identifier")
             && names_secret(&format!("{ty}_{key_text}"))
@@ -1033,9 +1243,13 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             self.evidence();
             return;
         }
-        // Entered through a parameter: the call it was entered from
-        // already carries the result.
-        if self.entered.contains(&func.id()) || !self.seen.insert((func.id(), String::new())) {
+        if let Some(entries) = self.entered.get(&func.id()) {
+            for &call in entries {
+                self.work.push((call, hop + 1, Some(index)));
+            }
+            return;
+        }
+        if !self.seen.insert((func.id(), String::new(), index)) {
             return;
         }
         let calls = if func.kind() == "method_declaration" {
@@ -1056,7 +1270,7 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
                 .child_by_field_name("function")
                 .and_then(|f| f.child_by_field_name("operand"))
                 .is_some_and(|o| o.kind() == "identifier" && self.facts.import_path(o).is_some());
-            if !on_package {
+            if !on_package && self.facts.can_call_method(func, call) {
                 self.work.push((call, hop + 1, Some(index)));
             }
         }
@@ -1092,9 +1306,36 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
                     return Next::End;
                 }
                 if self.facts.binding(function).is_none() {
-                    self.enter_functions(self.facts.functions.get(name.as_str()), pos, hop);
+                    if matches!(
+                        name.as_str(),
+                        "string"
+                            | "byte"
+                            | "rune"
+                            | "int"
+                            | "uint"
+                            | "uintptr"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "uint8"
+                            | "uint16"
+                            | "uint32"
+                            | "uint64"
+                            | "float32"
+                            | "float64"
+                            | "complex64"
+                            | "complex128"
+                            | "append"
+                            | "complex"
+                            | "real"
+                            | "imag"
+                    ) {
+                        return Next::Result;
+                    }
+                    self.enter_functions(self.facts.functions.get(name.as_str()), call, pos, hop);
                 }
-                Next::Result
+                Next::End
             }
             "selector_expression" => {
                 let operand = function.child_by_field_name("operand");
@@ -1106,8 +1347,21 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
                     && o.kind() == "identifier"
                     && let Some(path) = self.facts.import_path(o)
                 {
-                    if is_crypto_package(path) {
+                    if crypto_material_argument(path, &method, pos) {
                         self.evidence();
+                        return Next::End;
+                    }
+                    // The return is a lookup result, error, or external object.
+                    // The spelling of its argument does not supply its bytes.
+                    if matches!(
+                        (path, method.as_str()),
+                        ("os", "Getenv" | "LookupEnv")
+                            | ("fmt", "Errorf")
+                            | (
+                                "crypto/tls",
+                                "Listen" | "Dial" | "DialWithDialer" | "LoadX509KeyPair"
+                            )
+                    ) {
                         return Next::End;
                     }
                     return Next::Result;
@@ -1172,8 +1426,8 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             return Next::End;
         }
         if let Some(decls) = self.facts.methods.get(method) {
-            self.enter_functions(Some(decls), pos, hop);
-            return Next::Result;
+            self.enter_functions(Some(decls), call, pos, hop);
+            return Next::End;
         }
         // An encoder reached through a package (`base64.StdEncoding`), or a
         // method named for encoding or formatting, returns the value
@@ -1200,7 +1454,13 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
 
     /// The value is argument `pos` of a call that may reach one of the
     /// file's functions `decls`: follow the parameter in each.
-    fn enter_functions(&mut self, decls: Option<&Vec<Node<'t>>>, pos: usize, hop: u8) {
+    fn enter_functions(
+        &mut self,
+        decls: Option<&Vec<Node<'t>>>,
+        call: Node<'t>,
+        pos: usize,
+        hop: u8,
+    ) {
         let Some(decls) = decls else {
             return;
         };
@@ -1208,7 +1468,12 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             return;
         }
         for &func in decls {
-            self.entered.insert(func.id());
+            if !self.charge(1) {
+                return;
+            }
+            if !self.facts.can_call_method(func, call) {
+                continue;
+            }
             let Some(params) = func.child_by_field_name("parameters") else {
                 continue;
             };
@@ -1219,6 +1484,10 @@ impl<'t, 'c> Walk<'_, 't, 'c> {
             else {
                 continue;
             };
+            let entries = self.entered.entry(func.id()).or_default();
+            if !entries.contains(&call) {
+                entries.push(call);
+            }
             self.follow_var(param, param.end_byte(), hop + 1);
             if self.found {
                 return;
@@ -1295,26 +1564,42 @@ fn declared_value<'t>(decl: Node<'t>, ident: Node<'_>, code: &[u8]) -> Option<No
     }
 }
 
-/// Packages whose functions take keys, nonces, IVs, salts or passwords, or
-/// compare secrets.  `crypto/rand` and the digest packages take neither: a
-/// hash of a random value is followed no further.
-fn is_crypto_package(path: &str) -> bool {
-    let digest = matches!(
-        path,
-        "crypto/md5"
-            | "crypto/sha1"
-            | "crypto/sha256"
-            | "crypto/sha512"
-            | "crypto/sha3"
-            | "golang.org/x/crypto/sha3"
-            | "golang.org/x/crypto/blake2b"
-            | "golang.org/x/crypto/blake2s"
-            | "golang.org/x/crypto/md4"
-            | "golang.org/x/crypto/ripemd160"
-    );
-    !digest
-        && path != "crypto/rand"
-        && (path.starts_with("crypto/") || path.starts_with("golang.org/x/crypto/"))
+/// Only arguments supplying the key, nonce, salt, or random reader establish
+/// a security use. Other arguments can be addresses, lengths, or public data.
+fn crypto_material_argument(path: &str, method: &str, position: usize) -> bool {
+    matches!(
+        (path, method, position),
+        ("crypto/aes" | "crypto/des" | "crypto/rc4", "NewCipher", 0)
+            | ("crypto/des", "NewTripleDESCipher", 0)
+            | ("crypto/ed25519", "NewKeyFromSeed", 0)
+            | ("crypto/hmac", "New", 1)
+            | (
+                "crypto/cipher",
+                "NewCTR"
+                    | "NewOFB"
+                    | "NewCBCEncrypter"
+                    | "NewCBCDecrypter"
+                    | "NewCFBEncrypter"
+                    | "NewCFBDecrypter",
+                1
+            )
+            | ("crypto/ecdsa" | "crypto/dsa", "GenerateKey", 1)
+            | ("crypto/ed25519" | "crypto/rsa", "GenerateKey", 0)
+            | ("golang.org/x/crypto/chacha20poly1305", "New" | "NewX", 0)
+            | (
+                "golang.org/x/crypto/chacha20",
+                "NewUnauthenticatedCipher",
+                0 | 1
+            )
+            | (
+                "golang.org/x/crypto/scrypt"
+                    | "golang.org/x/crypto/argon2"
+                    | "golang.org/x/crypto/pbkdf2",
+                "Key" | "IDKey",
+                0 | 1
+            )
+            | ("golang.org/x/crypto/bcrypt", "GenerateFromPassword", 0)
+    )
 }
 
 fn is_sql_method(name: &str) -> bool {
@@ -1659,6 +1944,129 @@ mod tests {
     fn range_over_a_permutation_carries_its_elements() {
         let src = "package p\n\nimport (\n\t\"fmt\"\n\t\"math/rand\"\n\t\"strings\"\n)\n\nfunc f() string {\n\tperm := rand.Perm(10)\n\tparts := make([]string, len(perm))\n\tfor i, v := range perm {\n\t\tparts[i] = fmt.Sprintf(\"%d\", v)\n\t}\n\ttoken := strings.Join(parts, \"\")\n\treturn token\n}\n";
         assert_eq!(reported_lines(src), vec![10]);
+    }
+
+    // A marker belongs to the random source whose output becomes a secret.
+    fn assert_marked_sources(src: &str) {
+        let expected: Vec<usize> = src
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.ends_with("// report").then_some(i + 1))
+            .collect();
+        assert_eq!(reported_lines(src), expected);
+    }
+
+    #[test]
+    fn api_positions_and_cookie_names_identify_secret_material() {
+        assert_marked_sources(
+            r#"package sample
+import ("crypto/aes"; "crypto/tls"; "fmt"; "math/rand"; "net/http"; "os"; "strconv")
+func notify(w http.ResponseWriter, cfg *tls.Config) {
+    http.SetCookie(w, &http.Cookie{Name:"display_mode", Value:strconv.Itoa(rand.Intn(3))})
+    http.SetCookie(w, &http.Cookie{Name:"session_id", Value:strconv.Itoa(rand.Intn(99))}) // report
+    tls.Listen("tcp",fmt.Sprintf(":%d",rand.Intn(20)+6000),cfg)
+    token := os.Getenv("KEY_SLOT_"+strconv.Itoa(rand.Intn(4)))
+    _ = token
+    keyBytes := make([]byte,16)
+    rand.Read(keyBytes) // report
+    aes.NewCipher(keyBytes)
+}
+func newAPIToken() (string,error) {
+    return "", fmt.Errorf("request number %d",rand.Intn(20))
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn ordinary_replacement_and_conditional_replacement_have_distinct_flows() {
+        assert_marked_sources(
+            r#"package sample
+import ("math/rand"; "strconv")
+func value(i int) string {return strconv.Itoa(i)}
+func code(flag bool, fixed int) {
+    a := rand.Intn(30)
+    _ = value(a)
+    a = fixed
+    resetToken := value(a)
+    _ = resetToken
+    b := rand.Intn(40) // report
+    if flag { b = fixed }
+    csrfToken := value(b)
+    _ = csrfToken
+    authToken := value(rand.Intn(50)) // report
+    _ = authToken
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn shuffled_order_only_taints_values_assembled_from_it() {
+        assert_marked_sources(
+            r#"package sample
+import ("math/rand"; "strings")
+func sendEach(keys []string) {
+    rand.Shuffle(len(keys), func(i,j int){keys[i],keys[j] = keys[j],keys[i]})
+    for _, token := range keys { _ = token }
+}
+func encode(buf []byte) string {
+    rand.Shuffle(len(buf), func(i,j int){buf[i],buf[j] = buf[j],buf[i]}) // report
+    var b strings.Builder
+    for _, item := range buf { b.WriteByte(item) }
+    sessionToken := b.String()
+    return sessionToken
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn method_results_flow_through_their_own_receiver() {
+        assert_marked_sources(
+            r#"package sample
+import ("math/rand"; "strconv")
+type schedule struct{}
+type vault struct{}
+func (*schedule) Next() int { return rand.Intn(20) }
+func (*vault) Next() int { return 7 }
+func label(v *vault, s *schedule) {
+    _ = s.Next()
+    token := strconv.Itoa(v.Next())
+    _ = token
+}
+type wheel struct{}
+func (*wheel) Turn() int { return rand.Intn(26) } // report
+func makeWheel() *wheel {return new(wheel)}
+func issue() string {
+    w := makeWheel()
+    alias := w
+    apiToken := strconv.Itoa(alias.Turn())
+    return apiToken
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn package_initialized_receivers_keep_their_concrete_methods() {
+        assert_marked_sources(
+            r#"package sample
+import ("math/rand"; "strconv")
+type supply interface { Pick() int }
+type weak struct{}
+func (weak) Pick() int { return rand.Intn(70) } // report
+type fixed struct{}
+func (fixed) Pick() int { return 9 }
+var global supply = weak{}
+var stable = fixed{}
+func issue() string {
+    apiToken := strconv.Itoa(global.Pick())
+    return apiToken
+}
+func display() int { return stable.Pick() }
+"#,
+        );
     }
 
     #[test]
