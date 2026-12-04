@@ -373,6 +373,19 @@ pub(super) fn build_taint_diag(
         finding.effective_sink_caps
     };
 
+    // An unclassified library return does not establish outside control of a
+    // log record. A union summary also carries no separate location for its
+    // incidental logger; preserve the diagnostics for the primary operation.
+    if effective_caps.contains(crate::labels::Cap::LOG_INJECTION)
+        && (finding.source_kind == crate::labels::SourceKind::Unknown
+            || effective_caps != crate::labels::Cap::LOG_INJECTION)
+    {
+        effective_caps.remove(crate::labels::Cap::LOG_INJECTION);
+        if effective_caps.is_empty() {
+            return None;
+        }
+    }
+
     // Source-sensitivity gate for `DATA_EXFIL`.  Plain attacker input echoed
     // back into an outbound request body / headers / json is not data
     // exfiltration, the user already controls the value, surfacing it as a

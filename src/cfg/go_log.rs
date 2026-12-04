@@ -238,6 +238,39 @@ fn plain_string(mut value: Node<'_>, code: &[u8]) -> bool {
     name == "Getenv" && imported(recv, code, "os")
 }
 
+// strconv's parse functions return a builtin scalar and an error. Only the
+// first result has a numeric representation. Its type survives reassignment.
+fn parsed_integer(value: Node<'_>, code: &[u8]) -> bool {
+    if value.kind() != "identifier" {
+        return false;
+    }
+    let Some(binding) =
+        node_str(value, code).and_then(|s| crate::labels::go_local_binding(value, s, code))
+    else {
+        return false;
+    };
+    let Some(left) = binding
+        .parent()
+        .filter(|lhs| lhs.kind() == "expression_list" && lhs.named_child(0) == Some(binding))
+    else {
+        return false;
+    };
+    let Some(call) = left
+        .parent()
+        .filter(|decl| decl.kind() == "short_var_declaration")
+        .and_then(single_rhs)
+    else {
+        return false;
+    };
+    let Some((pkg, name)) = call
+        .child_by_field_name("function")
+        .and_then(|fun| member(fun, code))
+    else {
+        return false;
+    };
+    matches!(name, "Atoi" | "ParseInt" | "ParseUint") && imported(pkg, code, "strconv")
+}
+
 fn digest_array(value: Node<'_>, code: &[u8]) -> bool {
     let call = inferred_initializer(value, code).unwrap_or(value);
     let Some((recv, name)) = call
@@ -320,7 +353,11 @@ fn quoted_positions(format: Node<'_>, code: &[u8], values: &[Node<'_>]) -> Vec<b
             && values
                 .get(quoted.len())
                 .is_some_and(|v| plain_string(*v, code));
-        quoted.push(safe_quote || safe_hex);
+        let numeric = matches!(verb, 'd' | 'b' | 'o' | 'O' | 'x' | 'X' | 'v' | 'q' | 'U')
+            && values
+                .get(quoted.len())
+                .is_some_and(|v| parsed_integer(*v, code));
+        quoted.push(safe_quote || safe_hex || numeric);
     }
     if quoted.len() != argument_count {
         return unproven();
@@ -618,7 +655,7 @@ pub(in crate::cfg) fn payload(call: Node<'_>, code: &[u8]) -> Option<Vec<usize>>
             args.iter()
                 .enumerate()
                 .skip(first)
-                .filter(|(_, arg)| !line_safe(**arg, code))
+                .filter(|(_, arg)| !line_safe(**arg, code) && !parsed_integer(**arg, code))
                 .map(|(pos, _)| pos),
         );
     }

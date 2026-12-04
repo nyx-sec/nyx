@@ -31,7 +31,7 @@ fn go_log_reports_only_unescaped_record_values() {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned(),
-                d.line as usize,
+                d.line,
             )
         })
         .collect();
