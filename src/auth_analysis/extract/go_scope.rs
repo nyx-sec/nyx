@@ -7,7 +7,7 @@
 //! never a per-request value.
 
 use super::common::{named_children, text};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Request roots a function-like node declares: its receiver and parameters
@@ -394,6 +394,46 @@ fn collect_consts(decl: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
             }
         }
     }
+}
+
+/// Parameter names of the file's top-level functions, one entry per
+/// position (an unnamed parameter is `""`).  Unlike the unit's own `params`,
+/// nothing is filtered out, so a call argument's index finds its parameter.
+pub(super) fn top_level_function_params(
+    root: Node<'_>,
+    bytes: &[u8],
+) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    for decl in named_children(root) {
+        if decl.kind() != "function_declaration" {
+            continue;
+        }
+        let (Some(name), Some(list)) = (
+            decl.child_by_field_name("name"),
+            decl.child_by_field_name("parameters"),
+        ) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for param in named_children(list) {
+            if !matches!(
+                param.kind(),
+                "parameter_declaration" | "variadic_parameter_declaration"
+            ) {
+                continue;
+            }
+            let mut cursor = param.walk();
+            let before = names.len();
+            for ident in param.children_by_field_name("name", &mut cursor) {
+                names.push(text(ident, bytes));
+            }
+            if names.len() == before {
+                names.push(String::new());
+            }
+        }
+        out.insert(text(name, bytes), names);
+    }
+    out
 }
 
 /// Every name a function declares for itself: parameters, results, receiver,

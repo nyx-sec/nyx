@@ -87,7 +87,7 @@ fn check_ownership_gaps(
             continue;
         }
         for op in &unit.operations {
-            if op.kind == OperationKind::TokenLookup {
+            if op.kind == OperationKind::TokenLookup || op_is_admin_gated(unit, op) {
                 continue;
             }
             // `InMemoryLocal` sinks (HashMap/HashSet/Vec/… local
@@ -178,14 +178,16 @@ fn check_ownership_gaps(
                 // `req.user.createMembership(..)` start at the caller, but
                 // whether that scopes the call is for `is_owner_scoped_callee`
                 // to say, by what the method does.
-                let has_actor_co_subject = op.subjects.iter().enumerate().any(|(i, s)| {
-                    !is_callee_receiver(s, &op.callee)
-                        && op.payload_subjects_start.is_none_or(|start| i < start)
-                        && ((is_actor_context_subject(s, unit)
-                            && (lookup
-                                || (receiver_lookup && i < op.receiver_subjects)
-                                || !is_whole_actor_object(s)))
-                            || is_viewer_argument_of_view_read(op, s, unit, lang))
+                let has_actor_co_subject = sql_actor_pin(op, unit).unwrap_or_else(|| {
+                    op.subjects.iter().enumerate().any(|(i, s)| {
+                        !is_callee_receiver(s, &op.callee)
+                            && op.payload_subjects_start.is_none_or(|start| i < start)
+                            && ((is_actor_context_subject(s, unit)
+                                && (lookup
+                                    || (receiver_lookup && i < op.receiver_subjects)
+                                    || !is_whole_actor_object(s)))
+                                || is_viewer_argument_of_view_read(op, s, unit, lang))
+                    })
                 });
                 if has_actor_co_subject {
                     continue;
@@ -252,7 +254,7 @@ fn check_partial_batch_authorization(
         }
         for op in &unit.operations {
             // In-memory bookkeeping is never a batch sink.
-            if op.sink_class.is_some_and(|c| !c.is_auth_relevant()) {
+            if op.sink_class.is_some_and(|c| !c.is_auth_relevant()) || op_is_admin_gated(unit, op) {
                 continue;
             }
             let batch_subjects: Vec<&ValueRef> = op
@@ -309,6 +311,7 @@ fn check_stale_authorization(
         for op in unit.operations.iter().filter(|operation| {
             operation.kind == OperationKind::Mutation
                 && operation.sink_class.is_none_or(|c| c.is_auth_relevant())
+                && !op_is_admin_gated(unit, operation)
         }) {
             let session_subject = op.subjects.iter().any(is_stale_session_subject);
             if !session_subject {
@@ -364,11 +367,14 @@ fn check_token_override_without_validation(
         if !unit_has_user_input_evidence(unit, web_signal, lang) {
             continue;
         }
-        let Some(token_lookup) = unit
-            .operations
-            .iter()
-            .find(|operation| operation.kind == OperationKind::TokenLookup)
-        else {
+        // A session lookup authenticates the caller; it accepts no token.
+        let Some(token_lookup) = unit.operations.iter().find(|operation| {
+            operation.kind == OperationKind::TokenLookup
+                && !operation
+                    .sql
+                    .as_ref()
+                    .is_some_and(|sql| sql.statement.is_session_lookup())
+        }) else {
             continue;
         };
         let Some(final_write) = unit.operations.iter().rev().find(|operation| {
@@ -401,6 +407,9 @@ fn check_token_override_without_validation(
                 .subjects
                 .iter()
                 .any(|subject| subject.source_kind != ValueSourceKind::TokenField);
+        let lookup_sql = token_lookup.sql.as_ref().map(|sql| &sql.statement);
+        // `SELECT .. FROM reset_tokens WHERE token = ? AND expires_at > NOW()`
+        // only finds a token that has not expired.
         let has_expiry_check = unit
             .auth_checks
             .iter()
@@ -408,7 +417,11 @@ fn check_token_override_without_validation(
             || unit
                 .condition_texts
                 .iter()
-                .any(|condition| rules.has_expiry_field(condition));
+                .any(|condition| rules.has_expiry_field(condition))
+            || lookup_sql.is_some_and(|sql| rules.has_expiry_field(&sql.where_clause));
+        // Only an invitation is addressed to someone other than whoever holds
+        // it.  A reset, refresh or verification token found by SQL text is
+        // itself the proof of identity, so there is no recipient to compare.
         let has_recipient_check = unit
             .auth_checks
             .iter()
@@ -416,7 +429,8 @@ fn check_token_override_without_validation(
             || unit
                 .condition_texts
                 .iter()
-                .any(|condition| rules.has_recipient_field(condition));
+                .any(|condition| rules.has_recipient_field(condition))
+            || lookup_sql.is_some_and(|sql| !sql.touches_table(is_invitation_table_name));
 
         if override_pattern || !has_expiry_check || !has_recipient_check {
             let mut missing = Vec::new();
@@ -443,6 +457,35 @@ fn check_token_override_without_validation(
     }
 
     findings
+}
+
+/// A table of invitations: `invitations`, `team_invites`.
+fn is_invitation_table_name(name: &str) -> bool {
+    name.contains("invit")
+}
+
+/// The operation sits in a part of the unit that only runs for an admin.
+fn op_is_admin_gated(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool {
+    unit.admin_gated_spans
+        .iter()
+        .any(|&(start, end)| op.span.0 >= start && op.span.1 <= end)
+}
+
+/// For a call that runs a literal SQL statement with known binds, whether
+/// the caller's own id selects the rows: it fills a placeholder of the
+/// `WHERE`, `ON` or `FROM` part (`DELETE FROM items WHERE id = ? AND
+/// owner_id = ?`).  A value written by `UPDATE .. SET owner_id = ?` selects
+/// nothing.  `None` when the statement or its binds are unknown.
+fn sql_actor_pin(op: &SensitiveOperation, unit: &AnalysisUnit) -> Option<bool> {
+    let sql = op.sql.as_ref()?;
+    let binds = sql.binds.as_ref()?;
+    let is_actor = |ordinal: usize| {
+        binds.get(ordinal).is_some_and(|refs| {
+            refs.iter()
+                .any(|s| is_actor_context_subject(s, unit) && !is_whole_actor_object(s))
+        })
+    };
+    Some(sql.statement.filter_ordinals().any(is_actor))
 }
 
 fn route_is_admin_sensitive(unit: &AnalysisUnit) -> bool {
@@ -934,6 +977,15 @@ fn var_is_held_row(unit: &AnalysisUnit, var: &str, op: &SensitiveOperation, dept
 fn fetch_site_is_authorised_elsewhere(unit: &AnalysisUnit, line: usize, args: &[ValueRef]) -> bool {
     let callees = unit.row_fetch_callees.get(&line);
     if callees.is_some_and(|callees| callees.iter().any(|c| is_minting_callee(c))) {
+        return true;
+    }
+    // A SQL lookup by a secret token (`SELECT user_id FROM reset_tokens WHERE
+    // token = ?`): holding the token is the grant to that row.
+    if unit
+        .operations
+        .iter()
+        .any(|o| o.line == line && o.kind == OperationKind::TokenLookup && o.sql.is_some())
+    {
         return true;
     }
     let modelled = unit
@@ -2046,6 +2098,8 @@ mod tests {
             request_roots: HashSet::new(),
             request_scope_roots: HashSet::new(),
             authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
         }
     }
 
@@ -2564,6 +2618,7 @@ mod tests {
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(has_row_fetch_exemption(&unit, &fetch_op));
 
@@ -2579,6 +2634,7 @@ mod tests {
             span: (0, 0),
             line: 15,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &mid_op));
     }
@@ -2605,6 +2661,7 @@ mod tests {
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &fetch_op));
     }
@@ -2645,6 +2702,7 @@ mod tests {
             span: (0, 0),
             line: 10,
             text: String::new(),
+            sql: None,
         };
         assert!(!has_row_fetch_exemption(&unit, &fetch_op));
     }

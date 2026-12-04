@@ -163,8 +163,74 @@ pub fn extract_authorization_model(
     if lang == "python" {
         mark_internal_python_helpers(&mut model);
     }
+    if lang == "go" {
+        mark_admin_wrapped_closures(&mut model, tree.root_node(), bytes);
+    }
 
     model
+}
+
+/// Go middleware written in the same file: `func adminOnly(next
+/// http.HandlerFunc) http.HandlerFunc` whose body calls `next` only behind an
+/// admin check of the caller's role.  A function literal passed to it in
+/// that position runs only for an admin, so its byte range joins the
+/// caller's `admin_gated_spans`.
+fn mark_admin_wrapped_closures(
+    model: &mut AuthorizationModel,
+    root: tree_sitter::Node<'_>,
+    bytes: &[u8],
+) {
+    if model.units.iter().all(|u| u.admin_gated_spans.is_empty()) {
+        return;
+    }
+    let params_of = go_scope::top_level_function_params(root, bytes);
+    // Wrapper name to the argument positions whose function it calls only
+    // behind the admin check.
+    let mut wrappers: HashMap<String, Vec<usize>> = HashMap::new();
+    for unit in &model.units {
+        let Some(name) = unit.name.as_deref() else {
+            continue;
+        };
+        let Some(params) = params_of.get(name) else {
+            continue;
+        };
+        if unit.admin_gated_spans.is_empty() {
+            continue;
+        }
+        let gated = |s: (usize, usize)| {
+            unit.admin_gated_spans
+                .iter()
+                .any(|&(start, end)| s.0 >= start && s.1 <= end)
+        };
+        for (idx, param) in params.iter().enumerate() {
+            if param.is_empty() || param == "_" {
+                continue;
+            }
+            let serve = format!("{param}.ServeHTTP");
+            let calls_param = |c: &CallSite| c.name == *param || c.name == serve;
+            // Every call of the parameter must sit behind the check.
+            let mut calls = unit.call_sites.iter().filter(|c| calls_param(c)).peekable();
+            if calls.peek().is_some() && calls.all(|c| gated(c.span)) {
+                wrappers.entry(name.to_string()).or_default().push(idx);
+            }
+        }
+    }
+    if wrappers.is_empty() {
+        return;
+    }
+    for unit in &mut model.units {
+        let spans: Vec<(usize, usize)> = unit
+            .closure_args
+            .iter()
+            .filter(|c| {
+                wrappers
+                    .get(&c.callee)
+                    .is_some_and(|indexes| indexes.contains(&c.index))
+            })
+            .map(|c| c.span)
+            .collect();
+        unit.admin_gated_spans.extend(spans);
+    }
 }
 
 /// Set `AnalysisUnit::internal_helper` on module-private Python functions that

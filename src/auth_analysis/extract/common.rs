@@ -13,6 +13,7 @@ mod ownership;
 mod params;
 mod rows;
 mod ruby;
+mod sql;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -678,6 +679,8 @@ pub fn build_function_unit_with_meta(
             .difference(&state.unscoped_bound_vars)
             .cloned()
             .collect(),
+        admin_gated_spans: state.admin_gated_spans,
+        closure_args: state.closure_args,
         runtime,
         internal_helper: false,
     }
@@ -802,6 +805,16 @@ struct UnitState<'a> {
     request_scope_rebound: HashSet<String>,
     /// The unit builds JSX somewhere in its body.
     saw_jsx: bool,
+    /// Go: locals holding the caller's role as read from the database (the
+    /// session lookup, or the users row of the caller's own id).
+    actor_role_vars: HashSet<String>,
+    /// Go: the SQL statement behind `row := db.QueryRow(LIT, ..)`.  `None`
+    /// marks a name also bound to something else.
+    sql_result_vars: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// See [`AnalysisUnit::admin_gated_spans`].
+    admin_gated_spans: Vec<(usize, usize)>,
+    /// See [`AnalysisUnit::closure_args`].
+    closure_args: Vec<crate::auth_analysis::model::ClosureArg>,
 }
 
 fn collect_unit_state(
@@ -847,6 +860,9 @@ fn collect_unit_state(
                 collect_condition(condition, bytes, rules, state);
             }
             detect_ownership_equality_check(node, bytes, state);
+            if rules.is_go_lang() {
+                sql::detect_actor_role_guard(node, bytes, state);
+            }
         }
         "conditional_expression" => collect_condition(node, bytes, rules, state),
         "let_declaration" => {
@@ -910,6 +926,9 @@ fn collect_unit_state(
                 collect_non_sink_binding(node, bytes, rules, state);
                 collect_row_population(node, bytes, state);
                 collect_row_derived_binding(node, bytes, state);
+                if rules.is_go_lang() {
+                    sql::collect_sql_result_binding(node, bytes, state);
+                }
             }
             // Ruby `@issue = Issue.find(params[:id])` is the canonical
             // controller idiom: instance-variable assignment whose RHS

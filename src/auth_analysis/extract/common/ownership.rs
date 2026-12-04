@@ -398,7 +398,7 @@ fn resolve_else_block(alt: Node<'_>) -> Node<'_> {
     alt
 }
 
-fn branch_has_early_exit(branch: Node<'_>, bytes: &[u8]) -> bool {
+pub(super) fn branch_has_early_exit(branch: Node<'_>, bytes: &[u8]) -> bool {
     named_children(branch)
         .into_iter()
         .any(|n| node_is_early_exit(n, bytes))
