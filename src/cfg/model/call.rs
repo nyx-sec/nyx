@@ -352,9 +352,10 @@ pub struct CallMeta {
 /// weakness only for untrusted input, so it is reported only on a taint flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GoDecodeTarget {
-    /// `interface{}`, `any` or a container of them.  The decoder builds
-    /// generic values only and cannot instantiate a type the input picks, so
-    /// findings are reported at low severity.
+    /// `interface{}`, `any` or a container of them.  json and yaml build
+    /// generic values (maps, slices, strings, numbers) and xml skips an
+    /// `interface{}`; none instantiates a type the input picks, so findings
+    /// are reported at low severity.
     Untyped,
     /// `reflect.New(t)` with `t` looked up by key at run time: the input
     /// selects the type that is instantiated.

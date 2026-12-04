@@ -602,8 +602,8 @@ pub(super) fn build_taint_diag(
             }
         }
     {
-        // A Go decode into `interface{}` or a map of them builds generic
-        // values only; the input cannot pick a type to instantiate.  A flow
+        // A Go decode into `interface{}` or a map of them cannot instantiate
+        // a type the input picks (see `GoDecodeTarget::Untyped`).  A flow
         // into a helper that decodes is held to the same level, since the
         // helper's summary does not say which kind of target it decodes.
         crate::patterns::Severity::Low

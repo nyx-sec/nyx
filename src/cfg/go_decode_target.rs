@@ -50,8 +50,8 @@ fn codec_of_path(path: &str) -> Option<(Codec, &'static str)> {
 /// How a decode target is typed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
-    /// `interface{}` / `any`, or a map, slice or pointer of them: the decoder
-    /// builds generic values (maps, slices, strings, numbers) only.
+    /// `interface{}` / `any`, or a map, slice or pointer of them: json and
+    /// yaml build generic values (maps, slices, strings, numbers) only.
     Untyped,
     /// A non-empty interface type, or a struct with an interface-typed field.
     /// Only gob fills these, from the types the stream names.
