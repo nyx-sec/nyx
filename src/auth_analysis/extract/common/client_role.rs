@@ -15,6 +15,11 @@
 //! the request value.  Identity headers set by an authenticating proxy
 //! (`X-Forwarded-User`, `X-Auth-Request-Groups`) and headers named by
 //! configuration are trusted: the deployment decides who may set them.
+//!
+//! A decision the server has already settled is not reported: an earlier
+//! guard that denies and leaves, or an enclosing `if`, checks a privilege
+//! the server holds (`!user.IsAdmin`) or hands the client value to a check
+//! (`!userHasRole(uid, role)`).  The client test then only narrows access.
 
 use super::ownership::{
     binary_operands, binary_operator_text, branch_has_early_exit, chain_terms, go_exit_guard_body,
@@ -28,13 +33,22 @@ use crate::labels::{DataLabel, classify};
 use crate::patterns::go_jwt::{self, Binding};
 use tree_sitter::Node;
 
-/// How many locals a value is followed through.
-const MAX_DEPTH: usize = 4;
+/// How many steps (a local, a negation, a case fold, a type assertion or an
+/// index) a value is followed through.  Each step may walk the function, so
+/// a deeply nested expression is not followed to its end.
+const MAX_DEPTH: usize = 8;
 
 /// A value the client controls.
 struct ClientValue {
     origin: ClientOrigin,
     key: Option<String>,
+}
+
+impl ClientValue {
+    /// Both read the same part of the request (or the same claim).
+    fn same(&self, other: &ClientValue) -> bool {
+        self.origin == other.origin && self.key == other.key
+    }
 }
 
 /// A term of a condition that tests whether the client is privileged.
@@ -75,12 +89,18 @@ pub(super) fn detect_client_role_decision(if_node: Node<'_>, bytes: &[u8], state
         && let Some(test) = deciding_test(condition, "||", false, if_node, bytes, &mut lazy)
         && denies(consequence, bytes)
     {
-        let granted = (if_node.end_byte(), body.end_byte());
-        push_decision(state, test, granted, if_node, body, bytes);
+        if !settled_by_server(if_node, &test.value, bytes, &mut lazy) {
+            let granted = (if_node.end_byte(), body.end_byte());
+            push_decision(state, test, granted, if_node, body, bytes);
+        }
         return;
     }
     // `if <granted> { .. } else { 403 }`, or `if <granted> { ..; return }`
-    // followed by the 403.
+    // followed by the 403.  The test comes first: it rules out most `if`s
+    // without walking the statements that follow.
+    let Some(test) = deciding_test(condition, "&&", true, if_node, bytes, &mut lazy) else {
+        return;
+    };
     if denies(consequence, bytes) {
         return;
     }
@@ -88,9 +108,165 @@ pub(super) fn detect_client_role_decision(if_node: Node<'_>, bytes: &[u8], state
         Some(alternative) => denies(alternative, bytes),
         None => branch_exits(consequence, bytes) && following_denies(if_node, bytes),
     };
-    if refused && let Some(test) = deciding_test(condition, "&&", true, if_node, bytes, &mut lazy) {
+    if refused && !settled_by_server(if_node, &test.value, bytes, &mut lazy) {
         push_decision(state, test, span(consequence), if_node, consequence, bytes);
     }
+}
+
+/// Whether the server settled the decision before it is taken: an earlier
+/// guard that denies and leaves, or an `if` whose consequence holds the
+/// decision, has a term that checks a privilege the server holds
+/// (`!user.IsAdmin`) or hands the client value to a check
+/// (`!userHasRole(uid, role)`).  The client test then only narrows access.
+fn settled_by_server(
+    if_node: Node<'_>,
+    value: &ClientValue,
+    bytes: &[u8],
+    lazy: &mut Lazy,
+) -> bool {
+    let mut node = if_node;
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            break;
+        }
+        let mut prev = node.prev_named_sibling();
+        while let Some(statement) = prev {
+            if statement.kind() == "if_statement"
+                && statement
+                    .child_by_field_name("consequence")
+                    .is_some_and(|c| branch_exits(c, bytes) && denies(c, bytes))
+                && guard_settles(statement, "||", value, if_node, bytes, lazy)
+            {
+                return true;
+            }
+            prev = statement.prev_named_sibling();
+        }
+        if parent.kind() == "if_statement"
+            && parent
+                .child_by_field_name("consequence")
+                .is_some_and(|c| c.id() == node.id())
+            && guard_settles(parent, "&&", value, if_node, bytes, lazy)
+        {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// A term of the condition of `guard`, split on `joiner`, or a value its
+/// initializer binds (`if err := requireAdmin(u); err != nil`), settles
+/// the decision on `value`.
+fn guard_settles(
+    guard: Node<'_>,
+    joiner: &str,
+    value: &ClientValue,
+    at: Node<'_>,
+    bytes: &[u8],
+    lazy: &mut Lazy,
+) -> bool {
+    let mut terms = guard
+        .child_by_field_name("condition")
+        .map(|c| chain_terms(c, joiner, bytes))
+        .unwrap_or_default();
+    if let Some(right) = guard
+        .child_by_field_name("initializer")
+        .and_then(|i| i.child_by_field_name("right"))
+    {
+        terms.extend(named_children(right));
+    }
+    terms
+        .into_iter()
+        .any(|term| settles(term, value, at, bytes, lazy))
+}
+
+/// A guard term the server decides: a check that `value` is passed to, or
+/// a privilege the server holds that no client value feeds.
+fn settles(
+    term: Node<'_>,
+    value: &ClientValue,
+    at: Node<'_>,
+    bytes: &[u8],
+    lazy: &mut Lazy,
+) -> bool {
+    let mut core = unwrap_parens_local(term);
+    while core.kind() == "unary_expression" && text(core, bytes).starts_with('!') {
+        match core.child_by_field_name("operand") {
+            Some(operand) => core = unwrap_parens_local(operand),
+            None => return false,
+        }
+    }
+    if core.kind() == "call_expression" && checks_against_server(core, value, at, bytes, lazy) {
+        return true;
+    }
+    names_privilege_state(term, bytes) && !reads_client_value(term, at, bytes, lazy)
+}
+
+/// `call` hands the client value to a check together with something the
+/// server holds: another argument (`userHasRole(uid, role)`) or a receiver
+/// value (`user.HasRole(role)`).  A check of the value alone
+/// (`validRole(role)`) or a string helper looks at its form, not at who
+/// sent it.
+fn checks_against_server(
+    call: Node<'_>,
+    value: &ClientValue,
+    at: Node<'_>,
+    bytes: &[u8],
+    lazy: &mut Lazy,
+) -> bool {
+    if matches!(package_call(call, bytes), Some(("strings", _))) {
+        return false;
+    }
+    let mut passes_value = false;
+    let mut other = call
+        .child_by_field_name("function")
+        .map(unwrap_parens_local)
+        .filter(|f| f.kind() == "selector_expression")
+        .and_then(|f| f.child_by_field_name("operand"))
+        .is_some_and(|receiver| {
+            receiver.kind() != "identifier" || go_import_at(receiver, bytes).is_none()
+        });
+    for arg in call_args(call) {
+        let arg = unwrap_parens_local(arg);
+        if resolve(arg, at, bytes, lazy, 0).is_some_and(|v| v.same(value)) {
+            passes_value = true;
+        } else if string_literal_value(arg, bytes).is_none()
+            && !matches!(
+                arg.kind(),
+                "int_literal" | "float_literal" | "true" | "false" | "nil"
+            )
+        {
+            other = true;
+        }
+    }
+    passes_value && other
+}
+
+/// Some expression inside `term` is a client value, or a flag local bound
+/// to a privilege test of one (`isAdmin := r.URL.Query().Get("admin") ==
+/// "true"`).
+fn reads_client_value(term: Node<'_>, at: Node<'_>, bytes: &[u8], lazy: &mut Lazy) -> bool {
+    let mut stack = vec![term];
+    while let Some(node) = stack.pop() {
+        let client = match node.kind() {
+            "identifier" => {
+                resolve(node, at, bytes, lazy, 0).is_some()
+                    || privilege_test(node, None, at, bytes, lazy, 0).is_some()
+            }
+            "selector_expression" | "index_expression" | "call_expression" => {
+                resolve(node, at, bytes, lazy, 0).is_some()
+            }
+            _ => false,
+        };
+        if client {
+            return true;
+        }
+        stack.extend(named_children(node));
+    }
+    false
 }
 
 fn push_decision(
@@ -136,15 +312,16 @@ fn deciding_test<'t>(
     let server_check = terms
         .iter()
         .filter(|t| t.id() != id)
-        .any(|t| names_privilege_state(*t, bytes));
+        .any(|t| settles(*t, &test.value, at, bytes, lazy));
     (!server_check).then_some(test)
 }
 
 /// A privilege test with the wanted polarity, alone or in a group joined by
 /// the other operator.  One client test is enough when the others read
 /// something else: in `role != "admin" && !user.IsAdmin` the client passes
-/// by sending the role.  A group that also lets a plain role through
-/// (`role != "admin" && role != "member"`) is no privilege decision.
+/// by sending the role.  A group that also lets a plain role of the same
+/// value through (`role != "admin" && role != "member"`) is no privilege
+/// decision.
 fn grouped_test<'t>(
     term: Node<'t>,
     grants: bool,
@@ -153,22 +330,28 @@ fn grouped_test<'t>(
     lazy: &mut Lazy,
 ) -> Option<PrivilegeTest<'t>> {
     let inner = if grants { "||" } else { "&&" };
-    let mut found = None;
+    let mut found: Option<PrivilegeTest<'t>> = None;
+    let mut compared = Vec::new();
     for part in chain_terms(term, inner, bytes) {
         match privilege_test(part, None, at, bytes, lazy, 0) {
             Some(test) if test.grants == grants => {
                 found.get_or_insert(test);
             }
             Some(_) => return None,
-            None if compares_client_value(part, at, bytes, lazy) => return None,
-            None => {}
+            None => compared.extend(compared_client_value(part, at, bytes, lazy)),
         }
     }
-    found
+    let found = found?;
+    (!compared.iter().any(|v| v.same(&found.value))).then_some(found)
 }
 
-/// `part` compares a client value with any string literal.
-fn compares_client_value(part: Node<'_>, at: Node<'_>, bytes: &[u8], lazy: &mut Lazy) -> bool {
+/// The client value `part` compares with a string literal.
+fn compared_client_value(
+    part: Node<'_>,
+    at: Node<'_>,
+    bytes: &[u8],
+    lazy: &mut Lazy,
+) -> Option<ClientValue> {
     let part = unwrap_parens_local(part);
     if part.kind() != "binary_expression"
         || !matches!(
@@ -176,11 +359,9 @@ fn compares_client_value(part: Node<'_>, at: Node<'_>, bytes: &[u8], lazy: &mut 
             Some("==" | "!=")
         )
     {
-        return false;
+        return None;
     }
-    let Some((left, right)) = binary_operands(part) else {
-        return false;
-    };
+    let (left, right) = binary_operands(part)?;
     let (left, right) = (unwrap_parens_local(left), unwrap_parens_local(right));
     let other = match (
         string_literal_value(left, bytes).is_some(),
@@ -188,9 +369,9 @@ fn compares_client_value(part: Node<'_>, at: Node<'_>, bytes: &[u8], lazy: &mut 
     ) {
         (true, false) => right,
         (false, true) => left,
-        _ => return false,
+        _ => return None,
     };
-    resolve(other, at, bytes, lazy, 0).is_some()
+    resolve(other, at, bytes, lazy, 0)
 }
 
 /// `term` tests whether the client claims a privilege.  `flag_name` is the
@@ -205,9 +386,9 @@ fn privilege_test<'t>(
 ) -> Option<PrivilegeTest<'t>> {
     let term = unwrap_parens_local(term);
     match term.kind() {
-        "unary_expression" if text(term, bytes).starts_with('!') => {
+        "unary_expression" if depth < MAX_DEPTH && text(term, bytes).starts_with('!') => {
             let operand = term.child_by_field_name("operand")?;
-            let mut test = privilege_test(operand, flag_name, at, bytes, lazy, depth)?;
+            let mut test = privilege_test(operand, flag_name, at, bytes, lazy, depth + 1)?;
             test.grants = !test.grants;
             Some(test)
         }
@@ -319,10 +500,19 @@ fn resolve<'t>(
     lazy: &mut Lazy,
     depth: usize,
 ) -> Option<ClientValue> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     let expr = unwrap_parens_local(expr);
     let value = match expr.kind() {
         "type_assertion_expression" => {
-            return resolve(expr.child_by_field_name("operand")?, at, bytes, lazy, depth);
+            return resolve(
+                expr.child_by_field_name("operand")?,
+                at,
+                bytes,
+                lazy,
+                depth + 1,
+            );
         }
         "call_expression" => {
             // Case and space folding keep the value the client sent.
@@ -331,7 +521,7 @@ fn resolve<'t>(
                     return None;
                 }
                 let arg = *call_args(expr).first()?;
-                return resolve(arg, at, bytes, lazy, depth);
+                return resolve(arg, at, bytes, lazy, depth + 1);
             }
             request_accessor(expr, at, bytes)?
         }
@@ -348,7 +538,7 @@ fn resolve<'t>(
                 value
             } else if operand.kind() == "index_expression" {
                 // `r.Header["X-Role"][0]`.
-                return resolve(operand, at, bytes, lazy, depth);
+                return resolve(operand, at, bytes, lazy, depth + 1);
             } else {
                 unverified_claim(operand, key?, at, bytes, lazy)?
             }
@@ -364,7 +554,7 @@ fn resolve<'t>(
                 unverified_claim(operand, field, at, bytes, lazy)?
             }
         }
-        "identifier" if depth < MAX_DEPTH => {
+        "identifier" => {
             let name = text(expr, bytes);
             match sole_binding(expr, &name, at, bytes)? {
                 Binding::Value(value) => return resolve(value, at, bytes, lazy, depth + 1),
@@ -475,7 +665,7 @@ fn sole_binding<'t>(
     let statement = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
         matches!(
             p.kind(),
-            "short_var_declaration" | "assignment_statement" | "var_spec"
+            "short_var_declaration" | "assignment_statement" | "var_declaration"
         )
     })?;
     let scope = statement.parent()?;
@@ -486,21 +676,40 @@ fn sole_binding<'t>(
 }
 
 /// Client data read by a request accessor the Go source label tables list:
-/// `r.Header.Get("X-Role")`, `c.Query("admin")`, `mux.Vars(r)`.
+/// `r.Header.Get("X-Role")`, `c.Query("admin")`, `mux.Vars(r)`, also
+/// through a local bound once to part of the request (`q :=
+/// r.URL.Query()` then `q.Get("admin")`, `vars := mux.Vars(r)`).
 fn request_accessor(expr: Node<'_>, at: Node<'_>, bytes: &[u8]) -> Option<ClientValue> {
-    let (root, segments) = call_path(expr, bytes)?;
+    if expr.kind() == "identifier" {
+        let name = text(expr, bytes);
+        let Binding::Value(value) = sole_binding(expr, &name, at, bytes)? else {
+            return None;
+        };
+        let value = unwrap_parens_local(value);
+        return (value.kind() != "identifier")
+            .then(|| request_accessor(value, at, bytes))
+            .flatten();
+    }
+    let (root, mut segments) = call_path(expr, bytes)?;
     let canonical = match go_import_at(root, bytes) {
-        // A package function: `mux.Vars(r)`, `chi.URLParam(r, "id")`.
+        // A package function handed the request: `mux.Vars(r)`,
+        // `chi.URLParam(r, "id")`.  Other package sources, such as
+        // `os.Getenv`, read the deployment.
         Some(import) if segments.len() == 1 && expr.kind() == "call_expression" => {
+            let request = call_args(expr).first().copied()?;
+            if !reads_request(request, at, bytes, 0) {
+                return None;
+            }
             let package = go_package_names(&import.path).into_iter().next()?;
             format!("{package}.{}", segments[0])
         }
         Some(_) => return None,
-        None => format!(
-            "{}.{}",
-            request_root_prefix(root, at, bytes)?,
-            segments.join(".")
-        ),
+        None => {
+            let (prefix, mut fields) = request_base(root, at, bytes)?;
+            fields.append(&mut segments);
+            segments = fields;
+            format!("{prefix}.{}", segments.join("."))
+        }
     };
     if !matches!(classify("go", &canonical, None), Some(DataLabel::Source(_))) {
         return None;
@@ -520,6 +729,48 @@ fn request_accessor(expr: Node<'_>, at: Node<'_>, bytes: &[u8]) -> Option<Client
         origin: origin_of(&segments),
         key: key_arg.and_then(|a| string_literal_value(*a, bytes)),
     })
+}
+
+/// The label prefix of the request formal a path starts at, and the fields
+/// read before `root`: none for the formal itself, `[URL, Query]` for a
+/// local bound once to `r.URL.Query()`.
+fn request_base<'t>(
+    root: Node<'t>,
+    at: Node<'t>,
+    bytes: &'t [u8],
+) -> Option<(&'static str, Vec<&'t str>)> {
+    if let Some(prefix) = request_root_prefix(root, at, bytes) {
+        return Some((prefix, Vec::new()));
+    }
+    let name = text(root, bytes);
+    let Binding::Value(value) = sole_binding(root, &name, at, bytes)? else {
+        return None;
+    };
+    let value = unwrap_parens_local(value);
+    if value.kind() == "call_expression" && !call_args(value).is_empty() {
+        return None;
+    }
+    let (inner, fields) = call_path(value, bytes)?;
+    Some((request_root_prefix(inner, at, bytes)?, fields))
+}
+
+/// `expr` is rooted at a request formal (`r`, `r.Context()`), directly or
+/// through a local bound once (`ctx := r.Context()`).
+fn reads_request(expr: Node<'_>, at: Node<'_>, bytes: &[u8], depth: usize) -> bool {
+    let Some(root) = expression_root(unwrap_parens_local(expr)) else {
+        return false;
+    };
+    if request_root_prefix(root, at, bytes).is_some() {
+        return true;
+    }
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let name = text(root, bytes);
+    match sole_binding(root, &name, at, bytes) {
+        Some(Binding::Value(value)) => reads_request(value, at, bytes, depth + 1),
+        _ => false,
+    }
 }
 
 fn origin_of(segments: &[&str]) -> ClientOrigin {
@@ -689,7 +940,11 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     ]
     .iter()
     .any(|word| lower.contains(word));
-    credential || (value.origin == ClientOrigin::Header && is_proxy_identity_header(&lower))
+    // `X-Requested-By: admin-console` marks a request as sent by script, as
+    // a guard against cross-site requests; it names no identity.
+    let marker = lower.starts_with("x-requested-");
+    credential
+        || (value.origin == ClientOrigin::Header && (marker || is_proxy_identity_header(&lower)))
 }
 
 /// Identity headers of authenticating proxies and gateways: oauth2-proxy,

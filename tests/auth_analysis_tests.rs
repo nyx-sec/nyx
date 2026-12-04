@@ -1762,3 +1762,37 @@ fn go_client_role_overwritten_and_target_role_are_clean() {
         assert_absent(file, CLIENT_AUTHZ);
     }
 }
+
+/// Two headers in one test: the role header alone decides.  A check of the
+/// role's form alone does not make it the server's.
+#[test]
+fn go_client_role_two_headers_flags() {
+    assert_lines("go_client_role_two_headers_missing.go", CLIENT_AUTHZ, &[13]);
+    assert_lines(
+        "go_client_role_format_check_missing.go",
+        CLIENT_AUTHZ,
+        &[20],
+    );
+}
+
+/// An environment variable is the deployment's, a role the server checks
+/// the caller holds is no longer the client's word, and a header asked for
+/// after a stored admin check only narrows access.
+#[test]
+fn go_client_role_settled_by_server_is_clean() {
+    for file in [
+        "go_client_role_env_clean.go",
+        "go_client_role_checked_clean.go",
+        "go_client_role_server_first_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A query copied to a local is still the request's; values the handler
+/// builds itself are not.
+#[test]
+fn go_client_role_query_alias_flags() {
+    assert_lines("go_client_role_query_alias_missing.go", CLIENT_AUTHZ, &[14]);
+    assert_absent("go_client_role_built_values_clean.go", CLIENT_AUTHZ);
+}
