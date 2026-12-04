@@ -658,6 +658,7 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
     super::javascript::FS_IMPORT_PATH_PAIR_RULE,
     #[cfg(not(feature = "dynamic"))]
     super::javascript::RIMRAF_IMPORT_RULE,
+    super::javascript::SANITIZE_FILENAME_IMPORT_RULE,
     // Phase 07 — Knex bare-name raw-SQL escape hatches. See
     // `labels/javascript.rs::GATED_LABEL_RULES` for the rationale; this
     // mirror keeps `.ts` and `.js` fixtures in lockstep.

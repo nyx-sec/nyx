@@ -6,9 +6,9 @@
 // `src/labels/go.rs`: `r.FormValue`, `r.URL.Query`,
 // `r.URL.Query.Get`, `r.Header.Get`, `r.Body`, `r.Cookie` all
 // classify as `Source(Cap::all())`.  `name := r.URL.Query().Get("name")`
-// produces a tainted local that flows through `exec.Command`
-// (a SHELL_ESCAPE sink), firing `taint-unsanitised-flow` with
-// `r.URL.Query` as the source attribution.
+// produces a tainted local that `sh -c` runs as a command through
+// `exec.Command` (a SHELL_ESCAPE sink), firing `taint-unsanitised-flow`
+// with `r.URL.Query` as the source attribution.
 package handlers
 
 import (
@@ -18,7 +18,7 @@ import (
 
 func Handler(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
-	cmd := exec.Command("echo", name)
+	cmd := exec.Command("sh", "-c", "echo "+name)
 	_ = cmd.Run()
 	_ = w
 }

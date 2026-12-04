@@ -39,11 +39,14 @@ pub(super) fn extract_local_import_view(tree: &Tree, code: &[u8]) -> HashMap<Str
 ///   to `html.escape`.
 /// - `import numpy.linalg as la` binds `la` to `numpy.linalg`.
 ///
-/// A plain `import os` or `import os.path` binds a name that already spells
-/// its own path, so it gets no entry. Relative imports and `*` imports are
-/// skipped: the first is project code resolved through summaries, the second
-/// binds nothing nameable. Imports inside functions, classes and conditional
-/// blocks are collected too; the view is per file, not per scope.
+/// - A plain `import os` or `import os.path` binds `os` to itself, so the
+///   taint engine can tell an imported module name from any other free name.
+///   A `from` or aliased import of the same name takes precedence.
+///
+/// Relative imports and `*` imports are skipped: the first is project code
+/// resolved through summaries, the second binds nothing nameable. Imports
+/// inside functions, classes and conditional blocks are collected too; the
+/// view is per file, not per scope.
 ///
 /// Label rules are keyed on module-qualified callees (`os.system`,
 /// `html.escape`, `pickle.loads`), so classification consults this view to
@@ -56,6 +59,12 @@ pub(super) fn extract_python_import_paths(tree: &Tree, code: &[u8]) -> HashMap<S
             "import_statement" => {
                 let mut cursor = node.walk();
                 for item in node.children_by_field_name("name", &mut cursor) {
+                    if item.fkind() == "dotted_name" {
+                        if let Some(root) = item.named_child(0).and_then(|n| text_of(n, code)) {
+                            out.entry(root.clone()).or_insert(root);
+                        }
+                        continue;
+                    }
                     if item.fkind() != "aliased_import" {
                         continue;
                     }
@@ -806,11 +815,25 @@ mod python_import_path_tests {
     }
 
     #[test]
-    fn only_aliased_module_imports_are_bound() {
-        let p = paths("import os\nimport os.path\nimport numpy.linalg as la\nimport yaml as y\n");
-        assert_eq!(p.len(), 2);
+    fn plain_module_imports_bind_their_root_name_to_itself() {
+        let p = paths(
+            "import os\nimport os.path\nimport posixpath\nimport numpy.linalg as la\nimport yaml as y\n",
+        );
+        assert_eq!(p.len(), 4);
+        assert_eq!(p["os"], "os");
+        assert_eq!(p["posixpath"], "posixpath");
         assert_eq!(p["la"], "numpy.linalg");
         assert_eq!(p["y"], "yaml");
+    }
+
+    #[test]
+    fn a_from_import_keeps_its_path_next_to_a_plain_import() {
+        for src in [
+            "import path\nfrom os import path\n",
+            "from os import path\nimport path\n",
+        ] {
+            assert_eq!(paths(src)["path"], "os.path", "{src}");
+        }
     }
 
     #[test]

@@ -262,6 +262,16 @@ fn go_zero_arg_group() {
     validate_expectations(&diags, &dir);
 }
 
+// `func f(dir, name string)` declares two formals.  Only the first was kept,
+// so a two-argument call never reached the helper's summary.  An unnamed
+// formal keeps its position but gives the body nothing to read.
+#[test]
+fn go_grouped_params() {
+    let dir = fixture_path("go_grouped_params");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 #[test]
 fn c_utils() {
     let dir = fixture_path("c_utils");
@@ -1054,6 +1064,18 @@ fn cross_file_js_sqli() {
     validate_expectations(&diags, &dir);
 }
 
+/// JavaScript: a helper passes `path.join(dir, name)` to res.sendFile.  The
+/// imported `path` module is not a container, so the join keeps the taint of
+/// `name` and the helper's summary records the sink.  The same helper shape
+/// reports nothing when called with a constant, or when it runs the name
+/// through `sanitize-filename` first.
+#[test]
+fn cross_file_js_path_join() {
+    let dir = fixture_path("cross_file_js_path_join");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 /// JS: helpers in lib.js have parameter names the handler-param seed treats
 /// as user input, but route.js calls both.  The call graph shows the
 /// callers, so the seed stays off: the tainted call is reported at the call
@@ -1087,6 +1109,17 @@ fn cross_file_js_seed_named_helper() {
 #[test]
 fn cross_file_py_nested_chain() {
     let dir = fixture_path("cross_file_py_nested_chain");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+/// Python: a helper opens `os.path.join(dir, name)`.  `os.path` is an
+/// imported module, not a container, so the join keeps the taint of `name`.
+/// The same helper shape reports nothing when called with a constant, or when
+/// it runs the name through werkzeug's `secure_filename` first.
+#[test]
+fn cross_file_py_path_join() {
+    let dir = fixture_path("cross_file_py_path_join");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
 }

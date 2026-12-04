@@ -652,6 +652,30 @@ fn python_from_import_names_classify_as_their_qualified_callee() {
 }
 
 #[test]
+fn python_werkzeug_secure_filename_confines_a_path() {
+    let file_io = DataLabel::Sanitizer(Cap::FILE_IO);
+    // A project's own `secure_filename` is not trusted.
+    assert!(!classify_all("python", "secure_filename", None).contains(&file_io));
+    assert!(classify_all("python", "werkzeug.utils.secure_filename", None).contains(&file_io));
+    with_python_imports(
+        &[("secure_filename", "werkzeug.utils.secure_filename")],
+        || assert!(classify_all("python", "secure_filename", None).contains(&file_io)),
+    );
+    with_python_imports(&[("secure_filename", "app.util.secure_filename")], || {
+        assert!(!classify_all("python", "secure_filename", None).contains(&file_io))
+    });
+}
+
+#[test]
+fn python_plain_module_import_adds_no_qualified_spelling() {
+    let without = classify_all("python", "os.system", None);
+    with_python_imports(&[("os", "os")], || {
+        assert_eq!(crate::labels::python_import_qualified("os.system"), None);
+        assert_eq!(classify_all("python", "os.system", None), without);
+    });
+}
+
+#[test]
 fn python_import_view_does_not_leak_into_other_languages() {
     with_python_imports(&[("check_output", "subprocess.check_output")], || {
         assert!(classify_all("ruby", "check_output", None).is_empty());

@@ -1,0 +1,25 @@
+{
+  "description": "A goto that jumps over the literal assignment of a command keeps the request value reaching exec.Command, so it stays reported",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "the goto skips cmd = \"date\" when raw is set"
+    }
+  ]
+}

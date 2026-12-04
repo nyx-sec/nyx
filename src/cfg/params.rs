@@ -185,6 +185,14 @@ pub(super) fn extract_param_meta<'a>(
 
         // Regular parameter
         if cfg.param_node_kinds.contains(&child.fkind()) {
+            // A Go declaration can bind several formals of one type.
+            if lang == "go" {
+                let ty = classify(child);
+                for name in go_declared_formals(child, code) {
+                    out.push((name, ty.clone(), Vec::new()));
+                }
+                continue;
+            }
             // Try each ident field in order
             let mut found = false;
             for &field in cfg.ident_fields {
@@ -357,6 +365,14 @@ pub(super) fn extract_param_meta<'a>(
 
         // Regular parameter
         if cfg.param_node_kinds.contains(&child.fkind()) {
+            // A Go declaration can bind several formals of one type.
+            if lang == "go" {
+                let ty = classify(child);
+                for name in go_declared_formals(child, code) {
+                    out.push((name, ty.clone(), Vec::new()));
+                }
+                continue;
+            }
             // Try each ident field in order
             let mut found = false;
             for &field in cfg.ident_fields {
@@ -867,6 +883,23 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
     let type_node = param.child_by_field_name("type")?;
     let type_text = text_of(type_node, code)?;
     go_decl_type_to_kind(&type_text)
+}
+
+/// Formal names bound by one Go `parameter_declaration` or
+/// `variadic_parameter_declaration`, in order.  `a, b string` binds two
+/// formals of the same type, so the call `f(x, y)` lines up with both.  An
+/// unnamed parameter (`func(string, int)`) still takes its position; it is
+/// named `_` like a blank formal because the body cannot refer to it.
+fn go_declared_formals(decl: Node<'_>, code: &[u8]) -> SmallVec<[String; 2]> {
+    let mut cursor = decl.walk();
+    let mut names: SmallVec<[String; 2]> = decl
+        .children_by_field_name("name", &mut cursor)
+        .filter_map(|name| text_of(name, code))
+        .collect();
+    if names.is_empty() {
+        names.push("_".into());
+    }
+    names
 }
 
 /// Response and request methods are Hono APIs only on a formal annotated
@@ -2990,5 +3023,110 @@ mod java_request_bound_tests {
             java_request_bound_flags(method, src.as_bytes(), 3),
             vec![true; 3]
         );
+    }
+}
+
+#[cfg(test)]
+mod go_formal_tests {
+    use super::extract_param_meta;
+    use crate::ssa::type_facts::TypeKind;
+    use tree_sitter::{Language, Node, Parser};
+
+    fn find<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+        if node.kind() == kind {
+            return Some(node);
+        }
+        let mut cursor = node.walk();
+        node.children(&mut cursor).find_map(|c| find(c, kind))
+    }
+
+    /// Formal names of the first `kind` node in `src`, with their types.
+    fn formals(src: &str, kind: &str) -> Vec<(String, Option<TypeKind>)> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let func = find(tree.root_node(), kind).expect("function node");
+        extract_param_meta(func, "go", src.as_bytes())
+            .into_iter()
+            .map(|(name, ty, _)| (name, ty))
+            .collect()
+    }
+
+    fn names(src: &str, kind: &str) -> Vec<String> {
+        formals(src, kind).into_iter().map(|(n, _)| n).collect()
+    }
+
+    #[test]
+    fn grouped_names_each_take_a_position() {
+        assert_eq!(
+            names(
+                "package p\nfunc f(a, b string, n int, c string) {}",
+                "function_declaration"
+            ),
+            ["a", "b", "n", "c"]
+        );
+        assert_eq!(
+            names(
+                "package p\nfunc f(a, b string, rest ...string) {}",
+                "function_declaration"
+            ),
+            ["a", "b", "rest"]
+        );
+        assert_eq!(
+            names(
+                "package p\nfunc f[T any, U comparable](a, b string, t T, u U) {}",
+                "function_declaration"
+            ),
+            ["a", "b", "t", "u"]
+        );
+        assert_eq!(
+            names(
+                "package p\nfunc f(a, b string) (x, y []byte, err error) { return }",
+                "function_declaration"
+            ),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn methods_and_literals_list_grouped_formals_without_receiver() {
+        assert_eq!(
+            names(
+                "package p\nfunc (s *S) m(dir, name string) {}",
+                "method_declaration"
+            ),
+            ["dir", "name"]
+        );
+        assert_eq!(
+            names(
+                "package p\nvar f = func(dir, name string) {}",
+                "func_literal"
+            ),
+            ["dir", "name"]
+        );
+    }
+
+    #[test]
+    fn unnamed_parameters_keep_their_positions() {
+        assert_eq!(
+            names(
+                "package p\nfunc f(string, int, ...any) {}",
+                "function_declaration"
+            ),
+            ["_", "_", "_"]
+        );
+    }
+
+    #[test]
+    fn grouped_names_share_the_declared_type() {
+        let got = formals(
+            "package p\nfunc f(a, b *http.Client) {}",
+            "function_declaration",
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, Some(TypeKind::HttpClient));
+        assert_eq!(got[1].1, Some(TypeKind::HttpClient));
     }
 }

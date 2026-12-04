@@ -105,9 +105,10 @@ pub(super) fn proven_operator_only_sinks() -> HashMap<(usize, usize), Cap> {
 }
 
 impl TaintSuppressionCtx {
-    pub(super) fn keeps(&self, diagnostic: &Diag) -> bool {
+    pub(super) fn keeps(&self, parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         !self.should_suppress(&diagnostic.id, diagnostic.line)
             && !self.is_redundant_ast_pattern(&diagnostic.id, diagnostic.line)
+            && !go_payload_is_literal(parsed, diagnostic)
     }
 
     /// Build suppression context from ALL per-body CFG graphs, tree (for
@@ -515,4 +516,84 @@ impl TaintSuppressionCtx {
             || self.source_killed_bodies.contains(&body)
             || has(&self.interproc_sanitizer_caps_by_body)
     }
+}
+
+/// Whether a Go `go.cmdi.exec_command` or `go.sqli.query_concat` match is on
+/// a call whose payload can only be a string spelled by literals in the
+/// code: every argument of `exec.Command`, or the SQL text of the query.
+/// Each identifier read there must hold such a string on every SSA
+/// definition that reaches the call, as `cmd := param; cmd = "uptime"` or
+/// `if 100 > 50 { cmd = "date" }` leave it (see
+/// `cfg_analysis::go_values::literal_strings_at`).  The match names its call
+/// by the position of its `exec` or method name.
+fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
+    if parsed.source.lang_slug != "go" {
+        return false;
+    }
+    let sql = match diagnostic.id.as_str() {
+        "go.cmdi.exec_command" => false,
+        "go.sqli.query_concat" => true,
+        _ => return false,
+    };
+    let tree = &parsed.source.tree;
+    let code = parsed.source.bytes;
+    let (Some(row), Some(column)) = (
+        diagnostic.line.checked_sub(1),
+        diagnostic.col.checked_sub(1),
+    ) else {
+        return false;
+    };
+    let point = tree_sitter::Point { row, column };
+    let Some(anchor) = tree.root_node().descendant_for_point_range(point, point) else {
+        return false;
+    };
+    let Some(call) = std::iter::successors(Some(anchor), |n| n.parent())
+        .find(|n| n.kind() == "call_expression")
+        .filter(|c| {
+            c.child_by_field_name("function").is_some_and(|f| {
+                f.start_byte() <= anchor.start_byte() && anchor.end_byte() <= f.end_byte()
+            })
+        })
+    else {
+        return false;
+    };
+    let exprs: Vec<tree_sitter::Node> = if sql {
+        crate::labels::go_sql_text_argument(call)
+            .into_iter()
+            .collect()
+    } else {
+        call.child_by_field_name("arguments")
+            .map(|list| {
+                let mut cursor = list.walk();
+                list.named_children(&mut cursor)
+                    .filter(|n| n.kind() != "comment")
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // The innermost CFG node around the call reads its arguments.
+    let (start, end) = (call.start_byte(), call.end_byte());
+    let mut innermost: Option<(usize, &crate::cfg::BodyCfg, petgraph::graph::NodeIndex)> = None;
+    for body in &parsed.file_cfg.bodies {
+        for node in body.graph.node_indices() {
+            let (s, e) = body.graph[node].ast.span;
+            if s <= start && end <= e && innermost.is_none_or(|(width, _, _)| e - s < width) {
+                innermost = Some((e - s, body, node));
+            }
+        }
+    }
+    let Some((_, body, node)) = innermost else {
+        return false;
+    };
+    let Some(ssa) = crate::cfg_analysis::go_values::lower_unpropagated(body) else {
+        return false;
+    };
+    crate::cfg_analysis::go_values::literal_strings_at(
+        &body.graph,
+        &ssa,
+        node,
+        tree.root_node(),
+        code,
+        &exprs,
+    )
 }

@@ -60,9 +60,9 @@ fn file_imports_match(pred: impl Fn(&str) -> bool) -> bool {
 
 /// Dotted path the active file-imports view binds `name` to. Only Python
 /// files publish this shape (`from M import n [as a]` maps to `M.n`,
-/// `import M as a` to `M`); label classification uses it to also try the
-/// module-qualified spelling of a bare imported callee. `None` when no view
-/// is published or `name` is not a recorded binding.
+/// `import M as a` and `import M` to `M`); label classification uses it to
+/// also try the module-qualified spelling of a bare imported callee. `None`
+/// when no view is published or `name` is not a recorded binding.
 pub(crate) fn file_import_path(name: &str) -> Option<String> {
     FILE_IMPORTS_TLS.with(|cell| cell.borrow().as_ref().and_then(|m| m.get(name).cloned()))
 }

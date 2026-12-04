@@ -1008,6 +1008,19 @@ pub(crate) const RIMRAF_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
     payload_args: &[0],
 };
 
+/// The npm `sanitize-filename` package through its import binding
+/// (`const sanitize = require('sanitize-filename')`).  It removes path
+/// separators, control characters and names made only of dots, so its result
+/// is a single file name.  The gate checks that the called name is bound to
+/// that package; the matchers are the names its users bind it to.
+pub(crate) const SANITIZE_FILENAME_IMPORT_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["sanitize", "sanitizeFilename", "sanitizeFileName"],
+    label: DataLabel::Sanitizer(Cap::FILE_IO),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["sanitize-filename"]),
+    payload_args: &[],
+};
+
 /// Two-path `fs` APIs through an import binding: both the source and the
 /// destination are paths.
 pub(crate) const FS_IMPORT_PATH_PAIR_RULE: GatedLabelRule = GatedLabelRule {
@@ -1072,6 +1085,7 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
     FS_IMPORT_PATH_PAIR_RULE,
     #[cfg(not(feature = "dynamic"))]
     RIMRAF_IMPORT_RULE,
+    SANITIZE_FILENAME_IMPORT_RULE,
     // Phase 07 — Knex bare-name raw-SQL escape hatches. The receiver in
     // `db.whereRaw(sql)` shape is an arbitrary local binding (`db`, `qb`,
     // `users`, ...) so leading-identifier gating cannot witness the
@@ -2619,6 +2633,34 @@ mod tests {
                     "{lang}: `{callee}` is not bound to child_process, got {hits:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_binding_confines_a_path() {
+        let mut imports: HashMap<String, String> = HashMap::new();
+        imports.insert("sanitize".into(), "sanitize-filename".into());
+        imports.insert("sanitizeFilename".into(), "sanitize-filename".into());
+        imports.insert("sanitizeHtml".into(), "sanitize-html".into());
+        let ctx = ClassificationContext {
+            local_imports: Some(&imports),
+        };
+        let file_io = DataLabel::Sanitizer(Cap::FILE_IO);
+        for lang in ["javascript", "typescript"] {
+            for callee in ["sanitize", "sanitizeFilename"] {
+                let hits = classify_gated_matches(lang, callee, Some(&ctx));
+                assert!(
+                    hits.iter().any(|m| m.label == file_io),
+                    "{lang}: `{callee}` is bound to sanitize-filename"
+                );
+            }
+            // A `sanitize` bound elsewhere, or not bound at all, is not it.
+            let other = classify_gated_matches(lang, "sanitizeHtml", Some(&ctx));
+            assert!(!other.iter().any(|m| m.label == file_io), "{lang}");
+            let unbound = classify_gated_matches(lang, "sanitizeFileName", Some(&ctx));
+            assert!(!unbound.iter().any(|m| m.label == file_io), "{lang}");
+            let no_view = classify_gated_matches(lang, "sanitize", None);
+            assert!(!no_view.iter().any(|m| m.label == file_io), "{lang}");
         }
     }
 

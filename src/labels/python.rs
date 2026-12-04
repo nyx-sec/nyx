@@ -233,6 +233,16 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
+    // werkzeug's `secure_filename` keeps only ASCII letters, digits, `_`, `.`
+    // and `-`, so no path separator survives, and strips leading dots: its
+    // result is a single file name.  Matched on the qualified name only
+    // (`from werkzeug.utils import secure_filename` resolves to it), so a
+    // project's own `secure_filename` is not trusted.
+    LabelRule {
+        matchers: &["werkzeug.utils.secure_filename", "werkzeug.secure_filename"],
+        label: DataLabel::Sanitizer(Cap::FILE_IO),
+        case_sensitive: false,
+    },
     // ─────────── Sinks ─────────────
     // Flask sinks
     LabelRule {
