@@ -2908,6 +2908,17 @@ pub(in crate::cfg) fn push_node<'a>(
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
     }
+    let pointer_reads = if matches!(lang, "c" | "cpp")
+        && matches!(
+            kind,
+            StmtKind::Seq | StmtKind::Call | StmtKind::If | StmtKind::Loop | StmtKind::Return
+        ) {
+        scope.and_then(|s| {
+            literals::extract_c_pointer_reads(s, kind == StmtKind::Return, lang, code)
+        })
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
@@ -2977,6 +2988,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
         value_arm: false,
         cond_arith,
@@ -3107,6 +3119,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
         value_arm: false,
         cond_arith,

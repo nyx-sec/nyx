@@ -91,6 +91,13 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                     if info.membership_lookup.is_some() {
                         continue;
                     }
+                    // Skip a Rust `if` or `match` arm value that defines the
+                    // bound name (`Ok(p) => p` in `let c = match ..`).  Later
+                    // guards test that name, and folding the copy would leave
+                    // their narrowing on a value nothing reads.
+                    if info.value_arm {
+                        continue;
+                    }
                     replace_map.insert(inst.value, src);
                 }
             }

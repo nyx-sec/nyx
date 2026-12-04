@@ -1,0 +1,50 @@
+{
+  "description": "C++ calls the C input readers and string builders by the same names: fgetws and fscanf fill their buffer, and wcstombs, strncat and snprintf carry a tainted source argument into the destination.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "path_traversal",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        13,
+        13
+      ],
+      "evidence_contains": [],
+      "notes": "fgetws line narrowed with wcstombs reaches system"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        22,
+        22
+      ],
+      "evidence_contains": [],
+      "notes": "fscanf name appended with strncat reaches fopen"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        35,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "recv bytes formatted with snprintf reach system"
+    }
+  ]
+}
