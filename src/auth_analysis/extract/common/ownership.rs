@@ -345,7 +345,153 @@ pub(super) fn detect_ownership_equality_check(
     });
 }
 
-fn unwrap_parens_local(node: Node<'_>) -> Node<'_> {
+/// Go: `if me != targetID { return }`, or that comparison as one term of
+/// `err != nil || me != targetID`, as a direct statement of a function body,
+/// where `me` holds the caller's own id.  Past the guard the other operand
+/// equals the caller's id: a request id that names the caller, or the owner
+/// column of a row the caller owns.  Records an ownership check at the `if`
+/// line on that request id, or on the ids the row was looked up by, so it
+/// covers the operations after the guard.  The lookup that read the column
+/// ran before the guard and is judged as before.  A guard nested in a branch
+/// or one that falls through covers nothing.
+pub(super) fn detect_go_actor_equality_guard(
+    if_node: Node<'_>,
+    bytes: &[u8],
+    state: &mut UnitState,
+) {
+    if state.self_actor_id_vars.is_empty() {
+        return;
+    }
+    let Some(condition) = if_node.child_by_field_name("condition") else {
+        return;
+    };
+    if go_exit_guard_body(if_node, bytes).is_none() {
+        return;
+    }
+    let is_actor = |node: Node<'_>| {
+        node.kind() == "identifier" && state.self_actor_id_vars.contains(&text(node, bytes))
+    };
+    let mut subjects = Vec::new();
+    for term in chain_terms(condition, "||", bytes) {
+        if term.kind() != "binary_expression"
+            || binary_operator_text(term, bytes).as_deref() != Some("!=")
+        {
+            continue;
+        }
+        let Some((left, right)) = binary_operands(term) else {
+            continue;
+        };
+        let (left, right) = (unwrap_parens_local(left), unwrap_parens_local(right));
+        let other = match (is_actor(left), is_actor(right)) {
+            (true, false) => right,
+            (false, true) => left,
+            _ => continue,
+        };
+        // A field of a request struct (`body.UserID`) would make every other
+        // field of the same struct look related, so only a plain local counts.
+        if other.kind() != "identifier" {
+            continue;
+        }
+        let name = text(other, bytes);
+        match state.sql_scan_keys.get(&name) {
+            // A column a lookup read: the guard pins the row that lookup
+            // found, named by its row filters.  The lookup itself ran
+            // before the guard.
+            Some(Some(keys)) => subjects.extend(keys.iter().cloned()),
+            // Read by a lookup but written again since, or found by
+            // filters that are not known.
+            Some(None) => {}
+            None => {
+                let rows = state
+                    .row_derived_from
+                    .get(&name)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default();
+                for local in std::iter::once(name).chain(rows) {
+                    subjects.push(ValueRef {
+                        source_kind: ValueSourceKind::Identifier,
+                        name: local,
+                        base: None,
+                        field: None,
+                        index: None,
+                        span: span(other),
+                    });
+                }
+            }
+        }
+    }
+    if subjects.is_empty() {
+        return;
+    }
+    state.auth_checks.push(AuthCheck {
+        kind: AuthCheckKind::Ownership,
+        callee: "(actor id equality)".into(),
+        subjects,
+        span: span(if_node),
+        line: if_node.start_position().row + 1,
+        args: Vec::new(),
+        condition_text: Some(text(condition, bytes)),
+        is_route_level: false,
+        dominates_body: false,
+    });
+}
+
+/// Go: the function body an `if` guards, when the `if` is a direct statement
+/// of that body and its consequence leaves the function (`if cond { return
+/// }`).  Everything after it in the body runs only when `cond` is false.
+pub(super) fn go_exit_guard_body<'t>(if_node: Node<'t>, bytes: &[u8]) -> Option<Node<'t>> {
+    let consequence = if_node.child_by_field_name("consequence")?;
+    // A Go block wraps its statements in a `statement_list`.
+    let statements = match named_children(consequence).as_slice() {
+        [list] if list.kind() == "statement_list" => *list,
+        _ => consequence,
+    };
+    if !branch_has_early_exit(statements, bytes) {
+        return None;
+    }
+    enclosing_function_body(if_node)
+}
+
+/// The body block when `stmt` is a direct statement of a Go function, method
+/// or function literal body.
+pub(super) fn enclosing_function_body(stmt: Node<'_>) -> Option<Node<'_>> {
+    let mut parent = stmt.parent()?;
+    if parent.kind() == "statement_list" {
+        parent = parent.parent()?;
+    }
+    if parent.kind() != "block" {
+        return None;
+    }
+    let function = parent.parent()?;
+    matches!(
+        function.kind(),
+        "function_declaration" | "method_declaration" | "func_literal"
+    )
+    .then_some(parent)
+}
+
+/// The operands of a chain of `joiner` (`a || b || (c || d)` for `||`), in
+/// source order, parentheses removed.  Any other expression is one term.
+pub(super) fn chain_terms<'t>(node: Node<'t>, joiner: &str, bytes: &[u8]) -> Vec<Node<'t>> {
+    let mut terms = Vec::new();
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        let node = unwrap_parens_local(node);
+        if node.kind() == "binary_expression"
+            && binary_operator_text(node, bytes).as_deref() == Some(joiner)
+            && let Some((left, right)) = binary_operands(node)
+        {
+            stack.push(right);
+            stack.push(left);
+            continue;
+        }
+        terms.push(node);
+    }
+    terms
+}
+
+pub(super) fn unwrap_parens_local(node: Node<'_>) -> Node<'_> {
     if node.kind() == "parenthesized_expression"
         && let Some(inner) = node.named_child(0)
     {
@@ -354,7 +500,7 @@ fn unwrap_parens_local(node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn binary_operator_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+pub(super) fn binary_operator_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     if let Some(op) = node.child_by_field_name("operator") {
         let value = text(op, bytes);
         if !value.is_empty() {
@@ -373,7 +519,7 @@ fn binary_operator_text(node: Node<'_>, bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn binary_operands<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
+pub(super) fn binary_operands<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
     if let (Some(left), Some(right)) = (
         node.child_by_field_name("left"),
         node.child_by_field_name("right"),
@@ -398,7 +544,7 @@ fn resolve_else_block(alt: Node<'_>) -> Node<'_> {
     alt
 }
 
-fn branch_has_early_exit(branch: Node<'_>, bytes: &[u8]) -> bool {
+pub(super) fn branch_has_early_exit(branch: Node<'_>, bytes: &[u8]) -> bool {
     named_children(branch)
         .into_iter()
         .any(|n| node_is_early_exit(n, bytes))

@@ -1,0 +1,15 @@
+{
+  "description": "json.NewDecoder(r.Body).Decode into any; the chained decoder carries the request body",
+  "tags": ["taint", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "Low",
+      "must_match": true,
+      "line_range": [11, 11],
+      "evidence_contains": [],
+      "notes": "chained decoder form"
+    }
+  ]
+}
