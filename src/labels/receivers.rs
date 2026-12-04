@@ -11,7 +11,8 @@ pub(super) fn is_python_lang(lang: &str) -> bool {
 /// bound by `from M import n [as a]` or `import M as a` in the file being
 /// analysed (`from subprocess import check_output` makes `check_output(..)`
 /// into `subprocess.check_output`). `None` when the leading name is not an
-/// import binding or no file view is published.
+/// import binding, is bound to itself (`import os`), or no file view is
+/// published.
 ///
 /// Label rules are keyed on the qualified callee. The qualified spelling is
 /// classified in addition to the written one, so the written one keeps every
@@ -19,7 +20,7 @@ pub(super) fn is_python_lang(lang: &str) -> bool {
 pub(crate) fn python_import_qualified(text: &str) -> Option<String> {
     let end = text.find(['.', '(', '[', ' ']).unwrap_or(text.len());
     let path = crate::ssa::type_facts::file_import_path(&text[..end])?;
-    Some(format!("{path}{}", &text[end..]))
+    (path != text[..end]).then(|| format!("{path}{}", &text[end..]))
 }
 
 // ── Declared-type receiver aliases ──────────────────────────────────────────
