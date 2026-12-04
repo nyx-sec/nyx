@@ -255,6 +255,8 @@ pub(crate) fn build_cfg<'a>(
         python_returned_closure::resolve_calls(&mut bodies, tree.root_node(), code);
     }
 
+    drop_written_file_scope_literals(&mut bodies, lang);
+
     // Leading identifiers of URL-building strings (`API + id`) resolve against
     // the file's module-level string constants, now that every body exists.
     module_consts::resolve_prefix_idents(&mut bodies);
@@ -427,6 +429,62 @@ pub(crate) fn build_cfg<'a>(
         safe_lookup_fields,
         class_constant_scalars,
         java_constant_return_owners,
+    }
+}
+
+/// C / C++: forget the literal of a file-scope name (`static char cmd[] =
+/// "ls"`) that a call anywhere in the file writes through a modelled output
+/// argument: the destination of `strcpy`, `strcat` or `snprintf`
+/// ([`crate::labels::arg_propagation`]) or the buffer `fgets`, `recv` or
+/// `scanf` fills ([`crate::labels::output_param_source_positions`]).  Such a
+/// write is not a definition of the name, so the single-definition rule of
+/// the file-scope constant checks would miss it.
+fn drop_written_file_scope_literals(bodies: &mut [BodyCfg], lang: &str) {
+    if !matches!(lang, "c" | "cpp") {
+        return;
+    }
+    let Some(top) = bodies
+        .iter()
+        .position(|b| b.meta.kind == BodyKind::TopLevel)
+    else {
+        return;
+    };
+    let literals: HashSet<&str> = bodies[top]
+        .graph
+        .node_weights()
+        .filter(|info| info.taint.const_text.is_some())
+        .filter_map(|info| info.taint.defines.as_deref())
+        .collect();
+    if literals.is_empty() {
+        return;
+    }
+    let mut written: HashSet<String> = HashSet::new();
+    for info in bodies.iter().flat_map(|b| b.graph.node_weights()) {
+        let Some(callee) = info.call.callee.as_deref() else {
+            continue;
+        };
+        let to_args = crate::labels::arg_propagation(lang, callee).map(|p| p.to_args);
+        let filled = crate::labels::output_param_source_positions(lang, callee);
+        for pos in to_args.into_iter().chain(filled).flatten() {
+            for name in info.call.arg_uses.get(*pos).into_iter().flatten() {
+                if literals.contains(name.as_str()) {
+                    written.insert(name.clone());
+                }
+            }
+        }
+    }
+    if written.is_empty() {
+        return;
+    }
+    for info in bodies[top].graph.node_weights_mut() {
+        if info
+            .taint
+            .defines
+            .as_deref()
+            .is_some_and(|d| written.contains(d))
+        {
+            info.taint.const_text = None;
+        }
     }
 }
 
