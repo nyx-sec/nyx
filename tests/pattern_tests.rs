@@ -443,6 +443,14 @@ fn go_hardcoded_secret_binding_forms() {
             "const dbPassword = \"user_pass\"",
             "const formPassword = \"user_pass\"",
         ),
+        (
+            "const dbPassword = \"28P01\"",
+            "const ERRCODE_INVALID_PASSWORD = \"28P01\"",
+        ),
+        (
+            "func open() Config { return Config{Password: \"Pr0d-pa55\"} }",
+            "import \"testing\"\nfunc open(t *testing.T) Config { return Config{Password: \"Pr0d-pa55\"} }",
+        ),
     ];
     for (vulnerable, safe) in pairs {
         assert!(reported(vulnerable), "not reported: {vulnerable}");

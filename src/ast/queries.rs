@@ -204,7 +204,11 @@ impl ParsedSource<'_> {
         // to, compared with or returned under a credential name, with a value
         // that can hold a credential, is a hardcoded secret.
         if meta.id == crate::patterns::go_secrets::RULE_ID
-            && !crate::patterns::go_secrets::is_hardcoded_secret(cap_node, self.bytes)
+            && !crate::patterns::go_secrets::is_hardcoded_secret(
+                cap_node,
+                self.tree.root_node(),
+                self.bytes,
+            )
         {
             return None;
         }

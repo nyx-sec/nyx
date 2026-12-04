@@ -42,8 +42,8 @@ pub(super) const PATTERN: Pattern = Pattern {
 };
 
 /// Whether the string literal `lit` matched by [`PATTERN`] is a credential
-/// written into the source.
-pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8]) -> bool {
+/// written into the source.  `root` is the file's root node.
+pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) -> bool {
     let Some(value) = string_content(lit, code) else {
         return false;
     };
@@ -72,7 +72,28 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8]) -> bool {
     let compared = expr
         .parent()
         .is_some_and(|p| p.kind() == "binary_expression");
-    !compared || !is_plain_word_list(value)
+    if compared && is_plain_word_list(value) {
+        return false;
+    }
+    // Credentials in a test helper are fixtures, as in a `_test.go` file.
+    !imports_testing(root, code)
+}
+
+/// Whether the file imports `testing`.  Only test helpers do: the package
+/// registers test flags, so production code leaves it out.
+fn imports_testing(node: Node<'_>, code: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| match child.kind() {
+            "import_declaration" | "import_spec_list" => imports_testing(child, code),
+            "import_spec" => {
+                child
+                    .child_by_field_name("path")
+                    .and_then(|p| string_content(p, code))
+                    == Some("testing")
+            }
+            _ => false,
+        })
 }
 
 /// Lowercase words joined by `-` or `_`.
@@ -297,17 +318,18 @@ const NON_CREDENTIAL_TOKEN_QUALIFIERS: &[&str] = &[
 
 /// First words that make the name the key of a form field, query
 /// parameter, column, flag or environment variable (`formPassword`,
-/// `paramToken`): the binding holds that key, not the credential.
-const SLOT_PREFIXES: &[&str] = &[
-    "arg", "attr", "col", "column", "env", "field", "flag", "form", "json", "label", "param",
-    "query", "xml", "yaml",
+/// `paramToken`), or an error about a credential (`ErrInvalidToken`,
+/// `ERRCODE_INVALID_PASSWORD`): the binding holds that key or code.
+const NON_HOLDER_PREFIXES: &[&str] = &[
+    "arg", "attr", "col", "column", "env", "err", "errcode", "error", "field", "flag", "form",
+    "json", "label", "msg", "param", "query", "xml", "yaml",
 ];
 
 /// The last word of the name is what the binding holds: `secretPath` holds
 /// a path and `passwordMinLength` a length, while `dbPassword` and
 /// `GitHubToken` hold credentials.
 fn names_a_credential(segs: &[String]) -> Option<CredentialKind> {
-    if segs.len() > 1 && SLOT_PREFIXES.contains(&segs[0].as_str()) {
+    if segs.len() > 1 && NON_HOLDER_PREFIXES.contains(&segs[0].as_str()) {
         return None;
     }
     let (last, rest) = segs.split_last()?;
@@ -633,6 +655,8 @@ mod tests {
             "formPassword",
             "paramToken",
             "queryAPIKey",
+            "ErrInvalidToken",
+            "ERRCODE_INVALID_PASSWORD",
         ] {
             assert!(!named(name), "{name}");
         }
