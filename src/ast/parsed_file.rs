@@ -229,6 +229,27 @@ impl<'a> ParsedFile<'a> {
             }
         }
 
+        // C / C++: what each function does to the memory its pointer
+        // parameters hold, so a caller in another file can tell a release or
+        // a read from a hand-off the callee ignores.
+        if matches!(self.source.lang_slug, "c" | "cpp") {
+            let lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::C);
+            let mut by_identity: HashMap<(&str, &str, Option<u32>), &crate::cfg::BodyCfg> =
+                HashMap::new();
+            for body in self.file_cfg.function_bodies() {
+                if let Some(key) = &body.meta.func_key {
+                    by_identity.insert((&key.name, &key.container, key.disambig), body);
+                }
+            }
+            for s in &mut out {
+                if let Some(body) =
+                    by_identity.get(&(s.name.as_str(), s.container.as_str(), s.disambig))
+                {
+                    s.param_lifetimes = crate::state::lifetime::summarise_body(body, lang);
+                }
+            }
+        }
+
         #[cfg(not(feature = "dynamic"))]
         // Whether each function reads attacker input, and the calls made with
         // a value by those that do and by top-level code, so pass 2 can

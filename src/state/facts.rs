@@ -114,6 +114,20 @@ pub fn extract_findings(
                     to_state: "closed",
                 });
             }
+            TransferEventKind::MayDoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!(
+                        "variable `{var_name}` may be closed twice: the callee releases it on some paths"
+                    ),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "possibly_closed",
+                    to_state: "closed",
+                });
+            }
         }
     }
 
@@ -147,6 +161,20 @@ pub fn extract_findings(
                     machine: "resource",
                     subject: Some(var_name.to_string()),
                     from_state: "closed",
+                    to_state: "closed",
+                });
+            }
+            TransferEventKind::MayDoubleClose => {
+                findings.push(StateFinding {
+                    rule_id: "state-double-close".into(),
+                    severity: Severity::Medium,
+                    span: info.ast.span,
+                    message: format!(
+                        "variable `{var_name}` may be closed twice: the callee releases it on some paths"
+                    ),
+                    machine: "resource",
+                    subject: Some(var_name.to_string()),
+                    from_state: "possibly_closed",
                     to_state: "closed",
                 });
             }
@@ -914,6 +942,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -977,6 +1006,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());
@@ -1133,6 +1163,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let result = engine::run_forward(cfg, entry, &transfer, ProductState::initial());
         extract_findings(
@@ -1261,6 +1292,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let result = engine::run_forward(&cfg, entry, &transfer, ProductState::initial());

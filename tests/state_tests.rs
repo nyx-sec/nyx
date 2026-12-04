@@ -2400,3 +2400,88 @@ fn java_calls_before_protecting_try_leak_on_exception() {
     }
     assert_eq!(leaks.len(), 2, "{leaks:?}");
 }
+
+fn state_lines(file: &str, rule: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| d.id == rule)
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn c_callee_lifetime_summary_releases_and_reads_the_argument() {
+    // A callee that frees its parameter on every path, on some paths, through
+    // the address it is handed, further down a call chain or through
+    // recursion frees the caller's already freed pointer again; one that
+    // reads through the address reads freed memory.
+    let file = "c_lifetime_callee_release.c";
+    assert_eq!(
+        state_lines(file, "state-double-close"),
+        vec![46, 53, 60, 74, 81],
+        "double-close lines in {file}"
+    );
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        vec![67],
+        "use-after-close lines in {file}"
+    );
+    let may: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| {
+            d.id == "state-double-close"
+                && d.message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("may be closed twice")
+        })
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        may,
+        vec![53, 81],
+        "a release on some paths is a possible one"
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_clears_callees_that_never_touch_the_argument() {
+    // A callee that never evaluates the pointer, directly or through the
+    // address or a chain, a single release in a callee, and a callee that
+    // frees its own new value of the parameter.
+    assert_no_state_findings("c_lifetime_callee_release_clean.c");
+}
+
+#[test]
+fn c_callee_lifetime_summary_follows_arrays_and_structs() {
+    // `a[2] = p; f(a)` and `s.first = p; f(s)` after `free(p)` reach the
+    // freed pointer when `f` loads and frees that element.
+    let file = "c_lifetime_aggregate_release.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![30, 39]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_crosses_files() {
+    let file = "c_lifetime_cross_file_caller.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![11]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_covers_namespaces_and_delete() {
+    let file = "cpp_lifetime_namespace_delete.cpp";
+    assert_eq!(state_lines(file, "state-double-close"), vec![18]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
