@@ -121,6 +121,8 @@ const CREDENTIAL_EXTRACTOR_TYPES: &[&str] = &[
 #[derive(Default)]
 struct FileScope {
     uses: RustUseMap,
+    may_shadow_string: bool,
+    may_shadow_format: bool,
     /// Names of the types and modules the file defines itself, in any of its
     /// inline modules.  Such a name shadows a glob import of the same name,
     /// and a path that starts at one of the file's modules is the project's
@@ -153,12 +155,96 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
     let mut own_items = BTreeSet::new();
     collect_own_items(tree.root_node(), code, &mut own_items);
     let scope = FileScope {
+        may_shadow_string: may_shadow_string(tree, code, &uses),
+        may_shadow_format: !uses.wildcards.is_empty()
+            || uses.aliases.contains_key("format")
+            || code.windows(11).any(|w| w == b"macro_rules")
+            || code.windows(9).any(|w| w == b"macro_use"),
         manifest_actix: has(DetectedFramework::ActixWeb),
         rocket,
         uses,
         own_items,
     };
     FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
+}
+
+/// The literal-match proof calls methods on a standard string. A type
+/// parameter, local item or glob import can replace its prelude name.
+fn may_shadow_string(tree: &Tree, code: &[u8], uses: &RustUseMap) -> bool {
+    if !uses.wildcards.is_empty()
+        || uses.aliases.get("String").is_some_and(|path| {
+            !matches!(
+                path.as_str(),
+                "std::string::String" | "alloc::string::String"
+            )
+        })
+    {
+        return true;
+    }
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "type_item"
+                | "trait_item"
+                | "type_parameter"
+                | "associated_type"
+        ) && node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(code).ok())
+            == Some("String")
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+pub(super) fn unshadowed_string() -> bool {
+    FILE_SCOPE.with(|c| !c.borrow().may_shadow_string)
+}
+
+/// A single `format!("...{}...", value)`. The macro identifier occupies
+/// no operand position and the format string reads no implicit variable.
+pub(super) fn plain_format_macro(node: Node<'_>, code: &[u8]) -> bool {
+    if node.kind() != "macro_invocation"
+        || FILE_SCOPE.with(|c| c.borrow().may_shadow_format)
+        || node
+            .child_by_field_name("macro")
+            .and_then(|n| n.utf8_text(code).ok())
+            != Some("format")
+    {
+        return false;
+    }
+    let Some(tokens) = node.named_child(1).filter(|n| n.kind() == "token_tree") else {
+        return false;
+    };
+    if tokens.named_child_count() != 2 {
+        return false;
+    }
+    let Some(literal) = tokens
+        .named_child(0)
+        .filter(|n| n.kind() == "string_literal")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some(arg) = tokens
+        .named_child(1)
+        .filter(|n| n.kind() == "identifier")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some((left, right)) = literal.split_once("{}") else {
+        return false;
+    };
+    arg != "format" && !left.contains(['{', '}', '\\']) && !right.contains(['{', '}', '\\'])
 }
 
 /// Names of the type and module items declared in `scope` and in the inline

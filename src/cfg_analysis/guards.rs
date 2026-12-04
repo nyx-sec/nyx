@@ -903,6 +903,8 @@ fn ssa_operand_constant(
     outer_parts: &[&str],
 ) -> bool {
     let cfg = ctx.cfg;
+    let mut saw_bounded_arm = false;
+    let mut deferred_format_name = false;
     let mut visited: HashSet<(SsaValue, Option<NodeIndex>)> = HashSet::new();
     let mut stack = vec![(root, Some(sink))];
     while let Some((v, use_node)) = stack.pop() {
@@ -937,6 +939,23 @@ fn ssa_operand_constant(
         let Some(inst) = find_inst(&facts.ssa, v) else {
             return false;
         };
+        // A finite Rust identifier match can choose a column, but cannot
+        // introduce arbitrary SQL text. Check the same operand and receiver
+        // proof as taint transfer on every path through this value.
+        if let Some(proof) = cfg[inst.cfg_node].literal_arm_value {
+            let mut sink_caps = Cap::empty();
+            for label in &cfg[sink].taint.labels {
+                if let DataLabel::Sink(caps) = label {
+                    sink_caps |= *caps;
+                }
+            }
+            if sink_caps == Cap::SQL_QUERY
+                && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts)
+            {
+                saw_bounded_arm = true;
+                continue;
+            }
+        }
         // CFG-node-level Source label: a `SsaOp::Call` can be the lowering
         // of a Source-labeled CFG node (`file_get_contents`, `env::var`,
         // `readline`, …).  Such a call's result is tainted user input, not a
@@ -976,6 +995,13 @@ fn ssa_operand_constant(
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
                 }
+                if name == "format"
+                    && matches!(inst.op, SsaOp::Param { .. })
+                    && use_node.is_some_and(|n| cfg[n].plain_rust_format_macro)
+                {
+                    deferred_format_name = true;
+                    continue;
+                }
                 let syntax_only = use_node.is_some_and(|n| {
                     rust_name_is_path_or_method(ctx.lang, name, node_text(cfg, ctx.source_bytes, n))
                 });
@@ -993,7 +1019,7 @@ fn ssa_operand_constant(
             SsaOp::FieldProj { receiver, .. } => stack.push((*receiver, None)),
         }
     }
-    true
+    !deferred_format_name || saw_bounded_arm
 }
 
 /// True when node `n` passes `name` only to calls that return a literal on

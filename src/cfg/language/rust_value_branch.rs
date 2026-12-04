@@ -249,12 +249,31 @@ fn literal_arm_value(tail: Node, code: &[u8]) -> Option<LiteralArmValue> {
     if arm.fkind() != "match_arm" || arm.child_by_field_name("value")? != value {
         return None;
     }
+    // Constructing the fallback from a literal identifier preserves its
+    // exact value on the standard String type.
+    if tail.fkind() == "call_expression"
+        && tail
+            .child_by_field_name("function")
+            .and_then(|n| n.utf8_text(code).ok())
+            == Some("String::from")
+        && crate::cfg::rust_request::unshadowed_string()
+        && let Some(args) = tail.child_by_field_name("arguments")
+        && args.named_child_count() == 1
+        && let Some(arg) = args.named_child(0)
+        && arg.fkind() == "string_literal"
+        && literal_pattern(arg, code) == Some(true)
+    {
+        return Some(LiteralArmValue::Scalar);
+    }
     let pattern = arm.child_by_field_name("pattern")?;
     let strings = literal_pattern(pattern, code)?;
     let scrutinee = arm.parent()?.parent()?.child_by_field_name("value")?;
     let (subject, via_method) = matched_local(scrutinee, code, strings)?;
     let (output, _) = matched_local(tail, code, strings)?;
     if subject != output {
+        return None;
+    }
+    if via_method && !crate::cfg::rust_request::unshadowed_string() {
         return None;
     }
     Some(if via_method {

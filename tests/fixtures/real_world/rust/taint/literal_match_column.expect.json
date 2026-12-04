@@ -20,6 +20,17 @@
       "evidence_contains": [],
       "must_match": false,
       "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true
     }
   ]
 }

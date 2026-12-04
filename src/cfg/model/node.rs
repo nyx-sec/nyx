@@ -495,6 +495,9 @@ pub struct NodeInfo {
     /// a Rust format-macro sink, so non-format nodes are unperturbed.
     #[serde(default)]
     pub format_macro_method_idents: Vec<String>,
+    /// Direct standard format macro with a plain placeholder and one named operand.
+    #[serde(default)]
+    pub plain_rust_format_macro: bool,
 
     /// Go map-membership lookup bound to a boolean result: `_, ok := m[k]`,
     /// `v, ok := m[k]`, or `ok := m[k]` on a `map[K]bool`.  Lets the taint
