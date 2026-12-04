@@ -166,7 +166,7 @@ pub(super) fn reconstruct_flow_path(
                     SsaOp::Phi(operands) => {
                         let vals: SmallVec<[SsaValue; 4]> =
                             operands.iter().map(|(_, v)| *v).collect();
-                        match pick_tainted_operand(&vals, origin, ssa) {
+                        match pick_phi_operand(&vals, origin, ssa) {
                             Some(v) => {
                                 current = v;
                                 continue;
@@ -230,7 +230,7 @@ pub(super) fn reconstruct_flow_path(
                     op_kind: FlowStepKind::Phi,
                 });
                 let vals: SmallVec<[SsaValue; 4]> = operands.iter().map(|(_, v)| *v).collect();
-                match pick_tainted_operand(&vals, origin, ssa) {
+                match pick_phi_operand(&vals, origin, ssa) {
                     Some(v) => current = v,
                     None => break,
                 }
@@ -294,13 +294,32 @@ fn pick_tainted_operand(
             return Some(op);
         }
     }
-    // Then one whose definitions lead back to it: a phi joining a constant
-    // arm and a tainted arm must follow the tainted one.
-    operands
+    // Fallback: pick first (heuristic)
+    operands.first().copied()
+}
+
+/// Pick the phi operand to follow.  Only one operand flows on a given path,
+/// so prefer one whose definitions lead back to the origin: a phi joining a
+/// constant arm and a tainted arm must follow the tainted one.  Assignments
+/// and calls combine their operands and keep the choice of
+/// [`pick_tainted_operand`], which also decides the source a flow from
+/// several sources is shown with.
+fn pick_phi_operand(
+    operands: &[SsaValue],
+    origin: &crate::taint::domain::TaintOrigin,
+    ssa: &SsaBody,
+) -> Option<SsaValue> {
+    let direct = operands
         .iter()
         .copied()
-        .find(|&op| reaches_origin(op, origin.node, ssa))
-        // Fallback: pick first (heuristic)
+        .find(|&op| ssa.def_of(op).cfg_node == origin.node);
+    direct
+        .or_else(|| {
+            operands
+                .iter()
+                .copied()
+                .find(|&op| reaches_origin(op, origin.node, ssa))
+        })
         .or_else(|| operands.first().copied())
 }
 
