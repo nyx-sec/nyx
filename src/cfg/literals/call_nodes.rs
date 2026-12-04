@@ -499,6 +499,41 @@ pub(in crate::cfg) fn call_ident_of<'a>(n: Node<'a>, lang: &str, code: &'a [u8])
     }
 }
 
+/// Go: whether a chain level above the gated `inner` call is itself a sink
+/// of `caps` on the receiver `inner` is called on.  GORM chains pass the
+/// builder along, so `db.Where("a = ?", v).Order(col).Find(&out)` calls
+/// `db.Order` with its own SQL text.  The gate of `inner` describes only
+/// `inner`'s arguments, so a chain with a second sink level is not judged by
+/// it.
+pub(in crate::cfg) fn go_chain_has_sink_above(
+    outer: Node,
+    inner: Node,
+    inner_callee: &str,
+    caps: crate::labels::Cap,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> bool {
+    let receiver = inner_callee.rsplit_once('.').map_or("", |(r, _)| r);
+    std::iter::once(outer)
+        .chain(chain_receiver_calls(outer, "go"))
+        .take_while(|c| c.id() != inner.id())
+        .filter_map(|c| {
+            c.child_by_field_name("function")?
+                .child_by_field_name("field")
+        })
+        .filter_map(|m| text_of(m, code))
+        .any(|method| {
+            let callee = if receiver.is_empty() {
+                method
+            } else {
+                format!("{receiver}.{method}")
+            };
+            crate::labels::classify_all("go", &callee, extra)
+                .iter()
+                .any(|l| matches!(l, crate::labels::DataLabel::Sink(c) if c.intersects(caps)))
+        })
+}
+
 /// The calls whose results a method chain passes through, innermost last:
 /// for `Popen([...]).wait()` called on `.wait()`, the `Popen([...])` call.
 /// Empty when `outer` is not a call on a call.

@@ -523,6 +523,38 @@ fn chained_builder_rebinds_to_middle_gated_location_sink() {
     );
 }
 
+/// Go `db.QueryRow(sql, v).Scan(&x)` classifies on its head.  The node binds
+/// to the `QueryRow` call, so the gate's SQL position indexes that call's
+/// arguments and the bound value is not a payload.  A GORM chain whose later
+/// level is a SQL sink of its own (`.Order(col)`) keeps the outer call.
+#[test]
+fn go_chained_sql_sink_rebinds_unless_another_level_is_a_sink() {
+    let src = b"package p\n\nfunc f(id string, col string) {\n\tdb.QueryRow(\"SELECT n FROM t WHERE id = ?\", id).Scan(&n)\n\tdb.Where(\"a = ?\", id).Order(col).Find(&out)\n}\n";
+    let ts_lang = Language::from(tree_sitter_go::LANGUAGE);
+    let (cfg, _) = parse_and_build(src, "go", ts_lang);
+
+    let calls: Vec<_> = cfg
+        .node_indices()
+        .map(|n| &cfg[n])
+        .filter(|info| info.kind == StmtKind::Call)
+        .collect();
+    let query_row = calls
+        .iter()
+        .find(|info| info.call.callee.as_deref() == Some("db.QueryRow"))
+        .expect("the QueryRow chain binds to its head call");
+    assert_eq!(query_row.call.sink_payload_args.as_deref(), Some(&[0][..]));
+    assert_eq!(
+        query_row.call.arg_uses,
+        vec![Vec::<String>::new(), vec!["id".to_string()]]
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|info| info.call.callee.as_deref() != Some("db.Where")),
+        "the Where chain must not bind to its head while .Order is a sink too"
+    );
+}
+
 /// Interpolated inner SQL: the same wrapper shape but the inner query payload
 /// is a `${…}` template (non-const).  The recorded `HoistedSink` must leave
 /// payload position 0 non-literal so the syntactic payload-const suppression

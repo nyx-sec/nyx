@@ -4074,6 +4074,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// keeps the `.on` arguments while the SSRF gate is `http.get`'s), the two
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
+///
+/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
+/// when the callee is a call on the outer callee's receiver chain, the node
+/// records that call's arguments, so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4083,6 +4087,13 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
+                || (lang == Lang::Go
+                    && info.call.callee.as_deref().is_some_and(|callee| {
+                        let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+                        outer
+                            .strip_prefix(callee)
+                            .is_some_and(|rest| rest.starts_with('('))
+                    }))
         }
     }
 }

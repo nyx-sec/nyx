@@ -876,7 +876,9 @@ pub(in crate::cfg) fn push_node<'a>(
     // The gate's payload positions and the literal-SQL check refer to the sink
     // call's arguments, so rebind to that call the way the block below does
     // for an unclassified outer call.
-    if matches!(lang, "python" | "rust")
+    //
+    // Go `db.QueryRow(sql, v).Scan(&x)` classifies on its head the same way.
+    if matches!(lang, "python" | "rust" | "go")
         && text.contains('(')
         && labels.iter().any(|l| matches!(l, DataLabel::Sink(_)))
         && let Some(outer) = call_ast
@@ -885,19 +887,29 @@ pub(in crate::cfg) fn push_node<'a>(
         && {
             let inner_gates =
                 classify_gated_sink(lang, &inner_callee_text, |_| None, |_| None, |_| false);
-            // Rust: the outer sink keeps its own arguments unless the inner
-            // gate is the same sink class (`sqlx::query(sql).bind(v)`).  A
-            // different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
-            // must not displace the outer sink's argument scan.
+            let outer_caps = labels.iter().fold(Cap::empty(), |acc, l| match l {
+                DataLabel::Sink(c) => acc | *c,
+                _ => acc,
+            });
+            // Rust and Go: the outer sink keeps its own arguments unless the
+            // inner gate is the same sink class (`sqlx::query(sql).bind(v)`).
+            // A different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
+            // must not displace the outer sink's argument scan.  Go also keeps
+            // the scan when another level of the chain is a sink of its own.
             !inner_gates.is_empty()
-                && (lang != "rust"
-                    || inner_gates.iter().any(|g| match g.label {
-                        DataLabel::Sink(c) => labels.iter().any(|l| match l {
-                            DataLabel::Sink(oc) => !(*oc & c).is_empty(),
-                            _ => false,
-                        }),
-                        _ => false,
-                    }))
+                && (lang == "python"
+                    || inner_gates
+                        .iter()
+                        .any(|g| matches!(g.label, DataLabel::Sink(c) if c.intersects(outer_caps))))
+                && (lang != "go"
+                    || !literals::go_chain_has_sink_above(
+                        outer,
+                        inner,
+                        &inner_callee_text,
+                        outer_caps,
+                        code,
+                        extra,
+                    ))
         }
     {
         call_ast = Some(inner);
