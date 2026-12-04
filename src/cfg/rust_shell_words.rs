@@ -245,9 +245,9 @@ pub(super) fn safe_shell_spawn(n: Node, code: &[u8]) -> bool {
         };
         let io_name = factory.strip_prefix("std::process::").unwrap_or(factory);
         if !matches!(io_name, "Stdio::piped" | "Stdio::null" | "Stdio::inherit")
-            || !io
+            || io
                 .child_by_field_name("arguments")
-                .is_some_and(|a| a.named_child_count() == 0)
+                .is_none_or(|args| args.named_child_count() != 0)
         {
             return false;
         }
