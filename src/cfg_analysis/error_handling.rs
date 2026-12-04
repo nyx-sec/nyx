@@ -621,6 +621,7 @@ pub fn noreturn_function_names(
     bodies: &[BodyCfg],
     lang: Lang,
     tree: &tree_sitter::Tree,
+    code: &[u8],
 ) -> LocalFunctionFacts {
     let mut facts = LocalFunctionFacts::default();
     #[cfg(feature = "dynamic")]
@@ -664,12 +665,25 @@ pub fn noreturn_function_names(
                 && (seeds_noreturn_helper(&b.graph[i]) || b.graph.neighbors(i).next().is_none())
         })
     });
-    if !any_seed {
+    if lang != Lang::Go && !any_seed {
         return facts;
     }
+    let mut go_exits = HashSet::new();
     if lang == Lang::Go {
         let mut deferring = HashSet::new();
-        collect_go_detached_calls(tree.root_node(), &mut facts.detached_calls, &mut deferring);
+        let root = tree.root_node();
+        crate::cfg::with_go_imports(crate::cfg::go_imports(root, code), || {
+            collect_go_call_facts(
+                root,
+                code,
+                &mut facts.detached_calls,
+                &mut deferring,
+                &mut go_exits,
+            )
+        });
+        if go_exits.is_empty() {
+            return facts;
+        }
         let rebound: HashSet<&str> = bodies
             .iter()
             .flat_map(|b| body_bound_names(&b.graph, &b.meta.params, &[]))
@@ -724,7 +738,12 @@ pub fn noreturn_function_names(
             detached: Some(&facts.detached_calls),
             bound: &bound[i],
         };
-        if body_never_returns(body, &calls, recover_present) {
+        if body_never_returns(
+            body,
+            &calls,
+            recover_present,
+            (lang == Lang::Go).then_some(&go_exits),
+        ) {
             facts.noreturn.insert(name.to_string());
             queue.extend(callers[i].iter().copied());
         }
@@ -735,19 +754,25 @@ pub fn noreturn_function_names(
 /// Records the span of the call of every Go `go` and `defer` statement under
 /// `root` in `detached`, and the span of each function that defers a call
 /// in `deferring`.
-fn collect_go_detached_calls(
+fn collect_go_call_facts(
     root: tree_sitter::Node,
+    code: &[u8],
     detached: &mut HashSet<(usize, usize)>,
     deferring: &mut HashSet<(usize, usize)>,
+    exits: &mut HashSet<(usize, usize)>,
 ) {
     let mut stack = vec![(root, None)];
     while let Some((node, func)) = stack.pop() {
         let func = match node.kind() {
             "function_declaration" | "method_declaration" | "func_literal" => {
+                crate::cfg::enter_go_function(node, code);
                 Some((node.start_byte(), node.end_byte()))
             }
             _ => func,
         };
+        if node.kind() == "call_expression" && go_process_exit(node, code) {
+            exits.insert((node.start_byte(), node.end_byte()));
+        }
         if matches!(node.kind(), "go_statement" | "defer_statement") {
             if let Some(call) = node.named_child(0) {
                 detached.insert((call.start_byte(), call.end_byte()));
@@ -761,6 +786,40 @@ fn collect_go_detached_calls(
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor).map(|c| (c, func)));
     }
+}
+
+/// Only a resolved process-terminating package function proves that a Go
+/// helper stops its caller. Application methods with the same spelling may
+/// return normally, even when the CFG's direct-call heuristic cut the edge.
+fn go_process_exit(call: tree_sitter::Node, code: &[u8]) -> bool {
+    let Some(callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let Some(recv) = callee
+        .child_by_field_name("operand")
+        .filter(|n| n.kind() == "identifier")
+    else {
+        return false;
+    };
+    let Some(package) = recv
+        .utf8_text(code)
+        .ok()
+        .and_then(crate::cfg::go_import_binding)
+    else {
+        return false;
+    };
+    let name = callee
+        .child_by_field_name("field")
+        .and_then(|field| field.utf8_text(code).ok());
+    matches!(
+        (package.path.as_str(), name),
+        ("os", Some("Exit"))
+            | ("runtime", Some("Goexit"))
+            | (
+                "log",
+                Some("Fatal" | "Fatalf" | "Fatalln" | "Panic" | "Panicf" | "Panicln")
+            )
+    )
 }
 
 /// Some path from `body`'s entry reaches its Exit node.
@@ -782,7 +841,12 @@ fn exit_reachable(body: &BodyCfg) -> bool {
 
 /// No path from `body`'s entry reaches its Exit node, and some path ends
 /// in a never-returning call that no handler of the body catches.
-fn body_never_returns(body: &BodyCfg, calls: &LocalCalls, recover_present: bool) -> bool {
+fn body_never_returns(
+    body: &BodyCfg,
+    calls: &LocalCalls,
+    recover_present: bool,
+    go_exits: Option<&HashSet<(usize, usize)>>,
+) -> bool {
     let cfg = &body.graph;
     let mut visited = HashSet::new();
     let mut stack = vec![body.entry];
@@ -810,7 +874,15 @@ fn body_never_returns(body: &BodyCfg, calls: &LocalCalls, recover_present: bool)
             // Cut by name, but the local function of that name returns.
             return false;
         }
-        if dead_end_call || seeds_noreturn_helper(info) || calls.calls_noreturn(info) {
+        let trusted_exit = go_exits.map_or_else(
+            || dead_end_call || seeds_noreturn_helper(info),
+            |spans| spans.contains(&info.ast.span),
+        );
+        let exits = trusted_exit || calls.calls_noreturn(info);
+        if dead_end_call && !exits {
+            return false;
+        }
+        if exits {
             if recover_present && info.call.callee.as_deref() == Some("panic") {
                 return false;
             }

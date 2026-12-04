@@ -1091,7 +1091,8 @@ fn unguarded_sink_file_quality(
     let lang = Lang::from_slug(lang_str).unwrap();
     let module_constants = module_constant_names(&file_cfg.bodies);
     let module_constant_collections = module_constant_collection_names(&file_cfg.bodies);
-    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree);
+    let noreturn_functions =
+        error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree, src);
     let input_bodies = input_reachable_bodies(&file_cfg.bodies, &file_cfg.entry_kinds, &tree, src);
     // The file's summaries stand in for the scan's pass 1.
     let mut summaries = crate::cfg::export_summaries(&file_cfg.summaries, "src/app", lang_str);
@@ -5041,7 +5042,8 @@ fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -
     let tree = parser.parse(src, None).unwrap();
     let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
     let lang = Lang::from_slug(lang_str).unwrap();
-    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree);
+    let noreturn_functions =
+        error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree, src);
     let mut out = Vec::new();
     for body in &file_cfg.bodies {
         #[cfg(feature = "dynamic")]
@@ -5227,6 +5229,34 @@ func run(p string) {
 }
 ";
     assert!(error_fallthrough_file_lines(logs_then_exits, "go", go_lang()).is_empty());
+}
+
+#[test]
+fn error_fallthrough_go_helper_requires_resolved_exit() {
+    for (declaration, call, returns) in [
+        ("", "os.Exit(1)", false),
+        ("", "stdlog.Fatalf(\"error: %v\", err)", false),
+        (
+            "type reporter struct{}; func (reporter) Fatal(error) {}",
+            "var l reporter; l.Fatal(err)",
+            true,
+        ),
+        (
+            "type sink struct{}; func (sink) Exit(int) {}",
+            "var os sink; os.Exit(1)",
+            true,
+        ),
+        ("", "external.Fatal(err)", true),
+    ] {
+        let source = format!(
+            "package app\nimport (\"os\"; stdlog \"log\"; \"sample.org/external\")\n{declaration}\nfunc stop(err error) {{ {call} }}\nfunc run(path string) {{\n f,err:=os.Open(path)\n if err!=nil {{ stop(err) }}\n os.Remove(f.Name())\n}}"
+        );
+        assert_eq!(
+            !error_fallthrough_file_lines(source.as_bytes(), "go", go_lang()).is_empty(),
+            returns,
+            "{call}"
+        );
+    }
 }
 
 #[test]

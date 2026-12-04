@@ -423,6 +423,7 @@ impl ParsedFile<'_> {
             &self.file_cfg.bodies,
             caller_lang,
             &self.source.tree,
+            self.source.bytes,
         );
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
