@@ -329,6 +329,24 @@ pub(in crate::taint::ssa_transfer) fn path_view_root_from_source(
         .any(|v| value_derives_from_source(v, ssa, cfg, state, &mut seen))
 }
 
+/// True when a Rust `p.strip_prefix(root)` test compares against a root the
+/// caller may choose: a condition variable other than the receiver `p`
+/// carries taint.  Passing such a test proves nothing about `p`.
+pub(in crate::taint::ssa_transfer) fn strip_prefix_root_tainted(
+    cond_text: &str,
+    effective_vars: &[String],
+    ssa: &SsaBody,
+    block: BlockId,
+    state: &SsaTaintState,
+) -> bool {
+    let receiver = crate::abstract_interp::path_domain::strip_prefix_receiver(cond_text);
+    effective_vars
+        .iter()
+        .filter(|name| Some(name.as_str()) != receiver)
+        .filter_map(|name| reaching_def_at_block_end(name, ssa, block))
+        .any(|v| state.get(v).is_some_and(|t| !t.caps.is_empty()))
+}
+
 fn value_derives_from_source(
     v: SsaValue,
     ssa: &SsaBody,

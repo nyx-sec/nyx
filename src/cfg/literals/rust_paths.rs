@@ -17,6 +17,7 @@ const MAX_DEPTH: u32 = 12;
 /// file.  Only nodes that already name a `file_name` call or carry a rooted
 /// string prefix are looked at.
 pub(in crate::cfg) fn mark_rust_path_shapes(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    let mut names: Option<StdPathNames> = None;
     for body in bodies.iter_mut() {
         for info in body.graph.node_weights_mut() {
             let leaf_candidate = info
@@ -38,8 +39,14 @@ pub(in crate::cfg) fn mark_rust_path_shapes(bodies: &mut [BodyCfg], root: Node, 
             else {
                 continue;
             };
+            // A `mut` binding can change through `push_str`, a `&mut`
+            // argument or a closure, none of which the SSA form sees.
+            if in_mutable_binding(value) {
+                continue;
+            }
             if leaf_candidate {
-                info.path_leaf_value = is_path_leaf(value, code, 0);
+                let names = *names.get_or_insert_with(|| std_path_names(root, code));
+                info.path_leaf_value = is_path_leaf(value, code, names, 0);
             }
             if format_candidate {
                 info.format_path_root = format_path_template(value, code)
@@ -52,9 +59,10 @@ pub(in crate::cfg) fn mark_rust_path_shapes(bodies: &mut [BodyCfg], root: Node, 
     }
 }
 
-/// The expression whose value the node binds: the value of `let x = <v>;`,
-/// the right side of `x = <v>`, or the node itself when it is an expression
-/// (a function's tail expression).
+/// The expression whose value the node binds: the value of `let x = <v>;`
+/// or the node itself when it is an expression (a function's tail
+/// expression).  An assignment `x = <v>` writes a `mut` variable and is not
+/// read.
 fn bound_value(stmt: Node) -> Option<Node> {
     let stmt = if stmt.fkind() == "expression_statement" {
         stmt.named_child(0)?
@@ -63,11 +71,176 @@ fn bound_value(stmt: Node) -> Option<Node> {
     };
     match stmt.fkind() {
         "let_declaration" => stmt.child_by_field_name("value"),
-        "assignment_expression" => stmt.child_by_field_name("right"),
         "call_expression" | "try_expression" | "match_expression" | "macro_invocation" => {
             Some(stmt)
         }
         _ => None,
+    }
+}
+
+/// True when `value` is, or sits inside, the value of a `let` that binds a
+/// `mut` name, or the right side of an assignment.  Walks up to the
+/// enclosing statement.
+fn in_mutable_binding(value: Node) -> bool {
+    let mut cur = value;
+    while let Some(parent) = cur.parent() {
+        match parent.fkind() {
+            "let_declaration" => {
+                let mut cursor = parent.walk();
+                let mutable = parent
+                    .children(&mut cursor)
+                    .any(|c| c.fkind() == "mutable_specifier");
+                return mutable
+                    || parent
+                        .child_by_field_name("pattern")
+                        .is_some_and(pattern_has_mut);
+            }
+            "assignment_expression" | "compound_assignment_expr" => return true,
+            "expression_statement" | "function_item" | "closure_expression" => return false,
+            _ => cur = parent,
+        }
+    }
+    false
+}
+
+fn pattern_has_mut(pattern: Node) -> bool {
+    let mut stack = vec![pattern];
+    while let Some(n) = stack.pop() {
+        if matches!(n.fkind(), "mut_pattern" | "mutable_specifier") {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.children(&mut cursor));
+    }
+    false
+}
+
+/// Which of `Path` and `PathBuf` name the `std::path` types in this file.
+/// Neither is in the prelude, so an unqualified `Path::new` is the std type
+/// only when every `use` that binds the name takes it from `std::path` (or a
+/// `std::path::*` glob is the only glob) and no item of the file is itself
+/// called `Path`.
+#[derive(Clone, Copy, Default)]
+struct StdPathNames {
+    path: bool,
+    path_buf: bool,
+}
+
+fn std_path_names(root: Node, code: &[u8]) -> StdPathNames {
+    #[derive(Default)]
+    struct Seen {
+        std_binding: bool,
+        other_binding: bool,
+        defined: bool,
+    }
+    let mut seen = [Seen::default(), Seen::default()];
+    let (mut std_glob, mut other_glob) = (false, false);
+    let slot = |name: &str| match name {
+        "Path" => Some(0),
+        "PathBuf" => Some(1),
+        _ => None,
+    };
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "use_declaration" => {
+                let mut bindings = Vec::new();
+                if let Some(arg) = n.child_by_field_name("argument") {
+                    use_bindings(arg, "", code, &mut bindings);
+                }
+                for (name, path) in bindings {
+                    let path = path.strip_prefix("::").unwrap_or(&path);
+                    if name == "*" {
+                        if path == "std::path::*" {
+                            std_glob = true;
+                        } else {
+                            other_glob = true;
+                        }
+                    } else if let Some(i) = slot(&name) {
+                        if path == format!("std::path::{name}") {
+                            seen[i].std_binding = true;
+                        } else {
+                            seen[i].other_binding = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            "struct_item" | "enum_item" | "union_item" | "type_item" | "trait_item"
+            | "mod_item" | "macro_definition" => {
+                if let Some(i) = n
+                    .child_by_field_name("name")
+                    .and_then(|id| text_of(id, code))
+                    .and_then(|t| slot(&t))
+                {
+                    seen[i].defined = true;
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    let resolves =
+        |s: &Seen| !s.defined && !s.other_binding && (s.std_binding || (std_glob && !other_glob));
+    StdPathNames {
+        path: resolves(&seen[0]),
+        path_buf: resolves(&seen[1]),
+    }
+}
+
+/// The `(bound name, full path)` pairs a `use` tree brings into scope; a
+/// glob binds `*`.  `use a::{b, c as d}` gives `(b, a::b)` and `(d, a::c)`.
+fn use_bindings(n: Node, prefix: &str, code: &[u8], out: &mut Vec<(String, String)>) {
+    let join = |p: &str, rest: &str| {
+        if p.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{p}::{rest}")
+        }
+    };
+    let compact = |n: Node| text_of(n, code).map(|t| t.split_whitespace().collect::<String>());
+    match n.fkind() {
+        "identifier" | "scoped_identifier" | "crate" | "super" | "self" => {
+            let Some(path) = compact(n) else { return };
+            let name = path.rsplit("::").next().unwrap_or(&path).to_string();
+            out.push((name, join(prefix, &path)));
+        }
+        "use_as_clause" => {
+            let (Some(path), Some(alias)) = (
+                n.child_by_field_name("path").and_then(compact),
+                n.child_by_field_name("alias")
+                    .and_then(|a| text_of(a, code)),
+            ) else {
+                return;
+            };
+            out.push((alias, join(prefix, &path)));
+        }
+        "use_wildcard" => {
+            let path = n
+                .named_child(0)
+                .and_then(compact)
+                .map(|p| join(prefix, &p))
+                .unwrap_or_else(|| prefix.to_string());
+            out.push(("*".to_string(), join(&path, "*")));
+        }
+        "scoped_use_list" => {
+            let path = n
+                .child_by_field_name("path")
+                .and_then(compact)
+                .map(|p| join(prefix, &p))
+                .unwrap_or_else(|| prefix.to_string());
+            if let Some(list) = n.child_by_field_name("list") {
+                use_bindings(list, &path, code, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = n.walk();
+            for child in n.named_children(&mut cursor) {
+                use_bindings(child, prefix, code, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -77,7 +250,7 @@ fn bound_value(stmt: Node) -> Option<Node> {
 /// single normal component: never `..` or `.`, never a separator, never a
 /// root.  A `file_name` method on any other receiver is not read: a
 /// multipart field's `file_name()` is the client's own text.
-fn is_path_leaf(n: Node, code: &[u8], depth: u32) -> bool {
+fn is_path_leaf(n: Node, code: &[u8], names: StdPathNames, depth: u32) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -85,31 +258,31 @@ fn is_path_leaf(n: Node, code: &[u8], depth: u32) -> bool {
     match n.fkind() {
         "try_expression" => n
             .named_child(0)
-            .is_some_and(|inner| is_path_leaf(inner, code, depth + 1)),
-        "match_expression" => is_leaf_match(n, code, depth),
+            .is_some_and(|inner| is_path_leaf(inner, code, names, depth + 1)),
+        "match_expression" => is_leaf_match(n, code, names, depth),
         "call_expression" => {
             let Some((receiver, method, args)) = method_call(n, code) else {
                 return false;
             };
             match method.as_str() {
-                "file_name" => args.is_empty() && is_std_path(receiver, code, depth + 1),
+                "file_name" => args.is_empty() && is_std_path(receiver, code, names, depth + 1),
                 "and_then" | "map" => {
                     args.len() == 1
                         && is_conversion_closure(args[0], code)
-                        && is_path_leaf(receiver, code, depth + 1)
+                        && is_path_leaf(receiver, code, names, depth + 1)
                 }
                 "unwrap_or" => {
                     args.len() == 1
                         && is_plain_name_literal(args[0], code)
-                        && is_path_leaf(receiver, code, depth + 1)
+                        && is_path_leaf(receiver, code, names, depth + 1)
                 }
                 "expect" => {
                     args.len() == 1
                         && args[0].fkind() == "string_literal"
-                        && is_path_leaf(receiver, code, depth + 1)
+                        && is_path_leaf(receiver, code, names, depth + 1)
                 }
                 m if args.is_empty() && is_leaf_conversion(m) => {
-                    is_path_leaf(receiver, code, depth + 1)
+                    is_path_leaf(receiver, code, names, depth + 1)
                 }
                 _ => false,
             }
@@ -138,11 +311,11 @@ fn is_leaf_conversion(method: &str) -> bool {
 }
 
 /// `match <leaf> { Some(n) => <n converted>, None => <diverges or literal> }`.
-fn is_leaf_match(n: Node, code: &[u8], depth: u32) -> bool {
+fn is_leaf_match(n: Node, code: &[u8], names: StdPathNames, depth: u32) -> bool {
     let Some(scrutinee) = n.child_by_field_name("value") else {
         return false;
     };
-    if !is_path_leaf(scrutinee, code, depth + 1) {
+    if !is_path_leaf(scrutinee, code, names, depth + 1) {
         return false;
     }
     let Some(block) = n.child_by_field_name("body") else {
@@ -237,9 +410,10 @@ fn is_conversion_of(n: Node, name: &str, code: &[u8], depth: u32) -> bool {
     }
 }
 
-/// A `Path` built from a value: `Path::new(x)`, `PathBuf::from(x)` (any
-/// `std::path::` qualification), optionally viewed through `as_path()`.
-fn is_std_path(n: Node, code: &[u8], depth: u32) -> bool {
+/// A `Path` built from a value: `std::path::Path::new(x)` or
+/// `std::path::PathBuf::from(x)`, or the unqualified form when the file's
+/// `Path` / `PathBuf` is the std type, optionally viewed through `as_path()`.
+fn is_std_path(n: Node, code: &[u8], names: StdPathNames, depth: u32) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -248,7 +422,9 @@ fn is_std_path(n: Node, code: &[u8], depth: u32) -> bool {
         return false;
     }
     if let Some((receiver, method, args)) = method_call(n, code) {
-        return method == "as_path" && args.is_empty() && is_std_path(receiver, code, depth + 1);
+        return method == "as_path"
+            && args.is_empty()
+            && is_std_path(receiver, code, names, depth + 1);
     }
     let Some(func) = n.child_by_field_name("function") else {
         return false;
@@ -259,11 +435,17 @@ fn is_std_path(n: Node, code: &[u8], depth: u32) -> bool {
     let Some(text) = text_of(func, code) else {
         return false;
     };
-    let text = text
+    match text
         .strip_prefix("std::path::")
         .or_else(|| text.strip_prefix("::std::path::"))
-        .unwrap_or(&text);
-    matches!(text, "Path::new" | "PathBuf::from")
+    {
+        Some(rest) => matches!(rest, "Path::new" | "PathBuf::from"),
+        None => match text.as_str() {
+            "Path::new" => names.path,
+            "PathBuf::from" => names.path_buf,
+            _ => false,
+        },
+    }
 }
 
 /// `return ...`, `continue`, `break`, `panic!(..)` and friends, or a block
@@ -411,9 +593,10 @@ mod tests {
         parser.parse(src, None).unwrap()
     }
 
-    /// The value bound by the first `let` in `body`.
-    fn leaf(body: &str) -> bool {
-        let src = format!("fn f(name: &str) {{ {body} }}");
+    /// Whether the value bound by the first `let` in `body` is a leaf, with
+    /// `header` (the file's `use` lines and items) in front of the function.
+    fn leaf_in(header: &str, body: &str) -> bool {
+        let src = format!("{header}\nfn f(name: &str) {{ {body} }}");
         let tree = parse(&src);
         let mut found = None;
         let mut stack = vec![tree.root_node()];
@@ -425,7 +608,63 @@ mod tests {
             stack.extend(n.children(&mut c));
         }
         let value = bound_value(found.unwrap()).unwrap();
-        is_path_leaf(value, src.as_bytes(), 0)
+        let names = std_path_names(tree.root_node(), src.as_bytes());
+        !in_mutable_binding(value) && is_path_leaf(value, src.as_bytes(), names, 0)
+    }
+
+    fn leaf(body: &str) -> bool {
+        leaf_in("use std::path::{Path, PathBuf};", body)
+    }
+
+    #[test]
+    fn path_names_must_resolve_to_std() {
+        let body = "let l = Path::new(name).file_name().unwrap().to_str().unwrap();";
+        assert!(leaf_in("use std::path::Path;", body));
+        assert!(leaf_in("use std::{fs, path::{self, Path}};", body));
+        assert!(leaf_in("use std::path::*;", body));
+        assert!(leaf_in(
+            "",
+            "let l = std::path::Path::new(name).file_name().unwrap().to_str().unwrap();"
+        ));
+        // Not imported, imported from elsewhere, renamed or defined here.
+        assert!(!leaf_in("", body));
+        assert!(!leaf_in("use store::Path;", body));
+        assert!(!leaf_in("use camino::Utf8Path as Path;", body));
+        assert!(!leaf_in(
+            "use std::path::Path;\nmod m { use store::Path; }",
+            body
+        ));
+        assert!(!leaf_in("use std::path::*;\nuse store::*;", body));
+        assert!(!leaf_in("use std::path::Path;\nstruct Path(String);", body));
+        assert!(!leaf_in(
+            "use std::path::PathBuf;",
+            "let l = PathBuf::from(name).file_name().unwrap().to_str().unwrap(); type PathBuf = String;"
+        ));
+    }
+
+    #[test]
+    fn mutable_bindings_are_not_leaves() {
+        assert!(!leaf(
+            "let mut l = Path::new(name).file_name().unwrap().to_string_lossy().to_string();"
+        ));
+        assert!(!leaf(
+            "let mut l = match Path::new(name).file_name() { Some(n) => n.to_str().unwrap(), None => return };"
+        ));
+        // The scrutinee of a match bound to a `mut` name is skipped too.
+        let src = "fn f(name: &str) { let mut l = match Path::new(name).file_name() { Some(n) => n, None => return }; }";
+        let tree = parse(src);
+        let at = src.find("Path::new").unwrap();
+        let end = src.find(".file_name()").unwrap() + ".file_name()".len();
+        let scrutinee = tree.root_node().descendant_for_byte_range(at, end).unwrap();
+        assert_eq!(scrutinee.kind(), "call_expression");
+        assert!(in_mutable_binding(scrutinee));
+        let src = src.replace("let mut l", "let l");
+        let tree = parse(&src);
+        let scrutinee = tree
+            .root_node()
+            .descendant_for_byte_range(at - 4, end - 4)
+            .unwrap();
+        assert!(!in_mutable_binding(scrutinee));
     }
 
     #[test]

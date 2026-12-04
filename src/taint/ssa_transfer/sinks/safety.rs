@@ -1,6 +1,8 @@
 use crate::taint::ssa_transfer::flow::abstract_values::transfer_abstract;
 use crate::taint::ssa_transfer::sinks::labels::type_safe_for_taint_sink;
-use crate::taint::ssa_transfer::sinks::operands::trace_tainted_leaf_values;
+use crate::taint::ssa_transfer::sinks::operands::{
+    trace_path_leaf_values, trace_tainted_leaf_values,
+};
 use crate::taint::ssa_transfer::*;
 
 /// Whether every cap of `sink_caps` is one a numeric or safe-string value
@@ -536,7 +538,7 @@ fn is_path_safe_for_sink(
     abs: &AbstractState,
     lang: Lang,
 ) -> bool {
-    let leaves = trace_tainted_leaf_values(inst, state, ssa, cfg, lang);
+    let leaves = trace_path_leaf_values(inst, state, ssa, cfg, lang);
     if leaves.is_empty() {
         return false;
     }

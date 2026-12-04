@@ -1235,9 +1235,23 @@ fn is_plain_ident(text: &str) -> bool {
 }
 
 /// True when the condition tests a Rust `Path::strip_prefix` result, the
-/// component-wise prefix test read by [`classify_path_assertion`].
+/// component-wise prefix test read by [`classify_path_assertion`], and no
+/// `starts_with`, whose lock on a `str` receiver is byte-wise.
 pub fn is_strip_prefix_test(text: &str) -> bool {
-    text.contains(".strip_prefix(")
+    text.contains(".strip_prefix(") && !text.contains(".starts_with(")
+}
+
+/// The bare name `p` that `p.strip_prefix(..)` (or `p.as_path().strip_prefix`)
+/// is called on, the first time the condition makes such a call.
+pub fn strip_prefix_receiver(text: &str) -> Option<&str> {
+    let at = text.find(".strip_prefix(")?;
+    let before = text[..at].trim_end();
+    let before = before.strip_suffix(".as_path()").unwrap_or(before);
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    let name = &before[start..];
+    is_plain_ident(name).then_some(name)
 }
 
 /// Swap the edge a root lock holds on.
@@ -1527,6 +1541,131 @@ fn leaf_component(input: &PathFact) -> PathFact {
     f
 }
 
+/// Rust: true when every call named in `callee` (the chain, its arguments and
+/// closures) hands on the text of its input unchanged or places it whole in a
+/// path: string and path conversions, the `Option` / `Result` unwraps, the
+/// std path and string constructors, `join`, `format!` and `canonicalize`.
+/// Any other call (`urlencoding::decode`, `replace`, `trim`, a helper of the
+/// program) may turn text that passed a path check into `..` or a root.
+pub fn rust_call_keeps_path_text(callee: &str) -> bool {
+    let bytes = callee.as_bytes();
+    let mut names: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+            b'\'' if bytes.get(i + 1) == Some(&b'\\') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'(' => names.push(rust_call_name_before(&callee[..i])),
+            _ => {}
+        }
+        i += 1;
+    }
+    names.push(rust_call_name_before(callee));
+    names
+        .iter()
+        .all(|name| name.is_empty() || rust_call_keeps_text(name))
+}
+
+/// The path of the function or method whose argument list opens right after
+/// `text`: `a.b::<T>` gives `b`, `Path::new` gives `Path::new`, `format!`
+/// gives `format`.  Empty for a grouping or tuple parenthesis.
+fn rust_call_name_before(text: &str) -> &str {
+    let mut end = text.trim_end();
+    end = end.strip_suffix('!').unwrap_or(end);
+    if end.ends_with('>') {
+        let mut depth = 0usize;
+        for (at, c) in end.char_indices().rev() {
+            match c {
+                '>' => depth += 1,
+                '<' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = &end[..at];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        end = end.strip_suffix("::").unwrap_or(end);
+    }
+    let start = end
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .map_or(0, |at| at + 1);
+    end[start..].trim_start_matches(':')
+}
+
+fn rust_call_keeps_text(name: &str) -> bool {
+    let mut parts = name.rsplit("::");
+    let method = parts.next().unwrap_or(name);
+    let owner = parts.next();
+    match owner {
+        None => matches!(
+            method,
+            "to_string"
+                | "to_owned"
+                | "clone"
+                | "cloned"
+                | "as_str"
+                | "as_ref"
+                | "as_path"
+                | "as_os_str"
+                | "as_bytes"
+                | "as_deref"
+                | "to_path_buf"
+                | "to_str"
+                | "to_string_lossy"
+                | "to_os_string"
+                | "to_vec"
+                | "into"
+                | "into_owned"
+                | "into_string"
+                | "into_os_string"
+                | "into_path_buf"
+                | "borrow"
+                | "deref"
+                | "display"
+                | "unwrap"
+                | "expect"
+                | "unwrap_or"
+                | "unwrap_or_default"
+                | "ok"
+                | "ok_or"
+                | "map_err"
+                | "join"
+                | "canonicalize"
+                | "to_lowercase"
+                | "to_uppercase"
+                | "to_ascii_lowercase"
+                | "to_ascii_uppercase"
+                | "format"
+                | "Some"
+                | "Ok"
+        ),
+        Some(owner) => matches!(
+            (owner, method),
+            (
+                "Path" | "PathBuf" | "OsStr" | "OsString" | "String" | "Box" | "Rc" | "Arc" | "Cow",
+                "new" | "from"
+            ) | ("String", "from_utf8" | "from_utf8_lossy")
+                | ("str", "from_utf8")
+                | ("fs", "canonicalize")
+                | ("std" | "alloc", "format")
+        ),
+    }
+}
+
 /// Rust path-primitive classifier, `fs::canonicalize`, `Path::new`,
 /// `PathBuf::from`, identity-string conversions.
 pub fn classify_path_primitive_rust(callee: &str, input_fact: &PathFact) -> Option<PathFact> {
@@ -1537,6 +1676,15 @@ pub fn classify_path_primitive_rust(callee: &str, input_fact: &PathFact) -> Opti
     // adapters that hand back the `Ok` value unchanged are peeled first.
     let peeled = crate::ssa::type_facts::peel_suffix_with(callee, is_ok_value_adapter);
     let leaf = rightmost_segment(&peeled);
+    // The input is the chain's first operand.  A call in the chain that can
+    // rewrite text (`decode(&p).decode_utf8_lossy().to_string()`) leaves its
+    // axes behind: the result is a path of unknown shape.
+    let unknown = PathFact::top();
+    let input_fact = if rust_call_keeps_path_text(callee) {
+        input_fact
+    } else {
+        &unknown
+    };
     match leaf {
         // `fs::canonicalize(p)` / `p.canonicalize()`:
         //   normalized = Yes, dotdot = No, absolute = Yes.  The result is
@@ -1851,9 +1999,18 @@ pub fn root_ends_with_separator(root: &str) -> bool {
 /// the result is either literal, or one argument's component, or one
 /// argument's last component joined to a literal run, so it is `..` only
 /// when an argument itself has a `..` component (`"{}{}"` with `.` and `.`
-/// does).  Escaped braces are not read.
+/// does).  Escaped braces are not read.  The directory before the first
+/// placeholder must name at least one component: under `"/{}"` the argument
+/// picks any absolute path.
 pub fn rust_format_fills_components(template: &str) -> bool {
     if !template.starts_with('/') || template.contains("{{") || template.contains("}}") {
+        return false;
+    }
+    let head = &template[..template.find('{').unwrap_or(template.len())];
+    if !head
+        .split(['/', '\\'])
+        .any(|component| !component.is_empty() && component != ".")
+    {
         return false;
     }
     let mut literal = String::new();
@@ -3648,5 +3805,71 @@ mod tests {
         assert!(!rust_format_fills_components("/srv/../{}"));
         assert!(!rust_format_fills_components("/srv/{{}}/{}"));
         assert!(!rust_format_fills_components("/srv/files/"));
+        // The root directory alone confines nothing.
+        assert!(!rust_format_fills_components("/{}"));
+        assert!(!rust_format_fills_components("//{}/data"));
+        assert!(!rust_format_fills_components("/./{}"));
+        assert!(rust_format_fills_components("/tmp/{}"));
+    }
+
+    #[test]
+    fn rust_path_text_survives_conversions_joins_and_format() {
+        assert!(rust_call_keeps_path_text("Path::new(\"/srv/files\").join"));
+        assert!(rust_call_keeps_path_text("name.to_string"));
+        assert!(rust_call_keeps_path_text("format"));
+        assert!(rust_call_keeps_path_text("std::fs::canonicalize"));
+        assert!(rust_call_keeps_path_text(
+            "String::from_utf8(bytes.to_vec()).unwrap_or_default"
+        ));
+        assert!(rust_call_keeps_path_text("p.as_path().display().to_string"));
+        assert!(rust_call_keeps_path_text(
+            "Some(name.to_owned()).ok_or(\"none\").map_err(|e| e.to_string()).unwrap"
+        ));
+        assert!(!rust_call_keeps_path_text("name.parse::<String>().unwrap"));
+    }
+
+    #[test]
+    fn rust_identity_conversion_after_a_rewrite_forgets_the_input() {
+        let safe = PathFact::top()
+            .with_dotdot_cleared()
+            .with_prefix_lock("/srv/files/");
+        assert_eq!(
+            classify_path_primitive_rust("target.to_string", &safe),
+            Some(safe.clone())
+        );
+        let out = classify_path_primitive_rust(
+            "percent_decode_str(&target).decode_utf8_lossy().to_string",
+            &safe,
+        )
+        .unwrap();
+        assert!(out.is_top());
+        let out = classify_path_primitive_rust(
+            "Path::new(&urlencoding::decode(&target).unwrap().into_owned()).canonicalize",
+            &safe,
+        )
+        .unwrap();
+        assert!(out.prefix_lock.is_none());
+    }
+
+    #[test]
+    fn rust_path_text_stops_at_rewriting_calls() {
+        assert!(!rust_call_keeps_path_text(
+            "urlencoding::decode(&name).unwrap().into_owned"
+        ));
+        assert!(!rust_call_keeps_path_text(
+            "percent_decode_str(&target).decode_utf8_lossy().to_string"
+        ));
+        assert!(!rust_call_keeps_path_text("name.replace(\"%2F\", \"/\")"));
+        assert!(!rust_call_keeps_path_text("name.trim"));
+        // A rewrite inside an argument or a closure counts too.
+        assert!(!rust_call_keeps_path_text(
+            "opt.unwrap_or(urlencoding::decode(&name).unwrap().into_owned())"
+        ));
+        assert!(!rust_call_keeps_path_text(
+            "Path::new(&n).join(base64::decode(&x).unwrap())"
+        ));
+        // Parentheses inside literals are not calls.
+        assert!(rust_call_keeps_path_text("Path::new(\"/srv/(x)\").join"));
+        assert!(!rust_call_keeps_path_text("expand_home(\"~(\").to_string"));
     }
 }

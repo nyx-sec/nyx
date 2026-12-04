@@ -1,5 +1,5 @@
 use crate::taint::ssa_transfer::branch::path_safety::{
-    apply_url_host_compare_narrowing, path_view_root_from_source,
+    apply_url_host_compare_narrowing, path_view_root_from_source, strip_prefix_root_tainted,
 };
 use crate::taint::ssa_transfer::branch::validation::{
     apply_equality_literal_narrowing, apply_input_validator_branch_narrowing,
@@ -215,6 +215,20 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     },
                 );
                 let mut path_class = rust_gated_path_class(root_checked, transfer.lang);
+                if path_class.strip_prefix_test
+                    && strip_prefix_root_tainted(
+                        cond_text,
+                        &cond_info.condition_vars,
+                        ssa,
+                        block.id,
+                        exit_state,
+                    )
+                {
+                    let gated = path_class.to_mut();
+                    gated.assertion = crate::abstract_interp::path_domain::PathAssertion::None;
+                    gated.component_wise_test = false;
+                    gated.strip_prefix_test = false;
+                }
                 if path_class.view.is_some()
                     && !path_class.view_root_untrusted
                     && path_view_root_from_source(
