@@ -1,4 +1,4 @@
-use crate::cfg::conditions::unwrap_parens;
+use crate::cfg::conditions::{ternary_parts, unwrap_parens};
 use crate::cfg::fast_kind::{FastKind, lookup_node};
 use crate::cfg::helpers::text_of;
 use crate::labels::Kind;
@@ -371,6 +371,41 @@ pub(in crate::cfg) fn extract_literal_rhs(ast: Node, lang: &str, code: &[u8]) ->
     }
 
     None
+}
+
+/// True when the return statement `ret` returns a conditional expression whose
+/// arms, nested conditionals included, are all syntactic literals
+/// (`return params.has('debug') ? 'on' : 'off'`).  The returned value is one
+/// of the literals; the condition only picks which one.
+#[inline(never)]
+pub(in crate::cfg) fn returns_literal_choice(ret: Node, code: &[u8]) -> bool {
+    let mut cursor = ret.walk();
+    let mut values = ret.named_children(&mut cursor).filter(|c| !c.is_extra());
+    let (Some(mut value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    // Ruby wraps the returned value in an `argument_list`.
+    if value.fkind() == "argument_list" && value.named_child_count() == 1 {
+        value = value.named_child(0).unwrap_or(value);
+    }
+    literal_choice(unwrap_parens(value), code, 0)
+}
+
+fn literal_choice(node: Node, code: &[u8], depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some((_, cons, alt)) = ternary_parts(node) else {
+        return false;
+    };
+    [cons, alt].into_iter().all(|arm| {
+        let arm = unwrap_parens(arm);
+        if ternary_parts(arm).is_some() {
+            literal_choice(arm, code, depth + 1)
+        } else {
+            is_syntactic_literal(arm, code)
+        }
+    })
 }
 
 /// Returns true when every argument in the call's argument list is a

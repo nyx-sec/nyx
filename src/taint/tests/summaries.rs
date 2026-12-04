@@ -1414,3 +1414,209 @@ fn fully_quoting_helper_stays_clean_when_inlined() {
     let src = b"import os, shlex\n\ndef quote_it(b):\n    return shlex.quote(b)\n\ndef h():\n    c = os.environ[\"C\"]\n    s = quote_it(c)\n    os.system(\"ls \" + s)\n";
     assert!(analyse_src(src, Lang::Python).is_empty());
 }
+
+// ── Returned conditional whose arms are literals ──────────────────────────
+//
+// `return cond ? 'on' : 'off'` returns one of its literal arms.  The
+// condition only picks the arm, so neither its parameters nor a source it
+// reads reach the return value.  An arm that is not a literal keeps its flow.
+
+#[test]
+fn summary_literal_choice_return_has_no_param_edge() {
+    let cases: &[(Lang, &[u8], &str)] = &[
+        (
+            Lang::JavaScript,
+            b"function pick(v) { return v === 'dark' ? 'Dark' : 'Light'; }\n",
+            "pick",
+        ),
+        (
+            Lang::Python,
+            b"def pick(v):\n    return 'Dark' if v == 'dark' else 'Light'\n",
+            "pick",
+        ),
+        (
+            Lang::Java,
+            b"class A { static String pick(String v) { return v.isEmpty() ? \"no\" : \"yes\"; } }\n",
+            "pick",
+        ),
+    ];
+    for (lang, src, name) in cases {
+        assert!(
+            return_edge_params(src, *lang, name).is_empty(),
+            "{lang:?} {name}: a literal choice does not return the parameter"
+        );
+    }
+    let kept: &[(Lang, &[u8], &str)] = &[
+        (
+            Lang::JavaScript,
+            b"function pick(v) { return v ? v : 'Light'; }\n",
+            "pick",
+        ),
+        (
+            Lang::Python,
+            b"def pick(v):\n    return v if v else 'Light'\n",
+            "pick",
+        ),
+        (
+            Lang::Java,
+            b"class A { static String pick(String v) { return v.isEmpty() ? \"no\" : v; } }\n",
+            "pick",
+        ),
+    ];
+    for (lang, src, name) in kept {
+        assert_eq!(
+            return_edge_params(src, *lang, name),
+            vec![0],
+            "{lang:?} {name}: an arm that returns the parameter keeps the edge"
+        );
+    }
+}
+
+#[test]
+fn summary_literal_choice_return_carries_no_source() {
+    let choice = b"function mode() {\n  const params = new URLSearchParams(window.location.search);\n  return params.has('debug') ? 'on' : 'off';\n}\n";
+    assert!(
+        summary_of(choice, Lang::JavaScript, "mode").is_none_or(|s| s.source_caps.is_empty()),
+        "a literal choice on a query read returns no source"
+    );
+    let arm = b"function mode() {\n  const params = new URLSearchParams(window.location.search);\n  return params.has('m') ? params.get('m') : 'off';\n}\n";
+    assert!(
+        summary_of(arm, Lang::JavaScript, "mode")
+            .is_some_and(|s| s.source_caps.contains(Cap::HTML_ESCAPE)),
+        "an arm that returns the query read keeps the source"
+    );
+}
+
+// ── A statement body that falls off its end ───────────────────────────────
+//
+// Falling off the end of a JS or Python function returns `undefined` /
+// `None`.  The value the last statement computed (the exception a `catch`
+// logs) is not the return value.  An explicit return and an expression body
+// keep their flow.
+
+#[test]
+fn summary_fall_off_carries_no_source() {
+    let cases: &[(Lang, &[u8])] = &[
+        (
+            Lang::JavaScript,
+            b"function load() {\n  try {\n    return JSON.parse(cache.read('k'));\n  } catch (error) {\n    console.warn('load failed', error);\n  }\n}\n",
+        ),
+        (
+            Lang::Python,
+            b"import json\nimport logging\n\ndef load():\n    try:\n        return json.loads(cache.read('k'))\n    except Exception as error:\n        logging.warning('load failed %s', error)\n",
+        ),
+    ];
+    for (lang, src) in cases {
+        assert!(
+            summary_of(src, *lang, "load").is_none_or(|s| s.source_caps.is_empty()),
+            "{lang:?}: the exception logged before falling off is not returned"
+        );
+    }
+    let kept: &[(Lang, &[u8])] = &[
+        (
+            Lang::JavaScript,
+            b"function load() {\n  try {\n    return window.location.hash;\n  } catch (error) {\n    console.warn('load failed', error);\n  }\n}\n",
+        ),
+        (
+            Lang::JavaScript,
+            b"const load = () => window.location.hash;\n",
+        ),
+        (
+            Lang::Python,
+            b"from flask import request\n\ndef load():\n    try:\n        return request.args.get('q')\n    except Exception as error:\n        print(error)\n",
+        ),
+    ];
+    for (lang, src) in kept {
+        assert!(
+            summary_of(src, *lang, "load")
+                .is_some_and(|s| s.source_caps.contains(Cap::HTML_ESCAPE)),
+            "{lang:?}: an explicit return or an expression body keeps the source"
+        );
+    }
+}
+
+#[test]
+fn summary_fall_off_has_no_param_edge() {
+    let cases: &[(Lang, &[u8])] = &[
+        (
+            Lang::JavaScript,
+            b"function save(v) {\n  try {\n    return store.write('k');\n  } catch (error) {\n    console.warn('save failed', v);\n  }\n}\n",
+        ),
+        (
+            Lang::Python,
+            b"import logging\n\ndef save(v):\n    try:\n        return store.write('k')\n    except Exception:\n        logging.warning('save failed %s', v)\n",
+        ),
+    ];
+    for (lang, src) in cases {
+        assert!(
+            return_edge_params(src, *lang, "save").is_empty(),
+            "{lang:?}: a parameter only logged before falling off is not returned"
+        );
+    }
+    let kept: &[(Lang, &[u8])] = &[
+        (
+            Lang::JavaScript,
+            b"function save(v) {\n  try {\n    return store.write(v);\n  } catch (error) {\n    console.warn('save failed', error);\n  }\n}\n",
+        ),
+        (
+            Lang::Python,
+            b"import logging\n\ndef save(v):\n    try:\n        return store.write(v)\n    except Exception as error:\n        logging.warning('save failed %s', error)\n",
+        ),
+    ];
+    for (lang, src) in kept {
+        assert_eq!(
+            return_edge_params(src, *lang, "save"),
+            vec![0],
+            "{lang:?}: a parameter in the explicit return keeps the edge"
+        );
+    }
+}
+
+// ── Plain user input returned by a helper ─────────────────────────────────
+//
+// A caller names a helper's source after the helper.  When everything the
+// helper returns is plain user input, the published source has no
+// `DATA_EXFIL` cap, as a direct flow of that input would not report a leak.
+// A helper returning an environment read keeps it.
+
+#[test]
+fn summary_plain_input_source_has_no_data_exfil() {
+    let plain: &[(Lang, &[u8], &str)] = &[
+        (
+            Lang::JavaScript,
+            b"function previewSite() {\n  const params = new URLSearchParams(window.location.hash.slice(1));\n  return params.get('site');\n}\n",
+            "previewSite",
+        ),
+        (
+            Lang::Python,
+            b"from flask import request\n\ndef preview_site():\n    return request.args.get('site')\n",
+            "preview_site",
+        ),
+    ];
+    for (lang, src, name) in plain {
+        let caps = summary_of(src, *lang, name).map(|s| s.source_caps);
+        assert!(
+            caps.is_some_and(|c| c.contains(Cap::HTML_ESCAPE) && !c.contains(Cap::DATA_EXFIL)),
+            "{lang:?} {name}: plain input keeps its other caps but is no leak, got {caps:?}"
+        );
+    }
+    let secret: &[(Lang, &[u8], &str)] = &[
+        (
+            Lang::JavaScript,
+            b"function deployKey() {\n  return process.env.DEPLOY_KEY;\n}\n",
+            "deployKey",
+        ),
+        (
+            Lang::Python,
+            b"import os\n\ndef deploy_key():\n    return os.environ['DEPLOY_KEY']\n",
+            "deploy_key",
+        ),
+    ];
+    for (lang, src, name) in secret {
+        let caps = summary_of(src, *lang, name).map(|s| s.source_caps);
+        assert!(
+            caps.is_some_and(|c| c.contains(Cap::DATA_EXFIL)),
+            "{lang:?} {name}: an environment read can still leak, got {caps:?}"
+        );
+    }
+}

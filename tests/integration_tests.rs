@@ -1107,8 +1107,12 @@ fn cross_file_js_seed_named_helper() {
 /// `window.location.search` through `new URLSearchParams(..)`.  The captured
 /// `window` also flows to the return, and its transform once claimed to strip
 /// the bits the source carries, so callers cancelled the helper's own source.
-/// Both innerHTML sinks in page.js must be reported.  Helpers that return a
-/// constant, discard the read, overwrite it or sanitize it stay quiet.
+/// The four innerHTML sinks in page.js must be reported.  Helpers that return
+/// a constant, discard the read, overwrite it, sanitize it, only test it to
+/// pick between two literals, or log a caught exception and fall off the end
+/// of the function stay quiet.  In track.js a request body that carries the
+/// URL-derived value is not a leak, while one that carries an environment
+/// secret read by a helper is.
 #[test]
 fn cross_file_js_zero_param_source() {
     let dir = fixture_path("cross_file_js_zero_param_source");
@@ -1120,8 +1124,18 @@ fn cross_file_js_zero_param_source() {
         .map(|d| d.line)
         .collect();
     assert!(
-        page_lines.contains(&5) && page_lines.contains(&9),
-        "both innerHTML sinks in page.js must be reported, got lines {page_lines:?}"
+        [5, 9, 13, 17].iter().all(|l| page_lines.contains(l)),
+        "every innerHTML sink in page.js must be reported, got lines {page_lines:?}"
+    );
+    let exfil_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-data-exfiltration") && d.path.ends_with("track.js"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        exfil_lines,
+        HashSet::from([14]),
+        "only the environment secret is reported as leaked"
     );
 }
 
