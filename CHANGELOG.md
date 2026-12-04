@@ -2,6 +2,50 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
+## [Unreleased]
+
+### C and C++
+
+- Added the high-severity `cfg-buffer-overflow` rule for bounded writes and counted loops that exceed a known buffer capacity. The same analysis suppresses a `strcpy` finding when the source fits the destination on every path. [#229](https://github.com/nyx-sec/nyx/pull/229)
+- Detect use after free or delete when a dangling pointer is dereferenced, passed to a call that may use it, or returned. Double-free and use-after-close checks now cover functions wholly enclosed by active preprocessor guards. [#211](https://github.com/nyx-sec/nyx/pull/211) · [#215](https://github.com/nyx-sec/nyx/pull/215)
+- Follow writes into arrays initialized with string literals and clear stale taint after a complete overwrite with clean text. Both languages now share models for wide-character and bounds-checked input, copying, and formatting APIs. [#208](https://github.com/nyx-sec/nyx/pull/208) · [#222](https://github.com/nyx-sec/nyx/pull/222)
+
+### Go
+
+- Added four JWT verification checks for jwt-go and jwx, a weak-cipher rule for legacy constructors, and detection of request data decoded into dynamically typed destinations. Hardcoded credential detection now covers constants, assignments, struct fields, map entries, returns, and comparisons. [#220](https://github.com/nyx-sec/nyx/pull/220) · [#221](https://github.com/nyx-sec/nyx/pull/221) · [#223](https://github.com/nyx-sec/nyx/pull/223) · [#224](https://github.com/nyx-sec/nyx/pull/224)
+- Report cookies sent without `Secure` and session or authentication cookies sent without `HttpOnly`. The checks cover `net/http`, Gin, Echo, Gorilla and Gin session options, and `Set-Cookie` headers. [#235](https://github.com/nyx-sec/nyx/pull/235)
+- Expanded path checks to directory, move, link, and permission operations. LDAP analysis now checks distinguished names as well as search filters and recognizes the escaping function for each context. Grouped parameters retain their individual positions across calls, and sink checks use the relevant network address, file path, or header operand. Package aliases resolve to the imported APIs. [#212](https://github.com/nyx-sec/nyx/pull/212) · [#227](https://github.com/nyx-sec/nyx/pull/227) · [#233](https://github.com/nyx-sec/nyx/pull/233)
+- Added coverage for low-level process launches and `execabs`. Command checks account for whether a fixed executable can interpret its arguments as commands. Command and SQL rules suppress payloads proven to be literal, and chained database calls distinguish SQL text from bound values and scan destinations. [#206](https://github.com/nyx-sec/nyx/pull/206) · [#214](https://github.com/nyx-sec/nyx/pull/214) · [#219](https://github.com/nyx-sec/nyx/pull/219)
+- Authorization analysis classifies `Exec` and `Query` calls by SQL verb and recognizes caller-scoped bindings and terminating authorization guards. Zero-argument `Group()` calls no longer abort scans during route extraction. [#207](https://github.com/nyx-sec/nyx/pull/207) · [#225](https://github.com/nyx-sec/nyx/pull/225)
+
+### Java
+
+- Trace HTML through servlet writers’ `format` and `printf` calls. Check a servlet cookie’s last known `Secure` setting when the response emits it. Follow paths into `File.exists()`, flag security-sensitive `Math.random()` uses, and resolve cipher and digest algorithms from classpath properties. Resource edits invalidate indexed analysis that depends on them. [#184](https://github.com/nyx-sec/nyx/pull/184) · [#185](https://github.com/nyx-sec/nyx/pull/185) · [#191](https://github.com/nyx-sec/nyx/pull/191) · [#203](https://github.com/nyx-sec/nyx/pull/203)
+- Track JDBC statement batches, prove fixed SQL text through resolved helpers and initializers, and distinguish JAXP XPath expressions from their evaluation context. Follow literal map keys, fixed `ArrayList` slots after removal, fixed `charAt` switch selectors through fallthrough, and short-circuit loop exits. [#185](https://github.com/nyx-sec/nyx/pull/185) · [#192](https://github.com/nyx-sec/nyx/pull/192) · [#194](https://github.com/nyx-sec/nyx/pull/194) · [#197](https://github.com/nyx-sec/nyx/pull/197) · [#199](https://github.com/nyx-sec/nyx/pull/199) · [#200](https://github.com/nyx-sec/nyx/pull/200)
+
+### JavaScript and TypeScript
+
+- Refine HTML response analysis for Express, NestJS, Fastify, and Hono. Follow values through split/join operations and module-local record fields shared across handlers, and apply HTML escaping to the operand it covers. Added a rule for enabled Next.js production source maps. [#201](https://github.com/nyx-sec/nyx/pull/201)
+- Track outbound URLs separately from callback sinks. Check exact hostname allowlists against the actual HTTP, Axios, or socket destination, account for body parsers installed on the route, distinguish SQLite query text from bindings, and trace request data into NestJS file paths and HTML `StreamableFile` responses. [#188](https://github.com/nyx-sec/nyx/pull/188) · [#202](https://github.com/nyx-sec/nyx/pull/202)
+
+### Python
+
+- Trace Flask form and query keys through iteration, follow imported request methods and typed wrappers, and check the HTML body of Flask response tuples. Detect Django XSS through response writes and returned closures. Added checks for insecure cookie settings, weak random values used for security, and weak algorithms selected through `hashlib.new()`. [#188](https://github.com/nyx-sec/nyx/pull/188) · [#190](https://github.com/nyx-sec/nyx/pull/190) · [#198](https://github.com/nyx-sec/nyx/pull/198) · [#204](https://github.com/nyx-sec/nyx/pull/204)
+- Follow `pathlib` joins, resolve LDAP receivers returned by factories, and track `ConfigParser` values by instance, section, and option. Check the XPath expression separately from bound values and recognize guards on quoted interpolations. Suppress findings for provably constant `eval` and `exec` arguments and for redirects that require both HTTPS and an exact allowlisted authority. [#189](https://github.com/nyx-sec/nyx/pull/189) · [#193](https://github.com/nyx-sec/nyx/pull/193) · [#195](https://github.com/nyx-sec/nyx/pull/195) · [#196](https://github.com/nyx-sec/nyx/pull/196)
+
+### Rust
+
+- Recognize typed server requests, accessors, and extractors in both default and static-only builds, including Axum, Actix, Hyper, Rocket, and Tonic. Application state and similarly named client types stay outside the request-source model. [#231](https://github.com/nyx-sec/nyx/pull/231)
+- Follow values assigned from `if` and `match` arms, recognize local helpers that always return a literal, and track individual literal keys and indexes in proven local maps and vectors. Sink checks distinguish real receiver and argument values from path qualifiers and method names. [#205](https://github.com/nyx-sec/nyx/pull/205) · [#209](https://github.com/nyx-sec/nyx/pull/209) · [#213](https://github.com/nyx-sec/nyx/pull/213) · [#217](https://github.com/nyx-sec/nyx/pull/217) · [#232](https://github.com/nyx-sec/nyx/pull/232)
+- Recognize path-containment idioms such as extracting a filename or checking a canonical path against a root. Character allowlists clear only the risks excluded by the characters they admit. [#226](https://github.com/nyx-sec/nyx/pull/226) · [#228](https://github.com/nyx-sec/nyx/pull/228)
+
+### Scanner, browser UI, and installation
+
+- Preserve taint through Node and Python path joins and recognize their filename sanitizers. Keep a helper’s own source in cross-file return summaries even when the return also depends on a parameter or capture. Header reads no longer inherit a header-write sink. [#210](https://github.com/nyx-sec/nyx/pull/210) · [#216](https://github.com/nyx-sec/nyx/pull/216)
+- Unindexed scans skip diagnostics that pass one would discard. Set `NYX_REUSE_PASS2_PREPARATION=1` to reuse a bounded set of parsed files and local control-flow graphs in pass two. Control-flow construction also uses less stack on deeply nested code. [#184](https://github.com/nyx-sec/nyx/pull/184) · [#185](https://github.com/nyx-sec/nyx/pull/185) · [#218](https://github.com/nyx-sec/nyx/pull/218)
+- Split scanner, SQLite persistence, framework adapters, and browser UI code into smaller modules. Shared SQLite writes roll back if a later write fails, and the Type Facts view recognizes Java file receivers. [#185](https://github.com/nyx-sec/nyx/pull/185) · [#187](https://github.com/nyx-sec/nyx/pull/187)
+- Installation docs now lead with release binaries and `cargo binstall nyx-scanner`. The GitHub Code Scanning example uses the Nyx action and uploads its SARIF output. [#183](https://github.com/nyx-sec/nyx/pull/183)
+
 ## [0.9.0] - 2026-12-01
 
 Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)
