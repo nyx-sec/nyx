@@ -751,6 +751,9 @@ fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
 fn rust_if_value_with_request_arm_is_still_a_sink_operand() {
     // One arm yields request data, directly, after statements in a block,
     // through an alias, in a nested `if`, or next to an arm that returns.
+    // A constant in the other arm that is no string or number literal (a
+    // char) is one arm value, not the name's only definition.  A labeled
+    // block also yields the value of a `break 'label v` inside it.
     let arms = [
         r#"let prog = if verbose { req.param("cmd") } else { "date".to_string() };"#,
         r#"let prog = if verbose {
@@ -771,6 +774,17 @@ fn rust_if_value_with_request_arm_is_still_a_sink_operand() {
         r#"let prog = if verbose { req.param("cmd") } else { return; };"#,
         r#"let mut prog = String::new();
             prog = if verbose { "date".to_string() } else { req.param("cmd") };"#,
+        r#"let prog = if verbose { req.ch("sep") } else { ',' };"#,
+        r#"let prog = if verbose {
+                "date"
+            } else {
+                'pick: {
+                    if quiet {
+                        break 'pick req.param_str("cmd");
+                    }
+                    "id"
+                }
+            };"#,
     ];
     for arm in arms {
         let src = format!(

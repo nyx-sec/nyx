@@ -2897,6 +2897,7 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3025,6 +3026,7 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,

@@ -26,8 +26,8 @@ pub(in crate::cfg) struct ValueIf<'a> {
 /// Match `let <ident> = if ..` (optionally `mut` or typed) and the statement
 /// `<ident> = if ..;`.  Returns `None` for any other shape, or when an arm
 /// ends in an expression that does not lower to a single node of its own
-/// span (a `match`, a loop, a closure, a struct literal): those keep the
-/// plain branch lowering.
+/// span (a `match`, a loop, a closure, a struct literal, a labeled block):
+/// those keep the plain branch lowering.
 pub(in crate::cfg) fn value_if_binding<'a>(ast: Node<'a>, code: &[u8]) -> Option<ValueIf<'a>> {
     let (target, value) = match ast.fkind() {
         "let_declaration" => {
@@ -95,6 +95,14 @@ fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
         }
         "block" => {
             let mut cursor = expr.walk();
+            // A labeled block also yields the value of any `break 'label v`
+            // inside it, which no tail expression stands for.
+            if expr
+                .named_children(&mut cursor)
+                .any(|c| c.fkind() == "label")
+            {
+                return false;
+            }
             let last = expr
                 .named_children(&mut cursor)
                 .filter(|c| !c.is_extra())
@@ -139,8 +147,9 @@ fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
     }
 }
 
-/// Make each exit node built for a tail of `value` define the bound name.  A
-/// literal tail also records its text, so SSA lowers it to that constant.
+/// Make each exit node built for a tail of `value` define the bound name and
+/// mark it as an arm value ([`crate::cfg::NodeInfo::value_arm`]).  A literal
+/// tail also records its text, so SSA lowers it to that constant.
 pub(in crate::cfg) fn define_value_if_tails(
     g: &mut Cfg,
     exits: &[NodeIndex],
@@ -161,6 +170,7 @@ pub(in crate::cfg) fn define_value_if_tails(
             continue;
         }
         info.taint.defines = Some(value.name.clone());
+        info.value_arm = true;
         if info.taint.uses.is_empty() && is_syntactic_literal(*tail, code) {
             info.taint.const_text = text_of(*tail, code);
         }
