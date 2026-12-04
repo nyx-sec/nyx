@@ -1411,6 +1411,38 @@ fn module_record_fields_require_direct_non_escaping_accesses() {
     }
 }
 
+#[test]
+fn rust_if_value_arm_tails_define_the_binding() {
+    // `let x = if c { a } else { "lit" };`: each arm tail defines `x`, the
+    // condition stays on the If node, and the literal tail keeps its text.
+    // A labeled block arm can also yield a `break 'label v` value, so `z`
+    // keeps the plain branch lowering and no arm defines it.
+    let src = br#"
+        fn f(c: bool, a: String) {
+            let x = if c { a.clone() } else { "lit".to_string() };
+            let y = if c { "-la" } else { return; };
+            let z = if c { "-a" } else { 'b: { if a.is_empty() { break 'b "-b"; } "-c" } };
+            use_it(x, y, z);
+        }"#;
+    let (cfg, _) = parse_and_build(src, "rust", Language::from(tree_sitter_rust::LANGUAGE));
+    let defining = |var: &str| -> Vec<&NodeInfo> {
+        cfg.node_weights()
+            .filter(|n| n.taint.defines.as_deref() == Some(var))
+            .collect()
+    };
+    let x_defs = defining("x");
+    assert_eq!(x_defs.len(), 2, "one definition per arm, got {x_defs:?}");
+    assert!(
+        x_defs
+            .iter()
+            .all(|n| n.value_arm && !n.taint.uses.iter().any(|u| u == "c"))
+    );
+    let y_defs = defining("y");
+    assert_eq!(y_defs.len(), 1, "the returning arm defines nothing");
+    assert_eq!(y_defs[0].taint.const_text.as_deref(), Some("\"-la\""));
+    assert!(defining("z").is_empty(), "a labeled block arm is not split");
+}
+
 /// A literal-initialised C array is a buffer later calls may fill, so its
 /// initialiser is not a constant value.  A `const` array and a pointer to a
 /// literal keep it.

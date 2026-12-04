@@ -1416,3 +1416,72 @@ fn counted_loop_accumulator_of_a_copy_keeps_taint_js() {
     let src = b"var cp = require('child_process');\nvar app = require('express')();\napp.get('/run', function(req, res) {\n  var data = req.query.cmd;\n  var cmd = data;\n  for (var i = 0; i < 3; i++) {\n    cmd = cmd + ' --retry';\n  }\n  cp.exec(cmd);\n});\n";
     assert!(unvalidated_count(&analyse_src(src, Lang::JavaScript)) > 0);
 }
+
+/// Taint findings for a Rust function that reads `input` from a file, binds
+/// `cmd` with the given statements and runs it.
+fn rust_value_if_findings(binding: &str) -> Vec<Finding> {
+    let src = format!(
+        "use std::process::Command;\n\
+         fn run(verbose: bool, quiet: bool) {{\n    \
+         let input = std::fs::read_to_string(\"in.txt\").unwrap();\n    \
+         {binding}\n    \
+         Command::new(cmd).output().unwrap();\n}}\n"
+    );
+    lang_taint_run(&src, "rust").1
+}
+
+#[test]
+fn rust_if_value_arm_tail_carries_taint() {
+    // The binding takes its value from the arm tails, so request data in
+    // any one arm reaches the sink.
+    let bindings = [
+        r#"let cmd = if verbose { input.as_str() } else { "date" };"#,
+        r#"let cmd = if input.len() > 3 { input.clone() } else { String::from("date") };"#,
+        r#"let cmd = if verbose {
+            let t = input.trim().to_string();
+            println!("{}", t);
+            t
+        } else {
+            "date".to_string()
+        };"#,
+        r#"let cmd = if verbose {
+            if quiet { "id".to_string() } else { input.clone() }
+        } else {
+            "date".to_string()
+        };"#,
+        r#"let cmd = if verbose { "id" } else if quiet { input.as_str() } else { "date" };"#,
+        r#"let cmd = if let Some(v) = input.lines().next() { v } else { "date" };"#,
+        r#"let cmd = if verbose { input.clone() } else { return; };"#,
+        r#"let cmd = if verbose { input.clone() } else { panic!("no command") };"#,
+        r#"let alias = &input;
+        let cmd = if verbose { alias.as_str() } else { "date" };"#,
+        r#"let mut cmd = String::new();
+        cmd = if verbose { input.clone() } else { "date".to_string() };"#,
+    ];
+    for binding in bindings {
+        let findings = rust_value_if_findings(binding);
+        assert!(!findings.is_empty(), "{binding}\nmust be reported");
+        // The flow starts at the read, not at the phi joining the arms.
+        for f in &findings {
+            assert_eq!(
+                f.flow_steps.first().map(|s| s.cfg_node),
+                Some(f.source),
+                "{binding}\nflow must start at the source"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_if_value_with_literal_arms_replaces_tainted_binding() {
+    // The second `cmd` is one of two literals: the tainted first binding
+    // does not reach the sink.
+    let findings = rust_value_if_findings(
+        r#"let cmd = input.clone();
+        let cmd = if cmd.trim() == "long" { "ls" } else { "date" };"#,
+    );
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
