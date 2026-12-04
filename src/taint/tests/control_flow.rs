@@ -1538,6 +1538,54 @@ fn rust_match_value_with_literal_arms_replaces_tainted_binding() {
     );
 }
 
+#[test]
+fn rust_guard_on_an_arm_value_covers_the_bound_copy() {
+    // The arm copies `s` into `cmd`, so a guard on `s` covers the value the
+    // sink reads through `cmd`, before or after the binding.  `{v}` is the
+    // guarded name.
+    let guards = [
+        r#"if !{v}.chars().all(|c| c.is_ascii_alphanumeric()) { return; }"#,
+        r#"if !["ls", "date"].contains(&{v}) { return; }"#,
+        r#"if {v}.contains(';') || {v}.contains('|') || {v}.contains('&') || {v}.contains('$') { return; }"#,
+    ];
+    let binds = [
+        "let cmd = if verbose { s } else { return; };",
+        "let cmd = match verbose { true => s, false => return };",
+    ];
+    for guard in guards {
+        let on_s = guard.replace("{v}", "s");
+        let on_t = guard.replace("{v}", "t");
+        for bind in binds {
+            for binding in [
+                format!("let s = input.trim();\n{bind}\n{on_s}"),
+                format!("let s = input.trim();\n{on_s}\n{bind}"),
+            ] {
+                let findings = rust_value_if_findings(&binding);
+                assert_eq!(
+                    unvalidated_count(&findings),
+                    0,
+                    "{binding}\nmust not be reported, got {findings:?}"
+                );
+            }
+            // Another arm can bring unchecked data, and a guard on another
+            // name says nothing about `s`.
+            for binding in [
+                format!(
+                    "let s = input.trim();\n{}\n{on_s}",
+                    "let cmd = if verbose { s } else { input.as_str() };"
+                ),
+                format!("let s = input.trim();\nlet t = input.as_str();\n{bind}\n{on_t}"),
+            ] {
+                let findings = rust_value_if_findings(&binding);
+                assert!(
+                    unvalidated_count(&findings) > 0,
+                    "{binding}\nmust be reported"
+                );
+            }
+        }
+    }
+}
+
 /// Taint findings for a Rust function that joins an environment value under
 /// a base directory, binds `canonical` with the given statements, applies
 /// `check` and reads the file.
