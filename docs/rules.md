@@ -52,6 +52,7 @@ Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`).
 | `cfg-error-fallthrough` | Medium |
 | `cfg-resource-leak` | Medium |
 | `cfg-lock-not-released` | Medium |
+| `cfg-buffer-overflow` | High |
 
 ### State model
 
@@ -114,7 +115,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 14 patterns
+### Go: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -129,6 +130,8 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
 | `go.sqli.query_concat` | Medium | B | Medium |
+| `go.config.insecure_cookie_httponly` | Low | A | Medium |
+| `go.config.insecure_cookie_secure` | Low | A | High |
 | `go.crypto.insecure_random` | Low | A | Medium |
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |

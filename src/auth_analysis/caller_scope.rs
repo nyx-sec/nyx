@@ -333,6 +333,8 @@ mod tests {
             request_roots: HashSet::new(),
             request_scope_roots: HashSet::new(),
             authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
         }
     }
 

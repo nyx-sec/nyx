@@ -1,0 +1,14 @@
+{
+  "description": "os.ReadDir lists the directory at its path.  A request value joined under a root is not confined by Join alone.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [13, 13],
+      "notes": "the query value reaches os.ReadDir through filepath.Join"
+    }
+  ]
+}

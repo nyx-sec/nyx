@@ -11,6 +11,8 @@ pub const PATTERNS: &[Pattern] = &[
     super::go_jwt::NONE_ALGORITHM_PATTERN,
     super::go_jwt::PARSE_ERROR_IGNORED_PATTERN,
     super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
+    super::go_cookie::SECURE_PATTERN,
+    super::go_cookie::HTTP_ONLY_PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",
@@ -105,7 +107,7 @@ pub const PATTERNS: &[Pattern] = &[
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "go.deser.gob_decode",
-        description: "gob.NewDecoder performs Go binary deserialization",
+        description: "gob decode into an interface-typed target lets the stream pick the type",
         query: r#"(call_expression
                      function: (selector_expression
                        operand: (identifier) @pkg (#eq? @pkg "gob")

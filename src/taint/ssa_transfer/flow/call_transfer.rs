@@ -14,12 +14,12 @@ use crate::taint::ssa_transfer::flow::abstract_values::{
 use crate::taint::ssa_transfer::flow::aliases::{
     find_inst_for_value, propagate_sanitization_to_aliases, propagate_taint_to_aliases,
 };
-#[cfg(feature = "dynamic")]
-use crate::taint::ssa_transfer::flow::containers::find_container_receiver;
 use crate::taint::ssa_transfer::flow::containers::{
     apply_container_elem_read_w4, apply_container_read_receiver_validation, java_builder_store_op,
     lookup_pts, merge_taint_into, taint_writeback_dest, try_container_propagation,
 };
+#[cfg(feature = "dynamic")]
+use crate::taint::ssa_transfer::flow::containers::{find_container_receiver, rust_proven_slot};
 use crate::taint::ssa_transfer::sinks::labels::{
     method_candidates_from_chain, resolve_type_qualified_labels,
 };
@@ -1425,11 +1425,13 @@ pub(super) fn transfer_call(
                 if let Some(container_val) =
                     find_container_receiver(recv_callee, receiver, args, ssa, transfer.lang)
                 {
-                    // Also store into heap objects when available
+                    // Also store into heap objects when available.  A proven
+                    // Rust element slot comes from a literal key or position,
+                    // so the source is in the stored value.
                     if let Some(pts) = lookup_pts(transfer, container_val) {
                         state.heap.store_set(
                             &pts,
-                            HeapSlot::Elements,
+                            rust_proven_slot(transfer, inst.value).unwrap_or(HeapSlot::Elements),
                             return_bits,
                             &return_origins,
                         );

@@ -57,7 +57,7 @@ pub(crate) use go::{
     binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
-    expr_is_literal_string as go_expr_is_literal_string,
+    expr_is_literal_string as go_expr_is_literal_string, local_binding as go_local_binding,
     local_writes_visible as go_local_writes_visible, name_bound_locally as go_name_bound_locally,
     package_call as go_package_call, spawn_call_is_benign as go_spawn_call_is_benign,
     spawn_calls_all as go_spawn_calls_all, spawn_reexecs_self as go_spawn_reexecs_self,

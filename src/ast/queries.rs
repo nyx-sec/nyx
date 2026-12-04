@@ -244,6 +244,24 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1e: Go `gob.NewDecoder(r)`.  gob fills a concrete target's
+        // declared fields only; into an interface-typed target it creates
+        // whichever registered type the stream names, which is the weakness.
+        if meta.id == "go.deser.gob_decode"
+            && !vuln_node.is_some_and(|call| {
+                crate::cfg::go_decode_target::gob_decoder_has_dynamic_target(call, self.bytes)
+            })
+        {
+            return None;
+        }
+        // Go cookie rules: the query finds a cookie construction or write;
+        // `go_cookie` resolves the packages and judges the sent attributes.
+        if crate::patterns::go_cookie::is_rule(meta.id)
+            && !vuln_node
+                .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.
