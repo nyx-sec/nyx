@@ -2508,6 +2508,9 @@ pub(super) fn build_switch<'a>(
             g[header].call.sink_payload_args = None;
             g[header].call.destination_uses = None;
             g[header].call.gate_filters.clear();
+            // Nor does it read the pointers the body reads: those reads
+            // happen at the body's own nodes, after any rebinding there.
+            g[header].pointer_reads = None;
             // For mutually-exclusive switch shapes with a single-ident
             // scrutinee, synthesize a `<scrutinee> == <case_literal>`
             // structured condition on the dispatch header so SSA lowering
