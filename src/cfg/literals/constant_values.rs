@@ -321,6 +321,9 @@ pub(in crate::cfg) fn extract_literal_rhs(ast: Node, lang: &str, code: &[u8]) ->
     if matches!(lookup_node(lang, ast), Kind::CallWrapper | Kind::Assignment) {
         let mut cursor = ast.walk();
         for child in ast.children(&mut cursor) {
+            if c_mutable_array_init(ast, child, lang, code) {
+                continue;
+            }
             let child_val = child.child_by_field_name("value").or_else(|| {
                 if matches!(lookup_node(lang, child), Kind::Assignment) {
                     child.child_by_field_name("right")
@@ -371,6 +374,28 @@ pub(in crate::cfg) fn extract_literal_rhs(ast: Node, lang: &str, code: &[u8]) ->
     }
 
     None
+}
+
+/// C / C++ `char buf[N] = "..."`: the literal only seeds a writable buffer
+/// that `fgets`, `recv` or `strcat` may fill later, so it is not the value of
+/// `buf`.  A `const` or `constexpr` array cannot be written and keeps its
+/// literal, as does a pointer (`char *p = "lit"`).
+fn c_mutable_array_init(decl: Node, init: Node, lang: &str, code: &[u8]) -> bool {
+    if !matches!(lang, "c" | "cpp") || init.fkind() != "init_declarator" {
+        return false;
+    }
+    if init
+        .child_by_field_name("declarator")
+        .is_none_or(|d| d.fkind() != "array_declarator")
+    {
+        return false;
+    }
+    let mut cursor = decl.walk();
+    let immutable = decl.children(&mut cursor).any(|c| {
+        c.fkind() == "type_qualifier"
+            && text_of(c, code).is_some_and(|t| t == "const" || t == "constexpr")
+    });
+    !immutable
 }
 
 /// Returns true when every argument in the call's argument list is a

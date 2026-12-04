@@ -1,0 +1,16 @@
+{
+  "description": "A char array initialised from a literal and only extended with literals stays untainted.",
+  "tags": [
+    "taint",
+    "path_traversal",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}
