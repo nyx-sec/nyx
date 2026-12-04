@@ -1,4 +1,5 @@
 use crate::cfg::file::ternary_split_lang;
+use crate::cfg::language::rust_value_if::{define_value_if_tails, value_if_binding};
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::emit::{
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
@@ -28,6 +29,33 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     current_body_id: BodyId,
 ) -> Vec<NodeIndex> {
     let mut cursor = ast.walk();
+
+    // `let x = if c { a } else { b };`: lower the `if` as a branch and let
+    // each arm's tail define `x`.
+    if lang == "rust"
+        && let Some(value) = value_if_binding(ast, code)
+    {
+        let exits = build_sub(
+            value.if_expr,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        define_value_if_tails(g, &exits, &value, code);
+        return exits;
+    }
 
     // Recurse into divergent control-flow constructs nested inside
     // an expression-statement wrapper.  Rust's `expression_statement`
