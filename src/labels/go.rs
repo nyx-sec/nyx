@@ -2410,11 +2410,12 @@ fn is_own_args_element(node: tree_sitter::Node, code: &[u8]) -> bool {
 /// True when the Go identifier `ident` reads a local variable whose every
 /// assignment the SSA form of its function shows: one declaration in the
 /// enclosing function declaration binds the name, that declaration is in
-/// scope at `ident`, nothing takes the variable's address, and no function
-/// literal assigns it.  A shadowing declaration (`if self, err :=
-/// os.Executable(); ...`), a pointer (`p := &self; *p = q`) or a closure
-/// (`func() { self = q }()`) changes the variable where its SSA definitions
-/// do not show it.
+/// scope at `ident`, nothing takes the variable's address, no function
+/// literal assigns it, and no range clause, select receive or parenthesised
+/// target assigns it with `=`.  A shadowing declaration (`if self, err :=
+/// os.Executable(); ...`), a pointer (`p := &self; *p = q`), a closure
+/// (`func() { self = q }()`) or a select case (`case self = <-ch:`)
+/// changes the variable where its SSA definitions do not show it.
 pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
     let Ok(name) = ident.utf8_text(code) else {
         return false;
@@ -2438,6 +2439,15 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
             .filter(|n| n.utf8_text(code).ok() == Some(name))
             .count()
     };
+    // Whether the target list `targets` writes the variable, counting only
+    // targets in parentheses (`(name) = v`) unless `any_form`.
+    let writes = |targets: Option<tree_sitter::Node>, any_form: bool| {
+        targets.is_some_and(|t| {
+            assigned_identifiers(t)
+                .into_iter()
+                .any(|(id, wrapped)| (any_form || wrapped) && id.utf8_text(code).ok() == Some(name))
+        })
+    };
     let mut declarations = 0;
     let mut stack = vec![(function, false)];
     while let Some((node, in_literal)) = stack.pop() {
@@ -2445,14 +2455,15 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
             "parameter_declaration"
             | "variadic_parameter_declaration"
             | "type_parameter_declaration" => declarations += names(node, "name"),
-            "short_var_declaration"
-            | "range_clause"
-            | "receive_statement"
-            | "var_spec"
-            | "const_spec"
-            | "type_spec"
-            | "type_alias" => {
+            "short_var_declaration" | "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
                 declarations += usize::from(declaration_binds(node, name, code));
+            }
+            "range_clause" | "receive_statement" => {
+                if declaration_binds(node, name, code) {
+                    declarations += 1;
+                } else if writes(node.child_by_field_name("left"), true) {
+                    return false;
+                }
             }
             "type_switch_statement" => {
                 declarations += usize::from(
@@ -2475,21 +2486,11 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
                     return false;
                 }
             }
-            "assignment_statement" if in_literal => {
-                if node
-                    .child_by_field_name("left")
-                    .is_some_and(|l| identifiers_bind(l, name, code))
-                {
-                    return false;
-                }
+            "assignment_statement" if writes(node.child_by_field_name("left"), in_literal) => {
+                return false;
             }
-            "inc_statement" | "dec_statement" if in_literal => {
-                if node
-                    .named_child(0)
-                    .is_some_and(|o| identifiers_bind(o, name, code))
-                {
-                    return false;
-                }
+            "inc_statement" | "dec_statement" if writes(node.named_child(0), in_literal) => {
+                return false;
             }
             _ => {}
         }
@@ -2498,6 +2499,27 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
         stack.extend(node.named_children(&mut cursor).map(|c| (c, in_literal)));
     }
     declarations == 1
+}
+
+/// The identifiers a Go assignment target list (or single target) writes,
+/// each with whether it was written in parentheses (`(x) = v`).
+fn assigned_identifiers(targets: tree_sitter::Node) -> Vec<(tree_sitter::Node, bool)> {
+    let list = if targets.kind() == "expression_list" {
+        let mut cursor = targets.walk();
+        targets.named_children(&mut cursor).collect()
+    } else {
+        vec![targets]
+    };
+    list.into_iter()
+        .filter_map(|mut target| {
+            let mut wrapped = false;
+            while target.kind() == "parenthesized_expression" {
+                target = target.named_child(0)?;
+                wrapped = true;
+            }
+            (target.kind() == "identifier").then_some((target, wrapped))
+        })
+        .collect()
 }
 
 /// Elements of a Go composite literal without keys (`[]string{"a", b}`).
@@ -3036,6 +3058,8 @@ mod tests {
             "self, err := os.Executable(); _ = err",
             "self, err := os.Executable(); self, err = filepath.Abs(self); _ = err",
             "var self string; self = q",
+            "self := q; select { case v := <-ch: self = v }",
+            "self := q; func() { for _, s := range xs { _ = s } }()",
         ] {
             assert!(visible(body), "{body}");
         }
@@ -3053,6 +3077,14 @@ mod tests {
             "self, _ := os.Executable(); func() { self = q }()",
             "self, _ := os.Executable(); go func() { self, _ = q, 1 }()",
             "self, _ := os.Executable(); defer func() { self = q }()",
+            "self, _ := os.Executable(); func() { (self) = q }()",
+            "self, _ := os.Executable(); func() { for _, self = range xs {} }()",
+            "self, _ := os.Executable(); func() { select { case self = <-ch: } }()",
+            // Assignments by a range clause, a select receive or a
+            // parenthesised target.
+            "self, _ := os.Executable(); for _, self = range xs {}",
+            "self, _ := os.Executable(); select { case self = <-ch: }",
+            "self, _ := os.Executable(); (self) = q",
         ] {
             assert!(!visible(body), "{body}");
         }
