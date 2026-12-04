@@ -500,6 +500,17 @@ impl TypeFactResult {
     }
 }
 
+/// Sink capabilities a number or a boolean cannot drive: it carries no
+/// metacharacter, CRLF, scheme or secret (see [`is_type_safe_for_sink`]).
+pub const SCALAR_SAFE_SINK_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::HTML_ESCAPE)
+    .union(crate::labels::Cap::SSRF)
+    .union(crate::labels::Cap::DATA_EXFIL)
+    .union(crate::labels::Cap::HEADER_INJECTION)
+    .union(crate::labels::Cap::OPEN_REDIRECT);
+
 /// Check whether the given sink-operand SSA values are all type-safe for
 /// the sink's capability set.  Returns `false` when `sink_caps` carries
 /// no type-suppressible bits, when `values` is empty, or when any value
@@ -521,21 +532,14 @@ impl TypeFactResult {
 ///   either.
 /// * [`TypeKind::Bool`]: suppresses every type-suppressible bit ,
 ///   `true`/`false` cannot carry a payload of any kind.
+///
+/// The suppressible bits are [`SCALAR_SAFE_SINK_CAPS`].
 pub fn is_type_safe_for_sink(
     values: &[SsaValue],
     sink_caps: crate::labels::Cap,
     type_facts: &TypeFactResult,
 ) -> bool {
-    use crate::labels::Cap;
-    let type_suppressible = Cap::SQL_QUERY
-        | Cap::FILE_IO
-        | Cap::SHELL_ESCAPE
-        | Cap::HTML_ESCAPE
-        | Cap::SSRF
-        | Cap::DATA_EXFIL
-        | Cap::HEADER_INJECTION
-        | Cap::OPEN_REDIRECT;
-    if !sink_caps.intersects(type_suppressible) {
+    if !sink_caps.intersects(SCALAR_SAFE_SINK_CAPS) {
         return false;
     }
     if values.is_empty() {
@@ -2079,7 +2083,19 @@ pub fn analyze_types_with_param_types(
                         _ => TypeFact::unknown(),
                     }
                 }
-                SsaOp::Source => TypeFact::from_kind(TypeKind::String),
+                // A Rust framework-bound formal (`Path(id): Path<i64>`) is
+                // defined by a source node that carries the extractor's
+                // proven type.
+                SsaOp::Source => TypeFact::from_kind(
+                    cfg.node_weight(inst.cfg_node)
+                        .filter(|n| {
+                            lang == Some(Lang::Rust)
+                                && n.call.callee.is_none()
+                                && n.taint.defines == inst.var_name
+                        })
+                        .and_then(|n| n.decl_type.clone())
+                        .unwrap_or(TypeKind::String),
+                ),
                 SsaOp::Param { index } => {
                     // Seed from the function's BodyMeta.param_types when
                     // a TypeKind was recovered at CFG construction time.

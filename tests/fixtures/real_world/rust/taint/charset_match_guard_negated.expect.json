@@ -1,0 +1,25 @@
+{
+  "description": "A negated chars().all match guard yields the value that failed the scan, so the file read is still reported.",
+  "tags": [
+    "taint",
+    "positive",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}
