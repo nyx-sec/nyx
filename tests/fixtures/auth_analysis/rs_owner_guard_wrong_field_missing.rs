@@ -1,0 +1,51 @@
+struct Req;
+impl Req {
+    fn param(&self, _k: &str) -> String {
+        String::new()
+    }
+    fn header(&self, _k: &str) -> String {
+        String::new()
+    }
+}
+struct Resp;
+impl Resp {
+    fn ok(_b: &str) -> Resp {
+        Resp
+    }
+    fn forbidden() -> Resp {
+        Resp
+    }
+}
+struct Doc {
+    owner_id: String,
+    title: String,
+    body: String,
+}
+struct Repo;
+impl Repo {
+    fn get_document(&self, _id: &str) -> Option<Doc> {
+        None
+    }
+    fn get_document_for_user(&self, _id: &str, _uid: &str) -> Option<Doc> {
+        None
+    }
+    fn delete_document(&self, _id: &str) {}
+}
+
+fn session_user_id(_req: &Req) -> String {
+    String::new()
+}
+
+// The title says nothing about who owns the row.
+pub fn handle(req: &Req, repo: &Repo) -> Resp {
+    let doc_id = req.param("doc_id");
+    let uid = session_user_id(req);
+    let doc = match repo.get_document(&doc_id) {
+        Some(doc) => doc,
+        None => return Resp::forbidden(),
+    };
+    if doc.title != uid {
+        return Resp::forbidden();
+    }
+    Resp::ok(&doc.body)
+}

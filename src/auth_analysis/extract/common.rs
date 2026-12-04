@@ -13,6 +13,7 @@ mod ownership;
 mod params;
 mod rows;
 mod ruby;
+mod rust_flow;
 mod sql;
 mod syntax;
 #[cfg(test)]
@@ -584,6 +585,9 @@ pub fn build_function_unit_with_meta(
             state.shadow_probe = Some(go_scope::ShadowProbe::new(&meta.package_names));
         }
     }
+    if rules.is_rust_lang() {
+        rust_flow::scan_rust_unit(node, bytes, &mut state);
+    }
     collect_unit_state(node, bytes, rules, &mut state);
     if rules.is_rust_lang() {
         collect_dominating_admin_gates(definition, bytes, rules, &mut state);
@@ -827,6 +831,13 @@ struct UnitState<'a> {
     admin_gated_spans: Vec<(usize, usize)>,
     /// See [`AnalysisUnit::closure_args`].
     closure_args: Vec<crate::auth_analysis::model::ClosureArg>,
+    /// Rust: how many times each name is bound anywhere in the function
+    /// (patterns, parameters, assignments).  Facts keyed by a local name are
+    /// only trusted for a name bound once.
+    rust_binding_counts: HashMap<String, u32>,
+    /// Rust: node ids of `if` branches whose condition is a constant that
+    /// never selects them.  The walk does not enter them.
+    rust_dead_branches: HashSet<usize>,
 }
 
 /// Go facts read from SQL lookups and the guards built on them.  Kept out of
@@ -853,6 +864,9 @@ fn collect_unit_state(
     rules: &AuthAnalysisRules,
     state: &mut UnitState,
 ) {
+    if !state.rust_dead_branches.is_empty() && state.rust_dead_branches.contains(&node.id()) {
+        return;
+    }
     if state.request_roots.is_some() {
         track_go_request_roots(node, bytes, state);
     }
@@ -889,7 +903,11 @@ fn collect_unit_state(
             if let Some(condition) = node.child_by_field_name("condition") {
                 collect_condition(condition, bytes, rules, state);
             }
-            detect_ownership_equality_check(node, bytes, state);
+            if rules.is_rust_lang() {
+                rust_flow::detect_rust_owner_guard(node, bytes, state);
+            } else {
+                detect_ownership_equality_check(node, bytes, state);
+            }
         }
         "conditional_expression" => collect_condition(node, bytes, rules, state),
         "let_declaration" => {
