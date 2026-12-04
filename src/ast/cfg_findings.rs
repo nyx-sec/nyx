@@ -419,6 +419,11 @@ impl ParsedFile<'_> {
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
         let java_raw_lexing = std::cell::OnceCell::new();
+        let noreturn_functions = cfg_analysis::error_handling::noreturn_function_names(
+            &self.file_cfg.bodies,
+            caller_lang,
+            &self.source.tree,
+        );
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
             let body_taint: Vec<_> = taint_results
@@ -463,6 +468,7 @@ impl ParsedFile<'_> {
                 captured_params: &captured_params,
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
+                noreturn_functions: Some(&noreturn_functions),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
@@ -590,9 +596,6 @@ impl ParsedFile<'_> {
                 });
             }
         }
-        #[cfg(not(feature = "dynamic"))]
-        let noreturn_functions =
-            cfg_analysis::error_handling::noreturn_function_names(&self.file_cfg.bodies);
 
         #[cfg(not(feature = "dynamic"))]
         // Sinks the taint engine proved read nothing but constants and

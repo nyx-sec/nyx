@@ -40,6 +40,7 @@ fn parse_and_analyse<A: CfgAnalysis>(
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -104,6 +105,7 @@ fn parse_and_run_all(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<CfgFi
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -173,6 +175,7 @@ fn parse_and_run_all_with_taint(
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -326,6 +329,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -1051,6 +1055,7 @@ fn unguarded_sink_file(
             captured_params: &captured,
             module_constants: Some(&module_constants),
             module_constant_collections: Some(&module_constant_collections),
+            noreturn_functions: None,
         };
         for f in guards::UnguardedSink.run(&ctx) {
             let line = src[..f.span.0].iter().filter(|&&b| b == b'\n').count() + 1;
@@ -1086,7 +1091,7 @@ fn unguarded_sink_file_quality(
     let lang = Lang::from_slug(lang_str).unwrap();
     let module_constants = module_constant_names(&file_cfg.bodies);
     let module_constant_collections = module_constant_collection_names(&file_cfg.bodies);
-    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies);
+    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree);
     let input_bodies = input_reachable_bodies(&file_cfg.bodies, &file_cfg.entry_kinds, &tree, src);
     // The file's summaries stand in for the scan's pass 1.
     let mut summaries = crate::cfg::export_summaries(&file_cfg.summaries, "src/app", lang_str);
@@ -3183,6 +3188,7 @@ fn config_sanitizer_suppresses_unguarded_sink() {
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -3708,6 +3714,7 @@ fn cfg_only_no_taint_produces_low_severity() {
         captured_params: &[],
         module_constants: None,
         module_constant_collections: None,
+        noreturn_functions: None,
     };
 
     #[cfg(not(feature = "dynamic"))]
@@ -5026,7 +5033,6 @@ end
     assert!(ruby_unguarded_sink_lines(src).contains(&4));
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Lines of `cfg-error-fallthrough` findings over every body of the file,
 /// with the file-scope noreturn set `ast.rs` builds.
 fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -> Vec<usize> {
@@ -5035,9 +5041,33 @@ fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -
     let tree = parser.parse(src, None).unwrap();
     let file_cfg = build_cfg(&tree, src, lang_str, "test.rs", None);
     let lang = Lang::from_slug(lang_str).unwrap();
-    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies);
+    let noreturn_functions = error_handling::noreturn_function_names(&file_cfg.bodies, lang, &tree);
     let mut out = Vec::new();
     for body in &file_cfg.bodies {
+        #[cfg(feature = "dynamic")]
+        let ctx = AnalysisContext {
+            cfg: &body.graph,
+            entry: body.entry,
+            lang,
+            source_bytes: src,
+            func_summaries: &file_cfg.summaries,
+            global_summaries: None,
+            ssa_summaries: None,
+            taint_findings: &[],
+            analysis_rules: None,
+            taint_active: true,
+            body_const_facts: None,
+            type_facts: None,
+            auth_decorators: &[],
+            closure_released_var_names: None,
+            class_constant_scalars: None,
+            body_params: &body.meta.params,
+            captured_params: &[],
+            module_constants: None,
+            module_constant_collections: None,
+            noreturn_functions: Some(&noreturn_functions),
+        };
+        #[cfg(not(feature = "dynamic"))]
         let ctx = AnalysisContext {
             cfg: &body.graph,
             entry: body.entry,
@@ -5072,7 +5102,6 @@ fn error_fallthrough_file_lines(src: &[u8], lang_str: &str, ts_lang: Language) -
     out
 }
 
-#[cfg(not(feature = "dynamic"))]
 fn go_lang() -> Language {
     Language::from(tree_sitter_go::LANGUAGE)
 }
@@ -5082,7 +5111,6 @@ fn c_lang() -> Language {
     Language::from(tree_sitter_c::LANGUAGE)
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn error_fallthrough_local_noreturn_helper_terminates() {
     let exits = b"package main
@@ -5143,7 +5171,6 @@ func run(p string) {
     assert!(error_fallthrough_file_lines(chained, "go", go_lang()).is_empty());
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn error_fallthrough_panic_helper_with_recover_in_file_can_return() {
     let src = b"package main
@@ -5161,6 +5188,185 @@ func run(p string) {
 }
 ";
     assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![9]);
+}
+
+#[test]
+fn error_fallthrough_go_helper_shapes_that_never_return() {
+    // A helper that only wraps a fatal log call.
+    let fatal = b"package main
+import (\"log\"; \"os\")
+func fatal(format string, args ...any) {
+\tlog.Fatal(format, args...)
+}
+func run(p string) {
+\tf, err := os.Create(p)
+\tif err != nil {
+\t\tfatal(\"create %s: %v\", p, err)
+\t}
+\tos.Remove(f.Name())
+}
+";
+    assert!(error_fallthrough_file_lines(fatal, "go", go_lang()).is_empty());
+
+    // Logging on some paths, then an exit on every path.
+    let logs_then_exits = b"package main
+import (\"fmt\"; \"log\"; \"os\")
+func fail(user, msg string, args ...any) {
+\tfmt.Fprintln(os.Stderr, user)
+\tif len(msg) > 0 {
+\t\tlog.Printf(msg, args...)
+\t}
+\tos.Exit(1)
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"internal error\", \"stat: %v\", err)
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert!(error_fallthrough_file_lines(logs_then_exits, "go", go_lang()).is_empty());
+}
+
+#[test]
+fn error_fallthrough_go_helper_that_exits_under_a_flag_can_return() {
+    let src = b"package main
+import (\"log\"; \"os\")
+var strict bool
+func fail(msg string) {
+\tlog.Print(msg)
+\tif strict {
+\t\tos.Exit(1)
+\t}
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![12]);
+}
+
+#[test]
+fn error_fallthrough_go_deferring_helper_can_return() {
+    // The deferred call can recover the panic, and it may live in another
+    // file, so the helper is not proven to stop its caller.
+    let src = b"package main
+import (\"os\"; \"example.com/app/util\")
+func boom(msg string) {
+\tdefer util.Recover()
+\tpanic(msg)
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tboom(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![9]);
+}
+
+#[test]
+fn error_fallthrough_go_detached_helper_calls_fall_through() {
+    // `go fail(..)` runs the helper on another goroutine and `defer
+    // fail(..)` when run returns; the read runs first in both cases.
+    for stmt in ["go", "defer"] {
+        let src = format!(
+            "package main
+import (\"log\"; \"os\")
+func fail(msg string) {{
+\tlog.Print(msg)
+\tos.Exit(1)
+}}
+func run(p string) {{
+\t_, err := os.Stat(p)
+\tif err != nil {{
+\t\t{stmt} fail(\"stat\")
+\t}}
+\tos.ReadFile(p)
+}}
+"
+        );
+        assert_eq!(
+            error_fallthrough_file_lines(src.as_bytes(), "go", go_lang()),
+            vec![9],
+            "{stmt}"
+        );
+    }
+
+    // A helper whose only exit runs on another goroutine returns.
+    let src = b"package main
+import (\"log\"; \"os\")
+func die() { os.Exit(2) }
+func fail(msg string) {
+\tlog.Print(msg)
+\tgo die()
+}
+func run(p string) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(error_fallthrough_file_lines(src, "go", go_lang()), vec![10]);
+}
+
+#[test]
+fn error_fallthrough_go_rebound_or_indirect_helper_names_can_return() {
+    // A closure calls the local `fail` of its enclosing function, which
+    // only logs, not the package function of that name.
+    let local = b"package main
+import (\"log\"; \"os\")
+func fail(msg string) { os.Exit(1) }
+func run(p string) {
+\tfail := func(msg string) { log.Print(msg) }
+\tcheck := func() {
+\t\t_, err := os.Stat(p)
+\t\tif err != nil {
+\t\t\tfail(\"stat\")
+\t\t}
+\t\tos.ReadFile(p)
+\t}
+\tcheck()
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(local, "go", go_lang()),
+        vec![8]
+    );
+
+    // A function value parameter and an interface method of the same name.
+    let indirect = b"package main
+import \"os\"
+type reporter interface{ fail(msg string) }
+func fail(msg string) { os.Exit(1) }
+func viaValue(p string, fail func(string)) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tfail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+func viaMethod(p string, r reporter) {
+\t_, err := os.Stat(p)
+\tif err != nil {
+\t\tr.fail(\"stat\")
+\t}
+\tos.ReadFile(p)
+}
+";
+    assert_eq!(
+        error_fallthrough_file_lines(indirect, "go", go_lang()),
+        vec![7, 14]
+    );
 }
 
 #[cfg(not(feature = "dynamic"))]
@@ -5676,7 +5882,6 @@ function b(p, err) {
     );
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn error_fallthrough_noreturn_helper_chain_declared_in_any_order() {
     // Each helper calls the one declared after it; the last exits.  Every
