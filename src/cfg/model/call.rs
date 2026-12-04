@@ -210,7 +210,6 @@ pub struct CallMeta {
     /// the filter it passes from here.
     #[serde(default)]
     pub php_filter_args: u32,
-    #[cfg(not(feature = "dynamic"))]
     /// C / C++ only.  Bit `i` is set when positional argument `i` is a part
     /// of the object a name points to rather than the name's own value: a
     /// field (`c->buf`, `c.buf`) or an element (`v[i]`, `n->l[j].p`), with

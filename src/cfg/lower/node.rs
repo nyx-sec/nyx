@@ -2387,7 +2387,6 @@ pub(in crate::cfg) fn push_node<'a>(
     };
 
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
-    #[cfg(not(feature = "dynamic"))]
     let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
         call_ast
             .map(|c| literals::extract_c_arg_shapes(c, code))
@@ -2395,6 +2394,9 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         (0, Vec::new())
     };
+    // Out-parameter rebinding is only modelled in the static-only build.
+    #[cfg(feature = "dynamic")]
+    let _ = out_param_names;
 
     let arg_raw_string_mask = if lang == "go" {
         call_ast.map(extract_arg_raw_string_mask).unwrap_or(0)
@@ -2853,6 +2855,7 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_string_prefixes,
             arg_bare_names,
             arg_raw_string_mask,
+            arg_projection_mask,
             destination_uses,
             gate_filters,
             is_constructor,

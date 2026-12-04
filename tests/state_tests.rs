@@ -1978,6 +1978,51 @@ fn c_preproc_group_contents_raise_no_reliability_findings() {
     assert!(hits.is_empty(), "unexpected findings: {hits:?}");
 }
 
+#[test]
+fn c_preproc_group_wrapping_a_whole_function_keeps_double_close() {
+    // `#ifdef`, `#if defined() && ..`, `#else` and nested guards around a
+    // whole function leave its paths intact.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_wrapped_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![11, 22, 33, 43], "double-close lines");
+    assert_has(
+        "c_preproc_wrapped_use_after_close.c",
+        "state-use-after-close",
+    );
+}
+
+#[test]
+fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
+    // A group inside the body chooses between closes, and alternative
+    // definitions of one function share a name.
+    assert_absent("c_preproc_body_group_clean.c", "state-double-close");
+    assert_absent("c_preproc_body_group_clean.c", "state-use-after-close");
+}
+
+#[test]
+fn c_member_free_then_owner_free_is_one_release_each() {
+    // `free(c->hash); free(c);` and two different members are not a second
+    // release of `c`; the same member freed twice is.
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-double-close",
+    );
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-use-after-close",
+    );
+    let lines: Vec<usize> = state_diags_for("c_preproc_wrapped_member_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![14], "double-close lines");
+}
+
 #[cfg(not(feature = "dynamic"))]
 // ── Cursor aliases, realloc hand-off, non-owning lock objects ──────────────
 #[test]

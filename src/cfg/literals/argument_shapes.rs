@@ -344,7 +344,6 @@ fn is_bare_name(node: Node) -> bool {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// C / C++ argument shapes of `call_node`: the projection bit mask for
 /// `CallMeta::arg_projection_mask` (indexed like [`extract_arg_uses`]) and
 /// the names for `CallMeta::out_param_names`.
@@ -378,7 +377,6 @@ pub(in crate::cfg) fn extract_c_arg_shapes(call_node: Node, code: &[u8]) -> (u64
     (projection, out_params)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// A nonzero element of an array has a different address from its base.
 /// An initial struct member or a union member can share the owner's address,
 /// including when a custom cleanup wrapper receives that member.
@@ -399,7 +397,6 @@ fn addressed_subobject(part: Node, code: &[u8]) -> bool {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// `node` without surrounding parentheses and pointer casts.
 fn peel_c_value_wrappers(node: Node) -> Node {
     let mut cur = node;
@@ -417,7 +414,6 @@ fn peel_c_value_wrappers(node: Node) -> Node {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Collect `p` when the argument `arg` is `&p`, and the same for the
 /// arguments of a call passed as `arg`, a few levels deep.
 fn collect_c_out_params(arg: Node, code: &[u8], depth: usize, out: &mut Vec<String>) {

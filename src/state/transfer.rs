@@ -16,7 +16,6 @@ use crate::cfg::{CalleeNesting, EdgeKind, NodeInfo, RhsShape, StmtKind};
 use crate::cfg_analysis::rules::{self, ResourcePair};
 use crate::symbol::Lang;
 use petgraph::graph::NodeIndex;
-#[cfg(not(feature = "dynamic"))]
 use std::collections::BTreeSet;
 
 /// Whether an acquire whose destination `def` is a struct-field / object-property
@@ -612,6 +611,15 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
         let written_uses = &info.taint.uses;
 
         let info = rewritten.as_ref().unwrap_or(info);
+
+        // A store into a freed member (`c->buf = NULL`, `c->buf =
+        // strdup(s)`) or into the owner itself replaces what was freed.
+        if !state.member_released.is_empty()
+            && let Some(def) = info.taint.defines.as_deref()
+        {
+            forget_stored_members(self.get_sym(info, def), def, &mut state);
+        }
+
         #[cfg(feature = "dynamic")]
         if let Some(def) = info.taint.defines.as_deref()
             && !state.sub_aliases.is_empty()
@@ -660,15 +668,6 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             state
                 .realloc_origins
                 .retain(|res, (old, _)| *res != def_sym && *old != def_sym);
-        }
-
-        #[cfg(not(feature = "dynamic"))]
-        // A store into a freed member (`c->buf = NULL`, `c->buf =
-        // strdup(s)`) or into the owner itself replaces what was freed.
-        if !state.member_released.is_empty()
-            && let Some(def) = info.taint.defines.as_deref()
-        {
-            forget_stored_members(self.get_sym(info, def), def, &mut state);
         }
 
         #[cfg(not(feature = "dynamic"))]
@@ -1076,6 +1075,13 @@ impl DefaultTransfer<'_> {
                 && !reported.contains(&sym)
                 && state.resource.get(sym) == ResourceLifecycle::CLOSED
             {
+                // Only members were freed through the owner: a use reads
+                // freed memory when it reaches through one of them.
+                if let Some(freed) = state.member_released.get(&sym)
+                    && !self.mentions_freed_member(info, freed)
+                {
+                    continue;
+                }
                 reported.push(sym);
                 events.push(TransferEvent {
                     kind: TransferEventKind::UseAfterClose,
@@ -1160,7 +1166,6 @@ impl DefaultTransfer<'_> {
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// Whether an argument of `info` reaches into one of the `freed` member
     /// paths (`c.buf`, `c.buf[0]`, `c.buf.len` for `c.buf`).
     fn mentions_freed_member(&self, info: &NodeInfo, freed: &BTreeSet<String>) -> bool {
@@ -1178,7 +1183,6 @@ impl DefaultTransfer<'_> {
         })
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// The member path a C / C++ release call frees through `owner`: the
     /// field argument naming it (`c->buf` for `free(c->buf)`), normalised
     /// by [`normalize_member_path`].  `None` for an element or computed
@@ -1232,7 +1236,6 @@ impl DefaultTransfer<'_> {
         self.get_sym(info, def)
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// C / C++ names that reach a call only inside field or element
     /// arguments (`c` in `free(c->buf)`, `n` in `free(n->l[j].p)`), never as
     /// a whole argument.  Empty for other languages and for calls without
@@ -1366,7 +1369,12 @@ impl DefaultTransfer<'_> {
                         }
                         let current = state.resource.get(sym);
                         #[cfg(feature = "dynamic")]
-                        if current == ResourceLifecycle::CLOSED {
+                        if current == ResourceLifecycle::CLOSED
+                            && state.member_released.remove(&sym).is_some()
+                        {
+                            // Only a member was freed so far: this is the
+                            // owner's own release.
+                        } else if current == ResourceLifecycle::CLOSED {
                             // Double close
                             events.push(TransferEvent {
                                 kind: TransferEventKind::DoubleClose,
@@ -1375,6 +1383,7 @@ impl DefaultTransfer<'_> {
                             });
                         } else if current.contains(ResourceLifecycle::OPEN) {
                             state.resource.set(sym, ResourceLifecycle::CLOSED);
+                            state.member_released.remove(&sym);
                         }
 
                         #[cfg(not(feature = "dynamic"))]
@@ -1644,6 +1653,7 @@ impl DefaultTransfer<'_> {
             {
                 state.resource.set(sym, ResourceLifecycle::OPEN);
                 state.acquire_spans.insert(sym, info.ast.span);
+                state.member_released.remove(&sym);
                 direct_acquire = true;
                 // Go `f, err := os.Open(p)`: pair the handle with the error
                 // result so `if err != nil { return err }` can prune the
@@ -1659,22 +1669,6 @@ impl DefaultTransfer<'_> {
                 }
             }
         }
-
-        #[cfg(feature = "dynamic")]
-        // ── Resource release ─────────────────────────────────────────────
-        let mut released: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
-
-        #[cfg(feature = "dynamic")]
-        let direct_release = self.apply_release(
-            false,
-            node_idx,
-            info,
-            &callee,
-            &info.taint.uses,
-            &mut released,
-            state,
-            events,
-        );
 
         #[cfg(not(feature = "dynamic"))]
         for pair in resource_pairs_iter {
@@ -1780,14 +1774,12 @@ impl DefaultTransfer<'_> {
             state.resource.set(sym, ResourceLifecycle::empty());
         }
 
-        #[cfg(not(feature = "dynamic"))]
         // ── Resource release ─────────────────────────────────────────────
         // C / C++: `free(c->buf)` releases the member, not the object `c`
         // holds, so a name that only reaches the call through a field or
         // element argument is no operand of the release.
         let projected = self.projected_only_operands(info);
 
-        #[cfg(not(feature = "dynamic"))]
         let release_uses: std::borrow::Cow<'_, [String]> = if projected.is_empty() {
             std::borrow::Cow::Borrowed(&info.taint.uses)
         } else {
@@ -1801,10 +1793,8 @@ impl DefaultTransfer<'_> {
             )
         };
 
-        #[cfg(not(feature = "dynamic"))]
         let mut released: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
 
-        #[cfg(not(feature = "dynamic"))]
         let direct_release = self.apply_release(
             false,
             node_idx,
@@ -1816,7 +1806,6 @@ impl DefaultTransfer<'_> {
             events,
         );
 
-        #[cfg(not(feature = "dynamic"))]
         // A member release reads as the owner's teardown for leak purposes
         // (`member_released`), so freeing the owner next is its first
         // release.  After the owner itself was freed, it reads through the
@@ -2936,7 +2925,6 @@ pub(crate) fn condition_contains_auth_token(cond: &str, matcher: &str) -> bool {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// A C / C++ member path with spaces removed and `->` spelled `.`, so
 /// `c->buf`, `c -> buf` and `c.buf` compare equal.
 fn normalize_member_path(text: &str) -> String {
@@ -2944,7 +2932,6 @@ fn normalize_member_path(text: &str) -> String {
     compact.replace("->", ".")
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Drop what `member_released` says about storage a node assigns: the owner
 /// `def_sym` as a whole, or each listed member path `def` names or contains
 /// (a store into `c->buf` replaces the freed `c->buf` and its sub-paths).
@@ -5090,7 +5077,6 @@ mod tests {
         assert!(state.resource.get(sym_f).contains(ResourceLifecycle::OPEN));
     }
 
-    #[cfg(not(feature = "dynamic"))]
     fn c_transfer(interner: &SymbolInterner) -> DefaultTransfer<'_> {
         DefaultTransfer {
             lang: Lang::C,
@@ -5103,7 +5089,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     fn c_call(callee: &str, defines: Option<&str>, args: &[&[&str]]) -> NodeInfo {
         let arg_uses: Vec<Vec<String>> = args
             .iter()
@@ -5158,7 +5143,6 @@ mod tests {
         assert!(!raised.acquire_spans.contains_key(&sym_f));
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// `free(c->buf)` frees the member: `c` reads as torn down, and freeing
     /// it afterwards is its first release.  After `free(c)`, the member free
     /// reads through the freed pointer.
@@ -5191,7 +5175,6 @@ mod tests {
         assert_eq!(ev3[0].var, sym_c);
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// Freeing the same member twice through a live owner reads freed
     /// memory; another member, or the member after a store into it, does
     /// not.
