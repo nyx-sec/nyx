@@ -1817,7 +1817,7 @@ fn spawn_shape(call: tree_sitter::Node, code: &[u8]) -> Option<usize> {
 /// in scope at the call binds ([`name_bound_locally`]).  A field
 /// (`s.syscall.Exec`), a local variable or a parameter named like a package
 /// is not one.  Import aliases are not read.
-fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
+pub fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
     let function = call_function(call)?;
     if function.kind() != "selector_expression" {
         return None;
