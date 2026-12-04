@@ -354,6 +354,119 @@ fn go_exec_command_needs_the_exec_package_operand() {
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
 }
 
+/// Each binding form of a hardcoded Go credential, next to its safe twin.
+#[test]
+fn go_hardcoded_secret_binding_forms() {
+    let reported = |src: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            format!("package main\n{src}\n").as_bytes(),
+            Path::new("src/creds.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.secrets.hardcoded_key")
+    };
+    let pairs = [
+        (
+            "func f() { password := \"hunter2-prod\"; use(password) }",
+            "func f() { password := os.Getenv(\"DB_PASSWORD\"); use(password) }",
+        ),
+        (
+            "const stripeAPIKey = \"sk_live_9fQ2xLm\"",
+            "const stripeAPIKeyEnv = \"STRIPE_API_KEY\"",
+        ),
+        (
+            "const (\n\tregion = \"us-east-1\"\n\tawsSecret = \"q8Zr/Lk2Vm\"\n)",
+            "const (\n\tregion = \"us-east-1\"\n\tawsSecret = \"\"\n)",
+        ),
+        (
+            "var jwtKey = []byte(\"signing-key-2024\")",
+            "var jwtKey = []byte(os.Getenv(\"JWT_KEY\"))",
+        ),
+        (
+            "var webhookSecret string\nfunc init() { webhookSecret = \"whsec_4kd9\" }",
+            "var webhookSecret string\nfunc init() { webhookSecret = os.Getenv(\"WEBHOOK_SECRET\") }",
+        ),
+        (
+            "func f() Config { return Config{Host: \"db\", Password: \"s3cr3t-pw\"} }",
+            "func f() Config { return Config{Host: \"db\", PasswordFile: \"/run/secrets/db\"} }",
+        ),
+        (
+            "var headers = map[string]string{\"Authorization\": \"Bearer 7f3a9c2e\"}",
+            "var headers = map[string]string{\"Authorization\": \"Bearer \"}",
+        ),
+        (
+            "func defaultToken() string { return \"tok_81ab22\" }",
+            "func defaultToken() string { return \"\" }",
+        ),
+        (
+            "func ok(password string) bool { return password == \"letmein42\" }",
+            "func ok(password string) bool { return password != \"\" }",
+        ),
+        (
+            "func f() { secret := \"a8f2-k9q1\"; use(secret) }",
+            "func f() { secretPath := \"/run/secrets/app\"; use(secretPath) }",
+        ),
+        (
+            "const GitHubToken = \"ghp_x81Kq0\"",
+            "const GrantTypePassword = \"password\"",
+        ),
+        (
+            "func basic(token string) bool { return token == \"tok_81ab22\" }",
+            "func basic(passwd string) bool { return passwd == \"x-oauth-basic\" }",
+        ),
+        (
+            "const adminPassword = \"Adm1n-2024\"",
+            "const tplResetPassword = \"user/auth/reset_passwd\"",
+        ),
+        (
+            "func ok(password string) bool { return \"S3cr3t-Adm1n\" == password }",
+            "func ok(token string) bool { return token == \"X-Auth-Token\" }",
+        ),
+        (
+            "func f() string { privateKey := \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEow\\n-----END RSA PRIVATE KEY-----\"; return privateKey }",
+            "func f() string { privateKey := \"-----BEGIN PUBLIC KEY-----\\nMIIBIj\\n-----END PUBLIC KEY-----\"; return privateKey }",
+        ),
+        (
+            "const sessionToken = \"s3ss-81ab-x9\"",
+            "type ctxKey string\nconst sessionToken ctxKey = \"current-user\"",
+        ),
+        (
+            "var items = []Item{{Token: \"tok_81ab22\"}}",
+            "var items = []Item{{Token: \"select\"}, {Token: \"where\"}}",
+        ),
+        (
+            "const IDToken = \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln\"",
+            "const TokenTypeIDToken = \"urn:ietf:params:oauth:token-type:id_token\"",
+        ),
+        (
+            "const dbPassword = \"user_pass\"",
+            "const formPassword = \"user_pass\"",
+        ),
+        (
+            "const dbPassword = \"28P01\"",
+            "const ERRCODE_INVALID_PASSWORD = \"28P01\"",
+        ),
+        (
+            "func open() Config { return Config{Password: \"Pr0d-pa55\"} }",
+            "import \"testing\"\nfunc open(t *testing.T) Config { return Config{Password: \"Pr0d-pa55\"} }",
+        ),
+    ];
+    for (vulnerable, safe) in pairs {
+        assert!(reported(vulnerable), "not reported: {vulnerable}");
+        assert!(!reported(safe), "reported: {safe}");
+    }
+    // Test modules keep fixture credentials.
+    assert!(
+        nyx_scanner::ast::bench_run_ast_queries(
+            b"package main\nconst apiKey = \"sk_live_9fQ2xLm\"\n",
+            Path::new("src/creds_test.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .is_empty()
+    );
+}
+
 #[test]
 fn java_method_invoke_query_needs_a_receiver_and_an_argument() {
     let hit = |body: &str| {
@@ -490,7 +603,12 @@ fn positive_go() {
     assert_positive_match(
         "go",
         "positive.go",
-        &["go.cmdi.exec_command", "go.crypto.md5", "go.crypto.sha1"],
+        &[
+            "go.cmdi.exec_command",
+            "go.crypto.md5",
+            "go.crypto.sha1",
+            "go.secrets.hardcoded_key",
+        ],
     );
 }
 
@@ -550,12 +668,12 @@ fn assert_negative_no_security_match(lang: &str, fixture_file: &str) {
         return;
     }
     let source = std::fs::read(&path).expect("read fixture");
-    let matched = if lang == "python" {
-        // Python rules can use broad query candidates and resolve the import
-        // and use at the match site. Assert against the emitted findings.
+    let matched = if matches!(lang, "python" | "go") {
+        // Python and Go rules can use broad query candidates and judge them
+        // at the match site. Assert against the emitted findings.
         nyx_scanner::ast::bench_run_ast_queries(
             &source,
-            Path::new("src/negative.py"),
+            &Path::new("src").join(fixture_file),
             &nyx_scanner::utils::config::Config::default(),
         )
         .into_iter()
