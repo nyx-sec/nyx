@@ -19,7 +19,11 @@
 use crate::evidence::Confidence;
 use crate::patterns::crypto_purpose::segments;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use tree_sitter::Node;
+
+pub(crate) type FmtReceivers = OnceCell<HashSet<usize>>;
 
 pub(crate) const RULE_ID: &str = "go.secrets.hardcoded_key";
 
@@ -37,12 +41,12 @@ pub(super) const PATTERN: Pattern = Pattern {
 
 /// Whether the string literal `lit` matched by [`PATTERN`] is a credential
 /// written into the source.
-pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8]) -> bool {
+pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers) -> bool {
     let Some(value) = string_content(lit, code) else {
         return false;
     };
     if connection_value(lit, value).is_some_and(|s| {
-        let formatted = s.contains('%') && is_printf_argument(lit, code);
+        let formatted = s.contains('%') && is_printf_argument(lit, code, fmt);
         super::secret_values::has_connection_password(&s, formatted)
     }) {
         return true;
@@ -125,7 +129,7 @@ fn connection_value<'a>(lit: Node<'_>, value: &'a str) -> Option<std::borrow::Co
 
 /// Identify the format slot of printf-style calls. A URI password can use
 /// `%20s` as either percent-encoded data or a padded substitution.
-fn is_printf_argument(lit: Node<'_>, code: &[u8]) -> bool {
+fn is_printf_argument(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers) -> bool {
     let Some(args) = lit.parent().filter(|p| p.kind() == "argument_list") else {
         return false;
     };
@@ -135,11 +139,12 @@ fn is_printf_argument(lit: Node<'_>, code: &[u8]) -> bool {
     else {
         return false;
     };
+    let Some(receiver) = callee.child_by_field_name("operand") else {
+        return false;
+    };
     let name = callee
         .child_by_field_name("field")
-        .unwrap_or(callee)
-        .utf8_text(code)
-        .ok();
+        .and_then(|n| n.utf8_text(code).ok());
     let index = match name {
         Some("Sprintf" | "Printf" | "Errorf") => 0,
         Some("Fprintf" | "Appendf") => 1,
@@ -149,7 +154,49 @@ fn is_printf_argument(lit: Node<'_>, code: &[u8]) -> bool {
     let mut arguments = args
         .named_children(&mut cursor)
         .filter(|n| n.kind() != "comment");
-    arguments.nth(index) == Some(lit) && arguments.next().is_some()
+    arguments.nth(index) == Some(lit)
+        && arguments.next().is_some()
+        && fmt
+            .get_or_init(|| fmt_receivers(receiver, code))
+            .contains(&receiver.id())
+}
+
+/// A Go package name can occur only as the operand of a selector. When its
+/// name also occurs as a local in a declaration, leave that declaration's URI
+/// passwords to the ordinary literal check. Visit each declaration once.
+fn fmt_receivers(mut root: Node<'_>, code: &[u8]) -> HashSet<usize> {
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut result = HashSet::new();
+    let Some(package) = crate::cfg::go_imports(root, code)
+        .into_iter()
+        .find(|i| i.path == "fmt")
+    else {
+        return result;
+    };
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        let mut stack = vec![declaration];
+        let mut uses = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node.kind() == "identifier"
+                && node.utf8_text(code).ok() == Some(package.name.as_str())
+            {
+                if !node.parent().is_some_and(|p| {
+                    p.kind() == "selector_expression"
+                        && p.child_by_field_name("operand") == Some(node)
+                }) {
+                    uses.clear();
+                    break;
+                }
+                uses.push(node.id());
+            }
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+        result.extend(uses);
+    }
+    result
 }
 
 /// Whether the file imports `testing`.  Only test helpers do: the package

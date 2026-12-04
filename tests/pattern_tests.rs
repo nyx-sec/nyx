@@ -441,6 +441,31 @@ fn go_hardcoded_connection_decodes_source_before_reading_fields() {
     }
 }
 
+#[test]
+fn go_hardcoded_connection_only_treats_std_fmt_format_slots_as_templates() {
+    let src = r#"package transport
+import render "fmt"
+type archive struct{}
+func (archive) Sprintf(raw string, n int) string { return raw }
+func format(n int) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func method(v archive, n int) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func shadow(render archive, n int) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
+"#;
+    let findings = nyx_scanner::ast::bench_run_ast_queries(
+        src.as_bytes(),
+        Path::new("src/transport.go"),
+        &nyx_scanner::utils::config::Config::default(),
+    );
+    let mut lines: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id == "go.secrets.hardcoded_key")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [6, 7, 8]);
+}
+
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
 fn go_hardcoded_secret_binding_forms() {

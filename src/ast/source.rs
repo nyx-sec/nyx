@@ -154,6 +154,7 @@ pub(super) struct ParsedSource<'a> {
     /// insecure-random match (Layer P).
     pub(super) crypto_names: std::cell::OnceCell<crate::patterns::crypto_purpose::NameIndex>,
     pub(super) go_imports_testing: std::cell::OnceCell<bool>,
+    pub(super) go_fmt_receivers: crate::patterns::go_secrets::FmtReceivers,
     python_bindings: std::cell::OnceCell<crate::cfg::python_bindings::PythonBindings>,
     /// Java pattern layer J: per-file memo of the local-variable walks behind
     /// the reflective-call recognizer, so many calls on one local walk its
@@ -262,6 +263,7 @@ impl<'a> ParsedSource<'a> {
             crypto_names: std::cell::OnceCell::new(),
             python_bindings: std::cell::OnceCell::new(),
             go_imports_testing: std::cell::OnceCell::new(),
+            go_fmt_receivers: Default::default(),
             #[cfg(not(feature = "dynamic"))]
             java_method_locals: Default::default(),
             #[cfg(not(feature = "dynamic"))]
