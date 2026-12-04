@@ -70,6 +70,16 @@ pub struct PointerReads {
     /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
     /// are not listed.
     pub deref: Vec<String>,
+    /// Exact source and destination of a simple C assignment, when present.
+    #[serde(default)]
+    pub copied: Option<String>,
+    #[serde(default)]
+    pub loaded: Option<AggregateSlot>,
+    #[serde(default)]
+    pub stored: Option<AggregateSlot>,
+    /// Projected arguments of a call, keyed by callee and position.
+    #[serde(default)]
+    pub projected_args: Vec<(String, usize, AggregateSlot)>,
     /// Each call of the node that receives a pointer into a named block;
     /// see [`PassedPointer`].
     pub passed: Vec<PassedPointer>,
@@ -78,6 +88,13 @@ pub struct PointerReads {
     pub addressed: Vec<String>,
     /// For a Return node: the name returned whole (`return p;`).
     pub returned: Option<String>,
+}
+
+/// A single projection of a named C value. A variable index has no exact key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AggregateSlot {
+    pub owner: String,
+    pub key: Option<String>,
 }
 
 /// A call argument that points into the block `name` points to: `f(p)`

@@ -35,14 +35,18 @@ struct Slot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Site {
     Release,
+    FreeMemory,
     Call { node: u32, arg: u32 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ProbeState {
     reached: bool,
+    capped: bool,
     /// Names and the slots each may hold here.
     held: BTreeMap<String, BTreeSet<Slot>>,
+    /// A name whose incoming bindings can denote different values.
+    uncertain: BTreeSet<String>,
     /// Handed to a site on every path so far.
     every: BTreeSet<(Slot, Site)>,
     /// Handed to a site on some path so far.
@@ -66,10 +70,27 @@ impl Lattice for ProbeState {
         if !other.reached {
             return self.clone();
         }
+        if self.capped || other.capped {
+            return Self {
+                reached: true,
+                capped: true,
+                ..Self::default()
+            };
+        }
         let mut held = self.held.clone();
         for (name, slots) in &other.held {
             held.entry(name.clone()).or_default().extend(slots);
         }
+        let uncertain = self
+            .uncertain
+            .union(&other.uncertain)
+            .cloned()
+            .chain(
+                held.keys()
+                    .filter(|name| self.held.get(*name) != other.held.get(*name))
+                    .cloned(),
+            )
+            .collect();
         let covers = |side: &ProbeState, mark: &(Slot, Site)| {
             side.every.contains(mark) || side.null.contains(&mark.0)
         };
@@ -81,7 +102,9 @@ impl Lattice for ProbeState {
             .collect();
         ProbeState {
             reached: true,
+            capped: false,
             held,
+            uncertain,
             every,
             some: self.some.union(&other.some).copied().collect(),
             null: self.null.intersection(&other.null).copied().collect(),
@@ -96,7 +119,9 @@ impl Lattice for ProbeState {
 
 #[derive(Clone, Debug)]
 enum ProbeEvent {
+    BudgetExceeded,
     Deref(Slot),
+    Projection(Slot, Option<String>),
     Escape(Slot),
     Unknown(Slot),
     Release(Slot),
@@ -197,6 +222,23 @@ impl Transfer<ProbeState> for Probe {
         edge: Option<EdgeKind>,
         mut state: ProbeState,
     ) -> (ProbeState, Vec<ProbeEvent>) {
+        // A CFG node retains its incoming state. Bound its number of names
+        // and call sites so long sequences of copies or calls cannot build
+        // a quadratic history. An incomplete body gets no summary.
+        if state.capped
+            || state.held.len() > engine::MAX_TRACKED_VARS
+            || state.uncertain.len() > engine::MAX_TRACKED_VARS
+            || state.some.len() > 256
+        {
+            return (
+                ProbeState {
+                    reached: true,
+                    capped: true,
+                    ..ProbeState::default()
+                },
+                vec![ProbeEvent::BudgetExceeded],
+            );
+        }
         let mut events = Vec::new();
         if info.kind == StmtKind::Exit {
             events.push(ProbeEvent::Exit {
@@ -211,7 +253,7 @@ impl Transfer<ProbeState> for Probe {
         }
 
         let mut explained: BTreeSet<String> = info.call.unevaluated_names.iter().cloned().collect();
-        let mut marks: Vec<(Slot, Site)> = Vec::new();
+        let mut marks = Vec::new();
         let reads = info.pointer_reads.as_deref();
 
         // Reads and writes through a name.
@@ -257,6 +299,11 @@ impl Transfer<ProbeState> for Probe {
             let lower = callee.to_ascii_lowercase();
             let own = info.call.callee_nesting == CalleeNesting::Own;
             let release = own && self.is_release(&lower);
+            let free_memory = release
+                && self.pairs().any(|p| {
+                    matches!(p.resource_name, "memory" | "heap object")
+                        && p.release.contains(&callee)
+                });
             let acquire = own && !release && self.is_acquire(&lower);
             // `delete p` has no argument list; its operand is the one
             // pointer it receives.
@@ -291,12 +338,32 @@ impl Transfer<ProbeState> for Probe {
                     let loaded = single
                         && !bare
                         && (projected || reads.is_some_and(|r| r.deref.contains(name)));
+                    let definite = !state.uncertain.contains(name);
+                    let projection = reads
+                        .and_then(|r| {
+                            r.projected_args
+                                .iter()
+                                .find(|(c, a, p)| c == callee && *a == j && p.owner == *name)
+                        })
+                        .and_then(|(_, _, p)| p.key.clone());
                     for s in slots {
+                        if loaded && !s.inner {
+                            events.push(ProbeEvent::Projection(
+                                Slot {
+                                    param: s.param,
+                                    inner: true,
+                                },
+                                projection.clone(),
+                            ));
+                        }
                         if !own || acquire {
                             events.push(ProbeEvent::Unknown(s));
                         } else if release && bare && single {
                             events.push(ProbeEvent::Release(s));
-                            marks.push((s, Site::Release));
+                            marks.push((s, Site::Release, definite));
+                            if free_memory {
+                                marks.push((s, Site::FreeMemory, definite));
+                            }
                         } else if release && loaded && !s.inner {
                             // `free(p->buf)`, `free(*pp)`, `free(a[i])`.
                             let inner = Slot {
@@ -305,7 +372,7 @@ impl Transfer<ProbeState> for Probe {
                             };
                             if !state.clobbered.contains(&s.param) {
                                 events.push(ProbeEvent::Release(inner));
-                                marks.push((inner, Site::Release));
+                                marks.push((inner, Site::Release, definite));
                             }
                         } else if !release && (bare && single || address) {
                             let site = Site::Call {
@@ -320,7 +387,7 @@ impl Transfer<ProbeState> for Probe {
                                 arg: j as u32,
                                 address,
                             });
-                            marks.push((s, site));
+                            marks.push((s, site, definite));
                         } else if !release && loaded && !s.inner {
                             // `g(*pp)`: the callee gets the loaded pointer.
                             events.push(ProbeEvent::Unknown(Slot {
@@ -355,6 +422,14 @@ impl Transfer<ProbeState> for Probe {
                 state.held.remove(def);
             } else if plain {
                 let mut next: BTreeSet<Slot> = BTreeSet::new();
+                let from = reads.and_then(|r| {
+                    r.copied
+                        .as_ref()
+                        .or_else(|| r.loaded.as_ref().map(|p| &p.owner))
+                });
+                let exact = from.is_some_and(|name| {
+                    !state.uncertain.contains(name) && state.held.contains_key(name)
+                });
                 for name in &rhs {
                     if name.as_str() == def && info.rmw_assign {
                         // `p++`, `p += n`: still the same block.
@@ -369,10 +444,16 @@ impl Transfer<ProbeState> for Probe {
                             for s in slots {
                                 events.push(ProbeEvent::Deref(s));
                                 if !s.inner && !state.clobbered.contains(&s.param) {
-                                    next.insert(Slot {
+                                    let inner = Slot {
                                         param: s.param,
                                         inner: true,
-                                    });
+                                    };
+                                    let path = reads
+                                        .and_then(|r| r.loaded.as_ref())
+                                        .filter(|p| p.owner == **name)
+                                        .and_then(|p| p.key.clone());
+                                    events.push(ProbeEvent::Projection(inner, path));
+                                    next.insert(inner);
                                 }
                             }
                         }
@@ -383,6 +464,10 @@ impl Transfer<ProbeState> for Probe {
                         }
                     }
                     explained.insert((*name).clone());
+                }
+                state.uncertain.remove(def);
+                if !next.is_empty() && (!exact || next.len() != 1) {
+                    state.uncertain.insert(def.into());
                 }
                 if next.is_empty() {
                     state.held.remove(def);
@@ -438,7 +523,7 @@ impl Transfer<ProbeState> for Probe {
             && state.held.contains_key(&nc.var)
         {
             explained.insert(nc.var.clone());
-            if edge == Some(nc.null_edge()) {
+            if edge == Some(nc.null_edge()) && !state.uncertain.contains(&nc.var) {
                 state.null.extend(slots_of(&state, &nc.var));
             }
         }
@@ -472,8 +557,11 @@ impl Transfer<ProbeState> for Probe {
             }
         }
 
-        for mark in marks {
-            state.every.insert(mark);
+        for (slot, site, definite) in marks {
+            let mark = (slot, site);
+            if definite {
+                state.every.insert(mark);
+            }
             state.some.insert(mark);
         }
         (state, events)
@@ -482,7 +570,11 @@ impl Transfer<ProbeState> for Probe {
 
 /// The lifetime summary of `body` when it is a plain C / C++ function whose
 /// parameters can be read by position; `None` otherwise.
-pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> {
+pub fn summarise_body(
+    body: &BodyCfg,
+    lang: Lang,
+    root: tree_sitter::Node,
+) -> Option<Vec<ParamLifetime>> {
     if !matches!(lang, Lang::C | Lang::Cpp) || body.meta.kind != BodyKind::NamedFunction {
         return None;
     }
@@ -507,6 +599,11 @@ pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> 
             inner: false,
         });
     }
+    let pointer_values = if lang == Lang::Cpp {
+        cpp_value_params(body, root)
+    } else {
+        u64::MAX
+    };
     let probe = Probe { lang };
     let result = engine::run_forward(&body.graph, body.entry, &probe, initial);
     if !result.converged {
@@ -522,8 +619,20 @@ pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> 
     let mut at_exit: Option<BTreeSet<(Slot, Site)>> = None;
     let mut calls: BTreeMap<(Slot, u32, u32), LifetimeForward> = BTreeMap::new();
     let mut released: BTreeSet<Slot> = BTreeSet::new();
+    let mut projections: BTreeMap<Slot, Option<String>> = BTreeMap::new();
     for event in &result.events {
         match event {
+            ProbeEvent::BudgetExceeded => return None,
+            ProbeEvent::Projection(s, path) => {
+                projections
+                    .entry(*s)
+                    .and_modify(|previous| {
+                        if previous != path {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert_with(|| path.clone());
+            }
             ProbeEvent::Deref(s) => entry(&mut out, *s).deref = true,
             ProbeEvent::Escape(s) => entry(&mut out, *s).escape = true,
             ProbeEvent::Unknown(s) => entry(&mut out, *s).unknown = true,
@@ -562,6 +671,9 @@ pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> 
             }
         }
     }
+    for (slot, projection) in projections {
+        entry(&mut out, slot).projection = projection;
+    }
     let every = at_exit.unwrap_or_default();
     for s in released {
         // A release on a path that never returns (`abort()` after it) is
@@ -573,6 +685,7 @@ pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> 
         };
         let p = entry(&mut out, s);
         p.release = p.release.max(release);
+        p.frees_memory = every.contains(&(s, Site::FreeMemory));
     }
     for ((slot, node, arg), mut fwd) in calls {
         fwd.every_path = every.contains(&(slot, Site::Call { node, arg }));
@@ -581,19 +694,114 @@ pub fn summarise_body(body: &BodyCfg, lang: Lang) -> Option<Vec<ParamLifetime>> 
             p.forwards.push(fwd);
         }
     }
+    if lang == Lang::Cpp {
+        let by_reference: HashMap<&str, u32> = params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| pointer_values & (1 << i) == 0)
+            .map(|(i, name)| (name.as_str(), i as u32))
+            .collect();
+        for info in body.graph.node_weights() {
+            let reads = info.pointer_reads.as_deref();
+            for name in info
+                .taint
+                .defines
+                .iter()
+                .chain(&info.taint.extra_defines)
+                .chain(&info.call.out_param_names)
+                .chain(
+                    reads
+                        .into_iter()
+                        .flat_map(|r| r.addressed.iter().chain(&r.copied)),
+                )
+            {
+                if let Some(&param) = by_reference.get(name.as_str()) {
+                    entry(
+                        &mut out,
+                        Slot {
+                            param,
+                            inner: false,
+                        },
+                    )
+                    .may_replace = true;
+                }
+            }
+        }
+        for effect in out.values_mut() {
+            if !effect.inner && pointer_values & (1 << effect.param) == 0 {
+                effect.may_replace |= effect.unknown || !effect.forwards.is_empty();
+            }
+        }
+    }
     Some(out.into_values().filter(|p| !p.is_empty()).collect())
+}
+
+/// Parameters known to be values. A C++ typedef can hide a reference.
+fn cpp_value_params(body: &BodyCfg, root: tree_sitter::Node) -> u64 {
+    let Some(mut decl) = root
+        .descendant_for_byte_range(body.meta.span.0, body.meta.span.1)
+        .filter(|n| n.kind() == "function_definition")
+        .and_then(|n| n.child_by_field_name("declarator"))
+    else {
+        return 0;
+    };
+    while decl.kind() != "function_declarator" {
+        let Some(inner) = decl.child_by_field_name("declarator") else {
+            return 0;
+        };
+        decl = inner;
+    }
+    let Some(params) = decl.child_by_field_name("parameters") else {
+        return 0;
+    };
+    let mut cursor = params.walk();
+    let mut mask = 0;
+    for (i, p) in params
+        .named_children(&mut cursor)
+        .filter(|p| !p.is_extra())
+        .take(64)
+        .enumerate()
+    {
+        let Some(mut d) = p.child_by_field_name("declarator") else {
+            continue;
+        };
+        if d.kind() == "identifier"
+            && p.child_by_field_name("type")
+                .is_some_and(|t| matches!(t.kind(), "primitive_type" | "sized_type_specifier"))
+        {
+            mask |= 1 << i;
+            continue;
+        }
+        if d.kind() != "pointer_declarator" {
+            continue;
+        }
+        while d.kind() == "pointer_declarator" {
+            let Some(inner) = d.child_by_field_name("declarator") else {
+                break;
+            };
+            d = inner;
+        }
+        if d.kind() == "identifier" {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 /// Lifetime summaries of every function of a file, for the file's own calls
 /// in pass 2.
-pub fn summarise_file(bodies: &[BodyCfg], lang: Lang) -> Vec<LocalLifetimes> {
+pub fn summarise_file(
+    bodies: &[BodyCfg],
+    lang: Lang,
+    root: tree_sitter::Node,
+) -> Vec<LocalLifetimes> {
     if !matches!(lang, Lang::C | Lang::Cpp) {
         return Vec::new();
     }
     bodies
         .iter()
         .filter_map(|body| {
-            let params = summarise_body(body, lang)?;
+            let params = summarise_body(body, lang, root)?;
             Some(LocalLifetimes {
                 name: body.meta.name.clone()?,
                 container: body
@@ -623,59 +831,28 @@ pub struct CallerScope<'a> {
 pub struct CallLifetimes<'a> {
     pub resolver: &'a LifetimeResolver<'a>,
     pub container: &'a str,
-    /// Names the body stores into the fields or elements of another name
-    /// (`s.f = p`, `a[i] = p`), by that name.  A call handed `s` or `a`
-    /// reaches them through what it loads from its parameter.
-    pub stored: HashMap<String, Vec<String>>,
+    /// An aggregate whose address is held elsewhere can be changed without
+    /// an assignment through its name.
+    pub aliased: BTreeSet<String>,
 }
 
 impl<'a> CallLifetimes<'a> {
     pub fn for_body(scope: CallerScope<'a>, cfg: &Cfg) -> Self {
-        let mut stored: HashMap<String, Vec<String>> = HashMap::new();
-        let mut note = |owner: &str, value: &str| {
-            let list = stored.entry(owner.to_string()).or_default();
-            if !list.iter().any(|v| v == value) {
-                list.push(value.to_string());
-            }
-        };
+        let mut aliased = BTreeSet::new();
         for info in cfg.node_weights() {
-            if info.kind == StmtKind::Call && info.call.callee.as_deref() == Some("__index_set__") {
-                if let (Some(owner), Some([value])) = (
-                    info.call.receiver.as_deref(),
-                    info.call.arg_uses.get(1).map(Vec::as_slice),
-                ) && plain_local(owner)
-                    && plain_local(value)
-                {
-                    note(owner, value);
+            if let Some(reads) = &info.pointer_reads {
+                aliased.extend(reads.addressed.iter().cloned());
+                // An array that decays into another variable has two names.
+                if let Some(name) = &reads.copied {
+                    aliased.insert(name.clone());
                 }
-                continue;
             }
-            if info.kind != StmtKind::Seq
-                || !matches!(info.rhs_shape, RhsShape::Whole | RhsShape::CastView)
-            {
-                continue;
-            }
-            let Some((owner, field)) = info
-                .taint
-                .defines
-                .as_deref()
-                .and_then(|d| d.split_once('.'))
-            else {
-                continue;
-            };
-            let values: Vec<&String> = info.taint.uses.iter().filter(|u| *u != owner).collect();
-            if let [value] = values.as_slice()
-                && plain_local(owner)
-                && plain_local(field)
-                && plain_local(value)
-            {
-                note(owner, value);
-            }
+            aliased.extend(info.call.out_param_names.iter().cloned());
         }
         Self {
             resolver: scope.resolver,
             container: scope.container,
-            stored,
+            aliased,
         }
     }
 }
@@ -691,7 +868,7 @@ mod tests {
             .unwrap();
         let tree = parser.parse(src.as_bytes(), None).unwrap();
         let file = crate::cfg::build_cfg(&tree, src.as_bytes(), "c", "t.c", None);
-        summarise_file(&file.bodies, Lang::C)
+        summarise_file(&file.bodies, Lang::C, tree.root_node())
     }
 
     fn param(all: &[LocalLifetimes], name: &str, slot: u32, inner: bool) -> ParamLifetime {
@@ -739,6 +916,12 @@ mod tests {
         let inner = param(&all, "loads", 0, true);
         assert!(outer.deref && outer.release == Release::None);
         assert_eq!(inner.release, Release::Must);
+    }
+
+    #[test]
+    fn long_forwarding_history_leaves_the_body_unsummarised() {
+        let body = format!("void process(char *p) {{ {} }}", "observe(p);".repeat(270));
+        assert!(summaries(&body).is_empty());
     }
 
     #[test]

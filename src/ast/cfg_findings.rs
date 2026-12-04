@@ -775,8 +775,11 @@ impl ParsedFile<'_> {
         if cfg.scanner.enable_state_analysis {
             let resource_method_summaries =
                 state::build_resource_method_summaries(&self.file_cfg.bodies, caller_lang);
-            let local_lifetimes =
-                state::lifetime::summarise_file(&self.file_cfg.bodies, caller_lang);
+            let local_lifetimes = state::lifetime::summarise_file(
+                &self.file_cfg.bodies,
+                caller_lang,
+                self.source.tree.root_node(),
+            );
             let lifetimes = state::lifetime::LifetimeResolver::new(
                 caller_lang,
                 &namespace,

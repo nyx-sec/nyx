@@ -2485,3 +2485,49 @@ fn cpp_callee_lifetime_summary_covers_namespaces_and_delete() {
         Vec::<usize>::new()
     );
 }
+
+#[test]
+fn c_callee_lifetime_summary_requires_reaching_slots_and_definite_aliases() {
+    for file in [
+        "stored_too_late.c",
+        "sibling_field.c",
+        "conditional_owner.c",
+        "read_before_helper.c",
+        "replaced_field.c",
+        "conditional_field.c",
+        "sibling_index.c",
+        "replaced_index.c",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
+    for file in [
+        "stored_before_call.c",
+        "selected_field.c",
+        "selected_index.c",
+    ] {
+        assert_has(file, "state-double-close");
+    }
+    assert_message_contains(
+        "possibly_freed_owner.c",
+        "state-double-close",
+        "may be closed twice",
+    );
+    for file in ["read_after_helper.c", "read_by_next_helper.c"] {
+        assert_has(file, "state-use-after-close");
+    }
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_distinguishes_values_from_references() {
+    assert_has("value_read_after.cpp", "state-use-after-close");
+    assert_has("different_reset_target.cpp", "state-double-close");
+    for file in [
+        "reference_reset.cpp",
+        "same_reset_target.cpp",
+        "value_read_before.cpp",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
+}

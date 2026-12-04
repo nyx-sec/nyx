@@ -61,8 +61,17 @@ pub struct ParamLifetime {
     /// from it (`*p`, `p[i]`, `p->f`, `s.f`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inner: bool,
+    /// The field or constant index when every load of this slot selects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
     #[serde(default)]
     pub release: Release,
+    /// A library deallocation of this allocation is definite on return.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frees_memory: bool,
+    /// C++ may pass the pointer variable itself by reference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_replace: bool,
     /// Reads or writes the memory the slot points to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deref: bool,
@@ -89,6 +98,7 @@ impl ParamLifetime {
 
     pub fn is_empty(&self) -> bool {
         self.release == Release::None
+            && !self.may_replace
             && !self.deref
             && !self.escape
             && !self.unknown
@@ -146,18 +156,22 @@ pub fn merge_into(into: &mut Option<Vec<ParamLifetime>>, other: &Option<Vec<Para
             }
         }
         for g in forwards.iter_mut() {
-            if !y
-                .forwards
-                .iter()
-                .any(|f| f.callee == g.callee && f.arg == g.arg)
-            {
+            if !y.forwards.iter().any(|f| {
+                f.callee == g.callee
+                    && f.arity == g.arity
+                    && f.arg == g.arg
+                    && f.address == g.address
+            }) {
                 g.every_path = false;
             }
         }
         merged.push(ParamLifetime {
             param: p.param,
             inner: p.inner,
+            projection: x.projection.filter(|k| Some(k) == y.projection.as_ref()),
             release,
+            frees_memory: x.frees_memory && y.frees_memory,
+            may_replace: x.may_replace || y.may_replace,
             deref: x.deref || y.deref,
             escape: x.escape || y.escape,
             unknown: x.unknown || y.unknown,
@@ -172,6 +186,10 @@ pub fn merge_into(into: &mut Option<Vec<ParamLifetime>>, other: &Option<Vec<Para
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotEffect {
     pub release: Release,
+    /// A library deallocation of this allocation is definite on return.
+    pub frees_memory: bool,
+    /// C++ may pass the pointer variable itself by reference.
+    pub may_replace: bool,
     pub deref: bool,
     pub escape: bool,
     pub unknown: bool,
@@ -180,6 +198,8 @@ pub struct SlotEffect {
 impl SlotEffect {
     const UNKNOWN: SlotEffect = SlotEffect {
         release: Release::None,
+        frees_memory: false,
+        may_replace: false,
         deref: false,
         escape: false,
         unknown: true,
@@ -193,6 +213,7 @@ impl SlotEffect {
     fn join(&mut self, other: SlotEffect) -> bool {
         let before = *self;
         self.release = self.release.max(other.release);
+        self.frees_memory |= other.frees_memory;
         self.deref |= other.deref;
         self.escape |= other.escape;
         self.unknown |= other.unknown;
@@ -202,6 +223,8 @@ impl SlotEffect {
     fn local(p: &ParamLifetime) -> SlotEffect {
         SlotEffect {
             release: p.release,
+            frees_memory: p.frees_memory && !p.may_replace,
+            may_replace: p.may_replace,
             deref: p.deref,
             escape: p.escape,
             unknown: p.unknown,
@@ -243,6 +266,8 @@ pub struct LifetimeResolver<'a> {
     lang: Lang,
     namespace: &'a str,
     local: &'a [LocalLifetimes],
+    local_by_name: HashMap<(&'a str, usize), Option<usize>>,
+    local_by_container: HashMap<(&'a str, usize, &'a str), Option<usize>>,
     global: Option<&'a crate::summary::GlobalSummaries>,
     cache: RefCell<HashMap<CallSlot, Option<SlotEffect>>>,
 }
@@ -254,7 +279,21 @@ impl<'a> LifetimeResolver<'a> {
         local: &'a [LocalLifetimes],
         global: Option<&'a crate::summary::GlobalSummaries>,
     ) -> Self {
+        let mut local_by_name = HashMap::new();
+        let mut local_by_container = HashMap::new();
+        for (index, body) in local.iter().enumerate() {
+            local_by_name
+                .entry((body.name.as_str(), body.arity))
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(index));
+            local_by_container
+                .entry((body.name.as_str(), body.arity, body.container.as_str()))
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(index));
+        }
         Self {
+            local_by_name,
+            local_by_container,
             lang,
             namespace,
             local,
@@ -288,6 +327,22 @@ impl<'a> LifetimeResolver<'a> {
         out
     }
 
+    /// The exact aggregate element selected by every load of the inner slot.
+    pub fn projection(
+        &self,
+        container: &str,
+        callee: &str,
+        arity: usize,
+        arg: usize,
+    ) -> Option<&str> {
+        let id = self.lookup(None, container, callee, arity)?;
+        self.params(&id)
+            .iter()
+            .find(|p| p.param as usize == arg && p.inner)?
+            .projection
+            .as_deref()
+    }
+
     /// The summarised function a call names, seen from the file of `from`
     /// (`None` for the file being analysed).
     fn lookup(
@@ -303,25 +358,13 @@ impl<'a> LifetimeResolver<'a> {
             None => (self.namespace, container),
         };
         let here = matches!(from, None | Some(FnId::Local(_)));
-        if here {
-            let named: Vec<usize> = self
-                .local
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.name == callee && l.arity == arity)
-                .map(|(i, _)| i)
-                .collect();
-            // One definition, or one in the caller's own namespace.
-            let own: Vec<usize> = named
-                .iter()
+        if here && let Some(unique) = self.local_by_name.get(&(callee, arity)) {
+            let own = self
+                .local_by_container
+                .get(&(callee, arity, container))
                 .copied()
-                .filter(|i| self.local[*i].container == container)
-                .collect();
-            match (named.as_slice(), own.as_slice()) {
-                ([i], _) | (_, [i]) => return Some(FnId::Local(*i)),
-                ([], _) => {}
-                _ => return None,
-            }
+                .flatten();
+            return unique.or(own).map(FnId::Local);
         }
         let global = self.global?;
         let key = global.resolve_callee_unique(&crate::summary::CalleeQuery {
@@ -407,32 +450,40 @@ impl<'a> LifetimeResolver<'a> {
             i += 1;
         }
         let locals = values.clone();
-        // Values only grow and each node has a finite height, so this ends;
-        // the bound is a guard.
-        for _ in 0..(nodes.len() * 4 + 4) {
-            let mut changed = false;
-            for n in 0..nodes.len() {
-                let mut next = locals[n];
-                for &(target, every_path) in &edges[n] {
-                    let contribution = match target {
-                        None => SlotEffect::UNKNOWN,
-                        Some(t) => {
-                            let mut c = values[t];
-                            if c.release == Release::Must && !every_path {
-                                c.release = Release::May;
-                            }
-                            c
-                        }
-                    };
-                    next.join(contribution);
-                }
-                changed |= values[n].join(next);
-            }
-            if !changed {
-                return values[0];
+        // Only revisit callers of a changed node. Each component can grow
+        // a fixed number of times, including on a recursive cycle.
+        let mut callers = vec![Vec::new(); nodes.len()];
+        for (caller, forwards) in edges.iter().enumerate() {
+            for target in forwards.iter().filter_map(|(target, _)| *target) {
+                callers[target].push(caller);
             }
         }
-        SlotEffect::UNKNOWN
+        let mut work: std::collections::VecDeque<usize> = (0..nodes.len()).rev().collect();
+        let mut queued = vec![true; nodes.len()];
+        while let Some(n) = work.pop_front() {
+            queued[n] = false;
+            let mut next = locals[n];
+            for &(target, every_path) in &edges[n] {
+                let mut contribution = target.map_or(SlotEffect::UNKNOWN, |t| values[t]);
+                if contribution.release == Release::Must && !every_path {
+                    contribution.release = Release::May;
+                    contribution.frees_memory = false;
+                }
+                next.join(contribution);
+            }
+            if locals[n].may_replace {
+                next.frees_memory = false;
+            }
+            if values[n].join(next) {
+                for &caller in &callers[n] {
+                    if !queued[caller] {
+                        queued[caller] = true;
+                        work.push_back(caller);
+                    }
+                }
+            }
+        }
+        values[0]
     }
 }
 
@@ -457,6 +508,19 @@ mod tests {
             arity: 1,
             params,
         }
+    }
+
+    #[test]
+    fn alternative_bodies_must_forward_the_same_argument_shape() {
+        let mut a = ParamLifetime::new(0, false);
+        a.forwards.push(fwd("dispose", 0, true));
+        let mut b = a.clone();
+        b.forwards[0].address = true;
+        let mut merged = Some(vec![a]);
+        merge_into(&mut merged, &Some(vec![b]));
+        let params = merged.unwrap();
+        assert_eq!(params[0].forwards.len(), 2);
+        assert!(params[0].forwards.iter().all(|site| !site.every_path));
     }
 
     #[test]

@@ -245,7 +245,11 @@ impl<'a> ParsedFile<'a> {
                 if let Some(body) =
                     by_identity.get(&(s.name.as_str(), s.container.as_str(), s.disambig))
                 {
-                    s.param_lifetimes = crate::state::lifetime::summarise_body(body, lang);
+                    s.param_lifetimes = crate::state::lifetime::summarise_body(
+                        body,
+                        lang,
+                        self.source.tree.root_node(),
+                    );
                 }
             }
         }

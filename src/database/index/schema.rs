@@ -353,4 +353,6 @@ pub(super) const SCHEMA: &str = r#"
 ///   `param_lifetimes`, the per-parameter release and read effects of C and
 ///   C++ functions.  Rows written before it lack the field, which reads as
 ///   "not summarised", so the bump makes unchanged files fill it.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "8" } else { "9" };
+/// * `10` (`9` in dynamic builds), C and C++ parameter summaries identify
+///   exact aggregate elements and definite heap releases.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "9" } else { "10" };

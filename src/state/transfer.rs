@@ -601,6 +601,25 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             self.emit_dangling_uses(node_idx, info, &state, &mut events);
         }
         let plain_release = self.plain_release_operand(info, &state);
+        // A pointer passed by value still names the allocation the helper freed.
+        let mut freed_by_callee = smallvec::SmallVec::<[SymbolId; 2]>::new();
+        if matches!(self.lang, Lang::C | Lang::Cpp) && info.kind == StmtKind::Call && !info.in_defer
+        {
+            for passed in info.pointer_reads.iter().flat_map(|r| &r.passed) {
+                if passed.whole
+                    && info.call.callee.as_deref() == Some(&passed.callee)
+                    && info.taint.defines.as_ref() != Some(&passed.name)
+                    && !info.call.out_param_names.contains(&passed.name)
+                    && let Some(sym) = self.get_sym(info, &passed.name)
+                    && state.resource.get(sym).contains(ResourceLifecycle::OPEN)
+                    && self
+                        .callee_effect(info, passed.arg, false)
+                        .is_some_and(|e| e.frees_memory)
+                {
+                    freed_by_callee.push(sym);
+                }
+            }
+        }
 
         // C++ smart pointer adopting a raw pointer (`std::unique_ptr<T>
         // p(raw)`): RAII now owns `raw`.  Runs before the assignment
@@ -746,7 +765,15 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
         }
 
         if matches!(self.lang, Lang::C | Lang::Cpp) {
+            self.update_aggregate_slots(info, &mut state);
             self.update_dangling(info, plain_release, &mut state);
+            for sym in freed_by_callee {
+                if self.closed_whole(sym, &state) {
+                    state.dangling.insert(sym);
+                    state.rewritten.remove(&sym);
+                    state.handed_on.remove(&sym);
+                }
+            }
         }
 
         (state, events)
@@ -1469,6 +1496,7 @@ impl DefaultTransfer<'_> {
                 r.passed
                     .iter()
                     .filter(|p| p.whole && !self.is_pair_call(&p.callee))
+                    .filter(|p| self.lang != Lang::C || !self.handoff_reads_nothing(info, p))
                     .map(|p| &p.name)
             });
             for name in handed_whole {
@@ -1757,6 +1785,7 @@ impl DefaultTransfer<'_> {
             return 0;
         }
         let mut summarised = 0u64;
+        let mut replaced = smallvec::SmallVec::<[SymbolId; 2]>::new();
         for (j, arg) in info.call.arg_uses.iter().enumerate().take(64) {
             let [name] = arg.as_slice() else {
                 continue;
@@ -1782,12 +1811,25 @@ impl DefaultTransfer<'_> {
             if whole {
                 if let Some(effect) = self.callee_effect(info, j, false) {
                     summarised |= bit;
+                    if effect.may_replace {
+                        replaced.push(sym);
+                    }
                     self.apply_slot_effect(node_idx, sym, effect, false, state, events);
                 }
-                if let Some(values) = lifetimes.stored.get(name)
+                if !state.aggregate_slots.is_empty()
+                    && let Some(path) = lifetimes.resolver.projection(
+                        lifetimes.container,
+                        callee,
+                        info.call.arg_uses.len(),
+                        j,
+                    )
+                    && let Some(&value) = state.aggregate_slots.get(&(sym, path.to_owned()))
                     && let Some(effect) = self.callee_effect(info, j, true)
+                    && self.closed_whole(value, state)
+                    && (effect.release != Release::None
+                        || effect.deref && state.dangling.contains(&value))
                 {
-                    self.apply_stored_effect(node_idx, info, values, effect, state, events);
+                    self.apply_slot_effect(node_idx, value, effect, true, state, events);
                 }
             } else if address && let Some(effect) = self.callee_effect(info, j, true) {
                 summarised |= bit;
@@ -1800,6 +1842,15 @@ impl DefaultTransfer<'_> {
                 && !released.contains(&sym)
             {
                 released.push(sym);
+            }
+        }
+        // A second parameter can designate the very same C++ pointer
+        // variable, and may have reset it after the allocation was freed.
+        for sym in replaced {
+            if self.closed_whole(sym, state) {
+                state.resource.set(sym, ResourceLifecycle::MOVED);
+                state.dangling.remove(&sym);
+                state.handed_on.remove(&sym);
             }
         }
         summarised
@@ -1851,6 +1902,9 @@ impl DefaultTransfer<'_> {
             }
         } else if lc.contains(ResourceLifecycle::OPEN) {
             match effect.release {
+                Release::Must if effect.may_replace => {
+                    state.resource.set(sym, ResourceLifecycle::MOVED)
+                }
                 Release::Must => state.resource.set(sym, ResourceLifecycle::CLOSED),
                 // Released on some paths, kept by the callee on none we can
                 // see: the caller no longer owns it alone.
@@ -1860,45 +1914,61 @@ impl DefaultTransfer<'_> {
         }
     }
 
-    /// `s.f = p; f(s)` or `a[i] = p; f(a)` with `f` releasing or reading
-    /// what it loads from its parameter.  Reported only when every pointer
-    /// stored into `s` (or `a`) is closed, so the slot the callee reaches
-    /// holds a released one whichever it is.
-    fn apply_stored_effect(
-        &self,
-        node_idx: NodeIndex,
-        info: &NodeInfo,
-        values: &[String],
-        effect: SlotEffect,
-        state: &mut ProductState,
-        events: &mut Vec<TransferEvent>,
-    ) {
-        let syms: Vec<SymbolId> = values
-            .iter()
-            .filter_map(|v| self.get_sym(info, v))
-            .collect();
-        if syms.is_empty()
-            || syms.len() != values.len()
-            || !syms.iter().all(|s| self.closed_whole(*s, state))
-        {
+    /// Keep the last unambiguous field or constant-index store on this path.
+    /// Writes to the source variable break its association with the slot.
+    fn update_aggregate_slots(&self, info: &NodeInfo, state: &mut ProductState) {
+        let Some(lifetimes) = self.lifetimes else {
+            return;
+        };
+        let reads = info.pointer_reads.as_deref();
+        let store = reads.and_then(|r| r.stored.as_ref());
+        if !state.aggregate_slots.is_empty() {
+            for name in info
+                .taint
+                .defines
+                .iter()
+                .chain(&info.taint.extra_defines)
+                .chain(&info.call.out_param_names)
+                .chain(reads.into_iter().flat_map(|r| &r.addressed))
+            {
+                if let Some(sym) = self.get_sym(info, name) {
+                    state
+                        .aggregate_slots
+                        .retain(|(owner, _), source| *owner != sym && *source != sym);
+                }
+            }
+            // A call receiving an array may change its elements.
+            if info.kind == StmtKind::Call && info.call.callee.as_deref() != Some("__index_set__") {
+                for arg in info.call.arg_uses.iter().flatten() {
+                    if let Some(sym) = self.get_sym(info, arg) {
+                        state.aggregate_slots.retain(|(owner, _), _| *owner != sym);
+                    }
+                }
+            }
+        }
+        let Some(slot) = store else { return };
+        if lifetimes.aliased.contains(&slot.owner) {
             return;
         }
-        let kind = match effect.release {
-            Release::Must => TransferEventKind::DoubleClose,
-            Release::May => TransferEventKind::MayDoubleClose,
-            Release::None if effect.deref && syms.iter().all(|s| state.dangling.contains(s)) => {
-                TransferEventKind::UseAfterClose
-            }
-            Release::None => return,
+        let Some(owner) = self.get_sym(info, &slot.owner) else {
+            return;
         };
-        for sym in syms {
-            if !events.iter().any(|e| e.node == node_idx && e.var == sym) {
-                events.push(TransferEvent {
-                    kind,
-                    node: node_idx,
-                    var: sym,
-                });
+        let Some(key) = &slot.key else {
+            state.aggregate_slots.retain(|(id, _), _| *id != owner);
+            return;
+        };
+        let key = (owner, key.clone());
+        if let Some(source) = reads
+            .and_then(|r| r.copied.as_ref())
+            .and_then(|v| self.get_sym(info, v))
+        {
+            if state.aggregate_slots.len() < super::engine::MAX_TRACKED_VARS
+                || state.aggregate_slots.contains_key(&key)
+            {
+                state.aggregate_slots.insert(key, source);
             }
+        } else {
+            state.aggregate_slots.remove(&key);
         }
     }
 
