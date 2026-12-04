@@ -1282,8 +1282,8 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     // Receiver-typed (case-sensitive, matching the flat rule): GORM / sqlx
     // / `*sql.DB` typed via `constructor_type`.  All take SQL at arg 0
-    // EXCEPT the `*Context` variants on `DatabaseConnection`, which take
-    // SQL at arg 1.
+    // EXCEPT the `*Context` variants on `DatabaseConnection` (context first)
+    // and sqlx `Select` / `Get` (destination first), which take SQL at arg 1.
     SinkGate {
         callee_matcher: "GormDb.Raw",
         arg_index: 0,
@@ -1342,12 +1342,12 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     SinkGate {
         callee_matcher: "SqlxDb.Select",
-        arg_index: 0,
+        arg_index: 1,
         dangerous_values: &[],
         dangerous_prefixes: &[],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: true,
-        payload_args: &[0],
+        payload_args: &[1],
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
@@ -1356,12 +1356,12 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     SinkGate {
         callee_matcher: "SqlxDb.Get",
-        arg_index: 0,
+        arg_index: 1,
         dangerous_values: &[],
         dangerous_prefixes: &[],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: true,
-        payload_args: &[0],
+        payload_args: &[1],
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
@@ -1842,11 +1842,8 @@ fn aliased_package(callee: tree_sitter::Node, code: &[u8]) -> Option<String> {
 /// its callee is `pkg.F` with `pkg` an identifier that no local declaration
 /// in scope at the call binds ([`name_bound_locally`]).  A field
 /// (`s.syscall.Exec`), a local variable or a parameter named like a package
-/// is not one.  An import alias reads as the package's default name.
-fn package_call<'c>(
-    call: tree_sitter::Node,
-    code: &'c [u8],
-) -> Option<(std::borrow::Cow<'c, str>, &'c str)> {
+/// is not one.  Import aliases are not read; see [`package_call_resolved`].
+pub fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
     let function = call_function(call)?;
     if function.kind() != "selector_expression" {
         return None;
@@ -1863,7 +1860,17 @@ fn package_call<'c>(
         .child_by_field_name("field")?
         .utf8_text(code)
         .ok()?;
-    let package = match aliased_package(function, code) {
+    Some((package, field))
+}
+
+/// [`package_call`] with an import alias read as the package's default name
+/// (`exec` for `osexec.Command` with `osexec "os/exec"`).
+fn package_call_resolved<'c>(
+    call: tree_sitter::Node,
+    code: &'c [u8],
+) -> Option<(std::borrow::Cow<'c, str>, &'c str)> {
+    let (package, field) = package_call(call, code)?;
+    let package = match aliased_package(call_function(call)?, code) {
         Some(name) => std::borrow::Cow::Owned(name),
         None => std::borrow::Cow::Borrowed(package),
     };
@@ -2022,7 +2029,8 @@ pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bo
     {
         return false;
     }
-    let Some(position) = package_call(call, code).and_then(|(p, f)| spawn_program_position(&p, f))
+    let Some(position) =
+        package_call_resolved(call, code).and_then(|(p, f)| spawn_program_position(&p, f))
     else {
         return false;
     };
@@ -2112,7 +2120,7 @@ pub fn spawn_reexecs_self(
     code: &[u8],
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
-    let Some((package, function)) = package_call(call, code) else {
+    let Some((package, function)) = package_call_resolved(call, code) else {
         return false;
     };
     let Some(position) = spawn_program_position(&package, function) else {
@@ -2160,10 +2168,11 @@ pub fn expr_is_own_executable(
             .named_child(0)
             .is_some_and(|e| expr_is_own_executable(e, code, resolve)),
         "call_expression" => {
-            package_call(expr, code).is_some_and(|(p, f)| p == "filepath" && f == "Clean") && {
-                let args = call_arguments(expr);
-                args.len() == 1 && expr_is_own_executable(args[0], code, resolve)
-            }
+            package_call_resolved(expr, code).is_some_and(|(p, f)| p == "filepath" && f == "Clean")
+                && {
+                    let args = call_arguments(expr);
+                    args.len() == 1 && expr_is_own_executable(args[0], code, resolve)
+                }
         }
         "identifier" => resolve(expr),
         _ => false,
@@ -2274,7 +2283,7 @@ pub fn binding_is_own_executable(
         _ => return false,
     };
     let args = call_arguments(call);
-    let package_call = package_call(call, code);
+    let package_call = package_call_resolved(call, code);
     match package_call.as_ref().map(|(p, f)| (p.as_ref(), *f)) {
         Some(("os", "Executable")) => args.is_empty(),
         Some(("exec" | "execabs", "LookPath") | ("filepath", "Abs" | "EvalSymlinks")) => {
@@ -2400,7 +2409,7 @@ fn reads_value<'t>(use_: tree_sitter::Node<'t>, value: tree_sitter::Node<'t>, co
     let call_of =
         |list: tree_sitter::Node<'t>| list.parent().filter(|c| c.kind() == "call_expression");
     let spawns = |call: Option<tree_sitter::Node<'t>>| {
-        call.and_then(|c| package_call(c, code))
+        call.and_then(|c| package_call_resolved(c, code))
             .is_some_and(|(p, f)| spawn_program_position(&p, f).is_some())
     };
     match use_.kind() {
