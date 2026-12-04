@@ -182,6 +182,12 @@ pub struct NodeInfo {
     /// such a variable.
     #[serde(default)]
     pub aliased_def: bool,
+    /// Rust: this node is the tail expression of an `if` arm and defines the
+    /// name the `if` is bound to (`let x = if c { a } else { b };`).  It is
+    /// one of the values the arms join, so on its own it proves nothing
+    /// about what the name holds at a later use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub value_arm: bool,
     /// For If / conditional (ternary) nodes: the condition as a pure
     /// integer-arithmetic + comparison expression tree, when the whole
     /// condition is built only from integer literals, identifiers, arithmetic
