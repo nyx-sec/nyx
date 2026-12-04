@@ -206,6 +206,11 @@ pub(in crate::taint::ssa_transfer) struct BranchCondClass {
     pub(in crate::taint::ssa_transfer) host_compare:
         Option<crate::taint::path_state::UrlHostCompare>,
     pub(in crate::taint::ssa_transfer) path: PathBranchClass,
+    /// For [`PredicateKind::CharsetAllowlist`]: the scanned value, the caps
+    /// its admitted character set makes safe and the edge the scan passes
+    /// on.  `None` for every other kind.
+    pub(in crate::taint::ssa_transfer) charset:
+        Option<crate::taint::charset_allowlist::CharsetCheck>,
 }
 
 /// Compute the (state-independent) classification of a branch condition.
@@ -230,6 +235,7 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
             | PredicateKind::ShellMetaValidated
             | PredicateKind::RedirectValidator
             | PredicateKind::HostDenylistRejected
+            | PredicateKind::CharsetAllowlist
     );
 
     #[cfg(not(feature = "dynamic"))]
@@ -248,6 +254,7 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
             | PredicateKind::ShellMetaValidated
             | PredicateKind::RedirectValidator
             | PredicateKind::HostDenylistRejected
+            | PredicateKind::CharsetAllowlist
             | PredicateKind::PublicAddressValidated
     );
 
@@ -294,6 +301,11 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
         eq_guard,
         host_compare: crate::taint::path_state::url_host_compare(cond_text),
         path: classify_path_branch(cond_text),
+        charset: if kind == PredicateKind::CharsetAllowlist {
+            crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+        } else {
+            None
+        },
     }
 }
 

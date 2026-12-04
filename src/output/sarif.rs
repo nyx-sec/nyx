@@ -46,6 +46,9 @@ pub(crate) fn cfg_rule_description(id: &str) -> Option<&'static str> {
         }
         "cfg-resource-leak" => Some("Resource acquired but not released on all exit paths"),
         "cfg-lock-not-released" => Some("Lock acquired but not released on all exit paths"),
+        "cfg-buffer-overflow" => {
+            Some("Write longer than the proven capacity of its destination buffer")
+        }
         "state-use-after-close" => Some("Variable used after its resource handle was closed"),
         "state-double-close" => Some("Resource handle closed more than once"),
         "state-resource-leak" => Some("Resource acquired but never closed"),
@@ -448,6 +451,7 @@ mod tests {
             ("cfg-error-fallthrough", "dangerous call follows"),
             ("cfg-resource-leak", "not released"),
             ("cfg-lock-not-released", "Lock acquired"),
+            ("cfg-buffer-overflow", "proven capacity"),
             (
                 "state-use-after-close",
                 "after its resource handle was closed",

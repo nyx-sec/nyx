@@ -1,5 +1,5 @@
 // Helpers that pick a program from a request value, called from safe.rs and
-// vuln.rs.  The first two return only literals; the last two can return the
+// vuln.rs.  The first two return only literals; the others can return the
 // value they were given.
 
 pub fn program_for(mode: &str) -> &'static str {
@@ -32,5 +32,21 @@ pub fn tool_or_id(id: &str) -> Option<&str> {
         None
     } else {
         Some(id)
+    }
+}
+
+fn fill(dst: &mut String, src: &str) {
+    dst.push_str(src);
+}
+
+// The mode is written into `program` through a borrow, which SSA does not
+// see as a definition of `program`.
+pub fn program_filled(mode: &str) -> String {
+    let mut program = String::from("true");
+    fill(&mut program, mode);
+    if mode.is_empty() {
+        "date".to_string()
+    } else {
+        program
     }
 }

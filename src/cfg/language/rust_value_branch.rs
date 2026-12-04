@@ -98,106 +98,95 @@ fn collect_value_tails<'a>(
     out: &mut Vec<Node<'a>>,
     arm_budget: &mut usize,
 ) -> bool {
-    match expr.fkind() {
-        "if_expression" => {
-            let Some(then) = expr.child_by_field_name("consequence") else {
-                return false;
-            };
-            if !collect_value_tails(then, out, arm_budget) {
-                return false;
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr.fkind() {
+            "if_expression" => {
+                let Some(then) = expr.child_by_field_name("consequence") else {
+                    return false;
+                };
+                if let Some(alt) = expr.child_by_field_name("alternative") {
+                    let Some(other) = alt.named_child(0) else {
+                        return false;
+                    };
+                    pending.push(other);
+                }
+                pending.push(then);
             }
-            match expr.child_by_field_name("alternative") {
-                // `else { .. }` or `else if ..`.
-                Some(alt) => alt
-                    .named_child(0)
-                    .is_some_and(|inner| collect_value_tails(inner, out, arm_budget)),
-                // No `else`: the value is `()`.
-                None => true,
-            }
-        }
-        "match_expression" => {
-            let Some(body) = expr.child_by_field_name("body") else {
-                return false;
-            };
-            let mut cursor = body.walk();
-            body.named_children(&mut cursor)
-                .filter(|arm| !arm.is_extra())
-                .all(|arm| {
+            "match_expression" => {
+                let Some(body) = expr.child_by_field_name("body") else {
+                    return false;
+                };
+                let start = pending.len();
+                let mut cursor = body.walk();
+                for arm in body
+                    .named_children(&mut cursor)
+                    .filter(|arm| !arm.is_extra())
+                {
                     let Some(rest) = arm_budget.checked_sub(1) else {
                         return false;
                     };
                     *arm_budget = rest;
-                    arm.fkind() == "match_arm"
-                        // A guard narrows the bound name only through the
-                        // check `detect_rust_let_match_guard` adds to the
-                        // old lowering.
-                        && arm
+                    let Some(value) = arm.child_by_field_name("value") else {
+                        return false;
+                    };
+                    if arm.fkind() != "match_arm"
+                        || !arm
                             .child_by_field_name("pattern")
                             .is_some_and(|p| p.child_by_field_name("condition").is_none())
-                        && arm
-                            .child_by_field_name("value")
-                            .is_some_and(|v| collect_value_tails(v, out, arm_budget))
-                })
-        }
-        "unsafe_block" => {
-            let mut cursor = expr.walk();
-            let block = expr
-                .named_children(&mut cursor)
-                .find(|c| c.fkind() == "block");
-            block.is_some_and(|b| collect_value_tails(b, out, arm_budget))
-        }
-        "block" => {
-            let mut cursor = expr.walk();
-            // A labeled block also yields the value of any `break 'label v`
-            // inside it, which no tail expression stands for.
-            if expr
-                .named_children(&mut cursor)
-                .any(|c| c.fkind() == "label")
-            {
-                return false;
-            }
-            let last = expr
-                .named_children(&mut cursor)
-                .filter(|c| !c.is_extra())
-                .last();
-            match last {
-                None => true,
-                // A trailing `if`, `match` or block is wrapped in a statement
-                // node even without a `;`, and still gives the block's value.
-                Some(stmt)
-                    if stmt.fkind() == "expression_statement" && !ends_with_semicolon(stmt) =>
-                {
-                    stmt.named_child(0)
-                        .is_some_and(|inner| collect_value_tails(inner, out, arm_budget))
+                    {
+                        return false;
+                    }
+                    pending.push(value);
                 }
-                // A block ending in a statement yields `()`.
-                Some(stmt)
-                    if matches!(
-                        stmt.fkind(),
-                        "expression_statement" | "let_declaration" | "empty_statement"
-                    ) =>
-                {
-                    true
+                pending[start..].reverse();
+            }
+            "unsafe_block" => {
+                let mut cursor = expr.walk();
+                let Some(block) = expr
+                    .named_children(&mut cursor)
+                    .find(|c| c.fkind() == "block")
+                else {
+                    return false;
+                };
+                pending.push(block);
+            }
+            "block" => {
+                let mut cursor = expr.walk();
+                let mut last = None;
+                for child in expr.named_children(&mut cursor).filter(|c| !c.is_extra()) {
+                    // A labeled break can yield a value before the tail.
+                    if child.fkind() == "label" {
+                        return false;
+                    }
+                    last = Some(child);
                 }
-                Some(tail) => collect_value_tails(tail, out, arm_budget),
+                let Some(stmt) = last else {
+                    continue;
+                };
+                match stmt.fkind() {
+                    "expression_statement" if !ends_with_semicolon(stmt) => {
+                        let Some(inner) = stmt.named_child(0) else {
+                            return false;
+                        };
+                        pending.push(inner);
+                    }
+                    "expression_statement" | "let_declaration" | "empty_statement" => {}
+                    _ => pending.push(stmt),
+                }
             }
+            _ => match lookup_node("rust", expr) {
+                Kind::Return | Kind::Break | Kind::Continue => {}
+                Kind::CallFn
+                | Kind::CallMethod
+                | Kind::CallMacro
+                | Kind::AwaitForward
+                | Kind::Other => out.push(expr),
+                _ => return false,
+            },
         }
-        _ => match lookup_node("rust", expr) {
-            // Leaves the arm: no value reaches the binding on that path.
-            Kind::Return | Kind::Break | Kind::Continue => true,
-            // One node spanning the expression (a diverging call ends the
-            // path itself).
-            Kind::CallFn
-            | Kind::CallMethod
-            | Kind::CallMacro
-            | Kind::AwaitForward
-            | Kind::Other => {
-                out.push(expr);
-                true
-            }
-            _ => false,
-        },
     }
+    true
 }
 
 /// Make each exit node built for a tail of `value` define the bound name and

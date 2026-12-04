@@ -63,7 +63,8 @@ pub(super) use query_shapes::{
     parameterized_query_shape, ruby_statement_ar_queries_safe,
 };
 pub(super) use replace_sanitizers::{
-    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
+    detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
+    detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
 pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};

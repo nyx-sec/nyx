@@ -1,4 +1,4 @@
-//! Rust functions whose every return is a literal.
+//! Rust functions whose every return is a constant.
 //!
 //! The literal tail of a function body (`fn cmd(_: &str) -> &'static str {
 //! "date" }`) lowers to a node that reads and defines nothing, so SSA drops
@@ -79,10 +79,8 @@ enum TailReturn {
 ///
 /// Each tail that is a literal, `None`, a value [`is_constant_value`] builds
 /// from literals, or an expression that only reads names becomes a `Return`
-/// of that value.  A name read must be one of `params`, `self` or a name some
-/// node of the function defines: a binding the CFG does not model (`if let
-/// S { path, .. } = r { path }`) would otherwise read as a free variable,
-/// unrelated to the parameters.  A call that is the body's own tail is left
+/// of that value.  A name read must hold the value SSA gives the name there
+/// ([`reads_only_stable_names`]).  A call that is the body's own tail is left
 /// alone: it is the last value computed.  When an arm ends in anything else
 /// (a call that reads a name, a macro), no node changes, because the arms
 /// left in place could then be a single path into the end and get a wrong
@@ -102,23 +100,30 @@ pub(in crate::cfg) fn mark_tail_returns(
     else {
         return;
     };
+    if tails.is_empty() {
+        return;
+    }
+    let string_result = string_conversion_result(body, code);
+    if literal_tail(body, code).is_none() && !visible_returns(body, code, |_| true) {
+        return;
+    }
+    let by_span: HashMap<_, _> = exits.iter().map(|&idx| (g[idx].ast.span, idx)).collect();
     let mut marks: Vec<(NodeIndex, TailReturn)> = Vec::with_capacity(tails.len());
-    let mut defined: Option<HashSet<String>> = None;
+    let mut names = None;
     for tail in tails {
         let own = tail.parent() == Some(body);
         if !own && is_diverging_macro(tail, code) {
             continue;
         }
         let span = (tail.start_byte(), tail.end_byte());
-        let mark = exits
-            .iter()
+        let mark = by_span
+            .get(&span)
             .copied()
-            .find(|&idx| g[idx].ast.span == span)
-            .and_then(|idx| tail_return(&g[idx], tail, code, own).map(|m| (idx, m)))
+            .and_then(|idx| tail_return(&g[idx], tail, code, own, string_result).map(|m| (idx, m)))
             .filter(|(idx, m)| {
                 !matches!(m, TailReturn::Value)
                     || g[*idx].call.callee.is_some()
-                    || reads_only_defined(g, tail, code, params, &mut defined)
+                    || reads_only_stable_names(body, tail, code, params, &mut names)
             });
         match mark {
             Some(m) => marks.push(m),
@@ -140,31 +145,63 @@ pub(in crate::cfg) fn mark_tail_returns(
     }
 }
 
-/// True when every variable `tail` names is one of `params`, `self`, or
-/// defined by some node of `g` (collected into `defined` on first use).
-/// Field names are not variables, though the CFG lists them as uses.
-fn reads_only_defined(
-    g: &Cfg,
+/// Names SSA can read directly at the tail. A simple parameter or a local
+/// initialized to a literal must occur only at its binding and the tail.
+/// Another occurrence could shadow, borrow or alias the value; even an
+/// immutable binding can refer to a Cell or other shared state.
+fn stable_names(body: Node, code: &[u8], params: &[String]) -> HashSet<String> {
+    let owner = body.parent().unwrap_or(body);
+    let formals: HashSet<_> = params.iter().map(String::as_str).collect();
+    let mut candidates = HashSet::new();
+    let mut occurrences: HashMap<&str, usize> = HashMap::new();
+    let mut stack = vec![owner];
+    while let Some(n) = stack.pop() {
+        if n != owner && n.kind() == "function_item" {
+            continue;
+        }
+        match n.kind() {
+            "closure_expression" if n != owner => return HashSet::new(),
+            "mutable_specifier" => return HashSet::new(),
+            "identifier" => {
+                if let Ok(name) = n.utf8_text(code) {
+                    *occurrences.entry(name).or_default() += 1;
+                }
+            }
+            "parameter" | "let_declaration" => {
+                if let Some(pattern) = n.child_by_field_name("pattern")
+                    && pattern.kind() == "identifier"
+                    && let Ok(name) = pattern.utf8_text(code)
+                    && ((n.kind() == "parameter" && formals.contains(name))
+                        || n.child_by_field_name("value")
+                            .is_some_and(|v| is_syntactic_literal(v, code)))
+                {
+                    candidates.insert(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    candidates.retain(|name| occurrences.get(name.as_str()) == Some(&2));
+    candidates
+}
+
+fn reads_only_stable_names(
+    body: Node,
     tail: Node,
     code: &[u8],
     params: &[String],
-    defined: &mut Option<HashSet<String>>,
+    names: &mut Option<HashSet<String>>,
 ) -> bool {
-    let defined = defined.get_or_insert_with(|| {
-        g.node_weights()
-            .flat_map(|n| n.taint.defines.iter().chain(n.taint.extra_defines.iter()))
-            .cloned()
-            .collect()
-    });
+    let stable = names.get_or_insert_with(|| stable_names(body, code, params));
     let mut stack = vec![tail];
     while let Some(n) = stack.pop() {
-        if n.kind() == "identifier" {
-            let Ok(name) = n.utf8_text(code) else {
-                return false;
-            };
-            if !params.iter().any(|p| p == name) && !defined.contains(name) {
-                return false;
-            }
+        if n.kind() == "self"
+            || (n.kind() == "identifier"
+                && !n.utf8_text(code).is_ok_and(|name| stable.contains(name)))
+        {
+            return false;
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
@@ -174,16 +211,27 @@ fn reads_only_defined(
 
 /// How the node `info` built for `tail` becomes a `Return`, or `None` when
 /// it cannot.  `own` is true for the body's own tail.
-fn tail_return(info: &NodeInfo, tail: Node, code: &[u8], own: bool) -> Option<TailReturn> {
+fn tail_return(
+    info: &NodeInfo,
+    tail: Node,
+    code: &[u8],
+    own: bool,
+    string_result: bool,
+) -> Option<TailReturn> {
     if info.taint.defines.is_some() || !info.taint.labels.is_empty() {
         return None;
     }
     let read_only = info.kind == StmtKind::Seq && info.call.callee.is_none();
     if read_only && info.taint.uses.is_empty() {
-        let constant = is_syntactic_literal(tail, code) || is_constant_value(tail, code);
+        let constant =
+            is_syntactic_literal(tail, code) || is_constant_value(tail, code, string_result);
         return constant.then(|| TailReturn::Constant(text_of(tail, code)));
     }
-    if read_only && tail.kind() == "identifier" && tail.utf8_text(code) == Ok("None") {
+    if read_only
+        && tail.kind() == "identifier"
+        && tail.utf8_text(code) == Ok("None")
+        && standard_name("None")
+    {
         return Some(TailReturn::NoneVariant);
     }
     if read_only && only_reads_names(tail) {
@@ -191,7 +239,7 @@ fn tail_return(info: &NodeInfo, tail: Node, code: &[u8], own: bool) -> Option<Ta
     }
     // A call node keeps its call; only one that builds a constant changes
     // kind, so nothing that looks for calls loses a real one.
-    if !own && info.kind == StmtKind::Call && is_constant_value(tail, code) {
+    if !own && info.kind == StmtKind::Call && is_constant_value(tail, code, string_result) {
         return Some(TailReturn::Value);
     }
     None
@@ -235,78 +283,143 @@ fn only_reads_names(expr: Node) -> bool {
 /// Standard macros that never yield a value.
 const DIVERGING_STD_MACROS: &[&str] = &["panic", "todo", "unimplemented", "unreachable"];
 
-/// True when `tail` invokes a macro from [`DIVERGING_STD_MACROS`] whose name
-/// the file does not rebind with `macro_rules!` or a `use`.
+/// True when `tail` invokes a macro named like one of
+/// [`DIVERGING_STD_MACROS`].  The file may define or import a macro of that
+/// name that yields a value.  [`mark_tail_returns`] only leaves such an arm
+/// as it is, and its node keeps its path into the end of the body, where SSA
+/// takes that path's value from the node or keeps every parameter, so the
+/// name alone is enough there.  [`returns_only_literals`] checks the
+/// rebinding itself.
 fn is_diverging_macro(tail: Node, code: &[u8]) -> bool {
-    if tail.kind() != "macro_invocation" {
+    tail.kind() == "macro_invocation"
+        && tail
+            .child_by_field_name("macro")
+            .and_then(|n| n.utf8_text(code).ok())
+            .is_some_and(|name| {
+                let bare = name
+                    .strip_prefix("std::")
+                    .or_else(|| name.strip_prefix("core::"))
+                    .unwrap_or(name);
+                DIVERGING_STD_MACROS.contains(&bare) && standard_name(bare)
+            })
+}
+
+// An unqualified standard name can be shadowed anywhere in the file. Collect
+// ambiguous names once so checking many arm tails stays linear.
+#[derive(Default)]
+struct StandardNames {
+    shadowed: HashSet<String>,
+    unknown_imports: bool,
+}
+
+thread_local! {
+    static STANDARD_NAMES: std::cell::RefCell<StandardNames> = Default::default();
+}
+
+pub(in crate::cfg) fn collect_standard_names(root: Node, code: &[u8]) {
+    let mut facts = StandardNames::default();
+    let mut stack = vec![(root, false)];
+    while let Some((n, in_binding)) = stack.pop() {
+        let mut cursor = n.walk();
+        let kind = n.kind();
+        // An item macro can add a declaration or import that has no syntax
+        // node of its own (including an item brought in with `include!`).
+        let item_macro = kind == "macro_invocation"
+            && n.parent().is_some_and(|parent| {
+                let scope = if parent.kind() == "expression_statement" {
+                    parent.parent()
+                } else {
+                    Some(parent)
+                };
+                scope.is_some_and(|s| matches!(s.kind(), "source_file" | "declaration_list"))
+            });
+        if item_macro
+            || matches!(kind, "use_wildcard" | "extern_crate_declaration")
+            || (kind == "attribute"
+                && n.named_child(0).is_some_and(|id| {
+                    matches!(id.utf8_text(code), Ok("no_implicit_prelude" | "macro_use"))
+                }))
+        {
+            facts.unknown_imports = true;
+        }
+        let in_binding = in_binding
+            || matches!(
+                kind,
+                "use_declaration" | "closure_parameters" | "type_parameters"
+            );
+        if matches!(kind, "identifier" | "type_identifier" | "field_identifier")
+            && let Ok(spelling) = n.utf8_text(code)
+            && let name = spelling.strip_prefix("r#").unwrap_or(spelling)
+            && (NON_RETURNING_STD_MACROS.contains(&name)
+                || matches!(
+                    name,
+                    "Some"
+                        | "None"
+                        | "Ok"
+                        | "Err"
+                        | "String"
+                        | "Option"
+                        | "Result"
+                        | "std"
+                        | "core"
+                        | "to_string"
+                        | "into"
+                ))
+            && (in_binding
+                || n.parent().is_some_and(|p| {
+                    p.child_by_field_name("name") == Some(n)
+                        && !matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier")
+                }))
+            && !(matches!(name, "std" | "core")
+                && n.parent()
+                    .is_some_and(|p| p.child_by_field_name("path") == Some(n)))
+        {
+            facts.shadowed.insert(name.to_owned());
+        }
+        let pattern = match kind {
+            "parameter" | "let_declaration" | "let_condition" | "for_expression" => {
+                n.child_by_field_name("pattern")
+            }
+            _ => None,
+        };
+        for child in n.named_children(&mut cursor) {
+            stack.push((child, in_binding || Some(child) == pattern));
+        }
+    }
+    STANDARD_NAMES.with(|slot| *slot.borrow_mut() = facts);
+}
+
+pub(in crate::cfg) fn clear_standard_names() {
+    STANDARD_NAMES.with(|slot| *slot.borrow_mut() = StandardNames::default());
+}
+
+fn standard_name(name: &str) -> bool {
+    STANDARD_NAMES.with(|slot| {
+        let facts = slot.borrow();
+        !facts.unknown_imports && !facts.shadowed.contains(name)
+    })
+}
+
+/// Only these concrete result types fix a literal's `into()` target as the
+/// standard owned string. A user-defined conversion can read other state.
+fn string_conversion_result(body: Node, code: &[u8]) -> bool {
+    if !(standard_name("String") && standard_name("Option") && standard_name("Result")) {
         return false;
     }
-    let Some(name) = tail
-        .child_by_field_name("macro")
-        .and_then(|n| n.utf8_text(code).ok())
+    let Some(ty) = body
+        .parent()
+        .and_then(|f| f.child_by_field_name("return_type"))
+        .and_then(|t| t.utf8_text(code).ok())
     else {
         return false;
     };
-    let qualified = name
-        .strip_prefix("std::")
-        .or_else(|| name.strip_prefix("core::"));
-    let bare = qualified.unwrap_or(name);
-    if !DIVERGING_STD_MACROS.contains(&bare) {
-        return false;
-    }
-    if qualified.is_some() {
-        return true;
-    }
-    let mut root = tail;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        let rebinds = match n.kind() {
-            "macro_definition" => n
-                .child_by_field_name("name")
-                .is_some_and(|m| m.utf8_text(code) == Ok(bare)),
-            "identifier" => {
-                n.utf8_text(code) == Ok(bare)
-                    && std::iter::successors(n.parent(), |p| p.parent())
-                        .any(|p| p.kind() == "use_declaration")
-            }
-            _ => false,
-        };
-        if rebinds {
-            return false;
-        }
-        let mut cursor = n.walk();
-        stack.extend(n.named_children(&mut cursor));
-    }
-    true
+    matches!(ty, "String" | "Option<String>" | "Result<String, String>")
 }
 
-/// Last segments of std paths whose call builds an owned or wrapped value
-/// from its arguments and reads nothing else.
-const STD_VALUE_CONSTRUCTORS: &[&str] = &[
-    "Arc::new",
-    "Box::new",
-    "Cow::from",
-    "OsString::from",
-    "Path::new",
-    "PathBuf::from",
-    "Rc::new",
-    "String::from",
-    "String::new",
-    "Vec::from",
-    "Vec::new",
-];
-
-/// True when `expr` builds its value from literals alone: a literal, `None`,
-/// `()`, a variant or tuple struct constructor (`Some(..)`, `Ok(..)`,
-/// `Cow::Borrowed(..)`), a std constructor from [`STD_VALUE_CONSTRUCTORS`] or
-/// a method call on such a value (`"x".to_string()`, `"/home".into()`), with
-/// every receiver and argument built the same way.  Any name (a local, a
-/// parameter, a constant, a static), any other call and any macro rejects
-/// it: those can read what the function stored earlier.
-fn is_constant_value(expr: Node, code: &[u8]) -> bool {
+/// Literals, standard Option/Result variants and owned string literals.
+/// Rust permits uppercase function and closure names. A call's spelling or
+/// a constant receiver alone cannot prove its result independent of input.
+fn is_constant_value(expr: Node, code: &[u8], string_result: bool) -> bool {
     let mut stack = vec![expr];
     while let Some(n) = stack.pop() {
         if n.is_extra() || is_syntactic_literal(n, code) {
@@ -314,7 +427,7 @@ fn is_constant_value(expr: Node, code: &[u8]) -> bool {
         }
         match n.kind() {
             "char_literal" | "unit_expression" => {}
-            "identifier" if n.utf8_text(code) == Ok("None") => {}
+            "identifier" if n.utf8_text(code) == Ok("None") && standard_name("None") => {}
             "parenthesized_expression" | "arguments" => {
                 let mut cursor = n.walk();
                 stack.extend(n.named_children(&mut cursor));
@@ -330,31 +443,53 @@ fn is_constant_value(expr: Node, code: &[u8]) -> bool {
                 ) else {
                     return false;
                 };
-                let callee_ok = match f.kind() {
-                    "field_expression" => match f.child_by_field_name("value") {
-                        Some(receiver) => {
-                            stack.push(receiver);
-                            true
-                        }
-                        None => false,
-                    },
-                    "identifier" => f.utf8_text(code).is_ok_and(is_constructor_name),
-                    "scoped_identifier" => {
-                        let path = f.utf8_text(code).unwrap_or_default();
-                        let mut segments = path.rsplit("::");
-                        let last = segments.next().unwrap_or_default();
-                        let owner = segments.next().unwrap_or_default();
-                        is_constructor_name(last)
-                            || STD_VALUE_CONSTRUCTORS
-                                .iter()
-                                .any(|c| c.split_once("::") == Some((owner, last)))
+                let path = f.utf8_text(code).unwrap_or_default();
+                match f.kind() {
+                    "identifier"
+                        if matches!(path, "Some" | "Ok" | "Err")
+                            && standard_name(path)
+                            && args.named_child_count() == 1 =>
+                    {
+                        stack.push(args)
                     }
-                    _ => false,
-                };
-                if !callee_ok {
-                    return false;
+                    "scoped_identifier"
+                        if matches!(
+                            path,
+                            "String::from"
+                                | "std::string::String::from"
+                                | "::std::string::String::from"
+                        ) && standard_name("String")
+                            && standard_name("std")
+                            && args.named_child_count() == 1
+                            && args.named_child(0).is_some_and(|a| {
+                                matches!(a.kind(), "string_literal" | "raw_string_literal")
+                            }) => {}
+                    "scoped_identifier"
+                        if matches!(
+                            path,
+                            "String::new"
+                                | "std::string::String::new"
+                                | "::std::string::String::new"
+                        ) && standard_name("String")
+                            && standard_name("std")
+                            && args.named_child_count() == 0 => {}
+                    "field_expression"
+                        if args.named_child_count() == 0
+                            && f.child_by_field_name("value").is_some_and(|r| {
+                                matches!(r.kind(), "string_literal" | "raw_string_literal")
+                            }) =>
+                    {
+                        let method = f
+                            .child_by_field_name("field")
+                            .and_then(|m| m.utf8_text(code).ok());
+                        match method {
+                            Some("to_string") if standard_name("to_string") => {}
+                            Some("into") if standard_name("into") && string_result => {}
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
                 }
-                stack.push(args);
             }
             _ => return false,
         }
@@ -362,28 +497,46 @@ fn is_constant_value(expr: Node, code: &[u8]) -> bool {
     true
 }
 
-/// A variant or tuple struct name (`Some`, `Borrowed`).  An all-caps name
-/// is a constant or static, which may hold a function pointer.
-fn is_constructor_name(name: &str) -> bool {
-    name.chars().next().is_some_and(char::is_uppercase) && name.chars().any(char::is_lowercase)
-}
-
-/// True when `func`, a Rust `function_item`, returns a literal on every path:
-/// its body ends in a literal and every `return` in it returns one.  A `?` or
-/// a macro outside [`NON_RETURNING_STD_MACROS`] could return something else,
-/// so either rejects the function, and so does a standard macro name the
-/// file rebinds (`rebound`).  Closures and items nested in the body return
-/// from themselves and are not walked.
-fn returns_only_literals(func: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
+/// True when `func`, a Rust `function_item`, returns a constant on every
+/// path: each value its body ends in (the tail, or every arm of a tail `if`
+/// or `match`) and every `return` in it is a literal or a value
+/// [`is_constant_value`] builds from literals, and an arm may instead be a
+/// standard macro that never returns.  A `?` or a macro outside
+/// [`NON_RETURNING_STD_MACROS`] could return something else, so either
+/// rejects the function, and so does a standard macro name the file rebinds
+/// in an import or definition. Closures and items nested in the body return from
+/// themselves and are not walked.
+fn returns_only_literals(func: Node, code: &[u8]) -> bool {
     if func.kind() != "function_item" || func.has_error() {
         return false;
     }
     let Some(body) = func.child_by_field_name("body") else {
         return false;
     };
-    if literal_tail(body, code).is_none() {
+    let string_result = string_conversion_result(body, code);
+    let constant =
+        |v: Node| is_syntactic_literal(v, code) || is_constant_value(v, code, string_result);
+    let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
+    else {
+        return false;
+    };
+    let mut any_value = false;
+    for tail in tails {
+        if constant(tail) {
+            any_value = true;
+        } else if tail.parent() == Some(body) || !is_diverging_macro(tail, code) {
+            return false;
+        }
+    }
+    if !any_value {
         return false;
     }
+    visible_returns(body, code, constant)
+}
+
+/// Branch tails do not account for an error propagated by `?` or an
+/// opaque macro that returns from the function enclosing it.
+fn visible_returns(body: Node, code: &[u8], check_return: impl Fn(Node) -> bool) -> bool {
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -393,14 +546,14 @@ fn returns_only_literals(func: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
             "return_expression" => {
                 let mut cursor = n.walk();
                 let value = n.named_children(&mut cursor).find(|c| !c.is_extra());
-                if !value.is_some_and(|v| is_syntactic_literal(v, code)) {
+                if !value.is_some_and(&check_return) {
                     return false;
                 }
                 continue;
             }
             "try_expression" => return false,
             "macro_invocation" => {
-                if !macro_cannot_return(n, code, rebound) {
+                if !macro_cannot_return(n, code) {
                     return false;
                 }
                 continue;
@@ -414,9 +567,9 @@ fn returns_only_literals(func: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
 }
 
 /// A standard macro from [`NON_RETURNING_STD_MACROS`] whose arguments hold no
-/// `return` and no `?`.  A bare name in `rebound` may expand to a local
+/// `return`, `?` or nested macro expansion. A shadowed name may expand to a local
 /// `macro_rules!` or an imported macro instead, which can return.
-fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
+fn macro_cannot_return(m: Node, code: &[u8]) -> bool {
     let Some(name) = m
         .child_by_field_name("macro")
         .and_then(|n| text_of(n, code))
@@ -426,7 +579,9 @@ fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
     let qualified = name
         .strip_prefix("std::")
         .or_else(|| name.strip_prefix("core::"));
-    if qualified.is_none() && rebound.contains(&name.as_bytes()) {
+    if !standard_name(qualified.unwrap_or(&name))
+        || (qualified.is_some() && (!standard_name("std") || !standard_name("core")))
+    {
         return false;
     }
     let name = qualified.unwrap_or(&name);
@@ -435,7 +590,10 @@ fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
     }
     let mut stack = vec![m];
     while let Some(n) = stack.pop() {
-        if n.child_count() == 0 && matches!(n.utf8_text(code), Ok("return" | "?")) {
+        if n.child_count() == 0
+            && (matches!(n.utf8_text(code), Ok("return" | "?"))
+                || n.utf8_text(code) == Ok("!") && n.parent() != Some(m))
+        {
             return false;
         }
         let mut cursor = n.walk();
@@ -444,7 +602,7 @@ fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
     true
 }
 
-/// Names of the file's functions that return a literal on every path and
+/// Names of the file's functions that return a constant on every path and
 /// that every mention of the name in the file refers to.  The function must
 /// be the only item of that name, declared at module or block scope (a method
 /// is not reached by a plain call), and each other occurrence of the name
@@ -453,29 +611,10 @@ fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
 /// same name, a macro token) leaves the function out.
 fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
     let mut functions: Vec<Node> = Vec::new();
-    // Every name a `macro_rules!` defines or a `use` mentions: a standard
-    // macro name among them may stand for another macro in this file.
-    let mut rebound: Vec<&[u8]> = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        match n.kind() {
-            "function_item" => functions.push(n),
-            "macro_definition" => {
-                if let Some(name) = n.child_by_field_name("name") {
-                    rebound.push(&code[name.byte_range()]);
-                }
-            }
-            "use_declaration" => {
-                let mut names = vec![n];
-                while let Some(m) = names.pop() {
-                    if m.kind() == "identifier" {
-                        rebound.push(&code[m.byte_range()]);
-                    }
-                    let mut cursor = m.walk();
-                    names.extend(m.named_children(&mut cursor));
-                }
-            }
-            _ => {}
+        if n.kind() == "function_item" {
+            functions.push(n);
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
@@ -487,7 +626,7 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
             "declaration_list" => p.parent().is_some_and(|m| m.kind() == "mod_item"),
             _ => false,
         });
-        if scope_ok && returns_only_literals(f, code, &rebound) {
+        if scope_ok && returns_only_literals(f, code) {
             let Some(name) = f.child_by_field_name("name") else {
                 continue;
             };

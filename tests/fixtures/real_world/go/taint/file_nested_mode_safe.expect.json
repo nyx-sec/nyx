@@ -1,0 +1,21 @@
+{
+  "description": "A Go path sink nested in another call reads only its path argument.  A request value in the mode argument, or a fixed os.DirFS root, is not a tainted path.",
+  "tags": ["taint", "go", "path-traversal", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [1, 37],
+      "notes": "the request value reaches the mode argument and the fs.FS name only",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [1, 37],
+      "notes": "every nested path sink has a constant path",
+      "must_not_match": true
+    }
+  ]
+}

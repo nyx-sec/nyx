@@ -1,0 +1,1926 @@
+//! Bounded writes into C and C++ buffers whose proven capacity is smaller
+//! than the write.
+//!
+//! `memcpy(data, source, 100)` into a 50 byte object, `strncpy` or
+//! `snprintf` with a bound larger than the destination, and a counted loop
+//! `for (i = 0; i < 100; i++) data[i] = ..` over a 50 element buffer all
+//! write, or allow a write, past the end of the destination.  The bound and
+//! the capacity must both be proven: the bound is folded from literals and
+//! `sizeof`, the capacity comes from the [`ExtentFact`] of the destination
+//! pointer, solved over SSA from its definitions (a local array, `malloc`,
+//! `calloc`, `alloca`, `realloc`, `new T[N]`, copies and casts of those).
+//! Anything the folding or the domain cannot follow is unknown and reports
+//! nothing.
+//!
+//! The same proof answers the opposite question for `strcpy(dst, src)`: when
+//! every object `dst` can point to is at least as large as every object `src`
+//! can point to, the copy fits ([`strcpy_source_fits`]).
+//!
+//! The pointer is followed through SSA definitions only while nothing can
+//! change it behind the SSA form: its address is never taken, no C++
+//! reference binds it, and it is not handed to a C++ call that could take it
+//! by reference.  A pointer written in a loop that also writes through it
+//! is left to the domain's join, which never shrinks a capacity.
+
+use super::{CfgFinding, Confidence};
+use crate::abstract_interp::IntervalFact;
+use crate::abstract_interp::extent::{
+    DefIndex, ExtentFact, ExtentTransfer, Size, Unit, solve_extents,
+};
+use crate::cfg::{BodyCfg, BodyKind, Cfg};
+use crate::patterns::Severity;
+use crate::ssa::{SsaBody, SsaInst, SsaOp, SsaValue};
+use crate::symbol::Lang;
+use petgraph::graph::NodeIndex;
+use std::collections::{HashMap, HashSet};
+use tree_sitter::Node;
+
+/// Rule id of the findings.
+pub const RULE_ID: &str = "cfg-buffer-overflow";
+
+/// How a bound argument counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoundUnit {
+    Bytes,
+    /// Characters of the destination: `wchar_t` for a wide destination
+    /// (`SNPRINTF` spelled for both), bytes otherwise.
+    Chars,
+    Wide,
+}
+
+/// Whether the function writes the whole bound or at most the bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WriteKind {
+    Exact,
+    Limit,
+}
+
+struct CopyFn {
+    name: &'static str,
+    bound_arg: usize,
+    unit: BoundUnit,
+    kind: WriteKind,
+}
+
+/// Functions writing through their first argument, with the argument that
+/// bounds the write.  `strncpy` pads to the bound, so it writes all of it;
+/// `strncat`, the `snprintf` family and `fgets` write at most the bound, and
+/// a bound larger than the destination no longer protects it.
+const COPY_FNS: &[CopyFn] = &[
+    CopyFn {
+        name: "memcpy",
+        bound_arg: 2,
+        unit: BoundUnit::Bytes,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "memmove",
+        bound_arg: 2,
+        unit: BoundUnit::Bytes,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "memset",
+        bound_arg: 2,
+        unit: BoundUnit::Bytes,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "wmemcpy",
+        bound_arg: 2,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "wmemmove",
+        bound_arg: 2,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "wmemset",
+        bound_arg: 2,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "strncpy",
+        bound_arg: 2,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "wcsncpy",
+        bound_arg: 2,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Exact,
+    },
+    CopyFn {
+        name: "strncat",
+        bound_arg: 2,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "wcsncat",
+        bound_arg: 2,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "snprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "vsnprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "_snprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "swprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "vswprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "_snwprintf",
+        bound_arg: 1,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "fgets",
+        bound_arg: 1,
+        unit: BoundUnit::Chars,
+        kind: WriteKind::Limit,
+    },
+    CopyFn {
+        name: "fgetws",
+        bound_arg: 1,
+        unit: BoundUnit::Wide,
+        kind: WriteKind::Limit,
+    },
+];
+
+/// Allocators returning a fresh object of the size of their arguments.
+/// Macro spellings (`ALLOCA`) are matched without case.
+fn allocator_size_args(name: &str) -> Option<&'static [usize]> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "malloc" | "alloca" | "_alloca" | "__builtin_alloca" => Some(&[0]),
+        "calloc" => Some(&[0, 1]),
+        "realloc" => Some(&[1]),
+        _ => None,
+    }
+}
+
+fn copy_fn(name: &str) -> Option<&'static CopyFn> {
+    COPY_FNS.iter().find(|f| f.name.eq_ignore_ascii_case(name))
+}
+
+/// Name a call expression calls: a plain identifier, or the last segment of
+/// a `std::` qualified name.
+fn callee_name<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
+    let f = call.child_by_field_name("function")?;
+    match f.kind() {
+        "identifier" => f.utf8_text(code).ok(),
+        "qualified_identifier" => {
+            let scope = f.child_by_field_name("scope")?.utf8_text(code).ok()?;
+            if scope != "std" {
+                return None;
+            }
+            let name = f.child_by_field_name("name")?;
+            (name.kind() == "identifier")
+                .then(|| name.utf8_text(code).ok())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn call_args(call: Node) -> Vec<Node> {
+    let Some(list) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+/// `e` without parentheses and casts.
+fn strip(mut e: Node) -> Node {
+    loop {
+        match e.kind() {
+            "parenthesized_expression" => match e.named_child(0) {
+                Some(inner) => e = inner,
+                None => return e,
+            },
+            "cast_expression" => match e.child_by_field_name("value") {
+                Some(inner) => e = inner,
+                None => return e,
+            },
+            _ => return e,
+        }
+    }
+}
+
+/// Value of a C integer literal: decimal, octal with a leading `0`, hex,
+/// binary, digit separators and `u`/`l`/`z` suffixes.  `None` for anything
+/// else (floats, characters).
+pub(crate) fn parse_c_int(text: &str) -> Option<i64> {
+    let t: String = text.chars().filter(|c| *c != '\'').collect();
+    let t = t.trim_end_matches(['u', 'U', 'l', 'L', 'z', 'Z']);
+    if t.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (h, 16)
+    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        (b, 2)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (&t[1..], 8)
+    } else {
+        (t, 10)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    i64::from_str_radix(digits, radix).ok()
+}
+
+/// A number or a size, folded from an expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Quantity {
+    /// `None` for a plain number.
+    unit: Option<Unit>,
+    count: IntervalFact,
+}
+
+impl Quantity {
+    fn number(n: i64) -> Self {
+        Quantity {
+            unit: None,
+            count: IntervalFact::exact(n),
+        }
+    }
+
+    fn size(unit: Unit, count: IntervalFact) -> Self {
+        Quantity {
+            unit: Some(unit),
+            count,
+        }
+    }
+
+    fn exact(&self) -> Option<i64> {
+        match (self.count.lo, self.count.hi) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        }
+    }
+
+    fn in_bytes(&self) -> Option<IntervalFact> {
+        match &self.unit {
+            None => None,
+            Some(u) => Size::new(u.clone(), self.count.clone())?
+                .to_bytes()
+                .map(|s| s.count),
+        }
+    }
+
+    /// The quantity as a size counted in `unit` when it is a plain number,
+    /// or as itself when it already is a size.  A size used where elements
+    /// of a wider type are counted converts through its exact byte value.
+    fn as_size(&self, unit: &Unit) -> Option<Size> {
+        match &self.unit {
+            None => Size::new(unit.clone(), self.count.clone()),
+            Some(u) if *unit == Unit::Byte || u == unit => Size::new(u.clone(), self.count.clone()),
+            Some(_) => {
+                let bytes = self.in_bytes()?;
+                let width = unit.byte_range().filter(|(a, b)| a == b)?.0;
+                let n = exact_interval(&bytes)?;
+                (n % width == 0).then(|| Size::exact(unit.clone(), n / width))?
+            }
+        }
+    }
+}
+
+fn exact_interval(i: &IntervalFact) -> Option<i64> {
+    match (i.lo, i.hi) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => None,
+    }
+}
+
+/// The syntax of one function body and the lookups the checks share.
+struct FnSyntax<'t, 'c> {
+    body: Node<'t>,
+    code: &'c [u8],
+}
+
+/// A local variable declaration found by scope lookup.
+#[derive(Clone, Copy)]
+struct LocalDecl<'t> {
+    /// The `declaration` node.
+    decl: Node<'t>,
+    /// The declarator naming the variable (an identifier, possibly wrapped
+    /// in pointer, array or init declarators).
+    declarator: Node<'t>,
+}
+
+/// Shape of a declared local, as far as the checks need it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalShape {
+    /// `T x[N]` with a proven `N`.
+    Array {
+        elem: Unit,
+        len: i64,
+    },
+    /// `T *x`.
+    Pointer {
+        pointee: Unit,
+    },
+    Other,
+}
+
+impl<'t, 'c> FnSyntax<'t, 'c> {
+    fn text(&self, n: Node) -> &'c str {
+        n.utf8_text(self.code).unwrap_or("")
+    }
+
+    /// The identifier a declarator names.
+    fn declarator_name(&self, d: Node<'t>) -> Option<Node<'t>> {
+        declarator_identifier(d)
+    }
+
+    /// Declarators of a declaration naming `name`.
+    fn decl_declarator(&self, decl: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let mut cursor = decl.walk();
+        decl.children_by_field_name("declarator", &mut cursor)
+            .find(|d| {
+                self.declarator_name(*d)
+                    .is_some_and(|id| self.text(id) == name)
+            })
+    }
+
+    /// Innermost local declaration of `name` visible at `at`, or `None` when
+    /// the name is a parameter, a global or not declared.
+    fn lookup(&self, name: &str, at: Node<'t>) -> Option<LocalDecl<'t>> {
+        let mut child = at;
+        let mut cur = at.parent();
+        while let Some(n) = cur {
+            if n.id() == self.body.id() || n.start_byte() < self.body.start_byte() {
+                if n.id() == self.body.id() {
+                    if let Some(d) = self.lookup_in_block(n, child, name) {
+                        return Some(d);
+                    }
+                }
+                return None;
+            }
+            match n.kind() {
+                "compound_statement" => {
+                    if let Some(d) = self.lookup_in_block(n, child, name) {
+                        return Some(d);
+                    }
+                }
+                "for_statement" => {
+                    if let Some(init) = n.child_by_field_name("initializer")
+                        && init.kind() == "declaration"
+                        && init.id() != child.id()
+                        && let Some(dd) = self.decl_declarator(init, name)
+                    {
+                        return Some(LocalDecl {
+                            decl: init,
+                            declarator: dd,
+                        });
+                    }
+                }
+                "lambda_expression" | "function_definition" => return None,
+                _ => {}
+            }
+            child = n;
+            cur = n.parent();
+        }
+        None
+    }
+
+    /// Whether `name` is a parameter of the function.
+    fn is_parameter(&self, name: &str) -> bool {
+        let Some(params) = self
+            .body
+            .parent()
+            .and_then(|f| f.child_by_field_name("declarator"))
+            .and_then(|mut d| {
+                for _ in 0..8 {
+                    if d.kind() == "function_declarator" {
+                        return d.child_by_field_name("parameters");
+                    }
+                    d = d.child_by_field_name("declarator")?;
+                }
+                None
+            })
+        else {
+            // Unknown signature: assume it might be.
+            return true;
+        };
+        let mut cursor = params.walk();
+        params.named_children(&mut cursor).any(|p| {
+            p.child_by_field_name("declarator")
+                .and_then(|d| self.declarator_name(d))
+                .is_some_and(|id| self.text(id) == name)
+        })
+    }
+
+    fn lookup_in_block(
+        &self,
+        block: Node<'t>,
+        child: Node<'t>,
+        name: &str,
+    ) -> Option<LocalDecl<'t>> {
+        let mut found = None;
+        let mut cursor = block.walk();
+        for stmt in block.named_children(&mut cursor) {
+            if stmt.start_byte() >= child.start_byte() && stmt.id() != child.id() {
+                break;
+            }
+            if stmt.kind() == "declaration"
+                && let Some(dd) = self.decl_declarator(stmt, name)
+            {
+                found = Some(LocalDecl {
+                    decl: stmt,
+                    declarator: dd,
+                });
+            }
+            if stmt.id() == child.id() {
+                break;
+            }
+        }
+        found
+    }
+
+    fn has_storage_class(&self, decl: Node, classes: &[&str]) -> bool {
+        let mut cursor = decl.walk();
+        decl.children(&mut cursor)
+            .any(|c| c.kind() == "storage_class_specifier" && classes.contains(&self.text(c)))
+    }
+
+    /// A `static`, `extern` or thread-local declaration keeps its value
+    /// across calls, so an uninitialised one is not empty at entry.
+    fn is_static_or_extern(&self, decl: Node) -> bool {
+        self.has_storage_class(decl, &["static", "extern", "thread_local", "_Thread_local"])
+    }
+
+    fn shape(&self, d: LocalDecl<'t>) -> LocalShape {
+        let Some(ty) = d.decl.child_by_field_name("type") else {
+            return LocalShape::Other;
+        };
+        let base = Unit::of_type(self.text(ty));
+        let mut decl = d.declarator;
+        if decl.kind() == "init_declarator" {
+            match decl.child_by_field_name("declarator") {
+                Some(inner) => decl = inner,
+                None => return LocalShape::Other,
+            }
+        }
+        match decl.kind() {
+            "array_declarator" => {
+                let inner_is_name = decl
+                    .child_by_field_name("declarator")
+                    .is_some_and(|n| n.kind() == "identifier");
+                // An `extern` declaration may not repeat the defining size.
+                if !inner_is_name || self.has_storage_class(d.decl, &["extern"]) {
+                    return LocalShape::Other;
+                }
+                let len = decl
+                    .child_by_field_name("size")
+                    .and_then(|s| self.eval(s))
+                    .filter(|q| q.unit.is_none())
+                    .and_then(|q| q.exact())
+                    .filter(|n| *n > 0);
+                match len {
+                    Some(len) => LocalShape::Array { elem: base, len },
+                    None => LocalShape::Other,
+                }
+            }
+            "pointer_declarator" => {
+                let inner_is_name = decl
+                    .child_by_field_name("declarator")
+                    .is_some_and(|n| n.kind() == "identifier");
+                if inner_is_name {
+                    LocalShape::Pointer { pointee: base }
+                } else {
+                    LocalShape::Other
+                }
+            }
+            _ => LocalShape::Other,
+        }
+    }
+
+    /// Element unit of a pointer or array named by `e` at `e`.
+    fn element_unit(&self, e: Node<'t>) -> Option<Unit> {
+        let e = strip(e);
+        if e.kind() != "identifier" {
+            return None;
+        }
+        match self.shape(self.lookup(self.text(e), e)?) {
+            LocalShape::Array { elem, .. } => Some(elem),
+            LocalShape::Pointer { pointee } => Some(pointee),
+            LocalShape::Other => None,
+        }
+    }
+
+    /// Fold a size or count expression.
+    fn eval(&self, e: Node<'t>) -> Option<Quantity> {
+        self.eval_depth(e, 0)
+    }
+
+    fn eval_depth(&self, e: Node<'t>, depth: usize) -> Option<Quantity> {
+        if depth > 16 {
+            return None;
+        }
+        match e.kind() {
+            "number_literal" => parse_c_int(self.text(e)).map(Quantity::number),
+            "parenthesized_expression" => self.eval_depth(e.named_child(0)?, depth + 1),
+            "cast_expression" => self.eval_depth(e.child_by_field_name("value")?, depth + 1),
+            "sizeof_expression" => self.eval_sizeof(e),
+            "binary_expression" => {
+                let l = self.eval_depth(e.child_by_field_name("left")?, depth + 1)?;
+                let r = self.eval_depth(e.child_by_field_name("right")?, depth + 1)?;
+                let op = self.text(e.child_by_field_name("operator")?);
+                combine(op, l, r)
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_sizeof(&self, e: Node<'t>) -> Option<Quantity> {
+        if let Some(t) = e.child_by_field_name("type") {
+            // `sizeof(T *)` and other declarator forms are left alone.
+            if t.child_by_field_name("declarator").is_some() {
+                return None;
+            }
+            let ty = t.child_by_field_name("type")?;
+            // `sizeof(buf)` parses as a type when the name is ambiguous.
+            if ty.kind() == "type_identifier"
+                && let Some(d) = self.lookup(self.text(ty), e)
+            {
+                return match self.shape(d) {
+                    LocalShape::Array { elem, len } => {
+                        Some(Quantity::size(elem, IntervalFact::exact(len)))
+                    }
+                    _ => None,
+                };
+            }
+            return Some(Quantity::size(
+                Unit::of_type(self.text(ty)),
+                IntervalFact::exact(1),
+            ));
+        }
+        let v = strip_parens(e.child_by_field_name("value")?);
+        match v.kind() {
+            "identifier" => match self.lookup(self.text(v), v) {
+                Some(d) => match self.shape(d) {
+                    LocalShape::Array { elem, len } => {
+                        Some(Quantity::size(elem, IntervalFact::exact(len)))
+                    }
+                    _ => None,
+                },
+                // C++ parses `sizeof(T)` with a class name as an expression.
+                // A name that is no local and no parameter is taken as the
+                // type; its unit only compares against objects declared with
+                // that same element type.
+                None if !self.is_parameter(self.text(v)) => Some(Quantity::size(
+                    Unit::of_type(self.text(v)),
+                    IntervalFact::exact(1),
+                )),
+                None => None,
+            },
+            "pointer_expression"
+                if v.child_by_field_name("operator")
+                    .is_some_and(|o| self.text(o) == "*") =>
+            {
+                let unit = self.element_unit(v.child_by_field_name("argument")?)?;
+                Some(Quantity::size(unit, IntervalFact::exact(1)))
+            }
+            "subscript_expression" => {
+                let unit = self.element_unit(v.child_by_field_name("argument")?)?;
+                Some(Quantity::size(unit, IntervalFact::exact(1)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn strip_parens(mut e: Node) -> Node {
+    while e.kind() == "parenthesized_expression" {
+        match e.named_child(0) {
+            Some(inner) => e = inner,
+            None => break,
+        }
+    }
+    e
+}
+
+fn combine(op: &str, l: Quantity, r: Quantity) -> Option<Quantity> {
+    let checked = |c: IntervalFact| (c.lo.is_some_and(|lo| lo >= 0) && c.hi.is_some()).then_some(c);
+    match op {
+        "*" => match (&l.unit, &r.unit) {
+            (None, None) => checked(l.count.mul(&r.count)).map(|c| Quantity {
+                unit: None,
+                count: c,
+            }),
+            (Some(u), None) | (None, Some(u)) => {
+                checked(l.count.mul(&r.count)).map(|c| Quantity::size(u.clone(), c))
+            }
+            _ => None,
+        },
+        "+" | "-" => {
+            let (lc, rc, unit) = match (&l.unit, &r.unit) {
+                (a, b) if a == b => (l.count.clone(), r.count.clone(), l.unit.clone()),
+                (Some(_), None) => (l.in_bytes()?, r.count.clone(), Some(Unit::Byte)),
+                (None, Some(_)) => (l.count.clone(), r.in_bytes()?, Some(Unit::Byte)),
+                _ => (l.in_bytes()?, r.in_bytes()?, Some(Unit::Byte)),
+            };
+            let c = if op == "+" { lc.add(&rc) } else { lc.sub(&rc) };
+            checked(c).map(|c| Quantity { unit, count: c })
+        }
+        "/" => {
+            let (a, b) = (l.exact()?, r.exact()?);
+            if b <= 0 || a % b != 0 {
+                return None;
+            }
+            match (&l.unit, &r.unit) {
+                (x, y) if x == y => Some(Quantity::number(a / b)),
+                (Some(u), None) => Some(Quantity::size(u.clone(), IntervalFact::exact(a / b))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Names the function may write where their SSA definitions do not show,
+/// collected once per function.
+struct HiddenWrites<'t, 'c> {
+    lang: Lang,
+    root: Node<'t>,
+    code: &'c [u8],
+    /// Names whose address is taken or that a C++ reference binds.
+    aliased: HashSet<String>,
+    /// Calls passing a name bare, with their callee.  A C++ reference
+    /// parameter or a C macro can rebind the name.  Library functions that
+    /// take pointers by value are left out.
+    calls: Vec<(Node<'t>, &'c str, Vec<String>)>,
+    /// Function-like macros the function body defines.
+    local_macros: HashSet<&'c str>,
+    /// Function-like macros the file defines, read on first use.
+    file_macros: std::cell::OnceCell<HashSet<&'c str>>,
+    /// Statements that rebind each name: its declarators, and assignments
+    /// and updates of the name itself.
+    writes: HashMap<String, Vec<Node<'t>>>,
+    /// A lambda can capture any local by reference.
+    has_lambda: bool,
+}
+
+impl<'t, 'c> HiddenWrites<'t, 'c> {
+    fn collect(body: Node<'t>, root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+        let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
+        let mut out = HiddenWrites {
+            lang,
+            root,
+            code,
+            aliased: HashSet::new(),
+            calls: Vec::new(),
+            local_macros: HashSet::new(),
+            file_macros: std::cell::OnceCell::new(),
+            writes: HashMap::new(),
+            has_lambda: false,
+        };
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            let written = match n.kind() {
+                "assignment_expression" => n.child_by_field_name("left"),
+                "update_expression" => n.child_by_field_name("argument"),
+                "init_declarator" | "array_declarator" | "pointer_declarator" | "identifier"
+                    if n.parent().is_some_and(|p| p.kind() == "declaration") =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            };
+            if let Some(id) = written.and_then(|w| match n.kind() {
+                "assignment_expression" | "update_expression" => {
+                    Some(strip_parens(w)).filter(|w| w.kind() == "identifier")
+                }
+                _ => declarator_identifier(w),
+            }) {
+                out.writes.entry(text(id)).or_default().push(n);
+            }
+            match n.kind() {
+                "preproc_function_def" => {
+                    if let Some(name) = n
+                        .child_by_field_name("name")
+                        .and_then(|m| m.utf8_text(code).ok())
+                    {
+                        out.local_macros.insert(name);
+                    }
+                }
+                "pointer_expression"
+                    if n.child_by_field_name("operator")
+                        .is_some_and(|o| text(o) == "&") =>
+                {
+                    if let Some(a) = n
+                        .child_by_field_name("argument")
+                        .map(strip_parens)
+                        .filter(|a| a.kind() == "identifier")
+                    {
+                        out.aliased.insert(text(a));
+                    }
+                }
+                "reference_declarator" => {
+                    // `T *&r = name;` binds a second name to the pointer.
+                    if let Some(v) = n
+                        .parent()
+                        .filter(|p| p.kind() == "init_declarator")
+                        .and_then(|p| p.child_by_field_name("value"))
+                        .map(strip_parens)
+                        .filter(|v| v.kind() == "identifier")
+                    {
+                        out.aliased.insert(text(v));
+                    }
+                }
+                "lambda_expression" => out.has_lambda = true,
+                "call_expression" => {
+                    let callee = callee_name(n, code);
+                    let library = callee.is_some_and(|c| {
+                        copy_fn(c).is_some()
+                            || allocator_size_args(c).is_some()
+                            || is_c_library_reader(c)
+                    });
+                    if !library {
+                        let names: Vec<String> = call_args(n)
+                            .into_iter()
+                            .map(strip_parens)
+                            .filter(|a| a.kind() == "identifier")
+                            .map(text)
+                            .collect();
+                        if !names.is_empty() {
+                            out.calls.push((n, callee.unwrap_or(""), names));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor));
+        }
+        out
+    }
+
+    /// Whether a call to `callee` can rebind a name passed to it bare: any
+    /// C++ call (a reference parameter), and a C macro, which is spelled in
+    /// upper case or defined in the file.
+    fn call_may_rebind(&self, callee: &str) -> bool {
+        self.lang == Lang::Cpp
+            || callee.is_empty()
+            || looks_like_macro(callee)
+            || self.local_macros.contains(callee)
+            || self
+                .file_macros
+                .get_or_init(|| function_like_macros(self.root, self.code))
+                .contains(callee)
+    }
+
+    /// Whether `name`, read at `at`, may hold a value its SSA definitions do
+    /// not show.
+    fn may_change(&self, name: &str, at: Node) -> bool {
+        self.has_lambda
+            || self.aliased.contains(name)
+            || self.calls.iter().any(|(call, callee, names)| {
+                names.iter().any(|n| n == name)
+                    && (call.start_byte() < at.start_byte() || shares_loop(*call, at))
+                    && self.call_may_rebind(callee)
+            })
+    }
+
+    /// Statements that rebind `name`.
+    fn writes_of(&self, name: &str) -> &[Node<'t>] {
+        self.writes.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The identifier a declarator declares.
+fn declarator_identifier(mut d: Node) -> Option<Node> {
+    for _ in 0..16 {
+        match d.kind() {
+            "identifier" => return Some(d),
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_child(0))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A C macro name by convention: no lower case letter.
+fn looks_like_macro(name: &str) -> bool {
+    name.bytes().any(|b| b.is_ascii_uppercase()) && !name.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// Names of the function-like macros a file defines outside function
+/// bodies.
+fn function_like_macros<'c>(root: Node, code: &'c [u8]) -> HashSet<&'c str> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "preproc_function_def" => {
+                if let Some(name) = n
+                    .child_by_field_name("name")
+                    .and_then(|m| m.utf8_text(code).ok())
+                {
+                    out.insert(name);
+                }
+            }
+            "translation_unit"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "linkage_specification"
+            | "declaration_list"
+            | "namespace_definition" => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether every `goto` of the function jumps to the statement right after
+/// it.  The CFG does not follow other jumps, so the SSA definitions reaching
+/// a read could be wrong.
+fn gotos_are_trivial(body: Node, code: &[u8]) -> bool {
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "goto_statement" {
+            let Some(label) = n.child_by_field_name("label") else {
+                return false;
+            };
+            let mut next = n.next_named_sibling();
+            while next.is_some_and(|x| x.kind() == "comment") {
+                next = next.and_then(|x| x.next_named_sibling());
+            }
+            let lands_next = next.is_some_and(|x| {
+                x.kind() == "labeled_statement"
+                    && x.child_by_field_name("label")
+                        .is_some_and(|l| l.utf8_text(code).ok() == label.utf8_text(code).ok())
+            });
+            if !lands_next {
+                return false;
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    true
+}
+
+/// C library functions that always return to their caller, spelled in
+/// lower case (an upper case spelling is a macro of unknown body).
+fn always_returns(name: &str) -> bool {
+    let lower_case = !name.bytes().any(|b| b.is_ascii_uppercase());
+    lower_case
+        && (copy_fn(name).is_some()
+            || allocator_size_args(name).is_some()
+            || is_c_library_reader(name)
+            || matches!(
+                name,
+                "tolower"
+                    | "toupper"
+                    | "towlower"
+                    | "towupper"
+                    | "isalpha"
+                    | "isdigit"
+                    | "isalnum"
+                    | "isspace"
+                    | "isupper"
+                    | "islower"
+                    | "isxdigit"
+                    | "isprint"
+                    | "abs"
+                    | "labs"
+                    | "rand"
+                    | "getc"
+                    | "fgetc"
+                    | "getchar"
+                    | "strchr"
+                    | "memchr"
+                    | "fprintf"
+            ))
+}
+
+/// C library functions that take a pointer by value only.
+fn is_c_library_reader(name: &str) -> bool {
+    matches!(
+        name,
+        "strlen"
+            | "wcslen"
+            | "strcpy"
+            | "wcscpy"
+            | "strcat"
+            | "wcscat"
+            | "printf"
+            | "wprintf"
+            | "puts"
+            | "fputs"
+            | "free"
+            | "strcmp"
+            | "strncmp"
+            | "memcmp"
+    )
+}
+
+/// Whether some loop statement contains both nodes.
+fn shares_loop(a: Node, b: Node) -> bool {
+    let mut cur = a.parent();
+    while let Some(n) = cur {
+        if matches!(
+            n.kind(),
+            "for_statement" | "while_statement" | "do_statement" | "for_range_loop"
+        ) && n.start_byte() <= b.start_byte()
+            && b.end_byte() <= n.end_byte()
+        {
+            return true;
+        }
+        if n.kind() == "function_definition" {
+            return false;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
+/// Per-body state: the SSA form the checks read and the solved extents.
+struct BodyFacts<'a, 't, 'c> {
+    cfg: &'a Cfg,
+    ssa: &'a SsaBody,
+    defs: DefIndex<'a>,
+    syn: FnSyntax<'t, 'c>,
+    hidden: HiddenWrites<'t, 'c>,
+    root: Node<'t>,
+    cache: HashMap<SsaValue, ExtentFact>,
+    /// Per name, whether the SSA form has a definition for each statement
+    /// that rebinds it.
+    seen_writes: std::cell::RefCell<HashMap<String, bool>>,
+}
+
+/// Values a walk over the definitions of one variable visits before it
+/// gives up.
+const MAX_DEF_WALK: usize = 256;
+
+impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
+    fn new(
+        body: &'a BodyCfg,
+        ssa: &'a SsaBody,
+        fn_body: Node<'t>,
+        root: Node<'t>,
+        code: &'c [u8],
+        lang: Lang,
+    ) -> Self {
+        BodyFacts {
+            cfg: &body.graph,
+            ssa,
+            defs: DefIndex::new(ssa),
+            syn: FnSyntax {
+                body: fn_body,
+                code,
+            },
+            hidden: HiddenWrites::collect(fn_body, root, code, lang),
+            root,
+            cache: HashMap::new(),
+            seen_writes: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn var_of(&self, v: SsaValue) -> Option<&'a str> {
+        self.ssa
+            .value_defs
+            .get(v.0 as usize)
+            .and_then(|d| d.var_name.as_deref())
+    }
+
+    /// Whether the pointer `name`, declared by `decl` and read at `at`, is
+    /// written only where its SSA definitions show: not `static` (a previous
+    /// call left its value), no hidden write ([`HiddenWrites::may_change`]),
+    /// and every statement rebinding it lowered to a definition at the CFG
+    /// node holding it.
+    fn follows_ssa(&self, name: &str, decl: LocalDecl<'t>, at: Node) -> bool {
+        if self.syn.is_static_or_extern(decl.decl) || self.hidden.may_change(name, at) {
+            return false;
+        }
+        if let Some(seen) = self.seen_writes.borrow().get(name) {
+            return *seen;
+        }
+        let seen = self.hidden.writes_of(name).iter().all(|w| {
+            self.node_covering(*w).is_some_and(|node| {
+                self.ssa.blocks.iter().any(|b| {
+                    b.body
+                        .iter()
+                        .any(|i| i.cfg_node == node && i.var_name.as_deref() == Some(name))
+                })
+            })
+        });
+        self.seen_writes.borrow_mut().insert(name.to_string(), seen);
+        seen
+    }
+
+    /// Whether a statement inside CFG node `node` rebinds `name`.  A read
+    /// in the same node may then see either value.
+    fn node_rebinds(&self, node: NodeIndex, name: &str) -> bool {
+        let (s, e) = self.cfg[node].ast.span;
+        self.hidden
+            .writes_of(name)
+            .iter()
+            .any(|w| s <= w.start_byte() && w.end_byte() <= e)
+    }
+
+    /// The declaration of the variable the definition `inst` of `name`
+    /// writes, with the construct that writes it.
+    fn def_decl(&self, inst: &SsaInst, name: &str) -> Option<(Node<'t>, LocalDecl<'t>)> {
+        let info = self.cfg.node_weight(inst.cfg_node)?;
+        let def = self.defining_construct(info.ast.span, name)?;
+        let decl = self.syn.lookup(name, def).or_else(|| {
+            // A declaration's own declarator is not visible to itself.
+            def.parent()
+                .filter(|p| p.kind() == "declaration")
+                .and_then(|d| {
+                    Some(LocalDecl {
+                        decl: d,
+                        declarator: self.syn.decl_declarator(d, name)?,
+                    })
+                })
+        })?;
+        Some((def, decl))
+    }
+
+    /// Whether every definition reaching `v` through phis writes the
+    /// variable `decl` declares.  The SSA form keys variables by name, so
+    /// the value of a `p` declared in an inner block can reach a read of
+    /// an outer `p` after the block.
+    fn defs_match_decl(&self, v: SsaValue, name: &str, decl: LocalDecl<'t>) -> bool {
+        let mut stack = vec![v];
+        let mut seen: HashSet<SsaValue> = HashSet::new();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > MAX_DEF_WALK {
+                return false;
+            }
+            let Some(inst) = self.defs.get(x) else {
+                continue;
+            };
+            if let SsaOp::Phi(ops) = &inst.op {
+                stack.extend(ops.iter().map(|(_, o)| *o));
+                continue;
+            }
+            match self.def_decl(inst, name) {
+                Some((_, d)) if d.decl.id() == decl.decl.id() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// `ExtentTransfer::Copy` of the value of the pointer `name` that
+    /// `inst` reads, when that value is the variable `decl` declares.
+    fn copy_of_var(&self, inst: &SsaInst, name: &str, decl: LocalDecl<'t>) -> ExtentTransfer {
+        match self.copy_of(inst, name) {
+            ExtentTransfer::Copy(u) if self.defs_match_decl(u, name, decl) => {
+                ExtentTransfer::Copy(u)
+            }
+            _ => ExtentTransfer::Seed(ExtentFact::Top),
+        }
+    }
+
+    /// The value a read of `name` at CFG node `node` sees. Phi operands
+    /// are read on the incoming edges, not at the node the phi sits on.
+    fn value_read_at(&self, node: NodeIndex, name: &str) -> Option<SsaValue> {
+        let mut found: Option<SsaValue> = None;
+        for block in &self.ssa.blocks {
+            for inst in &block.body {
+                if inst.cfg_node != node {
+                    continue;
+                }
+                for u in inst.uses_iter() {
+                    if self.var_of(u) == Some(name) {
+                        match found {
+                            None => found = Some(u),
+                            Some(f) if f == u => {}
+                            Some(_) => return None,
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Innermost CFG node whose span covers `n`.
+    fn node_covering(&self, n: Node) -> Option<NodeIndex> {
+        let (start, end) = (n.start_byte(), n.end_byte());
+        let mut best: Option<(usize, NodeIndex)> = None;
+        for idx in self.cfg.node_indices() {
+            let (s, e) = self.cfg[idx].ast.span;
+            if s <= start && end <= e && best.is_none_or(|(w, _)| e - s < w) {
+                best = Some((e - s, idx));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// The single statement-level construct in `span` that defines `name`.
+    fn defining_construct(&self, span: (usize, usize), name: &str) -> Option<Node<'t>> {
+        let (start, end) = span;
+        if start >= end {
+            return None;
+        }
+        let top = self.root.descendant_for_byte_range(start, end)?;
+        let mut found: Option<Node<'t>> = None;
+        let mut stack = vec![top];
+        while let Some(n) = stack.pop() {
+            if n.end_byte() <= start || n.start_byte() >= end {
+                continue;
+            }
+            let hit = match n.kind() {
+                "init_declarator" | "array_declarator" | "pointer_declarator" | "identifier"
+                    if n.parent().is_some_and(|p| p.kind() == "declaration")
+                        && self
+                            .syn
+                            .declarator_name(n)
+                            .is_some_and(|id| self.syn.text(id) == name) =>
+                {
+                    true
+                }
+                "assignment_expression" => n
+                    .child_by_field_name("left")
+                    .and_then(|l| base_identifier(strip_parens(l)))
+                    .is_some_and(|id| self.syn.text(id) == name),
+                "update_expression" => n
+                    .child_by_field_name("argument")
+                    .and_then(|a| base_identifier(strip_parens(a)))
+                    .is_some_and(|id| self.syn.text(id) == name),
+                "lambda_expression" => {
+                    continue;
+                }
+                _ => false,
+            };
+            if hit {
+                if found.replace(n).is_some() {
+                    return None;
+                }
+                // A definition nested in this one (`p = q = buf`) is its own
+                // construct; keep looking below.
+            }
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor));
+        }
+        found
+    }
+
+    /// What the definition `inst` does to the extent of its value.
+    fn transfer(&self, inst: &SsaInst) -> ExtentTransfer {
+        let top = ExtentTransfer::Seed(ExtentFact::Top);
+        // A declaration without initializer lowers to a named `Nop`.
+        if !matches!(
+            inst.op,
+            SsaOp::Assign(_) | SsaOp::Call { .. } | SsaOp::Const(_) | SsaOp::Nop
+        ) {
+            return top;
+        }
+        let Some(name) = inst.var_name.as_deref() else {
+            return top;
+        };
+        // The declaration of the name must be a local of this function.
+        let Some((def, decl)) = self.def_decl(inst, name) else {
+            return top;
+        };
+        let shape = self.syn.shape(decl);
+        if let LocalShape::Array { elem, len } = shape {
+            return ExtentTransfer::Seed(ExtentFact::known(Size::exact(elem, len)));
+        }
+        // Nothing may write the pointer behind the SSA form.
+        if !matches!(shape, LocalShape::Pointer { .. }) || !self.follows_ssa(name, decl, def) {
+            return top;
+        }
+        match def.kind() {
+            "assignment_expression" => {
+                let left = strip_parens(def.child_by_field_name("left").unwrap_or(def));
+                if left.kind() != "identifier" {
+                    // A store through the pointer (`p[0] = 0`, `p->f = x`)
+                    // leaves the pointer as it was.
+                    return self.copy_of_var(inst, name, decl);
+                }
+                let op = def
+                    .child_by_field_name("operator")
+                    .map(|o| self.syn.text(o));
+                if op != Some("=") {
+                    return top;
+                }
+                match def.child_by_field_name("right") {
+                    Some(v) => self.value_transfer(inst, v),
+                    None => top,
+                }
+            }
+            "update_expression" => {
+                let arg = strip_parens(def.child_by_field_name("argument").unwrap_or(def));
+                if arg.kind() == "identifier" {
+                    top
+                } else {
+                    self.copy_of_var(inst, name, decl)
+                }
+            }
+            _ => {
+                // A declarator of a pointer that is not `static`.
+                let init = if def.kind() == "init_declarator" {
+                    def.child_by_field_name("value")
+                } else {
+                    None
+                };
+                match init {
+                    Some(v) => self.value_transfer(inst, v),
+                    // `T *p;` at block scope holds no object yet.
+                    None => ExtentTransfer::Seed(ExtentFact::Bottom),
+                }
+            }
+        }
+    }
+
+    /// The operand of `inst` holding `name`'s previous value.
+    fn copy_of(&self, inst: &SsaInst, name: &str) -> ExtentTransfer {
+        let mut found = None;
+        for u in inst.uses_iter() {
+            if self.var_of(u) == Some(name) {
+                if found.is_some_and(|f| f != u) {
+                    return ExtentTransfer::Seed(ExtentFact::Top);
+                }
+                found = Some(u);
+            }
+        }
+        match found {
+            Some(u) => ExtentTransfer::Copy(u),
+            None => ExtentTransfer::Seed(ExtentFact::Top),
+        }
+    }
+
+    /// Extent of the object a pointer expression assigned by `inst` refers
+    /// to.
+    fn value_transfer(&self, inst: &SsaInst, v: Node<'t>) -> ExtentTransfer {
+        let top = ExtentTransfer::Seed(ExtentFact::Top);
+        let v = strip(v);
+        match v.kind() {
+            "null" | "nullptr" => ExtentTransfer::Seed(ExtentFact::Bottom),
+            "number_literal" if parse_c_int(self.syn.text(v)) == Some(0) => {
+                ExtentTransfer::Seed(ExtentFact::Bottom)
+            }
+            "identifier" => {
+                let name = self.syn.text(v);
+                if name == "NULL" {
+                    return ExtentTransfer::Seed(ExtentFact::Bottom);
+                }
+                let Some(d) = self.syn.lookup(name, v) else {
+                    return top;
+                };
+                match self.syn.shape(d) {
+                    LocalShape::Array { elem, len } => {
+                        ExtentTransfer::Seed(ExtentFact::known(Size::exact(elem, len)))
+                    }
+                    LocalShape::Pointer { .. } if self.follows_ssa(name, d, v) => {
+                        self.copy_of_var(inst, name, d)
+                    }
+                    _ => top,
+                }
+            }
+            "call_expression" => {
+                let Some(callee) = callee_name(v, self.syn.code) else {
+                    return top;
+                };
+                let Some(idx) = allocator_size_args(callee) else {
+                    return top;
+                };
+                let args = call_args(v);
+                let mut total: Option<Quantity> = None;
+                for i in idx {
+                    let Some(q) = args.get(*i).and_then(|a| self.syn.eval(*a)) else {
+                        return top;
+                    };
+                    total = match total {
+                        None => Some(q),
+                        Some(t) => combine("*", t, q),
+                    };
+                }
+                let size = total.and_then(|q| q.as_size(&Unit::Byte));
+                ExtentTransfer::Seed(ExtentFact::known(size))
+            }
+            "new_expression" => {
+                let (Some(ty), Some(d)) = (
+                    v.child_by_field_name("type"),
+                    v.child_by_field_name("declarator"),
+                ) else {
+                    return top;
+                };
+                // `new T[N]`; `new T[N][M]` nests a second declarator.
+                if d.named_child_count() != 1 || v.child_by_field_name("placement").is_some() {
+                    return top;
+                }
+                let len = d
+                    .child_by_field_name("length")
+                    .and_then(|l| self.syn.eval(l))
+                    .filter(|q| q.unit.is_none());
+                match len {
+                    Some(q) => ExtentTransfer::Seed(ExtentFact::known(Size::new(
+                        Unit::of_type(self.syn.text(ty)),
+                        q.count,
+                    ))),
+                    None => top,
+                }
+            }
+            _ => top,
+        }
+    }
+
+    /// Extent of the object the expression `e`, read at `node`, refers to.
+    fn extent_at(&mut self, node: NodeIndex, e: Node<'t>) -> ExtentFact {
+        let e = strip(e);
+        if e.kind() != "identifier" {
+            return ExtentFact::Top;
+        }
+        let name = self.syn.text(e);
+        let Some(decl) = self.syn.lookup(name, e) else {
+            return ExtentFact::Top;
+        };
+        match self.syn.shape(decl) {
+            LocalShape::Array { elem, len } => ExtentFact::known(Size::exact(elem, len)),
+            LocalShape::Pointer { .. } => {
+                if !self.follows_ssa(name, decl, e) || self.node_rebinds(node, name) {
+                    return ExtentFact::Top;
+                }
+                let Some(v) = self
+                    .value_read_at(node, name)
+                    .filter(|v| self.defs_match_decl(*v, name, decl))
+                else {
+                    return ExtentFact::Top;
+                };
+                if let Some(f) = self.cache.get(&v) {
+                    return f.clone();
+                }
+                let facts = solve_extents(&self.defs, &[v], |inst| self.transfer(inst));
+                let f = facts.get(&v).cloned().unwrap_or(ExtentFact::Top);
+                self.cache.insert(v, f.clone());
+                f
+            }
+            LocalShape::Other => ExtentFact::Top,
+        }
+    }
+}
+
+/// The identifier at the root of `a[i]`, `a->f`, `*a`, or `a` itself.
+fn base_identifier(mut e: Node) -> Option<Node> {
+    for _ in 0..16 {
+        e = strip_parens(e);
+        match e.kind() {
+            "identifier" => return Some(e),
+            "subscript_expression" => e = e.child_by_field_name("argument")?,
+            "field_expression" => e = e.child_by_field_name("argument")?,
+            "pointer_expression" => e = e.child_by_field_name("argument")?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The `function_definition` body of a function body CFG.
+fn function_body<'t>(body: &BodyCfg, root: Node<'t>) -> Option<Node<'t>> {
+    if body.meta.kind != BodyKind::NamedFunction {
+        return None;
+    }
+    let (s, e) = body.meta.span;
+    let mut n = root.descendant_for_byte_range(s, e)?;
+    while n.kind() != "function_definition" {
+        n = n.parent()?;
+    }
+    if n.start_byte() > s || n.end_byte() < e {
+        return None;
+    }
+    n.child_by_field_name("body")
+}
+
+fn lang_ok(lang: Lang) -> bool {
+    matches!(lang, Lang::C | Lang::Cpp) && crate::abstract_interp::is_enabled()
+}
+
+/// Calls and loop writes of a function body, without entering lambdas.
+fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
+    let mut calls = Vec::new();
+    let mut loops = Vec::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "lambda_expression" => continue,
+            "call_expression" => {
+                if callee_name(n, code).and_then(copy_fn).is_some() {
+                    calls.push(n);
+                }
+            }
+            "for_statement" => loops.push(n),
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    calls.sort_by_key(|n| n.start_byte());
+    loops.sort_by_key(|n| n.start_byte());
+    (calls, loops)
+}
+
+fn finding(
+    span: (usize, usize),
+    node: NodeIndex,
+    confidence: Confidence,
+    message: String,
+) -> CfgFinding {
+    CfgFinding {
+        rule_id: RULE_ID.to_string(),
+        severity: Severity::High,
+        confidence,
+        span,
+        message,
+        evidence: vec![node],
+        score: None,
+        #[cfg(not(feature = "dynamic"))]
+        quality: false,
+    }
+}
+
+/// Bounded copies and counted loop writes of `body` that write past the
+/// proven capacity of their destination.
+pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgFinding> {
+    if !lang_ok(lang) {
+        return Vec::new();
+    }
+    let Some(fn_body) = function_body(body, root) else {
+        return Vec::new();
+    };
+    let (calls, loops) = collect(fn_body, code);
+    // Only writes with a constant length into a local array or pointer can
+    // be proven; the SSA form is built only when there is one.
+    let syn = FnSyntax {
+        body: fn_body,
+        code,
+    };
+    let calls: Vec<Node> = calls
+        .into_iter()
+        .filter(|c| call_need(&syn, *c).is_some())
+        .collect();
+    let loops: Vec<Node> = loops
+        .into_iter()
+        .filter(|l| counted_loop_max(&syn, *l).is_some())
+        .collect();
+    if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
+        return Vec::new();
+    }
+    let Some(ssa) = super::go_values::lower_unpropagated(body) else {
+        return Vec::new();
+    };
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let mut out = Vec::new();
+    for call in calls {
+        if let Some(f) = check_call(&mut facts, call) {
+            out.push(f);
+        }
+    }
+    for l in loops {
+        out.extend(check_loop(&mut facts, l));
+    }
+    out
+}
+
+/// The destination of a bounded copy call, the size its bound asks for,
+/// and the callee, when the bound folds to a constant and the destination
+/// is a local array or pointer.
+fn call_need<'t>(
+    syn: &FnSyntax<'t, '_>,
+    call: Node<'t>,
+) -> Option<(Node<'t>, Size, &'static CopyFn)> {
+    let spec = copy_fn(callee_name(call, syn.code)?)?;
+    let args = call_args(call);
+    let dest = *args.first()?;
+    let bound = syn.eval(*args.get(spec.bound_arg)?)?;
+    let unit = match spec.unit {
+        BoundUnit::Bytes => Unit::Byte,
+        BoundUnit::Wide => Unit::of_type("wchar_t"),
+        BoundUnit::Chars => match syn.element_unit(dest) {
+            Some(u @ Unit::Type(_)) if &*u_name(&u) == "wchar_t" => u,
+            _ => Unit::Byte,
+        },
+    };
+    let need = bound.as_size(&unit)?;
+    let d = strip(dest);
+    if d.kind() != "identifier" {
+        return None;
+    }
+    match syn.shape(syn.lookup(syn.text(d), d)?) {
+        LocalShape::Array { .. } | LocalShape::Pointer { .. } => Some((dest, need, spec)),
+        LocalShape::Other => None,
+    }
+}
+
+fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
+    let name = callee_name(call, facts.syn.code)?;
+    let (dest, need, spec) = call_need(&facts.syn, call)?;
+    let node = facts.node_covering(call)?;
+    let cap = facts.extent_at(node, dest);
+    if !cap.some_definition_too_small(&need) {
+        return None;
+    }
+    let smallest = cap.smallest()?;
+    let dest_text = facts.syn.text(strip(dest));
+    let message = match spec.kind {
+        WriteKind::Exact => format!(
+            "{name} writes {need} into `{dest_text}`, which points to a buffer of {smallest}"
+        ),
+        WriteKind::Limit => {
+            format!("{name} is bounded by {need}, more than the {smallest} `{dest_text}` points to")
+        }
+    };
+    let confidence = match spec.kind {
+        WriteKind::Exact => Confidence::High,
+        WriteKind::Limit => Confidence::Medium,
+    };
+    Some(finding(
+        (call.start_byte(), call.end_byte()),
+        node,
+        confidence,
+        message,
+    ))
+}
+
+fn u_name(u: &Unit) -> Box<str> {
+    match u {
+        Unit::Byte => "char".into(),
+        Unit::Type(t) => t.clone(),
+    }
+}
+
+/// A counted loop `for (i = s; i < n; i++)` whose body cannot leave early
+/// and never writes `i`: the largest index it reaches, or `None`.
+fn counted_loop_max<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<(Node<'t>, String, i64)> {
+    let init = l.child_by_field_name("initializer")?;
+    let (var, start) = match init.kind() {
+        "assignment_expression" => {
+            let left = init.child_by_field_name("left")?;
+            if left.kind() != "identifier"
+                || init.child_by_field_name("operator").map(|o| syn.text(o)) != Some("=")
+            {
+                return None;
+            }
+            let s = syn.eval(init.child_by_field_name("right")?)?;
+            (left, s)
+        }
+        "declaration" => {
+            let mut cursor = init.walk();
+            let ds: Vec<Node> = init
+                .children_by_field_name("declarator", &mut cursor)
+                .collect();
+            let [d] = ds.as_slice() else { return None };
+            if d.kind() != "init_declarator" {
+                return None;
+            }
+            let id = d.child_by_field_name("declarator")?;
+            if id.kind() != "identifier" {
+                return None;
+            }
+            (id, syn.eval(d.child_by_field_name("value")?)?)
+        }
+        _ => return None,
+    };
+    let name = var.utf8_text(syn.code).ok()?.to_string();
+    let start = start.exact().filter(|_| start.unit.is_none())?;
+    let cond = strip_parens(l.child_by_field_name("condition")?);
+    if cond.kind() != "binary_expression" {
+        return None;
+    }
+    let op = syn.text(cond.child_by_field_name("operator")?);
+    let (lhs, rhs) = (
+        strip_parens(cond.child_by_field_name("left")?),
+        strip_parens(cond.child_by_field_name("right")?),
+    );
+    let is_var = |n: Node| n.kind() == "identifier" && syn.text(n) == name.as_str();
+    let (op, bound) = if is_var(lhs) {
+        (op, rhs)
+    } else if is_var(rhs) {
+        (
+            match op {
+                ">" => "<",
+                ">=" => "<=",
+                _ => return None,
+            },
+            lhs,
+        )
+    } else {
+        return None;
+    };
+    let n = syn.eval(bound).filter(|q| q.unit.is_none())?.exact()?;
+    let max = match op {
+        "<" => n - 1,
+        "<=" => n,
+        _ => return None,
+    };
+    let update = strip_parens(l.child_by_field_name("update")?);
+    let steps_by_one = match update.kind() {
+        "update_expression" => {
+            update.child_by_field_name("operator").map(|o| syn.text(o)) == Some("++")
+                && update.child_by_field_name("argument").is_some_and(is_var)
+        }
+        "assignment_expression" => {
+            update.child_by_field_name("operator").map(|o| syn.text(o)) == Some("+=")
+                && update.child_by_field_name("left").is_some_and(is_var)
+                && update
+                    .child_by_field_name("right")
+                    .and_then(|r| parse_c_int(syn.text(r)))
+                    == Some(1)
+        }
+        _ => false,
+    };
+    if !steps_by_one || start > max || start < 0 {
+        return None;
+    }
+    let body = l.child_by_field_name("body")?;
+    if !body_runs_to_the_end(syn, body, &name) {
+        return None;
+    }
+    Some((body, name, max))
+}
+
+/// No statement of the loop body leaves it or skips the rest of an
+/// iteration, and nothing in it writes the counter `var`.  A call may not
+/// return (`die`, `exit`) or be a macro hiding a `break`, so only library
+/// functions that always return are allowed.
+fn body_runs_to_the_end(syn: &FnSyntax, body: Node, var: &str) -> bool {
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "break_statement" | "continue_statement" | "goto_statement" | "return_statement"
+            | "throw_statement" | "lambda_expression" => return false,
+            "call_expression" => {
+                if !callee_name(n, syn.code).is_some_and(always_returns) {
+                    return false;
+                }
+            }
+            "assignment_expression" => {
+                if n.child_by_field_name("left")
+                    .map(strip_parens)
+                    .is_some_and(|l| l.kind() == "identifier" && syn.text(l) == var)
+                {
+                    return false;
+                }
+            }
+            "update_expression" => {
+                if n.child_by_field_name("argument")
+                    .map(strip_parens)
+                    .is_some_and(|a| a.kind() == "identifier" && syn.text(a) == var)
+                {
+                    return false;
+                }
+            }
+            "pointer_expression" => {
+                if n.child_by_field_name("operator")
+                    .is_some_and(|o| syn.text(o) == "&")
+                    && n.child_by_field_name("argument")
+                        .map(strip_parens)
+                        .is_some_and(|a| a.kind() == "identifier" && syn.text(a) == var)
+                {
+                    return false;
+                }
+            }
+            "declaration" if syn.decl_declarator(n, var).is_some() => {
+                return false;
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    true
+}
+
+/// Whether the loop writes the name `dest` itself (not through it).
+fn loop_rebinds(syn: &FnSyntax, l: Node, dest: &str) -> bool {
+    let mut stack = vec![l];
+    while let Some(n) = stack.pop() {
+        let target = match n.kind() {
+            "assignment_expression" => n.child_by_field_name("left"),
+            "update_expression" => n.child_by_field_name("argument"),
+            "declaration" => {
+                if syn.decl_declarator(n, dest).is_some() {
+                    return true;
+                }
+                None
+            }
+            _ => None,
+        };
+        if target
+            .map(strip_parens)
+            .is_some_and(|t| t.kind() == "identifier" && syn.text(t) == dest)
+        {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// The index expression of a subscript: `a[i]` in C, the single index of
+/// the C++ `subscript_argument_list`.
+fn subscript_index(s: Node) -> Option<Node> {
+    if let Some(i) = s.child_by_field_name("index") {
+        return Some(i);
+    }
+    let list = s.child_by_field_name("indices")?;
+    (list.named_child_count() == 1)
+        .then(|| list.named_child(0))
+        .flatten()
+}
+
+fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFinding> {
+    let mut out = Vec::new();
+    let Some((body, var, max)) = counted_loop_max(&facts.syn, l) else {
+        return out;
+    };
+    // A counter whose address is taken may be written through a pointer.
+    let Some(count) = max
+        .checked_add(1)
+        .filter(|_| !facts.hidden.aliased.contains(&var))
+    else {
+        return out;
+    };
+    // Statements every iteration runs: the body's direct statements.
+    let stmts: Vec<Node> = if body.kind() == "compound_statement" {
+        let mut cursor = body.walk();
+        body.named_children(&mut cursor).collect()
+    } else {
+        vec![body]
+    };
+    for stmt in stmts {
+        if stmt.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(assign) = stmt
+            .named_child(0)
+            .filter(|a| a.kind() == "assignment_expression")
+        else {
+            continue;
+        };
+        let Some(left) = assign.child_by_field_name("left").map(strip_parens) else {
+            continue;
+        };
+        if left.kind() != "subscript_expression" {
+            continue;
+        }
+        let (Some(base), Some(index)) = (
+            left.child_by_field_name("argument").map(strip_parens),
+            subscript_index(left).map(strip_parens),
+        ) else {
+            continue;
+        };
+        if base.kind() != "identifier"
+            || index.kind() != "identifier"
+            || facts.syn.text(index) != var.as_str()
+        {
+            continue;
+        }
+        let dest = facts.syn.text(base);
+        if loop_rebinds(&facts.syn, l, dest) {
+            continue;
+        }
+        let Some(elem) = facts.syn.element_unit(base) else {
+            continue;
+        };
+        let Some(need) = Size::exact(elem, count) else {
+            continue;
+        };
+        let Some(node) = facts.node_covering(assign) else {
+            continue;
+        };
+        let cap = facts.extent_at(node, base);
+        if !cap.some_definition_too_small(&need) {
+            continue;
+        }
+        let Some(smallest) = cap.smallest() else {
+            continue;
+        };
+        out.push(finding(
+            (assign.start_byte(), assign.end_byte()),
+            node,
+            Confidence::High,
+            format!(
+                "loop writes `{dest}[{var}]` up to index {max}, past the {smallest} `{dest}` points to"
+            ),
+        ));
+    }
+    out
+}
+
+/// Whether `strcpy(dst, src)` at `call` provably fits: every object `src`
+/// can point to is no larger than the smallest object `dst` can point to,
+/// so the string and its terminator fit.
+pub fn strcpy_source_fits(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, call: Node) -> bool {
+    if !lang_ok(lang) {
+        return false;
+    }
+    let Some(fn_body) = function_body(body, root) else {
+        return false;
+    };
+    let args = call_args(call);
+    let (Some(dst), Some(src)) = (args.first().copied(), args.get(1).copied()) else {
+        return false;
+    };
+    let syn = FnSyntax {
+        body: fn_body,
+        code,
+    };
+    let local = |e: Node| {
+        let e = strip(e);
+        e.kind() == "identifier"
+            && syn
+                .lookup(syn.text(e), e)
+                .is_some_and(|d| syn.shape(d) != LocalShape::Other)
+    };
+    if !local(src) || !local(dst) || !gotos_are_trivial(fn_body, code) {
+        return false;
+    }
+    let Some(ssa) = super::go_values::lower_unpropagated(body) else {
+        return false;
+    };
+    // A branch folded on a variable's value drops the definitions on the
+    // other side, and the proof needs every definition.
+    if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
+        return false;
+    }
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let Some(node) = facts.node_covering(call) else {
+        return false;
+    };
+    let need = match facts.extent_at(node, src) {
+        ExtentFact::Known(s) => s,
+        _ => return false,
+    };
+    facts.extent_at(node, dst).every_definition_holds(&need)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_integer_literals_fold_by_radix() {
+        assert_eq!(parse_c_int("100"), Some(100));
+        assert_eq!(parse_c_int("0x40"), Some(64));
+        assert_eq!(parse_c_int("010"), Some(8));
+        assert_eq!(parse_c_int("0"), Some(0));
+        assert_eq!(parse_c_int("0b101"), Some(5));
+        assert_eq!(parse_c_int("100UL"), Some(100));
+        assert_eq!(parse_c_int("1'000"), Some(1000));
+        assert_eq!(parse_c_int("09"), None);
+        assert_eq!(parse_c_int("1.5"), None);
+        assert_eq!(parse_c_int("1e3"), None);
+    }
+}

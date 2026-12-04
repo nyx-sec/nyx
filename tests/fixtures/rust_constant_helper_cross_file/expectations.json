@@ -1,6 +1,6 @@
 {
   "required_findings": [
-    { "id_prefix": "taint-", "min_count": 2 }
+    { "id_prefix": "taint-", "min_count": 3 }
   ],
   "forbidden_findings": [
     {

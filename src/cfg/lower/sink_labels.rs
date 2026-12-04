@@ -555,7 +555,10 @@ fn is_aggregate_literal_kind(kind: &str) -> bool {
 
 /// Positional index of the argument of `call_node` whose span contains
 /// `span`.
-fn enclosing_arg_position(call_node: Node, span: (usize, usize)) -> Option<usize> {
+pub(in crate::cfg) fn enclosing_arg_position(
+    call_node: Node,
+    span: (usize, usize),
+) -> Option<usize> {
     let args = call_node.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     args.named_children(&mut cursor)
@@ -564,7 +567,11 @@ fn enclosing_arg_position(call_node: Node, span: (usize, usize)) -> Option<usize
 
 /// Identifiers (dotted paths first) inside the payload arguments of
 /// `call_node`, or inside every argument when `payload_args` is empty.
-fn inner_payload_idents(call_node: Node, payload_args: &[usize], code: &[u8]) -> Vec<String> {
+pub(in crate::cfg) fn inner_payload_idents(
+    call_node: Node,
+    payload_args: &[usize],
+    code: &[u8],
+) -> Vec<String> {
     let Some(args) = call_node.child_by_field_name("arguments") else {
         return Vec::new();
     };
