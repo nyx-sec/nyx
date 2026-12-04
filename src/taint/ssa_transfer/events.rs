@@ -147,19 +147,32 @@ pub(super) fn reconstruct_flow_path(
                     SsaOp::Source | SsaOp::Param { .. } | SsaOp::SelfParam | SsaOp::CatchParam => {
                         break;
                     }
-                    SsaOp::Assign(uses) => {
-                        current = pick_tainted_operand(uses, origin, ssa);
-                        continue;
-                    }
+                    SsaOp::Assign(uses) => match pick_tainted_operand(uses, origin, ssa) {
+                        Some(v) => {
+                            current = v;
+                            continue;
+                        }
+                        None => break,
+                    },
                     SsaOp::Call { args, receiver, .. } => {
-                        current = pick_tainted_operand_call(args, receiver, origin, ssa);
-                        continue;
+                        match pick_tainted_operand_call(args, receiver, origin, ssa) {
+                            Some(v) => {
+                                current = v;
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                     SsaOp::Phi(operands) => {
                         let vals: SmallVec<[SsaValue; 4]> =
                             operands.iter().map(|(_, v)| *v).collect();
-                        current = pick_tainted_operand(&vals, origin, ssa);
-                        continue;
+                        match pick_tainted_operand(&vals, origin, ssa) {
+                            Some(v) => {
+                                current = v;
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
                     // NOTE: deliberately NOT continuing through
                     // `SsaOp::FieldProj` in this dedup arm.  Walking the
@@ -192,10 +205,10 @@ pub(super) fn reconstruct_flow_path(
                     var_name: inst.var_name.clone(),
                     op_kind: FlowStepKind::Assignment,
                 });
-                if uses.is_empty() {
-                    break;
+                match pick_tainted_operand(uses, origin, ssa) {
+                    Some(v) => current = v,
+                    None => break,
                 }
-                current = pick_tainted_operand(uses, origin, ssa);
             }
             SsaOp::Call { args, receiver, .. } => {
                 steps.push(FlowStepRaw {
@@ -203,7 +216,12 @@ pub(super) fn reconstruct_flow_path(
                     var_name: inst.var_name.clone(),
                     op_kind: FlowStepKind::Call,
                 });
-                current = pick_tainted_operand_call(args, receiver, origin, ssa);
+                // A call without operands (a source call such as
+                // `env::var("X")`) is where the taint starts.
+                match pick_tainted_operand_call(args, receiver, origin, ssa) {
+                    Some(v) => current = v,
+                    None => break,
+                }
             }
             SsaOp::Phi(operands) => {
                 steps.push(FlowStepRaw {
@@ -212,10 +230,10 @@ pub(super) fn reconstruct_flow_path(
                     op_kind: FlowStepKind::Phi,
                 });
                 let vals: SmallVec<[SsaValue; 4]> = operands.iter().map(|(_, v)| *v).collect();
-                if vals.is_empty() {
-                    break;
+                match pick_tainted_operand(&vals, origin, ssa) {
+                    Some(v) => current = v,
+                    None => break,
                 }
-                current = pick_tainted_operand(&vals, origin, ssa);
             }
             SsaOp::FieldProj { receiver, .. } => {
                 // Treat field projection as a one-step assignment for
@@ -227,8 +245,7 @@ pub(super) fn reconstruct_flow_path(
                     var_name: inst.var_name.clone(),
                     op_kind: FlowStepKind::Assignment,
                 });
-                let single: SmallVec<[SsaValue; 4]> = smallvec::smallvec![*receiver];
-                current = pick_tainted_operand(&single, origin, ssa);
+                current = *receiver;
             }
             SsaOp::Const(_) | SsaOp::Nop | SsaOp::Undef => break,
         }
@@ -263,20 +280,68 @@ pub(super) fn reconstruct_flow_path(
     steps
 }
 
-/// Pick the operand whose definition is closest to the origin node (direct match preferred).
+/// Pick the operand whose definition is closest to the origin node (direct
+/// match preferred).  `None` when there is no operand: `SsaValue(0)` is a real
+/// value (often a phi), so it cannot stand in for "nothing to follow".
 fn pick_tainted_operand(
     operands: &[SsaValue],
     origin: &crate::taint::domain::TaintOrigin,
     ssa: &SsaBody,
-) -> SsaValue {
+) -> Option<SsaValue> {
     // Prefer operand defined at the origin node
     for &op in operands {
         if ssa.def_of(op).cfg_node == origin.node {
-            return op;
+            return Some(op);
         }
     }
-    // Fallback: pick first (heuristic)
-    operands.first().copied().unwrap_or(SsaValue(0))
+    // Then one whose definitions lead back to it: a phi joining a constant
+    // arm and a tainted arm must follow the tainted one.
+    operands
+        .iter()
+        .copied()
+        .find(|&op| reaches_origin(op, origin.node, ssa))
+        // Fallback: pick first (heuristic)
+        .or_else(|| operands.first().copied())
+}
+
+/// Whether following definitions back from `start` reaches `origin`.
+/// Bounded, like the walk in [`reconstruct_flow_path`].
+fn reaches_origin(start: SsaValue, origin: NodeIndex, ssa: &SsaBody) -> bool {
+    const MAX_VALUES: usize = 64;
+    let mut seen = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if seen.len() >= MAX_VALUES {
+            return false;
+        }
+        if !seen.insert(v) {
+            continue;
+        }
+        let def = ssa.def_of(v);
+        if def.cfg_node == origin {
+            return true;
+        }
+        let block = ssa.block(def.block);
+        let Some(inst) = block
+            .phis
+            .iter()
+            .chain(block.body.iter())
+            .find(|i| i.value == v)
+        else {
+            continue;
+        };
+        match &inst.op {
+            SsaOp::Assign(uses) => stack.extend(uses.iter().copied()),
+            SsaOp::Call { args, receiver, .. } => {
+                stack.extend(args.iter().flatten().copied());
+                stack.extend(receiver.iter().copied());
+            }
+            SsaOp::Phi(operands) => stack.extend(operands.iter().map(|(_, v)| *v)),
+            SsaOp::FieldProj { receiver, .. } => stack.push(*receiver),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Pick tainted operand for Call instructions (flatten args + receiver).
@@ -285,7 +350,7 @@ fn pick_tainted_operand_call(
     receiver: &Option<SsaValue>,
     origin: &crate::taint::domain::TaintOrigin,
     ssa: &SsaBody,
-) -> SsaValue {
+) -> Option<SsaValue> {
     let mut all_vals: SmallVec<[SsaValue; 8]> = SmallVec::new();
     for arg in args {
         all_vals.extend_from_slice(arg);
