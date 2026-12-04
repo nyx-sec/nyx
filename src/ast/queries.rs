@@ -216,6 +216,22 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go `math/rand` calls report only when the value is followed to a
+        // secret (see `go_rand`).
+        if meta.id == crate::patterns::go_rand::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                self.go_rand
+                    .get_or_init(|| {
+                        crate::patterns::go_rand::GoRandIndex::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(call)
+            })
+        {
+            return None;
+        }
         // Layer A1d: Go string literals in binding positions.  Only one bound
         // to, compared with or returned under a credential name, with a value
         // that can hold a credential, is a hardcoded secret.
