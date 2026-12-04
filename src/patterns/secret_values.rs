@@ -7,8 +7,27 @@ fn literal_password(value: &str) -> bool {
     !lower.is_empty()
         && !matches!(
             lower.as_str(),
-            "password" | "passwd" | "pwd" | "pass" | "secret" | "changeme" | "redacted"
+            "password"
+                | "passwd"
+                | "pwd"
+                | "pass"
+                | "secret"
+                | "changeme"
+                | "change_me"
+                | "change-me"
+                | "redacted"
+                | "replace_me"
+                | "replace-me"
+                | "placeholder"
+                | "your-password"
+                | "yourpassword"
         )
+        && !lower
+            .strip_prefix('%')
+            .and_then(|s| s.strip_suffix('%'))
+            .is_some_and(|name| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
         && !lower.starts_with('$')
         && !lower.contains(['{', '}', '<', '>'])
         && !lower.contains("$(")
@@ -43,7 +62,7 @@ fn contains_format_argument(value: &str) -> bool {
     false
 }
 
-fn uri_password(value: &str) -> bool {
+fn uri_password(value: &str, formatted: bool) -> bool {
     let Some((scheme, remainder)) = value.split_once("://") else {
         return false;
     };
@@ -63,13 +82,28 @@ fn uri_password(value: &str) -> bool {
     let Some((user_info, server)) = authority.rsplit_once('@') else {
         return false;
     };
-    let Some((_, password)) = user_info.split_once(':') else {
+    let Some((user, password)) = user_info.split_once(':') else {
         return false;
     };
     let valid_user_info = user_info
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:%@".contains(&b));
-    if !valid_user_info || !valid_server(server) {
+    let mut user_bytes = user.bytes();
+    while let Some(byte) = user_bytes.next() {
+        if byte == b'%'
+            && !(user_bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                && user_bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+        {
+            if formatted && contains_format_argument(user) {
+                break;
+            }
+            return false;
+        }
+    }
+    if !valid_user_info
+        || !valid_server(server)
+        || (formatted && contains_format_argument(password))
+    {
         return false;
     }
     // A percent-encoded special character is part of the password. A
@@ -180,6 +214,6 @@ fn dsn_password(value: &str) -> bool {
     connection && secret
 }
 
-pub(super) fn has_connection_password(value: &str) -> bool {
-    uri_password(value) || dsn_password(value)
+pub(super) fn has_connection_password(value: &str, formatted: bool) -> bool {
+    uri_password(value, formatted) || dsn_password(value)
 }

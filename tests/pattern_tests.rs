@@ -381,6 +381,10 @@ fn go_hardcoded_connection_values() {
         ("host=dsn.internal password=${DB_PASSWORD}", false),
         ("reset password=pine7 user=admin", false),
         ("password=pine7", false),
+        ("host=unit.invalid pwd=REPLACE_ME", false),
+        ("https://unit%not:seed74@unit.invalid", false),
+        ("https://a%40b:seed74@unit.invalid", true),
+        ("host=unit.invalid pwd=%UNIT_PASSWORD%", false),
         ("host=db password=pine7 password=''", false),
     ] {
         let src = format!("package record\nfunc connection() {{ connect(`{value}`) }}");
@@ -396,6 +400,43 @@ fn go_hardcoded_connection_values() {
                 .count(),
             usize::from(expected),
             "{value}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_decodes_source_before_reading_fields() {
+    for (stmt, expected) in [
+        (r#"read("host=unit.invalid password=\"\"")"#, false),
+        (r#"read("host=unit.invalid password=\"password\"")"#, false),
+        (r#"read("host=unit.invalid password=\"seed 74\"")"#, true),
+        (r#"read("host=unit.invalid password=\x24RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\044RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\u0024RUNTIME")"#, false),
+        (
+            r#"read("host=unit.invalid password=\U00000024RUNTIME")"#,
+            false,
+        ),
+        (r#"read(`https://u:%20s@unit.invalid`)"#, true),
+        (
+            r#"fmt.Sprintf(`https://u:%20s@unit.invalid`, value)"#,
+            false,
+        ),
+        (
+            r#"fmt.Sprintf(`https://%s:seed74@unit.invalid`, value)"#,
+            true,
+        ),
+    ] {
+        let src = format!("package record\nimport \"fmt\"\nfunc f() {{ {stmt} }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/transport.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings.iter().any(|d| d.id == "go.secrets.hardcoded_key"),
+            expected,
+            "{stmt}"
         );
     }
 }

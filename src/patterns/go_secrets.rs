@@ -36,13 +36,16 @@ pub(super) const PATTERN: Pattern = Pattern {
 };
 
 /// Whether the string literal `lit` matched by [`PATTERN`] is a credential
-/// written into the source.  `root` is the file's root node.
-pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) -> bool {
+/// written into the source.
+pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8]) -> bool {
     let Some(value) = string_content(lit, code) else {
         return false;
     };
-    if super::secret_values::has_connection_password(value) {
-        return !imports_testing(root, code);
+    if connection_value(lit, value).is_some_and(|s| {
+        let formatted = s.contains('%') && is_printf_argument(lit, code);
+        super::secret_values::has_connection_password(&s, formatted)
+    }) {
+        return true;
     }
     let (expr, as_bytes) = match lit.parent() {
         Some(conv) if conv.kind() == "type_conversion_expression" => {
@@ -69,16 +72,89 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) ->
     let compared = expr
         .parent()
         .is_some_and(|p| p.kind() == "binary_expression");
-    if compared && is_plain_word_list(value) {
-        return false;
+    !(compared && is_plain_word_list(value))
+}
+
+/// Decode interpreted strings before reading the connection fields. The existing
+/// binding recognizer judges the source spelling independently.
+fn connection_value<'a>(lit: Node<'_>, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    if lit.kind() != "interpreted_string_literal" || !value.contains('\\') {
+        return Some(Cow::Borrowed(value));
     }
-    // Credentials in a test helper are fixtures, as in a `_test.go` file.
-    !imports_testing(root, code)
+    let mut out = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let escape = bytes.next()?;
+        match escape {
+            b'x' | b'u' | b'U' | b'0'..=b'7' => {
+                let (mut n, radix, remaining) = match escape {
+                    b'x' => (0, 16, 2),
+                    b'u' => (0, 16, 4),
+                    b'U' => (0, 16, 8),
+                    _ => (u32::from(escape - b'0'), 8, 2),
+                };
+                for _ in 0..remaining {
+                    n = n * radix + char::from(bytes.next()?).to_digit(radix)?;
+                }
+                if matches!(escape, b'u' | b'U') {
+                    out.extend_from_slice(char::from_u32(n)?.encode_utf8(&mut [0; 4]).as_bytes());
+                } else {
+                    out.push(u8::try_from(n).ok()?);
+                }
+            }
+            _ => out.push(match escape {
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 11,
+                b'\\' | b'"' => escape,
+                _ => return None,
+            }),
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// Identify the format slot of printf-style calls. A URI password can use
+/// `%20s` as either percent-encoded data or a padded substitution.
+fn is_printf_argument(lit: Node<'_>, code: &[u8]) -> bool {
+    let Some(args) = lit.parent().filter(|p| p.kind() == "argument_list") else {
+        return false;
+    };
+    let Some(callee) = args
+        .parent()
+        .and_then(|p| p.child_by_field_name("function"))
+    else {
+        return false;
+    };
+    let name = callee
+        .child_by_field_name("field")
+        .unwrap_or(callee)
+        .utf8_text(code)
+        .ok();
+    let index = match name {
+        Some("Sprintf" | "Printf" | "Errorf") => 0,
+        Some("Fprintf" | "Appendf") => 1,
+        _ => return false,
+    };
+    let mut cursor = args.walk();
+    let mut arguments = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    arguments.nth(index) == Some(lit) && arguments.next().is_some()
 }
 
 /// Whether the file imports `testing`.  Only test helpers do: the package
 /// registers test flags, so production code leaves it out.
-fn imports_testing(node: Node<'_>, code: &[u8]) -> bool {
+pub(crate) fn imports_testing(node: Node<'_>, code: &[u8]) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| match child.kind() {
