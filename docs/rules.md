@@ -114,12 +114,13 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 8 patterns
+### Go: 9 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
+| `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
