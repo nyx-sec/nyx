@@ -887,6 +887,19 @@ fn ssa_operand_constant(
         if !visited.insert((v, use_node)) {
             continue;
         }
+        // A name the node only passes to calls that return a literal on
+        // every path (`CallMeta::constant_call_uses`) does not reach the
+        // node's value, whatever it holds.
+        if let Some(n) = use_node
+            && let Some(name) = facts
+                .ssa
+                .value_defs
+                .get(v.0 as usize)
+                .and_then(|d| d.var_name.as_deref())
+            && cfg[n].call.constant_call_uses.iter().any(|u| u == name)
+        {
+            continue;
+        }
         match facts.const_values.get(&v) {
             Some(ConstLattice::Str(_))
             | Some(ConstLattice::Int(_))
