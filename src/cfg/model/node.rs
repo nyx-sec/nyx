@@ -60,6 +60,39 @@ pub enum RhsShape {
     CastView,
 }
 
+/// How a C / C++ node touches the memory its pointer names point to, for the
+/// use-after-free check.  Built from the node's own expression; operands of
+/// `sizeof`, `alignof`, `offsetof` and `decltype` and the bodies of lambdas
+/// are not part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PointerReads {
+    /// Names read or written through in an evaluated position: `*p`, `p[i]`,
+    /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
+    /// are not listed.
+    pub deref: Vec<String>,
+    /// Each call of the node that receives a pointer into a named block;
+    /// see [`PassedPointer`].
+    pub passed: Vec<PassedPointer>,
+    /// Names whose address is taken (`&p`): a write through that address is
+    /// a new value the node's own definitions do not show.
+    pub addressed: Vec<String>,
+    /// For a Return node: the name returned whole (`return p;`).
+    pub returned: Option<String>,
+}
+
+/// A call argument that points into the block `name` points to: `f(p)`
+/// (`whole`), or `f(p + i)`, `f(&p[i])`, `f(&p->m)`, through parentheses and
+/// pointer casts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PassedPointer {
+    /// Spelled like `CallMeta::callee`.
+    pub callee: String,
+    pub name: String,
+    pub whole: bool,
+    /// Zero-based argument position.
+    pub arg: usize,
+}
+
 /// Shape of the whole value assigned or returned by a Python expression.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonValue {
@@ -175,6 +208,10 @@ pub struct NodeInfo {
     /// Shape of this C / C++ assignment's value; see [`RhsShape`].
     #[serde(default)]
     pub rhs_shape: RhsShape,
+    /// C / C++ only: the pointers this node reads through, passes on or
+    /// returns; see [`PointerReads`].  `None` when it has none.
+    #[serde(default)]
+    pub pointer_reads: Option<Box<PointerReads>>,
     /// Go: the variable this node defines has its address taken (`&p`) or is
     /// assigned inside a nested function literal, so it can change without
     /// an assignment the SSA form sees.  Abstract string facts that rest on
@@ -182,8 +219,9 @@ pub struct NodeInfo {
     /// such a variable.
     #[serde(default)]
     pub aliased_def: bool,
-    /// Rust: this node is the tail expression of an `if` arm and defines the
-    /// name the `if` is bound to (`let x = if c { a } else { b };`).  It is
+    /// Rust: this node is the tail expression of an `if` or `match` arm and
+    /// defines the name the expression is bound to (`let x = if c { a } else
+    /// { b };`, `let x = match s { p => a, _ => b };`).  It is
     /// one of the values the arms join, so on its own it proves nothing
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

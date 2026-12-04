@@ -225,7 +225,7 @@ pub use model::file::{
 };
 pub use model::node::{
     AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo,
-    PythonLdapSearch, PythonValue, RhsShape, StmtKind,
+    PassedPointer, PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

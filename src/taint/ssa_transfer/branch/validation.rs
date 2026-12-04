@@ -305,6 +305,9 @@ pub(in crate::taint::ssa_transfer) fn apply_equality_literal_narrowing(
 ///    condition or sink references the other name.
 /// 3. Transitive copy-chain operands (`collect_copy_alias_operands`) for
 ///    Assign/Phi copies the optimizer did not propagate away.
+/// 4. Rust `if` and `match` arm copies of the values from 1 and 2
+///    (`p` in `let p = if c { s } else { return }`), which hold the same
+///    value as the guarded name but are kept apart by copy propagation.
 ///
 /// The two URL arms (`RelativeUrlValidated` / `HostAllowlistValidated`)
 /// previously matched only source 1 against `state.values`, missing the
@@ -327,12 +330,26 @@ pub(in crate::taint::ssa_transfer) fn clear_cap_alias_aware(
             }
         }
     }
+    let mut named: SmallVec<[SsaValue; 4]> = SmallVec::new();
     for &name_to_clear in names.iter() {
         for (idx, def) in ssa.value_defs.iter().enumerate() {
             if def.var_name.as_deref() == Some(name_to_clear) {
                 let val = SsaValue(idx as u32);
                 to_clear.push(val);
+                named.push(val);
                 collect_copy_alias_operands(val, ssa, &mut to_clear);
+            }
+        }
+    }
+    if let Some(aliases) = base_aliases {
+        let mut seen: SmallVec<[SsaValue; 4]> = named.clone();
+        while let Some(val) = named.pop() {
+            for copy in aliases.arm_copies_of(val) {
+                if !seen.contains(&copy) {
+                    seen.push(copy);
+                    to_clear.push(copy);
+                    named.push(copy);
+                }
             }
         }
     }

@@ -548,6 +548,13 @@ pub(super) fn push_condition_node<'a>(
         return node;
     }
 
+    // A C / C++ operand without a call still reads through the pointers
+    // it dereferences (`if (c && p->ok)`).
+    let pointer_reads = if matches!(lang, "c" | "cpp") {
+        super::literals::extract_c_pointer_reads(inner, false, lang, code)
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     {
         g.add_node(NodeInfo {
@@ -561,6 +568,7 @@ pub(super) fn push_condition_node<'a>(
             elem_reads,
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
+            pointer_reads,
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
                 ..Default::default()
@@ -583,6 +591,7 @@ pub(super) fn push_condition_node<'a>(
             elem_reads,
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
+            pointer_reads,
             ptr_equality: extract_ptr_equality(cond_ast, lang, code).map(Box::new),
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
