@@ -189,6 +189,17 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1b: Go `db.Query("... LIKE ?", "%"+term+"%")`.  The query
+        // matches a concatenation in any argument, but only one in the SQL
+        // text is spliced into the statement; later ones are bind values.
+        if meta.id == "go.sqli.query_concat"
+            && find_enclosing_call(layer_a_node).is_some_and(|c| {
+                crate::labels::go_sql_text_argument(c)
+                    .is_none_or(|text| text.kind() != "binary_expression")
+            })
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.

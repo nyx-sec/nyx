@@ -123,7 +123,11 @@ fn run_parsed_cfg_rules(
         // Layer B: suppress AST findings where taint confirmed safety.
         let suppression = TaintSuppressionCtx::build(parsed, &out);
         let ast_findings = parsed.source.run_ast_queries(cfg);
-        out.extend(ast_findings.into_iter().filter(|d| suppression.keeps(d)));
+        out.extend(
+            ast_findings
+                .into_iter()
+                .filter(|d| suppression.keeps(parsed, d)),
+        );
         out.extend(parsed.run_auth_analyses(cfg, global_summaries, scan_root));
     }
     parsed.source.finalize_diags(&mut out, cfg);
@@ -470,7 +474,11 @@ fn analyse_file_fused_impl(
             // Layer B only applies when taint had the opportunity to evaluate
             if needs_cfg && cfg.scanner.mode == AnalysisMode::Full {
                 let suppression = TaintSuppressionCtx::build(&parsed, &out);
-                out.extend(ast_findings.into_iter().filter(|d| suppression.keeps(d)));
+                out.extend(
+                    ast_findings
+                        .into_iter()
+                        .filter(|d| suppression.keeps(&parsed, d)),
+                );
             } else {
                 out.extend(ast_findings);
             }

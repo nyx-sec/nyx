@@ -2119,6 +2119,93 @@ pub fn expr_is_own_executable(
     }
 }
 
+/// What a Go statement assigns to one of the variables it binds.
+enum Bound<'t> {
+    /// `name := e`, `name = e` or `var name = e`: the expression paired with
+    /// the name.
+    Value(tree_sitter::Node<'t>),
+    /// `var name T` without a value: the zero value of the type, if written.
+    Zero(Option<tree_sitter::Node<'t>>),
+    /// `a, b := f()`: result `index` of the one expression on the right.
+    Result(tree_sitter::Node<'t>, usize),
+    /// `name += e`: the target identifier and `e`.
+    Append(tree_sitter::Node<'t>, tree_sitter::Node<'t>),
+}
+
+/// What the Go statement `stmt` (`:=`, a plain `=` or `+=`, or a `var`
+/// declaration) assigns to `name`, `None` when it binds no such name or
+/// assigns it another way.
+fn bound_value<'t>(stmt: tree_sitter::Node<'t>, name: &str, code: &[u8]) -> Option<Bound<'t>> {
+    fn list(n: Option<tree_sitter::Node<'_>>) -> Vec<tree_sitter::Node<'_>> {
+        let Some(n) = n else {
+            return Vec::new();
+        };
+        if n.kind() != "expression_list" {
+            return vec![n];
+        }
+        let mut cursor = n.walk();
+        n.named_children(&mut cursor).collect()
+    }
+    let operator = || {
+        stmt.child_by_field_name("operator")
+            .map(|o| o.kind())
+            .unwrap_or_default()
+    };
+    let (targets, values) = match stmt.kind() {
+        "short_var_declaration" => (
+            list(stmt.child_by_field_name("left")),
+            list(stmt.child_by_field_name("right")),
+        ),
+        "assignment_statement" if operator() == "=" => (
+            list(stmt.child_by_field_name("left")),
+            list(stmt.child_by_field_name("right")),
+        ),
+        "assignment_statement" if operator() == "+=" => {
+            let (targets, values) = (
+                list(stmt.child_by_field_name("left")),
+                list(stmt.child_by_field_name("right")),
+            );
+            return match (targets.as_slice(), values.as_slice()) {
+                ([target], [value])
+                    if target.kind() == "identifier"
+                        && target.utf8_text(code).ok() == Some(name) =>
+                {
+                    Some(Bound::Append(*target, *value))
+                }
+                _ => None,
+            };
+        }
+        "var_declaration" | "var_spec_list" => {
+            let mut cursor = stmt.walk();
+            let specs: Vec<_> = stmt.named_children(&mut cursor).collect();
+            return specs
+                .into_iter()
+                .filter(|s| declaration_binds(*s, name, code))
+                .find_map(|s| bound_value(s, name, code));
+        }
+        "var_spec" => {
+            let mut cursor = stmt.walk();
+            let names: Vec<_> = stmt.children_by_field_name("name", &mut cursor).collect();
+            let values = list(stmt.child_by_field_name("value"));
+            if values.is_empty() && names.iter().any(|n| n.utf8_text(code).ok() == Some(name)) {
+                return Some(Bound::Zero(stmt.child_by_field_name("type")));
+            }
+            (names, values)
+        }
+        _ => return None,
+    };
+    let i = targets
+        .iter()
+        .position(|t| t.kind() == "identifier" && t.utf8_text(code).ok() == Some(name))?;
+    if values.len() == targets.len() {
+        return Some(Bound::Value(values[i]));
+    }
+    match values.as_slice() {
+        [value] => Some(Bound::Result(*value, i)),
+        _ => None,
+    }
+}
+
 /// True when the Go statement `stmt` (`:=`, a plain `=` or a `var`
 /// declaration) binds `name` to the running program's own executable: an
 /// expression [`expr_is_own_executable`] accepts, the path result of
@@ -2130,69 +2217,84 @@ pub fn binding_is_own_executable(
     code: &[u8],
     resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
-    fn list(n: Option<tree_sitter::Node<'_>>) -> Vec<tree_sitter::Node<'_>> {
-        let Some(n) = n else {
-            return Vec::new();
-        };
-        if n.kind() != "expression_list" {
-            return vec![n];
-        }
-        let mut cursor = n.walk();
-        n.named_children(&mut cursor).collect()
-    }
-    let (targets, values) = match stmt.kind() {
-        "short_var_declaration" => (
-            list(stmt.child_by_field_name("left")),
-            list(stmt.child_by_field_name("right")),
-        ),
-        "assignment_statement"
-            if stmt
-                .child_by_field_name("operator")
-                .is_some_and(|o| o.kind() == "=") =>
-        {
-            (
-                list(stmt.child_by_field_name("left")),
-                list(stmt.child_by_field_name("right")),
-            )
-        }
-        "var_declaration" | "var_spec_list" => {
-            let mut cursor = stmt.walk();
-            let specs: Vec<_> = stmt.named_children(&mut cursor).collect();
-            return specs.into_iter().any(|s| {
-                declaration_binds(s, name, code)
-                    && binding_is_own_executable(s, name, code, resolve)
-            });
-        }
-        "var_spec" => {
-            let mut cursor = stmt.walk();
-            let names: Vec<_> = stmt.children_by_field_name("name", &mut cursor).collect();
-            (names, list(stmt.child_by_field_name("value")))
-        }
+    let call = match bound_value(stmt, name, code) {
+        Some(Bound::Value(value)) => return expr_is_own_executable(value, code, resolve),
+        Some(Bound::Result(call, 0)) if call.kind() == "call_expression" => call,
         _ => return false,
     };
-    let Some(i) = targets
-        .iter()
-        .position(|t| t.kind() == "identifier" && t.utf8_text(code).ok() == Some(name))
-    else {
-        return false;
-    };
-    if values.len() == targets.len() {
-        return expr_is_own_executable(values[i], code, resolve);
-    }
-    let [call] = values.as_slice() else {
-        return false;
-    };
-    if i != 0 || call.kind() != "call_expression" {
-        return false;
-    }
-    let args = call_arguments(*call);
-    match package_call(*call, code) {
+    let args = call_arguments(call);
+    match package_call(call, code) {
         Some(("os", "Executable")) => args.is_empty(),
         Some(("exec" | "execabs", "LookPath") | ("filepath", "Abs" | "EvalSymlinks")) => {
             args.len() == 1 && expr_is_own_executable(args[0], code, resolve)
         }
         _ => false,
     }
+}
+
+/// True when the Go expression `expr` can only be a string spelled by
+/// literals in the code: a string literal, a parenthesised expression or a
+/// `+` of such expressions, or an identifier `resolve` proves holds one.
+/// Calls, conversions, index and field reads and channel receives are not.
+pub fn expr_is_literal_string(
+    expr: tree_sitter::Node,
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    match expr.kind() {
+        kind if is_string_literal(kind) => true,
+        "parenthesized_expression" => expr
+            .named_child(0)
+            .is_some_and(|e| expr_is_literal_string(e, resolve)),
+        "binary_expression" => {
+            expr.child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "+")
+                && [
+                    expr.child_by_field_name("left"),
+                    expr.child_by_field_name("right"),
+                ]
+                .into_iter()
+                .all(|side| side.is_some_and(|e| expr_is_literal_string(e, resolve)))
+        }
+        "identifier" => resolve(expr),
+        _ => false,
+    }
+}
+
+/// True when the Go statement `stmt` binds `name` to a string
+/// [`expr_is_literal_string`] accepts, declares it `var name string` without
+/// a value (the empty string), or appends such a string to a value of `name`
+/// `resolve` accepts (`name += " -l"`).
+pub fn binding_is_literal_string(
+    stmt: tree_sitter::Node,
+    name: &str,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    match bound_value(stmt, name, code) {
+        Some(Bound::Value(value)) => expr_is_literal_string(value, resolve),
+        Some(Bound::Zero(ty)) => ty.is_some_and(|t| {
+            t.kind() == "type_identifier" && t.utf8_text(code).ok() == Some("string")
+        }),
+        Some(Bound::Append(target, value)) => {
+            resolve(target) && expr_is_literal_string(value, resolve)
+        }
+        _ => false,
+    }
+}
+
+/// The argument of a Go SQL call (`db.Query`, `tx.Exec`, `conn.QueryRow`)
+/// that holds the SQL text, parentheses removed: the first one written as a
+/// string literal or a binary expression.  Go SQL APIs take the text before
+/// the bind values, and what may precede it (a context, a destination
+/// pointer) is neither, so a concatenation after a literal is a bind value
+/// (`db.Query("... LIKE ?", "%"+term+"%")`).
+pub fn sql_text_argument(call: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    call_arguments(call).into_iter().find_map(|mut e| {
+        while e.kind() == "parenthesized_expression" {
+            e = e.named_child(0)?;
+        }
+        (is_string_literal(e.kind()) || e.kind() == "binary_expression").then_some(e)
+    })
 }
 
 /// `os.Args` read through the `os` package.
@@ -2845,6 +2947,81 @@ mod tests {
         assert!(!binds("var x = os.Args[0]", "x", false));
         assert!(!binds("x += self", "x", true));
         assert!(!binds("x := self + \"-old\"", "x", true));
+    }
+
+    #[test]
+    fn binding_of_literal_string_reads_only_literals() {
+        // `resolve` stands for the SSA walk: it accepts the name `lit`.
+        let binds = |stmt_src: &str, name: &str| {
+            let src = format!("package p\nfunc f(q, lit string) {{ {stmt_src} }}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+                .unwrap();
+            let tree = parser.parse(&src, None).unwrap();
+            let func = tree.root_node().named_child(1).unwrap();
+            let mut stmt = func.child_by_field_name("body").unwrap();
+            while matches!(stmt.kind(), "block" | "statement_list") {
+                stmt = stmt.named_child(0).unwrap();
+            }
+            let code = src.as_bytes();
+            super::binding_is_literal_string(stmt, name, code, &mut |i| {
+                i.utf8_text(code).ok() == Some("lit")
+            })
+        };
+        for (stmt, name) in [
+            ("x := \"date\"", "x"),
+            ("x = `uptime`", "x"),
+            ("x := \"SELECT \" + (lit + \"'\")", "x"),
+            ("var x string", "x"),
+            ("var x = \"a\"", "x"),
+            ("var (y = q; x = lit)", "x"),
+            ("lit += \" -l\"", "lit"),
+            ("a, x := q, \"b\"", "x"),
+        ] {
+            assert!(binds(stmt, name), "{stmt}");
+        }
+        for (stmt, name) in [
+            ("x := q", "x"),
+            ("x := \"a\" + q", "x"),
+            ("x := fmt.Sprintf(\"%s\", lit)", "x"),
+            ("x := strings.Join([]string{lit}, \" \")", "x"),
+            ("x := <-ch", "x"),
+            ("x := items[0]", "x"),
+            ("x := req.ID", "x"),
+            ("x := string(lit)", "x"),
+            ("var x Cmd", "x"),
+            ("x, err := run()", "x"),
+            ("lit += q", "lit"),
+            ("x -= \"a\"", "x"),
+            ("x := \"a\" - \"b\"", "x"),
+        ] {
+            assert!(!binds(stmt, name), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn sql_text_argument_is_first_literal_or_concatenation() {
+        let text = |call: &str| {
+            let src = format!("package p\nfunc f() {{ {call} }}\n");
+            let callee = call.split('(').next().unwrap();
+            with_call(&src, callee, |c, code| {
+                super::sql_text_argument(c).map(|a| a.utf8_text(code).unwrap().to_string())
+            })
+        };
+        assert_eq!(
+            text("db.Query(\"SELECT 1 WHERE n LIKE ?\", \"%\"+q+\"%\")").as_deref(),
+            Some("\"SELECT 1 WHERE n LIKE ?\"")
+        );
+        assert_eq!(
+            text("conn.Query(ctx, \"SELECT \"+q)").as_deref(),
+            Some("\"SELECT \"+q")
+        );
+        assert_eq!(
+            text("db.Exec((\"DELETE \" + q), x)").as_deref(),
+            Some("\"DELETE \" + q")
+        );
+        assert_eq!(text("db.Query(query, args...)"), None);
     }
 
     #[test]
