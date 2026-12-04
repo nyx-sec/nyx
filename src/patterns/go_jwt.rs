@@ -34,6 +34,9 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 use smallvec::SmallVec;
 use tree_sitter::Node;
 
+mod session;
+pub(crate) use session::checked_session_token;
+
 pub(crate) const UNVERIFIED_PARSE: &str = "go.auth.jwt_unverified_parse";
 pub(crate) const NONE_ALGORITHM: &str = "go.auth.jwt_none_algorithm";
 pub(crate) const PARSE_ERROR_IGNORED: &str = "go.auth.jwt_parse_error_ignored";

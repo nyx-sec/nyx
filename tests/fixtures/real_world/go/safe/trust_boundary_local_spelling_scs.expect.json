@@ -1,0 +1,22 @@
+{
+  "description": "A method or local data type that resembles a session API must keep its actual identity.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        10,
+        10
+      ],
+      "must_not_match": true
+    }
+  ]
+}

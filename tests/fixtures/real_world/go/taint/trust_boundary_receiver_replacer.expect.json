@@ -1,0 +1,22 @@
+{
+  "description": "A formal string replacer can forward its request argument.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "must_match": true
+    }
+  ]
+}

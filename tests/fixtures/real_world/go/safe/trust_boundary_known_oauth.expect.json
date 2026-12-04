@@ -1,0 +1,22 @@
+{
+  "description": "The value is the OAuth provider access token returned by the checked SDK exchange.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        20,
+        20
+      ],
+      "must_not_match": true
+    }
+  ]
+}

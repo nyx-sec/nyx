@@ -1,0 +1,22 @@
+{
+  "description": "A key derived from the request cannot establish trust in that request.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "must_match": true
+    }
+  ]
+}

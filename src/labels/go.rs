@@ -380,6 +380,41 @@ pub static RULES: &[LabelRule] = &[
             "os.RemoveAll",
             "os.WriteFile",
             "ioutil.WriteFile",
+            // The rest of the `os`, `io/ioutil` and `path/filepath` calls
+            // that open, list, create, move, link or change the file at a
+            // path.  Gates below keep mode, owner, size, flag, pattern and
+            // callback arguments out of the payload.  `os.Stat` / `Lstat`
+            // only report metadata and `filepath.EvalSymlinks` is the step a
+            // confinement check resolves with, so they are not sinks.  The
+            // `io/fs` helpers and `http.ServeFileFS` are left out because a
+            // conforming `fs.FS` rejects names that fail `fs.ValidPath`.
+            "os.ReadDir",
+            "os.Readlink",
+            "os.Mkdir",
+            "os.MkdirAll",
+            "os.MkdirTemp",
+            "os.CreateTemp",
+            "os.Rename",
+            "os.Link",
+            "os.Symlink",
+            "os.Chmod",
+            "os.Chown",
+            "os.Lchown",
+            "os.Chtimes",
+            "os.Truncate",
+            "os.Chdir",
+            "os.DirFS",
+            "os.CopyFS",
+            "os.OpenRoot",
+            "os.OpenInRoot",
+            "ioutil.ReadDir",
+            "ioutil.TempDir",
+            "ioutil.TempFile",
+            "filepath.Walk",
+            "filepath.WalkDir",
+            "filepath.Glob",
+            // `http.Dir(root)` names the directory a `FileServer` serves.
+            "http.Dir",
         ],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
@@ -429,21 +464,40 @@ pub static RULES: &[LabelRule] = &[
     // `ldap.NewSearchRequest` directly so taint reaching the filter argument
     // surfaces at the construction call (matches the typical FP-free shape
     // where the request is built once and passed straight to `Search`).
+    //
+    // A distinguished name is injectable too: `uid=x,ou=admins` in a DN built
+    // from input names another entry.  The write and bind requests take the
+    // DN at the construction call (`ldap.NewModifyRequest(dn, ctrls)`, then
+    // `conn.Modify(req)`), so the constructors are the sinks.  Gates below
+    // keep passwords, flags and controls out of the payload.
     LabelRule {
         matchers: &[
             "LdapClient.Search",
             "LdapClient.SearchWithPaging",
             "ldap.NewSearchRequest",
+            "ldap.NewModifyRequest",
+            "ldap.NewAddRequest",
+            "ldap.NewDelRequest",
+            "ldap.NewModifyDNRequest",
+            "ldap.NewModifyDNWithControlsRequest",
+            "ldap.NewPasswordModifyRequest",
+            "ldap.NewSimpleBindRequest",
+            "LdapClient.Bind",
+            "LdapClient.UnauthenticatedBind",
+            "LdapClient.Compare",
         ],
         label: DataLabel::Sink(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── LDAP-filter sanitizer ───
+    // ─── LDAP sanitizers ───
     //
     // go-ldap exposes `ldap.EscapeFilter(s string) string` (RFC 4515 metachar
-    // escaping).  Treat any call as clearing the LDAP_INJECTION cap.
+    // escaping) and `ldap.EscapeDN(s string) string` (RFC 4514).  Each covers
+    // one context only: the one LDAP cap is cleared by either, and the sink
+    // check restores the taint of a DN escaped with `EscapeFilter` or a
+    // filter escaped with `EscapeDN` (`taint::ssa_transfer::sinks::go_ldap`).
     LabelRule {
-        matchers: &["ldap.EscapeFilter"],
+        matchers: &["ldap.EscapeFilter", "ldap.EscapeDN"],
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
@@ -496,26 +550,6 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["template.New.Parse"],
         label: DataLabel::Sink(Cap::SSTI),
         case_sensitive: false,
-    },
-    // ─── Trust boundary sanitizer ───
-    //
-    // A jwt-go token parsed with a key function has had its signature
-    // checked, so its claims are what the issuer signed, not what the client
-    // chose, and storing them in a session is not a trust boundary
-    // violation.  Only that bit is cleared: a claim can still carry SQL or
-    // HTML.  `ParseUnverified` is not listed; a parse whose error is ignored
-    // is reported by `go.auth.jwt_parse_error_ignored`.  The session sinks
-    // are the gates at the end of `GATED_SINKS` and the `Values` map store
-    // lowered in `cfg::language::go`.
-    LabelRule {
-        matchers: &[
-            "jwt.Parse",
-            "jwt.ParseWithClaims",
-            "jwt.NewParser.Parse",
-            "jwt.NewParser.ParseWithClaims",
-        ],
-        label: DataLabel::Sanitizer(Cap::TRUST_BOUNDARY),
-        case_sensitive: true,
     },
 ];
 
@@ -1082,6 +1116,104 @@ pub static GATED_SINKS: &[SinkGate] = &[
         "=ioutil.WriteFile",
         DataLabel::Sink(Cap::FILE_IO),
         false,
+        &[0],
+    ),
+    // Path at arg 0, then a flag, mode, owner, time, size, name pattern,
+    // source `fs.FS` or walk callback.  A `*Temp` pattern may not hold a
+    // path separator, and `os.OpenInRoot` keeps its name inside the root.
+    SinkGate::payload_positions("=os.OpenFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Mkdir", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.MkdirAll", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.MkdirTemp", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.CreateTemp", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chmod", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chown", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Lchown", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chtimes", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Truncate", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.CopyFS", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.OpenInRoot", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "=ioutil.TempDir",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ioutil.TempFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions("=filepath.Walk", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "=filepath.WalkDir",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    // go-ldap: the base DN (0) and filter (6) of a search, the DN of a write
+    // or bind, and the entry, new RDN and new superior (0, 1, 3) of a
+    // ModifyDN.  Passwords, attribute values, limits and controls are sent
+    // as BER values and cannot change which entry the operation names.
+    SinkGate::payload_positions(
+        "=ldap.NewSearchRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 6],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyDNRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 1, 3],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyDNWithControlsRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 1, 3],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewAddRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewDelRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewPasswordModifyRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewSimpleBindRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "LdapClient.Bind",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "LdapClient.Compare",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
         &[0],
     ),
     // ── Response header writes (HEADER_INJECTION) ────────────────────────
@@ -1694,13 +1826,13 @@ pub static GATED_SINKS: &[SinkGate] = &[
     // type) and an alexedwards/scs `*scs.SessionManager`.  The key and the
     // value are the payload; the context argument of `Put` is not.
     SinkGate::payload_positions(
-        "=GinSession.Set",
+        "=@go/GinSession.Set",
         DataLabel::Sink(Cap::TRUST_BOUNDARY),
         true,
         &[0, 1],
     ),
     SinkGate::payload_positions(
-        "=ScsSessionManager.Put",
+        "=@go/ScsSessionManager.Put",
         DataLabel::Sink(Cap::TRUST_BOUNDARY),
         true,
         &[1, 2],
@@ -1925,6 +2057,17 @@ fn package_call_resolved<'c>(
 /// Go reads `name.F` as a package member only when none of these bind
 /// `name`.
 pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    local_binding(at, name, code).is_some()
+}
+
+/// The declared identifier of the innermost local binding of `name` in scope
+/// at `at` (see [`name_bound_locally`]), or `None` when only a package-level
+/// declaration or an import can bind it.
+pub fn local_binding<'t>(
+    at: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {
         let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
@@ -1932,10 +2075,10 @@ pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> boo
             "function_declaration" | "method_declaration" | "func_literal" => {
                 ["receiver", "type_parameters", "parameters", "result"]
                     .iter()
-                    .any(|f| {
+                    .find_map(|f| {
                         parent
                             .child_by_field_name(f)
-                            .is_some_and(|list| parameters_bind(list, name, code))
+                            .and_then(|list| parameters_binding(list, name, code))
                     })
             }
             "statement_list" => {
@@ -1943,54 +2086,71 @@ pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> boo
                 parent
                     .named_children(&mut cursor)
                     .take_while(|s| before(*s))
-                    .any(|s| declaration_binds(s, name, code))
+                    .find_map(|s| declaration_binding(s, name, code))
             }
             "if_statement"
             | "expression_switch_statement"
             | "type_switch_statement"
-            | "for_clause" => {
-                parent
-                    .child_by_field_name("initializer")
-                    .is_some_and(|i| before(i) && declaration_binds(i, name, code))
-                    || (parent.kind() == "type_switch_statement"
+            | "for_clause" => parent
+                .child_by_field_name("initializer")
+                .filter(|i| before(*i))
+                .and_then(|i| declaration_binding(i, name, code))
+                .or_else(|| {
+                    if parent.kind() == "type_switch_statement"
                         && matches!(child.kind(), "type_case" | "default_case")
-                        && parent
+                    {
+                        parent
                             .child_by_field_name("alias")
-                            .is_some_and(|a| identifiers_bind(a, name, code)))
-            }
-            "for_statement" => {
-                parent
-                    .child_by_field_name("body")
-                    .is_some_and(|b| b.id() == child.id())
-                    && {
-                        let mut cursor = parent.walk();
-                        parent.named_children(&mut cursor).any(|c| match c.kind() {
-                            "for_clause" => c
-                                .child_by_field_name("initializer")
-                                .is_some_and(|i| declaration_binds(i, name, code)),
-                            "range_clause" => declaration_binds(c, name, code),
-                            _ => false,
-                        })
+                            .and_then(|a| identifiers_binding(a, name, code))
+                    } else {
+                        None
                     }
+                }),
+            "for_statement"
+                if parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == child.id()) =>
+            {
+                let mut cursor = parent.walk();
+                parent
+                    .named_children(&mut cursor)
+                    .find_map(|c| match c.kind() {
+                        "for_clause" => c
+                            .child_by_field_name("initializer")
+                            .and_then(|i| declaration_binding(i, name, code)),
+                        "range_clause" => declaration_binding(c, name, code),
+                        _ => None,
+                    })
             }
             "communication_case" => parent
                 .child_by_field_name("communication")
-                .is_some_and(|c| c.id() != child.id() && declaration_binds(c, name, code)),
-            _ => false,
+                .filter(|c| c.id() != child.id())
+                .and_then(|c| declaration_binding(c, name, code)),
+            _ => None,
         };
-        if bound {
-            return true;
+        if bound.is_some() {
+            return bound;
         }
         if matches!(parent.kind(), "function_declaration" | "method_declaration") {
-            return false;
+            return None;
         }
         child = parent;
     }
-    false
+    None
 }
 
 /// Whether the declaration or simple statement `stmt` binds `name`.
 fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    declaration_binding(stmt, name, code).is_some()
+}
+
+/// The identifier with which the declaration or simple statement `stmt`
+/// binds `name`.
+fn declaration_binding<'t>(
+    stmt: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let defines = || {
         let mut cursor = stmt.walk();
         stmt.children(&mut cursor).any(|c| c.kind() == ":=")
@@ -1998,52 +2158,63 @@ fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
     match stmt.kind() {
         "short_var_declaration" => stmt
             .child_by_field_name("left")
-            .is_some_and(|l| identifiers_bind(l, name, code)),
-        "range_clause" | "receive_statement" => {
-            defines()
-                && stmt
-                    .child_by_field_name("left")
-                    .is_some_and(|l| identifiers_bind(l, name, code))
-        }
+            .and_then(|l| identifiers_binding(l, name, code)),
+        "range_clause" | "receive_statement" if defines() => stmt
+            .child_by_field_name("left")
+            .and_then(|l| identifiers_binding(l, name, code)),
         "var_declaration" | "var_spec_list" | "const_declaration" | "type_declaration" => {
             let mut cursor = stmt.walk();
             stmt.named_children(&mut cursor)
-                .any(|c| declaration_binds(c, name, code))
+                .find_map(|c| declaration_binding(c, name, code))
         }
         "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
             let mut cursor = stmt.walk();
             stmt.children_by_field_name("name", &mut cursor)
-                .any(|n| n.utf8_text(code).ok() == Some(name))
+                .find(|n| n.utf8_text(code).ok() == Some(name))
         }
-        _ => false,
+        _ => None,
     }
 }
 
 /// Whether the identifier or expression list `list` names `name`.
 fn identifiers_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    identifiers_binding(list, name, code).is_some()
+}
+
+/// The identifier `name` in the identifier or expression list `list`.
+fn identifiers_binding<'t>(
+    list: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     if list.kind() == "identifier" {
-        return list.utf8_text(code).ok() == Some(name);
+        return (list.utf8_text(code).ok() == Some(name)).then_some(list);
     }
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
-        .any(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
+        .find(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
 }
 
-/// Whether a parameter, receiver, result or type parameter list declares
-/// `name`.
-fn parameters_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+/// The identifier with which a parameter, receiver, result or type
+/// parameter list declares `name`.
+fn parameters_binding<'t>(
+    list: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let mut cursor = list.walk();
-    list.named_children(&mut cursor).any(|p| {
-        matches!(
+    list.named_children(&mut cursor).find_map(|p| {
+        if !matches!(
             p.kind(),
             "parameter_declaration"
                 | "variadic_parameter_declaration"
                 | "type_parameter_declaration"
-        ) && {
-            let mut names = p.walk();
-            p.children_by_field_name("name", &mut names)
-                .any(|n| n.utf8_text(code).ok() == Some(name))
+        ) {
+            return None;
         }
+        let mut names = p.walk();
+        p.children_by_field_name("name", &mut names)
+            .find(|n| n.utf8_text(code).ok() == Some(name))
     })
 }
 

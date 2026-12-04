@@ -1612,6 +1612,22 @@ pub(in crate::cfg) fn build_sub<'a>(
                 return vec![n];
             }
 
+            // Rust `let x = &v[0];` reads one element (see
+            // `try_lower_rust_index_read`).
+            if lang == "rust"
+                && crate::pointer::is_enabled()
+                && let Some(n) = crate::cfg::rust_collections::try_lower_rust_index_read(
+                    ast,
+                    preds,
+                    g,
+                    code,
+                    enclosing_func,
+                    call_ordinal,
+                )
+            {
+                return vec![n];
+            }
+
             let has_call = has_call_descendant(ast, lang);
 
             let kind = if has_call {

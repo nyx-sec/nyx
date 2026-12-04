@@ -59,8 +59,8 @@ impl PeerType {
             PeerType::TarHeader => Some("TarHeader"),
             PeerType::SshRequest => Some("SshRequest"),
             PeerType::GorillaSession => Some("GorillaSession"),
-            PeerType::GinSession => Some("GinSession"),
-            PeerType::ScsManager => Some("ScsSessionManager"),
+            PeerType::GinSession => Some("@go/GinSession"),
+            PeerType::ScsManager => Some("@go/ScsSessionManager"),
             _ => None,
         }
     }
@@ -616,7 +616,86 @@ fn session_result(
     {
         return Some(PeerType::GorillaSession);
     }
-    (store_method && has_store_signature(call, bindings, code)).then_some(PeerType::GorillaSession)
+    (store_method
+        && has_store_signature(call, bindings, code)
+        && !local_values_result(operand, method, bindings, code))
+    .then_some(PeerType::GorillaSession)
+}
+
+/// A same-file method signature can refute the fallback store shape. A local
+/// struct's own Values map cannot be the embedded gorilla Session.Values.
+fn local_values_result(
+    operand: Node,
+    method: &str,
+    bindings: &HashMap<String, Vec<Binding<'_>>>,
+    code: &[u8],
+) -> bool {
+    let Some(name) = text_of(operand, code) else {
+        return false;
+    };
+    let Some([Binding::Declared(receiver)]) = bindings.get(&name).map(Vec::as_slice) else {
+        return false;
+    };
+    let receiver = receiver.trim_start_matches('*');
+    if receiver.contains('.') {
+        return false;
+    }
+    let Some(root) = std::iter::successors(Some(operand), |n| n.parent()).last() else {
+        return false;
+    };
+    if root.named_child_count() > 256 || root.end_byte() - root.start_byte() > 64 * 1024 {
+        return false;
+    }
+    let base = |t: Node| t.utf8_text(code).ok().map(|s| s.trim_start_matches('*'));
+    let mut cursor = root.walk();
+    let Some(result) = root
+        .named_children(&mut cursor)
+        .filter(|d| {
+            d.fkind() == "method_declaration"
+                && d.child_by_field_name("name")
+                    .is_some_and(|n| n.utf8_text(code) == Ok(method))
+        })
+        .find_map(|d| {
+            let rec = d
+                .child_by_field_name("receiver")?
+                .named_child(0)?
+                .child_by_field_name("type")?;
+            if base(rec) != Some(receiver) {
+                return None;
+            }
+            let results = d.child_by_field_name("result")?;
+            if results.fkind() != "parameter_list" || results.named_child_count() != 2 {
+                return None;
+            }
+            base(results.named_child(0)?.child_by_field_name("type")?)
+        })
+    else {
+        return false;
+    };
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|d| d.fkind() == "type_declaration")
+        .any(|decl| {
+            decl.named_children(&mut decl.walk()).any(|spec| {
+                let Some(fields) = spec
+                    .child_by_field_name("type")
+                    .filter(|t| t.fkind() == "struct_type")
+                    .and_then(|t| t.named_child(0))
+                else {
+                    return false;
+                };
+                spec.child_by_field_name("name")
+                    .is_some_and(|n| n.utf8_text(code) == Ok(result))
+                    && fields.named_children(&mut fields.walk()).any(|field| {
+                        field
+                            .child_by_field_name("type")
+                            .is_some_and(|t| t.fkind() == "map_type")
+                            && field
+                                .children_by_field_name("name", &mut field.walk())
+                                .any(|n| n.utf8_text(code) == Ok("Values"))
+                    })
+            })
+        })
 }
 
 /// True for a call shaped like gorilla's `sessions.Store` methods,
@@ -924,10 +1003,16 @@ func b(c echo.Context) error {
 func d(sm *scs.SessionManager, r *http.Request) { sm.Put(r.Context(), "u", r.FormValue("u")) }
 func e() { m := scs.New(); _ = m }
 "#;
-        assert_eq!(prefixes(src, "a"), vec![("s".into(), "GinSession")]);
+        assert_eq!(prefixes(src, "a"), vec![("s".into(), "@go/GinSession")]);
         assert_eq!(prefixes(src, "b"), vec![("sess".into(), "GorillaSession")]);
-        assert_eq!(prefixes(src, "d"), vec![("sm".into(), "ScsSessionManager")]);
-        assert_eq!(prefixes(src, "e"), vec![("m".into(), "ScsSessionManager")]);
+        assert_eq!(
+            prefixes(src, "d"),
+            vec![("sm".into(), "@go/ScsSessionManager")]
+        );
+        assert_eq!(
+            prefixes(src, "e"),
+            vec![("m".into(), "@go/ScsSessionManager")]
+        );
     }
 
     #[test]

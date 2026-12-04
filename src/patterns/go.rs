@@ -11,6 +11,8 @@ pub const PATTERNS: &[Pattern] = &[
     super::go_jwt::NONE_ALGORITHM_PATTERN,
     super::go_jwt::PARSE_ERROR_IGNORED_PATTERN,
     super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
+    super::go_cookie::SECURE_PATTERN,
+    super::go_cookie::HTTP_ONLY_PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",
