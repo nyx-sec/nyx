@@ -223,8 +223,8 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PassedPointer, PointerReads,
+    PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
