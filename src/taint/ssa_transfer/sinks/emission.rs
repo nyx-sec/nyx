@@ -1234,6 +1234,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                     .is_none()
                 {
                     let lang = transfer.lang;
+                    // A nested source reports its slot in the sink call.  For
+                    // a Go sink nested in an argument that is the inner call,
+                    // whose payload positions `hoisted_sink` keeps; the
+                    // node's own positions index the outer call.
+                    let source_positions = match &info.call.hoisted_sink {
+                        Some(h) if lang == Lang::Go => h.payload_args.as_deref(),
+                        _ => positions_override.or(info.call.sink_payload_args.as_deref()),
+                    };
                     let mut inline_tainted = Vec::new();
                     let via_summary = operands::add_nested_source_values(
                         ops,
@@ -1243,7 +1251,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         ssa,
                         &state,
                         filter_caps,
-                        positions_override.or(info.call.sink_payload_args.as_deref()),
+                        source_positions,
                         &sink_info.param_to_sink,
                         sink_fully_type_suppressible(filter_caps),
                         |c: &str| {
@@ -1267,6 +1275,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         );
                     }
                 }
+            }
+            // A go-ldap DN escaped for a filter, or a filter escaped for a
+            // DN, is still injectable.
+            if transfer.lang == Lang::Go && filter_caps.contains(Cap::LDAP_INJECTION) {
+                let wrong = super::go_ldap::wrong_escaper_values(
+                    inst, info, &state, ssa, cfg, transfer, &tainted,
+                );
+                tainted.extend(wrong);
             }
             if tainted.is_empty() {
                 #[cfg(not(feature = "dynamic"))]
@@ -1353,6 +1369,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                             return true;
                         }
                     }
+                    if value_arm_copy_validated(*val, cfg, ssa, transfer, &state) {
+                        return true;
+                    }
                 }
                 false
             });
@@ -1390,6 +1409,55 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             );
         }
     }
+}
+
+/// Longest chain of Rust `if` or `match` arm copies followed when checking
+/// whether the copied value was validated.
+const MAX_VALUE_ARM_COPY_HOPS: usize = 4;
+
+/// Whether `value` is a Rust `if` or `match` arm copy (`p` in
+/// `let p = if c { s } else { return }`) of a value validated on every path.
+/// Copy propagation keeps these copies, so the alias groups never join the
+/// two names, and a guard on `s` records its bit under `s` while the sink
+/// reads `p`.  The copy holds exactly the copied value, so the bit speaks for
+/// it when the copied name has a single definition.
+fn value_arm_copy_validated(
+    value: SsaValue,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &SsaTaintState,
+) -> bool {
+    let mut current = value;
+    for _ in 0..MAX_VALUE_ARM_COPY_HOPS {
+        let Some(inst) = defining_inst(ssa, current) else {
+            return false;
+        };
+        let SsaOp::Assign(uses) = &inst.op else {
+            return false;
+        };
+        if uses.len() != 1 || !cfg[inst.cfg_node].value_arm {
+            return false;
+        }
+        let source = uses[0];
+        let Some(source_name) = ssa
+            .value_defs
+            .get(source.0 as usize)
+            .and_then(|vd| vd.var_name.as_deref())
+        else {
+            return false;
+        };
+        if name_has_single_definition(ssa, source_name)
+            && transfer
+                .interner
+                .get(source_name)
+                .is_some_and(|sym| state.validated_must.contains(sym))
+        {
+            return true;
+        }
+        current = source;
+    }
+    false
 }
 
 /// Union of the summary sink caps of the parameters whose argument carries

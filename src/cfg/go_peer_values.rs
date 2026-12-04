@@ -100,51 +100,14 @@ fn file_packages(func_node: Node<'_>, code: &[u8]) -> Option<Packages> {
 
 fn index_imports(root: Node<'_>, code: &[u8]) -> Packages {
     let mut pk = Packages::default();
-    let mut top = root.walk();
-    for decl in root.named_children(&mut top) {
-        if decl.fkind() != "import_declaration" {
-            continue;
-        }
-        let mut specs = Vec::new();
-        let mut dw = decl.walk();
-        for child in decl.named_children(&mut dw) {
-            match child.fkind() {
-                "import_spec" => specs.push(child),
-                "import_spec_list" => {
-                    let mut lw = child.walk();
-                    specs.extend(
-                        child
-                            .named_children(&mut lw)
-                            .filter(|s| s.fkind() == "import_spec"),
-                    );
-                }
-                _ => {}
-            }
-        }
-        for spec in specs {
-            let Some(path) = spec
-                .child_by_field_name("path")
-                .and_then(|p| text_of(p, code))
-            else {
-                continue;
-            };
-            let path = path.trim_matches(|c| c == '"' || c == '`');
-            let slot = match path {
-                "archive/zip" | "github.com/klauspost/compress/zip" => &mut pk.zip,
-                "archive/tar" => &mut pk.tar,
-                "golang.org/x/crypto/ssh" => &mut pk.ssh,
-                _ => continue,
-            };
-            // `_` and `.` imports give no qualifier to match.
-            let local = match spec.child_by_field_name("name") {
-                Some(n) if n.fkind() == "package_identifier" => text_of(n, code),
-                Some(_) => None,
-                None => path.rsplit('/').next().map(str::to_string),
-            };
-            if let Some(local) = local {
-                slot.push(local);
-            }
-        }
+    for import in super::go_imports(root, code) {
+        let slot = match import.path.as_str() {
+            "archive/zip" | "github.com/klauspost/compress/zip" => &mut pk.zip,
+            "archive/tar" => &mut pk.tar,
+            "golang.org/x/crypto/ssh" => &mut pk.ssh,
+            _ => continue,
+        };
+        slot.push(import.name);
     }
     pk
 }

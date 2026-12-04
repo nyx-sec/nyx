@@ -100,6 +100,53 @@ fn return_carries_input(
     !found.is_empty() || budget == 0
 }
 
+/// Return blocks of a JS / TS / Python function that end by falling off the
+/// end of a statement body, which returns `undefined` / `None`.
+///
+/// SSA gives such a block the last value computed in it as its return value.
+/// That models an arrow or lambda expression body, but in a statement body
+/// it is whatever the last statement happened to compute (`console.warn(e)`
+/// in a `catch`).  Expression bodies have no `return` statement, so a body
+/// with one is a statement body and only its blocks holding a `return`
+/// return a value.  A body with no `return` at all is left alone.
+fn void_fall_off_blocks(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    lang: Lang,
+    return_blocks: &[usize],
+) -> SmallVec<[usize; 2]> {
+    if !matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Python) {
+        return SmallVec::new();
+    }
+    let mut with_return: SmallVec<[usize; 4]> = SmallVec::new();
+    for idx in cfg.node_indices() {
+        if cfg[idx].kind == StmtKind::Return
+            && let Some(&v) = ssa.cfg_node_map.get(&idx)
+            && let Some(def) = ssa.value_defs.get(v.0 as usize)
+        {
+            with_return.push(def.block.0 as usize);
+        }
+    }
+    if with_return.is_empty() {
+        return SmallVec::new();
+    }
+    return_blocks
+        .iter()
+        .copied()
+        .filter(|b| !with_return.contains(b))
+        .collect()
+}
+
+/// True when every origin is plain user input (see
+/// [`crate::labels::Sensitivity::Plain`]) and the origin bound dropped none.
+fn origins_are_plain_input(origins: &[TaintOrigin]) -> bool {
+    !origins.is_empty()
+        && origins.len() < super::state::effective_max_origins()
+        && origins
+            .iter()
+            .all(|o| o.source_kind.sensitivity() == crate::labels::Sensitivity::Plain)
+}
+
 /// Walk the def-use closure of `v`, collecting the set of formal-parameter
 /// indices it depends on.
 ///
@@ -1517,6 +1564,7 @@ pub fn extract_ssa_func_summary_full(
         .filter(|(_, b)| matches!(b.terminator, Terminator::Return(_)))
         .map(|(i, _)| i)
         .collect();
+    let void_fall_off = void_fall_off_blocks(ssa, cfg, lang, &return_blocks);
 
     // Collect all param SSA values to exclude from return cap collection.
     // Param values persist with their seeded taint throughout the function ,
@@ -1640,6 +1688,9 @@ pub fn extract_ssa_func_summary_full(
         /// validated on this path.  Drives
         /// `validated_params_to_return` summary extraction.
         param_validated_must: bool,
+        /// `true` when the block returns an explicit value and every source
+        /// origin on it, and on any tainted parameter, is plain user input.
+        plain_input_return: bool,
     }
 
     #[cfg(feature = "dynamic")]
@@ -1794,6 +1845,12 @@ pub fn extract_ssa_func_summary_full(
                         }
                     }
                 }
+                // A statement body that falls off its end returns `undefined`
+                // / `None`, not the last value it computed.
+                if void_fall_off.contains(&bid) {
+                    block_derived_caps = Cap::empty();
+                    block_param_caps = Cap::empty();
+                }
 
                 total_derived_caps |= block_derived_caps;
                 total_param_caps |= block_param_caps;
@@ -1851,6 +1908,12 @@ pub fn extract_ssa_func_summary_full(
                     }),
                     None => false,
                 };
+                let plain_input_return = ret_val.is_some()
+                    && exit.values.iter().all(|(val, t)| {
+                        t.caps.is_empty()
+                            || (Some(*val) != ret_val && !all_param_values.contains(val))
+                            || origins_are_plain_input(&t.origins)
+                    });
                 per_return.push(ReturnBlockObs {
                     derived_caps: block_derived_caps,
                     param_caps: block_param_caps,
@@ -1861,6 +1924,7 @@ pub fn extract_ssa_func_summary_full(
                     path_fact: block_path_fact,
                     variant_inner_fact: block_variant_inner,
                     param_validated_must,
+                    plain_input_return,
                 });
             }
         }
@@ -2058,6 +2122,12 @@ pub fn extract_ssa_func_summary_full(
                         }
                     }
                 }
+                // A statement body that falls off its end returns `undefined`
+                // / `None`, not the last value it computed.
+                if void_fall_off.contains(&bid) {
+                    block_derived_caps = Cap::empty();
+                    block_param_caps = Cap::empty();
+                }
 
                 total_derived_caps |= block_derived_caps;
                 total_param_caps |= block_param_caps;
@@ -2115,6 +2185,12 @@ pub fn extract_ssa_func_summary_full(
                     }),
                     None => false,
                 };
+                let plain_input_return = ret_val.is_some()
+                    && exit.values.iter().all(|(val, t)| {
+                        t.caps.is_empty()
+                            || (Some(*val) != ret_val && !all_param_values.contains(val))
+                            || origins_are_plain_input(&t.origins)
+                    });
                 per_return.push(ReturnBlockObs {
                     derived_caps: block_derived_caps,
                     param_caps: block_param_caps,
@@ -2125,6 +2201,7 @@ pub fn extract_ssa_func_summary_full(
                     path_fact: block_path_fact,
                     variant_inner_fact: block_variant_inner,
                     param_validated_must,
+                    plain_input_return,
                 });
             }
         }
@@ -2351,7 +2428,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
@@ -2663,7 +2747,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
@@ -3101,6 +3192,20 @@ pub fn extract_ssa_func_summary_full(
             }
         }
     }
+
+    // A caller names the helper's source after the helper, which says nothing
+    // about how sensitive the value is.  When every origin the helper returns
+    // is plain user input, which the `DATA_EXFIL` sensitivity gate never
+    // reports at a direct flow, the published source drops that cap so a
+    // caller does not report the value as leaked.
+    let source_caps = if baseline_obs
+        .iter()
+        .all(|o| (o.derived_caps | o.param_caps).is_empty() || o.plain_input_return)
+    {
+        source_caps & !Cap::DATA_EXFIL
+    } else {
+        source_caps
+    };
 
     #[cfg(feature = "dynamic")]
     {

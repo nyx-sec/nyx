@@ -60,6 +60,39 @@ pub enum RhsShape {
     CastView,
 }
 
+/// How a C / C++ node touches the memory its pointer names point to, for the
+/// use-after-free check.  Built from the node's own expression; operands of
+/// `sizeof`, `alignof`, `offsetof` and `decltype` and the bodies of lambdas
+/// are not part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PointerReads {
+    /// Names read or written through in an evaluated position: `*p`, `p[i]`,
+    /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
+    /// are not listed.
+    pub deref: Vec<String>,
+    /// Each call of the node that receives a pointer into a named block;
+    /// see [`PassedPointer`].
+    pub passed: Vec<PassedPointer>,
+    /// Names whose address is taken (`&p`): a write through that address is
+    /// a new value the node's own definitions do not show.
+    pub addressed: Vec<String>,
+    /// For a Return node: the name returned whole (`return p;`).
+    pub returned: Option<String>,
+}
+
+/// A call argument that points into the block `name` points to: `f(p)`
+/// (`whole`), or `f(p + i)`, `f(&p[i])`, `f(&p->m)`, through parentheses and
+/// pointer casts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PassedPointer {
+    /// Spelled like `CallMeta::callee`.
+    pub callee: String,
+    pub name: String,
+    pub whole: bool,
+    /// Zero-based argument position.
+    pub arg: usize,
+}
+
 /// Shape of the whole value assigned or returned by a Python expression.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonValue {
@@ -175,6 +208,10 @@ pub struct NodeInfo {
     /// Shape of this C / C++ assignment's value; see [`RhsShape`].
     #[serde(default)]
     pub rhs_shape: RhsShape,
+    /// C / C++ only: the pointers this node reads through, passes on or
+    /// returns; see [`PointerReads`].  `None` when it has none.
+    #[serde(default)]
+    pub pointer_reads: Option<Box<PointerReads>>,
     /// Go: the variable this node defines has its address taken (`&p`) or is
     /// assigned inside a nested function literal, so it can change without
     /// an assignment the SSA form sees.  Abstract string facts that rest on
@@ -182,6 +219,13 @@ pub struct NodeInfo {
     /// such a variable.
     #[serde(default)]
     pub aliased_def: bool,
+    /// Rust: this node is the tail expression of an `if` or `match` arm and
+    /// defines the name the expression is bound to (`let x = if c { a } else
+    /// { b };`, `let x = match s { p => a, _ => b };`).  It is
+    /// one of the values the arms join, so on its own it proves nothing
+    /// about what the name holds at a later use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub value_arm: bool,
     /// For If / conditional (ternary) nodes: the condition as a pure
     /// integer-arithmetic + comparison expression tree, when the whole
     /// condition is built only from integer literals, identifiers, arithmetic
@@ -317,6 +361,21 @@ pub struct NodeInfo {
     /// follows the `/`), not just the literal prefix.  Go only for now.
     #[serde(default)]
     pub string_concat_tail: bool,
+    /// Rust only: this node binds exactly a `format!` whose every placeholder
+    /// fills whole path components under a rooted literal directory
+    /// (`format!("/srv/files/{}", name)`); holds that directory, the
+    /// template's literal head up to its first placeholder (`/srv/files/`).
+    /// Set after lowering by `literals::mark_rust_path_shapes`; the taint
+    /// transfer reads it.
+    #[serde(default)]
+    pub format_path_root: Option<String>,
+    /// Rust only: this node binds the final component of a `std::path::Path`
+    /// (`Path::new(s).file_name()`), at most converted to a string or
+    /// defaulted to a plain-name literal.  Set by
+    /// `literals::mark_rust_path_shapes`; the abstract path transfer reads
+    /// it.
+    #[serde(default)]
+    pub path_leaf_value: bool,
     /// `(identifier, literal tail)` when the string this node builds starts
     /// with a bare identifier instead of a literal (`API + p`,
     /// `` `${API}/x/${id}` ``).  Resolved into [`Self::string_prefix`] at the
@@ -434,6 +493,19 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_lookup: Option<MembershipLookup>,
 
+    /// Rust: this `let` binds a boolean to a per-character allow-list over a
+    /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
+    /// `if !ok { return }` is the same check as the inline form.  `None`
+    /// everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset_binding: Option<Box<CharsetBinding>>,
+    /// Rust match-guard If node of `let name = match x { v if <guard> => v,
+    /// .. }`: the names the guarded arm's pattern binds and, when the arm
+    /// yields its binding unchanged, which `let` name holds that value on
+    /// the guarded edge.  `None` on every other node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_guard_alias: Option<Box<MatchGuardBindings>>,
+
     /// True for the `If` node `build_ternary_diamond` creates for the
     /// condition of `x = c ? a : b` / `x = a if c else b`.  Both arms yield
     /// a value, so rules about a branch that should have returned
@@ -480,6 +552,33 @@ pub struct MapStore {
     pub base: String,
     /// Identifiers read by the key expression (empty for a literal key).
     pub key_idents: Vec<String>,
+}
+
+/// See [`NodeInfo::charset_binding`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CharsetBinding {
+    /// Variable holding the boolean result.
+    pub result_var: String,
+    /// The variable whose characters were tested.
+    pub subject: String,
+    /// Caps the admitted character set makes safe.
+    pub caps: crate::labels::Cap,
+    /// Caps the structural guard credits (see
+    /// [`crate::taint::charset_allowlist::CharsetCheck`]).
+    pub guard_caps: crate::labels::Cap,
+    /// The boolean holds when the scan fails (`let bad = !x.chars().all(..)`).
+    pub negated: bool,
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatchGuardBindings {
+    /// Identifiers in the guarded arm's pattern.  The guard reads these, not
+    /// outer variables of the same name.
+    pub bound: Vec<String>,
+    /// `(binding, let name)` when the guarded arm is the first arm and its
+    /// value is the binding itself or a plain owned copy of it.
+    pub alias: Option<(String, String)>,
 }
 
 /// A `map[key]` read whose presence result lands in `result_var`.  See

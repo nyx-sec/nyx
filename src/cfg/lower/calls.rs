@@ -572,6 +572,7 @@ pub(in crate::cfg) fn apply_arg_source_bindings(
         }
     };
     resolve(&mut call.destination_uses, &mut Vec::new());
+    resolve(&mut call.sink_reaching_uses, &mut Vec::new());
     for f in call.gate_filters.iter_mut() {
         resolve(&mut f.destination_uses, &mut f.destination_fields);
     }
@@ -595,6 +596,15 @@ pub(in crate::cfg) fn apply_arg_source_bindings(
     }
     for synth_name in uses_only {
         g[call_node].taint.uses.push(synth_name.clone());
+    }
+    // A Go decode reads its document through the decoder chain
+    // (`json.NewDecoder(r.Body).Decode(&v)`), whose sources are the
+    // `uses_only` names, so they stay among the decode's operands.
+    let call = &mut g[call_node].call;
+    if call.go_decode_target.is_some()
+        && let Some(reaching) = call.sink_reaching_uses.as_mut()
+    {
+        reaching.extend(uses_only.iter().cloned());
     }
 }
 

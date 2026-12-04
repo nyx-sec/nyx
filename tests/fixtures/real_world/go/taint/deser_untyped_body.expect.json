@@ -1,0 +1,15 @@
+{
+  "description": "request body decoded with encoding/json into map[string]interface{}; reported at low severity because no type is chosen by the input",
+  "tags": ["taint", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "Low",
+      "must_match": true,
+      "line_range": [14, 14],
+      "evidence_contains": [],
+      "notes": "untyped decode target"
+    }
+  ]
+}

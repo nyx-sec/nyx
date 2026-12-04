@@ -2393,6 +2393,14 @@ pub(super) fn is_terminator_call(
     if lang == "python" && PYTHON_NORETURN_IMPORTS.with(|s| s.borrow().contains(callee)) {
         return true;
     }
+    // `goos.Exit(1)` with `goos "os"` is `os.Exit`.
+    if lang == "go"
+        && crate::labels::go_import_qualified(callee)
+            .iter()
+            .any(|plain| is_builtin_terminator(lang, plain))
+    {
+        return true;
+    }
     if let Some(rules) = analysis_rules {
         let callee_lower = callee.to_ascii_lowercase();
         rules

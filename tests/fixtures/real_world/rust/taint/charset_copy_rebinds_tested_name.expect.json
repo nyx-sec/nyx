@@ -1,0 +1,25 @@
+{
+  "description": "The scanned name was rebound by a plain copy, so the check says nothing about the earlier value that reaches the file read.",
+  "tags": [
+    "taint",
+    "positive",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        23,
+        23
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}
