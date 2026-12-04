@@ -1063,13 +1063,15 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
 /// The use collector keeps every identifier under a call, so the method in
 /// `"ls".to_string()` and the type in `.stdout(Stdio::piped())` become uses.
 /// Nothing assigns them, so SSA lowers them as free parameters and the
-/// constant-argument checks would count them as runtime inputs.  Three shapes
+/// constant-argument checks would count them as runtime inputs.  Four shapes
 /// qualify.  A method name called right after `.` (`x.trim()`,
 /// `n.parse::<u32>()`): the call's value comes from its receiver and its
 /// arguments, which are operands of their own.  The dotted path of a method
 /// called on a literal (`"ls".to_string`): its receiver is a constant.  A
 /// segment of a call to [`RUST_CONSTANT_STDIO_CTORS`]: those take no input and
-/// pick a fixed stream mode.  A dotted path on any other receiver stays, since
+/// pick a fixed stream mode.  The name of a std formatting macro invoked
+/// with `!` (`format!("{}", n)`): its value is built from its arguments.  A
+/// dotted path on any other receiver stays, since
 /// it can be the only use that carries the receiver (`self` is not recorded
 /// on its own in `self.program()`).  Any other path call
 /// (`input::read_line()`, `Self::cmd()`) keeps its names, because they stand
@@ -1112,7 +1114,18 @@ fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
                 .is_some_and(|r| r.trim_ascii_start().starts_with(b"<"));
         let method_call =
             called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
-        if !(method_call || (!dotted && in_constant_stdio_ctor_call(text, start, end))) {
+        // `format!(..)`: the std formatting macros build their value from
+        // their own arguments, which are operands of their own.
+        let format_macro = matches!(name, "format" | "format_args")
+            && !before.ends_with(b".")
+            && !before.ends_with(b":")
+            && after
+                .strip_prefix(b"!")
+                .is_some_and(|r| matches!(r.trim_ascii_start().first(), Some(b'(' | b'[' | b'{')));
+        if !(method_call
+            || format_macro
+            || (!dotted && in_constant_stdio_ctor_call(text, start, end)))
+        {
             return false;
         }
     }
@@ -1229,20 +1242,25 @@ pub(super) fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate
 /// Returns `false` when any required fact is missing so the structural finding
 /// is preserved whenever typing is ambiguous.
 fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) -> bool {
-    let Some(facts) = ctx.body_const_facts else {
-        return false;
-    };
     let Some(type_facts) = ctx.type_facts else {
         return false;
     };
-    let Some(&sink_val) = facts.ssa.cfg_node_map.get(&sink) else {
+    let Some(values) = sink_real_operands(ctx, sink) else {
         return false;
     };
-    let Some(inst) = find_inst(&facts.ssa, sink_val) else {
-        return false;
-    };
+    type_facts_suppress(&values, sink_caps, type_facts)
+}
+
+/// The SSA operands of the sink's Call instruction that stand for runtime
+/// values: the receiver and arguments, without the pseudo-uses a chained
+/// call records for its callee segments and without constants.  `None`
+/// when the sink has no Call instruction.
+pub(super) fn sink_real_operands(ctx: &AnalysisContext, sink: NodeIndex) -> Option<Vec<SsaValue>> {
+    let facts = ctx.body_const_facts?;
+    let &sink_val = facts.ssa.cfg_node_map.get(&sink)?;
+    let inst = find_inst(&facts.ssa, sink_val)?;
     let SsaOp::Call { args, receiver, .. } = &inst.op else {
-        return false;
+        return None;
     };
 
     // Chained Rust/JS calls record the whole dotted path as a single Call node.
@@ -1303,7 +1321,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             }
         }
     }
-    type_facts_suppress(&values, sink_caps, type_facts)
+    Some(values)
 }
 
 /// True when every real operand of the sink call is a number the language
@@ -5444,6 +5462,10 @@ mod rust_syntax_name_tests {
         let def = "cmd = \"ls\".to_string()";
         assert!(syntax_only("to_string", def));
         assert!(syntax_only("\"ls\".to_string", def));
+        assert!(syntax_only(
+            "format",
+            "diesel::sql_query(format!(\"LIMIT {}\", n))"
+        ));
     }
 
     #[test]
@@ -5471,6 +5493,13 @@ mod rust_syntax_name_tests {
         ));
         assert!(!syntax_only("f", "0..f(x)"));
         assert!(!syntax_only("run", "run(x)"));
+        // Other macros may expand to anything; a `format` value stays.
+        assert!(!syntax_only("query", ".arg(query!(x))"));
+        assert!(!syntax_only("format", ".arg(format)"));
+        assert!(!syntax_only(
+            "format",
+            ".arg(format!(\"{}\", x)).arg(format)"
+        ));
         // Absent names and other languages are never skipped.
         assert!(!syntax_only("Stdio", "Command::new(x)"));
         assert!(!rust_name_is_path_or_method(

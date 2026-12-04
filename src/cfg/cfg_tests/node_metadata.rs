@@ -657,3 +657,65 @@ fn numeric_confined_blocked_by_raw_occurrence() {
         "raw `e.clone()` occurrence must block confinement of `e`; got {confined:?}"
     );
 }
+
+/// The `argv_only_spawn` flag on the spawn node of a one-function Rust
+/// snippet whose body is `body`.
+fn rust_spawn_is_argv_only(body: &str) -> bool {
+    let src = format!(
+        "use std::process::Command;\nfn f() {{\n    let e = std::env::var(\"P\").unwrap_or_default();\n    {body}\n}}\n"
+    );
+    let file_cfg = parse_to_file_cfg(
+        src.as_bytes(),
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    );
+    let spawn = file_cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .find(|n| has_sink(n, Cap::SHELL_ESCAPE))
+        .unwrap_or_else(|| panic!("no shell sink in {body}"));
+    spawn.call.argv_only_spawn
+}
+
+#[test]
+fn rust_fixed_program_argv_spawn_is_argv_only() {
+    for body in [
+        r#"let _ = Command::new("cat").arg(&e).output();"#,
+        r#"let _ = Command::new("/usr/bin/ls").arg("-l").args([&e]).status();"#,
+        r#"let _ = (Command::new("echo").arg(&e)).output();"#,
+        r#"let _ = Command::new("ls").args(["-l", &e]).stdout(std::process::Stdio::piped()).output();"#,
+    ] {
+        assert!(rust_spawn_is_argv_only(body), "{body} should be argv only");
+    }
+}
+
+#[test]
+fn rust_runner_or_open_spawn_is_not_argv_only() {
+    for body in [
+        // Shells and interpreters run their argument as code.
+        r#"let _ = Command::new("sh").arg("-c").arg(&e).output();"#,
+        r#"let _ = Command::new("python3").arg("-c").arg(&e).output();"#,
+        // Wrappers and option runners can be told to run another command.
+        r#"let _ = Command::new("env").arg(&e).output();"#,
+        r#"let _ = Command::new("find").arg(&e).output();"#,
+        r#"let _ = Command::new("git").arg(&e).output();"#,
+        // The program itself is not a fixed literal.
+        r#"let _ = Command::new(&e).output();"#,
+        // Batch files run through cmd.exe on Windows.
+        r#"let _ = Command::new("run.bat").arg(&e).output();"#,
+        // The value reaches the child through a channel other than argv.
+        r#"let _ = Command::new("cat").current_dir(&e).output();"#,
+        r#"let _ = Command::new("cat").env("X", &e).output();"#,
+        // A word computed in place is not the value of the name it reads.
+        r#"let _ = Command::new("cat").arg(std::path::Path::new(&e).file_name().unwrap()).output();"#,
+        r#"let _ = Command::new("cat").arg(e.trim_start_matches('/')).output();"#,
+        // A builder that escapes the chain may be changed before it starts.
+        r#"let mut c = Command::new("cat"); c.arg(&e); let _ = c.output();"#,
+    ] {
+        assert!(
+            !rust_spawn_is_argv_only(body),
+            "{body} must not be argv only"
+        );
+    }
+}

@@ -1997,6 +1997,105 @@ fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option
     cfg.node_weight(inst.cfg_node)?.decl_type.clone()
 }
 
+/// Whether `inst` binds a Rust `let x: T = ...` whose annotation `T`, or a
+/// `let x = y as T` whose cast target `T`, is a primitive integer, float or
+/// `bool` (`let n: u32 = raw.parse().unwrap_or(5)`).  The compiler checks
+/// the annotation and the cast, so the bound value has that type
+/// whatever its initialiser is, and its `Display` text is digits, a sign, a
+/// decimal point, `inf`, `NaN`, `true` or `false`.  Phis are left out: one
+/// anchored at the declaration's node merges the earlier bindings of the
+/// name, not the declared value.
+pub(crate) fn rust_declared_scalar_binding(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    if inst.var_name.is_none() || matches!(inst.op, SsaOp::Phi(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    match node.decl_type {
+        Some(TypeKind::Int) | Some(TypeKind::Bool) if node.taint.defines == inst.var_name => {
+            node.decl_type.clone()
+        }
+        _ => None,
+    }
+}
+
+/// Sink classes a Rust value of a declared primitive number or `bool` type
+/// cannot drive.  SSRF stays out: a decimal number is a valid IPv4 host
+/// (`http://2130706433/`).
+pub(crate) const RUST_DECLARED_SCALAR_SAFE_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::HTML_ESCAPE)
+    .union(crate::labels::Cap::HEADER_INJECTION)
+    .union(crate::labels::Cap::OPEN_REDIRECT);
+
+/// Whether `v` holds only the printed form of Rust values with a declared
+/// primitive number or `bool` type ([`rust_declared_scalar_binding`]): such
+/// a binding, or a value composed of operands that all qualify and literals
+/// ([`crate::cfg::CallMeta::rust_composes_uses`]: `format!("LIMIT {}", n)`,
+/// `(page - 1) * size`).
+pub(crate) fn rust_value_prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg) -> bool {
+    prints_declared_scalars(v, ssa, cfg, 0)
+}
+
+fn prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg, depth: u32) -> bool {
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if rust_declared_scalar_binding(inst, cfg).is_some() {
+        return true;
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if depth >= 4 || !node.call.rust_composes_uses || node.taint.defines != inst.var_name {
+        return false;
+    }
+    let operands: Vec<SsaValue> = match &inst.op {
+        SsaOp::Assign(uses) => uses.iter().copied().collect(),
+        SsaOp::Call {
+            args,
+            receiver: None,
+            ..
+        } => args.iter().flatten().copied().collect(),
+        _ => return false,
+    };
+    // The macro's own name is recorded as a use of the node; it is the
+    // callee, not an operand.
+    let callee = node.call.callee.as_deref();
+    !operands.is_empty()
+        && operands.iter().all(|a| {
+            inst_defining(*a, ssa).is_some_and(|d| match &d.op {
+                SsaOp::Const(_) => true,
+                SsaOp::Param { .. } => callee.is_some() && d.var_name.as_deref() == callee,
+                _ => prints_declared_scalars(*a, ssa, cfg, depth + 1),
+            })
+        })
+}
+
+/// The instruction that defines `v`.
+fn inst_defining(v: SsaValue, ssa: &SsaBody) -> Option<&SsaInst> {
+    let block = ssa.block(ssa.def_of(v).block);
+    block
+        .phis
+        .iter()
+        .chain(block.body.iter())
+        .find(|inst| inst.value == v)
+}
+
+/// Declared type of a Rust `let` that lowers to an `Assign`: an annotation
+/// (`let s: String = t;`) or a cast (`let c = n as u8 as char`).  The
+/// operands say nothing about that type, so it is not copied from them.
+fn rust_assign_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option<TypeKind> {
+    if lang != Some(Lang::Rust) || inst.var_name.is_none() || !matches!(inst.op, SsaOp::Assign(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.taint.defines != inst.var_name {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
 fn is_pathlib_binding(inst: &SsaInst, cfg: &Cfg) -> bool {
     inst.var_name.is_some()
         && cfg.node_weight(inst.cfg_node).is_some_and(|node| {
@@ -2043,6 +2142,18 @@ pub fn analyze_types_with_param_types(
                 continue;
             }
             if let Some(dt) = go_binding_decl_type(inst, cfg, lang) {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            // Rust `let active: bool = flag == "1";` lowers to an `Assign`,
+            // which the call arm below never types from the annotation.
+            if lang == Some(Lang::Rust)
+                && let Some(dt) = rust_declared_scalar_binding(inst, cfg)
+            {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            if let Some(dt) = rust_assign_decl_type(inst, cfg, lang) {
                 facts.insert(inst.value, TypeFact::from_kind(dt));
                 continue;
             }
@@ -2401,13 +2512,16 @@ pub fn analyze_types_with_param_types(
                 // Preserve the Int fact pinned by the numeric-length-access
                 // detector in the first pass, copy propagation would replace
                 // it with the receiver's (usually Unknown) type and defeat the
-                // whole point of the accessor rule.  A Go declared binding
-                // type is kept for the same reason.
+                // whole point of the accessor rule.  A Go or Rust declared
+                // binding type is kept for the same reason.
                 if cfg
                     .node_weight(inst.cfg_node)
                     .is_some_and(|ni| ni.is_numeric_length_access)
                     || is_pathlib_binding(inst, cfg)
                     || go_binding_decl_type(inst, cfg, lang).is_some()
+                    || (lang == Some(Lang::Rust)
+                        && rust_declared_scalar_binding(inst, cfg).is_some())
+                    || rust_assign_decl_type(inst, cfg, lang).is_some()
                 {
                     continue;
                 }

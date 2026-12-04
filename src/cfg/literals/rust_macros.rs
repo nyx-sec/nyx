@@ -248,3 +248,84 @@ fn is_rust_join_macro(macro_text: &str) -> bool {
             | "try_join"
     )
 }
+
+/// Whether the statement `stmt` binds a value composed only of the names it
+/// reads and literals (see [`crate::cfg::CallMeta::rust_composes_uses`]):
+/// its call is a `format!` with a literal template that is the whole value
+/// of a `let` or an assignment, or it has no call and is a `let` whose value
+/// is arithmetic or comparisons over names and number literals.
+pub(in crate::cfg) fn rust_binding_composes_uses(
+    stmt: Node,
+    call: Option<Node>,
+    code: &[u8],
+) -> bool {
+    match call {
+        Some(mac) => is_bound_literal_format_macro(mac, code),
+        None => {
+            let decl = if stmt.fkind() == "let_declaration" {
+                Some(stmt)
+            } else {
+                let mut cursor = stmt.walk();
+                stmt.named_children(&mut cursor)
+                    .find(|c| c.fkind() == "let_declaration")
+            };
+            decl.and_then(|d| d.child_by_field_name("value"))
+                .is_some_and(|v| is_scalar_arithmetic(v, 0))
+        }
+    }
+}
+
+/// Names and number or `bool` literals combined by unary and binary
+/// operators.  No call, cast, index, field, string or block.
+fn is_scalar_arithmetic(e: Node, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match e.fkind() {
+        "identifier" | "integer_literal" | "float_literal" | "boolean_literal" => true,
+        "parenthesized_expression" | "unary_expression" => {
+            let mut cursor = e.walk();
+            let named: Vec<Node> = e.named_children(&mut cursor).collect();
+            matches!(named.as_slice(), [inner] if is_scalar_arithmetic(*inner, depth + 1))
+        }
+        "binary_expression" => {
+            e.child_by_field_name("left")
+                .is_some_and(|l| is_scalar_arithmetic(l, depth + 1))
+                && e.child_by_field_name("right")
+                    .is_some_and(|r| is_scalar_arithmetic(r, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// A `format!` invocation whose template is a string literal and which is
+/// the whole value of a `let` or an assignment (`let sql = format!(..)`),
+/// so the node built for that statement defines the formatted string
+/// itself and nothing else.
+fn is_bound_literal_format_macro(mac: Node, code: &[u8]) -> bool {
+    if mac.fkind() != "macro_invocation" {
+        return false;
+    }
+    let named_format = mac
+        .child_by_field_name("macro")
+        .and_then(|m| crate::cfg::helpers::node_str(m, code))
+        .is_some_and(|name| name.rsplit("::").next() == Some("format"));
+    if !named_format {
+        return false;
+    }
+    let mut cursor = mac.walk();
+    let template_is_literal = mac
+        .named_children(&mut cursor)
+        .find(|c| c.fkind() == "token_tree")
+        .and_then(|tt| tt.named_child(0))
+        .is_some_and(|t| matches!(t.fkind(), "string_literal" | "raw_string_literal"));
+    let Some(parent) = mac.parent() else {
+        return false;
+    };
+    let value = match parent.fkind() {
+        "let_declaration" => parent.child_by_field_name("value"),
+        "assignment_expression" => parent.child_by_field_name("right"),
+        _ => None,
+    };
+    template_is_literal && value.is_some_and(|v| v.id() == mac.id())
+}

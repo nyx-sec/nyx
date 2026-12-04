@@ -1,0 +1,38 @@
+{
+  "description": "The complete single-quote escape idiom turns the value into one literal shell word",
+  "tags": [
+    "taint",
+    "cmdi",
+    "rust",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        7,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the helper wraps the value in single quotes and replaces each quote by the close, escaped quote, reopen sequence",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        7,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the helper wraps the value in single quotes and replaces each quote by the close, escaped quote, reopen sequence",
+      "must_not_match": true
+    }
+  ]
+}

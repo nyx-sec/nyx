@@ -1598,6 +1598,11 @@ pub(in crate::cfg) fn push_node<'a>(
                     labels.push(DataLabel::Sanitizer(caps));
                 }
             }
+            // `format!("'{}'", s.replace('\'', "'\\''"))`: the complete POSIX
+            // single-quote escape, see `rust_single_quote_shell_word`.
+            if literals::rust_single_quote_shell_word(cn, code) {
+                labels.push(DataLabel::Sanitizer(Cap::SHELL_ESCAPE));
+            }
         }
     }
 
@@ -1684,6 +1689,19 @@ pub(in crate::cfg) fn push_node<'a>(
             gate_filters.clear();
         }
     }
+
+    // Rust `Command::new("ping").arg(host).output()`: the program is fixed and
+    // takes caller data only as argv words (see `rust_spawn`).
+    let argv_only_spawn = lang == "rust"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && scope
+            .is_some_and(|root| crate::cfg::rust_spawn::spawns_take_argv_only(root, code, extra));
+    // `let sql = format!("LIMIT {}", n)`, `let offset = (page - 1) * size`:
+    // the node's value is composed of its uses and literals only.
+    let rust_composes_uses =
+        lang == "rust" && literals::rust_binding_composes_uses(ast, call_ast, code);
 
     if matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "reply.send"
@@ -2919,6 +2937,8 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
@@ -3045,6 +3065,8 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),

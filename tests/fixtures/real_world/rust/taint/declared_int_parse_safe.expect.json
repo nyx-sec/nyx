@@ -1,0 +1,39 @@
+{
+  "description": "A let with a primitive integer type annotation fed by parse prints as a decimal number in SQL text and shell scripts",
+  "tags": [
+    "taint",
+    "sqli",
+    "cmdi",
+    "rust",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        8,
+        32
+      ],
+      "evidence_contains": [],
+      "notes": "the declared u32 or u64 type is checked by the compiler; arithmetic and format! over it print digits only",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        8,
+        32
+      ],
+      "evidence_contains": [],
+      "notes": "the declared u32 or u64 type is checked by the compiler; arithmetic and format! over it print digits only",
+      "must_not_match": true
+    }
+  ]
+}

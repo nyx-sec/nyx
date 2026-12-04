@@ -84,7 +84,18 @@ pub static RULES: &[LabelRule] = &[
         case_sensitive: false,
     },
     LabelRule {
-        matchers: &["shell_escape::unix::escape", "sanitize_shell"],
+        // Each of these returns its input as single-quoted POSIX shell words.
+        matchers: &[
+            "shell_escape::unix::escape",
+            "shell_escape::escape",
+            "sanitize_shell",
+            "shlex::try_quote",
+            "shlex::quote",
+            "shlex::try_join",
+            "shlex::join",
+            "shell_words::quote",
+            "shell_words::join",
+        ],
         label: DataLabel::Sanitizer(Cap::SHELL_ESCAPE),
         case_sensitive: false,
     },

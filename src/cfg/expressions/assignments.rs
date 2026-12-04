@@ -430,7 +430,17 @@ pub(in crate::cfg) fn extract_decl_type(
         ast.children(&mut cursor)
             .find(|c| c.fkind() == "let_declaration")?
     };
-    let type_node = decl.child_by_field_name("type")?;
+    // `let c = n as char`: without an annotation the binding has the cast's
+    // target type.
+    let type_node = decl.child_by_field_name("type").or_else(|| {
+        let mut value = decl.child_by_field_name("value")?;
+        while value.fkind() == "parenthesized_expression" {
+            value = value.named_child(0)?;
+        }
+        (value.fkind() == "type_cast_expression")
+            .then(|| value.child_by_field_name("type"))
+            .flatten()
+    })?;
     let type_text = text_of(type_node, code)?;
     crate::ssa::type_facts::rust_annotation_type_kind(&type_text)
 }

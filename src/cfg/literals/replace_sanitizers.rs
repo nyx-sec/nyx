@@ -274,3 +274,216 @@ pub(in crate::cfg) fn js_html_entity_encoding(mut call: Node, code: &[u8]) -> bo
     }
     escaped == 31 && js_known_string_receiver(call, code)
 }
+
+/// One piece of a `format!` template: a literal character or a `{}` hole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplatePiece {
+    Char(char),
+    Hole,
+}
+
+/// Recognise the POSIX single-quote escape in its complete form: a Rust
+/// `format!` whose every hole is a single-quoted shell word holding
+/// `x.replace('\'', "'\\''")` (or the `'"'"'` replacement), as in
+/// `format!("'{}'", s.replace('\'', "'\\''"))`.  Inside single quotes the
+/// shell reads every character literally, and the replacement closes the
+/// quote, adds an escaped quote and reopens it, so no character of `x` can
+/// end the word.  The template must put each hole right between an opening
+/// and a closing quote at the top level of the shell text, never inside
+/// double quotes, where `'` is an ordinary character.
+///
+/// A partial escape (another replacement, `replacen`, a hole outside the
+/// quotes, a hole with a format spec, a hole fed by any other expression)
+/// is not recognised.
+pub(in crate::cfg) fn rust_single_quote_shell_word(mac: Node, code: &[u8]) -> bool {
+    if mac.fkind() != "macro_invocation"
+        || mac
+            .child_by_field_name("macro")
+            .and_then(|m| text_of(m, code))
+            .is_none_or(|m| m.rsplit("::").next() != Some("format"))
+    {
+        return false;
+    }
+    let mut cursor = mac.walk();
+    let Some(tt) = mac
+        .named_children(&mut cursor)
+        .find(|c| c.fkind() == "token_tree")
+    else {
+        return false;
+    };
+    let segments = crate::cfg::expressions::numeric_values::split_format_macro_segments(tt);
+    let Some((template, args)) = segments.split_first() else {
+        return false;
+    };
+    let [template] = template.as_slice() else {
+        return false;
+    };
+    let Some(pieces) = rust_literal_value(*template, code).and_then(|t| template_pieces(&t)) else {
+        return false;
+    };
+    let holes = pieces.iter().filter(|p| **p == TemplatePiece::Hole).count();
+    if holes == 0 || holes != args.len() || !holes_are_single_quoted_words(&pieces) {
+        return false;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    args.iter().all(|seg| {
+        let (Some(first), Some(last)) = (seg.first(), seg.last()) else {
+            return false;
+        };
+        let (start, end) = (first.start_byte(), last.end_byte());
+        let Some(arg) = code.get(start..end) else {
+            return false;
+        };
+        let mut wrapped = Vec::with_capacity(arg.len() + 24);
+        wrapped.extend_from_slice(b"fn _nyx_fmt_arg(){let _=");
+        wrapped.extend_from_slice(arg);
+        wrapped.extend_from_slice(b";}");
+        parser.parse(&wrapped, None).is_some_and(|tree| {
+            crate::cfg::expressions::numeric_values::format_arg_value_node(tree.root_node())
+                .is_some_and(|v| is_single_quote_escape_call(v, &wrapped))
+        })
+    })
+}
+
+/// `x.replace('\'', "'\\''")`, `x.replace("'", "'\"'\"'")` and the same
+/// behind `&`.
+fn is_single_quote_escape_call(mut e: Node, code: &[u8]) -> bool {
+    while e.fkind() == "reference_expression" {
+        let Some(inner) = e.child_by_field_name("value").or_else(|| e.named_child(0)) else {
+            return false;
+        };
+        e = inner;
+    }
+    if e.fkind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = e.child_by_field_name("function") else {
+        return false;
+    };
+    if func.fkind() != "field_expression"
+        || func
+            .child_by_field_name("field")
+            .and_then(|f| text_of(f, code))
+            .as_deref()
+            != Some("replace")
+    {
+        return false;
+    }
+    let Some(args) = e.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let named: Vec<Node> = args.named_children(&mut cursor).collect();
+    let [search, replacement] = named.as_slice() else {
+        return false;
+    };
+    rust_literal_value(*search, code).as_deref() == Some("'")
+        && matches!(
+            rust_literal_value(*replacement, code).as_deref(),
+            Some("'\\''" | "'\"'\"'")
+        )
+}
+
+/// Value of a Rust string, raw string or char literal, escapes decoded.
+/// `None` for anything else or an escape this does not decode.
+fn rust_literal_value(lit: Node, code: &[u8]) -> Option<String> {
+    let raw = text_of(lit, code)?;
+    match lit.fkind() {
+        "raw_string_literal" => {
+            let body = raw.strip_prefix('r')?.trim_matches('#');
+            Some(body.strip_prefix('"')?.strip_suffix('"')?.to_string())
+        }
+        "string_literal" => unescape_rust(raw.strip_prefix('"')?.strip_suffix('"')?),
+        "char_literal" => unescape_rust(raw.strip_prefix('\'')?.strip_suffix('\'')?),
+        _ => None,
+    }
+}
+
+fn unescape_rust(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '\\' => '\\',
+            '\'' => '\'',
+            '"' => '"',
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+/// Split a `format!` template into characters and `{}` holes.  `None` when
+/// a hole names an argument, has a format spec or is unbalanced.
+fn template_pieces(template: &str) -> Option<Vec<TemplatePiece>> {
+    let mut out = Vec::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push(TemplatePiece::Char('{'));
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push(TemplatePiece::Char('}'));
+            }
+            '{' if chars.next() == Some('}') => out.push(TemplatePiece::Hole),
+            '{' | '}' => return None,
+            _ => out.push(TemplatePiece::Char(c)),
+        }
+    }
+    Some(out)
+}
+
+/// Every hole sits right after a `'` that opens a single-quoted region at
+/// the top level of the shell text and right before the `'` that closes it.
+fn holes_are_single_quoted_words(pieces: &[TemplatePiece]) -> bool {
+    #[derive(PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut state = Quote::None;
+    let mut i = 0;
+    while i < pieces.len() {
+        match (&state, pieces[i]) {
+            (Quote::Single, TemplatePiece::Hole) => {
+                let opened = i > 0 && pieces[i - 1] == TemplatePiece::Char('\'');
+                let closed = pieces.get(i + 1) == Some(&TemplatePiece::Char('\''));
+                if !(opened && closed) {
+                    return false;
+                }
+            }
+            (_, TemplatePiece::Hole) => return false,
+            (Quote::None, TemplatePiece::Char('\'')) => state = Quote::Single,
+            (Quote::None, TemplatePiece::Char('"')) => state = Quote::Double,
+            (Quote::Single, TemplatePiece::Char('\''))
+            | (Quote::Double, TemplatePiece::Char('"')) => state = Quote::None,
+            (Quote::None | Quote::Double, TemplatePiece::Char('\\')) => {
+                if pieces.get(i + 1) == Some(&TemplatePiece::Hole) {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}

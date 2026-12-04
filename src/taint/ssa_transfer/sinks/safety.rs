@@ -154,6 +154,59 @@ pub(in crate::taint::ssa_transfer) fn apply_arg_type_safe_suppression(
     );
 }
 
+/// Rust value facts that clear tainted operands of a sink call.
+///
+/// A value the program declares as a primitive number or `bool` (`let n: u32
+/// = raw.parse().unwrap_or(5)`), and arithmetic or a literal `format!` over
+/// such values, prints as digits, a sign, a point, `inf`, `NaN`, `true` or
+/// `false` among literal text.  The compiler checked that type; it is not an
+/// inferred or bounded integer, so it clears SQL text, shell words, paths and
+/// markup.
+///
+/// At a spawn that takes caller data only as argv words
+/// ([`crate::cfg::CallMeta::argv_only_spawn`]), an operand that cannot
+/// begin with `-` ([`argv_word_cannot_be_option`]) is neither a command
+/// nor an option.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint::ssa_transfer) fn apply_rust_value_fact_suppression(
+    result: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+    sink_caps: Cap,
+    info: &NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    abs: Option<&AbstractState>,
+    lang: Lang,
+) {
+    if lang != Lang::Rust || result.is_empty() || sink_caps.is_empty() {
+        return;
+    }
+    if (sink_caps & !crate::ssa::type_facts::RUST_DECLARED_SCALAR_SAFE_CAPS).is_empty() {
+        result.retain(|(v, _, _)| {
+            !crate::ssa::type_facts::rust_value_prints_declared_scalars(*v, ssa, cfg)
+        });
+    }
+    if info.call.argv_only_spawn && sink_caps == Cap::SHELL_ESCAPE {
+        if let Some(abs) = abs {
+            result.retain(|(v, _, _)| !argv_word_cannot_be_option(abs.get(*v)));
+        }
+    }
+}
+
+/// Whether a value with abstract facts `fact` cannot begin with `-`: an
+/// absolute path (it begins with `/`, `\` or a drive letter, the path
+/// domain sets this after `canonicalize`), or a string whose known prefix
+/// begins with another character (`format!("/srv/{}", name)`).
+pub(crate) fn argv_word_cannot_be_option(fact: crate::abstract_interp::AbstractValue) -> bool {
+    if !fact.path.is_bottom() && fact.path.absolute == crate::abstract_interp::Tri::Yes {
+        return true;
+    }
+    fact.string
+        .prefix
+        .as_deref()
+        .and_then(|p| p.chars().next())
+        .is_some_and(|c| c != '-')
+}
+
 // ── Go same-request self-redirect detection ────────────────────────────
 
 /// Detect Go `http.Redirect(w, r, urlExpr, code)` whose URL string arg is

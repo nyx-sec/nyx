@@ -297,6 +297,20 @@ pub struct CallMeta {
     /// SSA does not need to re-walk the AST.
     #[serde(default)]
     pub produces_null_proto: bool,
+    /// Rust: every process this node starts runs a fixed program that takes
+    /// caller data only as argv words and cannot run commands through its
+    /// options (`Command::new("ping").arg(host).output()`).  Such a word is
+    /// only dangerous when it can begin with `-`; see `cfg::rust_spawn`.
+    #[serde(default)]
+    pub argv_only_spawn: bool,
+    /// Rust: this node binds a value composed only of its uses and literals:
+    /// a `format!` with a literal template (`let sql = format!("LIMIT {}",
+    /// n)`) or arithmetic and comparisons over names and number literals
+    /// (`let offset = (page - 1) * size`).  Its printed form carries nothing
+    /// beyond its operands' printed forms.  A cast never qualifies, since
+    /// `n as u8 as char` turns a number into any character.
+    #[serde(default)]
+    pub rust_composes_uses: bool,
     /// Provenance for a `Sink` label that was HOISTED onto this wrapper call
     /// from an inner call nested inside a callback-argument function literal.
     ///

@@ -1,0 +1,38 @@
+{
+  "description": "A fixed program run without a shell takes a canonicalized path or a path under a literal root as an argv word; neither can be read as an option",
+  "tags": [
+    "taint",
+    "cmdi",
+    "rust",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        9,
+        22
+      ],
+      "evidence_contains": [],
+      "notes": "the word is absolute or starts with a literal root, so it is neither a command nor an option",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        9,
+        22
+      ],
+      "evidence_contains": [],
+      "notes": "the word is absolute or starts with a literal root, so it is neither a command nor an option",
+      "must_not_match": true
+    }
+  ]
+}
