@@ -101,7 +101,9 @@ fn maybe_collect_route(
 
     let mut middleware_calls: Vec<CallSite> = uses.get(&object_name).cloned().unwrap_or_default();
     middleware_calls.extend(
-        named_args[1..handler_idx]
+        named_args
+            .get(1..handler_idx)
+            .unwrap_or_default()
             .iter()
             .map(|middleware| call_site_from_node(*middleware, bytes)),
     );

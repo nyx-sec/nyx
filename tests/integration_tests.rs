@@ -253,6 +253,15 @@ fn go_server() {
     validate_expectations(&diags, &dir);
 }
 
+// A zero-argument `Group()` (slog's `Value.Group()`) once panicked the gin and
+// echo route extractors and aborted the whole scan.
+#[test]
+fn go_zero_arg_group() {
+    let dir = fixture_path("go_zero_arg_group");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 #[test]
 fn c_utils() {
     let dir = fixture_path("c_utils");
