@@ -547,6 +547,15 @@ pub(super) fn push_condition_node<'a>(
         return node;
     }
 
+    // A Rust operand that is itself a call (`v.contains(&x)`) has no call
+    // below it and lands here; record what it may change, as `push_node`
+    // does for a header.
+    let call = crate::cfg::CallMeta {
+        rust_collection: (lang == "rust")
+            .then(|| super::rust_collections::header_writes(cond_ast, code)),
+        ..Default::default()
+    };
+
     #[cfg(feature = "dynamic")]
     {
         g.add_node(NodeInfo {
@@ -560,6 +569,7 @@ pub(super) fn push_condition_node<'a>(
             elem_reads,
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
+            call,
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
                 ..Default::default()
@@ -583,6 +593,7 @@ pub(super) fn push_condition_node<'a>(
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
             ptr_equality: extract_ptr_equality(cond_ast, lang, code).map(Box::new),
+            call,
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
                 ..Default::default()

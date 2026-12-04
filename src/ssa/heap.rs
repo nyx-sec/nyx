@@ -30,7 +30,7 @@ use crate::symbol::Lang;
 use crate::taint::domain::TaintOrigin;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // Heap origin cap used to be `const MAX_HEAP_ORIGINS: usize = 4`, now
 // governed by the shared `analysis.engine.max_origins` knob through
@@ -560,6 +560,10 @@ pub struct PointsToResult {
     /// `ssa::rust_collections`).
     #[serde(skip)]
     rust_slots: BTreeMap<SsaValue, HeapSlot>,
+    /// Rust: the local maps and vectors whose element taint lives in the
+    /// heap alone, because every use of them is a modelled call.
+    #[serde(skip)]
+    rust_proven: BTreeSet<HeapObjectId>,
 }
 
 impl PointsToResult {
@@ -567,6 +571,7 @@ impl PointsToResult {
         Self {
             pts: HashMap::new(),
             rust_slots: BTreeMap::new(),
+            rust_proven: BTreeSet::new(),
         }
     }
 
@@ -574,6 +579,12 @@ impl PointsToResult {
     /// container is proven to be touched only through modelled calls.
     pub fn rust_slot(&self, call: SsaValue) -> Option<HeapSlot> {
         self.rust_slots.get(&call).copied()
+    }
+
+    /// Rust: true when every object in `set` is a proven local map or
+    /// vector (see [`Self::rust_slot`]).
+    pub fn rust_proven(&self, set: &PointsToSet) -> bool {
+        !set.is_empty() && set.iter().all(|id| self.rust_proven.contains(id))
     }
 
     /// Look up the points-to set for an SSA value.
@@ -873,13 +884,17 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
     if !java_generic_maps.is_empty() {
         retain_local_java_maps(body, &mut pts, &java_generic_maps);
     }
-    let rust_slots = if lang == Some(Lang::Rust) {
+    let proven = if lang == Some(Lang::Rust) {
         crate::ssa::rust_collections::prove(body, cfg, &mut pts)
     } else {
-        BTreeMap::new()
+        Default::default()
     };
 
-    PointsToResult { pts, rust_slots }
+    PointsToResult {
+        pts,
+        rust_slots: proven.slots,
+        rust_proven: proven.objects,
+    }
 }
 
 /// Keep generic Java maps in the scalar taint model when they leave the

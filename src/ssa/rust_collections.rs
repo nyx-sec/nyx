@@ -14,15 +14,18 @@
 //!
 //! Any other use (passed to a call, borrowed into a field or binding,
 //! returned, captured by a closure, merged at a phi, a method outside the
-//! list, a non-literal position for a vector mutation, a mutation in another
-//! block) leaves the collection with the coarse `HeapSlot::Elements` model,
-//! where every read sees every write.
+//! list, a call in a branch or loop header that may change it, any other
+//! node that names it without an instruction using it, a non-literal
+//! position for a vector mutation, a mutation in another block) leaves the
+//! collection with the coarse `HeapSlot::Elements` model, where every read
+//! sees every write.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::heap::{HeapObjectId, HeapSlot, MAX_TRACKED_INDICES, PointsToSet, hash_const_key};
 use super::ir::{SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::cfg::{Cfg, NodeInfo, RustCollectionCall};
+use petgraph::graph::NodeIndex;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -112,16 +115,19 @@ struct Use<'a> {
     info: &'a NodeInfo,
 }
 
-/// Prove which Rust maps and vectors keep per-element slots and return the
-/// slot of every call on them that reads or writes one element.  Vector
+/// Rust collections proven by [`prove`] and the element slot of every call
+/// on them that reads or writes one element.
+#[derive(Default)]
+pub(super) struct Proven {
+    pub(super) objects: BTreeSet<HeapObjectId>,
+    pub(super) slots: BTreeMap<SsaValue, HeapSlot>,
+}
+
+/// Prove which Rust maps and vectors keep per-element slots.  Vector
 /// literals that are not proven lose their points-to entry, so they keep
 /// the scalar model they had before.
-pub(super) fn prove(
-    body: &SsaBody,
-    cfg: &Cfg,
-    pts: &mut HashMap<SsaValue, PointsToSet>,
-) -> BTreeMap<SsaValue, HeapSlot> {
-    let mut slots = BTreeMap::new();
+pub(super) fn prove(body: &SsaBody, cfg: &Cfg, pts: &mut HashMap<SsaValue, PointsToSet>) -> Proven {
+    let mut proven_out = Proven::default();
     let mut dropped: Vec<HeapObjectId> = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
         for (pos, inst) in block.body.iter().enumerate() {
@@ -150,7 +156,10 @@ pub(super) fn prove(
                 Kind::Vec(len) => vec_slots(&uses, bi, pos, len),
             });
             match proven {
-                Some(found) => slots.extend(found),
+                Some(found) => {
+                    proven_out.objects.insert(obj);
+                    proven_out.slots.extend(found);
+                }
                 None if is_vec_literal(info) => dropped.push(obj),
                 None => {}
             }
@@ -173,11 +182,12 @@ pub(super) fn prove(
             !set.is_empty()
         });
     }
-    slots
+    proven_out
 }
 
 /// Every use of `obj`, each a modelled call on it as receiver, in block and
-/// instruction order.  `None` as soon as one use is anything else.
+/// instruction order.  `None` as soon as one use is anything else, or when
+/// a node names the collection without an instruction that shows it.
 fn uses_of<'a>(
     body: &SsaBody,
     cfg: &'a Cfg,
@@ -188,6 +198,48 @@ fn uses_of<'a>(
     // A value that may also name another collection is not tracked.
     if pts.values().any(|p| p.len() > 1 && p.contains(obj)) {
         return None;
+    }
+    // Copy propagation folds a binding such as `let g = &mut v[0];` into
+    // `v`, so a call on `g` would read as a call on the collection.  Each
+    // modelled call must name the collection itself, and that name must
+    // denote nothing else in the body (`let v = &mut v[0];` shadows it).
+    let own: BTreeSet<&str> = body
+        .value_defs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| holds(SsaValue(i as u32)))
+        .filter_map(|(_, d)| d.var_name.as_deref())
+        .collect();
+    if body.value_defs.iter().enumerate().any(|(i, d)| {
+        !holds(SsaValue(i as u32)) && d.var_name.as_deref().is_some_and(|n| own.contains(n))
+    }) {
+        return None;
+    }
+    // A node that names the collection but has no instruction using it (a
+    // branch or loop header, a match guard, a `break` value, a binding that
+    // copy propagation folded away) may change it unseen.  Only a header
+    // whose possible writes were listed and leave the collection alone is
+    // accepted.
+    let shown: BTreeSet<NodeIndex> = body
+        .blocks
+        .iter()
+        .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+        .filter(|inst| inst_mentions(inst, &holds))
+        .map(|inst| inst.cfg_node)
+        .collect();
+    for idx in cfg.node_indices() {
+        let n = &cfg[idx];
+        if let Some(RustCollectionCall::HeaderWrites(writes)) = &n.call.rust_collection {
+            if writes.iter().any(|w| own.contains(&**w)) {
+                return None;
+            }
+            continue;
+        }
+        let names_it = n.taint.uses.iter().any(|u| own.contains(u.as_str()))
+            || n.call.receiver.as_deref().is_some_and(|r| own.contains(r));
+        if names_it && !shown.contains(&idx) {
+            return None;
+        }
     }
     let mut out = Vec::new();
     for (bi, block) in body.blocks.iter().enumerate() {
@@ -205,10 +257,28 @@ fn uses_of<'a>(
             let SsaOp::Call { args, receiver, .. } = &inst.op else {
                 return None;
             };
-            if args.iter().flatten().any(|&v| holds(v)) || !receiver.is_some_and(holds) {
+            let info = cfg.node_weight(inst.cfg_node)?;
+            // A call without arguments (`v.len()`) lowers every use of its
+            // node as one argument group, the receiver among them.  A
+            // modelled call is its statement's whole value, so that receiver
+            // is the only mention of the collection.
+            let receiver_only = info.call.arg_uses.is_empty();
+            if !receiver.is_some_and(holds)
+                || args
+                    .iter()
+                    .flatten()
+                    .any(|&v| holds(v) && !(receiver_only && Some(v) == *receiver))
+            {
                 return None;
             }
-            let info = cfg.node_weight(inst.cfg_node)?;
+            if info
+                .call
+                .receiver
+                .as_deref()
+                .is_some_and(|r| !own.contains(r))
+            {
+                return None;
+            }
             let method = receiver_method(info)?;
             out.push(Use {
                 block: bi,

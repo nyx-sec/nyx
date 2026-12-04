@@ -550,14 +550,14 @@ fn rust_fixture(params: &str, body: &str) -> String {
 fn rust_map_read_of_other_literal_key_is_clean() {
     let src = rust_fixture(
         "",
-        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
     );
     assert_taint_clean("rust", &src);
 }
 
 #[test]
 fn rust_map_inline_source_under_other_key_is_clean() {
-    let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"user\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
+    let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"name\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
     assert_taint_clean("rust", src);
 }
 
@@ -565,14 +565,14 @@ fn rust_map_inline_source_under_other_key_is_clean() {
 fn rust_map_read_of_same_literal_key_is_tainted() {
     let src = rust_fixture(
         "",
-        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"user\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"name\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
     );
     assert_taint_fires("rust", &src);
 }
 
 #[test]
 fn rust_map_inline_source_read_back_is_tainted() {
-    let src = "use std::collections::HashMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    let p = m.get(\"user\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
+    let src = "use std::collections::HashMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    let p = m.get(\"name\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
     assert_taint_fires("rust", src);
 }
 
@@ -582,7 +582,7 @@ fn rust_map_read_through_non_literal_key_is_tainted() {
         let src = rust_fixture(
             ", k: &str",
             &format!(
-                "    let key = \"safe\";\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get({key}).unwrap();\n    let _ = std::fs::read_to_string(p);\n"
+                "    let key = \"cfg\";\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get({key}).unwrap();\n    let _ = std::fs::read_to_string(p);\n"
             ),
         );
         assert_taint_fires("rust", &src);
@@ -593,7 +593,7 @@ fn rust_map_read_through_non_literal_key_is_tainted() {
 fn rust_map_iteration_is_tainted() {
     let src = rust_fixture(
         "",
-        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    for v in m.values() {\n        let _ = std::fs::read_to_string(v);\n    }\n",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    for v in m.values() {\n        let _ = std::fs::read_to_string(v);\n    }\n",
     );
     assert_taint_fires("rust", &src);
 }
@@ -604,21 +604,21 @@ fn rust_map_that_escapes_keeps_whole_container_taint() {
         // Passed by `&mut` to a helper that may move values between keys.
         "    shuffle(&mut m);\n",
         // Captured by a closure.
-        "    let mut f = || { let u = m.remove(\"user\").unwrap(); m.insert(\"safe\", u); };\n    f();\n",
+        "    let mut f = || { let u = m.remove(\"name\").unwrap(); m.insert(\"cfg\", u); };\n    f();\n",
         // Captured by a closure passed straight to a call.
-        "    (0..1).for_each(|_| { let u = m.remove(\"user\").unwrap(); m.insert(\"safe\", u); });\n",
+        "    (0..1).for_each(|_| { let u = m.remove(\"name\").unwrap(); m.insert(\"cfg\", u); });\n",
         // Borrowed into another binding.
-        "    let alias = &mut m;\n    let u = alias.remove(\"user\").unwrap();\n    alias.insert(\"safe\", u);\n",
+        "    let alias = &mut m;\n    let u = alias.remove(\"name\").unwrap();\n    alias.insert(\"cfg\", u);\n",
     ];
     for tail in tails {
         let src = rust_fixture(
             "",
             &format!(
-                "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n{tail}    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n"
+                "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n{tail}    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n"
             ),
         );
         let src = format!(
-            "{src}fn shuffle(m: &mut HashMap<&'static str, String>) {{\n    let u = m.remove(\"user\").unwrap();\n    m.insert(\"safe\", u);\n}}\n"
+            "{src}fn shuffle(m: &mut HashMap<&'static str, String>) {{\n    let u = m.remove(\"name\").unwrap();\n    m.insert(\"cfg\", u);\n}}\n"
         );
         assert_taint_fires("rust", &src);
     }
@@ -628,7 +628,7 @@ fn rust_map_that_escapes_keeps_whole_container_taint() {
 fn rust_vec_read_after_tainted_element_removed_is_clean() {
     let src = rust_fixture(
         "",
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    paths.push(\"/safe/fallback.txt\".to_string());\n    paths.remove(1);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    paths.push(user);\n    paths.push(\"/srv/b.txt\".to_string());\n    paths.remove(1);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
     );
     assert_taint_clean("rust", &src);
 }
@@ -637,7 +637,7 @@ fn rust_vec_read_after_tainted_element_removed_is_clean() {
 fn rust_vec_read_of_element_shifted_by_remove_is_tainted() {
     let src = rust_fixture(
         "",
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    paths.remove(0);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    paths.push(user);\n    paths.remove(0);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
     );
     assert_taint_fires("rust", &src);
 }
@@ -646,15 +646,17 @@ fn rust_vec_read_of_element_shifted_by_remove_is_tainted() {
 fn rust_vec_with_unmodelled_writes_keeps_whole_container_taint() {
     let bodies = [
         // Iteration reads every element.
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    for p in paths.iter() {\n        let _ = std::fs::read_to_string(p);\n    }\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    paths.push(user);\n    for p in paths.iter() {\n        let _ = std::fs::read_to_string(p);\n    }\n",
         // A closure reorders the elements.
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    let mut rot = || paths.rotate_left(1);\n    rot();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    paths.push(user);\n    let mut rot = || paths.rotate_left(1);\n    rot();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
         // An insert inside a loop runs an unknown number of times.
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    for _ in 0..2 {\n        paths.insert(0, user.clone());\n    }\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    for _ in 0..2 {\n        paths.insert(0, user.clone());\n    }\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
         // A method outside the model.
-        "    let mut paths = Vec::new();\n    paths.push(\"/safe\".to_string());\n    paths.push(user);\n    let _ = std::fs::read_to_string(paths.join(\"/\"));\n",
+        "    let mut paths = Vec::new();\n    paths.push(\"/srv\".to_string());\n    paths.push(user);\n    let _ = std::fs::read_to_string(paths.join(\"/\"));\n",
         // A removal at a position that is not a literal.
-        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    let i = paths.len() - 2;\n    paths.remove(i);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    paths.push(user);\n    let i = paths.len() - 2;\n    paths.remove(i);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        // A second call on the vector in the same statement.
+        "    let mut paths = Vec::new();\n    paths.push(\"/srv/a.txt\".to_string());\n    paths.push(user);\n    let n = paths.len() + paths.remove(0).len();\n    let path = &paths[0];\n    let _ = (n, std::fs::read_to_string(path));\n",
     ];
     for body in bodies {
         assert_taint_fires("rust", &rust_fixture("", body));
@@ -665,9 +667,66 @@ fn rust_vec_with_unmodelled_writes_keeps_whole_container_taint() {
 fn rust_vec_literal_element_taint_is_kept() {
     let bodies = [
         "    let paths = vec![user];\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
-        "    let paths = vec![\"/safe\".to_string(), user.clone()];\n    let path = &paths[1];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let paths = vec![\"/srv\".to_string(), user.clone()];\n    let path = &paths[1];\n    let _ = std::fs::read_to_string(path);\n",
         "    let paths = vec![user.clone()];\n    let path = paths.first().unwrap();\n    let _ = std::fs::read_to_string(path);\n",
-        "    let mut paths = vec![user, \"/safe\".to_string()];\n    paths.pop();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![user, \"/srv\".to_string()];\n    paths.pop();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    ];
+    for body in bodies {
+        assert_taint_fires("rust", &rust_fixture("", body));
+    }
+}
+
+#[test]
+fn rust_reads_without_arguments_keep_element_slots() {
+    let bodies = [
+        // `pop` drops the tainted element and `last` reads the other one.
+        "    let mut paths = Vec::new();\n    paths.push(\"/srv/a.txt\".to_string());\n    paths.push(user);\n    paths.pop();\n    let path = paths.last().unwrap();\n    let _ = std::fs::read_to_string(path);\n",
+        // Size checks do not touch the elements.
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"name\", user);\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let n = m.len();\n    if m.contains_key(\"name\") && !m.is_empty() {\n        let p = m.get(\"cfg\").unwrap();\n        let _ = (n, std::fs::read_to_string(p));\n    }\n",
+        "    let mut paths = Vec::new();\n    paths.push(\"/srv/a.txt\".to_string());\n    paths.push(user);\n    match 1 {\n        _ if paths.is_empty() => return,\n        _ => {}\n    }\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    ];
+    for body in bodies {
+        assert_taint_clean("rust", &rust_fixture("", body));
+    }
+    let src = rust_fixture(
+        "",
+        "    let mut paths = Vec::new();\n    paths.push(\"/srv/a.txt\".to_string());\n    paths.push(user);\n    let path = paths.pop().unwrap();\n    let _ = std::fs::read_to_string(path);\n",
+    );
+    assert_taint_fires("rust", &src);
+}
+
+#[test]
+fn rust_collection_changed_in_a_header_keeps_whole_container_taint() {
+    let pushes = "    let mut paths = Vec::new();\n    paths.push(\"/srv/a.txt\".to_string());\n    paths.push(user);\n";
+    let read = "    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n";
+    let headers = [
+        "    if paths.remove(0).is_empty() {\n        return;\n    }\n",
+        "    while paths.remove(0).is_empty() {}\n",
+        "    let r = &mut paths;\n    if r.remove(0).is_empty() {\n        return;\n    }\n",
+        "    if rotate(&mut paths) {\n        return;\n    }\n",
+        // Condition operands, match guards and `break` values have no
+        // instruction of their own either.
+        "    if paths.len() > 1 && paths.remove(0).is_empty() {\n        return;\n    }\n",
+        "    match 1 {\n        _ if paths.remove(0).is_empty() => return,\n        _ => {}\n    }\n",
+        "    let n = loop {\n        break paths.remove(0).len();\n    };\n    let _ = n;\n",
+    ];
+    for header in headers {
+        let src = format!(
+            "{}fn rotate(v: &mut Vec<String>) -> bool {{\n    v.rotate_left(1);\n    false\n}}\n",
+            rust_fixture("", &format!("{pushes}{header}{read}"))
+        );
+        assert_taint_fires("rust", &src);
+    }
+}
+
+#[test]
+fn rust_collection_written_outside_the_heap_stays_tainted() {
+    let bodies = [
+        // Values replaced through `iter_mut`.
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    for (_, v) in m.iter_mut() {\n        *v = user.clone();\n    }\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
+        "    let mut paths = vec![\"/srv/a.txt\".to_string()];\n    for p in paths.iter_mut() {\n        *p = user.clone();\n    }\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        // An element borrowed mutably.
+        "    let mut groups = vec![Vec::new()];\n    let g = &mut groups[0];\n    g.push(user);\n    let first = &groups[0];\n    let _ = std::fs::read_to_string(&first[0]);\n",
     ];
     for body in bodies {
         assert_taint_fires("rust", &rust_fixture("", body));

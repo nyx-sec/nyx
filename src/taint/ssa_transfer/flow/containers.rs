@@ -558,11 +558,13 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
         } else {
             None
         };
+    let by_callee = classify_container_op(callee, lang);
+    // The read was a plain call before (`m.get(k).unwrap()`), which carried
+    // the receiver's and the arguments' taint.
+    let rust_method_op = rust_method.and_then(|m| classify_container_op(m, lang));
+    let was_plain_call = by_callee.is_none() && rust_method_op.is_some();
     let mut is_builder_store = false;
-    let op = match rust_method
-        .and_then(|m| classify_container_op(m, lang))
-        .or_else(|| classify_container_op(callee, lang))
-    {
+    let op = match rust_method_op.or(by_callee) {
         Some(op) => op,
         None => match java_builder_store_op(info, args, receiver, transfer, callee, state) {
             Some(op) => {
@@ -800,6 +802,26 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                             uses_summary: false,
                         },
                     );
+                }
+                // Rust: a collection not proven by `ssa::rust_collections`
+                // can be written where the heap does not record it (a helper
+                // taking `&mut`, an out-parameter source), and that taint
+                // sits on the collection's own value.  Read it too, as the
+                // copy or plain call this read used to be did.
+                if lang == Lang::Rust
+                    && !transfer
+                        .points_to
+                        .is_some_and(|result| result.rust_proven(&pts))
+                {
+                    let mut extra: Vec<SsaValue> = vec![container_val];
+                    if was_plain_call {
+                        extra.extend(args.iter().flatten().copied());
+                    }
+                    for v in extra {
+                        if let Some(taint) = state.get(v).cloned() {
+                            merge_taint_into(state, inst.value, taint.caps, &taint.origins);
+                        }
+                    }
                 }
                 return true;
             }

@@ -352,13 +352,19 @@ pub struct CallMeta {
 /// vectors reads (`ssa::rust_collections`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RustCollectionCall {
-    /// `recv.method(..)`, alone or under `.unwrap()` / `.expect(..)`, where
-    /// `recv` is the plain identifier in `receiver` and `arg_uses` /
-    /// `arg_string_literals` describe this call's own arguments.
+    /// `recv.method(..)`, alone or under `.unwrap()` / `.expect(..)`, as the
+    /// whole value of its statement, where `recv` is the plain identifier in
+    /// `receiver` and `arg_uses` / `arg_string_literals` describe this call's
+    /// own arguments.
     Method(Box<str>),
     /// `vec![a, b, ..]` with this many elements (never the `vec![x; n]`
     /// form, whose length is not known).
     VecLiteral(u32),
+    /// A branch or loop header, condition operand or match guard whose
+    /// expression may change these locals (`if v.remove(0).is_empty()`); an
+    /// empty list when it changes none.  Such a node has no SSA instruction
+    /// of its own, so the pass reads its writes from here.
+    HeaderWrites(Box<[Box<str>]>),
 }
 
 /// Recorded provenance of a callback-nested inner sink call whose `Sink` label
