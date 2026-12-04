@@ -5,7 +5,7 @@ use crate::taint::ssa_transfer::branch::validation::{
     apply_charset_binding_narrowing, apply_equality_literal_narrowing,
     apply_input_validator_branch_narrowing, apply_membership_result_narrowing,
     apply_validation_err_check_narrowing, charset_tested_value, clear_cap_alias_aware,
-    clear_value_cap,
+    clear_value_and_arm_copies, clear_value_cap,
 };
 use crate::taint::ssa_transfer::calls::confinement::apply_summary_confinement_narrowing;
 use crate::taint::ssa_transfer::*;
@@ -131,7 +131,7 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     } else {
                         &mut true_state
                     };
-                    clear_value_cap(passing, value, check.caps);
+                    clear_value_and_arm_copies(passing, value, check.caps, transfer.base_aliases);
                 }
 
                 if let Some(value) = cond_info
@@ -333,6 +333,7 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                         ssa,
                         cfg,
                         block.id,
+                        transfer.base_aliases,
                     );
                 }
                 // Go comma-ok allowlist: `_, ok := allowed[cmd]; if !ok`.

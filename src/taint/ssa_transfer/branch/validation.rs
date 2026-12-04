@@ -91,6 +91,7 @@ pub(in crate::taint::ssa_transfer) fn apply_charset_binding_narrowing(
     ssa: &SsaBody,
     cfg: &Cfg,
     block: BlockId,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
 ) {
     let [result_name] = cond_info.condition_vars.as_slice() else {
         return;
@@ -145,7 +146,29 @@ pub(in crate::taint::ssa_transfer) fn apply_charset_binding_narrowing(
     } else {
         true_state
     };
-    clear_value_cap(passing, subject, binding.caps);
+    clear_value_and_arm_copies(passing, subject, binding.caps, base_aliases);
+}
+
+/// [`clear_value_cap`] on `value` and on every Rust `if` or `match` arm copy
+/// of it (`cmd` in `let cmd = if c { s } else { return }`), which holds the
+/// same value but is kept apart by copy propagation.
+pub(in crate::taint::ssa_transfer) fn clear_value_and_arm_copies(
+    state: &mut SsaTaintState,
+    value: SsaValue,
+    cap: Cap,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+) {
+    let mut stack: SmallVec<[SsaValue; 4]> = smallvec::smallvec![value];
+    let mut seen = stack.clone();
+    while let Some(v) = stack.pop() {
+        clear_value_cap(state, v, cap);
+        for copy in base_aliases.into_iter().flat_map(|a| a.arm_copies_of(v)) {
+            if !seen.contains(&copy) {
+                seen.push(copy);
+                stack.push(copy);
+            }
+        }
+    }
 }
 
 /// The value a Rust per-character allow-list condition tested, as it stands
