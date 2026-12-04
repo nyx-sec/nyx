@@ -118,3 +118,54 @@ fn maybe_collect_route(
         middleware_calls,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_analysis::config::build_auth_rules;
+    use crate::auth_analysis::extract::common::collect_top_level_units;
+    use crate::utils::config::Config;
+    use tree_sitter::Parser;
+
+    fn run(src: &str) -> AuthorizationModel {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(
+                tree_sitter_javascript::LANGUAGE,
+            ))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let bytes = src.as_bytes();
+        let rules = build_auth_rules(&Config::default(), "javascript");
+        let mut model = AuthorizationModel {
+            lang: "javascript".into(),
+            ..Default::default()
+        };
+        collect_top_level_units(tree.root_node(), bytes, &rules, &mut model);
+        ExpressExtractor.extract(&tree, bytes, Path::new("routes.js"), &rules, &mut model);
+        model
+    }
+
+    #[test]
+    fn route_middleware_sits_between_path_and_handler() {
+        let model = run(r#"const express = require('express');
+const router = express.Router();
+router.get('/admin', requireAdmin, (req, res) => res.send('admin'));
+router.get('/open', (req, res) => res.send('open'));
+router.get();
+router.get('/no-handler');
+"#);
+        let routes: Vec<(&str, &[String])> = model
+            .routes
+            .iter()
+            .map(|r| (r.path.as_str(), r.middleware.as_slice()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("/admin", &["requireAdmin".to_string()][..]),
+                ("/open", &[][..]),
+            ]
+        );
+    }
+}
