@@ -1,5 +1,5 @@
 {
-  "description": "A restart whose program or argv can also come from a parameter is not a plain self re-exec and still reports the spawn",
+  "description": "A restart whose program or argv can come from elsewhere is not a plain self re-exec and still reports the spawn",
   "tags": [
     "cfg",
     "cmdi",
@@ -32,6 +32,18 @@
       ],
       "evidence_contains": [],
       "notes": "argv appends the extra parameter to os.Args"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        35,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "os.Args[0] is whatever the starting process put there, and any file can assign os.Args, so exec.LookPath(os.Args[0]) is not proven to be this program"
     }
   ]
 }

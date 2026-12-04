@@ -29,20 +29,47 @@ pub(crate) fn suppresses_finding(ctx: &AnalysisContext, tree: &Tree, finding: &C
     if ctx.cfg.node_weight(sink).is_none() || taint_confirms_sink(ctx, sink) {
         return false;
     }
-    reexecs_self(ctx, tree, sink)
-        || sink_payload_uses_constant_with(ctx, sink, &|pos| {
-            argument(ctx, tree, sink, pos).is_some_and(crate::labels::go_composite_of_literals)
-        })
+    reexecs_self(ctx, tree, sink) || literal_payload(ctx, tree, sink)
 }
 
-/// Positional argument `pos` of the call a sink node's label names: the call
-/// at the node's classification span whose callee reads like the node's.
-fn argument<'t>(
-    ctx: &AnalysisContext,
-    tree: &'t Tree,
-    sink: NodeIndex,
-    pos: usize,
-) -> Option<Node<'t>> {
+/// Whether the sink's call takes only constants at its payload positions,
+/// with a composite literal of literals counting as one.  The node's
+/// argument facts describe one call, so every other spawn in the statement
+/// must be one that cannot run a command (`e1, e2 := syscall.Exec(sh,
+/// []string{"sh", "-c", "date"}, nil), syscall.Exec(sh, []string{"sh",
+/// "-c", script}, nil)` keeps the finding).
+fn literal_payload(ctx: &AnalysisContext, tree: &Tree, sink: NodeIndex) -> bool {
+    let Some(call) = sink_call(ctx, tree, sink) else {
+        return false;
+    };
+    let Some(stmt) = statement(ctx, tree, sink) else {
+        return false;
+    };
+    let code = ctx.source_bytes;
+    let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
+    if !crate::labels::go_spawn_calls_all(stmt, code, extra, |c| {
+        c.id() == call.id() || crate::labels::go_spawn_call_is_benign(c, code)
+    }) {
+        return false;
+    }
+    let args: Vec<Node> = call
+        .child_by_field_name("arguments")
+        .map(|list| {
+            let mut cursor = list.walk();
+            list.named_children(&mut cursor)
+                .filter(|n| n.kind() != "comment")
+                .collect()
+        })
+        .unwrap_or_default();
+    sink_payload_uses_constant_with(ctx, sink, &|pos| {
+        args.get(pos)
+            .is_some_and(|a| crate::labels::go_composite_of_literals(*a))
+    })
+}
+
+/// The call a sink node's label names: the call at the node's
+/// classification span whose callee reads like the node's.
+fn sink_call<'t>(ctx: &AnalysisContext, tree: &'t Tree, sink: NodeIndex) -> Option<Node<'t>> {
     let info = &ctx.cfg[sink];
     let callee = info.call.callee.as_deref()?;
     let (start, end) = info.classification_span();
@@ -57,12 +84,7 @@ fn argument<'t>(
                 .and_then(|f| f.utf8_text(ctx.source_bytes).ok())
                 == Some(callee)
         {
-            let args = node.child_by_field_name("arguments")?;
-            let mut cursor = args.walk();
-            return args
-                .named_children(&mut cursor)
-                .filter(|c| c.kind() != "comment")
-                .nth(pos);
+            return Some(node);
         }
         if node.kind() != "func_literal" {
             let mut cursor = node.walk();
@@ -72,15 +94,25 @@ fn argument<'t>(
     None
 }
 
+/// The syntax node a sink node's statement spans.
+fn statement<'t>(ctx: &AnalysisContext, tree: &'t Tree, sink: NodeIndex) -> Option<Node<'t>> {
+    let (start, end) = ctx.cfg[sink].ast.span;
+    if start >= end || end > ctx.source_bytes.len() {
+        return None;
+    }
+    tree.root_node().descendant_for_byte_range(start, end)
+}
+
 /// Whether the sink statement spawns the running program's own executable
-/// with its own arguments, as a graceful restart does
-/// (`argv0, _ := exec.LookPath(os.Args[0]); os.StartProcess(argv0, os.Args,
-/// attr)`).  The program must hold the executable on every SSA definition
-/// that reaches the call (`os.Args[0]`, `os.Executable()`, through
-/// `exec.LookPath`, `filepath.Abs`, `filepath.EvalSymlinks` or
-/// `filepath.Clean`) and every argv entry must be `os.Args`, a slice of it or
-/// a literal (see `crate::labels::go_spawn_reexecs_self`).  Any other spawn
-/// in the statement must be one that cannot run a command.
+/// with its own arguments, as a graceful restart does (`self, _ :=
+/// os.Executable(); syscall.Exec(self, os.Args, env)`).  The program must
+/// hold the path `os.Executable()` returns on every SSA definition that
+/// reaches the call, possibly through `exec.LookPath`, `filepath.Abs`,
+/// `filepath.EvalSymlinks` or `filepath.Clean`, and every argv entry must be
+/// `os.Args`, a slice or element of it, or a literal (see
+/// `crate::labels::go_spawn_reexecs_self`).  Each variable followed must have
+/// no assignment the SSA form misses (`crate::labels::go_local_writes_visible`).
+/// Any other spawn in the statement must be one that cannot run a command.
 fn reexecs_self(ctx: &AnalysisContext, tree: &Tree, sink: NodeIndex) -> bool {
     let info = &ctx.cfg[sink];
     let sink_caps = info
@@ -105,11 +137,7 @@ fn reexecs_self(ctx: &AnalysisContext, tree: &Tree, sink: NodeIndex) -> bool {
     else {
         return false;
     };
-    let (start, end) = info.ast.span;
-    if start >= end || end > ctx.source_bytes.len() {
-        return false;
-    }
-    let Some(stmt) = tree.root_node().descendant_for_byte_range(start, end) else {
+    let Some(stmt) = statement(ctx, tree, sink) else {
         return false;
     };
     let cx = OwnExecutable {
@@ -159,7 +187,8 @@ struct OwnExecutable<'a, 't> {
 
 impl<'t> OwnExecutable<'_, 't> {
     /// Whether every value among `operands` that holds the name `ident`
-    /// reads holds the executable.  `false` when none holds that name.
+    /// reads holds the executable.  `false` when none holds that name, or
+    /// when the variable can change where its SSA definitions do not show.
     fn names_own_executable(
         &self,
         operands: &[SsaValue],
@@ -170,6 +199,9 @@ impl<'t> OwnExecutable<'_, 't> {
         let Ok(name) = ident.utf8_text(self.ctx.source_bytes) else {
             return false;
         };
+        if !crate::labels::go_local_writes_visible(ident, self.ctx.source_bytes) {
+            return false;
+        }
         let held: Vec<SsaValue> = operands
             .iter()
             .copied()

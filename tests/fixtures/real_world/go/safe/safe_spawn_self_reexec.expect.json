@@ -17,10 +17,10 @@
       "must_not_match": true,
       "line_range": [
         1,
-        65
+        73
       ],
       "evidence_contains": [],
-      "notes": "the program is os.Args[0] or os.Executable(), possibly through exec.LookPath or filepath.EvalSymlinks, and argv is os.Args or literals"
+      "notes": "the program is the path os.Executable() returns, possibly through exec.LookPath or filepath.EvalSymlinks, and argv is os.Args, its elements or literals"
     },
     {
       "rule_id": "taint-unsanitised-flow",
@@ -29,7 +29,7 @@
       "must_not_match": true,
       "line_range": [
         1,
-        65
+        73
       ],
       "evidence_contains": [],
       "notes": "no caller data reaches the spawn"

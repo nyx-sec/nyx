@@ -8,7 +8,11 @@ import (
 )
 
 func restart(files []*os.File, dir string) (int, error) {
-	argv0, err := exec.LookPath(os.Args[0])
+	self, err := os.Executable()
+	if err != nil {
+		return 0, err
+	}
+	argv0, err := exec.LookPath(self)
 	if err != nil {
 		return 0, err
 	}
@@ -45,7 +49,11 @@ func fork(attr *syscall.ProcAttr) (int, error) {
 }
 
 func child(attr *os.ProcAttr) error {
-	_, err := os.StartProcess(os.Args[0], []string{os.Args[0], "-child"}, attr)
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	_, err = os.StartProcess(self, []string{os.Args[0], "-child"}, attr)
 	return err
 }
 

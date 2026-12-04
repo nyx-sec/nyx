@@ -2051,12 +2051,11 @@ pub fn spawn_calls_all(
 
 /// True when the Go process spawn `call` re-executes the running program
 /// with its own arguments: the program is the process's own executable
-/// ([`expr_is_own_executable`]) and every argv entry is `os.Args`, a slice of
-/// it, a string literal or the executable again.  Whoever chose those
-/// arguments already chose how this program was started, so the spawn runs
-/// nothing they could not run before (a graceful restart).  `resolve`
-/// decides whether an identifier is bound to the executable; the syntax
-/// alone proves only inline forms such as `exec.Command(os.Args[0], "-child")`.
+/// ([`expr_is_own_executable`]) and every argv entry is `os.Args`, a slice or
+/// element of it, a string literal or the executable again.  Whoever chose
+/// those arguments already chose how this program was started, so the spawn
+/// runs nothing they could not run before (a graceful restart).  `resolve`
+/// decides whether an identifier is bound to the executable.
 pub fn spawn_reexecs_self(
     call: tree_sitter::Node,
     code: &[u8],
@@ -2086,7 +2085,9 @@ pub fn spawn_reexecs_self(
             is_own_args(*argv, code)
                 || composite_elements(*argv).is_some_and(|elements| {
                     elements.iter().all(|e| {
-                        is_string_literal(e.kind()) || expr_is_own_executable(*e, code, resolve)
+                        is_string_literal(e.kind())
+                            || is_own_args_element(*e, code)
+                            || expr_is_own_executable(*e, code, resolve)
                     })
                 })
         })
@@ -2094,8 +2095,10 @@ pub fn spawn_reexecs_self(
 }
 
 /// True when the Go expression `expr` is the running program's own
-/// executable: `os.Args[0]`, `filepath.Clean` of one, or an identifier
-/// `resolve` proves is bound to one.
+/// executable: an identifier `resolve` proves is bound to the path
+/// `os.Executable()` returns, or `filepath.Clean` of one.  `os.Args[0]` is
+/// not: the process that started this one chose it, and any file of the
+/// program can assign `os.Args` before the spawn reads it.
 pub fn expr_is_own_executable(
     expr: tree_sitter::Node,
     code: &[u8],
@@ -2105,13 +2108,6 @@ pub fn expr_is_own_executable(
         "parenthesized_expression" => expr
             .named_child(0)
             .is_some_and(|e| expr_is_own_executable(e, code, resolve)),
-        "index_expression" => {
-            expr.child_by_field_name("operand")
-                .is_some_and(|o| is_os_args(o, code))
-                && expr.child_by_field_name("index").is_some_and(|i| {
-                    i.kind() == "int_literal" && i.utf8_text(code).ok() == Some("0")
-                })
-        }
         "call_expression" => {
             package_call(expr, code) == Some(("filepath", "Clean")) && {
                 let args = call_arguments(expr);
@@ -2299,6 +2295,107 @@ fn is_own_args(node: tree_sitter::Node, code: &[u8]) -> bool {
             && node
                 .child_by_field_name("operand")
                 .is_some_and(|o| is_os_args(o, code)))
+}
+
+/// One element of `os.Args` (`os.Args[0]`).
+fn is_own_args_element(node: tree_sitter::Node, code: &[u8]) -> bool {
+    node.kind() == "index_expression"
+        && node
+            .child_by_field_name("operand")
+            .is_some_and(|o| is_os_args(o, code))
+}
+
+/// True when the Go identifier `ident` reads a local variable whose every
+/// assignment the SSA form of its function shows: one declaration in the
+/// enclosing function declaration binds the name, that declaration is in
+/// scope at `ident`, nothing takes the variable's address, and no function
+/// literal assigns it.  A shadowing declaration (`if self, err :=
+/// os.Executable(); ...`), a pointer (`p := &self; *p = q`) or a closure
+/// (`func() { self = q }()`) changes the variable where its SSA definitions
+/// do not show it.
+pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
+    let Ok(name) = ident.utf8_text(code) else {
+        return false;
+    };
+    if ident.kind() != "identifier" || name == "_" || !name_bound_locally(ident, name, code) {
+        return false;
+    }
+    let mut function = ident;
+    while !matches!(
+        function.kind(),
+        "function_declaration" | "method_declaration"
+    ) {
+        let Some(parent) = function.parent() else {
+            return false;
+        };
+        function = parent;
+    }
+    let names = |node: tree_sitter::Node, field: &str| {
+        let mut cursor = node.walk();
+        node.children_by_field_name(field, &mut cursor)
+            .filter(|n| n.utf8_text(code).ok() == Some(name))
+            .count()
+    };
+    let mut declarations = 0;
+    let mut stack = vec![(function, false)];
+    while let Some((node, in_literal)) = stack.pop() {
+        match node.kind() {
+            "parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "type_parameter_declaration" => declarations += names(node, "name"),
+            "short_var_declaration"
+            | "range_clause"
+            | "receive_statement"
+            | "var_spec"
+            | "const_spec"
+            | "type_spec"
+            | "type_alias" => {
+                declarations += usize::from(declaration_binds(node, name, code));
+            }
+            "type_switch_statement" => {
+                declarations += usize::from(
+                    node.child_by_field_name("alias")
+                        .is_some_and(|a| identifiers_bind(a, name, code)),
+                );
+            }
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|o| o.kind() == "&") =>
+            {
+                let mut operand = node.child_by_field_name("operand");
+                while let Some(o) = operand
+                    && o.kind() == "parenthesized_expression"
+                {
+                    operand = o.named_child(0);
+                }
+                if operand.is_some_and(|o| identifiers_bind(o, name, code)) {
+                    return false;
+                }
+            }
+            "assignment_statement" if in_literal => {
+                if node
+                    .child_by_field_name("left")
+                    .is_some_and(|l| identifiers_bind(l, name, code))
+                {
+                    return false;
+                }
+            }
+            "inc_statement" | "dec_statement" if in_literal => {
+                if node
+                    .named_child(0)
+                    .is_some_and(|o| identifiers_bind(o, name, code))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        let in_literal = in_literal || node.kind() == "func_literal";
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor).map(|c| (c, in_literal)));
+    }
+    declarations == 1
 }
 
 /// Elements of a Go composite literal without keys (`[]string{"a", b}`).
@@ -2637,45 +2734,52 @@ mod tests {
         let reexecs = |b: &str, callee: &str| {
             let src = format!("package p\nfunc f(q, self string, env []string) {{ {b} }}\n");
             with_call(&src, callee, |c, code| {
-                super::spawn_reexecs_self(c, code, &mut |_| false)
+                super::spawn_reexecs_self(c, code, &mut |i| i.utf8_text(code).ok() == Some("self"))
             })
         };
         for (b, callee) in [
+            (r#"exec.Command(self, "-child", "--")"#, "exec.Command"),
+            ("exec.Command(self, os.Args[1:]...)", "exec.Command"),
             (
-                r#"exec.Command(os.Args[0], "-child", "--")"#,
-                "exec.Command",
-            ),
-            ("exec.Command(os.Args[0], os.Args[1:]...)", "exec.Command"),
-            (
-                "exec.CommandContext(ctx, filepath.Clean(os.Args[0]), os.Args[1:]...)",
+                "exec.CommandContext(ctx, filepath.Clean(self), os.Args[1:]...)",
                 "exec.CommandContext",
             ),
+            ("os.StartProcess(self, os.Args, attr)", "os.StartProcess"),
             (
-                "os.StartProcess(os.Args[0], os.Args, attr)",
-                "os.StartProcess",
+                r#"syscall.Exec(self, []string{os.Args[0], "-child"}, env)"#,
+                "syscall.Exec",
             ),
             (
-                r#"syscall.Exec(os.Args[0], []string{os.Args[0], "-child"}, env)"#,
-                "syscall.Exec",
+                r#"syscall.ForkExec(self, []string{self, "-child"}, attr)"#,
+                "syscall.ForkExec",
             ),
         ] {
             assert!(reexecs(b, callee), "{b}");
         }
         for (b, callee) in [
+            // `os.Args[0]` is whatever the starting process put there.
+            ("exec.Command(os.Args[0], os.Args[1:]...)", "exec.Command"),
+            (
+                "os.StartProcess(os.Args[0], os.Args, attr)",
+                "os.StartProcess",
+            ),
+            (
+                "exec.Command(filepath.Clean(os.Args[0]), os.Args[1:]...)",
+                "exec.Command",
+            ),
             ("exec.Command(os.Args[1], os.Args[2:]...)", "exec.Command"),
-            ("exec.Command(os.Args[0], q)", "exec.Command"),
-            (r#"exec.Command(os.Args[0], "-run="+q)"#, "exec.Command"),
+            ("exec.Command(self, q)", "exec.Command"),
+            (r#"exec.Command(self, "-run="+q)"#, "exec.Command"),
             (
-                "os.StartProcess(os.Args[0], []string{q}, attr)",
+                "os.StartProcess(self, []string{q}, attr)",
                 "os.StartProcess",
             ),
             (
-                "os.StartProcess(os.Args[0], append(os.Args, q), attr)",
+                "os.StartProcess(self, append(os.Args, q), attr)",
                 "os.StartProcess",
             ),
-            ("exec.Command(self, os.Args[1:]...)", "exec.Command"),
             (
-                "var os runner; os.StartProcess(os.Args[0], os.Args, nil)",
+                "var os runner; os.StartProcess(self, os.Args, nil)",
                 "os.StartProcess",
             ),
             ("exec.Command(q, os.Args[1:]...)", "exec.Command"),
@@ -2683,11 +2787,11 @@ mod tests {
             assert!(!reexecs(b, callee), "{b}");
         }
         // Self re-exec holds only while the file never writes `os.Args`.
-        let spawn = "os.StartProcess(os.Args[0], os.Args, attr)";
+        let spawn = "os.StartProcess(self, os.Args, attr)";
         for (before, reads) in [
             ("n := len(os.Args); _ = os.Args[n-1]", true),
             ("for _, a := range os.Args[1:] { _ = a }", true),
-            (r#"exec.Command(os.Args[0], os.Args[1:]...).Run()"#, true),
+            (r#"exec.Command(self, os.Args[1:]...).Run()"#, true),
             ("os.Args[1] = q", false),
             ("os.Args = append(os.Args, q)", false),
             ("_ = append(os.Args[:1], q)", false),
@@ -2721,7 +2825,8 @@ mod tests {
         };
         assert!(binds("self, err := os.Executable()", "self", false));
         assert!(!binds("self, err := os.Executable()", "err", false));
-        assert!(binds(
+        assert!(binds("argv0, err := exec.LookPath(self)", "argv0", true));
+        assert!(!binds(
             "argv0, err := exec.LookPath(os.Args[0])",
             "argv0",
             false
@@ -2734,11 +2839,46 @@ mod tests {
             "self",
             true
         ));
-        assert!(binds("x := os.Args[0]", "x", false));
-        assert!(binds("var x = os.Args[0]", "x", false));
-        assert!(!binds("x := os.Args[1]", "x", false));
-        assert!(!binds("x += os.Args[0]", "x", false));
+        assert!(binds("x := self", "x", true));
+        assert!(binds("var x = filepath.Clean(self)", "x", true));
+        assert!(!binds("x := os.Args[0]", "x", false));
+        assert!(!binds("var x = os.Args[0]", "x", false));
+        assert!(!binds("x += self", "x", true));
         assert!(!binds("x := self + \"-old\"", "x", true));
+    }
+
+    #[test]
+    fn local_writes_visible_needs_one_declaration_and_no_hidden_write() {
+        let visible = |body: &str| {
+            let src = format!("package p\nfunc f(q string) {{ {body}; use(self) }}\n");
+            with_call(&src, "use", |c, code| {
+                super::local_writes_visible(super::call_arguments(c)[0], code)
+            })
+        };
+        for body in [
+            "self, err := os.Executable(); _ = err",
+            "self, err := os.Executable(); self, err = filepath.Abs(self); _ = err",
+            "var self string; self = q",
+        ] {
+            assert!(visible(body), "{body}");
+        }
+        for body in [
+            // A package variable, not a local.
+            "_ = q",
+            "{ self, _ := os.Executable(); _ = self }",
+            // Shadowing declarations.
+            "self := q; if self, err := os.Executable(); err == nil { _ = self }",
+            "self := q; { self := os.Args[0]; _ = self }",
+            "self, _ := os.Executable(); g := func(self string) string { return self }; _ = g",
+            // Writes through a pointer or from a function literal.
+            "self, _ := os.Executable(); p := &self; *p = q",
+            "self, _ := os.Executable(); set(&(self), q)",
+            "self, _ := os.Executable(); func() { self = q }()",
+            "self, _ := os.Executable(); go func() { self, _ = q, 1 }()",
+            "self, _ := os.Executable(); defer func() { self = q }()",
+        ] {
+            assert!(!visible(body), "{body}");
+        }
     }
 
     #[test]

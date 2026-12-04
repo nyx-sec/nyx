@@ -56,6 +56,7 @@ pub use gates::{
 pub(crate) use go::{
     binding_is_own_executable as go_binding_is_own_executable,
     composite_of_literals as go_composite_of_literals,
+    local_writes_visible as go_local_writes_visible,
     spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
     spawn_reexecs_self as go_spawn_reexecs_self,
 };
