@@ -7,6 +7,10 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// (SQL sinks).  AST patterns here focus on **TLS misconfiguration**,
 /// **weak crypto**, **unsafe.Pointer**, and **hardcoded secrets**.
 pub const PATTERNS: &[Pattern] = &[
+    super::go_jwt::UNVERIFIED_PARSE_PATTERN,
+    super::go_jwt::NONE_ALGORITHM_PATTERN,
+    super::go_jwt::PARSE_ERROR_IGNORED_PATTERN,
+    super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",
@@ -79,6 +83,7 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
+    super::go_cipher::PATTERN,
     // ── Tier B: SQL injection (concatenation heuristic) ────────────────
     Pattern {
         id: "go.sqli.query_concat",

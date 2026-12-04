@@ -36,11 +36,11 @@ mod typescript;
 mod tests;
 
 pub use call_models::{
-    ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, is_any_promise_combinator,
-    is_code_flag, is_command_runner_program, is_express_request_field_name,
-    is_handler_response_param_name, is_js_ts_handler_param_name, is_option_runner_program,
-    is_promise_callback_method, is_promise_combinator, is_wrapper_command,
-    output_param_source_positions,
+    ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, arg_propagation_size_args,
+    is_any_promise_combinator, is_code_flag, is_command_runner_program,
+    is_express_request_field_name, is_handler_response_param_name, is_js_ts_handler_param_name,
+    is_option_runner_program, is_promise_callback_method, is_promise_combinator,
+    is_wrapper_command, output_param_size_args, output_param_source_positions,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use call_models::{is_status_return_output_source, output_param_source_returns_status};
@@ -58,7 +58,7 @@ pub(crate) use go::{
     binding_is_own_executable as go_binding_is_own_executable,
     composite_of_literals as go_composite_of_literals,
     expr_is_literal_string as go_expr_is_literal_string,
-    local_writes_visible as go_local_writes_visible,
+    local_writes_visible as go_local_writes_visible, package_call as go_package_call,
     spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
     spawn_reexecs_self as go_spawn_reexecs_self, sql_text_argument as go_sql_text_argument,
 };

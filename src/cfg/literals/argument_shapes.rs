@@ -377,6 +377,34 @@ pub(in crate::cfg) fn extract_c_arg_shapes(call_node: Node, code: &[u8]) -> (u64
     (projection, out_params)
 }
 
+/// Whether `node` is a C / C++ operator whose operand is never evaluated:
+/// `sizeof`, `alignof`, `offsetof`, `decltype` and GNU `typeof`, including
+/// the spellings the grammar parses as calls (`__alignof__(*p)`).
+pub(in crate::cfg) fn is_c_unevaluated_operand(node: Node, code: &[u8]) -> bool {
+    match node.fkind() {
+        "sizeof_expression" | "alignof_expression" | "offsetof_expression" | "decltype" => true,
+        "call_expression" | "macro_type_specifier" => node
+            .child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("name"))
+            .and_then(|f| text_of(f, code))
+            .is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "alignof"
+                        | "_Alignof"
+                        | "__alignof"
+                        | "__alignof__"
+                        | "offsetof"
+                        | "__builtin_offsetof"
+                        | "typeof"
+                        | "__typeof"
+                        | "__typeof__"
+                )
+            }),
+        _ => false,
+    }
+}
+
 /// C / C++ names the arguments of `call_node` mention only inside an operand
 /// that is never evaluated (`sizeof(*p)`, `sizeof p`, `decltype(p)`), for
 /// `CallMeta::unevaluated_names`.  The call reads no value or memory through
@@ -388,7 +416,11 @@ pub(in crate::cfg) fn extract_c_unevaluated_names(call_node: Node, code: &[u8]) 
     let has_operator = code
         .get(args_node.start_byte()..args_node.end_byte())
         .and_then(|b| std::str::from_utf8(b).ok())
-        .is_some_and(|t| t.contains("sizeof") || t.contains("decltype"));
+        .is_some_and(|t| {
+            ["sizeof", "decltype", "lignof", "offsetof", "typeof"]
+                .iter()
+                .any(|op| t.contains(op))
+        });
     if !has_operator {
         return Vec::new();
     }
@@ -396,7 +428,7 @@ pub(in crate::cfg) fn extract_c_unevaluated_names(call_node: Node, code: &[u8]) 
     let mut unevaluated: Vec<String> = Vec::new();
     let mut stack = vec![(args_node, false)];
     while let Some((n, inside)) = stack.pop() {
-        let inside = inside || matches!(n.fkind(), "sizeof_expression" | "decltype");
+        let inside = inside || is_c_unevaluated_operand(n, code);
         if n.fkind() == "identifier" {
             if let Some(name) = text_of(n, code) {
                 let seen = if inside {
@@ -440,7 +472,7 @@ fn addressed_subobject(part: Node, code: &[u8]) -> bool {
 }
 
 /// `node` without surrounding parentheses and pointer casts.
-fn peel_c_value_wrappers(node: Node) -> Node {
+pub(super) fn peel_c_value_wrappers(node: Node) -> Node {
     let mut cur = node;
     loop {
         if cur.fkind() == "parenthesized_expression" && cur.named_child_count() == 1 {

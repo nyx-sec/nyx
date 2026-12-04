@@ -627,8 +627,22 @@ fn trace_single_leaf(
             // Assign's tracing stops at the wrapped Call (String-typed by
             // default) and loses the Int / bounded leaf already known through
             // the Call's args.
+            //
+            // A Rust copy whose own PathFact proves path safety is the proof
+            // point, as for a Call above: a guard such as
+            // `canonical.starts_with(base)` refines the copy it tests, not
+            // the value it was copied from (`let canonical = match
+            // full.canonicalize() { Ok(p) => p, .. }` binds a copy of the
+            // canonicalized value).
             let u = uses[0];
-            if state.get(u).is_some() {
+            let proves_path_safe = lang == Lang::Rust
+                && state.abstract_state.as_ref().is_some_and(|abs_state| {
+                    let f = abs_state.get(v).path;
+                    !f.is_top() && f.is_path_traversal_safe()
+                });
+            if proves_path_safe {
+                leaves.push(v);
+            } else if state.get(u).is_some() {
                 trace_single_leaf(u, state, ssa, cfg, lang, leaves, depth + 1);
             } else {
                 leaves.push(v);

@@ -115,12 +115,17 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 8 patterns
+### Go: 13 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
+| `go.auth.jwt_none_algorithm` | High | A | High |
+| `go.auth.jwt_parse_error_ignored` | High | A | High |
+| `go.auth.jwt_unverified_parse` | High | A | Medium |
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
+| `go.auth.jwt_unpinned_algorithm` | Medium | B | Medium |
+| `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |

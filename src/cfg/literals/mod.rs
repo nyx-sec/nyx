@@ -10,6 +10,7 @@ mod javascript_args;
 mod js_request_headers;
 mod js_string_values;
 mod named_args;
+mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
@@ -27,7 +28,8 @@ pub(super) use argument_shapes::{
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};
 pub(super) use call_nodes::{
     call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
-    find_chained_gated_sink_call, find_chained_inner_call, walk_chain_inner_call_args,
+    find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
+    walk_chain_inner_call_args,
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
@@ -51,6 +53,7 @@ pub(super) use named_args::{
     extract_ruby_kw_arg_positions, has_keyword_arg, has_object_arg_property,
     object_arg_sets_property_without_spread,
 };
+pub(super) use pointer_reads::{drop_address_taken_pointer_reads, extract_c_pointer_reads};
 #[cfg(test)]
 pub(super) use query_shapes::has_sql_placeholders;
 pub(super) use query_shapes::{
