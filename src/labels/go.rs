@@ -193,14 +193,14 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
-    // Type conversion sanitizers
+    // A parsed integer still controls the code point emitted by fmt's %c.
     LabelRule {
-        matchers: &[
-            "strconv.Atoi",
-            "strconv.ParseInt",
-            "strconv.ParseFloat",
-            "strconv.ParseBool",
-        ],
+        matchers: &["strconv.Atoi", "strconv.ParseInt"],
+        label: DataLabel::Sanitizer(Cap::all().difference(Cap::LOG_INJECTION)),
+        case_sensitive: false,
+    },
+    LabelRule {
+        matchers: &["strconv.ParseFloat", "strconv.ParseBool"],
         label: DataLabel::Sanitizer(Cap::all()),
         case_sensitive: false,
     },
