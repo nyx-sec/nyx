@@ -83,9 +83,10 @@ pub(in crate::cfg) fn mark_literal_tail_return(
 /// True when `func`, a Rust `function_item`, returns a literal on every path:
 /// its body ends in a literal and every `return` in it returns one.  A `?` or
 /// a macro outside [`NON_RETURNING_STD_MACROS`] could return something else,
-/// so either rejects the function.  Closures and items nested in the body
-/// return from themselves and are not walked.
-fn returns_only_literals(func: Node, code: &[u8]) -> bool {
+/// so either rejects the function, and so does a standard macro name the
+/// file rebinds (`rebound`).  Closures and items nested in the body return
+/// from themselves and are not walked.
+fn returns_only_literals(func: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
     if func.kind() != "function_item" || func.has_error() {
         return false;
     }
@@ -111,7 +112,7 @@ fn returns_only_literals(func: Node, code: &[u8]) -> bool {
             }
             "try_expression" => return false,
             "macro_invocation" => {
-                if !macro_cannot_return(n, code) {
+                if !macro_cannot_return(n, code, rebound) {
                     return false;
                 }
                 continue;
@@ -125,18 +126,22 @@ fn returns_only_literals(func: Node, code: &[u8]) -> bool {
 }
 
 /// A standard macro from [`NON_RETURNING_STD_MACROS`] whose arguments hold no
-/// `return` and no `?`.
-fn macro_cannot_return(m: Node, code: &[u8]) -> bool {
+/// `return` and no `?`.  A bare name in `rebound` may expand to a local
+/// `macro_rules!` or an imported macro instead, which can return.
+fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
     let Some(name) = m
         .child_by_field_name("macro")
         .and_then(|n| text_of(n, code))
     else {
         return false;
     };
-    let name = name
+    let qualified = name
         .strip_prefix("std::")
-        .or_else(|| name.strip_prefix("core::"))
-        .unwrap_or(&name);
+        .or_else(|| name.strip_prefix("core::"));
+    if qualified.is_none() && rebound.contains(&name.as_bytes()) {
+        return false;
+    }
+    let name = qualified.unwrap_or(&name);
     if !NON_RETURNING_STD_MACROS.contains(&name) {
         return false;
     }
@@ -160,10 +165,29 @@ fn macro_cannot_return(m: Node, code: &[u8]) -> bool {
 /// same name, a macro token) leaves the function out.
 fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
     let mut functions: Vec<Node> = Vec::new();
+    // Every name a `macro_rules!` defines or a `use` mentions: a standard
+    // macro name among them may stand for another macro in this file.
+    let mut rebound: Vec<&[u8]> = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if n.kind() == "function_item" {
-            functions.push(n);
+        match n.kind() {
+            "function_item" => functions.push(n),
+            "macro_definition" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    rebound.push(&code[name.byte_range()]);
+                }
+            }
+            "use_declaration" => {
+                let mut names = vec![n];
+                while let Some(m) = names.pop() {
+                    if m.kind() == "identifier" {
+                        rebound.push(&code[m.byte_range()]);
+                    }
+                    let mut cursor = m.walk();
+                    names.extend(m.named_children(&mut cursor));
+                }
+            }
+            _ => {}
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
@@ -175,7 +199,7 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
             "declaration_list" => p.parent().is_some_and(|m| m.kind() == "mod_item"),
             _ => false,
         });
-        if scope_ok && returns_only_literals(f, code) {
+        if scope_ok && returns_only_literals(f, code, &rebound) {
             let Some(name) = f.child_by_field_name("name") else {
                 continue;
             };

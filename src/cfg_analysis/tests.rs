@@ -616,6 +616,9 @@ fn rust_helper_that_may_return_its_input_is_still_a_sink_operand() {
         // A `?` or an unknown macro could return early.
         "fn program(requested: &str) -> &str { check(requested)?; \"date\" }",
         "fn program(requested: &str) -> &str { give_back!(requested); \"date\" }",
+        // A standard macro name the file rebinds to a macro that returns.
+        "macro_rules! vec { ($e:expr) => { return $e }; }\n\
+         fn program(requested: &str) -> &str { vec!(requested); \"date\" }",
         // Two functions of the same name.
         "fn program(_r: &str) -> &'static str { \"date\" }\n\
          mod other { pub fn program(r: &str) -> &str { r } }\n\
@@ -669,6 +672,33 @@ fn rust_constant_helper_beside_other_operands_is_still_reported() {
         pub fn handle(req: &Request) {
             let cmd = req.param("cmd");
             let _ = fixed_program(&Command::new(&cmd).output());
+        }"#,
+        // A copy of the value reaches the sink outside the call.  Copy
+        // propagation hands the copy the value of the name it copied.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let alias = &cmd;
+            let _ = Command::new(alias).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let a = &cmd;
+            let b = a;
+            let _ = Command::new(fixed_program(&cmd)).args([b]).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(opts.program).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(&opts).arg(fixed_program(&cmd)).output();
         }"#,
     ];
     for caller in callers {
