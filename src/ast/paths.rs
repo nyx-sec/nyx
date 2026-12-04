@@ -208,10 +208,13 @@ pub(super) fn is_test_suppressible_pattern(id: &str) -> bool {
         || id.ends_with(".crypto.insecure_random")
         || id.ends_with(".crypto.weak_digest")
         || id.ends_with(".crypto.weak_algorithm")
+        || id.ends_with(".crypto.weak_cipher")
         || id.ends_with(".crypto.md5")
         || id.ends_with(".crypto.sha1")
         || id.ends_with(".crypto.rand")
         || id.ends_with(".transport.fetch_http")
+        // Tests craft unsigned and forged tokens on purpose.
+        || crate::patterns::go_jwt::is_rule(id)
 }
 
 /// Directory components of `path` (the file name itself excluded).
@@ -568,6 +571,7 @@ mod tests {
         assert!(is_test_suppressible_pattern("rb.crypto.md5"));
         assert!(is_test_suppressible_pattern("go.crypto.md5"));
         assert!(is_test_suppressible_pattern("go.crypto.sha1"));
+        assert!(is_test_suppressible_pattern("go.crypto.weak_cipher"));
         assert!(is_test_suppressible_pattern("go.secrets.hardcoded_key"));
         assert!(is_test_suppressible_pattern("java.crypto.weak_digest"));
         assert!(is_test_suppressible_pattern("java.crypto.insecure_random"));

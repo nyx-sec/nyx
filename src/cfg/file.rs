@@ -256,6 +256,7 @@ pub(crate) fn build_cfg<'a>(
     }
 
     drop_written_file_scope_literals(&mut bodies, lang);
+    literals::drop_address_taken_pointer_reads(&mut bodies, lang, tree.root_node(), code);
 
     // Leading identifiers of URL-building strings (`API + id`) resolve against
     // the file's module-level string constants, now that every body exists.

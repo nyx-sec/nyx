@@ -1,0 +1,61 @@
+{
+  "description": "Broken cipher constructors from crypto/des, crypto/rc4 and the legacy x/crypto block ciphers report whatever the key, including through an import alias and a second call in the same statement",
+  "tags": [
+    "crypto",
+    "weak-cipher"
+  ],
+  "modes": [
+    "full",
+    "ast"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [17, 17],
+      "evidence_contains": [],
+      "notes": "des.NewCipher with a constant key is single DES"
+    },
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [21, 21],
+      "evidence_contains": [],
+      "notes": "rc4.NewCipher with a package-level key"
+    },
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [25, 25],
+      "evidence_contains": [],
+      "notes": "legacy is an alias of golang.org/x/crypto/blowfish"
+    },
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [29, 29],
+      "evidence_contains": [],
+      "notes": "tea.NewCipherWithRounds"
+    },
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [40, 40],
+      "evidence_contains": [],
+      "notes": "cast5.NewCipher, first call of the statement"
+    },
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": true,
+      "line_range": [41, 41],
+      "evidence_contains": [],
+      "notes": "xtea.NewCipher, second call of the same statement"
+    }
+  ]
+}
