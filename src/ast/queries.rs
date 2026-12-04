@@ -209,6 +209,13 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go JWT rules: the query finds the call shape only; the jwt package is
+        // resolved through the imports and the call judged in `go_jwt`.
+        if crate::patterns::go_jwt::is_rule(meta.id)
+            && !vuln_node.is_some_and(|n| crate::patterns::go_jwt::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
         // Layer A1d: Go string literals in binding positions.  Only one bound
         // to, compared with or returned under a credential name, with a value
         // that can hold a credential, is a hardcoded secret.

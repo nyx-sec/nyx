@@ -213,6 +213,8 @@ pub(super) fn is_test_suppressible_pattern(id: &str) -> bool {
         || id.ends_with(".crypto.sha1")
         || id.ends_with(".crypto.rand")
         || id.ends_with(".transport.fetch_http")
+        // Tests craft unsigned and forged tokens on purpose.
+        || crate::patterns::go_jwt::is_rule(id)
 }
 
 /// Directory components of `path` (the file name itself excluded).
