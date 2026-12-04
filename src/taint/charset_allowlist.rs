@@ -22,8 +22,18 @@ use crate::labels::Cap;
 /// colon, no `%` that a later decode could turn into a separator.
 const FILE_IO_SAFE: &str = "_- +@=,";
 /// Characters that need no quoting in a POSIX shell word and that `cmd.exe`
-/// does not expand (`%` is left out for that reason).
-const SHELL_SAFE: &str = "_-.,/@+=:";
+/// does not expand (`%` is left out for that reason).  `-` and `+` are left
+/// out because a word that starts with one is an option to many programs
+/// (`curl -o`, `tar --to-command`, `vim +cmd`), and `@` because compilers
+/// and other tools read `@file` as a file of options.
+const SHELL_SAFE: &str = "_.,/=:";
+/// Option prefixes: not shell metacharacters, so a set that admits them
+/// beside [`SHELL_SAFE`] still counts as a guard against shell injection for
+/// the structural `cfg-unguarded-sink` rule, as any scan did before.  Taint
+/// does not clear SHELL_ESCAPE for such a set, because whether a leading
+/// `-` reaches a program that takes dangerous options is for the argv rules
+/// to decide.
+const ARGV_OPTION_PREFIX: &str = "-+@";
 /// SQL: only the identifier underscore.  A space, quote, `-` or `.` can
 /// change the statement in a quoted or an unquoted position.
 const SQL_SAFE: &str = "_";
@@ -35,25 +45,71 @@ const HTML_SAFE: &str = "_-.,@+";
 /// treated as unbounded.
 const MAX_RANGE_CHARS: u32 = 512;
 
-/// A `subject.chars().all(PRED)` test: the value it constrains and the caps
+/// Upper bound on the distinct extra characters a set may admit before it is
+/// treated as unbounded.  No safe set above holds more than seven, so a
+/// larger set earns no cap either way; the bound keeps the set arithmetic
+/// linear on long literal ranges.
+const MAX_EXTRAS: usize = 16;
+
+/// A `subject.chars().all(PRED)` test: the value it constrains, the caps
 /// the admitted set makes safe (empty when the set is unreadable or lets a
-/// dangerous character through for every cap).
+/// dangerous character through for every cap), and whether the condition
+/// text holds when the scan FAILS (`!x.chars().all(..)`,
+/// `x.chars().all(..) == false`), so the passing edge is the false one.
+/// `guard_caps` is what the structural guard credits: `caps` plus
+/// SHELL_ESCAPE when only option prefixes keep it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharsetCheck {
     pub subject: String,
     pub caps: Cap,
+    pub guard_caps: Cap,
+    pub negated: bool,
 }
 
 /// Recognise a whole condition of the form `subject.chars().all(PRED)` (also
 /// `.bytes().all`, `.as_str().chars().all`, `.as_bytes().iter().all`),
-/// optionally under `!` and parentheses.  `subject` must be a plain
-/// identifier, so the check is on the same value a later read of that name
-/// sees.  Returns `None` for any other shape.
+/// optionally under `!`, parentheses and a comparison with a `bool`
+/// literal.  A conjunction counts when exactly one conjunct is such a scan
+/// (`!(name.len() < 64 && name.chars().all(..))`): wherever the conjunction
+/// holds, the scan holds.  `subject` must be a plain identifier, so the
+/// check is on the same value a later read of that name sees.  Returns
+/// `None` for any other shape.
 pub fn rust_chars_all_check(text: &str) -> Option<CharsetCheck> {
     if !text.contains(".all") {
         return None;
     }
-    let t = strip_negation_and_parens(text.trim());
+    let (t, negated) = strip_bool_wrappers(text.trim())?;
+    let conjuncts = split_top(t, "&&");
+    let (subject, (caps, guard_caps)) = if conjuncts.len() > 1 {
+        if split_top(t, "||").len() > 1 {
+            return None;
+        }
+        let mut found = None;
+        for part in conjuncts {
+            let part = part.trim();
+            let part = strip_wrapping_parens(part).map_or(part, str::trim);
+            if let Some(scan) = single_scan(part) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(scan);
+            }
+        }
+        found?
+    } else {
+        single_scan(t)?
+    };
+    Some(CharsetCheck {
+        subject,
+        caps,
+        guard_caps,
+        negated,
+    })
+}
+
+/// `subject.chars().all(PRED)` with nothing around it: the subject and the
+/// taint and structural guard caps of `PRED`.
+fn single_scan(t: &str) -> Option<(String, (Cap, Cap))> {
     let (receiver, pred) = split_trailing_call(t, "all")?;
     let receiver: String = receiver.chars().filter(|c| !c.is_whitespace()).collect();
     let subject = [
@@ -67,10 +123,18 @@ pub fn rust_chars_all_check(text: &str) -> Option<CharsetCheck> {
     if !is_ident(subject) {
         return None;
     }
-    Some(CharsetCheck {
-        subject: subject.to_string(),
-        caps: predicate_safe_caps(pred),
-    })
+    let caps = admitted_extras(pred.trim()).map_or((Cap::empty(), Cap::empty()), |extras| {
+        (caps_for_extras(&extras), guard_caps_for_extras(&extras))
+    });
+    Some((subject.to_string(), caps))
+}
+
+/// Whether a branch condition is the boolean `var` itself, under `!`,
+/// parentheses and `bool` literal comparisons: `Some(true)` when the
+/// condition holds where `var` is false (`!ok`, `ok == false`).
+pub fn bool_var_test_negated(text: &str, var: &str) -> Option<bool> {
+    let (t, negated) = strip_bool_wrappers(text.trim())?;
+    (t == var).then_some(negated)
 }
 
 /// Whether `text` holds a `.chars().all(` / `.bytes().all(` scan anywhere,
@@ -107,6 +171,20 @@ fn caps_for_extras(extras: &[char]) -> Cap {
     caps
 }
 
+/// [`caps_for_extras`] for the structural guard, which also credits
+/// SHELL_ESCAPE when the only extras outside [`SHELL_SAFE`] are option
+/// prefixes (see [`ARGV_OPTION_PREFIX`]).
+fn guard_caps_for_extras(extras: &[char]) -> Cap {
+    let mut caps = caps_for_extras(extras);
+    if extras
+        .iter()
+        .all(|c| SHELL_SAFE.contains(*c) || ARGV_OPTION_PREFIX.contains(*c))
+    {
+        caps |= Cap::SHELL_ESCAPE;
+    }
+    caps
+}
+
 /// The characters other than letters and digits that `pred` admits, or
 /// `None` when the admitted set cannot be bounded.
 fn admitted_extras(pred: &str) -> Option<Vec<char>> {
@@ -138,13 +216,22 @@ fn admitted_extras(pred: &str) -> Option<Vec<char>> {
 fn disjunction(text: &str, p: &str) -> Option<Vec<char>> {
     let mut out = Vec::new();
     for part in split_top(text, "||") {
-        for c in conjunction(part.trim(), p)? {
-            if !out.contains(&c) {
-                out.push(c);
-            }
-        }
+        merge_extras(&mut out, conjunction(part.trim(), p)?)?;
     }
     Some(out)
+}
+
+/// Add `extras` to `out` without duplicates; `None` past [`MAX_EXTRAS`].
+fn merge_extras(out: &mut Vec<char>, extras: Vec<char>) -> Option<()> {
+    for c in extras {
+        if !out.contains(&c) {
+            if out.len() == MAX_EXTRAS {
+                return None;
+            }
+            out.push(c);
+        }
+    }
+    Some(())
 }
 
 /// A conjunction admits at most what its most restrictive readable conjunct
@@ -234,7 +321,7 @@ fn atom(text: &str, p: &str) -> Option<Vec<char>> {
         }
         let recv = recv.trim();
         if let Some(chars) = parse_str_lit(recv) {
-            return Some(non_alnum(chars));
+            return non_alnum(chars);
         }
         if let Some(items) = recv.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             let mut out = Vec::new();
@@ -245,7 +332,7 @@ fn atom(text: &str, p: &str) -> Option<Vec<char>> {
                 }
                 out.push(parse_char_lit(item)?);
             }
-            return Some(non_alnum(out));
+            return non_alnum(out);
         }
         if let Some(range) = strip_wrapping_parens(recv) {
             return pattern_extras(range.trim());
@@ -273,7 +360,7 @@ fn atom(text: &str, p: &str) -> Option<Vec<char>> {
         } else {
             return None;
         };
-        return Some(non_alnum(vec![parse_char_lit(lit)?]));
+        return non_alnum(vec![parse_char_lit(lit)?]);
     }
     // `c.is_ascii_alphanumeric()`, `(*c).is_digit(10)`
     let dot = text.find('.')?;
@@ -308,13 +395,9 @@ fn pattern_extras(pats: &str) -> Option<Vec<char>> {
         let extras = if let Some((a, b)) = split_range(pat) {
             range_extras(a, b)?
         } else {
-            non_alnum(vec![parse_char_lit(pat)?])
+            non_alnum(vec![parse_char_lit(pat)?])?
         };
-        for c in extras {
-            if !out.contains(&c) {
-                out.push(c);
-            }
-        }
+        merge_extras(&mut out, extras)?;
     }
     Some(out)
 }
@@ -339,7 +422,7 @@ fn range_extras(a: char, b: char) -> Option<Vec<char>> {
     if b - a > MAX_RANGE_CHARS {
         return None;
     }
-    Some(non_alnum((a..=b).filter_map(char::from_u32).collect()))
+    non_alnum((a..=b).filter_map(char::from_u32).collect())
 }
 
 /// Character-class methods.  Letter and digit classes add nothing; the
@@ -368,14 +451,19 @@ fn class_extras(call: &str) -> Option<Vec<char>> {
     }
 }
 
-fn non_alnum(chars: Vec<char>) -> Vec<char> {
+/// The distinct characters of `chars` that are not letters or digits, or
+/// `None` past [`MAX_EXTRAS`].
+fn non_alnum(chars: Vec<char>) -> Option<Vec<char>> {
     let mut out: Vec<char> = Vec::new();
     for c in chars {
         if !c.is_alphanumeric() && !out.contains(&c) {
+            if out.len() == MAX_EXTRAS {
+                return None;
+            }
             out.push(c);
         }
     }
-    out
+    Some(out)
 }
 
 /// `c`, `*c`, `&c`, `(*c)` for parameter `c`.
@@ -394,14 +482,56 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn strip_negation_and_parens(mut t: &str) -> &str {
+/// Peel `!`, parentheses and a comparison with a `bool` literal off a
+/// condition, counting how often they invert it.  `None` when the condition
+/// is a comparison with anything else.
+fn strip_bool_wrappers(mut t: &str) -> Option<(&str, bool)> {
+    let mut negated = false;
+    // `!` and `==` bind tighter than `&&` and `||`, so a top-level chain
+    // ends the peeling and goes back to the caller whole.
+    let chained = |s: &str| split_top(s, "&&").len() > 1 || split_top(s, "||").len() > 1;
     loop {
         if let Some(rest) = t.strip_prefix('!') {
-            t = rest.trim();
-        } else if let Some(inner) = strip_wrapping_parens(t) {
+            let rest = rest.trim();
+            if chained(rest) {
+                return Some((t, negated));
+            }
+            negated = !negated;
+            t = rest;
+            continue;
+        }
+        if let Some(inner) = strip_wrapping_parens(t) {
             t = inner.trim();
-        } else {
-            return t;
+            continue;
+        }
+        if chained(t) {
+            return Some((t, negated));
+        }
+        let mut compared = false;
+        for (op, flips_on_true) in [("==", false), ("!=", true)] {
+            let sides = split_top(t, op);
+            if sides.len() == 1 {
+                continue;
+            }
+            let [l, r] = sides.as_slice() else {
+                return None;
+            };
+            let (l, r) = (l.trim(), r.trim());
+            let (expr, lit) = match (l, r) {
+                (_, "true" | "false") => (l, r),
+                ("true" | "false", _) => (r, l),
+                _ => return None,
+            };
+            // `== true` and `!= false` keep the sense, the other two flip it.
+            if (lit == "true") == flips_on_true {
+                negated = !negated;
+            }
+            t = expr;
+            compared = true;
+            break;
+        }
+        if !compared {
+            return Some((t, negated));
         }
     }
 }
@@ -671,17 +801,21 @@ mod tests {
 
     #[test]
     fn each_extra_character_reopens_its_sink_class() {
-        // `-` is an option prefix but no shell metacharacter, file
-        // separator, SQL-safe identifier character or markup.
+        // `-` is no file separator, SQL-safe identifier character or
+        // markup, but a word that starts with it is an option, so it is no
+        // safe shell word.  `+` and `@` are option and option-file
+        // prefixes too.
         let dash = caps("|c| c.is_alphanumeric() || c == '-'");
-        assert_eq!(dash, Cap::FILE_IO | Cap::SHELL_ESCAPE | Cap::HTML_ESCAPE);
+        assert_eq!(dash, Cap::FILE_IO | Cap::HTML_ESCAPE);
+        assert!(!caps("|c| c.is_alphanumeric() || c == '+'").contains(Cap::SHELL_ESCAPE));
+        assert!(!caps("|c| c.is_alphanumeric() || c == '@'").contains(Cap::SHELL_ESCAPE));
         // `.` admits `..`.
         let dot = caps("|c| c.is_alphanumeric() || c == '.' || c == '_'");
         assert!(!dot.contains(Cap::FILE_IO));
         assert!(!dot.contains(Cap::SQL_QUERY));
         assert!(dot.contains(Cap::SHELL_ESCAPE | Cap::HTML_ESCAPE));
         // `/` is a separator.
-        let slash = caps("|c| c.is_alphanumeric() || \"/_-\".contains(c)");
+        let slash = caps("|c| c.is_alphanumeric() || \"/_.\".contains(c)");
         assert_eq!(slash, Cap::SHELL_ESCAPE);
         // A space splits shell words and SQL tokens.
         let space = caps("|c| c.is_alphanumeric() || c == ' '");
@@ -692,6 +826,28 @@ mod tests {
         assert!(!caps("|c| c.is_alphanumeric() || c == '<'").contains(Cap::HTML_ESCAPE));
         assert!(!caps("|c| c.is_alphanumeric() || c == '&'").contains(Cap::HTML_ESCAPE));
         assert!(!caps("|c| c.is_alphanumeric() || c.is_whitespace()").contains(Cap::SQL_QUERY));
+    }
+
+    #[test]
+    fn structural_guard_tolerates_option_prefixes() {
+        let guard = |t: &str| {
+            let chk = rust_chars_all_check(t).unwrap();
+            (chk.caps, chk.guard_caps)
+        };
+        // No metacharacter: the structural guard covers the shell, taint
+        // does not, because the value may start an option.
+        let (caps, guard_caps) = guard("x.chars().all(|c| c.is_alphanumeric() || c == '-')");
+        assert!(!caps.contains(Cap::SHELL_ESCAPE));
+        assert_eq!(guard_caps, caps | Cap::SHELL_ESCAPE);
+        let (_, guard_caps) =
+            guard("x.chars().all(|c| c.is_alphanumeric() || \"-/.+\".contains(c))");
+        assert_eq!(guard_caps, Cap::SHELL_ESCAPE);
+        // A metacharacter voids both.
+        let (caps, guard_caps) =
+            guard("x.chars().all(|c| c.is_alphanumeric() || \"-;\".contains(c))");
+        assert!(!(caps | guard_caps).contains(Cap::SHELL_ESCAPE));
+        let (caps, guard_caps) = guard("x.chars().all(char::is_alphanumeric)");
+        assert_eq!(caps, guard_caps);
     }
 
     #[test]
@@ -722,7 +878,7 @@ mod tests {
         assert_eq!(caps("|c| \"abc_\".contains(c)"), ALL4);
         assert_eq!(
             caps("|c| ['_', '-'].contains(&c)"),
-            Cap::FILE_IO | Cap::SHELL_ESCAPE | Cap::HTML_ESCAPE
+            Cap::FILE_IO | Cap::HTML_ESCAPE
         );
         assert_eq!(caps("|c| ('a'..='z').contains(&c)"), ALL4);
         assert_eq!(
@@ -748,11 +904,72 @@ mod tests {
         assert!(rust_chars_all_check("req.name.chars().all(char::is_alphanumeric)").is_none());
         assert!(rust_chars_all_check("items.iter().all(|x| x.ok)").is_none());
         assert!(
-            rust_chars_all_check("a.chars().all(char::is_alphanumeric) && b.is_empty()").is_none()
+            rust_chars_all_check("a.chars().all(char::is_alphanumeric) || b.is_empty()").is_none()
         );
         assert!(mentions_char_scan(
-            "a.chars().all(char::is_alphanumeric) && b.is_empty()"
+            "a.chars().all(char::is_alphanumeric) || b.is_empty()"
         ));
         assert!(!mentions_char_scan("Promise.all(xs)"));
+    }
+
+    #[test]
+    fn negations_are_counted() {
+        let neg = |t: &str| rust_chars_all_check(t).map(|c| c.negated);
+        let scan = "name.chars().all(char::is_alphanumeric)";
+        assert_eq!(neg(scan), Some(false));
+        assert_eq!(neg(&format!("!{scan}")), Some(true));
+        assert_eq!(neg(&format!("!!{scan}")), Some(false));
+        assert_eq!(neg(&format!("!(!{scan})")), Some(false));
+        assert_eq!(neg(&format!("{scan} == false")), Some(true));
+        assert_eq!(neg(&format!("{scan} != true")), Some(true));
+        assert_eq!(neg(&format!("{scan} == true")), Some(false));
+        assert_eq!(neg(&format!("false == {scan}")), Some(true));
+        assert_eq!(neg(&format!("!{scan} == false")), Some(false));
+        assert_eq!(neg(&format!("{scan} == other")), None);
+        assert_eq!(bool_var_test_negated("!ok", "ok"), Some(true));
+        assert_eq!(bool_var_test_negated("(ok)", "ok"), Some(false));
+        assert_eq!(bool_var_test_negated("!!ok", "ok"), Some(false));
+        assert_eq!(bool_var_test_negated("ok == false", "ok"), Some(true));
+        assert_eq!(bool_var_test_negated("not(ok)", "ok"), None);
+        assert_eq!(bool_var_test_negated("ok || force", "ok"), None);
+    }
+
+    #[test]
+    fn one_scan_in_a_conjunction() {
+        let chk = rust_chars_all_check(
+            "!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric()))",
+        )
+        .unwrap();
+        assert_eq!(
+            (chk.subject.as_str(), chk.caps, chk.negated),
+            ("name", ALL4, true)
+        );
+        let chk = rust_chars_all_check("!name.is_empty() && (name.chars().all(char::is_numeric))")
+            .unwrap();
+        assert_eq!((chk.subject.as_str(), chk.negated), ("name", false));
+        // A negated scan inside the conjunction, a second scan, or an `||`
+        // anywhere at the top proves nothing about one value.
+        for text in [
+            "!(n.len() < 9 && !n.chars().all(char::is_alphanumeric))",
+            "a.chars().all(char::is_alphanumeric) && b.chars().all(char::is_alphanumeric)",
+            "ok && n.chars().all(char::is_alphanumeric) || force",
+            "ok && n.chars().all(char::is_alphanumeric) == false",
+        ] {
+            assert!(rust_chars_all_check(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn large_sets_stay_bounded() {
+        let ranges: Vec<String> = (0..200)
+            .map(|i| {
+                let lo = 0xE000 + i * 32;
+                format!("'\\u{{{lo:x}}}'..='\\u{{{:x}}}'", lo + 31)
+            })
+            .collect();
+        let pred = format!("|c| matches!(c, {})", ranges.join(" | "));
+        assert_eq!(caps(&pred), Cap::empty());
+        let many: String = (0x2190u32..0x21FF).filter_map(char::from_u32).collect();
+        assert_eq!(caps(&format!("|c| {many:?}.contains(c)")), Cap::empty());
     }
 }

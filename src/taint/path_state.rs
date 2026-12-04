@@ -1365,7 +1365,8 @@ pub fn classify_condition(text: &str) -> PredicateKind {
     // nothing; neither does one buried in a compound condition, which
     // names no single tested value.
     if let Some(check) = crate::taint::charset_allowlist::rust_chars_all_check(text) {
-        return if check.caps.is_empty() {
+        // `guard_caps` holds `caps`; the taint arm clears only `caps`.
+        return if check.guard_caps.is_empty() {
             PredicateKind::Unknown
         } else {
             PredicateKind::CharsetAllowlist
@@ -3634,9 +3635,16 @@ mod tests {
         // membership test on `c`.
         assert_eq!(
             classify_condition(
-                "url.chars().all(|c| c.is_ascii_alphanumeric() || \"/._-\".contains(c))"
+                "url.chars().all(|c| c.is_ascii_alphanumeric() || \"/._\".contains(c))"
             ),
             PredicateKind::CharsetAllowlist
+        );
+        // Where the conjunction holds, its one scan holds.
+        assert_eq!(
+            classify_condition_with_target(
+                "!(n.len() < 9 && n.chars().all(char::is_alphanumeric))"
+            ),
+            (PredicateKind::CharsetAllowlist, Some("n".to_string()))
         );
         // A set that is unsafe for every sink class, or cannot be read,
         // validates nothing (it used to count as a TypeCheck).
@@ -3645,7 +3653,7 @@ mod tests {
             "name.chars().all(|c| c.is_alphanumeric() || ALLOWED.contains(&c))",
             "name.chars().all(|c| c.is_alphanumeric() || c == ';' || c == '/')",
             "name.trim().chars().all(char::is_alphanumeric)",
-            "!(n.len() < 9 && n.chars().all(char::is_alphanumeric))",
+            "!(n.len() < 9 || n.chars().all(char::is_alphanumeric))",
         ] {
             assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
         }

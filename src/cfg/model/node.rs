@@ -447,11 +447,11 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charset_binding: Option<Box<CharsetBinding>>,
     /// Rust match-guard If node of `let name = match x { v if <guard> => v,
-    /// .. }`: the arm binding `v` the guard tests and the `let` name that
-    /// holds that same value on the guarded edge.  Set only when the arm
-    /// value is the binding itself or a plain owned copy of it.
+    /// .. }`: the names the guarded arm's pattern binds and, when the arm
+    /// yields its binding unchanged, which `let` name holds that value on
+    /// the guarded edge.  `None` on every other node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub match_guard_alias: Option<Box<(String, String)>>,
+    pub match_guard_alias: Option<Box<MatchGuardBindings>>,
 
     /// True for the `If` node `build_ternary_diamond` creates for the
     /// condition of `x = c ? a : b` / `x = a if c else b`.  Both arms yield
@@ -510,6 +510,22 @@ pub struct CharsetBinding {
     pub subject: String,
     /// Caps the admitted character set makes safe.
     pub caps: crate::labels::Cap,
+    /// Caps the structural guard credits (see
+    /// [`crate::taint::charset_allowlist::CharsetCheck`]).
+    pub guard_caps: crate::labels::Cap,
+    /// The boolean holds when the scan fails (`let bad = !x.chars().all(..)`).
+    pub negated: bool,
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatchGuardBindings {
+    /// Identifiers in the guarded arm's pattern.  The guard reads these, not
+    /// outer variables of the same name.
+    pub bound: Vec<String>,
+    /// `(binding, let name)` when the guarded arm is the first arm and its
+    /// value is the binding itself or a plain owned copy of it.
+    pub alias: Option<(String, String)>,
 }
 
 /// A `map[key]` read whose presence result lands in `result_var`.  See

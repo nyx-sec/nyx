@@ -3243,14 +3243,26 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
-/// Caps of the Rust per-character allow-list bound to the condition's lone
+/// Guard caps of the Rust per-character allow-list bound to the condition's lone
 /// variable (`let ok = name.chars().all(..); if !ok`), taken from the
 /// textually last same-function definition of that variable before the
-/// condition, which must be the binding itself.
-fn cond_charset_binding_caps(info: &crate::cfg::NodeInfo, ctx: &AnalysisContext) -> Option<Cap> {
+/// condition, which must be the binding itself, and whether the scan passes
+/// on the condition's TRUE edge.  The condition must be the flag itself
+/// (`ok`, `!ok`), not a call or comparison that merely reads it.
+fn cond_charset_binding_caps(
+    info: &crate::cfg::NodeInfo,
+    ctx: &AnalysisContext,
+) -> Option<(Cap, bool)> {
+    if ctx.lang != Lang::Rust {
+        return None;
+    }
     let [var] = info.condition_vars.as_slice() else {
         return None;
     };
+    let flag_negated = crate::taint::charset_allowlist::bool_var_test_negated(
+        info.condition_text.as_deref()?,
+        var,
+    )?;
     let func = info.ast.enclosing_func.as_deref();
     let mut best: Option<&crate::cfg::NodeInfo> = None;
     for nidx in ctx.cfg.node_indices() {
@@ -3266,7 +3278,7 @@ fn cond_charset_binding_caps(info: &crate::cfg::NodeInfo, ctx: &AnalysisContext)
         }
     }
     let binding = best?.charset_binding.as_deref()?;
-    (binding.result_var == *var).then_some(binding.caps)
+    (binding.result_var == *var).then_some((binding.guard_caps, flag_negated == binding.negated))
 }
 
 /// Behaviour-based path-confinement guard recognition for
@@ -3810,19 +3822,20 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                 } else if kind == PredicateKind::CharsetAllowlist {
                     // Rust per-character allow-list: guards only the sink
                     // classes its admitted set is safe for, from the first
-                    // node on the edge where every character passed.
+                    // node on the edge where every character passed.  The
+                    // condition text counts every `!` and `== false`.  An
+                    // option prefix (`-`) does not void SHELL_ESCAPE here.
                     if let Some(check) =
                         crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
-                        && let Some(succ) =
-                            sole_successor_on_edge(idx, !info.condition_negated, ctx)
+                        && let Some(succ) = sole_successor_on_edge(idx, !check.negated, ctx)
                     {
-                        result.push((succ, check.caps));
+                        result.push((succ, check.guard_caps));
                     }
                 } else if kind == PredicateKind::Unknown
-                    && let Some(caps) = cond_charset_binding_caps(info, ctx)
+                    && let Some((caps, passes_on_true)) = cond_charset_binding_caps(info, ctx)
                 {
                     // `let ok = name.chars().all(..); if !ok { return }`.
-                    if let Some(succ) = sole_successor_on_edge(idx, !info.condition_negated, ctx) {
+                    if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
                         result.push((succ, caps));
                     }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {

@@ -4,7 +4,8 @@ use crate::taint::ssa_transfer::branch::path_safety::{
 use crate::taint::ssa_transfer::branch::validation::{
     apply_charset_binding_narrowing, apply_equality_literal_narrowing,
     apply_input_validator_branch_narrowing, apply_membership_result_narrowing,
-    apply_validation_err_check_narrowing, clear_cap_alias_aware, clear_value_cap,
+    apply_validation_err_check_narrowing, charset_tested_value, clear_cap_alias_aware,
+    clear_value_cap,
 };
 use crate::taint::ssa_transfer::calls::confinement::apply_summary_confinement_narrowing;
 use crate::taint::ssa_transfer::*;
@@ -116,24 +117,21 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                 // safe from the value the condition tested.  The value, not
                 // the name, so a later redefinition keeps its own taint.
                 // A match guard tests the arm binding; the `let` name holds
-                // that value when the arm yields the binding unchanged.
+                // that value when the arm yields the binding unchanged.  The
+                // passing edge comes from the condition text itself, which
+                // counts every `!` and `== false` (a match guard carries no
+                // AST negation flag).
                 if kind == PredicateKind::CharsetAllowlist
-                    && let Some(value) = class
-                        .target_var
-                        .as_deref()
-                        .filter(|t| cond_info.condition_vars.iter().any(|v| v == t))
-                        .map(|t| match cond_info.match_guard_alias.as_deref() {
-                            Some((binding, let_name)) if binding == t => let_name.as_str(),
-                            _ => t,
-                        })
-                        .and_then(|t| reaching_def_at_block_end(t, ssa, block.id))
+                    && let Some(check) = class.charset.as_ref()
+                    && cond_info.condition_vars.contains(&check.subject)
+                    && let Some(value) = charset_tested_value(check, cond_info, ssa, cfg, block.id)
                 {
-                    let passing = if true_polarity {
-                        &mut true_state
-                    } else {
+                    let passing = if check.negated {
                         &mut false_state
+                    } else {
+                        &mut true_state
                     };
-                    clear_value_cap(passing, value, class.charset_caps);
+                    clear_value_cap(passing, value, check.caps);
                 }
 
                 if let Some(value) = cond_info
@@ -326,7 +324,7 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     );
                 }
                 // Rust `let ok = name.chars().all(..); if !ok`.
-                if kind == PredicateKind::Unknown {
+                if kind == PredicateKind::Unknown && transfer.lang == Lang::Rust {
                     apply_charset_binding_narrowing(
                         &mut true_state,
                         &mut false_state,

@@ -3213,15 +3213,25 @@ fn rust_charset_binding(ast: Node, code: &[u8]) -> Option<Box<CharsetBinding>> {
     if pattern.fkind() != "identifier" {
         return None;
     }
-    let value = text_of(ast.child_by_field_name("value")?, code)?;
-    let check = crate::taint::charset_allowlist::rust_chars_all_check(&value)?;
-    // A negated value (`let bad = !x.chars().all(..)`) flips the meaning.
-    if check.caps.is_empty() || value.trim_start().starts_with(['!', '(']) {
+    let value = ast.child_by_field_name("value")?;
+    // Read the text only when it can hold a scan: every Rust `let` passes
+    // through here.
+    if !code
+        .get(value.start_byte()..value.end_byte())?
+        .windows(5)
+        .any(|w| w == b".all(")
+    {
+        return None;
+    }
+    let check = crate::taint::charset_allowlist::rust_chars_all_check(&text_of(value, code)?)?;
+    if check.guard_caps.is_empty() {
         return None;
     }
     Some(Box::new(CharsetBinding {
         result_var: text_of(pattern, code)?,
         subject: check.subject,
         caps: check.caps,
+        guard_caps: check.guard_caps,
+        negated: check.negated,
     }))
 }
