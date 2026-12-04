@@ -384,6 +384,41 @@ pub static RULES: &[LabelRule] = &[
             "os.RemoveAll",
             "os.WriteFile",
             "ioutil.WriteFile",
+            // The rest of the `os`, `io/ioutil` and `path/filepath` calls
+            // that open, list, create, move, link or change the file at a
+            // path.  Gates below keep mode, owner, size, flag, pattern and
+            // callback arguments out of the payload.  `os.Stat` / `Lstat`
+            // only report metadata and `filepath.EvalSymlinks` is the step a
+            // confinement check resolves with, so they are not sinks.  The
+            // `io/fs` helpers and `http.ServeFileFS` are left out because a
+            // conforming `fs.FS` rejects names that fail `fs.ValidPath`.
+            "os.ReadDir",
+            "os.Readlink",
+            "os.Mkdir",
+            "os.MkdirAll",
+            "os.MkdirTemp",
+            "os.CreateTemp",
+            "os.Rename",
+            "os.Link",
+            "os.Symlink",
+            "os.Chmod",
+            "os.Chown",
+            "os.Lchown",
+            "os.Chtimes",
+            "os.Truncate",
+            "os.Chdir",
+            "os.DirFS",
+            "os.CopyFS",
+            "os.OpenRoot",
+            "os.OpenInRoot",
+            "ioutil.ReadDir",
+            "ioutil.TempDir",
+            "ioutil.TempFile",
+            "filepath.Walk",
+            "filepath.WalkDir",
+            "filepath.Glob",
+            // `http.Dir(root)` names the directory a `FileServer` serves.
+            "http.Dir",
         ],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
@@ -433,21 +468,40 @@ pub static RULES: &[LabelRule] = &[
     // `ldap.NewSearchRequest` directly so taint reaching the filter argument
     // surfaces at the construction call (matches the typical FP-free shape
     // where the request is built once and passed straight to `Search`).
+    //
+    // A distinguished name is injectable too: `uid=x,ou=admins` in a DN built
+    // from input names another entry.  The write and bind requests take the
+    // DN at the construction call (`ldap.NewModifyRequest(dn, ctrls)`, then
+    // `conn.Modify(req)`), so the constructors are the sinks.  Gates below
+    // keep passwords, flags and controls out of the payload.
     LabelRule {
         matchers: &[
             "LdapClient.Search",
             "LdapClient.SearchWithPaging",
             "ldap.NewSearchRequest",
+            "ldap.NewModifyRequest",
+            "ldap.NewAddRequest",
+            "ldap.NewDelRequest",
+            "ldap.NewModifyDNRequest",
+            "ldap.NewModifyDNWithControlsRequest",
+            "ldap.NewPasswordModifyRequest",
+            "ldap.NewSimpleBindRequest",
+            "LdapClient.Bind",
+            "LdapClient.UnauthenticatedBind",
+            "LdapClient.Compare",
         ],
         label: DataLabel::Sink(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
-    // ─── LDAP-filter sanitizer ───
+    // ─── LDAP sanitizers ───
     //
     // go-ldap exposes `ldap.EscapeFilter(s string) string` (RFC 4515 metachar
-    // escaping).  Treat any call as clearing the LDAP_INJECTION cap.
+    // escaping) and `ldap.EscapeDN(s string) string` (RFC 4514).  Each covers
+    // one context only: the one LDAP cap is cleared by either, and the sink
+    // check restores the taint of a DN escaped with `EscapeFilter` or a
+    // filter escaped with `EscapeDN` (`taint::ssa_transfer::sinks::go_ldap`).
     LabelRule {
-        matchers: &["ldap.EscapeFilter"],
+        matchers: &["ldap.EscapeFilter", "ldap.EscapeDN"],
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
         case_sensitive: true,
     },
@@ -1066,6 +1120,104 @@ pub static GATED_SINKS: &[SinkGate] = &[
         "=ioutil.WriteFile",
         DataLabel::Sink(Cap::FILE_IO),
         false,
+        &[0],
+    ),
+    // Path at arg 0, then a flag, mode, owner, time, size, name pattern,
+    // source `fs.FS` or walk callback.  A `*Temp` pattern may not hold a
+    // path separator, and `os.OpenInRoot` keeps its name inside the root.
+    SinkGate::payload_positions("=os.OpenFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Mkdir", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.MkdirAll", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.MkdirTemp", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.CreateTemp", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chmod", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chown", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Lchown", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Chtimes", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.Truncate", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.CopyFS", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions("=os.OpenInRoot", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "=ioutil.TempDir",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ioutil.TempFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    SinkGate::payload_positions("=filepath.Walk", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "=filepath.WalkDir",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
+    // go-ldap: the base DN (0) and filter (6) of a search, the DN of a write
+    // or bind, and the entry, new RDN and new superior (0, 1, 3) of a
+    // ModifyDN.  Passwords, attribute values, limits and controls are sent
+    // as BER values and cannot change which entry the operation names.
+    SinkGate::payload_positions(
+        "=ldap.NewSearchRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 6],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyDNRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 1, 3],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyDNWithControlsRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0, 1, 3],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewModifyRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewAddRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewDelRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewPasswordModifyRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "=ldap.NewSimpleBindRequest",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "LdapClient.Bind",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
+        &[0],
+    ),
+    SinkGate::payload_positions(
+        "LdapClient.Compare",
+        DataLabel::Sink(Cap::LDAP_INJECTION),
+        true,
         &[0],
     ),
     // ── Response header writes (HEADER_INJECTION) ────────────────────────

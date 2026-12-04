@@ -71,6 +71,7 @@ pub(crate) fn build_cfg<'a>(
     literals::clear_ruby_scope_bindings();
     if lang == "rust" {
         rust_receivers::populate(tree, code);
+        rust_request::populate(tree, code, analysis_rules.map(|r| r.frameworks.as_slice()));
     }
     // Receiver-alias frames are scoped to function bodies by guards in
     // `build_sub`; start from an empty stack regardless.
@@ -367,6 +368,7 @@ pub(crate) fn build_cfg<'a>(
     PYTHON_NORETURN_IMPORTS.with(|cell| cell.borrow_mut().clear());
     literals::clear_ruby_scope_bindings();
     rust_receivers::clear();
+    rust_request::clear();
     crate::labels::clear_receiver_aliases();
     params::clear_go_struct_typed_fields();
 

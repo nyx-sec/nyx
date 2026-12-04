@@ -231,6 +231,13 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
                 }
             }
         }
+        // `self` inside a list (`use ntex::web::{self, App}`) binds the
+        // list's own path under its last segment.
+        "self" => {
+            if let Some(last) = prefix.last() {
+                map.aliases.insert(last.clone(), prefix.join("::"));
+            }
+        }
         // Bare `use_list`, e.g. `use {foo, bar};` (rare at top level).
         "use_list" => {
             let mut cursor = node.walk();
@@ -250,8 +257,12 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
             if let (Some(p), Some(alias_name)) = (path_node, alias)
                 && !alias_name.is_empty()
             {
-                let segs = scoped_segments_or_ident(p, src);
-                let full = join_segments(prefix, &segs);
+                // `self as aw` inside a list renames the list's own path.
+                let full = if p.kind() == "self" && !prefix.is_empty() {
+                    prefix.join("::")
+                } else {
+                    join_segments(prefix, &scoped_segments_or_ident(p, src))
+                };
                 map.aliases.insert(alias_name, full);
             }
         }
@@ -511,6 +522,22 @@ mod tests {
         let m = parse_rust_use_map(src, &tree);
         assert!(m.aliases.is_empty());
         assert_eq!(m.wildcards, vec!["crate::auth::token".to_string()]);
+    }
+
+    #[test]
+    fn use_map_self_in_group_binds_the_group_path() {
+        let src = b"use ntex::web::{self, App};";
+        let tree = parse(std::str::from_utf8(src).unwrap());
+        let m = parse_rust_use_map(src, &tree);
+        assert_eq!(m.aliases.get("web").map(String::as_str), Some("ntex::web"));
+        assert_eq!(
+            m.aliases.get("App").map(String::as_str),
+            Some("ntex::web::App")
+        );
+        let src = b"use actix_web::{self as aw, HttpResponse};";
+        let tree = parse(std::str::from_utf8(src).unwrap());
+        let m = parse_rust_use_map(src, &tree);
+        assert_eq!(m.aliases.get("aw").map(String::as_str), Some("actix_web"));
     }
 
     #[test]

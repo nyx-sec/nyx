@@ -1,0 +1,26 @@
+{
+  "description": "Proceed-on-success shape: the query runs only where every character passed char::is_alphanumeric.",
+  "tags": [
+    "taint",
+    "negative",
+    "sqli",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true,
+      "notes": "The allow-list proves the value safe for this sink class."
+    }
+  ]
+}

@@ -29,14 +29,20 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
             | "state-use-after-close"
             | "cfg-resource-leak"
             | "cfg-error-fallthrough"
+            | "cfg-buffer-overflow"
     ) || id.starts_with("cfg-unreachable-")
 }
 
 /// Rules whose findings stay meaningful in a function that a preprocessor
 /// group wraps whole: the group does not change the function's own CFG.
-/// Leak and structural rules keep the stricter group silencing.
+/// Leak and structural rules keep the stricter group silencing. A buffer
+/// capacity proof joins every arm, so it stays silent in a partial group
+/// where one arm may not be compiled.
 fn is_preproc_whole_function_rule(id: &str) -> bool {
-    matches!(id, "state-double-close" | "state-use-after-close")
+    matches!(
+        id,
+        "state-double-close" | "state-use-after-close" | "cfg-buffer-overflow"
+    )
 }
 
 /// One preprocessor conditional group (`#if`, `#ifdef`, `#elif`, `#else`).
@@ -471,7 +477,18 @@ impl ParsedFile<'_> {
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
             };
-            for cf in cfg_analysis::run_all(&cfg_ctx) {
+            // Bounded writes past a proven capacity need the syntax tree,
+            // which the analysis context does not carry in every build.
+            let buffer_findings = cfg_analysis::buffers::findings(
+                body,
+                self.source.tree.root_node(),
+                self.source.bytes,
+                caller_lang,
+            );
+            for cf in cfg_analysis::run_all(&cfg_ctx)
+                .into_iter()
+                .chain(buffer_findings)
+            {
                 if cfg_analysis::java_sql::suppresses_finding(
                     &cfg_ctx,
                     &self.source.tree,
@@ -656,7 +673,18 @@ impl ParsedFile<'_> {
                 enclosing_names: &enclosing_names,
                 param_facts: Some(&param_facts),
             };
-            for cf in cfg_analysis::run_all(&cfg_ctx) {
+            // Bounded writes past a proven capacity need the syntax tree,
+            // which the analysis context does not carry in every build.
+            let buffer_findings = cfg_analysis::buffers::findings(
+                body,
+                self.source.tree.root_node(),
+                self.source.bytes,
+                caller_lang,
+            );
+            for cf in cfg_analysis::run_all(&cfg_ctx)
+                .into_iter()
+                .chain(buffer_findings)
+            {
                 if cfg_analysis::java_sql::suppresses_finding(
                     &cfg_ctx,
                     &self.source.tree,
