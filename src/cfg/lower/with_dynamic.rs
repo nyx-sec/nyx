@@ -1,3 +1,4 @@
+use crate::cfg::blocks::push_pass_node;
 use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
@@ -21,6 +22,9 @@ use crate::cfg::*;
 #[cfg(feature = "dynamic")]
 //    The recursive *work‑horse* that converts an AST node into a CFG slice.
 //    Returns the set of *exit* nodes that need to be wired further.
+//    build_sub recurses once per nesting level of the source, and an
+//    unoptimised build gives every `NodeInfo` value built here its own stack
+//    slot of about 2 KiB.  Build nodes in helpers such as `push_pass_node`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cfg) fn build_sub<'a>(
     ast: Node<'a>,
@@ -305,14 +309,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             } else {
                 // No explicit else → create a synthetic pass-through node
                 // for the false path.
-                let pass = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
+                let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
                 connect_all(g, else_preds, pass, else_edge);
                 vec![pass]
             };
@@ -1756,22 +1753,8 @@ pub(in crate::cfg) fn build_sub<'a>(
             {
                 let if_node = emit_rust_match_guard_if(g, guard, &let_name, code, enclosing_func);
                 connect_all(g, &[node], if_node, EdgeKind::Seq);
-                let true_gate = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
-                let false_gate = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
+                let true_gate = push_pass_node(g, ast.end_byte(), enclosing_func);
+                let false_gate = push_pass_node(g, ast.end_byte(), enclosing_func);
                 connect_all(g, &[if_node], true_gate, EdgeKind::True);
                 connect_all(g, &[if_node], false_gate, EdgeKind::False);
                 // When every other arm diverges (`_ => return`,
