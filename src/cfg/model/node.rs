@@ -361,6 +361,21 @@ pub struct NodeInfo {
     /// follows the `/`), not just the literal prefix.  Go only for now.
     #[serde(default)]
     pub string_concat_tail: bool,
+    /// Rust only: this node binds exactly a `format!` whose every placeholder
+    /// fills whole path components under a rooted literal directory
+    /// (`format!("/srv/files/{}", name)`); holds that directory, the
+    /// template's literal head up to its first placeholder (`/srv/files/`).
+    /// Set after lowering by `literals::mark_rust_path_shapes`; the taint
+    /// transfer reads it.
+    #[serde(default)]
+    pub format_path_root: Option<String>,
+    /// Rust only: this node binds the final component of a `std::path::Path`
+    /// (`Path::new(s).file_name()`), at most converted to a string or
+    /// defaulted to a plain-name literal.  Set by
+    /// `literals::mark_rust_path_shapes`; the abstract path transfer reads
+    /// it.
+    #[serde(default)]
+    pub path_leaf_value: bool,
     /// `(identifier, literal tail)` when the string this node builds starts
     /// with a bare identifier instead of a literal (`API + p`,
     /// `` `${API}/x/${id}` ``).  Resolved into [`Self::string_prefix`] at the

@@ -1,0 +1,38 @@
+{
+  "description": "An allowlist check that exits through an aliased os package (goos.Exit) dominates the aliased spawn after it, as os.Exit does; a check that only prints does not.",
+  "tags": [
+    "cmdi",
+    "go",
+    "import-alias",
+    "cfg-unguarded"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "only the two listed programs reach the spawn"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        24,
+        24
+      ],
+      "evidence_contains": [],
+      "notes": "any program reaches the spawn"
+    }
+  ]
+}

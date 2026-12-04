@@ -1,0 +1,15 @@
+{
+  "description": "xml.Decoder over the request body decodes into interface{}; the decoder receiver carries the document",
+  "tags": ["taint", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "Low",
+      "must_match": true,
+      "line_range": [12, 12],
+      "evidence_contains": [],
+      "notes": "two-step decoder form"
+    }
+  ]
+}

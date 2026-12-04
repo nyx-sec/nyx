@@ -1,0 +1,16 @@
+{
+  "description": "a request body decoded into an interface{} that holds a pointer to a program struct fills that struct",
+  "tags": ["taint", "deserialization", "go", "safe"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 25],
+      "evidence_contains": [],
+      "notes": "the interface value fixes the target type"
+    }
+  ]
+}

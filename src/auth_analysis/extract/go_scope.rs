@@ -7,7 +7,7 @@
 //! never a per-request value.
 
 use super::common::{named_children, text};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Request roots a function-like node declares: its receiver and parameters
@@ -330,48 +330,9 @@ fn add_import_name(spec: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
     };
     let path = text(path, bytes);
     let path = path.trim_matches(['"', '`']);
-    for name in package_names_for_import_path(path) {
+    for name in crate::cfg::go_package_names(path) {
         out.insert(name);
     }
-}
-
-/// Candidate package names for an import path.  The package clause is not in
-/// the path, so this takes the last element, drops a `/vN` major suffix, and
-/// also yields the usual `go-foo` / `foo.v3` / `foo-bar` spellings.
-fn package_names_for_import_path(path: &str) -> Vec<String> {
-    let mut elems: Vec<&str> = path.split('/').collect();
-    if let Some(last) = elems.last().copied()
-        && elems.len() > 1
-        && last.len() > 1
-        && last.starts_with('v')
-        && last[1..].bytes().all(|b| b.is_ascii_digit())
-    {
-        elems.pop();
-    }
-    let Some(last) = elems.last().copied() else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    let base = last.split(".v").next().unwrap_or(last);
-    let mut push = |name: String| {
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    };
-    push(base.replace(['-', '.'], "_"));
-    if let Some(rest) = base
-        .strip_prefix("go-")
-        .or_else(|| base.strip_prefix("go_"))
-    {
-        push(rest.replace(['-', '.'], "_"));
-    }
-    if let Some(rest) = base
-        .strip_suffix("-go")
-        .or_else(|| base.strip_suffix("_go"))
-    {
-        push(rest.replace(['-', '.'], "_"));
-    }
-    names
 }
 
 fn collect_consts(decl: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
@@ -394,6 +355,125 @@ fn collect_consts(decl: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
             }
         }
     }
+}
+
+/// The file's top-level functions by name, with their parameter names, one
+/// entry per position (an unnamed parameter is `""`).  Unlike the unit's own
+/// `params`, nothing is filtered out, so a call argument's index finds its
+/// parameter.
+pub(super) fn top_level_functions<'t>(
+    root: Node<'t>,
+    bytes: &[u8],
+) -> HashMap<String, (Node<'t>, Vec<String>)> {
+    let mut out = HashMap::new();
+    for decl in named_children(root) {
+        if decl.kind() != "function_declaration" {
+            continue;
+        }
+        let (Some(name), Some(list)) = (
+            decl.child_by_field_name("name"),
+            decl.child_by_field_name("parameters"),
+        ) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for param in named_children(list) {
+            if !matches!(
+                param.kind(),
+                "parameter_declaration" | "variadic_parameter_declaration"
+            ) {
+                continue;
+            }
+            let mut cursor = param.walk();
+            let before = names.len();
+            for ident in param.children_by_field_name("name", &mut cursor) {
+                names.push(text(ident, bytes));
+            }
+            if names.len() == before {
+                names.push(String::new());
+            }
+        }
+        out.insert(text(name, bytes), (decl, names));
+    }
+    out
+}
+
+/// Every use of `param` in `body` is a call of it (`next(w, r)`,
+/// `next.ServeHTTP(w, r)`) whose byte range satisfies `gated`, and there is
+/// at least one.  Returning, storing or passing the parameter on lets the
+/// handler it holds run some other way.
+pub(super) fn param_only_called_where(
+    body: Node<'_>,
+    param: &str,
+    bytes: &[u8],
+    gated: impl Fn((usize, usize)) -> bool,
+) -> bool {
+    let mut called = false;
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" && node_str(node, bytes) == param {
+            match call_of_handler_use(node, bytes) {
+                Some(call) if gated((call.start_byte(), call.end_byte())) => called = true,
+                _ => return false,
+            }
+            continue;
+        }
+        for idx in 0..node.named_child_count() {
+            if let Some(child) = node.named_child(idx as u32) {
+                stack.push(child);
+            }
+        }
+    }
+    called
+}
+
+/// The call `ident` is the callee of: `ident(..)` or `ident.ServeHTTP(..)`.
+fn call_of_handler_use<'t>(ident: Node<'t>, bytes: &[u8]) -> Option<Node<'t>> {
+    let parent = ident.parent()?;
+    let callee = match parent.kind() {
+        "call_expression" => ident,
+        "selector_expression"
+            if parent.child_by_field_name("operand") == Some(ident)
+                && parent
+                    .child_by_field_name("field")
+                    .is_some_and(|f| node_str(f, bytes) == "ServeHTTP") =>
+        {
+            parent
+        }
+        _ => return None,
+    };
+    let call = if callee == ident {
+        parent
+    } else {
+        callee.parent()?
+    };
+    (call.kind() == "call_expression" && call.child_by_field_name("function") == Some(callee))
+        .then_some(call)
+}
+
+/// Some function around `span` (the function literal itself excluded)
+/// declares a local or parameter called `name`, so a call of `name` there
+/// does not reach the package-level function of that name.
+pub(super) fn name_shadowed_around(
+    root: Node<'_>,
+    span: (usize, usize),
+    name: &str,
+    bytes: &[u8],
+) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(span.0, span.1) else {
+        return true;
+    };
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) && declared_names(parent, bytes).contains(name)
+        {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// Every name a function declares for itself: parameters, results, receiver,

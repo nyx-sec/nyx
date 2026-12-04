@@ -1,0 +1,33 @@
+{
+  "description": "a request body decoded into map[string]interface{} by a helper is reported at the same low severity as a direct decode",
+  "tags": ["taint", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "Low",
+      "must_match": true,
+      "line_range": [18, 18],
+      "evidence_contains": [],
+      "notes": "flow into the decoding helper"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "Medium",
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 23],
+      "evidence_contains": [],
+      "notes": "not raised by the helper call"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": "High",
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 23],
+      "evidence_contains": [],
+      "notes": "not raised by the helper call"
+    }
+  ]
+}
