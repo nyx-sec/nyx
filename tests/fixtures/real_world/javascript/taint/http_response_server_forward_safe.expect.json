@@ -1,0 +1,26 @@
+{
+  "description": "Server handlers that forward a response body fetched from a fixed upstream with res.send or res.json: the fetched body is reported only where a page renders it as markup.",
+  "tags": [
+    "taint",
+    "xss",
+    "remote-content",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        1,
+        24
+      ],
+      "notes": "forwarded upstream bodies"
+    }
+  ]
+}

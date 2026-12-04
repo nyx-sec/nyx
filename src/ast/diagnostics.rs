@@ -700,6 +700,7 @@ fn source_kind_label(sk: crate::labels::SourceKind) -> &'static str {
         SourceKind::FileSystem => "file system data",
         SourceKind::Database => "database result",
         SourceKind::CaughtException => "caught exception",
+        SourceKind::RemoteContent => "HTTP response body",
         SourceKind::Unknown => "tainted data",
     }
 }

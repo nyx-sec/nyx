@@ -26,7 +26,9 @@ use crate::taint::ssa_transfer::sinks::labels::{
 use crate::taint::ssa_transfer::sinks::operands::{
     sql_query_payload_positions, sql_query_text_field_names,
 };
-use crate::taint::ssa_transfer::sinks::safety::is_network_fetch_source;
+use crate::taint::ssa_transfer::sinks::safety::{
+    is_network_fetch_source, node_requests_own_origin,
+};
 use crate::taint::ssa_transfer::*;
 
 use std::ops::ControlFlow;
@@ -291,7 +293,13 @@ pub(super) fn transfer_call(
         && (callee == "append" || info.call.outer_callee.as_deref() == Some("append"));
     let caller_func_for_chain = info.ast.enclosing_func.as_deref().unwrap_or("");
     let mut chain_wrapper_sanitizer_caps = Cap::empty();
-    if !info.arg_callees.is_empty() && (has_source_label || go_append_chain) {
+    // A fetched response body is the call's own result, not a value inside
+    // one of its arguments: a sanitizer in the URL
+    // (`fetch(base + encodeURIComponent(id))`) does not touch it.
+    let own_response_source = info.call.outer_callee.is_none() && only_remote_content_source(info);
+    if !info.arg_callees.is_empty()
+        && ((has_source_label && !own_response_source) || go_append_chain)
+    {
         let source_arg_pos = info
             .arg_callees
             .iter()
@@ -1273,6 +1281,10 @@ pub(super) fn transfer_call(
                 .any(|l| matches!(l, DataLabel::Source(_)));
             for lbl in &tq_labels {
                 match lbl {
+                    // A typed client's request for a path on the page's own
+                    // origin returns the program's own data.
+                    DataLabel::Source(bits)
+                        if *bits == Cap::REMOTE_CONTENT && node_requests_own_origin(info) => {}
                     DataLabel::Source(bits) if !has_source_label && !plain_text_is_source => {
                         return_bits |= *bits;
                         let source_kind = crate::labels::infer_source_kind(*bits, callee);
@@ -1513,6 +1525,27 @@ pub(super) fn transfer_call(
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
+            } else if fresh_source_applied
+                && !use_caps.is_empty()
+                && only_remote_content_source(info)
+            {
+                // A response body is as controlled as the request that
+                // fetched it: `fetch(req.query.url)` returns whatever the
+                // caller's URL serves.  The arguments' taint stays on the
+                // result, ahead of the response origin, so the flow is
+                // reported from the attacker source.
+                if use_caps.contains(return_bits) {
+                    return_bits = use_caps;
+                    return_origins = use_origins;
+                    fresh_source_applied = false;
+                } else {
+                    return_bits |= use_caps;
+                    let mut origins = use_origins;
+                    for o in return_origins.drain(..) {
+                        push_origin_bounded(&mut origins, o);
+                    }
+                    return_origins = origins;
+                }
             }
 
             // Validated-flow propagation through unresolved external
@@ -2887,4 +2920,20 @@ fn apply_call_field_flow(
             push_origin_bounded(return_origins, *o);
         }
     }
+}
+
+/// True when the node's only Source labels mark a fetched response
+/// body (`Cap::REMOTE_CONTENT`), so its result is the response rather
+/// than a value read from the request.
+fn only_remote_content_source(info: &NodeInfo) -> bool {
+    let mut any = false;
+    for lbl in &info.taint.labels {
+        if let DataLabel::Source(bits) = lbl {
+            if *bits != Cap::REMOTE_CONTENT {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
 }

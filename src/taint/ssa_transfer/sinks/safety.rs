@@ -783,16 +783,104 @@ fn is_inst_data_exfil_destination_trusted(inst: &SsaInst, abs: &AbstractState, c
 /// `curl_exec`, Python `requests.get`, JS `axios.get`, …).  Such a call is a
 /// source only because it reaches out over the network, so what it returns is
 /// exactly as trustworthy as the URL it was handed.
+///
+/// A response-body label (`Cap::REMOTE_CONTENT`) does not count: a fixed
+/// URL on another host still serves content written outside the program.
+/// The CFG builder already dropped that label from requests that stay on the
+/// page's own origin (`cfg::js_remote_content`).
 pub(in crate::taint::ssa_transfer) fn is_network_fetch_source(info: &crate::cfg::NodeInfo) -> bool {
     info.taint
         .labels
         .iter()
-        .any(|l| matches!(l, DataLabel::Source(_)))
+        .any(|l| matches!(l, DataLabel::Source(c) if *c != Cap::REMOTE_CONTENT))
         && info
             .taint
             .labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SSRF)))
+}
+
+/// A fetched response body (`Cap::REMOTE_CONTENT`) is reported only where
+/// the page renders it as markup: `innerHTML` / `outerHTML` writes,
+/// `insertAdjacentHTML`, `document.write`, React `dangerouslySetInnerHTML`,
+/// an iframe `srcdoc` and `createContextualFragment`.  A server handler that
+/// forwards a body it fetched (`res.send(upstream.data)`) relays the
+/// upstream's own output, and `DOMParser.parseFromString` builds an inert
+/// document.  `text` is a sink node's callee, assignment target or source
+/// line.
+pub(in crate::taint::ssa_transfer) fn is_page_markup_sink_text(text: &str) -> bool {
+    const MARKUP_SINKS: &[&str] = &[
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "dangerouslySetInnerHTML",
+        "srcdoc",
+        "createContextualFragment",
+    ];
+    if MARKUP_SINKS.iter().any(|s| text.contains(s)) {
+        return true;
+    }
+    // `document.write(html)`, `iframe.contentDocument?.write(html)`.
+    text.match_indices(".write").any(|(at, _)| {
+        text[..at]
+            .trim_end_matches('?')
+            .to_ascii_lowercase()
+            .ends_with("document")
+    })
+}
+
+/// [`is_page_markup_sink_text`] over the texts a sink node carries.
+pub(in crate::taint::ssa_transfer) fn is_page_markup_sink(info: &crate::cfg::NodeInfo) -> bool {
+    [
+        info.call.callee.as_deref(),
+        info.call.outer_callee.as_deref(),
+        info.taint.defines.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_page_markup_sink_text)
+}
+
+/// Drop the fetched-response-body origins of sink values outside page
+/// markup.  A value that keeps another origin (`fetch(location.origin +
+/// path)` carries the page URL too) is still reported from that origin; a
+/// value whose only origins were response bodies is dropped.
+pub(in crate::taint::ssa_transfer) fn strip_remote_content_origins(
+    tainted: &mut Vec<(crate::ssa::ir::SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+) {
+    let is_remote = |o: &TaintOrigin| o.source_kind == crate::labels::SourceKind::RemoteContent;
+    tainted.retain_mut(|(_, _, origins)| {
+        if !origins.iter().any(is_remote) {
+            return true;
+        }
+        origins.retain(|o| !is_remote(o));
+        !origins.is_empty()
+    });
+}
+
+/// The call's URL argument is a literal reference that keeps the page's
+/// origin (`api.get('/pages/' + id)`), so the response is the program's own
+/// data.  The type-qualified response sources (`HttpClient.get` on an
+/// `axios.create()` instance) are resolved here rather than in the CFG, so
+/// this mirrors the CFG decision in `cfg::js_remote_content` for them.
+pub(in crate::taint::ssa_transfer) fn node_requests_own_origin(
+    info: &crate::cfg::NodeInfo,
+) -> bool {
+    use crate::abstract_interp::string_domain::{
+        exact_is_host_preserving_reference, prefix_is_host_preserving_reference,
+    };
+    match info
+        .call
+        .arg_string_literals
+        .first()
+        .and_then(|v| v.as_deref())
+    {
+        Some(url) => exact_is_host_preserving_reference(url),
+        None => info
+            .string_prefix
+            .as_deref()
+            .is_some_and(prefix_is_host_preserving_reference),
+    }
 }
 
 /// Node-only half of the network-fetch source suppression applied in the

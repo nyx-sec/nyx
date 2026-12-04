@@ -1198,6 +1198,12 @@ fn compute_taint_confidence(diag: &Diag) -> Confidence {
         None => return Confidence::High, // no evidence struct → conservative High
     };
 
+    // A fetched response body is attacker-chosen only when the server hands
+    // back content someone else wrote, which the flow cannot show.
+    if ev.source_kind == Some(crate::labels::SourceKind::RemoteContent) {
+        return Confidence::Low;
+    }
+
     let mut score: i32 = 0;
 
     // Source kind (prefer structured field, fall back to notes)
@@ -1360,7 +1366,7 @@ fn structured_source_kind_score(kind: crate::labels::SourceKind) -> i32 {
         SourceKind::UserInput | SourceKind::Cookie | SourceKind::Header => 3,
         SourceKind::EnvironmentConfig => 2,
         SourceKind::Unknown | SourceKind::FileSystem => 1,
-        SourceKind::Database | SourceKind::CaughtException => 0,
+        SourceKind::Database | SourceKind::CaughtException | SourceKind::RemoteContent => 0,
     }
 }
 
@@ -1435,6 +1441,7 @@ pub fn generate_explanation(diag: &Diag) -> Option<String> {
             SourceKind::Database => "database",
             SourceKind::FileSystem => "file system",
             SourceKind::CaughtException => "caught exception",
+            SourceKind::RemoteContent => "HTTP response body",
             SourceKind::Unknown => "unclassified",
         }
     } else {
@@ -1649,6 +1656,14 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(compute_confidence(&d), Confidence::High);
+
+        // The same complete, short flow from a fetched response body stays
+        // Low: the body is attacker-chosen only when the server serves
+        // someone else's content.
+        if let Some(ev) = d.evidence.as_mut() {
+            ev.source_kind = Some(crate::labels::SourceKind::RemoteContent);
+        }
+        assert_eq!(compute_confidence(&d), Confidence::Low);
     }
 
     #[test]
@@ -2205,6 +2220,7 @@ mod tests {
             SourceKind::FileSystem,
             SourceKind::Database,
             SourceKind::CaughtException,
+            SourceKind::RemoteContent,
             SourceKind::Unknown,
         ] {
             let json = serde_json::to_string(&kind).unwrap();

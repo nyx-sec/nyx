@@ -1,0 +1,50 @@
+{
+  "description": "Response bodies fetched from another origin are written into the DOM as HTML: an axios promise callback, an awaited fetch whose URL holds an encoded id, an axios.create instance, and a fetch from a URL the page reads.",
+  "tags": [
+    "taint",
+    "xss",
+    "remote-content",
+    "promise"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        7,
+        7
+      ],
+      "notes": "axios.get(...).then callback writes res.data.html to innerHTML"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        14,
+        14
+      ],
+      "notes": "encodeURIComponent cleans the URL, not the body fetch returns"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        19,
+        19
+      ],
+      "notes": "instance from axios.create is an HTTP client"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        26,
+        26
+      ],
+      "notes": "second .then callback of a fetch chain"
+    }
+  ]
+}

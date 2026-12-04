@@ -333,6 +333,13 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// JS/TS: the callbacks the `.then(cb)` links of a promise chain pass
+    /// when the node was rebound from that chain to the call at its head
+    /// (`axios.get(u).then(cb)` takes `axios.get` as its callee), in chain
+    /// order.  The head's resolved value reaches their first parameter.
+    /// Named the way `NodeInfo::arg_callees` names an inline function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_value_callbacks: Vec<String>,
     #[cfg(not(feature = "dynamic"))]
     /// Java: simple name of the receiver's declared class or interface
     /// (`LogServer` for `private LogServer logServer;`), generics and

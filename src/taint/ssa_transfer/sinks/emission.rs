@@ -16,8 +16,9 @@ use crate::taint::ssa_transfer::sinks::operands::{
 use crate::taint::ssa_transfer::sinks::operator_input::note_operator_only_sink;
 use crate::taint::ssa_transfer::sinks::safety::{
     all_args_const, is_abstract_safe_for_sink, is_call_abstract_safe,
-    is_call_data_exfil_destination_trusted, is_go_request_self_redirect,
-    is_path_type_safe_for_sink, name_has_single_definition, sink_fully_type_suppressible,
+    is_call_data_exfil_destination_trusted, is_go_request_self_redirect, is_page_markup_sink,
+    is_page_markup_sink_text, is_path_type_safe_for_sink, name_has_single_definition,
+    sink_fully_type_suppressible, strip_remote_content_origins,
 };
 use crate::taint::ssa_transfer::worklist::PredStates;
 use crate::taint::ssa_transfer::*;
@@ -238,6 +239,57 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
 
         // Check for sink
         let info = &cfg[inst.cfg_node];
+        // The callbacks a promise chain hands its head's resolved value when
+        // the synthetic promise entry below cannot see them: a node rebound
+        // from the chain to the call at its head (`axios.get(u).then(cb)` is
+        // no `.then` call itself), and a `.then` node that carries a Sink
+        // lifted from its callback, which skips the callback block below.
+        // The node's own Source caps are that resolved value.  Runs before
+        // the literal-argument skip: a fixed URL still fetches content
+        // written outside the program.
+        if let SsaOp::Call { callee, .. } = &inst.op {
+            let src_caps = info
+                .taint
+                .labels
+                .iter()
+                .fold(Cap::empty(), |acc, l| match l {
+                    DataLabel::Source(bits) => acc | *bits,
+                    _ => acc,
+                });
+            let leaf = crate::callgraph::callee_leaf_name(callee);
+            let then_with_sink = leaf == "then"
+                && crate::labels::is_promise_callback_method(transfer.lang.as_str(), leaf)
+                && info
+                    .taint
+                    .labels
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Sink(_)));
+            let then_callback = info
+                .arg_callees
+                .first()
+                .and_then(|c| c.as_deref())
+                .filter(|_| then_with_sink);
+            if !src_caps.is_empty() {
+                let caller_func = info.ast.enclosing_func.as_deref().unwrap_or("");
+                for cb in info
+                    .call
+                    .resolved_value_callbacks
+                    .iter()
+                    .map(String::as_str)
+                    .chain(then_callback)
+                {
+                    emit_callback_param_sinks(
+                        transfer,
+                        inst,
+                        callee,
+                        caller_func,
+                        cb,
+                        src_caps,
+                        events,
+                    );
+                }
+            }
+        }
         if info.all_args_literal
             && !literal_arg_call_has_tainted_subject_receiver(inst, &state, transfer, ssa)
         {
@@ -601,109 +653,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                             };
                         let cb_callee_owned = arg_callees_name.or(ssa_var_name);
                         if let Some(cb_callee) = cb_callee_owned.as_deref() {
-                            // First try the standard summary-based resolution
-                            // path (covers user-defined functions and built-ins
-                            // that landed in label-derived summaries upstream).
-                            // If that yields no matching sink caps, fall back
-                            // to gated-sink classification on the callback
-                            // callee's name — gated sinks (e.g.
-                            // `child_process.exec` post-fix) carry their
-                            // payload positions in the gate, not in any
-                            // summary, and the callback pipeline still needs
-                            // those positions to pair source caps against
-                            // param_to_sink.
-                            let cb_resolved = resolve_callee(transfer, cb_callee, caller_func, 0);
-                            let mut matching_sink_caps = Cap::empty();
-                            // Mark every callback-resolved sink site as
-                            // `from_chain=true`: the callback callee is a
-                            // logically-deeper frame than the outer
-                            // `.then(cb)` / `setImmediate(cb)` / etc. call
-                            // site. Without this, `should_promote_sink_site`
-                            // filters same-file callback sinks out (the file
-                            // matches `caller_namespace`), and the trace
-                            // finding falls back to the outer dispatch line
-                            // instead of attributing to the actual sink.
-                            let cb_param_to_sink_sites: Vec<(usize, SmallVec<[SinkSite; 1]>)> =
-                                if let Some(ref r) = cb_resolved {
-                                    matching_sink_caps = r
-                                        .param_to_sink
-                                        .iter()
-                                        .filter(|(_, caps)| !(src_caps & *caps).is_empty())
-                                        .fold(Cap::empty(), |acc, (_, c)| acc | *c);
-                                    r.param_to_sink_sites
-                                        .iter()
-                                        .map(|(idx, sites)| {
-                                            let chain_sites: SmallVec<[SinkSite; 1]> = sites
-                                                .iter()
-                                                .map(|s| {
-                                                    let mut sc = s.clone();
-                                                    sc.from_chain = true;
-                                                    sc
-                                                })
-                                                .collect();
-                                            (*idx, chain_sites)
-                                        })
-                                        .collect()
-                                } else {
-                                    vec![]
-                                };
-                            if matching_sink_caps.is_empty() {
-                                // Gate-fallback: classify_gated_sink yields the
-                                // callback callee's payload positions + sink
-                                // caps directly when the name matches a gated
-                                // sink rule.
-                                let lang_str = transfer.lang.as_str();
-                                let gates = crate::labels::classify_gated_sink(
-                                    lang_str,
-                                    cb_callee,
-                                    |_| None,
-                                    |_| None,
-                                    |_| false,
-                                );
-                                for gm in gates.iter() {
-                                    if let DataLabel::Sink(bits) = gm.label {
-                                        if !(src_caps & bits).is_empty() {
-                                            matching_sink_caps |= bits;
-                                        }
-                                    }
-                                }
-                            }
-                            if !matching_sink_caps.is_empty() {
-                                let source_kind =
-                                    crate::labels::infer_source_kind(src_caps, callee);
-                                let origin = TaintOrigin {
-                                    node: inst.cfg_node,
-                                    source_kind,
-                                    source_span: None,
-                                };
-                                // Pick callback-path sink sites.
-                                // The callback callee's `param_to_sink_sites`
-                                // drives attribution when available; cap-only
-                                // fallback yields `primary_sink_site = None`.
-                                let cb_tainted: Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)> =
-                                    vec![(
-                                        inst.value,
-                                        src_caps & matching_sink_caps,
-                                        SmallVec::from_elem(origin, 1),
-                                    )];
-                                let cb_sites = pick_primary_sink_sites_from_resolved(
-                                    matching_sink_caps,
-                                    &cb_param_to_sink_sites,
-                                    transfer.namespace,
-                                    transfer.recording_summary,
-                                );
-                                emit_ssa_taint_events(
-                                    events,
-                                    inst.cfg_node,
-                                    cb_tainted,
-                                    matching_sink_caps,
-                                    false,
-                                    None,
-                                    true,
-                                    cb_sites,
-                                    false,
-                                );
-                            }
+                            emit_callback_param_sinks(
+                                transfer,
+                                inst,
+                                callee,
+                                caller_func,
+                                cb_callee,
+                                src_caps,
+                                events,
+                            );
                         }
                     }
                 }
@@ -1212,6 +1170,10 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 destination_override,
             );
             refine_exec_argv_array_shell_taint(inst, transfer.lang, &state, ssa, &mut tainted);
+            let page_markup_sink = is_page_markup_sink(info);
+            if !page_markup_sink {
+                strip_remote_content_origins(&mut tainted);
+            }
             if let Some(ops) = &nested_operands
                 && !(flask_body && filter_caps == Cap::HTML_ESCAPE)
             {
@@ -1253,6 +1215,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         &tainted,
                         &mut inline_tainted,
                     );
+                    if !page_markup_sink {
+                        strip_remote_content_origins(&mut inline_tainted);
+                    }
                     if !inline_tainted.is_empty() {
                         emit_ssa_taint_events(
                             events,
@@ -1389,6 +1354,132 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 false,
             );
         }
+    }
+}
+
+/// Report the sinks a callback reaches through its parameters when the call
+/// at `inst` hands it a value carrying `src_caps` (a callee whose summary
+/// records `source_to_callback`, or a promise link whose callback receives
+/// the resolved value).
+fn emit_callback_param_sinks(
+    transfer: &SsaTaintTransfer,
+    inst: &SsaInst,
+    callee: &str,
+    caller_func: &str,
+    cb_callee: &str,
+    src_caps: Cap,
+    events: &mut Vec<SsaTaintEvent>,
+) {
+    // First try the standard summary-based resolution
+    // path (covers user-defined functions and built-ins
+    // that landed in label-derived summaries upstream).
+    // If that yields no matching sink caps, fall back
+    // to gated-sink classification on the callback
+    // callee's name — gated sinks (e.g.
+    // `child_process.exec` post-fix) carry their
+    // payload positions in the gate, not in any
+    // summary, and the callback pipeline still needs
+    // those positions to pair source caps against
+    // param_to_sink.
+    let cb_resolved = resolve_callee(transfer, cb_callee, caller_func, 0);
+    let mut matching_sink_caps = Cap::empty();
+    // Mark every callback-resolved sink site as
+    // `from_chain=true`: the callback callee is a
+    // logically-deeper frame than the outer
+    // `.then(cb)` / `setImmediate(cb)` / etc. call
+    // site. Without this, `should_promote_sink_site`
+    // filters same-file callback sinks out (the file
+    // matches `caller_namespace`), and the trace
+    // finding falls back to the outer dispatch line
+    // instead of attributing to the actual sink.
+    let cb_param_to_sink_sites: Vec<(usize, SmallVec<[SinkSite; 1]>)> =
+        if let Some(ref r) = cb_resolved {
+            matching_sink_caps = r
+                .param_to_sink
+                .iter()
+                .filter(|(_, caps)| !(src_caps & *caps).is_empty())
+                .fold(Cap::empty(), |acc, (_, c)| acc | *c);
+            r.param_to_sink_sites
+                .iter()
+                .map(|(idx, sites)| {
+                    let chain_sites: SmallVec<[SinkSite; 1]> = sites
+                        .iter()
+                        .map(|s| {
+                            let mut sc = s.clone();
+                            sc.from_chain = true;
+                            sc
+                        })
+                        .collect();
+                    (*idx, chain_sites)
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+    if matching_sink_caps.is_empty() {
+        // Gate-fallback: classify_gated_sink yields the
+        // callback callee's payload positions + sink
+        // caps directly when the name matches a gated
+        // sink rule.
+        let lang_str = transfer.lang.as_str();
+        let gates =
+            crate::labels::classify_gated_sink(lang_str, cb_callee, |_| None, |_| None, |_| false);
+        for gm in gates.iter() {
+            if let DataLabel::Sink(bits) = gm.label {
+                if !(src_caps & bits).is_empty() {
+                    matching_sink_caps |= bits;
+                }
+            }
+        }
+    }
+    if !matching_sink_caps.is_empty() {
+        let source_kind = crate::labels::infer_source_kind(src_caps, callee);
+        // A fetched response body counts only at a sink that renders it as
+        // page markup (see `is_page_markup_sink_text`), read off the
+        // callback's recorded sink lines.
+        let mut cb_param_to_sink_sites = cb_param_to_sink_sites;
+        if source_kind == crate::labels::SourceKind::RemoteContent {
+            for (_, sites) in cb_param_to_sink_sites.iter_mut() {
+                sites.retain(|site| is_page_markup_sink_text(&site.snippet));
+            }
+            if cb_param_to_sink_sites
+                .iter()
+                .all(|(_, sites)| sites.is_empty())
+            {
+                return;
+            }
+        }
+        let origin = TaintOrigin {
+            node: inst.cfg_node,
+            source_kind,
+            source_span: None,
+        };
+        // Pick callback-path sink sites.
+        // The callback callee's `param_to_sink_sites`
+        // drives attribution when available; cap-only
+        // fallback yields `primary_sink_site = None`.
+        let cb_tainted: Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)> = vec![(
+            inst.value,
+            src_caps & matching_sink_caps,
+            SmallVec::from_elem(origin, 1),
+        )];
+        let cb_sites = pick_primary_sink_sites_from_resolved(
+            matching_sink_caps,
+            &cb_param_to_sink_sites,
+            transfer.namespace,
+            transfer.recording_summary,
+        );
+        emit_ssa_taint_events(
+            events,
+            inst.cfg_node,
+            cb_tainted,
+            matching_sink_caps,
+            false,
+            None,
+            true,
+            cb_sites,
+            false,
+        );
     }
 }
 

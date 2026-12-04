@@ -318,6 +318,41 @@ fn js_import_gated_chain_head_sink_checks_head_payload() {
 }
 
 #[test]
+fn js_http_client_response_is_an_html_only_source() {
+    // The package call and its verbs are sources only through the import
+    // binding; a same-named method on another object is not.  The global
+    // `fetch` is matched bare.
+    let src = b"import axios from 'axios';\n\
+                const http = require('superagent');\n\
+                function f(u, store, client) {\n\
+                  axios.get(u);\n\
+                  http.post(u);\n\
+                  fetch(u);\n\
+                  client.get(u);\n\
+                  store.fetch(u);\n\
+                  axios.create({ baseURL: u });\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let source_of = |callee: &str| -> Vec<Cap> {
+        js_call_nodes(&file_cfg, callee)
+            .iter()
+            .flat_map(|n| n.taint.labels.iter())
+            .filter_map(|l| match l {
+                DataLabel::Source(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    };
+    for callee in ["axios.get", "http.post", "fetch"] {
+        assert_eq!(source_of(callee), vec![Cap::REMOTE_CONTENT], "{callee}");
+    }
+    for callee in ["client.get", "store.fetch", "axios.create"] {
+        assert!(source_of(callee).is_empty(), "{callee}");
+    }
+}
+
+#[test]
 fn js_require_member_call_uses_module_callee() {
     let src = b"function f(x) { require('node:child_process').exec(x, { cwd: x }); }";
     let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
@@ -1291,4 +1326,102 @@ fn go_constant_index_reads_are_recorded() {
         "{reads:?}"
     );
     assert_eq!(reads.len(), 3, "{reads:?}");
+}
+
+fn remote_source_nodes(file_cfg: &FileCfg) -> Vec<&NodeInfo> {
+    file_cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter(|n| {
+            n.taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+        })
+        .collect()
+}
+
+#[test]
+fn js_same_origin_response_is_not_a_source() {
+    // A path on the page's own origin returns the program's data; an
+    // absolute URL or one the builder cannot read keeps the label.
+    let src = b"import axios from 'axios';\n\
+                async function f(u, id) {\n\
+                  const a = await fetch('/api/notice');\n\
+                  const b = await axios.get(`/api/pages/${id}`);\n\
+                  const c = await fetch('https://cms.example.com/x');\n\
+                  const d = await axios.get(u);\n\
+                  const e = await fetch('//cms.example.com/x');\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let defined: Vec<_> = remote_source_nodes(&file_cfg)
+        .iter()
+        .filter_map(|n| n.taint.defines.clone())
+        .collect();
+    assert_eq!(defined, vec!["c", "d", "e"]);
+}
+
+#[test]
+fn js_promise_chain_head_keeps_then_callbacks() {
+    // The chain is rebound to its head so the URL sink sees the head's
+    // arguments; the `.then` callbacks, not the `.catch` one, receive the
+    // resolved value.
+    let src = b"import axios from 'axios';\n\
+                function f(u, show, report) {\n\
+                  axios.get(u).then(show).catch(report).then((r) => r);\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = js_call_nodes(&file_cfg, "axios.get");
+    assert_eq!(nodes.len(), 1);
+    assert!(has_sink(nodes[0], Cap::SSRF));
+    assert!(
+        nodes[0]
+            .taint
+            .labels
+            .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+    );
+    let cbs = &nodes[0].call.resolved_value_callbacks;
+    assert_eq!(cbs.len(), 2, "{cbs:?}");
+    assert_eq!(cbs[0], "show");
+}
+
+#[test]
+fn js_response_call_with_encoded_url_keeps_its_source() {
+    // The sanitizer in the URL does not stand in for the client call.
+    let src = b"import ky from 'ky';\n\
+                async function f(id) {\n\
+                  const a = await ky.get(`https://cms.example.com/a/${encodeURIComponent(id)}`).json();\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = remote_source_nodes(&file_cfg);
+    assert_eq!(nodes.len(), 1);
+    assert!(
+        nodes[0]
+            .call
+            .callee
+            .as_deref()
+            .is_some_and(|c| c.starts_with("ky.get("))
+    );
+    assert!(
+        !nodes[0]
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sanitizer(_)))
+    );
+}
+
+#[test]
+fn js_fetch_in_file_without_imports_is_a_source() {
+    // The global `fetch` needs no import binding; a `.then` chain whose
+    // callback holds the sink keeps the source on its head.
+    let src = b"function f(u) {\n\
+                  fetch(u).then((r) => r.text()).then((h) => { document.write(h); });\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    assert_eq!(remote_source_nodes(&file_cfg).len(), 1);
 }

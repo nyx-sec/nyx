@@ -36,12 +36,14 @@ pub struct UnguardedSink;
 /// it.  Without the mirror the taint engine stays silent on such a flow
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
-/// the finding to High via `sink_arg_is_source_derived`.
+/// the finding to High via `sink_arg_is_source_derived`.  A fetched
+/// response body (`Cap::REMOTE_CONTENT`) is left to the taint engine, which
+/// reports it only at sinks that render page markup.
 pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
     info.taint
         .labels
         .iter()
-        .any(|l| matches!(l, DataLabel::Source(_)))
+        .any(|l| matches!(l, DataLabel::Source(c) if *c != Cap::REMOTE_CONTENT))
         && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
 }
 #[cfg(not(feature = "dynamic"))]
@@ -58,9 +60,14 @@ pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> boo
 /// it.  Without the mirror the taint engine stays silent on such a flow
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
-/// the finding to High via `sink_arg_is_source_derived`.
+/// the finding to High via `sink_arg_is_source_derived`.  A fetched
+/// response body (`Cap::REMOTE_CONTENT`) is left to the taint engine, which
+/// reports it only at sinks that render page markup.
 pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
-    info.taint.labels.iter().any(DataLabel::is_attacker_source)
+    info.taint
+        .labels
+        .iter()
+        .any(|l| l.is_attacker_source() && *l != DataLabel::Source(Cap::REMOTE_CONTENT))
         && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
 }
 

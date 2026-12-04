@@ -106,6 +106,13 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: true,
     },
+    // Responses of typed HTTP client instances, a source for HTML output
+    // only.  See `labels/javascript.rs::HTTP_RESPONSE_SOURCE_MATCHERS`.
+    LabelRule {
+        matchers: super::javascript::HTTP_RESPONSE_SOURCE_MATCHERS,
+        label: DataLabel::Source(Cap::REMOTE_CONTENT),
+        case_sensitive: true,
+    },
     // ───────── Sanitizers ──────────
     LabelRule {
         matchers: &["JSON.parse"],
@@ -695,6 +702,8 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
         gate: LabelGate::ImportedFromModule(&["next/headers"]),
         payload_args: &[],
     },
+    super::javascript::GLOBAL_FETCH_RESPONSE_RULE,
+    super::javascript::HTTP_CLIENT_RESPONSE_RULE,
 ];
 
 pub static GATED_SINKS: &[SinkGate] = &[

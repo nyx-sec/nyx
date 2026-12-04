@@ -913,6 +913,7 @@ fn origin_sort_key(o: &TaintOrigin) -> (usize, usize, u8, usize) {
         crate::labels::SourceKind::Unknown => 5,
         crate::labels::SourceKind::Cookie => 6,
         crate::labels::SourceKind::Header => 7,
+        crate::labels::SourceKind::RemoteContent => 8,
     };
     (span_start, span_end, kind_tag, o.node.index())
 }

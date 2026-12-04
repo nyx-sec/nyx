@@ -935,6 +935,7 @@ pub(in crate::cfg) fn push_node<'a>(
     let only_hoisted_source = text_from_member_label
         && !labels.is_empty()
         && labels.iter().all(|l| matches!(l, DataLabel::Source(_)));
+    let mut resolved_value_callbacks: Vec<String> = Vec::new();
     if (labels.is_empty() || only_hoisted_source || member_sink_in_callback)
         && let Some(outer) = call_ast
         && let Some((inner, inner_callee_text)) = find_chained_gated_sink_call(outer, lang, code)
@@ -942,6 +943,9 @@ pub(in crate::cfg) fn push_node<'a>(
         && (!member_sink_in_callback || inner.id() != outer.id())
         && literals::chain_level_is_gated(lang, &inner_callee_text, inner, code)
     {
+        if matches!(lang, "javascript" | "typescript" | "tsx") && inner.id() != outer.id() {
+            resolved_value_callbacks = promise_chain_callbacks(inner, outer, lang, code);
+        }
         call_ast = Some(inner);
         if member_sink_in_callback {
             labels.clear();
@@ -2923,6 +2927,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             receiver_decl_type,
+            resolved_value_callbacks,
         },
         taint: TaintMeta {
             labels,
@@ -3049,6 +3054,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             receiver_decl_type,
+            resolved_value_callbacks,
             receiver_decl_class,
         },
         taint: TaintMeta {
@@ -3178,4 +3184,58 @@ fn ruby_other_call_outside(stmt: Node, block_call: Node) -> bool {
         stack.extend(n.named_children(&mut c));
     }
     false
+}
+
+/// Callbacks of the `.then(cb)` links between the chain head `head` and the
+/// outermost call `outer` of a JS/TS promise chain, in chain order
+/// (`fetch(u).then(a).catch(e).then(b)` gives `a` and `b`).  The head's
+/// resolved value reaches their first parameter.  A link whose callback is
+/// neither an inline function nor a plain name is skipped.
+fn promise_chain_callbacks(head: Node, outer: Node, lang: &str, code: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = head;
+    while cur.id() != outer.id() {
+        let Some(member) = cur
+            .parent()
+            .filter(|p| p.fkind() == "member_expression")
+            .filter(|p| {
+                p.child_by_field_name("object")
+                    .is_some_and(|o| o.id() == cur.id())
+            })
+        else {
+            break;
+        };
+        let Some(call) = member.parent().filter(|p| {
+            p.fkind() == "call_expression"
+                && p.child_by_field_name("function")
+                    .is_some_and(|f| f.id() == member.id())
+        }) else {
+            break;
+        };
+        if member
+            .child_by_field_name("property")
+            .and_then(|p| p.utf8_text(code).ok())
+            == Some("then")
+        {
+            // An inline function has the name `extract_arg_callees` gives
+            // it; a named callback (`.then(render)`) is its identifier.
+            let named = || {
+                call.child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .filter(|a| a.fkind() == "identifier")
+                    .and_then(|a| a.utf8_text(code).ok())
+                    .map(str::to_string)
+            };
+            if let Some(cb) = extract_arg_callees(call, lang, code)
+                .into_iter()
+                .next()
+                .flatten()
+                .or_else(named)
+            {
+                out.push(cb);
+            }
+        }
+        cur = call;
+    }
+    out
 }
