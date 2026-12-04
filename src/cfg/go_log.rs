@@ -136,7 +136,7 @@ fn append_log_file(value: Node<'_>, code: &[u8]) -> Option<bool> {
             if node.kind() == "identifier" && node_str(node, code) == Some(name) {
                 return None;
             }
-            if node.named_child_count() as usize > budget {
+            if node.named_child_count() > budget {
                 return None;
             }
             let mut cursor = node.walk();
