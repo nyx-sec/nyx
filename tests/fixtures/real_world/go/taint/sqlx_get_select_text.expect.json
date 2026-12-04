@@ -1,0 +1,37 @@
+{
+  "description": "sqlx Get and Select take the destination first: the SQL text is argument 1 and later arguments are bound",
+  "tags": [
+    "taint",
+    "sqli",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the concatenation in argument 1 is the SQL text"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        18,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "id is a bound parameter of a literal statement"
+    }
+  ]
+}

@@ -1285,8 +1285,8 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     // Receiver-typed (case-sensitive, matching the flat rule): GORM / sqlx
     // / `*sql.DB` typed via `constructor_type`.  All take SQL at arg 0
-    // EXCEPT the `*Context` variants on `DatabaseConnection`, which take
-    // SQL at arg 1.
+    // EXCEPT the `*Context` variants on `DatabaseConnection` (context first)
+    // and sqlx `Select` / `Get` (destination first), which take SQL at arg 1.
     SinkGate {
         callee_matcher: "GormDb.Raw",
         arg_index: 0,
@@ -1345,12 +1345,12 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     SinkGate {
         callee_matcher: "SqlxDb.Select",
-        arg_index: 0,
+        arg_index: 1,
         dangerous_values: &[],
         dangerous_prefixes: &[],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: true,
-        payload_args: &[0],
+        payload_args: &[1],
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
@@ -1359,12 +1359,12 @@ pub static GATED_SINKS: &[SinkGate] = &[
     },
     SinkGate {
         callee_matcher: "SqlxDb.Get",
-        arg_index: 0,
+        arg_index: 1,
         dangerous_values: &[],
         dangerous_prefixes: &[],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: true,
-        payload_args: &[0],
+        payload_args: &[1],
         keyword_name: None,
         dangerous_kwargs: &[],
         activation: GateActivation::Destination {
@@ -1821,7 +1821,7 @@ fn spawn_shape(call: tree_sitter::Node, code: &[u8]) -> Option<usize> {
 /// in scope at the call binds ([`name_bound_locally`]).  A field
 /// (`s.syscall.Exec`), a local variable or a parameter named like a package
 /// is not one.  Import aliases are not read.
-fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
+pub fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
     let function = call_function(call)?;
     if function.kind() != "selector_expression" {
         return None;

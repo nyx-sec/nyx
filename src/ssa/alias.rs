@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use super::ir::*;
+use crate::cfg::Cfg;
 
 /// Maximum members per alias group to bound analysis cost.
 const MAX_ALIAS_GROUP_SIZE: usize = 16;
@@ -28,6 +29,13 @@ pub struct BaseAliasResult {
     /// of either name can be told apart from the copied value.
     #[serde(default)]
     copy_roots: Vec<(SsaValue, SsaValue)>,
+    /// Rust `if` and `match` arm copies (`p` in
+    /// `let p = if c { s } else { return }`) as `(copied, copy)` SSA value
+    /// pairs sorted by the copied value.  Copy propagation keeps these
+    /// copies so that guards on the bound name narrow it, which leaves them
+    /// out of the groups above.
+    #[serde(default)]
+    arm_copies: Vec<(SsaValue, SsaValue)>,
 }
 
 impl BaseAliasResult {
@@ -37,6 +45,7 @@ impl BaseAliasResult {
             canonical: HashMap::new(),
             members: HashMap::new(),
             copy_roots: Vec::new(),
+            arm_copies: Vec::new(),
         }
     }
 
@@ -52,6 +61,38 @@ impl BaseAliasResult {
             .iter()
             .take_while(move |&&(r, _)| r == root)
             .map(|&(_, dst)| dst)
+    }
+
+    /// The Rust `if` and `match` arm copies of `value`.
+    pub fn arm_copies_of(&self, value: SsaValue) -> impl Iterator<Item = SsaValue> + '_ {
+        let start = self.arm_copies.partition_point(|&(v, _)| v < value);
+        self.arm_copies[start..]
+            .iter()
+            .take_while(move |&&(v, _)| v == value)
+            .map(|&(_, copy)| copy)
+    }
+
+    /// Record the arm copies of `body`: the single-operand assignments that
+    /// lowering marked as a Rust `if` or `match` arm value.
+    pub fn record_arm_copies(&mut self, body: &SsaBody, cfg: &Cfg) {
+        let mut arm_copies: Vec<(SsaValue, SsaValue)> = body
+            .blocks
+            .iter()
+            .flat_map(|block| block.body.iter())
+            .filter_map(|inst| match &inst.op {
+                SsaOp::Assign(uses)
+                    if uses.len() == 1
+                        && cfg
+                            .node_weight(inst.cfg_node)
+                            .is_some_and(|info| info.value_arm) =>
+                {
+                    Some((uses[0], inst.value))
+                }
+                _ => None,
+            })
+            .collect();
+        arm_copies.sort_unstable();
+        self.arm_copies = arm_copies;
     }
 
     /// Get all must-alias base names for `base` (including itself).
@@ -205,6 +246,7 @@ pub fn compute_base_aliases(
         canonical,
         members: groups,
         copy_roots,
+        arm_copies: Vec::new(),
     }
 }
 

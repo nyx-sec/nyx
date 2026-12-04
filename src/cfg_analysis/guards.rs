@@ -96,8 +96,9 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             return true;
         }
         // One-hop trace: find the defining node in the same function.  A
-        // Rust `if` arm value is one of several values the name can take,
-        // so it proves nothing here; the SSA check below joins the arms.
+        // Rust `if` or `match` arm value is one of several values the name
+        // can take, so it proves nothing here; the SSA check below joins the
+        // arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -597,9 +598,9 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg
@@ -650,9 +651,9 @@ fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedCo
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg
@@ -4073,6 +4074,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// keeps the `.on` arguments while the SSRF gate is `http.get`'s), the two
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
+///
+/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
+/// when the callee is a call on the outer callee's receiver chain, the node
+/// records that call's arguments, so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4082,6 +4087,13 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
+                || (lang == Lang::Go
+                    && info.call.callee.as_deref().is_some_and(|callee| {
+                        let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+                        outer
+                            .strip_prefix(callee)
+                            .is_some_and(|rest| rest.starts_with('('))
+                    }))
         }
     }
 }
