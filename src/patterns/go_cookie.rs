@@ -585,10 +585,17 @@ impl<'t> Ctx<'t> {
     /// Every reference to the local the identifier `decl` declares: the
     /// identifiers spelling its name after it in its scope.  `None` when the
     /// scope declares the name again after it, since a reference may then
-    /// mean that other variable, or when the scope is too large.
+    /// mean that other variable, when `decl` is a `:=` that reuses a
+    /// variable the scope declared before (code before it may hold it), or
+    /// when the scope is too large.
     fn uses_of(&self, decl: Node<'t>) -> Option<SmallVec<[Node<'t>; 8]>> {
         let scope = decl_scope(decl)?;
         if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+            return None;
+        }
+        if self.binding(decl).is_some_and(|earlier| {
+            !same(earlier, decl) && earlier.start_byte() >= scope.start_byte()
+        }) {
             return None;
         }
         let name = self.text(decl);

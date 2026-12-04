@@ -485,6 +485,16 @@ func SameBlock(w http.ResponseWriter, token string) {
 	const tlsOn = false
 	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Secure: tlsOn, HttpOnly: true}) // want: secure
 }
+
+// `:=` reuses c, which a closure made before it hardens.
+func Reused(w http.ResponseWriter, token string) {
+	var c *http.Cookie
+	harden := func() { c.Secure, c.HttpOnly = true, true }
+	c, ok := &http.Cookie{Name: "session", Value: token}, token != ""
+	_ = ok
+	harden()
+	http.SetCookie(w, c)
+}
 "#,
     );
 }
