@@ -9,51 +9,252 @@
 //! fact over to another value.
 
 use super::ownership::{
-    binary_operands, binary_operator_text, chain_terms, is_owner_field_subject,
-    is_self_actor_subject, unwrap_parens_local,
+    binary_operands, binary_operator_text, chain_terms, is_owner_field_name,
+    is_owner_field_subject, is_self_actor_subject, unwrap_parens_local,
 };
-use super::{UnitState, call_name, extract_value_refs, named_children, span, text};
+use super::{UnitState, extract_value_refs, named_children, span, text};
 use crate::auth_analysis::config::canonical_name;
 use crate::auth_analysis::model::{AuthCheck, AuthCheckKind, OperationKind, ValueRef};
-use crate::auth_analysis::naming::is_id_like_name;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
+/// Unqualified items available to functions in the root module. Collect them
+/// once, including ambiguous and conditional declarations.
+#[derive(Debug, Default, Clone)]
+pub(super) struct FileFacts {
+    bools: HashMap<String, bool>,
+    resolvers: HashSet<String>,
+    always_none: HashSet<String>,
+}
+
+impl FileFacts {
+    pub(super) fn scan(root: Node<'_>, bytes: &[u8]) -> Self {
+        let mut facts = Self::default();
+        let items = named_children(root);
+        let declared: HashSet<_> = items
+            .iter()
+            .filter_map(|item| item.child_by_field_name("name").map(|n| text(n, bytes)))
+            .collect();
+        // A lexical import can supply a different root crate name. Absolute
+        // paths still resolve through the extern prelude.
+        let has_imports = items.iter().any(|n| n.kind() == "use_declaration");
+        let mut seen = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        let mut attributed = false;
+        for item in items {
+            match item.kind() {
+                "attribute_item" => {
+                    attributed = true;
+                    continue;
+                }
+                "line_comment" | "block_comment" => continue,
+                _ => {}
+            }
+            let has_attr = std::mem::take(&mut attributed);
+            let Some(name) = item.child_by_field_name("name") else {
+                continue;
+            };
+            let name = text(name, bytes);
+            if !seen.insert(name.clone()) || has_attr {
+                ambiguous.insert(name);
+                continue;
+            }
+            match item.kind() {
+                "const_item" | "static_item" => {
+                    if let Some(value) = literal_item(item, bytes) {
+                        facts.bools.insert(name, value);
+                    }
+                }
+                "function_item" => {
+                    let Some(body) = item.child_by_field_name("body") else {
+                        continue;
+                    };
+                    // Never let the helper's name override a return of raw input.
+                    // A straight-line tail is sufficient for small accessors.
+                    if body.named_child_count() != 1 {
+                        continue;
+                    }
+                    let Some(value) = body.named_child(0) else {
+                        continue;
+                    };
+                    if resolver_reads_identity(item, value, bytes, &declared, has_imports) {
+                        facts.resolvers.insert(name);
+                    } else if value.kind() == "identifier"
+                        && text(value, bytes) == "None"
+                        && item.child_by_field_name("return_type").is_some_and(|ty| {
+                            ty.kind() == "generic_type"
+                                && ty
+                                    .child_by_field_name("type")
+                                    .is_some_and(|n| text(n, bytes) == "Option")
+                        })
+                    {
+                        facts.always_none.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        facts.bools.retain(|name, _| !ambiguous.contains(name));
+        facts.resolvers.retain(|name| !ambiguous.contains(name));
+        if has_imports || ["None", "Some", "Option"].iter().any(|n| seen.contains(*n)) {
+            facts.always_none.clear();
+        } else {
+            facts.always_none.retain(|name| !ambiguous.contains(name));
+        }
+        facts
+    }
+}
+
+fn literal_item(item: Node<'_>, bytes: &[u8]) -> Option<bool> {
+    let value = item.child_by_field_name("value")?;
+    (value.kind() == "boolean_literal"
+        && !has_child_kind(item, "mutable_specifier")
+        && text(item.child_by_field_name("type")?, bytes) == "bool")
+        .then(|| text(value, bytes) == "true")
+}
+
+/// A return of the authenticated identity or an identity key read from a
+/// framework session. The receiver must be the actual typed parameter.
+fn resolver_reads_identity(
+    item: Node<'_>,
+    mut value: Node<'_>,
+    bytes: &[u8],
+    declared: &HashSet<String>,
+    has_imports: bool,
+) -> bool {
+    for _ in 0..16 {
+        match value.kind() {
+            "try_expression"
+            | "await_expression"
+            | "parenthesized_expression"
+            | "return_expression"
+            | "expression_statement" => {
+                let Some(inner) = value.named_child(0) else {
+                    return false;
+                };
+                value = inner;
+            }
+            "call_expression" => {
+                let Some(mut method) = value.child_by_field_name("function") else {
+                    return false;
+                };
+                if method.kind() == "generic_function" {
+                    let Some(function) = method.child_by_field_name("function") else {
+                        return false;
+                    };
+                    method = function;
+                }
+                if method.kind() != "field_expression" {
+                    return false;
+                }
+                let (Some(receiver), Some(field), Some(args)) = (
+                    method.child_by_field_name("value"),
+                    method.child_by_field_name("field"),
+                    value.child_by_field_name("arguments"),
+                ) else {
+                    return false;
+                };
+                let field = text(field, bytes);
+                if matches!(field.as_str(), "ok" | "unwrap" | "clone" | "to_owned")
+                    && args.named_child_count() == 0
+                {
+                    value = receiver;
+                    continue;
+                }
+                if receiver.kind() != "identifier" {
+                    return false;
+                }
+                let Some(params) = item.child_by_field_name("parameters") else {
+                    return false;
+                };
+                let receiver = text(receiver, bytes);
+                let ty = named_children(params).into_iter().find_map(|param| {
+                    let pattern = param.child_by_field_name("pattern")?;
+                    if pattern.kind() != "identifier" || text(pattern, bytes) != receiver {
+                        return None;
+                    }
+                    let mut ty = param.child_by_field_name("type")?;
+                    if ty.kind() == "reference_type" {
+                        ty = ty.child_by_field_name("type")?;
+                    }
+                    Some(text(ty, bytes))
+                });
+                let Some(ty) = ty.as_deref() else {
+                    return false;
+                };
+                let ty = if let Some(absolute) = ty.strip_prefix("::") {
+                    absolute
+                } else if !has_imports
+                    && ty
+                        .split_once("::")
+                        .is_some_and(|(root, _)| !declared.contains(root))
+                {
+                    ty
+                } else {
+                    return false;
+                };
+                return match (ty, field.as_str(), args.named_child_count()) {
+                    ("actix_identity::Identity", "id", 0) => true,
+                    ("actix_session::Session" | "tower_sessions::Session", "get", 1) => args
+                        .named_child(0)
+                        .and_then(|key| super::string_literal_value(key, bytes))
+                        .is_some_and(|key| {
+                            crate::auth_analysis::naming::is_session_identity_key(&key)
+                        }),
+                    _ => false,
+                };
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Census of one Rust function, then the facts read from it: identity locals
 /// go to the actor sets, constant conditions mark the branch that never runs.
-pub(super) fn scan_rust_unit(unit: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+pub(super) fn scan_rust_unit<'a>(
+    unit: Node<'a>,
+    bytes: &[u8],
+    file: Option<&FileFacts>,
+    state: &mut UnitState<'a>,
+) {
+    let file = file.filter(|_| unit.parent().is_some_and(|n| n.kind() == "source_file"));
+    let mut has_item_scope = false;
+    let mut terminal_matches = Vec::new();
+    let mut candidates = Vec::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
     let mut resolver_lets: HashMap<String, u32> = HashMap::new();
-    let mut const_lets: Vec<(String, Node<'_>)> = Vec::new();
+    let mut const_lets = Vec::new();
     let mut ifs: Vec<Node<'_>> = Vec::new();
-    // The flag marks the value of an identity-resolver `let`: the arms of
-    // `match verify(&t) { Some(uid) => uid, .. }` bind names that end with
-    // the match, so they do not count against the outer binding.
-    let mut stack = vec![(unit, false)];
-    while let Some((node, internal)) = stack.pop() {
-        let mut value_internal = internal;
+    let mut stack = vec![unit];
+    while let Some(node) = stack.pop() {
         match node.kind() {
             "let_declaration" => {
-                if !internal {
-                    if let Some(pattern) = node.child_by_field_name("pattern") {
-                        note_pattern_bindings(pattern, bytes, &mut counts);
-                    }
-                    if let Some(name) = resolver_let_name(node, bytes) {
-                        *resolver_lets.entry(name).or_default() += 1;
-                        value_internal = true;
-                    } else if let (Some(name), Some(value)) = (
-                        plain_let_name(node, bytes),
-                        node.child_by_field_name("value"),
-                    ) {
-                        const_lets.push((name, value));
-                    }
+                if let Some(callee) = file.and_then(|facts| none_match_returns(node, bytes, facts))
+                {
+                    terminal_matches.push((node, callee));
+                }
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    note_pattern_bindings(pattern, bytes, &mut counts);
+                }
+                if let Some((name, callee)) = resolver_let_name(node, bytes, file) {
+                    candidates.push((name, callee));
+                } else if let (Some(name), Some(value)) = (
+                    plain_let_name(node, bytes),
+                    node.child_by_field_name("value"),
+                ) {
+                    const_lets.push((
+                        name,
+                        value,
+                        node.parent().map_or(0, |scope| scope.end_byte()),
+                    ));
                 }
             }
             "let_condition" | "match_arm" | "for_expression" | "parameter"
             | "closure_parameters" => {
                 // `Some(row) => row` only hands the payload on, so the name
                 // it binds is never read anywhere else.
-                if !internal && !is_passthrough_arm(node, bytes) {
+                if !is_passthrough_arm(node, bytes) {
                     let pattern = match node.kind() {
                         "closure_parameters" => Some(node),
                         _ => node.child_by_field_name("pattern"),
@@ -70,24 +271,49 @@ pub(super) fn scan_rust_unit(unit: Node<'_>, bytes: &[u8], state: &mut UnitState
                     *counts.entry(text(left, bytes)).or_default() += 1;
                 }
             }
+            "const_item" | "static_item" | "function_item" if node.id() != unit.id() => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    *counts.entry(text(name, bytes)).or_default() += 1;
+                }
+            }
+            "use_declaration" | "attribute_item" => has_item_scope = true,
             "if_expression" => ifs.push(node),
             _ => {}
         }
         let children = named_children(node);
-        for child in children.into_iter().rev() {
-            let flag = if node.kind() == "let_declaration"
-                && node
-                    .child_by_field_name("value")
-                    .is_some_and(|v| v.id() == child.id())
-            {
-                value_internal
-            } else {
-                internal
-            };
-            stack.push((child, flag));
+        if node.kind() == "block" {
+            for pair in children.windows(2) {
+                state.rust_predecessors.insert(pair[1].id(), pair[0]);
+            }
         }
+        stack.extend(children.into_iter().rev());
     }
 
+    if !has_item_scope {
+        // A match that must return makes the following statements in this
+        // block unreachable. Walk each affected block once.
+        let mut blocks: HashMap<usize, (Node<'_>, usize)> = HashMap::new();
+        for (stmt, callee) in terminal_matches {
+            if counts.contains_key(&callee) {
+                continue;
+            }
+            if let Some(block) = stmt.parent().filter(|p| p.kind() == "block") {
+                blocks.entry(block.id()).or_insert((block, stmt.end_byte()));
+            }
+        }
+        for (block, after) in blocks.into_values() {
+            for stmt in named_children(block) {
+                if stmt.start_byte() >= after && !stmt.kind().ends_with("_item") {
+                    state.rust_dead_branches.insert(stmt.id());
+                }
+            }
+        }
+    }
+    for (name, callee) in candidates {
+        if !has_item_scope && !counts.contains_key(&callee) {
+            *resolver_lets.entry(name).or_default() += 1;
+        }
+    }
     for (name, lets) in resolver_lets {
         if counts.get(&name) == Some(&lets) {
             state.self_actor_vars.insert(name.clone());
@@ -98,17 +324,16 @@ pub(super) fn scan_rust_unit(unit: Node<'_>, bytes: &[u8], state: &mut UnitState
     let mut env = ConstEnv {
         locals: HashMap::new(),
         counts: &counts,
-        file: HashMap::new(),
-        root: source_root(unit),
+        file: file.filter(|_| !has_item_scope),
         at: 0,
     };
-    for (name, value) in const_lets {
-        if counts.get(&name) != Some(&1) {
+    for (name, value, end) in const_lets {
+        if has_item_scope || counts.get(&name) != Some(&1) {
             continue;
         }
         env.at = value.start_byte();
         if let Some(b) = fold_bool(value, bytes, &mut env, 0) {
-            env.locals.insert(name, (b, value.start_byte()));
+            env.locals.insert(name, (b, value.end_byte(), end));
         }
     }
     for if_node in ifs {
@@ -126,6 +351,43 @@ pub(super) fn scan_rust_unit(unit: Node<'_>, bytes: &[u8], state: &mut UnitState
         }
     }
     state.rust_binding_counts = counts;
+}
+
+/// A same-file function whose sole expression is None takes a direct,
+/// unguarded None arm. An earlier catch-all arm would change that.
+fn none_match_returns(node: Node<'_>, bytes: &[u8], facts: &FileFacts) -> Option<String> {
+    let value = node.child_by_field_name("value")?;
+    if value.kind() != "match_expression" {
+        return None;
+    }
+    let call = value.child_by_field_name("value")?;
+    let callee = call.child_by_field_name("function")?;
+    if call.kind() != "call_expression" || callee.kind() != "identifier" {
+        return None;
+    }
+    let name = text(callee, bytes);
+    if !facts.always_none.contains(&name) {
+        return None;
+    }
+    for arm in named_children(value.child_by_field_name("body")?) {
+        let pattern = arm.child_by_field_name("pattern")?;
+        if pattern.named_child_count() != 1
+            || pattern.child_by_field_name("condition").is_some()
+            || arm.named_child_count() != 2
+        {
+            return None;
+        }
+        let inner = pattern.named_child(0)?;
+        if inner.kind() == "identifier" && text(inner, bytes) == "None" {
+            return rust_statement_exits(arm.child_by_field_name("value")?, bytes).then_some(name);
+        }
+        if inner.kind() != "tuple_struct_pattern"
+            || text(inner.child_by_field_name("type")?, bytes) != "Some"
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Count every name a pattern binds.  Constructor and path names
@@ -159,11 +421,16 @@ fn has_child_kind(node: Node<'_>, kind: &str) -> bool {
     node.children(&mut cursor).any(|c| c.kind() == kind)
 }
 
-/// The name a `let` binds to the caller's identity: `let uid =
+/// The binding and callee of a proven identity read: `let uid =
 /// session_user_id(&req)?;`, `let uid = match verify_jwt(&t) { Some(u) => u,
 /// None => return .. };`, or `let Some(uid) = current_user_id() else {
 /// return .. };`.
-fn resolver_let_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn resolver_let_name(
+    node: Node<'_>,
+    bytes: &[u8],
+    file: Option<&FileFacts>,
+) -> Option<(String, String)> {
+    let file = file?;
     let pattern = node.child_by_field_name("pattern")?;
     let value = node.child_by_field_name("value")?;
     if has_child_kind(node, "mutable_specifier") {
@@ -185,7 +452,12 @@ fn resolver_let_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
         _ => return None,
     };
     let call = identity_value_call(value, bytes)?;
-    is_identity_resolver_call(call, bytes).then_some(name)
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "identifier" {
+        return None;
+    }
+    let callee = text(function, bytes);
+    file.resolvers.contains(&callee).then_some((name, callee))
 }
 
 /// The call a binding's value comes from, through `?`, `.await`, `&`,
@@ -245,6 +517,9 @@ pub(super) fn passthrough_match_scrutinee<'t>(node: Node<'t>, bytes: &[u8]) -> O
     }
     let scrutinee = node.child_by_field_name("value")?;
     let body = node.child_by_field_name("body")?;
+    if node.end_byte() - node.start_byte() > MAX_GUARD_BYTES {
+        return None;
+    }
     let arms = named_children(body);
     if arms.is_empty() {
         return None;
@@ -254,10 +529,23 @@ pub(super) fn passthrough_match_scrutinee<'t>(node: Node<'t>, bytes: &[u8]) -> O
             return None;
         }
         let value = arm.child_by_field_name("value")?;
-        if rust_statement_exits(value, bytes) {
-            continue;
-        }
         let pattern = arm.child_by_field_name("pattern")?;
+        if pattern.child_by_field_name("condition").is_some() {
+            return None;
+        }
+        if rust_statement_exits(value, bytes) {
+            // Returning a successful arm's row can disclose it before a later guard.
+            let inner = pattern.named_child(0)?;
+            if (inner.kind() == "identifier" && text(inner, bytes) == "None")
+                || (inner.kind() == "tuple_struct_pattern"
+                    && inner
+                        .child_by_field_name("type")
+                        .is_some_and(|ty| text(ty, bytes) == "Err"))
+            {
+                continue;
+            }
+            return None;
+        }
         let bound = match_arm_payload_name(pattern, bytes)?;
         if value.kind() != "identifier" || text(value, bytes) != bound {
             return None;
@@ -280,6 +568,9 @@ fn is_passthrough_arm(node: Node<'_>, bytes: &[u8]) -> bool {
 /// `Some(x)` / `Ok(x)` in a match arm: the one name the arm binds.
 fn match_arm_payload_name(pattern: Node<'_>, bytes: &[u8]) -> Option<String> {
     let inner = if pattern.kind() == "match_pattern" {
+        if pattern.child_by_field_name("condition").is_some() {
+            return None;
+        }
         pattern.named_child(0)?
     } else {
         pattern
@@ -297,177 +588,20 @@ fn match_arm_payload_name(pattern: Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// A helper whose name says it returns the caller's identity from the
-/// session or a credential: `get_session_user_id()`, `current_user(&req)`,
-/// `user_id_from_token(&t)`, `verify_and_decode_jwt(&t)`, `get_session()`.
-/// A helper that looks a user up by a value the request names
-/// (`get_session_by_id(id)`, `token_for_user(uid)`) is not one, and neither
-/// is one that makes or changes a credential (`create_session`).
-fn is_identity_resolver_call(call: Node<'_>, bytes: &[u8]) -> bool {
-    let callee = call_name(call, bytes);
-    if !is_identity_resolver_name(&callee) {
-        return false;
-    }
-    // An id-like argument (`session_user(&pool, &user_id)`) means the helper
-    // looks someone up.  Credentials are fine: `user_from_session(&session_id)`.
-    let Some(args) = call.child_by_field_name("arguments") else {
-        return true;
-    };
-    !named_children(args).into_iter().any(|arg| {
-        extract_value_refs(arg, bytes, None).iter().any(|v| {
-            let leaf = v.field.as_deref().unwrap_or(v.name.as_str());
-            is_id_like_name(leaf) && !is_credential_word_in(leaf)
-        })
-    })
-}
-
-const CREDENTIAL_WORDS: &[&str] = &[
-    "session",
-    "jwt",
-    "token",
-    "claims",
-    "bearer",
-    "cookie",
-    "auth",
-    "authenticated",
-    "authed",
-    "current",
-    "logged",
-    "login",
-    "identity",
-    "principal",
-    "whoami",
-];
-
-fn is_credential_word_in(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    ["session", "jwt", "token", "cookie", "auth", "bearer"]
-        .iter()
-        .any(|w| lower.contains(w))
-}
-
-pub(super) fn is_identity_resolver_name(callee: &str) -> bool {
-    let last = callee.rsplit(['.', ':']).next().unwrap_or(callee);
-    let words = split_words(last);
-    let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
-    const WRITE_VERBS: &[&str] = &[
-        "create",
-        "new",
-        "issue",
-        "generate",
-        "sign",
-        "encode",
-        "make",
-        "build",
-        "mint",
-        "revoke",
-        "delete",
-        "remove",
-        "invalidate",
-        "destroy",
-        "set",
-        "insert",
-        "save",
-        "store",
-        "update",
-        "refresh",
-        "rotate",
-        "reset",
-        "list",
-        "count",
-        "all",
-        "for",
-    ];
-    if has(WRITE_VERBS) {
-        return false;
-    }
-    // `user_by_token`, `uid_from_request`: what follows names where the
-    // identity comes from, and it must be a credential or the request.  What
-    // comes before names what is returned.
-    let mut head_len = words.len();
-    for (i, w) in words.iter().enumerate() {
-        if matches!(w.as_str(), "by" | "from" | "of" | "with") {
-            let next = words.get(i + 1).map(String::as_str).unwrap_or("");
-            if !CREDENTIAL_WORDS.contains(&next)
-                && !matches!(next, "request" | "req" | "header" | "headers" | "ctx")
-            {
-                return false;
-            }
-            head_len = head_len.min(i);
-        }
-    }
-    let head = &words[..head_len];
-    let Some(tail) = head.last().map(String::as_str) else {
-        return false;
-    };
-    let identity_tail = matches!(
-        tail,
-        "user"
-            | "uid"
-            | "userid"
-            | "sub"
-            | "subject"
-            | "principal"
-            | "identity"
-            | "actor"
-            | "caller"
-            | "claims"
-            | "session"
-            | "viewer"
-            | "whoami"
-    ) || (tail == "id"
-        && head.len() >= 2
-        && matches!(
-            head[head.len() - 2].as_str(),
-            "user" | "account" | "actor" | "subject" | "principal" | "person" | "caller"
-        ));
-    // `verify_and_decode_jwt(&t)`, `decode_token(&t)`: the result of checking
-    // a credential is whoever it names.
-    let verified_credential = has(&["verify", "decode", "validate", "authenticate"])
-        && matches!(tail, "jwt" | "token" | "bearer" | "claims" | "session");
-    (identity_tail && has(CREDENTIAL_WORDS)) || verified_credential
-}
-
-/// `get_sessionUserId` → `["get", "session", "user", "id"]`.
-fn split_words(name: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in name.chars() {
-        if c == '_' || c == '-' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        cur.push(c.to_ascii_lowercase());
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
 /// Constant folding for `if` conditions: literals, `!`, `&&`, `||`, integer
 /// comparisons, immutable locals bound once to a constant, and file-level
 /// `const`/`static` booleans.  Anything else (a call, `cfg!(..)`, an
 /// environment read, a field) is not constant.
-struct ConstEnv<'t, 'c> {
-    /// Value and binding position of each constant local.
-    locals: HashMap<String, (bool, usize)>,
+struct ConstEnv<'c> {
+    /// Value, end of initializer, and end of lexical scope for each local.
+    locals: HashMap<String, (bool, usize, usize)>,
     counts: &'c HashMap<String, u32>,
-    file: HashMap<String, Option<bool>>,
-    root: Option<Node<'t>>,
+    file: Option<&'c FileFacts>,
     /// Byte position being evaluated: a local only counts once bound.
     at: usize,
 }
 
-fn fold_bool(node: Node<'_>, bytes: &[u8], env: &mut ConstEnv<'_, '_>, depth: u32) -> Option<bool> {
+fn fold_bool(node: Node<'_>, bytes: &[u8], env: &mut ConstEnv<'_>, depth: u32) -> Option<bool> {
     if depth > 16 {
         return None;
     }
@@ -528,9 +662,9 @@ fn fold_bool(node: Node<'_>, bytes: &[u8], env: &mut ConstEnv<'_, '_>, depth: u3
                 return env
                     .locals
                     .get(&name)
-                    .and_then(|&(b, at)| (at < env.at).then_some(b));
+                    .and_then(|&(b, at, end)| (at <= env.at && env.at < end).then_some(b));
             }
-            file_const_bool(&name, bytes, env, depth)
+            env.file?.bools.get(&name).copied()
         }
         _ => None,
     }
@@ -557,107 +691,29 @@ fn fold_int(node: Node<'_>, bytes: &[u8], depth: u32) -> Option<i128> {
     }
 }
 
-/// A file-level `const NAME: bool = <constant>;` or immutable `static`, when
-/// it is the only item of that name and no `#[cfg(..)]` picks between
-/// definitions.
-fn file_const_bool(
-    name: &str,
-    bytes: &[u8],
-    env: &mut ConstEnv<'_, '_>,
-    depth: u32,
-) -> Option<bool> {
-    if let Some(known) = env.file.get(name) {
-        return *known;
-    }
-    // Seed the cache first so a self-referencing item cannot loop.
-    env.file.insert(name.to_string(), None);
-    let root = env.root?;
-    let mut found: Option<Node<'_>> = None;
-    let mut prev: Option<Node<'_>> = None;
-    let mut cfg_gated = false;
-    for item in named_children(root) {
-        if matches!(item.kind(), "const_item" | "static_item")
-            && item
-                .child_by_field_name("name")
-                .is_some_and(|n| text(n, bytes) == name)
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(item);
-            cfg_gated = prev
-                .is_some_and(|p| p.kind() == "attribute_item" && text(p, bytes).contains("cfg"));
-        }
-        prev = Some(item);
-    }
-    let item = found?;
-    if cfg_gated
-        || has_child_kind(item, "mutable_specifier")
-        || item
-            .child_by_field_name("type")
-            .is_none_or(|t| text(t, bytes) != "bool")
-    {
-        return None;
-    }
-    let value = item.child_by_field_name("value")?;
-    let saved_at = env.at;
-    // File items see no locals.
-    env.at = 0;
-    let folded = fold_bool(value, bytes, env, depth + 1);
-    env.at = saved_at;
-    env.file.insert(name.to_string(), folded);
-    folded
-}
-
-fn source_root(node: Node<'_>) -> Option<Node<'_>> {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        cur = parent;
-    }
-    (cur.kind() == "source_file").then_some(cur)
-}
-
-/// A statement that leaves the enclosing block for good: `return ..`,
-/// `Err(..)?`, `bail!(..)`, `panic!(..)`, `continue`, `break`,
-/// `std::process::exit(..)`.
-pub(super) fn rust_statement_exits(node: Node<'_>, bytes: &[u8]) -> bool {
+/// Only intrinsic control flow proves an exit without name resolution.
+fn rust_statement_exits(node: Node<'_>, bytes: &[u8]) -> bool {
     match node.kind() {
         "expression_statement" => node
             .named_child(0)
             .is_some_and(|n| rust_statement_exits(n, bytes)),
-        "return_expression" | "continue_expression" | "break_expression" => true,
-        "try_expression" => node.named_child(0).is_some_and(|inner| {
-            let inner = unwrap_parens_local(inner);
-            inner.kind() == "call_expression"
-                && inner
-                    .child_by_field_name("function")
-                    .is_some_and(|f| matches!(text(f, bytes).as_str(), "Err" | "Result::Err"))
-        }),
-        "macro_invocation" => node.child_by_field_name("macro").is_some_and(|m| {
-            let name = text(m, bytes);
-            let last = name.rsplit("::").next().unwrap_or(&name);
-            matches!(
-                last,
-                "panic" | "unreachable" | "bail" | "todo" | "unimplemented"
-            )
-        }),
-        "call_expression" => node.child_by_field_name("function").is_some_and(|f| {
-            matches!(
-                text(f, bytes).as_str(),
-                "std::process::exit" | "process::exit"
-            )
-        }),
+        "return_expression" => true,
         "block" => rust_block_exits(node, bytes),
         _ => false,
     }
 }
 
-/// Some direct statement of the block leaves it.
-pub(super) fn rust_block_exits(block: Node<'_>, bytes: &[u8]) -> bool {
-    named_children(block)
-        .into_iter()
-        .any(|n| rust_statement_exits(n, bytes))
+/// The block ends in a return. A labelled block can skip it with a break.
+fn rust_block_exits(block: Node<'_>, bytes: &[u8]) -> bool {
+    !has_child_kind(block, "label")
+        && named_children(block)
+            .into_iter()
+            .rev()
+            .find(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+            .is_some_and(|n| rust_statement_exits(n, bytes))
 }
+
+const MAX_GUARD_BYTES: usize = 8192;
 
 /// Rust: `if row.owner_id != actor { return .. }` (one `!=` term of an `||`
 /// chain), or `if row.owner_id == actor { .. } else { return .. }` (one `==`
@@ -674,6 +730,10 @@ pub(super) fn rust_block_exits(block: Node<'_>, bytes: &[u8]) -> bool {
 /// failing branch does not touch it, and the fetch is a read.
 #[inline(never)]
 pub(super) fn detect_rust_owner_guard(if_node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+    // Bound overlapping subtree visits when guards are nested or close together.
+    if if_node.end_byte() - if_node.start_byte() > MAX_GUARD_BYTES {
+        return;
+    }
     let Some(condition) = if_node.child_by_field_name("condition") else {
         return;
     };
@@ -703,34 +763,35 @@ pub(super) fn detect_rust_owner_guard(if_node: Node<'_>, bytes: &[u8], state: &m
         .map(|b| b.split('.').next().unwrap_or(b).to_string())
         .unwrap_or_else(|| owner_ref.name.clone());
     // `owner_id != me` reads a local projected from the row
-    // (`let owner_id = row.get("user_id")`); `row.owner_id != me` reads the
+    // (`let owner_id = row.owner_id`); `row.owner_id != me` reads the
     // row itself.
     let row = if owner_ref.base.is_none() {
-        state.row_field_vars.get(&owner_ref.name).cloned()
+        state
+            .row_field_vars
+            .get(&owner_ref.name)
+            .filter(|row| state.row_population_data.contains_key(*row))
+            .cloned()
     } else if state.row_population_data.contains_key(&root) {
         Some(root.clone())
     } else {
         None
     };
-    let mut subjects = Vec::new();
-    if let Some(row) = row {
-        if !guard_dominates_row(if_node, fail_branch, &row, &root, bytes, state) {
-            return;
-        }
-        subjects.push(ValueRef {
-            source_kind: crate::auth_analysis::model::ValueSourceKind::Identifier,
-            name: row,
-            base: None,
-            field: None,
-            index: None,
-            span: span(if_node),
-        });
+    let Some(row) = row else { return };
+    if !guard_dominates_row(if_node, fail_branch, &row, &root, bytes, state) {
+        return;
     }
-    subjects.push(owner_ref);
+    let row_ref = ValueRef {
+        source_kind: crate::auth_analysis::model::ValueSourceKind::Identifier,
+        name: row,
+        base: None,
+        field: None,
+        index: None,
+        span: span(if_node),
+    };
     state.auth_checks.push(AuthCheck {
         kind: AuthCheckKind::Ownership,
         callee: "(row ownership equality)".into(),
-        subjects,
+        subjects: vec![row_ref, owner_ref],
         span: span(if_node),
         line: if_line,
         args: Vec::new(),
@@ -781,6 +842,24 @@ fn owner_actor_term(
     bytes: &[u8],
     state: &UnitState,
 ) -> Option<ValueRef> {
+    // A sibling expression can use the row before the equality is evaluated.
+    let mut pending = vec![condition];
+    while let Some(node) = pending.pop() {
+        if !matches!(
+            node.kind(),
+            "binary_expression"
+                | "parenthesized_expression"
+                | "field_expression"
+                | "field_identifier"
+                | "identifier"
+                | "boolean_literal"
+                | "integer_literal"
+                | "unary_expression"
+        ) {
+            return None;
+        }
+        pending.extend(named_children(node));
+    }
     chain_terms(condition, joiner, bytes)
         .into_iter()
         .find_map(|term| {
@@ -790,8 +869,10 @@ fn owner_actor_term(
                 return None;
             }
             let (left, right) = binary_operands(term)?;
-            let left = extract_value_refs(unwrap_parens_local(left), bytes, None);
-            let right = extract_value_refs(unwrap_parens_local(right), bytes, None);
+            let left = direct_subject(left)?;
+            let right = direct_subject(right)?;
+            let left = extract_value_refs(left, bytes, None);
+            let right = extract_value_refs(right, bytes, None);
             // Comparing the caller's id with itself proves nothing, so the
             // owner side must not be the caller.
             let pair = |owner: &[ValueRef], actor: &[ValueRef]| {
@@ -808,11 +889,23 @@ fn owner_actor_term(
         })
 }
 
+/// A call or arithmetic expression can mention an owner without yielding it.
+fn direct_subject(node: Node<'_>) -> Option<Node<'_>> {
+    let node = unwrap_parens_local(node);
+    let mut base = node;
+    while base.kind() == "field_expression" {
+        base = base.child_by_field_name("value")?;
+    }
+    (base.kind() == "identifier").then_some(node)
+}
+
 /// The caller's id: `req.user.id`-style chains, a local bound to it, or an
 /// identity field of a local bound to the caller (`claims.sub`,
 /// `session.user`).
 fn is_rust_actor_ref(v: &ValueRef, state: &UnitState) -> bool {
-    if is_self_actor_subject(v) {
+    if v.source_kind == crate::auth_analysis::model::ValueSourceKind::Session
+        && is_self_actor_subject(v)
+    {
         return true;
     }
     if v.base.is_none() && v.field.is_none() {
@@ -831,6 +924,9 @@ fn is_rust_actor_ref(v: &ValueRef, state: &UnitState) -> bool {
 /// A field naming a party to the row: `owner_id`, `user_id`, `created_by`,
 /// `recipient_id`, or a bare `owner` / `author` / `creator`.
 fn is_rust_owner_ref(v: &ValueRef) -> bool {
+    if v.base.as_deref().is_some_and(|base| base.contains('.')) {
+        return false;
+    }
     if is_owner_field_subject(v) {
         return true;
     }
@@ -852,7 +948,9 @@ fn guard_dominates_row(
     bytes: &[u8],
     state: &UnitState,
 ) -> bool {
-    if state.rust_binding_counts.get(row) != Some(&1) {
+    if state.rust_binding_counts.get(row) != Some(&1)
+        || state.rust_binding_counts.get(owner_root) != Some(&1)
+    {
         return false;
     }
     // The `if` is a statement of its own, or the value of one
@@ -868,36 +966,45 @@ fn guard_dominates_row(
         }
         _ => if_node,
     };
-    let Some(block) = stmt.parent().filter(|b| b.kind() == "block") else {
+    if !stmt.parent().is_some_and(|n| n.kind() == "block") {
         return false;
-    };
-    let statements = named_children(block);
-    let Some(guard_idx) = statements.iter().position(|s| s.id() == stmt.id()) else {
-        return false;
-    };
-    let Some(let_idx) = statements[..guard_idx].iter().rposition(|s| {
-        s.kind() == "let_declaration"
-            && s.child_by_field_name("pattern")
+    }
+    let mut current = stmt.id();
+    let mut between = Vec::new();
+    let fetch = loop {
+        let Some(&prev) = state.rust_predecessors.get(&current) else {
+            return false;
+        };
+        if stmt.start_byte() - prev.start_byte() > MAX_GUARD_BYTES {
+            return false;
+        }
+        if prev.kind() == "let_declaration"
+            && prev
+                .child_by_field_name("pattern")
                 .is_some_and(|p| p.kind() == "identifier" && text(p, bytes) == row)
-    }) else {
-        return false;
+        {
+            break prev;
+        }
+        current = prev.id();
+        between.push(prev);
     };
     // The fetch must be a read: a write has already happened by the guard.
-    let fetch = statements[let_idx];
     let (first, last) = (fetch.start_position().row + 1, fetch.end_position().row + 1);
     if state
         .operations
         .iter()
+        .rev()
+        .take_while(|op| op.span.0 >= fetch.start_byte())
         .any(|op| op.line >= first && op.line <= last && op.kind == OperationKind::Mutation)
     {
         return false;
     }
     let mut touched: HashSet<String> = HashSet::from([row.to_string()]);
-    for stmt in &statements[let_idx + 1..guard_idx] {
+    for stmt in between.iter().rev() {
         if !mentions_any(*stmt, &touched, bytes) {
             continue;
         }
-        match projection_let_name(*stmt, &touched, bytes) {
+        match projection_let_name(*stmt, &touched, owner_root, bytes) {
             Some(name) => {
                 touched.insert(name);
             }
@@ -909,105 +1016,107 @@ fn guard_dominates_row(
 
 /// `let NAME = row.field`, `let NAME = row.get("col")`, `let NAME =
 /// row.field.clone()`: an immutable local that only reads the row.
-fn projection_let_name(stmt: Node<'_>, rows: &HashSet<String>, bytes: &[u8]) -> Option<String> {
+fn projection_let_name(
+    stmt: Node<'_>,
+    rows: &HashSet<String>,
+    owner: &str,
+    bytes: &[u8],
+) -> Option<String> {
     if stmt.kind() != "let_declaration" {
         return None;
     }
     let name = plain_let_name(stmt, bytes)?;
-    let mut cur = stmt.child_by_field_name("value")?;
+    let mut value = stmt.child_by_field_name("value")?;
     for _ in 0..16 {
-        match cur.kind() {
-            "identifier" => return rows.contains(&text(cur, bytes)).then_some(name),
-            "field_expression" => cur = cur.child_by_field_name("value")?,
-            "reference_expression" => cur = cur.child_by_field_name("value")?,
-            "try_expression" | "parenthesized_expression" => cur = cur.named_child(0)?,
+        let (receiver, field) = match value.kind() {
+            "identifier" if name != owner => {
+                return rows.contains(&text(value, bytes)).then_some(name);
+            }
+            "field_expression" => (
+                value.child_by_field_name("value")?,
+                text(value.child_by_field_name("field")?, bytes),
+            ),
+            "parenthesized_expression" | "try_expression" => {
+                value = value.named_child(0)?;
+                continue;
+            }
+            "reference_expression" => {
+                value = value.child_by_field_name("value")?;
+                continue;
+            }
             "call_expression" => {
-                let function = cur.child_by_field_name("function")?;
-                let method = function.child_by_field_name("field")?;
-                if function.kind() != "field_expression"
-                    || !is_accessor_method(&text(method, bytes))
+                let method = value.child_by_field_name("function")?;
+                if method.kind() != "field_expression" {
+                    return None;
+                }
+                let receiver = method.child_by_field_name("value")?;
+                let method = text(method.child_by_field_name("field")?, bytes);
+                let args = value.child_by_field_name("arguments")?;
+                if args.named_child_count() == 0
+                    && matches!(
+                        method.as_str(),
+                        "clone" | "to_owned" | "as_ref" | "as_str" | "copied" | "cloned" | "unwrap"
+                    )
                 {
+                    value = receiver;
+                    continue;
+                }
+                if !is_column_getter(&method) || args.named_child_count() != 1 {
                     return None;
                 }
-                // Arguments must not hand the row to anything.
-                let args = cur.child_by_field_name("arguments")?;
-                if mentions_any(args, rows, bytes) {
-                    return None;
-                }
-                cur = function.child_by_field_name("value")?;
+                (
+                    receiver,
+                    super::string_literal_value(args.named_child(0)?, bytes)?,
+                )
             }
             _ => return None,
-        }
+        };
+        let owner_column = is_owner_field_name(&field)
+            || matches!(
+                canonical_name(&field).as_str(),
+                "owner" | "author" | "creator" | "recipientid" | "recipient"
+            );
+        return (receiver.kind() == "identifier"
+            && rows.contains(&text(receiver, bytes))
+            && (name != owner || owner_column))
+            .then_some(name);
     }
     None
 }
 
-fn is_accessor_method(method: &str) -> bool {
-    method == "get"
-        || method.starts_with("get_")
-        || matches!(
-            method,
-            "try_get"
-                | "clone"
-                | "to_string"
-                | "to_owned"
-                | "as_str"
-                | "as_ref"
-                | "as_deref"
-                | "into"
-                | "unwrap"
-                | "copied"
-                | "cloned"
-        )
+fn is_column_getter(method: &str) -> bool {
+    matches!(method, "get" | "try_get")
+        || method.strip_prefix("get_").is_some_and(|ty| {
+            matches!(
+                ty,
+                "i8" | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "str"
+                    | "string"
+                    | "uuid"
+            )
+        })
 }
 
 /// Some identifier in the subtree is one of `names`.
 fn mentions_any(node: Node<'_>, names: &HashSet<String>, bytes: &[u8]) -> bool {
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
-        if node.kind() == "identifier" && names.contains(&text(node, bytes)) {
+        // A macro can capture a local without an identifier node, as in a
+        // format string. Its expansion is unavailable to this walk.
+        if node.kind() == "macro_invocation"
+            || (node.kind() == "identifier" && names.contains(&text(node, bytes)))
+        {
             return true;
         }
         stack.extend(named_children(node));
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_identity_resolver_name;
-
-    #[test]
-    fn identity_resolver_names() {
-        for name in [
-            "get_session_user_id",
-            "session_uid",
-            "current_user",
-            "auth::current_user_id",
-            "get_session",
-            "verify_and_decode_jwt",
-            "decode_token",
-            "session_token_to_uid",
-            "user_id_from_token",
-            "find_user_by_session_token",
-            "claims_from_jwt",
-            "getSessionUserId",
-        ] {
-            assert!(is_identity_resolver_name(name), "{name}");
-        }
-        for name in [
-            "get_user",
-            "default_user_id",
-            "get_session_by_id",
-            "token_for_user",
-            "create_session",
-            "issue_token",
-            "session_count",
-            "jwt_secret",
-            "get_user_from_email",
-            "parse_jwt",
-        ] {
-            assert!(!is_identity_resolver_name(name), "{name}");
-        }
-    }
 }

@@ -32,14 +32,14 @@ impl Repo {
     fn delete_document(&self, _id: &str) {}
 }
 
-fn session_user_id(_req: &Req) -> String {
-    String::new()
+fn session_user_id(session: &::actix_session::Session) -> String {
+    session.get::<String>("user_id").unwrap().unwrap()
 }
 
 // The caller's id from the session scopes the lookup to their own rows.
-pub fn handle(req: &Req, repo: &Repo) -> Resp {
+pub fn handle(req: &Req, repo: &Repo, session: &::actix_session::Session) -> Resp {
     let doc_id = req.param("doc_id");
-    let uid = session_user_id(req);
+    let uid = session_user_id(session);
     match repo.get_document_for_user(&doc_id, &uid) {
         Some(doc) => Resp::ok(&doc.body),
         None => Resp::forbidden(),

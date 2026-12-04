@@ -98,7 +98,10 @@ pub fn collect_top_level_units(
     rules: &AuthAnalysisRules,
     model: &mut AuthorizationModel,
 ) {
-    let file_meta = FileMeta::scan(root, bytes);
+    let mut file_meta = FileMeta::scan(root, bytes);
+    if rules.is_rust_lang() {
+        file_meta.rust = rust_flow::FileFacts::scan(root, bytes);
+    }
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         collect_top_level_from_node(child, bytes, rules, model, &file_meta);
@@ -387,6 +390,7 @@ fn function_unit_from_var_declarator(
 /// fields can be added without changing the per-unit signature.
 #[derive(Default, Debug, Clone)]
 pub struct FileMeta {
+    rust: rust_flow::FileFacts,
     pub trpc_alias_names: HashSet<String>,
     /// Go: imported package names and file-level consts.  Empty for other
     /// languages, whose top-level nodes never match.
@@ -405,6 +409,7 @@ impl FileMeta {
         let mut trpc_alias_names = HashSet::new();
         scan_trpc_aliases_visit(root, bytes, &mut trpc_alias_names);
         Self {
+            rust: rust_flow::FileFacts::default(),
             trpc_alias_names,
             package_names: go_scope::package_level_names(root, bytes),
             in_memory_vars: go_scope::package_in_memory_vars(root, bytes),
@@ -586,7 +591,7 @@ pub fn build_function_unit_with_meta(
         }
     }
     if rules.is_rust_lang() {
-        rust_flow::scan_rust_unit(node, bytes, &mut state);
+        rust_flow::scan_rust_unit(node, bytes, file_meta.map(|m| &m.rust), &mut state);
     }
     collect_unit_state(node, bytes, rules, &mut state);
     if rules.is_rust_lang() {
@@ -835,6 +840,7 @@ struct UnitState<'a> {
     /// (patterns, parameters, assignments).  Facts keyed by a local name are
     /// only trusted for a name bound once.
     rust_binding_counts: HashMap<String, u32>,
+    rust_predecessors: HashMap<usize, Node<'a>>,
     /// Rust: node ids of `if` branches whose condition is a constant that
     /// never selects them.  The walk does not enter them.
     rust_dead_branches: HashSet<usize>,

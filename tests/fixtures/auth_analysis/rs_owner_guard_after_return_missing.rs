@@ -32,14 +32,14 @@ impl Repo {
     fn delete_document(&self, _id: &str) {}
 }
 
-fn session_user_id(_req: &Req) -> String {
-    String::new()
+fn session_user_id(session: &::actix_session::Session) -> String {
+    session.get::<String>("user_id").unwrap().unwrap()
 }
 
 // The row can be returned before the owner comparison runs.
 pub fn handle(req: &Req, repo: &Repo, preview: bool) -> Resp {
     let doc_id = req.param("doc_id");
-    let uid = session_user_id(req);
+    let uid = session_user_id(session);
     let doc = match repo.get_document(&doc_id) {
         Some(doc) => doc,
         None => return Resp::forbidden(),

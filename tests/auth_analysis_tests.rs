@@ -15,7 +15,8 @@ fn auth_fixture_dir() -> PathBuf {
 fn scan_all_fixtures() -> &'static Vec<Diag> {
     static DIAGS: OnceLock<Vec<Diag>> = OnceLock::new();
     DIAGS.get_or_init(|| {
-        let cfg = common::test_config(AnalysisMode::Full);
+        let mut cfg = common::test_config(AnalysisMode::Full);
+        cfg.scanner.verify = false;
         nyx_scanner::scan_no_index(&auth_fixture_dir(), &cfg).expect("scan should succeed")
     })
 }
@@ -1693,10 +1694,9 @@ fn rust_session_actor_co_subject_is_clean() {
     );
 }
 
-/// Rust: the same for the subject of a verified token, unwrapped by a `match`
-/// whose other arm leaves.
+/// The helper always returns None, and that match arm leaves the handler.
 #[test]
-fn rust_token_actor_co_subject_is_clean() {
+fn rust_none_match_returns_before_lookup() {
     assert_absent(
         "rs_jwt_actor_co_subject_clean.rs",
         "rs.auth.missing_ownership_check",
@@ -1847,4 +1847,30 @@ fn rust_owner_guard_open_chain_flags() {
         "rs.auth.missing_ownership_check",
         &[44],
     );
+}
+
+#[test]
+fn rust_owner_proofs_require_authenticated_values_and_lexical_control_flow() {
+    let rule = "rs.auth.missing_ownership_check";
+    for fixture in [
+        "rs_owner_fixed_account.rs",
+        "rs_owner_input_helper.rs",
+        "rs_owner_shadowed_constant.rs",
+        "rs_owner_shadowed_callable.rs",
+        "rs_owner_macro_fallthrough.rs",
+        "rs_owner_application_exit.rs",
+        "rs_owner_call_operand.rs",
+        "rs_owner_live_let_scope.rs",
+        "rs_owner_wrong_projection.rs",
+        "rs_owner_column_lookalike.rs",
+        "rs_owner_other_subject.rs",
+        "rs_owner_condition_effect.rs",
+        "rs_owner_fetch_arm_returns.rs",
+        "rs_owner_denial_macro_capture.rs",
+        "rs_owner_none_arm_continues.rs",
+    ] {
+        assert_has(fixture, rule);
+    }
+    assert_absent("rs_owner_identity_match.rs", rule);
+    assert_absent("rs_owner_column_checked.rs", rule);
 }
