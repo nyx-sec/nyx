@@ -1,0 +1,25 @@
+{
+  "description": "decodes of the program's own config file into untyped and registry-built targets are not reported without an untrusted source",
+  "tags": ["taint", "deserialization", "go", "safe"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 29],
+      "evidence_contains": [],
+      "notes": "no request source"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 29],
+      "evidence_contains": [],
+      "notes": "dynamic decode sinks need a taint flow"
+    }
+  ]
+}
