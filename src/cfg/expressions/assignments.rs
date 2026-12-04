@@ -442,7 +442,15 @@ pub(in crate::cfg) fn extract_decl_type(
             .flatten()
     })?;
     let type_text = text_of(type_node, code)?;
-    crate::ssa::type_facts::rust_annotation_type_kind(&type_text)
+    let ty = crate::ssa::type_facts::rust_annotation_type_kind(&type_text)?;
+    if matches!(
+        ty,
+        crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool
+    ) && crate::cfg::rust_std_names::scalar_names_rebound()
+    {
+        return Some(crate::ssa::type_facts::TypeKind::Object);
+    }
+    Some(ty)
 }
 
 /// Go local-binding type inference.

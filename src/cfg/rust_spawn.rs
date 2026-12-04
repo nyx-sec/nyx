@@ -2,18 +2,17 @@
 //! only as argv words: `Command::new("ping").arg("-c").arg("1").arg(host)`.
 //!
 //! `std::process::Command` and its async copies exec the program directly,
-//! without a shell.  When the program is a string literal naming a program
-//! that is not a shell, interpreter or wrapper and cannot run commands
-//! through its options (the lists the Go and Ruby spawn models share,
-//! [`crate::labels::is_command_runner_program`] and
-//! [`crate::labels::is_option_runner_program`]), a caller's argv word can
+//! without a shell. For the explicitly modeled utilities below, a caller's
+//! argv word can
 //! only change what the program does by being read as an option.  A word
 //! that cannot begin with `-` therefore injects nothing.  The node records
 //! the spawn shape in [`super::CallMeta::argv_only_spawn`]; the taint engine
 //! and `cfg-unguarded-sink` then ask of each value reaching the call whether
-//! it can begin with `-`.
+//! it can begin with `-`.  They answer from the binding that defines the
+//! value ([`let_binding_facts`]), never from an inferred string prefix: a
+//! slice (`&p[5..]`) or a call through `&mut` (`p.drain(..5)`) changes the
+//! text without a definition the SSA form sees.
 
-use crate::abstract_interp::{PathFact, Tri, path_domain::classify_path_primitive_rust};
 use crate::cfg::fast_kind::FastKind;
 use crate::cfg::helpers::node_str;
 use crate::labels::{Cap, DataLabel, RuntimeLabelRule};
@@ -27,18 +26,26 @@ const ARGV_METHODS: &[&str] = &["arg", "args", "stdin", "stdout", "stderr", "kil
 /// Calls that start the process.  Whatever follows works on its result.
 const START_METHODS: &[&str] = &["output", "status", "spawn"];
 
-/// True when `root` starts at least one process through a builder chain
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ArgvUse {
+    /// Option-like words may change the operation.
+    CheckOptions,
+    /// Even option-like words only affect the utility's output.
+    OutputOnly,
+}
+
+/// Return the argv semantics when `root` starts at least one process through a builder chain
 /// `Command::new("<program>")` whose program [`is_argv_only_program`] and
 /// whose calls before the start only add argv words or set streams, every
 /// `Command::new` under `root` is such a chain, and no other call there is
 /// a command sink.  The node's command label covers all of its calls, so
 /// one unproven spawn keeps the whole node unproven.  Closures are bodies
 /// of their own and are not searched.
-pub(in crate::cfg) fn spawns_take_argv_only(
+pub(in crate::cfg) fn spawn_argv_use(
     root: Node,
     code: &[u8],
     extra: Option<&[RuntimeLabelRule]>,
-) -> bool {
+) -> Option<ArgvUse> {
     let mut calls: Vec<Node> = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -51,26 +58,30 @@ pub(in crate::cfg) fn spawns_take_argv_only(
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
     }
-    let mut chain_ids: Vec<usize> = Vec::new();
+    let mut usage = ArgvUse::OutputOnly;
+    let mut chain_ids = rustc_hash::FxHashSet::default();
     for &call in &calls {
         let Some(program) = command_new_program(call, code) else {
             if is_command_new(call, code) {
-                return false;
+                return None;
             }
             continue;
         };
         if !is_argv_only_program(&program) {
-            return false;
+            return None;
+        }
+        if !is_output_only_program(&program) {
+            usage = ArgvUse::CheckOptions;
         }
         match started_chain(call, code) {
             Some(ids) => chain_ids.extend(ids),
-            None => return false,
+            None => return None,
         }
     }
     if chain_ids.is_empty() {
-        return false;
+        return None;
     }
-    calls.iter().all(|call| {
+    let all_proven = calls.iter().all(|call| {
         chain_ids.contains(&call.id())
             || call
                 .child_by_field_name("function")
@@ -80,20 +91,25 @@ pub(in crate::cfg) fn spawns_take_argv_only(
                         .iter()
                         .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
                 })
-    })
+    });
+    all_proven.then_some(usage)
 }
 
-/// A literal program that takes caller data only as argv words: not empty,
-/// not a shell, interpreter or wrapper, not a program that runs commands
-/// through its options, and not a Windows batch file (`cmd.exe` parses the
-/// arguments of a `.bat` or `.cmd` program again).
-fn is_argv_only_program(program: &str) -> bool {
-    let lower = program.trim().to_ascii_lowercase();
-    !lower.is_empty()
-        && !lower.ends_with(".bat")
-        && !lower.ends_with(".cmd")
-        && !crate::labels::is_command_runner_program(program)
-        && !crate::labels::is_option_runner_program(program)
+pub(super) fn is_output_only_program(program: &str) -> bool {
+    matches!(program, "echo" | "/bin/echo" | "/usr/bin/echo")
+}
+
+/// Known utilities whose non-option operands are data. An arbitrary literal
+/// executable can give its operands other semantics.
+pub(super) fn is_argv_only_program(program: &str) -> bool {
+    let name = program
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.strip_prefix("/bin/"))
+        .unwrap_or(program);
+    matches!(
+        name,
+        "cat" | "echo" | "file" | "ls" | "ping" | "sha256sum" | "stat" | "tail" | "wc"
+    )
 }
 
 /// Whether `call` is `Command::new(..)`, through any module path.
@@ -114,6 +130,12 @@ fn is_command_new(call: Node, code: &[u8]) -> bool {
 /// a string literal without escapes (`"\x73h"` is `sh`).
 fn command_new_program(call: Node, code: &[u8]) -> Option<String> {
     if !is_command_new(call, code) {
+        return None;
+    }
+    let ty = call
+        .child_by_field_name("function")?
+        .child_by_field_name("path")?;
+    if !crate::cfg::rust_std_names::command_type(node_str(ty, code)?) {
         return None;
     }
     let args = call.child_by_field_name("arguments")?;
@@ -199,55 +221,99 @@ fn takes_plain_words(call: Node) -> bool {
     let [arg] = named.as_slice() else {
         return false;
     };
-    is_plain_word(*arg, true)
+    is_plain_word(*arg, true, 0)
 }
 
-fn is_plain_word(e: Node, array_ok: bool) -> bool {
+fn is_plain_word(e: Node, array_ok: bool, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
     match e.fkind() {
         "identifier" | "string_literal" | "raw_string_literal" => true,
         "reference_expression" => e
             .child_by_field_name("value")
-            .is_some_and(|v| is_plain_word(v, array_ok)),
+            .is_some_and(|v| is_plain_word(v, array_ok, depth + 1)),
         "array_expression" if array_ok => {
             let mut cursor = e.walk();
             e.named_children(&mut cursor)
                 .filter(|c| !matches!(c.fkind(), "line_comment" | "block_comment"))
-                .all(|c| is_plain_word(c, false))
+                .all(|c| is_plain_word(c, false, depth + 1))
         }
         _ => false,
     }
 }
 
-/// True when `stmt` (or the statement it wraps) is a `let` that binds one
-/// name, not `mut`, to a value that cannot begin with `-`: an absolute path
-/// from a canonicalising call (`path.canonicalize()?`, `fs::canonicalize(p)`,
-/// or a `match` on one whose arms yield the `Ok` / `Some` binding or leave
-/// the function), a string literal, or a `format!` whose template begins
-/// with literal text other than `-`.  An immutable binding keeps that value
-/// for its whole scope, whatever the code does with references to it.
-pub(crate) fn let_value_cannot_start_with_dash(stmt: Node, code: &[u8]) -> bool {
+/// Facts about the binding the statement `stmt` of a CFG node makes, when
+/// it is a `let` that binds the one name `defines`, not `mut`:
+///
+/// * whether its value cannot begin with `-` (the first of the pair): an
+///   absolute path from a canonicalising call (`path.canonicalize()?`,
+///   `fs::canonicalize(p)`, or a `match` on one whose arms yield the `Ok` /
+///   `Some` binding or leave the function), a string literal, or a
+///   `format!` whose template begins with literal text other than `-`;
+/// * whether its value is another name or a reference to one (`let q =
+///   &p;`), so it holds that name's text (the second).
+///
+/// An immutable binding keeps its value for its whole scope, whatever the
+/// code does with references to it.  A `let mut` binding can change through
+/// a call the SSA form does not see as a definition (`p.drain(..5)`), so it
+/// gets neither fact.
+pub(in crate::cfg) fn let_binding_facts(
+    stmt: Node,
+    code: &[u8],
+    defines: Option<&str>,
+) -> (bool, bool) {
+    match immutable_let_value(stmt, code, defines) {
+        Some(value) => (
+            expr_cannot_start_with_dash(value, code, 0),
+            is_name_copy(value, 0),
+        ),
+        None => (false, false),
+    }
+}
+
+/// The value of the immutable `let` of the one name `defines` that `stmt`
+/// is or wraps.
+fn immutable_let_value<'t>(stmt: Node<'t>, code: &[u8], defines: Option<&str>) -> Option<Node<'t>> {
+    let defines = defines?;
     let decl = if stmt.fkind() == "let_declaration" {
-        Some(stmt)
+        stmt
     } else {
         let mut cursor = stmt.walk();
         stmt.named_children(&mut cursor)
-            .find(|c| c.fkind() == "let_declaration")
-    };
-    let Some(decl) = decl else {
-        return false;
+            .find(|c| c.fkind() == "let_declaration")?
     };
     let mut cursor = decl.walk();
     if decl
         .children(&mut cursor)
         .any(|c| c.fkind() == "mutable_specifier")
-        || decl
-            .child_by_field_name("pattern")
-            .is_none_or(|p| p.fkind() != "identifier")
     {
-        return false;
+        return None;
+    }
+    let pattern = decl.child_by_field_name("pattern")?;
+    if pattern.fkind() != "identifier" || node_str(pattern, code) != Some(defines) {
+        return None;
     }
     decl.child_by_field_name("value")
-        .is_some_and(|v| expr_cannot_start_with_dash(v, code, 0))
+}
+
+/// A name, or a shared reference to one, through parentheses.
+fn is_name_copy(e: Node, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match e.fkind() {
+        "identifier" => true,
+        "parenthesized_expression" => e
+            .named_child(0)
+            .is_some_and(|inner| is_name_copy(inner, depth + 1)),
+        "reference_expression" => {
+            let mut cursor = e.walk();
+            let named: Vec<Node> = e.named_children(&mut cursor).collect();
+            matches!(named.as_slice(), [inner] if is_name_copy(*inner, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 fn expr_cannot_start_with_dash(e: Node, code: &[u8], depth: u32) -> bool {
@@ -267,10 +333,7 @@ fn expr_cannot_start_with_dash(e: Node, code: &[u8], depth: u32) -> bool {
         "macro_invocation" => format_template_head(e, code)
             .and_then(|head| head.chars().next())
             .is_some_and(|c| c != '-'),
-        "call_expression" => e
-            .child_by_field_name("function")
-            .and_then(|f| node_str(f, code))
-            .is_some_and(callee_returns_absolute_path),
+        "call_expression" => crate::cfg::rust_std_names::canonical_path_call(e, code),
         "match_expression" => {
             e.child_by_field_name("value").is_some_and(|scrutinee| {
                 scrutinee.fkind() == "call_expression"
@@ -281,14 +344,6 @@ fn expr_cannot_start_with_dash(e: Node, code: &[u8], depth: u32) -> bool {
         }
         _ => false,
     }
-}
-
-/// A canonicalising call: its result is an absolute path, which begins with
-/// `/`, `\` or a drive letter.  Decided by the path domain's own classifier
-/// so the two agree on which calls canonicalise.
-fn callee_returns_absolute_path(callee: &str) -> bool {
-    classify_path_primitive_rust(callee, &PathFact::top())
-        .is_some_and(|f| !f.is_bottom() && f.absolute == Tri::Yes)
 }
 
 /// Every arm of a `match` on a `Result` / `Option` either yields the single
@@ -310,6 +365,28 @@ fn arms_yield_binding_or_leave(body: Node, code: &[u8]) -> bool {
                     value.fkind() == "identifier" && node_str(value, code) == Some(name)
                 })
         })
+}
+
+/// The spans of the patterns of the arms of the `match` expression `mat`
+/// that yield their own `Ok(x)` / `Some(x)` binding (`Ok(p) => p`).  When
+/// the whole `match` cannot begin with `-` ([`let_binding_facts`]), the
+/// name each of these patterns binds cannot either.
+pub(in crate::cfg) fn binding_arm_patterns(mat: Node, code: &[u8]) -> Vec<(usize, usize)> {
+    let Some(body) = mat.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .filter(|arm| arm.fkind() == "match_arm")
+        .filter(|arm| {
+            arm_binding(*arm, code).is_some_and(|name| {
+                arm.child_by_field_name("value")
+                    .is_some_and(|v| v.fkind() == "identifier" && node_str(v, code) == Some(name))
+            })
+        })
+        .filter_map(|arm| arm.child_by_field_name("pattern"))
+        .map(|p| (p.start_byte(), p.end_byte()))
+        .collect()
 }
 
 /// The name an arm pattern `Ok(x)` / `Some(x)` binds.
@@ -367,7 +444,7 @@ fn format_template_head(mac: Node, code: &[u8]) -> Option<String> {
     let name = mac
         .child_by_field_name("macro")
         .and_then(|m| node_str(m, code))?;
-    if name.rsplit("::").next() != Some("format") {
+    if !crate::cfg::rust_std_names::format_macro(name) {
         return None;
     }
     let mut cursor = mac.walk();
@@ -385,9 +462,9 @@ fn format_template_head(mac: Node, code: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Whether the first `let` in `fn f() { <body> }` binds a value that
-    /// cannot begin with `-`.
-    fn first_let_cannot_start_with_dash(body: &str) -> bool {
+    /// The binding facts of the first `let` in `fn f() { <body> }`, asked
+    /// for the name it binds.
+    fn first_let_facts(body: &str) -> (bool, bool) {
         let src = format!("fn f() {{\n    {body}\n}}\n");
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -397,7 +474,11 @@ mod tests {
         let mut stack = vec![tree.root_node()];
         while let Some(n) = stack.pop() {
             if n.kind() == "let_declaration" {
-                return let_value_cannot_start_with_dash(n, src.as_bytes());
+                let name = n
+                    .child_by_field_name("pattern")
+                    .and_then(|p| p.utf8_text(src.as_bytes()).ok())
+                    .map(|t| t.trim_start_matches("mut ").to_string());
+                return let_binding_facts(n, src.as_bytes(), name.as_deref());
             }
             let mut cursor = n.walk();
             let children: Vec<Node> = n.children(&mut cursor).collect();
@@ -406,12 +487,16 @@ mod tests {
         panic!("no let in {body}");
     }
 
+    fn first_let_cannot_start_with_dash(body: &str) -> bool {
+        first_let_facts(body).0
+    }
+
     #[test]
     fn bindings_that_cannot_start_with_dash() {
         for body in [
-            "let p = match path.canonicalize() { Ok(p) => p, Err(_) => return };",
+            "let p = match std::path::Path::new(raw).canonicalize() { Ok(p) => p, Err(_) => return };",
             "let p = match std::fs::canonicalize(&raw) { Ok(c) => c, Err(e) => panic!(\"{e}\") };",
-            "let p = path.canonicalize()?;",
+            "let p = std::path::Path::new(raw).canonicalize()?;",
             "let p = std::fs::canonicalize(&raw)?;",
             "let s = format!(\"/srv/data/{}\", name);",
             "let s = \"report.txt\";",
@@ -423,8 +508,10 @@ mod tests {
     #[test]
     fn bindings_that_may_start_with_dash() {
         for body in [
-            // A mutable binding can be reassigned before the spawn.
+            // A mutable binding can change before the spawn, also through a
+            // call the SSA form does not see (`p.drain(..5)`).
             "let mut p = path.canonicalize()?;",
+            "let mut s = format!(\"/srv/{}\", name);",
             // The fallback arm yields a value the proof knows nothing about.
             "let p = match path.canonicalize() { Ok(p) => p, Err(_) => raw };",
             // The template begins with the caller's value or with a dash.
@@ -433,9 +520,29 @@ mod tests {
             "let s = \"--all\";",
             // Not a canonicalising call.
             "let p = path.to_path_buf();",
+            "let p = custom.canonicalize()?;",
+            "let p = tool::canonicalize(raw)?;",
             "let p = raw.trim().to_string();",
+            // A slice drops the literal head.
+            "let q = &p[5..];",
         ] {
             assert!(!first_let_cannot_start_with_dash(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn copies_of_a_name() {
+        for body in ["let q = p;", "let q = &p;", "let q = (&p);"] {
+            assert!(first_let_facts(body).1, "{body}");
+        }
+        for body in [
+            "let mut q = p;",
+            "let q = &mut p;",
+            "let q = &p[5..];",
+            "let q = p.trim();",
+            "let (q, r) = (p, s);",
+        ] {
+            assert!(!first_let_facts(body).1, "{body}");
         }
     }
 }

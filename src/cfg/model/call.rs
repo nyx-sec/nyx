@@ -304,13 +304,32 @@ pub struct CallMeta {
     #[serde(default)]
     pub argv_only_spawn: bool,
     /// Rust: this node binds a value composed only of its uses and literals:
-    /// a `format!` with a literal template (`let sql = format!("LIMIT {}",
-    /// n)`) or arithmetic and comparisons over names and number literals
-    /// (`let offset = (page - 1) * size`).  Its printed form carries nothing
-    /// beyond its operands' printed forms.  A cast never qualifies, since
-    /// `n as u8 as char` turns a number into any character.
+    /// an immutable `let` of a `format!` with a literal template whose
+    /// arguments are names, literals and arithmetic (`let sql =
+    /// format!("LIMIT {}", n)`), or arithmetic and comparisons over names and
+    /// number literals (`let offset = (page - 1) * size`).  Its printed form
+    /// carries nothing beyond its operands' printed forms.  A cast or a call
+    /// never qualifies, since `n as u8 as char` turns a number into any
+    /// character.
     #[serde(default)]
     pub rust_composes_uses: bool,
+    /// Rust: this node is an immutable `let` of one name whose value cannot
+    /// begin with `-`: a string literal, a `format!` whose template begins
+    /// with other literal text, or a canonicalised path.  See
+    /// `cfg::rust_spawn::let_binding_facts`.
+    #[serde(default)]
+    pub rust_dash_free_binding: bool,
+    /// Rust: this node is an immutable `let` of one name whose value is
+    /// another name or a reference to one (`let q = &p;`), so it holds the
+    /// same text.
+    #[serde(default)]
+    pub rust_copy_binding: bool,
+    /// Rust: this node turns a number into other text, so a declared number
+    /// among its operands says nothing about what it prints: a cast to
+    /// `char`, a `char` or UTF-8 constructor, or a `format!` hole right
+    /// after `-`, where a negative value starts a `--` SQL comment.
+    #[serde(default)]
+    pub rust_reshapes_scalars: bool,
     /// Provenance for a `Sink` label that was HOISTED onto this wrapper call
     /// from an inner call nested inside a callback-argument function literal.
     ///
@@ -323,8 +342,11 @@ pub struct CallMeta {
     /// literals so the `cfg-unguarded-sink` syntactic payload-const check
     /// (`sink_payload_args_syntactic_const`) can prove the *inner* payload is
     /// a constant (suppress the phantom wrapper finding) while a tainted inner
-    /// payload still fires.  `None` for the common case (no hoist, or the
-    /// hoisted label did not come from inside a callback body).
+    /// payload still fires.  JS/TS also record a constant sink call nested in
+    /// an argument, and Go every sink call nested in an argument
+    /// (`check(os.MkdirAll(dir, mode))`), whose positions the outer call's
+    /// operand groups do not describe.  `None` for the common case (no
+    /// hoist, or the hoisted label did not come from inside a callback body).
     #[serde(default)]
     pub hoisted_sink: Option<Box<HoistedSink>>,
     /// How the calls inside this node's expression nest and which operands
@@ -338,6 +360,10 @@ pub struct CallMeta {
     /// `cfg::language::rust_returns`).  They cannot reach the node's value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constant_call_uses: Vec<String>,
+    /// Rust: what this call does to the local collection named by
+    /// `receiver` (see [`RustCollectionCall`]).  `None` for every other node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_collection: Option<RustCollectionCall>,
     /// Java: service kind of the call's receiver taken from its declared
     /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
     /// Spring injects these receivers, so no constructor in the method body
@@ -347,6 +373,10 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
+    /// and which kind (see `cfg::go_decode_target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_decode_target: Option<GoDecodeTarget>,
     #[cfg(not(feature = "dynamic"))]
     /// Java: simple name of the receiver's declared class or interface
     /// (`LogServer` for `private LogServer logServer;`), generics and
@@ -356,6 +386,39 @@ pub struct CallMeta {
     /// type variables and receivers the file does not declare.
     #[serde(default)]
     pub receiver_decl_class: Option<String>,
+}
+
+/// Shape of a Rust call node that the points-to pass for local maps and
+/// vectors reads (`ssa::rust_collections`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RustCollectionCall {
+    /// `recv.method(..)`, alone or under `.unwrap()` / `.expect(..)`, as the
+    /// whole value of its statement, where `recv` is the plain identifier in
+    /// `receiver` and `arg_uses` / `arg_string_literals` describe this call's
+    /// own arguments.
+    Method(Box<str>),
+    /// `vec![a, b, ..]` with this many elements (never the `vec![x; n]`
+    /// form, whose length is not known).
+    VecLiteral(u32),
+    /// A branch or loop header, condition operand or match guard whose
+    /// expression may change these locals (`if v.remove(0).is_empty()`); an
+    /// empty list when it changes none.  Such a node has no SSA instruction
+    /// of its own, so the pass reads its writes from here.
+    HeaderWrites(Box<[Box<str>]>),
+}
+
+/// The dynamic target of a Go decode sink.  Either way the decode is a
+/// weakness only for untrusted input, so it is reported only on a taint flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GoDecodeTarget {
+    /// `interface{}`, `any` or a container of them.  json and yaml build
+    /// generic values (maps, slices, strings, numbers) and xml skips an
+    /// `interface{}`; none instantiates a type the input picks, so findings
+    /// are reported at low severity.
+    Untyped,
+    /// `reflect.New(t)` with `t` looked up by key at run time: the input
+    /// selects the type that is instantiated.
+    TypeSelected,
 }
 
 /// Recorded provenance of a callback-nested inner sink call whose `Sink` label

@@ -20,6 +20,7 @@
 //! | `cfg-error-fallthrough` | High/Medium | Error path does not terminate before a dangerous call |
 //! | `cfg-resource-leak` | Medium | Resource acquired but not released on all exit paths |
 //! | `cfg-lock-not-released` | Medium | Lock acquired but not released on all exit paths |
+//! | `cfg-buffer-overflow` | High | C/C++ copy or counted loop writes more than the proven capacity of its destination |
 //!
 //! # Recognised guards
 //!
@@ -40,6 +41,7 @@
 //! # Submodules
 //!
 //! - [`auth`]: auth-gap detection, handler classification
+//! - [`buffers`]: bounded writes past a proven buffer capacity (C, C++)
 //! - [`dominators`]: dominator tree computation over CFG nodes
 //! - [`error_handling`]: error-fallthrough detection
 //! - [`guards`]: guard recognition and dominator queries
@@ -47,6 +49,7 @@
 //! - [`rules`]: finding construction and rule ID assignment
 
 pub mod auth;
+pub mod buffers;
 pub mod dominators;
 pub mod error_handling;
 pub(crate) mod go_spawn;

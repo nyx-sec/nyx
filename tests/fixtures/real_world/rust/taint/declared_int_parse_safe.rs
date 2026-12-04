@@ -30,3 +30,12 @@ fn pause(headers: &HeaderMap) {
     let script = format!("sleep {}", secs);
     let _ = Command::new("sh").arg("-c").arg(script).output();
 }
+
+fn by_id_or_default(conn: &mut PgConnection, headers: &HeaderMap) -> QueryResult<usize> {
+    let raw = headers.get("x-id").unwrap().to_str().map(str::to_string).unwrap();
+    let id: u64 = match raw.parse::<u64>() {
+        Ok(v) => v,
+        Err(_) => 1,
+    };
+    diesel::sql_query(format!("SELECT * FROM users WHERE id = {}", id)).execute(conn)
+}

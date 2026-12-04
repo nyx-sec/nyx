@@ -1,0 +1,50 @@
+{
+  "description": "Wide-character and bounds-checked C input functions are sources: fgetws, fwscanf and gets_s fill their buffer, and wcsncat, wcstombs and strcpy_s carry it to the sink.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "path_traversal",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "fgetws line narrowed with wcstombs reaches system"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        23,
+        23
+      ],
+      "evidence_contains": [],
+      "notes": "fwscanf name appended with wcsncat reaches fopen"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        34,
+        34
+      ],
+      "evidence_contains": [],
+      "notes": "gets_s line copied with strcpy_s reaches system"
+    }
+  ]
+}

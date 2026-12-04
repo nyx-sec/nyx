@@ -1,4 +1,5 @@
 use crate::cfg::file::ternary_split_lang;
+use crate::cfg::language::rust_value_branch::{define_value_arm_tails, value_branch_binding};
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::emit::{
     pre_emit_sink_assignment_sources, split_rmw_call, try_lower_subscript_write,
@@ -29,6 +30,34 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
 ) -> Vec<NodeIndex> {
     let mut cursor = ast.walk();
 
+    // `let x = if c { a } else { b };` and `let x = match s { .. };`: lower
+    // the `if` or `match` as a branch and let each arm's tail define `x`.
+    if lang == "rust"
+        && let Some(value) = value_branch_binding(ast, code)
+    {
+        let first_arm_node = g.node_count();
+        let exits = build_sub(
+            value.expr,
+            preds,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        define_value_arm_tails(g, first_arm_node, &exits, &value, code);
+        return exits;
+    }
+
     // Recurse into divergent control-flow constructs nested inside
     // an expression-statement wrapper.  Rust's `expression_statement`
     // wraps `return_expression` / `break_expression` /
@@ -42,9 +71,9 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     // `unsafe { .. }` block is wrapped the same way.  Collapsing it
     // into one node would hide every source, sink and definition in
     // its arms or body, so walk it instead.  Only the statement
-    // wrapper qualifies: `let x = match ..` and `let v = unsafe { .. }`
-    // keep their single-node lowering (the let binding and
-    // `detect_rust_let_match_guard` depend on it), and `async` /
+    // wrapper qualifies: a `let x = match ..` the value lowering above
+    // declines (a guarded arm, see `detect_rust_let_match_guard`) and
+    // `let v = unsafe { .. }` keep their single-node lowering, and `async` /
     // `const` blocks stay collapsed because their bodies do not run
     // in place.  Known limit, shared with `if` bodies: SSA is keyed
     // by name, so a `let x` inside the block that shadows an outer
@@ -116,6 +145,22 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     if crate::pointer::is_enabled()
         && let Some(n) =
             try_lower_subscript_write(ast, preds, g, lang, code, enclosing_func, call_ordinal)
+    {
+        return vec![n];
+    }
+
+    // Rust `let x = &v[0];` reads one element (see
+    // `try_lower_rust_index_read`).
+    if lang == "rust"
+        && crate::pointer::is_enabled()
+        && let Some(n) = crate::cfg::rust_collections::try_lower_rust_index_read(
+            ast,
+            preds,
+            g,
+            code,
+            enclosing_func,
+            call_ordinal,
+        )
     {
         return vec![n];
     }

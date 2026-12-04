@@ -203,7 +203,7 @@ pub(crate) fn literal_strings_at(
 /// anything but literal arithmetic (`if 7*42 > 200`).  A condition on a
 /// variable (`if n > 50`) folds on the value SSA gives it, which a write
 /// the SSA form misses can change.
-fn branches_folded_on_literals_only(cfg: &Cfg, ssa: &SsaBody) -> bool {
+pub(crate) fn branches_folded_on_literals_only(cfg: &Cfg, ssa: &SsaBody) -> bool {
     fn reads_variable(a: &CondArith) -> bool {
         match a {
             CondArith::Lit(_) => false,

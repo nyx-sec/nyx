@@ -483,6 +483,17 @@ impl TypeFactResult {
     }
 }
 
+/// Sink capabilities a number or a boolean cannot drive: it carries no
+/// metacharacter, CRLF, scheme or secret (see [`is_type_safe_for_sink`]).
+pub const SCALAR_SAFE_SINK_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::HTML_ESCAPE)
+    .union(crate::labels::Cap::SSRF)
+    .union(crate::labels::Cap::DATA_EXFIL)
+    .union(crate::labels::Cap::HEADER_INJECTION)
+    .union(crate::labels::Cap::OPEN_REDIRECT);
+
 /// Check whether the given sink-operand SSA values are all type-safe for
 /// the sink's capability set.  Returns `false` when `sink_caps` carries
 /// no type-suppressible bits, when `values` is empty, or when any value
@@ -504,21 +515,14 @@ impl TypeFactResult {
 ///   either.
 /// * [`TypeKind::Bool`]: suppresses every type-suppressible bit ,
 ///   `true`/`false` cannot carry a payload of any kind.
+///
+/// The suppressible bits are [`SCALAR_SAFE_SINK_CAPS`].
 pub fn is_type_safe_for_sink(
     values: &[SsaValue],
     sink_caps: crate::labels::Cap,
     type_facts: &TypeFactResult,
 ) -> bool {
-    use crate::labels::Cap;
-    let type_suppressible = Cap::SQL_QUERY
-        | Cap::FILE_IO
-        | Cap::SHELL_ESCAPE
-        | Cap::HTML_ESCAPE
-        | Cap::SSRF
-        | Cap::DATA_EXFIL
-        | Cap::HEADER_INJECTION
-        | Cap::OPEN_REDIRECT;
-    if !sink_caps.intersects(type_suppressible) {
+    if !sink_caps.intersects(SCALAR_SAFE_SINK_CAPS) {
         return false;
     }
     if values.is_empty() {
@@ -2024,9 +2028,7 @@ pub(crate) fn rust_declared_scalar_binding(inst: &SsaInst, cfg: &Cfg) -> Option<
 pub(crate) const RUST_DECLARED_SCALAR_SAFE_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
     .union(crate::labels::Cap::SHELL_ESCAPE)
     .union(crate::labels::Cap::FILE_IO)
-    .union(crate::labels::Cap::HTML_ESCAPE)
-    .union(crate::labels::Cap::HEADER_INJECTION)
-    .union(crate::labels::Cap::OPEN_REDIRECT);
+    .union(crate::labels::Cap::HTML_ESCAPE);
 
 /// Whether `v` holds only the printed form of Rust values with a declared
 /// primitive number or `bool` type ([`rust_declared_scalar_binding`]): such
@@ -2034,13 +2036,32 @@ pub(crate) const RUST_DECLARED_SCALAR_SAFE_CAPS: crate::labels::Cap = crate::lab
 /// ([`crate::cfg::CallMeta::rust_composes_uses`]: `format!("LIMIT {}", n)`,
 /// `(page - 1) * size`).
 pub(crate) fn rust_value_prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg) -> bool {
-    prints_declared_scalars(v, ssa, cfg, 0)
+    prints_declared_scalars(v, ssa, cfg, 0, &mut 64)
 }
 
-fn prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg, depth: u32) -> bool {
+fn prints_declared_scalars(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
     let Some(inst) = inst_defining(v, ssa) else {
         return false;
     };
+    if let SsaOp::Phi(ops) = &inst.op {
+        // The value an `if` or `match` arm picks: every arm must qualify.
+        return depth < 4
+            && !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops
+                .iter()
+                .all(|(_, a)| prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining));
+    }
     if rust_declared_scalar_binding(inst, cfg).is_some() {
         return true;
     }
@@ -2067,14 +2088,150 @@ fn prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg, depth: u32) ->
             inst_defining(*a, ssa).is_some_and(|d| match &d.op {
                 SsaOp::Const(_) => true,
                 SsaOp::Param { .. } => callee.is_some() && d.var_name.as_deref() == callee,
-                _ => prints_declared_scalars(*a, ssa, cfg, depth + 1),
+                _ => prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining),
             })
+        })
+}
+
+/// Most operands a phi may join for the Rust value facts to look through
+/// it: one per arm of the largest value `match` the lowering splits.
+const MAX_JOINED_ARMS: usize = 64;
+
+/// Whether the Rust value `v` cannot begin with `-`: it is bound by an
+/// immutable `let` whose value is a literal, a `format!` with a literal head
+/// or a canonicalised path ([`crate::cfg::CallMeta::rust_dash_free_binding`]),
+/// by an immutable copy of such a value
+/// ([`crate::cfg::CallMeta::rust_copy_binding`]), or by a phi whose every
+/// operand qualifies (the arms of such a `let x = match ..`).  A slice, a
+/// mutable binding or any other definition is not proven.
+fn rust_value_cannot_start_with_dash(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if let SsaOp::Phi(ops) = &inst.op {
+        return !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops.iter().all(|(_, a)| {
+                rust_value_cannot_start_with_dash(*a, ssa, cfg, depth + 1, remaining)
+            });
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if inst.var_name.is_none() || node.taint.defines != inst.var_name {
+        return false;
+    }
+    if node.call.rust_dash_free_binding {
+        return true;
+    }
+    match &inst.op {
+        SsaOp::Assign(uses) if node.call.rust_copy_binding && uses.len() == 1 => {
+            rust_value_cannot_start_with_dash(uses[0], ssa, cfg, depth + 1, remaining)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the operand `v` of the Rust spawn `sink`, which takes caller
+/// data only as argv words ([`crate::cfg::CallMeta::argv_only_spawn`]),
+/// cannot begin with `-`.  The value must be bound to such text
+/// ([`rust_value_cannot_start_with_dash`]), and so must each name the spawn
+/// reads in its place.  Copy propagation folds a statement that reads one
+/// name and carries no label (`let q = &p[5..];`) into that name, so the
+/// operand `p` can stand for a slice of it: every name derived from `v`'s
+/// name that way and read by the spawn must be bound only to dash-free
+/// values or to copies of them.
+pub(crate) fn rust_argv_word_cannot_start_with_dash(
+    v: SsaValue,
+    sink: &crate::cfg::NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    // This conservative alias proof walks the CFG. Keep a fixed bound on
+    // work per sink and retain the finding in larger bodies.
+    if cfg.node_count() > 256 || !rust_value_cannot_start_with_dash(v, ssa, cfg, 0, &mut 64) {
+        return false;
+    }
+    let Some(root) = inst_defining(v, ssa).and_then(|i| i.var_name.as_deref()) else {
+        return false;
+    };
+    let mut derived: Vec<&str> = vec![root];
+    let mut i = 0;
+    while i < derived.len() {
+        if derived.len() > 16 {
+            return false;
+        }
+        let src = derived[i];
+        for n in cfg.node_weights() {
+            if let (Some(d), [u]) = (n.taint.defines.as_deref(), n.taint.uses.as_slice())
+                && u == src
+                && n.taint.labels.is_empty()
+                && !std::ptr::eq(n, sink)
+                && !derived.contains(&d)
+            {
+                derived.push(d);
+            }
+        }
+        i += 1;
+    }
+    let mut read = sink
+        .taint
+        .uses
+        .iter()
+        .filter(|u| derived.contains(&u.as_str()))
+        .peekable();
+    let mut remaining = 64;
+    read.peek().is_some() && read.all(|u| name_bound_dash_free(u, sink, cfg, 0, &mut remaining))
+}
+
+/// Whether each statement of the body other than `sink` that binds `name`
+/// binds it to a value that cannot begin with `-` or to a copy of a name
+/// that qualifies, and at least one does.
+fn name_bound_dash_free(
+    name: &str,
+    sink: &crate::cfg::NodeInfo,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let mut defs = cfg
+        .node_weights()
+        .filter(|n| {
+            !std::ptr::eq(*n, sink)
+                && (n.taint.defines.as_deref() == Some(name)
+                    || n.taint.extra_defines.iter().any(|d| d == name))
+        })
+        .peekable();
+    defs.peek().is_some()
+        && defs.all(|n| {
+            n.taint.defines.as_deref() == Some(name)
+                && (n.call.rust_dash_free_binding
+                    || (n.call.rust_copy_binding
+                        && matches!(n.taint.uses.as_slice(), [src]
+                            if name_bound_dash_free(src, sink, cfg, depth + 1, remaining))))
         })
 }
 
 /// The instruction that defines `v`.
 fn inst_defining(v: SsaValue, ssa: &SsaBody) -> Option<&SsaInst> {
     let block = ssa.block(ssa.def_of(v).block);
+    if block.phis.len() + block.body.len() > 256 {
+        return None;
+    }
     block
         .phis
         .iter()
@@ -2172,7 +2329,19 @@ pub fn analyze_types_with_param_types(
                         _ => TypeFact::unknown(),
                     }
                 }
-                SsaOp::Source => TypeFact::from_kind(TypeKind::String),
+                // A Rust framework-bound formal (`Path(id): Path<i64>`) is
+                // defined by a source node that carries the extractor's
+                // proven type.
+                SsaOp::Source => TypeFact::from_kind(
+                    cfg.node_weight(inst.cfg_node)
+                        .filter(|n| {
+                            lang == Some(Lang::Rust)
+                                && n.call.callee.is_none()
+                                && n.taint.defines == inst.var_name
+                        })
+                        .and_then(|n| n.decl_type.clone())
+                        .unwrap_or(TypeKind::String),
+                ),
                 SsaOp::Param { index } => {
                     // Seed from the function's BodyMeta.param_types when
                     // a TypeKind was recovered at CFG construction time.

@@ -3,27 +3,28 @@
 //!
 //! * A value that prints only Rust values of a declared primitive number or
 //!   `bool` type ([`crate::ssa::type_facts::rust_value_prints_declared_scalars`])
-//!   cannot drive a SQL, shell, path, markup, header or redirect sink.
+//!   cannot introduce syntax into SQL text, a shell word, a path or markup.
 //! * A spawn that runs a fixed program and takes caller data only as argv
 //!   words ([`crate::cfg::CallMeta::argv_only_spawn`], see
 //!   `crate::cfg::rust_spawn`) is safe when every runtime value reaching it
-//!   is bound once to a value that cannot begin with `-`.  That proof reads
-//!   the binding's syntax, so it runs on the finding with the file's syntax
-//!   tree, like [`super::go_spawn`].
+//!   is bound once to a value that cannot begin with `-`
+//!   ([`crate::ssa::type_facts::rust_argv_word_cannot_start_with_dash`]).
 
 use super::guards::{find_inst, sink_real_operands, taint_confirms_sink};
 use super::{AnalysisContext, CfgFinding};
 use crate::labels::{Cap, DataLabel};
 use crate::ssa::ir::{SsaOp, SsaValue};
-use crate::ssa::type_facts::{RUST_DECLARED_SCALAR_SAFE_CAPS, rust_value_prints_declared_scalars};
+use crate::ssa::type_facts::{
+    RUST_DECLARED_SCALAR_SAFE_CAPS, rust_argv_word_cannot_start_with_dash,
+    rust_value_prints_declared_scalars,
+};
 use crate::symbol::Lang;
 use petgraph::graph::NodeIndex;
-use tree_sitter::Tree;
 
 /// Whether `finding` is a Rust `cfg-unguarded-sink` the taint engine left
 /// silent whose runtime operands are all ruled out by one of the value
 /// facts above.
-pub(crate) fn suppresses_finding(ctx: &AnalysisContext, tree: &Tree, finding: &CfgFinding) -> bool {
+pub(crate) fn suppresses_finding(ctx: &AnalysisContext, finding: &CfgFinding) -> bool {
     if ctx.lang != Lang::Rust || finding.rule_id != "cfg-unguarded-sink" {
         return false;
     }
@@ -55,12 +56,14 @@ pub(crate) fn suppresses_finding(ctx: &AnalysisContext, tree: &Tree, finding: &C
     if let Some(payload) = payload_operands(ctx, sink) {
         values.retain(|v| payload.contains(v));
     }
-    let scalar_safe = (sink_caps & !RUST_DECLARED_SCALAR_SAFE_CAPS).is_empty();
+    let scalar_safe = !info.call.rust_reshapes_scalars
+        && (sink_caps & !RUST_DECLARED_SCALAR_SAFE_CAPS).is_empty();
     let argv_word = info.call.argv_only_spawn && sink_caps == Cap::SHELL_ESCAPE;
     !values.is_empty()
         && values.iter().all(|v| {
             (scalar_safe && rust_value_prints_declared_scalars(*v, &facts.ssa, ctx.cfg))
-                || (argv_word && operand_cannot_start_with_dash(ctx, tree, *v, 0))
+                || (argv_word
+                    && rust_argv_word_cannot_start_with_dash(*v, info, &facts.ssa, ctx.cfg))
         })
 }
 
@@ -85,42 +88,4 @@ fn payload_operands(ctx: &AnalysisContext, sink: NodeIndex) -> Option<Vec<SsaVal
             .flat_map(|group| group.iter().copied())
             .collect(),
     )
-}
-
-/// A copy of a value that qualifies, or a value bound by a `let` that
-/// [`crate::cfg::rust_spawn::let_value_cannot_start_with_dash`] accepts.
-/// The binding is found from the value's SSA definition, never by name.
-fn operand_cannot_start_with_dash(
-    ctx: &AnalysisContext,
-    tree: &Tree,
-    v: SsaValue,
-    depth: u32,
-) -> bool {
-    let Some(facts) = ctx.body_const_facts else {
-        return false;
-    };
-    let Some(inst) = find_inst(&facts.ssa, v) else {
-        return false;
-    };
-    match &inst.op {
-        SsaOp::Assign(uses) if uses.len() == 1 && depth < 4 => {
-            operand_cannot_start_with_dash(ctx, tree, uses[0], depth + 1)
-        }
-        SsaOp::Call { .. } | SsaOp::Assign(_) => {
-            let node = &ctx.cfg[inst.cfg_node];
-            if node.taint.defines.is_none() || node.taint.defines != inst.var_name {
-                return false;
-            }
-            let (start, end) = node.ast.span;
-            if start >= end || end > ctx.source_bytes.len() {
-                return false;
-            }
-            tree.root_node()
-                .descendant_for_byte_range(start, end)
-                .is_some_and(|stmt| {
-                    crate::cfg::rust_spawn::let_value_cannot_start_with_dash(stmt, ctx.source_bytes)
-                })
-        }
-        _ => false,
-    }
 }

@@ -229,6 +229,32 @@ pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
         return SourceKind::Header;
     }
 
+    // Rust request accessors whose names carry none of the substrings below
+    // (actix `req.match_info()`, poem `req.original_uri()`, tonic
+    // `request.into_inner()`).  Only a method call on a receiver counts, so
+    // a bare variable of the same name is left alone.
+    if let Some((receiver, method)) = cl.rsplit_once('.')
+        && !receiver.is_empty()
+        && matches!(
+            method,
+            "uri"
+                | "original_uri"
+                | "full_url"
+                | "match_info"
+                | "connection_info"
+                | "segments"
+                | "raw_http_path"
+                | "take_payload"
+                | "into_inner"
+                | "get_ref"
+                | "into_parts"
+                | "first_file"
+                | "all_files"
+        )
+    {
+        return SourceKind::UserInput;
+    }
+
     // User input patterns
     if cl.contains("argv")
         // Go request binders (`c.ShouldBindJSON(&in)`) and path wildcards
@@ -242,6 +268,9 @@ pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
         || cl.contains("fgets")
         || cl.contains("scanf")
         || cl.contains("gets")
+        // Wide and generic-text line readers (`fgetws`, `_getws`, `_fgetts`).
+        || cl.contains("getws")
+        || cl.contains("getts")
         || cl.contains("recv")
         || cl.contains("request")
         || cl.contains("form")

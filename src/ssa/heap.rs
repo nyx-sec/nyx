@@ -30,7 +30,7 @@ use crate::symbol::Lang;
 use crate::taint::domain::TaintOrigin;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // Heap origin cap used to be `const MAX_HEAP_ORIGINS: usize = 4`, now
 // governed by the shared `analysis.engine.max_origins` knob through
@@ -555,13 +555,36 @@ impl HeapState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PointsToResult {
     pts: HashMap<SsaValue, PointsToSet>,
+    /// Rust: the element slot each call on a proven local map or vector
+    /// reads or writes, keyed by the call's value (see
+    /// `ssa::rust_collections`).
+    #[serde(skip)]
+    rust_slots: BTreeMap<SsaValue, HeapSlot>,
+    /// Rust: the local maps and vectors whose element taint lives in the
+    /// heap alone, because every use of them is a modelled call.
+    #[serde(skip)]
+    rust_proven: BTreeSet<HeapObjectId>,
 }
 
 impl PointsToResult {
     pub fn empty() -> Self {
         Self {
             pts: HashMap::new(),
+            rust_slots: BTreeMap::new(),
+            rust_proven: BTreeSet::new(),
         }
+    }
+
+    /// Rust: element slot of the container call defining `call`, when the
+    /// container is proven to be touched only through modelled calls.
+    pub fn rust_slot(&self, call: SsaValue) -> Option<HeapSlot> {
+        self.rust_slots.get(&call).copied()
+    }
+
+    /// Rust: true when every object in `set` is a proven local map or
+    /// vector (see [`Self::rust_slot`]).
+    pub fn rust_proven(&self, set: &PointsToSet) -> bool {
+        !set.is_empty() && set.iter().all(|id| self.rust_proven.contains(id))
     }
 
     /// Look up the points-to set for an SSA value.
@@ -724,7 +747,12 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
                 SsaOp::Call { callee, args, .. } => {
                     if let Some(l) = lang {
                         let id = HeapObjectId(inst.value);
-                        if is_container_constructor(callee, l) {
+                        if is_container_constructor(callee, l)
+                            || (l == Lang::Rust
+                                && cfg
+                                    .node_weight(inst.cfg_node)
+                                    .is_some_and(crate::ssa::rust_collections::is_vec_literal))
+                        {
                             pts.insert(inst.value, PointsToSet::singleton(id));
                         } else if l == Lang::Java
                             && args.is_empty()
@@ -856,8 +884,17 @@ pub fn analyze_points_to(body: &SsaBody, cfg: &Cfg, lang: Option<Lang>) -> Point
     if !java_generic_maps.is_empty() {
         retain_local_java_maps(body, &mut pts, &java_generic_maps);
     }
+    let proven = if lang == Some(Lang::Rust) {
+        crate::ssa::rust_collections::prove(body, cfg, &mut pts)
+    } else {
+        Default::default()
+    };
 
-    PointsToResult { pts }
+    PointsToResult {
+        pts,
+        rust_slots: proven.slots,
+        rust_proven: proven.objects,
+    }
 }
 
 /// Keep generic Java maps in the scalar taint model when they leave the

@@ -16,7 +16,7 @@
       "must_match": false,
       "line_range": [
         9,
-        22
+        38
       ],
       "evidence_contains": [],
       "notes": "the word is absolute or starts with a literal root, so it is neither a command nor an option",
@@ -28,7 +28,7 @@
       "must_match": false,
       "line_range": [
         9,
-        22
+        38
       ],
       "evidence_contains": [],
       "notes": "the word is absolute or starts with a literal root, so it is neither a command nor an option",

@@ -683,11 +683,31 @@ fn rust_fixed_program_argv_spawn_is_argv_only() {
     for body in [
         r#"let _ = Command::new("cat").arg(&e).output();"#,
         r#"let _ = Command::new("/usr/bin/ls").arg("-l").args([&e]).status();"#,
-        r#"let _ = (Command::new("echo").arg(&e)).output();"#,
+        r#"let _ = (Command::new("wc").arg(&e)).output();"#,
         r#"let _ = Command::new("ls").args(["-l", &e]).stdout(std::process::Stdio::piped()).output();"#,
     ] {
         assert!(rust_spawn_is_argv_only(body), "{body} should be argv only");
     }
+}
+
+#[test]
+fn rust_direct_echo_only_affects_output() {
+    for name in ["echo", "/usr/bin/echo"] {
+        let body = format!(r#"let _ = Command::new("{name}").arg(&raw).output();"#);
+        assert!(
+            !rust_body_nodes(&body)
+                .iter()
+                .any(|n| has_sink(n, Cap::SHELL_ESCAPE))
+        );
+    }
+    // The nested dynamic program retains the containing node's command sink.
+    let nested =
+        r#"let _ = (Command::new("echo").arg(&raw).output(), Command::new(&raw).output());"#;
+    assert!(
+        rust_body_nodes(nested)
+            .iter()
+            .any(|n| has_sink(n, Cap::SHELL_ESCAPE))
+    );
 }
 
 #[test]
@@ -700,6 +720,10 @@ fn rust_runner_or_open_spawn_is_not_argv_only() {
         r#"let _ = Command::new("env").arg(&e).output();"#,
         r#"let _ = Command::new("find").arg(&e).output();"#,
         r#"let _ = Command::new("git").arg(&e).output();"#,
+        // An unknown utility or a private executable can interpret operands.
+        r#"let _ = Command::new("report-driver").arg(&e).output();"#,
+        r#"let _ = Command::new("/opt/private/cat").arg(&e).output();"#,
+        r#"let _ = local::Command::new("cat").arg(&e).output();"#,
         // The program itself is not a fixed literal.
         r#"let _ = Command::new(&e).output();"#,
         // Batch files run through cmd.exe on Windows.
@@ -718,4 +742,158 @@ fn rust_runner_or_open_spawn_is_not_argv_only() {
             "{body} must not be argv only"
         );
     }
+}
+
+/// The nodes of a one-function Rust snippet whose body is `body`.
+fn rust_body_nodes(body: &str) -> Vec<NodeInfo> {
+    let src = format!("use std::process::Command;\nfn f(raw: String, n: u32) {{\n    {body}\n}}\n");
+    let file_cfg = parse_to_file_cfg(
+        src.as_bytes(),
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    );
+    file_cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights().cloned())
+        .collect()
+}
+
+/// The node of `body` that defines `name`.
+fn rust_binding_node(body: &str, name: &str) -> NodeInfo {
+    rust_body_nodes(body)
+        .into_iter()
+        .find(|n| n.taint.defines.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("no definition of {name} in {body}"))
+}
+
+#[test]
+fn rust_format_binding_composes_only_plain_arguments() {
+    for body in [
+        r#"let s = format!("LIMIT {} OFFSET {}", n, (n - 1) * 20);"#,
+        r#"let s = format!("id = {} AND flag = {}", n, true);"#,
+        r#"let s = format!("id = {n}");"#,
+    ] {
+        assert!(
+            rust_binding_node(body, "s").call.rust_composes_uses,
+            "{body} composes its uses"
+        );
+    }
+    for body in [
+        // A cast or a call turns the number into other text.
+        r#"let s = format!("echo {}", n as u8 as char);"#,
+        r#"let s = format!("echo {}", char::from_u32(n).unwrap());"#,
+        r#"let s = format!("{}", lookup(n));"#,
+        r#"let s = format!("{}", raw.len());"#,
+        r#"let s = local::format!("x{}", n);"#,
+        r#"macro_rules! format { ($($t:tt)*) => { raw } } let s = format!("x{}", n);"#,
+        // A name `format` is a value, not the macro's own pseudo-use.
+        r#"let s = format!("kind = {}", format);"#,
+        r#"let s = format!("kind = {format}");"#,
+        // A negative value after `-` starts a `--` SQL comment.
+        r#"let s = format!("balance = balance-{}", n);"#,
+        // A mutable string can grow later through `push_str`.
+        r#"let mut s = format!("LIMIT {}", n);"#,
+    ] {
+        assert!(
+            !rust_binding_node(body, "s").call.rust_composes_uses,
+            "{body} must not compose its uses"
+        );
+    }
+}
+
+#[test]
+fn rust_declared_scalar_and_path_require_standard_types() {
+    use crate::ssa::type_facts::TypeKind;
+    let path = rust_binding_node(
+        "let base = std::path::Path::new(&raw); if !base.exists() { return; } let path = base.canonicalize()?;",
+        "path",
+    );
+    assert!(path.call.rust_dash_free_binding);
+    let node = rust_binding_node("type u32 = String; let text: u32 = raw;", "text");
+    assert_eq!(node.decl_type, Some(TypeKind::Object));
+    for body in [
+        "let path = raw.canonicalize()?;",
+        "let path = custom::canonicalize(raw)?;",
+        "let base = std::path::Path::new(&raw); let (base, _) = pair; let path = base.canonicalize()?;",
+        "struct Path; let path = Path::new(raw).canonicalize()?;",
+    ] {
+        assert!(
+            !rust_binding_node(body, "path").call.rust_dash_free_binding,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn rust_sink_that_reshapes_numbers() {
+    let sink_of = |body: &str| {
+        rust_body_nodes(body)
+            .into_iter()
+            .find(|n| has_sink(n, Cap::SHELL_ESCAPE))
+            .unwrap_or_else(|| panic!("no shell sink in {body}"))
+    };
+    for body in [
+        r#"let _ = Command::new("sh").arg("-c").arg(format!("echo {}", n as u8 as char)).output();"#,
+        r#"let _ = Command::new("sh").arg("-c").arg((n as u8 as char).to_string()).output();"#,
+        r#"let _ = Command::new("sh").arg("-c").arg(char::from_u32(n).unwrap().to_string()).output();"#,
+        r#"let _ = Command::new("sh").arg("-c").arg(format!("x-{}", n)).output();"#,
+    ] {
+        assert!(sink_of(body).call.rust_reshapes_scalars, "{body}");
+    }
+    for body in [
+        r#"let _ = Command::new("sh").arg("-c").arg(format!("sleep {}", n)).output();"#,
+        r#"let _ = Command::new("sleep").arg(n.to_string()).output();"#,
+    ] {
+        assert!(!sink_of(body).call.rust_reshapes_scalars, "{body}");
+    }
+}
+
+#[test]
+fn rust_argv_word_binding_facts() {
+    let body = r#"let p = format!("/srv/{}", raw); let q = &p; let r = &p[5..]; let mut m = format!("/srv/{}", raw); let c = raw.clone();"#;
+    let p = rust_binding_node(body, "p");
+    assert!(p.call.rust_dash_free_binding && !p.call.rust_copy_binding);
+    let q = rust_binding_node(body, "q");
+    assert!(!q.call.rust_dash_free_binding && q.call.rust_copy_binding);
+    for name in ["r", "m", "c"] {
+        let n = rust_binding_node(body, name);
+        assert!(
+            !n.call.rust_dash_free_binding && !n.call.rust_copy_binding,
+            "{name} must not be proven"
+        );
+    }
+}
+
+#[test]
+fn rust_value_arm_takes_let_facts() {
+    let arm_of = |body: &str, name: &str| {
+        rust_body_nodes(body)
+            .into_iter()
+            .find(|n| n.value_arm && n.taint.defines.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no arm value of {name} in {body}"))
+    };
+    let p = arm_of(
+        "let p = match std::path::Path::new(&raw).canonicalize() { Ok(p) => p, Err(_) => return };",
+        "p",
+    );
+    assert!(p.call.rust_dash_free_binding);
+    // The `Ok(p)` pattern binds the same canonical path.
+    let body = "let p = match std::path::Path::new(&raw).canonicalize() { Ok(p) => p, Err(e) => panic!(\"{e}\") };";
+    let defs: Vec<NodeInfo> = rust_body_nodes(body)
+        .into_iter()
+        .filter(|n| n.taint.defines.as_deref() == Some("p"))
+        .collect();
+    assert!(defs.len() >= 2, "{defs:?}");
+    assert!(defs.iter().all(|n| n.call.rust_dash_free_binding));
+    let id = arm_of(
+        "let id: u64 = match raw.parse::<u64>() { Ok(v) => v, Err(_) => return };",
+        "id",
+    );
+    assert_eq!(id.decl_type, Some(crate::ssa::type_facts::TypeKind::Int));
+    let m = arm_of(
+        "let mut p = match std::path::Path::new(&raw).canonicalize() { Ok(p) => p, Err(_) => return };",
+        "p",
+    );
+    assert!(!m.call.rust_dash_free_binding);
 }

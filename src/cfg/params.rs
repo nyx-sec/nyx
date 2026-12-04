@@ -690,14 +690,10 @@ pub(super) fn rust_framework_param_sources<'a>(
     func_node: Node<'a>,
     code: &'a [u8],
     analysis_rules: Option<&crate::labels::LangAnalysisRules>,
-) -> Vec<(String, crate::labels::Cap, (usize, usize))> {
-    let Some(analysis_rules) = analysis_rules else {
-        return Vec::new();
-    };
-    let extra = analysis_rules.extra_labels.as_slice();
-    if extra.is_empty() {
-        return Vec::new();
-    }
+) -> Vec<ParamSource> {
+    // Manifest-enabled framework rules classify the formal's type; request
+    // extractors the file imports (`super::rust_request`) need no manifest.
+    let extra = analysis_rules.map_or(&[][..], |r| r.extra_labels.as_slice());
 
     let cfg = param_config("rust");
     let params = func_node.child_by_field_name(cfg.params_field);
@@ -705,10 +701,7 @@ pub(super) fn rust_framework_param_sources<'a>(
         return Vec::new();
     };
 
-    let rocket_route_bindings = if analysis_rules
-        .frameworks
-        .contains(&crate::utils::project::DetectedFramework::Rocket)
-    {
+    let rocket_route_bindings = if super::rust_request::rocket_in_scope() {
         rust_route_attribute_bindings(func_node, code)
     } else {
         Vec::new()
@@ -729,8 +722,15 @@ pub(super) fn rust_framework_param_sources<'a>(
         };
         let span = (child.start_byte(), child.end_byte());
 
-        let type_caps = rust_param_type_text(child, code).and_then(|type_text| {
-            match classify("rust", &type_text, Some(extra)) {
+        let type_text = rust_param_type_text(child, code);
+        let type_caps = type_text.as_deref().and_then(|type_text| {
+            if let Some(caps) = super::rust_request::request_extractor_caps(type_text) {
+                return Some(caps);
+            }
+            if extra.is_empty() {
+                return None;
+            }
+            match classify("rust", type_text, Some(extra)) {
                 Some(DataLabel::Source(caps)) => Some(caps),
                 _ => None,
             }
@@ -745,14 +745,25 @@ pub(super) fn rust_framework_param_sources<'a>(
         };
         if !sources
             .iter()
-            .any(|(name, _, existing_span)| name == &binding && existing_span == &span)
+            .any(|(name, _, existing_span, _)| name == &binding && existing_span == &span)
         {
-            sources.push((binding, caps, span));
+            // The source value keeps the extractor's proven type
+            // (`Path<i64>` is an integer, `Json<Dto>` the DTO), which the
+            // injected definition would otherwise hide from the formal.  A
+            // tuple is left untyped: its elements differ.
+            let kind = type_text
+                .filter(|t| !t.contains('('))
+                .and_then(|t| rust_type_to_kind(&t));
+            sources.push((binding, caps, span, kind));
         }
     }
 
     sources
 }
+
+/// A framework-bound formal: binding name, source caps, the formal's span,
+/// and the type its value is proven to have.
+pub(super) type ParamSource = (String, crate::labels::Cap, (usize, usize), Option<TypeKind>);
 
 pub(super) fn inject_framework_param_sources(
     func_node: Node<'_>,
@@ -778,7 +789,7 @@ pub(super) fn inject_framework_param_sources(
             } else {
                 caps
             };
-            (binding, caps, span)
+            (binding, caps, span, None)
         }));
     }
     if sources.is_empty() {
@@ -786,7 +797,7 @@ pub(super) fn inject_framework_param_sources(
     }
 
     let mut preds = vec![entry];
-    for (binding, caps, span) in sources {
+    for (binding, caps, span, decl_type) in sources {
         let idx = graph.add_node(NodeInfo {
             kind: StmtKind::Seq,
             taint: TaintMeta {
@@ -798,6 +809,7 @@ pub(super) fn inject_framework_param_sources(
                 span,
                 enclosing_func: enclosing_func.map(|s| s.to_string()),
             },
+            decl_type,
             ..Default::default()
         });
         connect_all(graph, &preds, idx, EdgeKind::Seq);
@@ -1636,7 +1648,10 @@ fn classify_param_type_rust<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeK
 /// The receiver type a Rust formal brings to its body: a `File` is a
 /// [`TypeKind::FileHandle`], so `file.read_to_end(&mut buf)` resolves to the
 /// type-qualified read source; a `rusqlite` connection is a
-/// [`TypeKind::DatabaseConnection`] ([`rust_db_connection_type`]).
+/// [`TypeKind::DatabaseConnection`] ([`rust_db_connection_type`]); a server
+/// framework's inbound request is a [`TypeKind::Request`], so its accessors
+/// (`req.uri()`, `req.match_info()`, `req.param("id")`) resolve to the
+/// `Request.<accessor>` source rules.
 fn rust_receiver_type(t: &str) -> Option<TypeKind> {
     if matches!(
         strip_rust_ref_markers(t),
@@ -1644,32 +1659,11 @@ fn rust_receiver_type(t: &str) -> Option<TypeKind> {
     ) {
         return Some(TypeKind::FileHandle);
     }
-    #[cfg(not(feature = "dynamic"))]
-    if rust_http_request_type(t) {
+    if super::rust_request::is_server_request_type(t) {
         return Some(TypeKind::Request);
     }
 
     rust_db_connection_type(t)
-}
-
-#[cfg(not(feature = "dynamic"))]
-/// An `http` crate request formal: `Request<Body>`, `&http::Request<B>`,
-/// `hyper::Request<Incoming>`, or axum's `axum::extract::Request` alias.  Its
-/// accessors resolve to the type-qualified `Request.uri` / `Request.headers`
-/// source rules.  A bare `Request` without type arguments or an `http`,
-/// `hyper` or `axum` path is left alone, since projects often name their own
-/// structs `Request`.
-fn rust_http_request_type(t: &str) -> bool {
-    let s = strip_rust_ref_markers(t);
-    let path = s.split('<').next().unwrap_or(s).trim();
-    let generic = path.len() < s.len();
-    match path {
-        "Request" => generic,
-        "http::Request" | "hyper::Request" | "axum::http::Request" | "axum::extract::Request" => {
-            true
-        }
-        _ => false,
-    }
 }
 
 /// A `rusqlite` connection formal (`conn: &Connection`, `&mut rusqlite::Connection`)
@@ -1690,12 +1684,18 @@ fn rust_db_connection_type(t: &str) -> Option<TypeKind> {
 
 /// Receiver-alias frame for a Rust function: every `rusqlite` connection formal
 /// (`conn: &Connection`) paired with the `DatabaseConnection` receiver prefix,
-/// every other formal with `None` so it shadows a same-named binding of an
-/// enclosing function.  Unscoped SSA lowering emits no `Param` op for a formal
+/// every framework request formal with the `Request` prefix
+/// ([`super::rust_request::is_server_request_type`]), every other formal
+/// with `None` so it shadows a same-named binding of an enclosing function.
+/// Unscoped SSA lowering emits no `Param` op for a formal
 /// that is only ever a method receiver, so the type cannot reach the SSA type
 /// facts; classifying the callee text under the prefix while the body is built
 /// (the Go formals use the same channel) makes `conn.execute(sql, params)` hit
 /// the type-qualified SQL gate whether the handle is a local or a parameter.
+///
+/// The prefix holds for the whole body, so a typed formal the body rebinds to
+/// another value ([`rust_formal_rebound`]) is left untyped, and a closure's
+/// untyped or destructured formals shadow the enclosing function's.
 pub(super) fn rust_receiver_alias_frame(
     func_node: Node<'_>,
     code: &[u8],
@@ -1703,16 +1703,26 @@ pub(super) fn rust_receiver_alias_frame(
     let Some(params) = func_node.child_by_field_name("parameters") else {
         return Vec::new();
     };
+    let body = func_node.child_by_field_name("body");
     let mut frame = Vec::new();
+    let mut bound = Vec::new();
     let mut cursor = params.walk();
     for param in params.named_children(&mut cursor) {
-        if param.fkind() != "parameter" {
-            continue;
-        }
-        let Some(pattern) = param.child_by_field_name("pattern") else {
+        let pattern = if param.fkind() == "parameter" {
+            param.child_by_field_name("pattern")
+        } else if func_node.fkind() == "closure_expression" {
+            // `|req| ..`, `|(a, req)| ..`: an untyped closure formal.
+            Some(param)
+        } else {
+            None
+        };
+        let Some(pattern) = pattern else {
             continue;
         };
-        if pattern.fkind() != "identifier" {
+        if param.fkind() != "parameter" || pattern.fkind() != "identifier" {
+            bound.clear();
+            rust_pattern_binding_names(pattern, code, &mut bound);
+            frame.extend(bound.drain(..).map(|name| (name, None)));
             continue;
         }
         let Some(name) = text_of(pattern, code) else {
@@ -1720,10 +1730,106 @@ pub(super) fn rust_receiver_alias_frame(
         };
         let prefix = rust_param_type_text(param, code)
             .and_then(|t| rust_receiver_type(&t))
-            .and_then(|k| k.label_prefix());
+            .and_then(|k| k.label_prefix())
+            .filter(|_| !body.is_some_and(|b| rust_formal_rebound(b, &name, code)));
         frame.push((name, prefix));
     }
     frame
+}
+
+/// Whether `body` rebinds the formal `name` to a value that does not come
+/// from the formal itself: `let req = Job::new()`, `for req in jobs`,
+/// `if let Some(req) = other`, a match arm binding `req`.  `let mut req =
+/// req;` and `let req = req.into_inner();` keep the formal's own data, so
+/// they do not count.
+fn rust_formal_rebound(body: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut stack = vec![body];
+    let mut bound = Vec::new();
+    while let Some(n) = stack.pop() {
+        let binding = match n.fkind() {
+            "let_declaration" | "let_condition" | "for_expression" => Some((
+                n.child_by_field_name("pattern"),
+                n.child_by_field_name("value"),
+            )),
+            // `match value { pattern => .. }`: arm, match block, match.
+            "match_arm" => Some((
+                n.child_by_field_name("pattern"),
+                n.parent()
+                    .and_then(|block| block.parent())
+                    .and_then(|m| m.child_by_field_name("value")),
+            )),
+            _ => None,
+        };
+        if let Some((Some(pattern), value)) = binding {
+            bound.clear();
+            rust_pattern_binding_names(pattern, code, &mut bound);
+            if bound.iter().any(|b| b == name)
+                && !value.is_some_and(|v| rust_expr_rooted_at(v, name, code))
+            {
+                return true;
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// The names a Rust pattern binds: `req`, `mut req`, `&req`, `(a, req)`,
+/// `Some(req)`, `Foo { req, path: p }`.  The path of a variant or struct
+/// pattern and a match arm's guard bind nothing.
+fn rust_pattern_binding_names(pattern: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+    let mut stack = vec![pattern];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "identifier" | "shorthand_field_identifier" => {
+                out.extend(text_of(n, code));
+                continue;
+            }
+            "match_pattern" => {
+                stack.extend(n.named_child(0));
+                continue;
+            }
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "type_identifier"
+            | "macro_invocation" => continue,
+            _ => {}
+        }
+        let path = matches!(n.fkind(), "tuple_struct_pattern" | "struct_pattern")
+            .then(|| n.child_by_field_name("type"))
+            .flatten();
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).filter(|c| Some(*c) != path));
+    }
+}
+
+/// Whether the expression's value is reached from the variable `name`
+/// through method calls, field reads, references, `?` and `.await`:
+/// `req`, `&mut req`, `req.into_inner()`, `req.into_parts().0`.
+fn rust_expr_rooted_at(expr: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut e = expr;
+    loop {
+        let next = match e.fkind() {
+            "identifier" => return text_of(e, code).is_some_and(|t| t == name),
+            "field_expression" | "reference_expression" | "type_cast_expression" => {
+                e.child_by_field_name("value")
+            }
+            "call_expression" => e
+                .child_by_field_name("function")
+                .filter(|f| matches!(f.fkind(), "field_expression" | "generic_function")),
+            "generic_function" => e.child_by_field_name("function"),
+            "try_expression"
+            | "await_expression"
+            | "parenthesized_expression"
+            | "unary_expression" => e.named_child(0),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        e = next;
+    }
 }
 
 /// A Rust type with its reference markers and smart-pointer / lock wrappers
@@ -2287,6 +2393,14 @@ pub(super) fn is_terminator_call(
     if lang == "python" && PYTHON_NORETURN_IMPORTS.with(|s| s.borrow().contains(callee)) {
         return true;
     }
+    // `goos.Exit(1)` with `goos "os"` is `os.Exit`.
+    if lang == "go"
+        && crate::labels::go_import_qualified(callee)
+            .iter()
+            .any(|plain| is_builtin_terminator(lang, plain))
+    {
+        return true;
+    }
     if let Some(rules) = analysis_rules {
         let callee_lower = callee.to_ascii_lowercase();
         rules
@@ -2345,8 +2459,7 @@ mod terminator_tests {
 #[cfg(not(feature = "dynamic"))]
 #[cfg(test)]
 mod rust_receiver_type_tests {
-    use super::{extract_param_meta, rust_receiver_type};
-    use crate::ssa::type_facts::TypeKind;
+    use super::extract_param_meta;
 
     /// A typed receiver is the `self` formal, so a method's formal list and
     /// arity are the same whatever form its receiver is written in.
@@ -2390,27 +2503,37 @@ mod rust_receiver_type_tests {
         }
         assert_eq!(names[6], vec!["x".to_string(), "y".to_string()]);
     }
+}
 
+#[cfg(test)]
+mod rust_request_receiver_tests {
+    use super::rust_receiver_type;
+    use crate::ssa::type_facts::TypeKind;
+
+    /// Outside any file scope only a fully written framework path is a
+    /// request; a bare name needs the `use` that binds it (see
+    /// `rust_request`), since projects often name their own types `Request`.
     #[test]
     fn http_request_formals_are_request_typed() {
         for t in [
-            "Request<Body>",
-            "&Request<Body>",
             "&mut http::Request<B>",
             "hyper::Request<Incoming>",
             "http::Request",
             "axum::extract::Request",
+            "&actix_web::HttpRequest",
+            "tide::Request<State>",
         ] {
             assert_eq!(rust_receiver_type(t), Some(TypeKind::Request), "{t}");
         }
-        // A project's own `Request` struct, and unrelated request types,
-        // stay untyped.
         for t in [
+            "Request<Body>",
+            "&Request<Body>",
             "Request",
             "&Request",
             "GetPostRequest",
             "HttpRequest",
             "RequestBuilder",
+            "reqwest::Request",
         ] {
             assert_eq!(rust_receiver_type(t), None, "{t}");
         }

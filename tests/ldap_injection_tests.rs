@@ -503,6 +503,51 @@ fn go_baseline_constant_filter_does_not_fire() {
 }
 
 #[test]
+fn go_modify_request_with_tainted_dn_fires() {
+    assert_unsafe("go", "unsafe_ldap_modify_dn.go");
+}
+
+#[test]
+fn go_escape_dn_sanitizes() {
+    assert_clean("go", "safe_ldap_escaped_dn.go");
+}
+
+#[test]
+fn go_modify_request_attribute_value_is_not_a_dn() {
+    assert_clean("go", "safe_ldap_modify_values.go");
+}
+
+#[test]
+fn go_bind_with_tainted_dn_fires() {
+    assert_unsafe("go", "unsafe_ldap_bind_dn.go");
+}
+
+#[test]
+fn go_bind_password_is_not_a_dn() {
+    assert_clean("go", "safe_ldap_bind_password.go");
+}
+
+#[test]
+fn go_escape_dn_does_not_protect_a_filter() {
+    assert_unsafe("go", "unsafe_ldap_filter_escaped_dn.go");
+}
+
+#[test]
+fn go_escape_filter_does_not_protect_a_dn() {
+    assert_unsafe("go", "unsafe_ldap_dn_escaped_filter.go");
+}
+
+#[test]
+fn go_nested_request_non_dn_args_are_not_payload() {
+    assert_clean("go", "safe_ldap_nested_requests.go");
+}
+
+#[test]
+fn go_nested_request_with_tainted_dn_fires() {
+    assert_unsafe("go", "unsafe_ldap_nested_dn.go");
+}
+
+#[test]
 fn python_search_checks_the_filter_for_each_receiver_type() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"

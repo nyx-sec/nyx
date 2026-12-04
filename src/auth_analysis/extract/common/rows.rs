@@ -275,7 +275,7 @@ pub(super) fn collect_row_derived_binding(node: Node<'_>, bytes: &[u8], state: &
     }
 }
 
-fn note_row_derived(state: &mut UnitState, name: String, roots: Option<Vec<String>>) {
+pub(super) fn note_row_derived(state: &mut UnitState, name: String, roots: Option<Vec<String>>) {
     match (state.row_derived_from.get_mut(&name), roots) {
         (Some(None), _) => {}
         (Some(Some(existing)), Some(roots)) => existing.extend(roots),
@@ -417,7 +417,12 @@ fn row_fetch_calls(value: Node<'_>) -> Vec<Node<'_>> {
 /// Record one `ROW = CALL(args)` binding: the call's own line (not the
 /// declaration's, which differs for a call wrapped onto the next line) and
 /// the value-refs of its arguments.
-fn record_row_binding(var_name: &str, call_node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+pub(super) fn record_row_binding(
+    var_name: &str,
+    call_node: Node<'_>,
+    bytes: &[u8],
+    state: &mut UnitState,
+) {
     let args = call_node
         .child_by_field_name("arguments")
         .map(named_children)

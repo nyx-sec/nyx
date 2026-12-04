@@ -153,6 +153,62 @@ pub(in crate::cfg) fn detect_rust_replace_chain_sanitizer(
     None
 }
 
+/// Recognise a Rust `x.chars().filter(PRED)[.take(N)].collect()` rewrite and
+/// return the caps the predicate's admitted character set makes safe (see
+/// [`crate::taint::charset_allowlist`]).  The result holds only characters
+/// the predicate accepted, whatever `x` held, so it is a sanitizer for those
+/// caps.  The call must be the whole value of its statement (a `let` or
+/// assignment value, a `return` value or a block's tail), so the label
+/// never covers another operand of the same statement.
+pub(in crate::cfg) fn detect_rust_charset_filter_sanitizer(
+    call_ast: Node,
+    code: &[u8],
+) -> Option<Cap> {
+    let parent = call_ast.parent()?;
+    let whole_value = match parent.fkind() {
+        "let_declaration" => parent.child_by_field_name("value") == Some(call_ast),
+        "assignment_expression" => parent.child_by_field_name("right") == Some(call_ast),
+        "return_expression" => true,
+        "block" => {
+            parent.named_child(u32::try_from(parent.named_child_count().checked_sub(1)?).ok()?)
+                == Some(call_ast)
+        }
+        _ => false,
+    };
+    if !whole_value {
+        return None;
+    }
+    // Walk `collect` -> optional `take` -> `filter` -> `chars`.
+    fn method_call<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
+        if call.fkind() != "call_expression" {
+            return None;
+        }
+        let mut func = call.child_by_field_name("function")?;
+        if func.fkind() == "generic_function" {
+            func = func.child_by_field_name("function")?;
+        }
+        if func.fkind() != "field_expression"
+            || text_of(func.child_by_field_name("field")?, code)? != name
+        {
+            return None;
+        }
+        func.child_by_field_name("value")
+    }
+    let mut inner = method_call(call_ast, "collect", code)?;
+    if let Some(below_take) = method_call(inner, "take", code) {
+        inner = below_take;
+    }
+    let args = inner.child_by_field_name("arguments")?;
+    let chars_call = method_call(inner, "filter", code)?;
+    method_call(chars_call, "chars", code)?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let pred = text_of(args.named_child(0)?, code)?;
+    let caps = crate::taint::charset_allowlist::predicate_safe_caps(&pred);
+    (!caps.is_empty()).then_some(caps)
+}
+
 /// Recognise a Go `strings.Replace(s, OLD, NEW, n)` /
 /// `strings.ReplaceAll(s, OLD, NEW)` call that provably strips one of the
 /// known-dangerous metacharacter classes from its first argument.
@@ -275,32 +331,19 @@ pub(in crate::cfg) fn js_html_entity_encoding(mut call: Node, code: &[u8]) -> bo
     escaped == 31 && js_known_string_receiver(call, code)
 }
 
-/// One piece of a `format!` template: a literal character or a `{}` hole.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TemplatePiece {
-    Char(char),
-    Hole,
-}
-
-/// Recognise the POSIX single-quote escape in its complete form: a Rust
-/// `format!` whose every hole is a single-quoted shell word holding
-/// `x.replace('\'', "'\\''")` (or the `'"'"'` replacement), as in
-/// `format!("'{}'", s.replace('\'', "'\\''"))`.  Inside single quotes the
-/// shell reads every character literally, and the replacement closes the
-/// quote, adds an escaped quote and reopens it, so no character of `x` can
-/// end the word.  The template must put each hole right between an opening
-/// and a closing quote at the top level of the shell text, never inside
-/// double quotes, where `'` is an ordinary character.
-///
-/// A partial escape (another replacement, `replacen`, a hole outside the
-/// quotes, a hole with a format spec, a hole fed by any other expression)
-/// is not recognised.
-pub(in crate::cfg) fn rust_single_quote_shell_word(mac: Node, code: &[u8]) -> bool {
+/// True when the format expression builds one or more complete, single-quoted
+/// POSIX words by replacing quotes on a known string receiver. Its result
+/// can still be unsafe in another shell context.
+pub(in crate::cfg) fn rust_single_quote_shell_word(
+    mac: Node,
+    code: &[u8],
+    is_string: impl Fn(&str) -> bool,
+) -> bool {
     if mac.fkind() != "macro_invocation"
         || mac
             .child_by_field_name("macro")
             .and_then(|m| text_of(m, code))
-            .is_none_or(|m| m.rsplit("::").next() != Some("format"))
+            .is_none_or(|m| !crate::cfg::rust_std_names::format_macro(&m))
     {
         return false;
     }
@@ -318,11 +361,14 @@ pub(in crate::cfg) fn rust_single_quote_shell_word(mac: Node, code: &[u8]) -> bo
     let [template] = template.as_slice() else {
         return false;
     };
-    let Some(pieces) = rust_literal_value(*template, code).and_then(|t| template_pieces(&t)) else {
+    let Some(template) = rust_literal_value(*template, code) else {
         return false;
     };
-    let holes = pieces.iter().filter(|p| **p == TemplatePiece::Hole).count();
-    if holes == 0 || holes != args.len() || !holes_are_single_quoted_words(&pieces) {
+    let mut words = template.split(' ');
+    if args.is_empty()
+        || !args.iter().all(|_| words.next() == Some("'{}'"))
+        || words.next().is_some()
+    {
         return false;
     }
     let mut parser = tree_sitter::Parser::new();
@@ -345,15 +391,20 @@ pub(in crate::cfg) fn rust_single_quote_shell_word(mac: Node, code: &[u8]) -> bo
         wrapped.extend_from_slice(arg);
         wrapped.extend_from_slice(b";}");
         parser.parse(&wrapped, None).is_some_and(|tree| {
-            crate::cfg::expressions::numeric_values::format_arg_value_node(tree.root_node())
-                .is_some_and(|v| is_single_quote_escape_call(v, &wrapped))
+            !tree.root_node().has_error()
+                && crate::cfg::expressions::numeric_values::format_arg_value_node(tree.root_node())
+                    .is_some_and(|v| is_single_quote_escape_call(v, &wrapped, &is_string))
         })
     })
 }
 
 /// `x.replace('\'', "'\\''")`, `x.replace("'", "'\"'\"'")` and the same
 /// behind `&`.
-fn is_single_quote_escape_call(mut e: Node, code: &[u8]) -> bool {
+fn is_single_quote_escape_call(
+    mut e: Node,
+    code: &[u8],
+    is_string: &impl Fn(&str) -> bool,
+) -> bool {
     while e.fkind() == "reference_expression" {
         let Some(inner) = e.child_by_field_name("value").or_else(|| e.named_child(0)) else {
             return false;
@@ -372,6 +423,12 @@ fn is_single_quote_escape_call(mut e: Node, code: &[u8]) -> bool {
             .and_then(|f| text_of(f, code))
             .as_deref()
             != Some("replace")
+    {
+        return false;
+    }
+    if !func
+        .child_by_field_name("value")
+        .is_some_and(|v| v.fkind() == "identifier" && v.utf8_text(code).is_ok_and(is_string))
     {
         return false;
     }
@@ -425,65 +482,4 @@ fn unescape_rust(body: &str) -> Option<String> {
         });
     }
     Some(out)
-}
-
-/// Split a `format!` template into characters and `{}` holes.  `None` when
-/// a hole names an argument, has a format spec or is unbalanced.
-fn template_pieces(template: &str) -> Option<Vec<TemplatePiece>> {
-    let mut out = Vec::with_capacity(template.len());
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
-                out.push(TemplatePiece::Char('{'));
-            }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
-                out.push(TemplatePiece::Char('}'));
-            }
-            '{' if chars.next() == Some('}') => out.push(TemplatePiece::Hole),
-            '{' | '}' => return None,
-            _ => out.push(TemplatePiece::Char(c)),
-        }
-    }
-    Some(out)
-}
-
-/// Every hole sits right after a `'` that opens a single-quoted region at
-/// the top level of the shell text and right before the `'` that closes it.
-fn holes_are_single_quoted_words(pieces: &[TemplatePiece]) -> bool {
-    #[derive(PartialEq)]
-    enum Quote {
-        None,
-        Single,
-        Double,
-    }
-    let mut state = Quote::None;
-    let mut i = 0;
-    while i < pieces.len() {
-        match (&state, pieces[i]) {
-            (Quote::Single, TemplatePiece::Hole) => {
-                let opened = i > 0 && pieces[i - 1] == TemplatePiece::Char('\'');
-                let closed = pieces.get(i + 1) == Some(&TemplatePiece::Char('\''));
-                if !(opened && closed) {
-                    return false;
-                }
-            }
-            (_, TemplatePiece::Hole) => return false,
-            (Quote::None, TemplatePiece::Char('\'')) => state = Quote::Single,
-            (Quote::None, TemplatePiece::Char('"')) => state = Quote::Double,
-            (Quote::Single, TemplatePiece::Char('\''))
-            | (Quote::Double, TemplatePiece::Char('"')) => state = Quote::None,
-            (Quote::None | Quote::Double, TemplatePiece::Char('\\')) => {
-                if pieces.get(i + 1) == Some(&TemplatePiece::Hole) {
-                    return false;
-                }
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    true
 }

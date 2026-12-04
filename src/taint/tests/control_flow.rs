@@ -1416,3 +1416,216 @@ fn counted_loop_accumulator_of_a_copy_keeps_taint_js() {
     let src = b"var cp = require('child_process');\nvar app = require('express')();\napp.get('/run', function(req, res) {\n  var data = req.query.cmd;\n  var cmd = data;\n  for (var i = 0; i < 3; i++) {\n    cmd = cmd + ' --retry';\n  }\n  cp.exec(cmd);\n});\n";
     assert!(unvalidated_count(&analyse_src(src, Lang::JavaScript)) > 0);
 }
+
+/// Taint findings for a Rust function that reads `input` from a file, binds
+/// `cmd` with the given statements and runs it.
+fn rust_value_if_findings(binding: &str) -> Vec<Finding> {
+    let src = format!(
+        "use std::process::Command;\n\
+         fn run(verbose: bool, quiet: bool) {{\n    \
+         let input = std::fs::read_to_string(\"in.txt\").unwrap();\n    \
+         {binding}\n    \
+         Command::new(cmd).output().unwrap();\n}}\n"
+    );
+    lang_taint_run(&src, "rust").1
+}
+
+#[test]
+fn rust_if_value_arm_tail_carries_taint() {
+    // The binding takes its value from the arm tails, so request data in
+    // any one arm reaches the sink.
+    let bindings = [
+        r#"let cmd = if verbose { input.as_str() } else { "date" };"#,
+        r#"let cmd = if input.len() > 3 { input.clone() } else { String::from("date") };"#,
+        r#"let cmd = if verbose {
+            let t = input.trim().to_string();
+            println!("{}", t);
+            t
+        } else {
+            "date".to_string()
+        };"#,
+        r#"let cmd = if verbose {
+            if quiet { "id".to_string() } else { input.clone() }
+        } else {
+            "date".to_string()
+        };"#,
+        r#"let cmd = if verbose { "id" } else if quiet { input.as_str() } else { "date" };"#,
+        r#"let cmd = if let Some(v) = input.lines().next() { v } else { "date" };"#,
+        r#"let cmd = if verbose { input.clone() } else { return; };"#,
+        r#"let cmd = if verbose { input.clone() } else { panic!("no command") };"#,
+        r#"let alias = &input;
+        let cmd = if verbose { alias.as_str() } else { "date" };"#,
+        r#"let mut cmd = String::new();
+        cmd = if verbose { input.clone() } else { "date".to_string() };"#,
+    ];
+    for binding in bindings {
+        let findings = rust_value_if_findings(binding);
+        assert!(!findings.is_empty(), "{binding}\nmust be reported");
+        // The flow starts at the read, not at the phi joining the arms.
+        for f in &findings {
+            assert_eq!(
+                f.flow_steps.first().map(|s| s.cfg_node),
+                Some(f.source),
+                "{binding}\nflow must start at the source"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_if_value_with_literal_arms_replaces_tainted_binding() {
+    // The second `cmd` is one of two literals: the tainted first binding
+    // does not reach the sink.
+    let findings = rust_value_if_findings(
+        r#"let cmd = input.clone();
+        let cmd = if cmd.trim() == "long" { "ls" } else { "date" };"#,
+    );
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_match_value_arm_tail_carries_taint() {
+    // The binding takes its value from the arm tails, and a pattern binding
+    // takes it from the scrutinee, so the read reaches the sink through any
+    // of them.
+    let bindings = [
+        r#"let cmd = match verbose { true => input.clone(), false => "date".to_string() };"#,
+        r#"let cmd = match input.trim() { "x" => "id".to_string(), other => other.to_string() };"#,
+        r#"let cmd = match Some(input.clone()) { Some(v) => v, None => "date".to_string() };"#,
+        r#"let r: Result<String, String> = if quiet { Ok(input.clone()) } else { Err(input.clone()) };
+        let cmd = match r { Ok(v) | Err(v) => v };"#,
+        r#"let cmd = match input.clone() { c @ _ => c };"#,
+        r#"let cmd = match (verbose, input.clone()) { (true, c) => c, _ => "date".to_string() };"#,
+        r#"let w: Option<Result<String, ()>> = Some(Ok(input.clone()));
+        let cmd = match w { Some(Ok(ref v)) => v.clone(), _ => "date".to_string() };"#,
+        r#"let cmd = match verbose {
+            true => {
+                let t = input.trim().to_string();
+                println!("{}", t);
+                t
+            }
+            false => return,
+        };"#,
+        r#"let cmd = match verbose {
+            true => match quiet { true => "id".to_string(), false => input.clone() },
+            false => if quiet { input.clone() } else { "date".to_string() },
+        };"#,
+        r#"let alias = &input;
+        let cmd = match verbose { true => alias.clone(), false => panic!("no command") };"#,
+        r#"let mut cmd = String::new();
+        cmd = match verbose { true => "date".to_string(), false => input.clone() };"#,
+    ];
+    for binding in bindings {
+        let findings = rust_value_if_findings(binding);
+        assert!(!findings.is_empty(), "{binding}\nmust be reported");
+    }
+}
+
+#[test]
+fn rust_match_value_with_literal_arms_replaces_tainted_binding() {
+    // The second `cmd` is one of two literals picked by the tainted first
+    // binding, which does not reach the sink.
+    let findings = rust_value_if_findings(
+        r#"let cmd = input.clone();
+        let cmd = match cmd.trim() { "long" => "ls", _ => "date" };"#,
+    );
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_guard_on_an_arm_value_covers_the_bound_copy() {
+    // The arm copies `s` into `cmd`, so a guard on `s` covers the value the
+    // sink reads through `cmd`, before or after the binding.  `{v}` is the
+    // guarded name.
+    let guards = [
+        r#"if !{v}.chars().all(|c| c.is_ascii_alphanumeric()) { return; }"#,
+        r#"if !["ls", "date"].contains(&{v}) { return; }"#,
+        r#"if {v}.contains(';') || {v}.contains('|') || {v}.contains('&') || {v}.contains('$') { return; }"#,
+    ];
+    let binds = [
+        "let cmd = if verbose { s } else { return; };",
+        "let cmd = match verbose { true => s, false => return };",
+    ];
+    for guard in guards {
+        let on_s = guard.replace("{v}", "s");
+        let on_t = guard.replace("{v}", "t");
+        for bind in binds {
+            for binding in [
+                format!("let s = input.trim();\n{bind}\n{on_s}"),
+                format!("let s = input.trim();\n{on_s}\n{bind}"),
+            ] {
+                let findings = rust_value_if_findings(&binding);
+                assert_eq!(
+                    unvalidated_count(&findings),
+                    0,
+                    "{binding}\nmust not be reported, got {findings:?}"
+                );
+            }
+            // Another arm can bring unchecked data, and a guard on another
+            // name says nothing about `s`.
+            for binding in [
+                format!(
+                    "let s = input.trim();\n{}\n{on_s}",
+                    "let cmd = if verbose { s } else { input.as_str() };"
+                ),
+                format!("let s = input.trim();\nlet t = input.as_str();\n{bind}\n{on_t}"),
+            ] {
+                let findings = rust_value_if_findings(&binding);
+                assert!(
+                    unvalidated_count(&findings) > 0,
+                    "{binding}\nmust be reported"
+                );
+            }
+        }
+    }
+}
+
+/// Taint findings for a Rust function that joins an environment value under
+/// a base directory, binds `canonical` with the given statements, applies
+/// `check` and reads the file.
+fn rust_canonical_read_findings(binding: &str, check: &str) -> Vec<Finding> {
+    let src = format!(
+        "use std::path::Path;\n\
+         fn read() {{\n    \
+         let user = std::env::var(\"P\").unwrap();\n    \
+         let base = Path::new(\"/var/data\");\n    \
+         let full = base.join(&user);\n    \
+         {binding}\n    \
+         {check}\n    \
+         let _ = std::fs::read_to_string(&canonical);\n}}\n"
+    );
+    lang_taint_run(&src, "rust").1
+}
+
+#[test]
+fn rust_prefix_guard_on_a_copy_of_a_canonical_path_holds() {
+    // The guard tests the bound name that the sink reads, so the
+    // canonicalized and prefix-checked value is safe even though the arm
+    // value it was copied from was never checked.
+    let guard = "if !canonical.starts_with(base) { return; }";
+    let bindings = [
+        "let canonical = match full.canonicalize() { Ok(p) => p, Err(_) => return };",
+        "let canonical = match full.canonicalize() { Ok(p) => { log(&p); p } Err(e) => panic!(\"{e}\") };",
+    ];
+    for binding in bindings {
+        let findings = rust_canonical_read_findings(binding, guard);
+        assert!(
+            findings.is_empty(),
+            "{binding}\nmust not be reported, got {findings:?}"
+        );
+        // Without the guard, or with the guard on the joined path that was
+        // never canonicalized, the read stays reported.
+        for check in ["", "if !full.starts_with(base) { return; }"] {
+            assert!(
+                !rust_canonical_read_findings(binding, check).is_empty(),
+                "{binding}\n{check}\nmust be reported"
+            );
+        }
+    }
+}

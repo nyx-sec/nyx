@@ -117,7 +117,10 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         {
             return true;
         }
-        // One-hop trace: find the defining node in the same function
+        // One-hop trace: find the defining node in the same function.  A
+        // Rust `if` or `match` arm value is one of several values the name
+        // can take, so it proves nothing here; the SSA check below joins the
+        // arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -126,7 +129,10 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             if info.taint.defines.as_deref() == Some(u.as_str()) {
                 // If the defining node has no uses (pure constant) and is not
                 // a Source, the variable is constant.
-                if info.taint.uses.is_empty() && !node_introduces_untrusted_data(info) {
+                if info.taint.uses.is_empty()
+                    && !node_introduces_untrusted_data(info)
+                    && !info.value_arm
+                {
                     return true;
                 }
             }
@@ -211,12 +217,12 @@ fn ssa_all_sink_operands_const_or_param(ctx: &AnalysisContext, sink: NodeIndex) 
     };
 
     #[cfg(feature = "dynamic")]
-    if !func_body_has_named_const_assign(facts) {
+    if !func_body_has_named_const_assign(ctx, facts) {
         return false;
     }
 
     #[cfg(not(feature = "dynamic"))]
-    let gate = named_const_assigns(facts);
+    let gate = named_const_assigns(ctx, facts);
 
     #[cfg(not(feature = "dynamic"))]
     if gate == NamedConstAssigns::None {
@@ -611,10 +617,18 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 /// (`fn wrap(p) { sink(p) }` or `popen(buf, "r")` where `buf` is filled by
 /// `sprintf`), no such named const assignment exists and the suppression's
 /// rationale doesn't apply, so the bare-Param structural finding fires.
-fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
+fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| info.value_arm)
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
@@ -655,11 +669,19 @@ fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
 /// if (c != null) c.close(); }`, where the copy runs when the acquire
 /// raises) does not count: the copy keeps a dead initialiser live, and that
 /// is no reassignment of a sink operand.
-fn named_const_assigns(facts: &BodyConstFacts) -> NamedConstAssigns {
+fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedConstAssigns {
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| info.value_arm)
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
@@ -1063,15 +1085,13 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
 /// The use collector keeps every identifier under a call, so the method in
 /// `"ls".to_string()` and the type in `.stdout(Stdio::piped())` become uses.
 /// Nothing assigns them, so SSA lowers them as free parameters and the
-/// constant-argument checks would count them as runtime inputs.  Four shapes
+/// constant-argument checks would count them as runtime inputs.  Three shapes
 /// qualify.  A method name called right after `.` (`x.trim()`,
 /// `n.parse::<u32>()`): the call's value comes from its receiver and its
 /// arguments, which are operands of their own.  The dotted path of a method
 /// called on a literal (`"ls".to_string`): its receiver is a constant.  A
 /// segment of a call to [`RUST_CONSTANT_STDIO_CTORS`]: those take no input and
-/// pick a fixed stream mode.  The name of a std formatting macro invoked
-/// with `!` (`format!("{}", n)`): its value is built from its arguments.  A
-/// dotted path on any other receiver stays, since
+/// pick a fixed stream mode.  A dotted path on any other receiver stays, since
 /// it can be the only use that carries the receiver (`self` is not recorded
 /// on its own in `self.program()`).  Any other path call
 /// (`input::read_line()`, `Self::cmd()`) keeps its names, because they stand
@@ -1083,6 +1103,20 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
 /// Rust `self`, so in `Command::new(self.program()).stdout(Stdio::null())` a
 /// pseudo-use is the only operand that keeps the node from looking constant.
 fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, false)
+}
+
+/// [`rust_name_is_path_or_method`], or the name of a std formatting macro
+/// invoked with `!` (`format!("{}", n)`), whose value is built from its
+/// arguments, operands of their own.  Only a sink's operand list uses this.
+/// The constant proofs do not: a `let mut` string a `format!` of constants
+/// builds can still grow through `push_str`, which the SSA form does not
+/// see as a definition.
+fn rust_name_is_syntax_or_format(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, true)
+}
+
+fn rust_name_is_syntax(lang: Lang, name: &str, text: &[u8], format_macros: bool) -> bool {
     if lang != Lang::Rust || name.is_empty() || reads_rust_self(text) {
         return false;
     }
@@ -1116,7 +1150,8 @@ fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
             called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
         // `format!(..)`: the std formatting macros build their value from
         // their own arguments, which are operands of their own.
-        let format_macro = matches!(name, "format" | "format_args")
+        let format_macro = format_macros
+            && matches!(name, "format" | "format_args")
             && !before.ends_with(b".")
             && !before.ends_with(b":")
             && after
@@ -1298,7 +1333,7 @@ pub(super) fn sink_real_operands(ctx: &AnalysisContext, sink: NodeIndex) -> Opti
             SsaOp::Param { .. } => {
                 let name = def.var_name.as_deref().unwrap_or("");
                 !is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
-                    && !rust_name_is_path_or_method(ctx.lang, name, sink_text)
+                    && !rust_name_is_syntax_or_format(ctx.lang, name, sink_text)
             }
             // Constant string literals used as inline args (e.g. `"listener"`,
             // `"-c"`) are not user-controlled, treat as non-real for the
@@ -3240,6 +3275,44 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
+/// Guard caps of the Rust per-character allow-list bound to the condition's lone
+/// variable (`let ok = name.chars().all(..); if !ok`), taken from the
+/// textually last same-function definition of that variable before the
+/// condition, which must be the binding itself, and whether the scan passes
+/// on the condition's TRUE edge.  The condition must be the flag itself
+/// (`ok`, `!ok`), not a call or comparison that merely reads it.
+fn cond_charset_binding_caps(
+    info: &crate::cfg::NodeInfo,
+    ctx: &AnalysisContext,
+) -> Option<(Cap, bool)> {
+    if ctx.lang != Lang::Rust {
+        return None;
+    }
+    let [var] = info.condition_vars.as_slice() else {
+        return None;
+    };
+    let flag_negated = crate::taint::charset_allowlist::bool_var_test_negated(
+        info.condition_text.as_deref()?,
+        var,
+    )?;
+    let func = info.ast.enclosing_func.as_deref();
+    let mut best: Option<&crate::cfg::NodeInfo> = None;
+    for nidx in ctx.cfg.node_indices() {
+        let n = &ctx.cfg[nidx];
+        if n.taint.defines.as_deref() != Some(var.as_str())
+            || n.ast.enclosing_func.as_deref() != func
+            || n.ast.span.0 >= info.ast.span.0
+        {
+            continue;
+        }
+        if best.is_none_or(|b| b.ast.span.0 < n.ast.span.0) {
+            best = Some(n);
+        }
+    }
+    let binding = best?.charset_binding.as_deref()?;
+    (binding.result_var == *var).then_some((binding.guard_caps, flag_negated == binding.negated))
+}
+
 /// Behaviour-based path-confinement guard recognition for
 /// `cfg-unguarded-sink`.
 ///
@@ -3778,6 +3851,25 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     result.push((idx, Cap::OPEN_REDIRECT));
                 } else if kind == PredicateKind::HostDenylistRejected {
                     result.push((idx, Cap::SSRF));
+                } else if kind == PredicateKind::CharsetAllowlist {
+                    // Rust per-character allow-list: guards only the sink
+                    // classes its admitted set is safe for, from the first
+                    // node on the edge where every character passed.  The
+                    // condition text counts every `!` and `== false`.  An
+                    // option prefix (`-`) does not void SHELL_ESCAPE here.
+                    if let Some(check) =
+                        crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+                        && let Some(succ) = sole_successor_on_edge(idx, !check.negated, ctx)
+                    {
+                        result.push((succ, check.guard_caps));
+                    }
+                } else if kind == PredicateKind::Unknown
+                    && let Some((caps, passes_on_true)) = cond_charset_binding_caps(info, ctx)
+                {
+                    // `let ok = name.chars().all(..); if !ok { return }`.
+                    if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
+                        result.push((succ, caps));
+                    }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {
                     // Indirect-validator pattern:
                     //   const err = validate(x); if (err) throw …;
@@ -4092,6 +4184,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// keeps the `.on` arguments while the SSRF gate is `http.get`'s), the two
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
+///
+/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
+/// when the callee is a call on the outer callee's receiver chain, the node
+/// records that call's arguments, so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4101,6 +4197,13 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
+                || (lang == Lang::Go
+                    && info.call.callee.as_deref().is_some_and(|callee| {
+                        let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+                        outer
+                            .strip_prefix(callee)
+                            .is_some_and(|rest| rest.starts_with('('))
+                    }))
         }
     }
 }
@@ -4144,6 +4247,20 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .labels
                 .iter()
                 .any(|l| matches!(l, DataLabel::Source(bits) if bits.intersects(sink_caps)))
+        {
+            continue;
+        }
+        // A Rust binding the compiler holds to a number or a boolean
+        // (`let id: u64 = ..`, a `Path<u32>` extractor) carries no payload
+        // into the sinks the taint engine clears for scalars.
+        if ctx.lang == Lang::Rust
+            && crate::ssa::type_facts::SCALAR_SAFE_SINK_CAPS.contains(sink_caps)
+            && matches!(
+                info.decl_type,
+                Some(
+                    crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool
+                )
+            )
         {
             continue;
         }
@@ -4950,6 +5067,13 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
+            // A Go decode into a dynamic target is a weakness only for an
+            // untrusted document; without a taint flow the bytes are the
+            // program's own (a config file, a cache entry).
+            if !has_taint && sink_info.call.go_decode_target.is_some() {
+                continue;
+            }
+
             // Name-based sink label on a call that resolves to project
             // methods of that name (`cond.eval(data)` on a project class).
             if !has_taint && sink_is_project_method_name_collision(ctx, *sink, sink_caps) {
@@ -5442,11 +5566,15 @@ mod guard_suffix_boundary_tests {
 
 #[cfg(test)]
 mod rust_syntax_name_tests {
-    use super::rust_name_is_path_or_method;
+    use super::{rust_name_is_path_or_method, rust_name_is_syntax_or_format};
     use crate::symbol::Lang;
 
     fn syntax_only(name: &str, text: &str) -> bool {
         rust_name_is_path_or_method(Lang::Rust, name, text.as_bytes())
+    }
+
+    fn syntax_or_format(name: &str, text: &str) -> bool {
+        rust_name_is_syntax_or_format(Lang::Rust, name, text.as_bytes())
     }
 
     #[test]
@@ -5462,10 +5590,24 @@ mod rust_syntax_name_tests {
         let def = "cmd = \"ls\".to_string()";
         assert!(syntax_only("to_string", def));
         assert!(syntax_only("\"ls\".to_string", def));
-        assert!(syntax_only(
+    }
+
+    #[test]
+    fn format_macro_name_is_syntax_only_in_operand_lists() {
+        let sink = "diesel::sql_query(format!(\"LIMIT {}\", n))";
+        assert!(syntax_or_format("format", sink));
+        assert!(syntax_or_format("parse", "n.parse::<u32>()"));
+        // A constant proof keeps the name: the string the macro builds can
+        // grow later (`s.push_str(&raw)`) without a definition SSA sees.
+        assert!(!syntax_only("format", sink));
+        // Other macros may expand to anything; a `format` value stays.
+        assert!(!syntax_or_format("query", ".arg(query!(x))"));
+        assert!(!syntax_or_format("format", ".arg(format)"));
+        assert!(!syntax_or_format(
             "format",
-            "diesel::sql_query(format!(\"LIMIT {}\", n))"
+            ".arg(format!(\"{}\", x)).arg(format)"
         ));
+        assert!(!syntax_or_format("format", "format!(\"out.{format}\")"));
     }
 
     #[test]
@@ -5493,13 +5635,6 @@ mod rust_syntax_name_tests {
         ));
         assert!(!syntax_only("f", "0..f(x)"));
         assert!(!syntax_only("run", "run(x)"));
-        // Other macros may expand to anything; a `format` value stays.
-        assert!(!syntax_only("query", ".arg(query!(x))"));
-        assert!(!syntax_only("format", ".arg(format)"));
-        assert!(!syntax_only(
-            "format",
-            ".arg(format!(\"{}\", x)).arg(format)"
-        ));
         // Absent names and other languages are never skipped.
         assert!(!syntax_only("Stdio", "Command::new(x)"));
         assert!(!rust_name_is_path_or_method(

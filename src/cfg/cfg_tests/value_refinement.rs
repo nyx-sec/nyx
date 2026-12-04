@@ -457,42 +457,17 @@ fn format_macro_method_idents_records_machinery() {
 }
 
 #[test]
-fn single_quote_shell_word_earns_shell_escape() {
+fn single_quote_shell_word_retains_taint_until_consumed() {
     for body in [
         r#"format!("'{}'", s.replace('\'', "'\\''"))"#,
         r#"format!("'{}'", s.replace("'", "'\"'\"'"))"#,
-        r#"format!("--name='{}'", &s.replace('\'', "'\\''"))"#,
-    ] {
-        let src = format!("fn q(s: &str) -> String {{\n    {body}\n}}\n");
-        let caps = rust_body_sanitizer_caps(src.as_bytes());
-        assert!(
-            caps.iter().any(|c| c.contains(Cap::SHELL_ESCAPE)),
-            "{body} should earn SHELL_ESCAPE; got {caps:?}"
-        );
-    }
-}
-
-#[test]
-fn partial_single_quote_idioms_earn_no_shell_credit() {
-    for body in [
-        // Escaped but placed in double quotes, where `$(...)` still runs.
-        r#"format!("\"{}\"", s.replace('\'', "'\\''"))"#,
-        // Escaped but not quoted at all.
-        r#"format!("{}", s.replace('\'', "'\\''"))"#,
-        // Quoted but not escaped.
-        r#"format!("'{}'", s)"#,
-        // A backslash does not escape a quote inside single quotes.
-        r#"format!("'{}'", s.replace('\'', "\\'"))"#,
-        // The hole does not fill the whole quoted word.
-        r#"format!("'x{}'", s.replace('\'', "'\\''"))"#,
-        // A second hole that is not escaped.
-        r#"format!("'{}' {}", s.replace('\'', "'\\''"), s)"#,
+        r#"local::format!("'{}'", s.replace('\'', "'\\''"))"#,
     ] {
         let src = format!("fn q(s: &str) -> String {{\n    {body}\n}}\n");
         let caps = rust_body_sanitizer_caps(src.as_bytes());
         assert!(
             !caps.iter().any(|c| c.contains(Cap::SHELL_ESCAPE)),
-            "{body} must not earn SHELL_ESCAPE; got {caps:?}"
+            "{body}"
         );
     }
 }

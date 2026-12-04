@@ -32,6 +32,11 @@ pub(in crate::taint::ssa_transfer) fn apply_container_elem_read_w4(
     if !crate::pointer::is_container_read_callee_pub(callee) {
         return;
     }
+    // A read of one proven element of a Rust collection takes that
+    // element's slot; the cell holds every element.
+    if rust_proven_slot(transfer, inst.value).is_some() {
+        return;
+    }
     let pt = pf.pt(rcv);
     if pt.is_empty() || pt.is_top() {
         return;
@@ -246,6 +251,18 @@ fn slot_from_ssa_value(v: SsaValue, ssa: &SsaBody, depth: u32) -> Option<HeapSlo
     }
 }
 
+/// Rust: the element slot `ssa::rust_collections` proved for the container
+/// call defining `call`, if any.
+pub(in crate::taint::ssa_transfer) fn rust_proven_slot(
+    transfer: &SsaTaintTransfer,
+    call: SsaValue,
+) -> Option<HeapSlot> {
+    if transfer.lang != Lang::Rust {
+        return None;
+    }
+    transfer.points_to?.rust_slot(call)
+}
+
 fn resolve_container_index(index_val: SsaValue, transfer: &SsaTaintTransfer) -> HeapSlot {
     transfer
         .const_values
@@ -287,6 +304,7 @@ pub(in crate::taint::ssa_transfer) fn java_literal_slot(literal: &str) -> HeapSl
 /// Java uses the literal channel exclusively, since its grouped SSA uses can
 /// describe an expression's operand. Otherwise returns `HeapSlot::Elements`.
 fn resolve_op_slot(
+    call: SsaValue,
     index_arg: Option<usize>,
     arg_offset: usize,
     args: &[SmallVec<[SsaValue; 2]>],
@@ -294,6 +312,12 @@ fn resolve_op_slot(
     ssa: &SsaBody,
     transfer: &SsaTaintTransfer,
 ) -> HeapSlot {
+    // Rust: a vector's `remove` shifts positions and an unseen write can move
+    // a value between keys, so only the slots `ssa::rust_collections` proved
+    // for the collection are precise.
+    if transfer.lang == Lang::Rust {
+        return rust_proven_slot(transfer, call).unwrap_or(HeapSlot::Elements);
+    }
     if let Some(idx_pos) = index_arg {
         let effective = idx_pos + arg_offset;
         if transfer.lang == Lang::Java {
@@ -502,8 +526,45 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
     let lang = transfer.lang;
     use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 
+    // Rust `vec![a, b]` proven local: the elements are stored into the new
+    // vector, which reads its elements from the heap from here on.
+    if lang == Lang::Rust
+        && crate::ssa::rust_collections::is_vec_literal(info)
+        && let Some(pts) = lookup_pts(transfer, inst.value)
+    {
+        let mut caps = Cap::empty();
+        let mut origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+        for &v in args.iter().flatten() {
+            if let Some(taint) = state.get(v) {
+                caps |= taint.caps;
+                for orig in &taint.origins {
+                    push_origin_bounded(&mut origins, *orig);
+                }
+            }
+        }
+        state
+            .heap
+            .store_set(&pts, HeapSlot::Elements, caps, &origins);
+        return true;
+    }
+
+    // Rust `m.get("k").unwrap()`: the callee ends in `unwrap`; the container
+    // call underneath is recorded on the node.  Only a collection created in
+    // this body is read this way, so other receivers keep the plain call
+    // propagation.
+    let rust_method =
+        if lang == Lang::Rust && receiver.is_some_and(|r| lookup_pts(transfer, r).is_some()) {
+            crate::ssa::rust_collections::receiver_method(info)
+        } else {
+            None
+        };
+    let by_callee = classify_container_op(callee, lang);
+    // The read was a plain call before (`m.get(k).unwrap()`), which carried
+    // the receiver's and the arguments' taint.
+    let rust_method_op = rust_method.and_then(|m| classify_container_op(m, lang));
+    let was_plain_call = by_callee.is_none() && rust_method_op.is_some();
     let mut is_builder_store = false;
-    let op = match classify_container_op(callee, lang) {
+    let op = match rust_method_op.or(by_callee) {
         Some(op) => op,
         None => match java_builder_store_op(info, args, receiver, transfer, callee, state) {
             Some(op) => {
@@ -581,6 +642,7 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
 
             // Resolve index argument to HeapSlot (Index(n) or Elements).
             let slot = resolve_op_slot(
+                inst.value,
                 index_arg,
                 arg_offset,
                 args,
@@ -631,9 +693,14 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
             #[cfg(not(feature = "dynamic"))]
             if let Some((caps, origins)) = inline_source {
                 if let Some(pts) = lookup_pts(transfer, container_val) {
-                    state
-                        .heap
-                        .store_set(&pts, HeapSlot::Elements, caps, origins);
+                    // A proven Rust element slot comes from a literal key or
+                    // position, so the source is in the stored value.
+                    let inline_slot = if lang == Lang::Rust {
+                        slot
+                    } else {
+                        HeapSlot::Elements
+                    };
+                    state.heap.store_set(&pts, inline_slot, caps, origins);
                 }
                 merge_taint_into(state, container_val, caps, origins);
             }
@@ -715,6 +782,7 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                 0
             };
             let slot = resolve_op_slot(
+                inst.value,
                 index_arg,
                 arg_offset,
                 args,
@@ -734,6 +802,26 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                             uses_summary: false,
                         },
                     );
+                }
+                // Rust: a collection not proven by `ssa::rust_collections`
+                // can be written where the heap does not record it (a helper
+                // taking `&mut`, an out-parameter source), and that taint
+                // sits on the collection's own value.  Read it too, as the
+                // copy or plain call this read used to be did.
+                if lang == Lang::Rust
+                    && !transfer
+                        .points_to
+                        .is_some_and(|result| result.rust_proven(&pts))
+                {
+                    let mut extra: Vec<SsaValue> = vec![container_val];
+                    if was_plain_call {
+                        extra.extend(args.iter().flatten().copied());
+                    }
+                    for v in extra {
+                        if let Some(taint) = state.get(v).cloned() {
+                            merge_taint_into(state, inst.value, taint.caps, &taint.origins);
+                        }
+                    }
                 }
                 return true;
             }

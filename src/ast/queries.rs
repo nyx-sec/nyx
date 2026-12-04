@@ -200,6 +200,52 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
+        // import of a broken cipher package, not `aes` or a local named `des`.
+        if meta.id == crate::patterns::go_cipher::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
+            })
+        {
+            return None;
+        }
+        // Go JWT rules: the query finds the call shape only; the jwt package is
+        // resolved through the imports and the call judged in `go_jwt`.
+        if crate::patterns::go_jwt::is_rule(meta.id)
+            && !vuln_node.is_some_and(|n| crate::patterns::go_jwt::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
+        // Layer A1d: Go string literals in binding positions.  Only one bound
+        // to, compared with or returned under a credential name, with a value
+        // that can hold a credential, is a hardcoded secret.
+        if meta.id == crate::patterns::go_secrets::RULE_ID
+            && !crate::patterns::go_secrets::is_hardcoded_secret(
+                cap_node,
+                self.tree.root_node(),
+                self.bytes,
+            )
+        {
+            return None;
+        }
+        // Layer A1e: Go `gob.NewDecoder(r)`.  gob fills a concrete target's
+        // declared fields only; into an interface-typed target it creates
+        // whichever registered type the stream names, which is the weakness.
+        if meta.id == "go.deser.gob_decode"
+            && !vuln_node.is_some_and(|call| {
+                crate::cfg::go_decode_target::gob_decoder_has_dynamic_target(call, self.bytes)
+            })
+        {
+            return None;
+        }
+        // Go cookie rules: the query finds a cookie construction or write;
+        // `go_cookie` resolves the packages and judges the sent attributes.
+        if crate::patterns::go_cookie::is_rule(meta.id)
+            && !vuln_node
+                .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.

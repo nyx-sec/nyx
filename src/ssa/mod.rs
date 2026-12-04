@@ -29,6 +29,7 @@ pub mod ir;
 pub mod lower;
 pub mod param_points_to;
 pub mod pointsto;
+pub(crate) mod rust_collections;
 pub mod static_map;
 pub mod type_facts;
 pub mod xml_config;
@@ -109,7 +110,8 @@ pub fn optimize_ssa_with_param_types(
     let (copies_eliminated, copy_map) = copy_prop::copy_propagate(body, cfg);
 
     // 3. Alias analysis (uses copy_map before DCE removes dead defs)
-    let alias_result = alias::compute_base_aliases(&copy_map, body);
+    let mut alias_result = alias::compute_base_aliases(&copy_map, body);
+    alias_result.record_arm_copies(body, cfg);
 
     // 4. Dead code elimination
     let dead_defs_removed = dce::eliminate_dead_defs(body, cfg);

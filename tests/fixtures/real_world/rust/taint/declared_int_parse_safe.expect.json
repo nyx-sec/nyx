@@ -17,7 +17,7 @@
       "must_match": false,
       "line_range": [
         8,
-        32
+        41
       ],
       "evidence_contains": [],
       "notes": "the declared u32 or u64 type is checked by the compiler; arithmetic and format! over it print digits only",
@@ -29,7 +29,7 @@
       "must_match": false,
       "line_range": [
         8,
-        32
+        41
       ],
       "evidence_contains": [],
       "notes": "the declared u32 or u64 type is checked by the compiler; arithmetic and format! over it print digits only",

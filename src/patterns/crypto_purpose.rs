@@ -2308,7 +2308,7 @@ fn identifier_has_security_word(ident: &str, kind: WeakCryptoKind, bare_key: boo
 
 /// Split an identifier into lowercase words at `_`, digits and case changes
 /// (`getHTTPSessionId` -> get, http, session, id).
-fn segments(ident: &str) -> Vec<String> {
+pub(crate) fn segments(ident: &str) -> Vec<String> {
     let chars: Vec<char> = ident.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
