@@ -428,6 +428,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // chain only, so a second chain in the statement is checked too.  The
     // spans of the inputs go on the call nesting record below, so a source
     // call counts only inside them.
+    let mut separate_go_templates = false;
     let mut go_template_inputs: Option<Vec<(usize, usize)>> = None;
     if lang == "go"
         && !labels
@@ -436,11 +437,16 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some(sink) = scope.and_then(|s| language::go::go_template_sink_uses(s, code, extra))
     {
         labels.retain(|l| !matches!(l, DataLabel::Sink(_)));
-        labels.push(DataLabel::Sink(sink.caps));
-        sink_reaching_uses = Some(sink.uses);
-        go_template_inputs = Some(sink.input_spans);
+        if sink.separate_calls {
+            separate_go_templates = true;
+        } else {
+            labels.push(DataLabel::Sink(sink.caps));
+            sink_reaching_uses = Some(sink.uses);
+            go_template_inputs = Some(sink.input_spans);
+        }
     }
-    let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
+    let outer_has_sink_label =
+        separate_go_templates || labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     if !outer_has_sink_label
         && matches!(
             lookup_node(lang, ast),

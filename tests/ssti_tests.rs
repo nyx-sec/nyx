@@ -29,6 +29,7 @@ fn fixture_dir(lang: &str) -> PathBuf {
 fn test_config() -> Config {
     let mut cfg = Config::default();
     cfg.scanner.mode = AnalysisMode::Full;
+    cfg.scanner.verify = false;
     cfg.scanner.read_vcsignore = false;
     cfg.scanner.require_git_to_read_vcsignore = false;
     cfg.scanner.enable_state_analysis = true;
@@ -356,4 +357,20 @@ fn go_raymond_render_in_request_body_keeps_ssrf() {
         "the request URL must still be reported: {:#?}",
         diags.iter().map(|d| &d.id).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn go_nested_template_and_file_sinks_keep_their_own_sources() {
+    let diags = diags_for_file(&fixture_dir("go"), "mixed_template_and_file_calls.go");
+    let lines = |id: &str| {
+        let mut found: Vec<_> = diags
+            .iter()
+            .filter(|d| d.id.starts_with(id))
+            .map(|d| d.line)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(lines("taint-template-injection"), vec![13, 17, 25, 25]);
+    assert_eq!(lines("taint-unsanitised-flow"), vec![13, 21]);
 }

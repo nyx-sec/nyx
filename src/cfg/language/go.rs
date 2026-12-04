@@ -81,6 +81,8 @@ pub(in crate::cfg) fn go_constructor_type_text(expr: Node, code: &[u8]) -> Optio
 
 /// The template sink of a Go statement (see [`go_template_sink_uses`]).
 pub(in crate::cfg) struct GoTemplateSink {
+    /// Multiple parser calls are emitted independently to preserve each source.
+    pub(in crate::cfg) separate_calls: bool,
     /// `SSTI`, with `FILE_IO` when a link loads template files.
     pub(in crate::cfg) caps: Cap,
     /// The names in the template inputs, and the source placeholder of each
@@ -112,6 +114,61 @@ pub(in crate::cfg) fn go_template_sink_uses(
     code: &[u8],
     extra: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> Option<GoTemplateSink> {
+    let calls = go_template_calls(stmt, code, extra)?;
+    if !calls.competitors.is_empty() {
+        return None;
+    }
+    let caps = calls.caps;
+    let inputs = calls.inputs;
+    let mut idents = Vec::new();
+    let mut paths = Vec::new();
+    let mut input_spans = Vec::new();
+    // A source read written straight into an argument of the statement's
+    // outer call is bound to a synthetic variable before the node; the
+    // placeholder of its position resolves to that variable.
+    let outer_positions: HashMap<_, _> = find_call_node(stmt, "go")
+        .into_iter()
+        .flat_map(|call| go_call_args(call.child_by_field_name("arguments")))
+        .enumerate()
+        .map(|(pos, arg)| (arg.id(), pos))
+        .collect();
+    for arg in inputs {
+        let before = idents.len() + paths.len();
+        collect_idents_with_paths(arg, code, &mut idents, &mut paths);
+        // A literal names nothing, so no source read sits in it.
+        if idents.len() + paths.len() == before {
+            continue;
+        }
+        input_spans.push((arg.start_byte(), arg.end_byte()));
+        if let Some(&pos) = outer_positions.get(&arg.id()) {
+            paths.push(crate::cfg::lower::calls::arg_source_placeholder(pos));
+        }
+    }
+    paths.extend(idents);
+    // Only constant template text and paths: nothing an attacker can reach.
+    if paths.is_empty() {
+        return None;
+    }
+    Some(GoTemplateSink {
+        separate_calls: calls.parsers.len() > 1,
+        caps,
+        uses: paths,
+        input_spans,
+    })
+}
+
+struct GoTemplateCalls<'a> {
+    caps: Cap,
+    inputs: SmallVec<[Node<'a>; 4]>,
+    parsers: Vec<Node<'a>>,
+    competitors: Vec<Node<'a>>,
+}
+
+fn go_template_calls<'a>(
+    stmt: Node<'a>,
+    code: &'a [u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<GoTemplateCalls<'a>> {
     let apis = crate::labels::GO_TEMPLATE_APIS;
     let stmt_text = std::str::from_utf8(code.get(stmt.start_byte()..stmt.end_byte())?).ok()?;
     if !apis
@@ -123,7 +180,9 @@ pub(in crate::cfg) fn go_template_sink_uses(
     }
     let mut caps = Cap::empty();
     let mut inputs: SmallVec<[Node; 4]> = SmallVec::new();
-    let mut chain_calls: SmallVec<[usize; 8]> = SmallVec::new();
+    let mut chain_calls = HashSet::new();
+    let mut input_ids = HashSet::new();
+    let mut parsers = Vec::new();
     let mut other_calls: SmallVec<[Node; 4]> = SmallVec::new();
     // Explicit stack: function literals and blocks are lowered as their own
     // nodes.
@@ -135,8 +194,12 @@ pub(in crate::cfg) fn go_template_sink_uses(
                 Some(chain) => {
                     caps |= chain.caps;
                     chain_calls.extend(chain.calls);
+                    let args = n.child_by_field_name("arguments");
+                    if chain.inputs.iter().any(|input| input.parent() == args) {
+                        parsers.push(n);
+                    }
                     for arg in chain.inputs {
-                        if !inputs.iter().any(|i| i.id() == arg.id()) {
+                        if input_ids.insert(arg.id()) {
                             inputs.push(arg);
                         }
                     }
@@ -151,45 +214,36 @@ pub(in crate::cfg) fn go_template_sink_uses(
     if caps.is_empty() {
         return None;
     }
-    let mut idents = Vec::new();
-    let mut paths = Vec::new();
-    let mut input_spans = Vec::new();
-    // A source read written straight into an argument of the statement's
-    // outer call is bound to a synthetic variable before the node; the
-    // placeholder of its position resolves to that variable.
-    let outer_args =
-        find_call_node(stmt, "go").map(|c| go_call_args(c.child_by_field_name("arguments")));
-    for arg in inputs {
-        let before = idents.len() + paths.len();
-        collect_idents_with_paths(arg, code, &mut idents, &mut paths);
-        // A literal names nothing, so no source read sits in it.
-        if idents.len() + paths.len() == before {
-            continue;
-        }
-        input_spans.push((arg.start_byte(), arg.end_byte()));
-        if let Some(pos) = outer_args
-            .as_ref()
-            .and_then(|args| args.iter().position(|a| a.id() == arg.id()))
-        {
-            paths.push(crate::cfg::lower::calls::arg_source_placeholder(pos));
-        }
-    }
-    paths.extend(idents);
-    // Only constant template text and paths: nothing an attacker can reach.
-    if paths.is_empty() {
-        return None;
-    }
-    if other_calls
-        .iter()
-        .any(|c| !chain_calls.contains(&c.id()) && go_call_is_sink(*c, code, extra))
-    {
-        return None;
-    }
-    Some(GoTemplateSink {
+    let competitors = other_calls
+        .into_iter()
+        .filter(|call| !chain_calls.contains(&call.id()) && go_call_is_sink(*call, code, extra))
+        .collect();
+    Some(GoTemplateCalls {
         caps,
-        uses: paths,
-        input_spans,
+        inputs,
+        parsers,
+        competitors,
     })
+}
+
+/// A statement with both a template input and an independent sink needs
+/// separate CFG nodes so that each keeps its own input operands.
+pub(in crate::cfg) fn mixed_go_template_sinks<'a>(
+    stmt: Node<'a>,
+    code: &'a [u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Vec<Node<'a>> {
+    let Some(calls) = go_template_calls(stmt, code, extra) else {
+        return Vec::new();
+    };
+    if calls.competitors.is_empty() && calls.parsers.len() < 2 {
+        return Vec::new();
+    }
+    let mut sinks = calls.parsers;
+    sinks.extend(calls.competitors);
+    sinks.retain(|call| *call != stmt);
+    sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+    sinks
 }
 
 /// A Go call with a sink of its own: a `Sink` label or a gated sink.
