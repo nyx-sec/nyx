@@ -24,3 +24,25 @@ void open_prefix_plus_socket_data(int sock) {
     if (f)
         fclose(f);
 }
+
+void open_after_partial_overwrite(void) {
+    char path[256] = "";
+    if (fgets(path, sizeof(path), stdin) == NULL)
+        return;
+    strcpy(path + 1, "x");
+    FILE *f = fopen(path, "r");
+    if (f)
+        fclose(f);
+}
+
+void open_after_copy_of_input(void) {
+    char line[256];
+    char path[256] = "";
+    if (fgets(line, sizeof(line), stdin) == NULL)
+        return;
+    strcpy(path, "/tmp/");
+    snprintf(path, sizeof(path), "/srv/%s", line);
+    FILE *f = fopen(path, "r");
+    if (f)
+        fclose(f);
+}
