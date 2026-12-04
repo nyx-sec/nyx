@@ -335,7 +335,8 @@ impl ParsedFile<'_> {
                     &self.source.tree,
                     &cf,
                     &java_raw_lexing,
-                ) {
+                ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                {
                     continue;
                 }
                 // Layer C4 mirror at the CFG-emission point: Python
@@ -523,7 +524,8 @@ impl ParsedFile<'_> {
                     &self.source.tree,
                     &cf,
                     &java_raw_lexing,
-                ) {
+                ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                {
                     continue;
                 }
                 if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)

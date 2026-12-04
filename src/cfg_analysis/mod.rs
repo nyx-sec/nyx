@@ -49,6 +49,7 @@
 pub mod auth;
 pub mod dominators;
 pub mod error_handling;
+pub(crate) mod go_spawn;
 pub mod guards;
 pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]

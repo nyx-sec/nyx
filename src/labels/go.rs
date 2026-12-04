@@ -1746,19 +1746,208 @@ pub fn name_rule_sink_contradicts_declared_type(
     matches!(method, "HTML" | "HTMLBlob") && declared_prefix(root) == Some("GinContext")
 }
 
-/// Argument position of the program a Go process-spawn call runs, keyed by
-/// the callee as written.  `CommandContext` takes a `context.Context` first.
-fn spawn_program_position(callee: &str) -> Option<usize> {
-    match callee {
-        "exec.Command"
-        | "execabs.Command"
-        | "os.StartProcess"
-        | "syscall.Exec"
-        | "syscall.ForkExec"
-        | "syscall.StartProcess" => Some(0),
-        "exec.CommandContext" | "execabs.CommandContext" => Some(1),
+/// Argument position of the program a Go process-spawn function takes, keyed
+/// by package name and function.  `CommandContext` takes a
+/// `context.Context` first.
+fn spawn_program_position(package: &str, function: &str) -> Option<usize> {
+    match (package, function) {
+        ("exec" | "execabs", "Command")
+        | ("os", "StartProcess")
+        | ("syscall", "Exec" | "ForkExec" | "StartProcess") => Some(0),
+        ("exec" | "execabs", "CommandContext") => Some(1),
         _ => None,
     }
+}
+
+/// Callee of a Go call with parentheses peeled (`(exec.Command)(p)`).
+fn call_function(call: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut function = call.child_by_field_name("function");
+    while let Some(f) = function
+        && f.kind() == "parenthesized_expression"
+    {
+        function = f.named_child(0);
+    }
+    function
+}
+
+/// Positional arguments of a Go call, comments skipped.
+fn call_arguments(call: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .collect()
+}
+
+/// Program position of the process spawn a Go call looks like, read from the
+/// last two segments of its callee the way the label matchers read them
+/// (`exec.Command`, and also `s.syscall.Exec` or a local `os` variable's
+/// `os.StartProcess`).  See [`package_call`] for whether it is the real one.
+fn spawn_shape(call: tree_sitter::Node, code: &[u8]) -> Option<usize> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let text = call_function(call)?.utf8_text(code).ok()?;
+    let (prefix, function) = text.rsplit_once('.')?;
+    let package = prefix.rsplit_once('.').map_or(prefix, |(_, p)| p);
+    spawn_program_position(package, function)
+}
+
+/// `(package, function)` when the Go `call` calls a function of a package:
+/// its callee is `pkg.F` with `pkg` an identifier that no local declaration
+/// in scope at the call binds ([`name_bound_locally`]).  A field
+/// (`s.syscall.Exec`), a local variable or a parameter named like a package
+/// is not one.  Import aliases are not read.
+fn package_call<'c>(call: tree_sitter::Node, code: &'c [u8]) -> Option<(&'c str, &'c str)> {
+    let function = call_function(call)?;
+    if function.kind() != "selector_expression" {
+        return None;
+    }
+    let operand = function.child_by_field_name("operand")?;
+    if operand.kind() != "identifier" {
+        return None;
+    }
+    let package = operand.utf8_text(code).ok()?;
+    if name_bound_locally(operand, package, code) {
+        return None;
+    }
+    let field = function
+        .child_by_field_name("field")?
+        .utf8_text(code)
+        .ok()?;
+    Some((package, field))
+}
+
+/// True when a declaration in the function around `at` binds `name` where
+/// `at` sits: a parameter, receiver, named result or type parameter of an
+/// enclosing function or function literal, an earlier `:=`, `var`, `const`
+/// or `type` declaration in an enclosing statement list, an `if`, `for` or
+/// `switch` initializer, a range or receive binder, or a type switch alias.
+/// Go reads `name.F` as a package member only when none of these bind
+/// `name`.
+fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    let mut child = at;
+    while let Some(parent) = child.parent() {
+        let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
+        let bound = match parent.kind() {
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                ["receiver", "type_parameters", "parameters", "result"]
+                    .iter()
+                    .any(|f| {
+                        parent
+                            .child_by_field_name(f)
+                            .is_some_and(|list| parameters_bind(list, name, code))
+                    })
+            }
+            "statement_list" => {
+                let mut cursor = parent.walk();
+                parent
+                    .named_children(&mut cursor)
+                    .take_while(|s| before(*s))
+                    .any(|s| declaration_binds(s, name, code))
+            }
+            "if_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "for_clause" => {
+                parent
+                    .child_by_field_name("initializer")
+                    .is_some_and(|i| before(i) && declaration_binds(i, name, code))
+                    || (parent.kind() == "type_switch_statement"
+                        && matches!(child.kind(), "type_case" | "default_case")
+                        && parent
+                            .child_by_field_name("alias")
+                            .is_some_and(|a| identifiers_bind(a, name, code)))
+            }
+            "for_statement" => {
+                parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == child.id())
+                    && {
+                        let mut cursor = parent.walk();
+                        parent.named_children(&mut cursor).any(|c| match c.kind() {
+                            "for_clause" => c
+                                .child_by_field_name("initializer")
+                                .is_some_and(|i| declaration_binds(i, name, code)),
+                            "range_clause" => declaration_binds(c, name, code),
+                            _ => false,
+                        })
+                    }
+            }
+            "communication_case" => parent
+                .child_by_field_name("communication")
+                .is_some_and(|c| c.id() != child.id() && declaration_binds(c, name, code)),
+            _ => false,
+        };
+        if bound {
+            return true;
+        }
+        if matches!(parent.kind(), "function_declaration" | "method_declaration") {
+            return false;
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Whether the declaration or simple statement `stmt` binds `name`.
+fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    let defines = || {
+        let mut cursor = stmt.walk();
+        stmt.children(&mut cursor).any(|c| c.kind() == ":=")
+    };
+    match stmt.kind() {
+        "short_var_declaration" => stmt
+            .child_by_field_name("left")
+            .is_some_and(|l| identifiers_bind(l, name, code)),
+        "range_clause" | "receive_statement" => {
+            defines()
+                && stmt
+                    .child_by_field_name("left")
+                    .is_some_and(|l| identifiers_bind(l, name, code))
+        }
+        "var_declaration" | "var_spec_list" | "const_declaration" | "type_declaration" => {
+            let mut cursor = stmt.walk();
+            stmt.named_children(&mut cursor)
+                .any(|c| declaration_binds(c, name, code))
+        }
+        "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
+            let mut cursor = stmt.walk();
+            stmt.children_by_field_name("name", &mut cursor)
+                .any(|n| n.utf8_text(code).ok() == Some(name))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the identifier or expression list `list` names `name`.
+fn identifiers_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    if list.kind() == "identifier" {
+        return list.utf8_text(code).ok() == Some(name);
+    }
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .any(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
+}
+
+/// Whether a parameter, receiver, result or type parameter list declares
+/// `name`.
+fn parameters_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor).any(|p| {
+        matches!(
+            p.kind(),
+            "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "type_parameter_declaration"
+        ) && {
+            let mut names = p.walk();
+            p.children_by_field_name("name", &mut names)
+                .any(|n| n.utf8_text(code).ok() == Some(name))
+        }
+    })
 }
 
 /// True when the Go process-spawn `call` runs a fixed program that takes
@@ -1771,31 +1960,22 @@ fn spawn_program_position(callee: &str) -> Option<usize> {
 /// other arguments cannot become a command.
 ///
 /// A program held in a variable, a constant or an escaped string literal is
-/// not proven, and neither is a callee spelled through an import alias.  A
-/// `.bat` or `.cmd` program is not proven either: Windows runs it through
-/// `cmd.exe`, which parses the arguments again.
+/// not proven, and neither is a callee spelled through an import alias or
+/// in parentheses.  A `.bat` or `.cmd` program is not proven either:
+/// Windows runs it through `cmd.exe`, which parses the arguments again.
 pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bool {
-    if call.kind() != "call_expression" {
+    if call.kind() != "call_expression"
+        || call
+            .child_by_field_name("function")
+            .is_none_or(|f| f.kind() != "selector_expression")
+    {
         return false;
     }
-    let Some(callee) = call
-        .child_by_field_name("function")
-        .and_then(|f| f.utf8_text(code).ok())
+    let Some(position) = package_call(call, code).and_then(|(p, f)| spawn_program_position(p, f))
     else {
         return false;
     };
-    let Some(position) = spawn_program_position(callee) else {
-        return false;
-    };
-    let Some(args) = call.child_by_field_name("arguments") else {
-        return false;
-    };
-    let mut cursor = args.walk();
-    let Some(program) = args
-        .named_children(&mut cursor)
-        .filter(|c| c.kind() != "comment")
-        .nth(position)
-    else {
+    let Some(program) = call_arguments(call).get(position).copied() else {
         return false;
     };
     match plain_string_value(program, code) {
@@ -1811,19 +1991,28 @@ pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bo
     }
 }
 
-/// True when `root` calls at least one Go process spawn, every spawn it
-/// calls outside nested function literals runs a fixed program
-/// ([`spawn_call_runs_fixed_program`]), and no other call there is a command
-/// sink.  One statement can hold several calls
-/// (`a, b := exec.Command("ls", d), exec.Command(prog)`), and the command
-/// label of its CFG node speaks for all of them.  A method called on a call
-/// result (`exec.Command(..).Run`) is not classified: its text classifies on
-/// the inner call, which the walk checks on its own.  A parenthesised spawn
-/// callee (`(exec.Command)(p)`) is a spawn whose program is not proven.
-pub fn spawn_calls_run_fixed_programs(
+/// True when `call` looks like a Go process spawn ([`spawn_shape`]) but
+/// cannot start a command from caller data: its callee is a field, local
+/// variable or parameter named like the package rather than the package
+/// function ([`package_call`]), or it runs a fixed program
+/// ([`spawn_call_runs_fixed_program`]).
+pub fn spawn_call_is_benign(call: tree_sitter::Node, code: &[u8]) -> bool {
+    spawn_shape(call, code).is_some()
+        && (package_call(call, code).is_none() || spawn_call_runs_fixed_program(call, code))
+}
+
+/// True when `root` calls at least one Go process spawn ([`spawn_shape`]),
+/// `accept` holds for every spawn it calls outside nested function literals,
+/// and no other call there is a command sink.  One statement can hold
+/// several calls (`a, b := exec.Command("ls", d), exec.Command(prog)`), and
+/// the command label of its CFG node speaks for all of them.  A method called
+/// on a call result (`exec.Command(..).Run`) is not classified: its text
+/// classifies on the inner call, which the walk checks on its own.
+pub fn spawn_calls_all(
     root: tree_sitter::Node,
     code: &[u8],
     extra: Option<&[RuntimeLabelRule]>,
+    mut accept: impl FnMut(tree_sitter::Node) -> bool,
 ) -> bool {
     let mut found = false;
     let mut stack = vec![root];
@@ -1832,12 +2021,7 @@ pub fn spawn_calls_run_fixed_programs(
             continue;
         }
         if node.kind() == "call_expression" {
-            let mut function = node.child_by_field_name("function");
-            while let Some(f) = function
-                && f.kind() == "parenthesized_expression"
-            {
-                function = f.named_child(0);
-            }
+            let function = call_function(node);
             let chained = function.is_some_and(|f| {
                 f.kind() == "selector_expression"
                     && f.child_by_field_name("operand")
@@ -1846,8 +2030,8 @@ pub fn spawn_calls_run_fixed_programs(
             let callee = function
                 .and_then(|f| f.utf8_text(code).ok())
                 .unwrap_or_default();
-            if spawn_program_position(callee).is_some() {
-                if !spawn_call_runs_fixed_program(node, code) {
+            if spawn_shape(node, code).is_some() {
+                if !accept(node) {
                     return false;
                 }
                 found = true;
@@ -1863,6 +2047,290 @@ pub fn spawn_calls_run_fixed_programs(
         stack.extend(node.named_children(&mut cursor));
     }
     found
+}
+
+/// True when the Go process spawn `call` re-executes the running program
+/// with its own arguments: the program is the process's own executable
+/// ([`expr_is_own_executable`]) and every argv entry is `os.Args`, a slice of
+/// it, a string literal or the executable again.  Whoever chose those
+/// arguments already chose how this program was started, so the spawn runs
+/// nothing they could not run before (a graceful restart).  `resolve`
+/// decides whether an identifier is bound to the executable; the syntax
+/// alone proves only inline forms such as `exec.Command(os.Args[0], "-child")`.
+pub fn spawn_reexecs_self(
+    call: tree_sitter::Node,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    let Some((package, function)) = package_call(call, code) else {
+        return false;
+    };
+    let Some(position) = spawn_program_position(package, function) else {
+        return false;
+    };
+    let args = call_arguments(call);
+    let Some(program) = args.get(position).copied() else {
+        return false;
+    };
+    if !expr_is_own_executable(program, code, resolve) || !os_args_only_read(call, code) {
+        return false;
+    }
+    let rest = &args[position + 1..];
+    if matches!(package, "exec" | "execabs") {
+        rest.iter().all(|a| match a.kind() {
+            "variadic_argument" => a.named_child(0).is_some_and(|e| is_own_args(e, code)),
+            kind => is_string_literal(kind),
+        })
+    } else {
+        rest.first().is_some_and(|argv| {
+            is_own_args(*argv, code)
+                || composite_elements(*argv).is_some_and(|elements| {
+                    elements.iter().all(|e| {
+                        is_string_literal(e.kind()) || expr_is_own_executable(*e, code, resolve)
+                    })
+                })
+        })
+    }
+}
+
+/// True when the Go expression `expr` is the running program's own
+/// executable: `os.Args[0]`, `filepath.Clean` of one, or an identifier
+/// `resolve` proves is bound to one.
+pub fn expr_is_own_executable(
+    expr: tree_sitter::Node,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    match expr.kind() {
+        "parenthesized_expression" => expr
+            .named_child(0)
+            .is_some_and(|e| expr_is_own_executable(e, code, resolve)),
+        "index_expression" => {
+            expr.child_by_field_name("operand")
+                .is_some_and(|o| is_os_args(o, code))
+                && expr.child_by_field_name("index").is_some_and(|i| {
+                    i.kind() == "int_literal" && i.utf8_text(code).ok() == Some("0")
+                })
+        }
+        "call_expression" => {
+            package_call(expr, code) == Some(("filepath", "Clean")) && {
+                let args = call_arguments(expr);
+                args.len() == 1 && expr_is_own_executable(args[0], code, resolve)
+            }
+        }
+        "identifier" => resolve(expr),
+        _ => false,
+    }
+}
+
+/// True when the Go statement `stmt` (`:=`, a plain `=` or a `var`
+/// declaration) binds `name` to the running program's own executable: an
+/// expression [`expr_is_own_executable`] accepts, the path result of
+/// `os.Executable()`, or that of `exec.LookPath`, `filepath.Abs` or
+/// `filepath.EvalSymlinks` applied to one.
+pub fn binding_is_own_executable(
+    stmt: tree_sitter::Node,
+    name: &str,
+    code: &[u8],
+    resolve: &mut dyn FnMut(tree_sitter::Node) -> bool,
+) -> bool {
+    fn list(n: Option<tree_sitter::Node<'_>>) -> Vec<tree_sitter::Node<'_>> {
+        let Some(n) = n else {
+            return Vec::new();
+        };
+        if n.kind() != "expression_list" {
+            return vec![n];
+        }
+        let mut cursor = n.walk();
+        n.named_children(&mut cursor).collect()
+    }
+    let (targets, values) = match stmt.kind() {
+        "short_var_declaration" => (
+            list(stmt.child_by_field_name("left")),
+            list(stmt.child_by_field_name("right")),
+        ),
+        "assignment_statement"
+            if stmt
+                .child_by_field_name("operator")
+                .is_some_and(|o| o.kind() == "=") =>
+        {
+            (
+                list(stmt.child_by_field_name("left")),
+                list(stmt.child_by_field_name("right")),
+            )
+        }
+        "var_declaration" | "var_spec_list" => {
+            let mut cursor = stmt.walk();
+            let specs: Vec<_> = stmt.named_children(&mut cursor).collect();
+            return specs.into_iter().any(|s| {
+                declaration_binds(s, name, code)
+                    && binding_is_own_executable(s, name, code, resolve)
+            });
+        }
+        "var_spec" => {
+            let mut cursor = stmt.walk();
+            let names: Vec<_> = stmt.children_by_field_name("name", &mut cursor).collect();
+            (names, list(stmt.child_by_field_name("value")))
+        }
+        _ => return false,
+    };
+    let Some(i) = targets
+        .iter()
+        .position(|t| t.kind() == "identifier" && t.utf8_text(code).ok() == Some(name))
+    else {
+        return false;
+    };
+    if values.len() == targets.len() {
+        return expr_is_own_executable(values[i], code, resolve);
+    }
+    let [call] = values.as_slice() else {
+        return false;
+    };
+    if i != 0 || call.kind() != "call_expression" {
+        return false;
+    }
+    let args = call_arguments(*call);
+    match package_call(*call, code) {
+        Some(("os", "Executable")) => args.is_empty(),
+        Some(("exec" | "execabs", "LookPath") | ("filepath", "Abs" | "EvalSymlinks")) => {
+            args.len() == 1 && expr_is_own_executable(args[0], code, resolve)
+        }
+        _ => false,
+    }
+}
+
+/// `os.Args` read through the `os` package.
+fn is_os_args(node: tree_sitter::Node, code: &[u8]) -> bool {
+    node.kind() == "selector_expression"
+        && node
+            .child_by_field_name("field")
+            .is_some_and(|f| f.utf8_text(code).ok() == Some("Args"))
+        && node.child_by_field_name("operand").is_some_and(|o| {
+            o.kind() == "identifier"
+                && o.utf8_text(code).ok() == Some("os")
+                && !name_bound_locally(o, "os", code)
+        })
+}
+
+/// True when the file around `node` only reads `os.Args`, so it still holds
+/// the arguments the program was started with: every `os.Args` is indexed
+/// for a read, measured with `len` or `cap`, ranged over, or passed whole or
+/// sliced straight to a process spawn.  An assignment, `&os.Args[i]`, or
+/// `os.Args` handed to `append`, `copy` or any other function could write
+/// caller data into it (`append(os.Args[:1], q)` reuses its array).
+fn os_args_only_read(node: tree_sitter::Node, code: &[u8]) -> bool {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if !is_os_args(n, code) {
+            let mut cursor = n.walk();
+            stack.extend(n.named_children(&mut cursor));
+            continue;
+        }
+        let value = n
+            .parent()
+            .filter(|p| p.kind() == "slice_expression")
+            .unwrap_or(n);
+        if !value
+            .parent()
+            .is_some_and(|use_| reads_value(use_, value, code))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `use_`, the parent of `value` (`os.Args` or a slice of it), only
+/// reads it: see [`os_args_only_read`].
+fn reads_value<'t>(use_: tree_sitter::Node<'t>, value: tree_sitter::Node<'t>, code: &[u8]) -> bool {
+    let call_of =
+        |list: tree_sitter::Node<'t>| list.parent().filter(|c| c.kind() == "call_expression");
+    let spawns = |call: Option<tree_sitter::Node<'t>>| {
+        call.and_then(|c| package_call(c, code))
+            .is_some_and(|(p, f)| spawn_program_position(p, f).is_some())
+    };
+    match use_.kind() {
+        "index_expression" => {
+            use_.child_by_field_name("operand").map(|o| o.id()) == Some(value.id())
+                && !is_written(use_)
+        }
+        "range_clause" => use_.child_by_field_name("right").map(|r| r.id()) == Some(value.id()),
+        "argument_list" => {
+            let call = call_of(use_);
+            spawns(call)
+                || call
+                    .and_then(|c| c.child_by_field_name("function"))
+                    .and_then(|f| f.utf8_text(code).ok())
+                    .is_some_and(|f| matches!(f, "len" | "cap"))
+        }
+        "variadic_argument" => spawns(use_.parent().and_then(call_of)),
+        _ => false,
+    }
+}
+
+/// Whether the Go expression `expr` is assigned to, incremented or has its
+/// address taken.
+fn is_written(expr: tree_sitter::Node) -> bool {
+    let Some(parent) = expr.parent() else {
+        return false;
+    };
+    let target_of = |stmt: tree_sitter::Node, side: tree_sitter::Node| {
+        stmt.kind() == "assignment_statement"
+            && stmt.child_by_field_name("left").map(|l| l.id()) == Some(side.id())
+    };
+    match parent.kind() {
+        "inc_statement" | "dec_statement" => true,
+        "unary_expression" => parent
+            .child_by_field_name("operator")
+            .is_some_and(|o| o.kind() == "&"),
+        "expression_list" => parent.parent().is_some_and(|s| target_of(s, parent)),
+        _ => target_of(parent, expr),
+    }
+}
+
+/// `os.Args` or a slice of it (`os.Args[1:]`).
+fn is_own_args(node: tree_sitter::Node, code: &[u8]) -> bool {
+    is_os_args(node, code)
+        || (node.kind() == "slice_expression"
+            && node
+                .child_by_field_name("operand")
+                .is_some_and(|o| is_os_args(o, code)))
+}
+
+/// Elements of a Go composite literal without keys (`[]string{"a", b}`).
+fn composite_elements(node: tree_sitter::Node) -> Option<Vec<tree_sitter::Node>> {
+    if node.kind() != "composite_literal" {
+        return None;
+    }
+    let body = node.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut out = Vec::new();
+    for element in body.named_children(&mut cursor) {
+        match element.kind() {
+            "literal_element" => out.push(element.named_child(0)?),
+            "comment" => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn is_string_literal(kind: &str) -> bool {
+    matches!(kind, "interpreted_string_literal" | "raw_string_literal")
+}
+
+/// True when `node` is a Go composite literal whose elements are all string
+/// or integer literals (`[]string{"report", "--quiet"}`): a constant value.
+pub fn composite_of_literals(node: tree_sitter::Node) -> bool {
+    composite_elements(node).is_some_and(|elements| {
+        elements
+            .iter()
+            .all(|e| is_string_literal(e.kind()) || e.kind() == "int_literal")
+    })
 }
 
 /// Value of a Go string literal without escape sequences, `None` otherwise.
@@ -2060,7 +2528,9 @@ mod tests {
             while matches!(stmt.kind(), "block" | "statement_list") {
                 stmt = stmt.named_child(0).unwrap();
             }
-            super::spawn_calls_run_fixed_programs(stmt, src.as_bytes(), None)
+            super::spawn_calls_all(stmt, src.as_bytes(), None, |c| {
+                super::spawn_call_is_benign(c, src.as_bytes())
+            })
         };
         assert!(check(r#"exec.Command("ls", x).Run()"#));
         assert!(check(
@@ -2080,6 +2550,195 @@ mod tests {
             r#"a, b := exec.Command("ls", x), (exec.Command)(p)"#
         ));
         assert!(!check(r#"fmt.Println(x)"#));
+    }
+
+    /// Parses `src` and runs `f` on the first call whose callee reads `callee`.
+    fn with_call<T>(src: &str, callee: &str, f: impl FnOnce(tree_sitter::Node, &[u8]) -> T) -> T {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let mut stack = vec![tree.root_node()];
+        let mut found = None;
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call_expression"
+                && node
+                    .child_by_field_name("function")
+                    .and_then(|f| f.utf8_text(src.as_bytes()).ok())
+                    == Some(callee)
+                && found.is_none_or(|n: tree_sitter::Node| node.start_byte() < n.start_byte())
+            {
+                found = Some(node);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        f(
+            found.unwrap_or_else(|| panic!("no {callee} call in {src}")),
+            src.as_bytes(),
+        )
+    }
+
+    #[test]
+    fn spawn_named_like_a_package_but_bound_locally_is_benign() {
+        let benign = |src: &str, callee: &str| with_call(src, callee, super::spawn_call_is_benign);
+        let body = |b: &str| format!("package p\nfunc f(q string, r runner) {{ {b} }}\n");
+        for (b, callee) in [
+            ("var os runner; os.StartProcess(q, nil)", "os.StartProcess"),
+            ("os := r; os.StartProcess(q, nil)", "os.StartProcess"),
+            ("s.syscall.Exec(q)", "s.syscall.Exec"),
+            ("t.exec.Command(q).Run()", "t.exec.Command"),
+            (
+                "for _, exec := range rs { exec.Command(q) }",
+                "exec.Command",
+            ),
+            (
+                "if exec, ok := pick(); ok { exec.Command(q) }",
+                "exec.Command",
+            ),
+            (
+                "func(syscall runner) { syscall.Exec(q) }(r)",
+                "syscall.Exec",
+            ),
+            (
+                "switch os := v.(type) { case runner: os.StartProcess(q, nil) }",
+                "os.StartProcess",
+            ),
+        ] {
+            assert!(benign(&body(b), callee), "{b}");
+        }
+        assert!(benign(
+            "package p\nfunc g(syscall runner, q string) { syscall.Exec(q) }\n",
+            "syscall.Exec"
+        ));
+        assert!(benign(
+            "package p\nfunc (exec runner) g(q string) { exec.Command(q) }\n",
+            "exec.Command"
+        ));
+        for (b, callee) in [
+            ("os.StartProcess(q, nil)", "os.StartProcess"),
+            ("syscall.Exec(q, nil, nil)", "syscall.Exec"),
+            ("exec.Command(q).Run()", "exec.Command"),
+            ("{ exec := r; _ = exec }; exec.Command(q)", "exec.Command"),
+            ("exec.Command(q); exec := r; _ = exec", "exec.Command"),
+            (
+                "os, err := os.StartProcess(q, nil, nil); _, _ = os, err",
+                "os.StartProcess",
+            ),
+            ("for _, x := range rs { exec.Command(x) }", "exec.Command"),
+        ] {
+            assert!(!benign(&body(b), callee), "{b}");
+        }
+    }
+
+    #[test]
+    fn spawn_of_own_executable_with_own_arguments_reexecs_self() {
+        let reexecs = |b: &str, callee: &str| {
+            let src = format!("package p\nfunc f(q, self string, env []string) {{ {b} }}\n");
+            with_call(&src, callee, |c, code| {
+                super::spawn_reexecs_self(c, code, &mut |_| false)
+            })
+        };
+        for (b, callee) in [
+            (
+                r#"exec.Command(os.Args[0], "-child", "--")"#,
+                "exec.Command",
+            ),
+            ("exec.Command(os.Args[0], os.Args[1:]...)", "exec.Command"),
+            (
+                "exec.CommandContext(ctx, filepath.Clean(os.Args[0]), os.Args[1:]...)",
+                "exec.CommandContext",
+            ),
+            (
+                "os.StartProcess(os.Args[0], os.Args, attr)",
+                "os.StartProcess",
+            ),
+            (
+                r#"syscall.Exec(os.Args[0], []string{os.Args[0], "-child"}, env)"#,
+                "syscall.Exec",
+            ),
+        ] {
+            assert!(reexecs(b, callee), "{b}");
+        }
+        for (b, callee) in [
+            ("exec.Command(os.Args[1], os.Args[2:]...)", "exec.Command"),
+            ("exec.Command(os.Args[0], q)", "exec.Command"),
+            (r#"exec.Command(os.Args[0], "-run="+q)"#, "exec.Command"),
+            (
+                "os.StartProcess(os.Args[0], []string{q}, attr)",
+                "os.StartProcess",
+            ),
+            (
+                "os.StartProcess(os.Args[0], append(os.Args, q), attr)",
+                "os.StartProcess",
+            ),
+            ("exec.Command(self, os.Args[1:]...)", "exec.Command"),
+            (
+                "var os runner; os.StartProcess(os.Args[0], os.Args, nil)",
+                "os.StartProcess",
+            ),
+            ("exec.Command(q, os.Args[1:]...)", "exec.Command"),
+        ] {
+            assert!(!reexecs(b, callee), "{b}");
+        }
+        // Self re-exec holds only while the file never writes `os.Args`.
+        let spawn = "os.StartProcess(os.Args[0], os.Args, attr)";
+        for (before, reads) in [
+            ("n := len(os.Args); _ = os.Args[n-1]", true),
+            ("for _, a := range os.Args[1:] { _ = a }", true),
+            (r#"exec.Command(os.Args[0], os.Args[1:]...).Run()"#, true),
+            ("os.Args[1] = q", false),
+            ("os.Args = append(os.Args, q)", false),
+            ("_ = append(os.Args[:1], q)", false),
+            ("args := os.Args; args[1] = q", false),
+            ("p := &os.Args[1]; *p = q", false),
+            ("copy(os.Args[1:], []string{q})", false),
+        ] {
+            assert_eq!(
+                reexecs(&format!("{before}; {spawn}"), "os.StartProcess"),
+                reads,
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
+    fn binding_of_own_executable_follows_path_helpers() {
+        let binds = |stmt_src: &str, name: &str, others_are_self: bool| {
+            let src = format!("package p\nfunc f(q, self string) {{ {stmt_src} }}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+                .unwrap();
+            let tree = parser.parse(&src, None).unwrap();
+            let func = tree.root_node().named_child(1).unwrap();
+            let mut stmt = func.child_by_field_name("body").unwrap();
+            while matches!(stmt.kind(), "block" | "statement_list") {
+                stmt = stmt.named_child(0).unwrap();
+            }
+            super::binding_is_own_executable(stmt, name, src.as_bytes(), &mut |_| others_are_self)
+        };
+        assert!(binds("self, err := os.Executable()", "self", false));
+        assert!(!binds("self, err := os.Executable()", "err", false));
+        assert!(binds(
+            "argv0, err := exec.LookPath(os.Args[0])",
+            "argv0",
+            false
+        ));
+        assert!(!binds("argv0, err := exec.LookPath(q)", "argv0", false));
+        assert!(binds("abs, _ := filepath.Abs(self)", "abs", true));
+        assert!(!binds("abs, _ := filepath.Abs(self)", "abs", false));
+        assert!(binds(
+            "self, err = filepath.EvalSymlinks(self)",
+            "self",
+            true
+        ));
+        assert!(binds("x := os.Args[0]", "x", false));
+        assert!(binds("var x = os.Args[0]", "x", false));
+        assert!(!binds("x := os.Args[1]", "x", false));
+        assert!(!binds("x += os.Args[0]", "x", false));
+        assert!(!binds("x := self + \"-old\"", "x", true));
     }
 
     #[test]

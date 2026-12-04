@@ -1637,10 +1637,12 @@ pub(in crate::cfg) fn push_node<'a>(
     // Go `exec.Command("ping", "-c", "1", host)` and the other process
     // spawns exec their program directly, without a shell.  When the program
     // is a literal that cannot run commands through its arguments, the only
-    // command position holds a constant, so the call is not a command sink
-    // (see `go_spawn_call_runs_fixed_program`).  The spawn may be the
-    // receiver of the node's call (`exec.Command(..).Output()`).  Every other
-    // spawn in the statement must run a fixed program too, since the label
+    // command position holds a constant, so the call is not a command sink.
+    // Nor is a call that only looks like a spawn because a field, local or
+    // parameter is named like the package (`var os runner;
+    // os.StartProcess(q, nil)`, see `go_spawn_call_is_benign`).  The spawn
+    // may be the receiver of the node's call (`exec.Command(..).Output()`).
+    // Every other spawn in the statement must be benign too, since the label
     // covers them all (`a, b := exec.Command("ls", d), exec.Command(prog)`).
     if lang == "go"
         && labels
@@ -1650,8 +1652,10 @@ pub(in crate::cfg) fn push_node<'a>(
         && let Some(cn) = call_ast.or_else(|| find_call_node_deep(root, lang, 4))
         && std::iter::once(cn)
             .chain(literals::chain_receiver_calls(cn, lang))
-            .any(|c| crate::labels::go_spawn_call_runs_fixed_program(c, code))
-        && crate::labels::go_spawn_calls_run_fixed_programs(root, code, extra)
+            .any(|c| crate::labels::go_spawn_call_is_benign(c, code))
+        && crate::labels::go_spawn_calls_all(root, code, extra, |c| {
+            crate::labels::go_spawn_call_is_benign(c, code)
+        })
     {
         for label in labels.iter_mut() {
             if let DataLabel::Sink(c) = label {

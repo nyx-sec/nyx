@@ -1,0 +1,37 @@
+{
+  "description": "A restart whose program or argv can also come from a parameter is not a plain self re-exec and still reports the spawn",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        17,
+        17
+      ],
+      "evidence_contains": [],
+      "notes": "self is reassigned from the prog parameter on one path, so the program is not always the own executable"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "argv appends the extra parameter to os.Args"
+    }
+  ]
+}

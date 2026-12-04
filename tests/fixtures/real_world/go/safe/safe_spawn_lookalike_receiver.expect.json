@@ -1,0 +1,62 @@
+{
+  "description": "Methods that share a name with a process spawn, called on a local variable, parameter or field named like the package, run nothing",
+  "tags": [
+    "taint",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "notes": "os, exec and syscall name a local variable, a parameter or a struct field here, not the standard packages"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "notes": "os, exec and syscall name a local variable, a parameter or a struct field here, not the standard packages"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "notes": "os, exec and syscall name a local variable, a parameter or a struct field here, not the standard packages"
+    },
+    {
+      "rule_id": "cfg-auth-gap",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "notes": "os, exec and syscall name a local variable, a parameter or a struct field here, not the standard packages"
+    }
+  ]
+}

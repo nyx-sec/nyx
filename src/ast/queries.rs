@@ -181,10 +181,15 @@ impl ParsedSource<'_> {
         // Layer A1: Go `exec.Command("ping", "-c", "1", host)`.  `os/exec`
         // never starts a shell, so only the program position is a command;
         // a literal program that cannot run commands through its arguments
-        // leaves nothing to inject (see `go_spawn_call_runs_fixed_program`).
+        // leaves nothing to inject, and a local or field named `exec` is not
+        // the package (see `go_spawn_call_is_benign`).  Re-running the
+        // program's own executable with its own arguments
+        // (`exec.Command(os.Args[0], "-child")`) runs nothing new either.
         if meta.id == "go.cmdi.exec_command"
-            && find_enclosing_call(layer_a_node)
-                .is_some_and(|c| crate::labels::go_spawn_call_runs_fixed_program(c, self.bytes))
+            && find_enclosing_call(layer_a_node).is_some_and(|c| {
+                crate::labels::go_spawn_call_is_benign(c, self.bytes)
+                    || crate::labels::go_spawn_reexecs_self(c, self.bytes, &mut |_| false)
+            })
         {
             return None;
         }

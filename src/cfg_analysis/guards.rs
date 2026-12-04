@@ -37,7 +37,7 @@ pub struct UnguardedSink;
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
 /// the finding to High via `sink_arg_is_source_derived`.
-fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
+pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
     info.taint
         .labels
         .iter()
@@ -59,7 +59,7 @@ fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
 /// the finding to High via `sink_arg_is_source_derived`.
-fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
+pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
     info.taint.labels.iter().any(DataLabel::is_attacker_source)
         && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
 }
@@ -969,7 +969,7 @@ fn is_callee_fragment(
     false
 }
 
-fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
+pub(super) fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
     let def = ssa.value_defs.get(v.0 as usize)?;
     let block = ssa.blocks.get(def.block.0 as usize)?;
     block
@@ -3955,6 +3955,17 @@ fn ident_bound_to_constant(ctx: &AnalysisContext, sink_func: Option<&str>, name:
 /// per-body SSA facts do not resolve, and the bind values sit outside the
 /// payload.
 fn sink_payload_uses_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
+    sink_payload_uses_constant_with(ctx, sink, &|_| false)
+}
+
+/// [`sink_payload_uses_constant`] with `constant_arg` deciding a payload
+/// argument that reads no name and is no string literal, such as a Go
+/// composite literal of literals, which takes the syntax tree to see.
+pub(super) fn sink_payload_uses_constant_with(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    constant_arg: &dyn Fn(usize) -> bool,
+) -> bool {
     let info = &ctx.cfg[sink];
     let positions = match info.call.sink_payload_args.as_deref() {
         Some(p) if !p.is_empty() && payload_positions_aligned(ctx.lang, info) => p,
@@ -3967,7 +3978,7 @@ fn sink_payload_uses_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
             Some(uses) if !uses.is_empty() => uses
                 .iter()
                 .all(|u| ident_bound_to_constant(ctx, sink_func, u)),
-            Some(_) => literal,
+            Some(_) => literal || constant_arg(pos),
             None => false,
         }
     })
