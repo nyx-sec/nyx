@@ -1601,6 +1601,15 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    // Rust `x.chars().filter(PRED).collect()` keeps only the characters
+    // PRED admits: a sanitizer for the sink classes that set is safe for.
+    if lang == "rust"
+        && !labels.iter().any(|l| matches!(l, DataLabel::Sanitizer(_)))
+        && let Some(caps) = call_ast.and_then(|cn| detect_rust_charset_filter_sanitizer(cn, code))
+    {
+        labels.push(DataLabel::Sanitizer(caps));
+    }
+
     // Pattern-based sanitizer synthesis for Go's `strings.Replace` /
     // `strings.ReplaceAll`.  When the call's OLD literal contains a known
     // dangerous payload (shell metachars, path-traversal, HTML, SQL) and
@@ -2998,6 +3007,12 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        charset_binding: if lang == "rust" {
+            rust_charset_binding(ast, code)
+        } else {
+            None
+        },
+        match_guard_alias: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)
@@ -3128,6 +3143,12 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        charset_binding: if lang == "rust" {
+            rust_charset_binding(ast, code)
+        } else {
+            None
+        },
+        match_guard_alias: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)
@@ -3178,4 +3199,27 @@ fn ruby_other_call_outside(stmt: Node, block_call: Node) -> bool {
         stack.extend(n.named_children(&mut c));
     }
     false
+}
+
+/// `let ok = name.chars().all(|c| ...);` with a plain identifier pattern and
+/// a set that is safe for at least one cap.  See [`NodeInfo::charset_binding`].
+fn rust_charset_binding(ast: Node, code: &[u8]) -> Option<Box<CharsetBinding>> {
+    if ast.fkind() != "let_declaration" {
+        return None;
+    }
+    let pattern = ast.child_by_field_name("pattern")?;
+    if pattern.fkind() != "identifier" {
+        return None;
+    }
+    let value = text_of(ast.child_by_field_name("value")?, code)?;
+    let check = crate::taint::charset_allowlist::rust_chars_all_check(&value)?;
+    // A negated value (`let bad = !x.chars().all(..)`) flips the meaning.
+    if check.caps.is_empty() || value.trim_start().starts_with(['!', '(']) {
+        return None;
+    }
+    Some(Box::new(CharsetBinding {
+        result_var: text_of(pattern, code)?,
+        subject: check.subject,
+        caps: check.caps,
+    }))
 }

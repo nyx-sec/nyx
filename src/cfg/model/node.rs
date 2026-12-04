@@ -434,6 +434,19 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_lookup: Option<MembershipLookup>,
 
+    /// Rust: this `let` binds a boolean to a per-character allow-list over a
+    /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
+    /// `if !ok { return }` is the same check as the inline form.  `None`
+    /// everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset_binding: Option<Box<CharsetBinding>>,
+    /// Rust match-guard If node of `let name = match x { v if <guard> => v,
+    /// .. }`: the arm binding `v` the guard tests and the `let` name that
+    /// holds that same value on the guarded edge.  Set only when the arm
+    /// value is the binding itself or a plain owned copy of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_guard_alias: Option<Box<(String, String)>>,
+
     /// True for the `If` node `build_ternary_diamond` creates for the
     /// condition of `x = c ? a : b` / `x = a if c else b`.  Both arms yield
     /// a value, so rules about a branch that should have returned
@@ -480,6 +493,17 @@ pub struct MapStore {
     pub base: String,
     /// Identifiers read by the key expression (empty for a literal key).
     pub key_idents: Vec<String>,
+}
+
+/// See [`NodeInfo::charset_binding`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CharsetBinding {
+    /// Variable holding the boolean result.
+    pub result_var: String,
+    /// The variable whose characters were tested.
+    pub subject: String,
+    /// Caps the admitted character set makes safe.
+    pub caps: crate::labels::Cap,
 }
 
 /// A `map[key]` read whose presence result lands in `result_var`.  See

@@ -755,6 +755,7 @@ pub(super) fn emit_rust_match_guard_if<'a>(
             condition_text: text,
             condition_vars: vars,
             condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
             ..Default::default()
         })
     }
@@ -771,9 +772,45 @@ pub(super) fn emit_rust_match_guard_if<'a>(
             condition_vars: vars,
             condition_tested_vars: Some(tested),
             condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
             ..Default::default()
         })
     }
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+fn rust_match_guard_alias(
+    guard: Node,
+    let_name: &str,
+    code: &[u8],
+) -> Option<Box<(String, String)>> {
+    let arm = guard.parent()?.parent()?;
+    // An earlier arm can take the value without the guard running.
+    if arm
+        .prev_named_sibling()
+        .is_some_and(|p| matches!(p.fkind(), "match_arm" | "last_match_arm"))
+    {
+        return None;
+    }
+    let pattern = arm.child_by_field_name("pattern")?.named_child(0)?;
+    if pattern.fkind() != "identifier" {
+        return None;
+    }
+    let binding = text_of(pattern, code)?;
+    let value: String = text_of(arm.child_by_field_name("value")?, code)?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let copies = [
+        binding.clone(),
+        format!("{binding}.to_string()"),
+        format!("{binding}.to_owned()"),
+        format!("{binding}.clone()"),
+        format!("String::from({binding})"),
+    ];
+    copies
+        .contains(&value)
+        .then(|| Box::new((binding, let_name.to_string())))
 }
 
 /// Decompose an assignment whose RHS is a ternary (`lhs = cond ? a : b`) into

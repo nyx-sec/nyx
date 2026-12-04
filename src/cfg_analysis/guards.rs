@@ -3222,6 +3222,32 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
+/// Caps of the Rust per-character allow-list bound to the condition's lone
+/// variable (`let ok = name.chars().all(..); if !ok`), taken from the
+/// textually last same-function definition of that variable before the
+/// condition, which must be the binding itself.
+fn cond_charset_binding_caps(info: &crate::cfg::NodeInfo, ctx: &AnalysisContext) -> Option<Cap> {
+    let [var] = info.condition_vars.as_slice() else {
+        return None;
+    };
+    let func = info.ast.enclosing_func.as_deref();
+    let mut best: Option<&crate::cfg::NodeInfo> = None;
+    for nidx in ctx.cfg.node_indices() {
+        let n = &ctx.cfg[nidx];
+        if n.taint.defines.as_deref() != Some(var.as_str())
+            || n.ast.enclosing_func.as_deref() != func
+            || n.ast.span.0 >= info.ast.span.0
+        {
+            continue;
+        }
+        if best.is_none_or(|b| b.ast.span.0 < n.ast.span.0) {
+            best = Some(n);
+        }
+    }
+    let binding = best?.charset_binding.as_deref()?;
+    (binding.result_var == *var).then_some(binding.caps)
+}
+
 /// Behaviour-based path-confinement guard recognition for
 /// `cfg-unguarded-sink`.
 ///
@@ -3760,6 +3786,24 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     result.push((idx, Cap::OPEN_REDIRECT));
                 } else if kind == PredicateKind::HostDenylistRejected {
                     result.push((idx, Cap::SSRF));
+                } else if kind == PredicateKind::CharsetAllowlist {
+                    // Rust per-character allow-list: guards only the sink
+                    // classes its admitted set is safe for, from the first
+                    // node on the edge where every character passed.
+                    if let Some(check) =
+                        crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+                        && let Some(succ) =
+                            sole_successor_on_edge(idx, !info.condition_negated, ctx)
+                    {
+                        result.push((succ, check.caps));
+                    }
+                } else if kind == PredicateKind::Unknown
+                    && let Some(caps) = cond_charset_binding_caps(info, ctx)
+                {
+                    // `let ok = name.chars().all(..); if !ok { return }`.
+                    if let Some(succ) = sole_successor_on_edge(idx, !info.condition_negated, ctx) {
+                        result.push((succ, caps));
+                    }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {
                     // Indirect-validator pattern:
                     //   const err = validate(x); if (err) throw …;

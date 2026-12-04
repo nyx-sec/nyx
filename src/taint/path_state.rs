@@ -100,6 +100,13 @@ pub enum PredicateKind {
     /// that is a disjunct of the condition, since a conjunction does not
     /// hold the predicate false on its false edge.
     HostDenylistRejected,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
     /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
     ///
     /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
@@ -217,6 +224,13 @@ pub enum PredicateKind {
     /// also reaches the host name and URL the address was resolved from
     /// (`gethostbyname(parse_url($url, PHP_URL_HOST))`).
     PublicAddressValidated,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
     /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
     ///
     /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
@@ -1342,6 +1356,25 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         return PredicateKind::Unknown;
     }
 
+    // ── Rust per-character allow-list ────────────────────────────────────
+    //
+    // `x.chars().all(|c| ...)`: the admitted set is read and judged per sink
+    // class.  Checked first because the closure body can hold text the
+    // later arms match (`"/._-".contains(c)`).  A scan whose set cannot be
+    // read, or that admits a dangerous character for every class, proves
+    // nothing; neither does one buried in a compound condition, which
+    // names no single tested value.
+    if let Some(check) = crate::taint::charset_allowlist::rust_chars_all_check(text) {
+        return if check.caps.is_empty() {
+            PredicateKind::Unknown
+        } else {
+            PredicateKind::CharsetAllowlist
+        };
+    }
+    if crate::taint::charset_allowlist::mentions_char_scan(text) {
+        return PredicateKind::Unknown;
+    }
+
     let lower = text.to_ascii_lowercase();
 
     // ── Error checks (before null checks: `err != nil` is an error check,
@@ -1518,10 +1551,9 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         || lower.contains("is_int(")
         || lower.contains("is_float(")
         || SAFE_CTYPE_FNS.iter().any(|f| lower.contains(f))
-        // Rust character-class validation: `.chars().all(|c| c.is_ascii_*())`
-        // and similar per-character validations.  Presence of `is_ascii_`
-        // inside an `.all(…)` / `.iter().all(…)` call is a strong validation
-        // signal equivalent to a TypeCheck.
+        // Per-element validations such as `.iter().all(|b| b.is_ascii_*())`.
+        // `.chars().all` and `.bytes().all` never reach here: the
+        // allow-list arm above reads their admitted set.
         || (lower.contains(".all(") && lower.contains("is_ascii_"))
         || (lower.contains(".all(") && lower.contains("is_alphanumeric"))
         || (lower.contains(".all(") && lower.contains("is_numeric("))
@@ -2089,6 +2121,10 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = extract_type_check_target(text);
             (kind, target)
         }
+        PredicateKind::CharsetAllowlist => (
+            kind,
+            crate::taint::charset_allowlist::rust_chars_all_check(text).map(|c| c.subject),
+        ),
         PredicateKind::ShellMetaValidated => {
             // The receiver of `.contains(…)` / `.includes(…)` is the value
             // being validated.  Reuses the validation extractor which already
@@ -3583,6 +3619,36 @@ mod tests {
             classify_condition("ctype_digit($x)"),
             PredicateKind::TypeCheck
         );
+    }
+
+    // ── Rust per-character allow-lists ───────────────────────────────
+
+    #[test]
+    fn classify_rust_charset_allowlist() {
+        let (kind, target) = classify_condition_with_target(
+            "!name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')",
+        );
+        assert_eq!(kind, PredicateKind::CharsetAllowlist);
+        assert_eq!(target.as_deref(), Some("name"));
+        // The closure holds `.contains(`, which must not make it a
+        // membership test on `c`.
+        assert_eq!(
+            classify_condition(
+                "url.chars().all(|c| c.is_ascii_alphanumeric() || \"/._-\".contains(c))"
+            ),
+            PredicateKind::CharsetAllowlist
+        );
+        // A set that is unsafe for every sink class, or cannot be read,
+        // validates nothing (it used to count as a TypeCheck).
+        for text in [
+            "name.chars().all(|c| c.is_ascii_graphic())",
+            "name.chars().all(|c| c.is_alphanumeric() || ALLOWED.contains(&c))",
+            "name.chars().all(|c| c.is_alphanumeric() || c == ';' || c == '/')",
+            "name.trim().chars().all(char::is_alphanumeric)",
+            "!(n.len() < 9 && n.chars().all(char::is_alphanumeric))",
+        ] {
+            assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
+        }
     }
 
     // ── Allowlist target extraction ───────────────────────────────────

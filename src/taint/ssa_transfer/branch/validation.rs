@@ -72,6 +72,70 @@ pub(in crate::taint::ssa_transfer) fn apply_membership_result_narrowing(
     }
 }
 
+/// Branch on a boolean bound to a Rust per-character allow-list
+/// (`let ok = name.chars().all(|c| ...); if !ok { return }`): on the edge
+/// where `ok` holds, clear the caps the admitted set makes safe from the
+/// value that was tested.
+///
+/// The `ok` definition must be the one reaching the branch and must be a
+/// CFG node stamped with [`crate::cfg::CharsetBinding`].  The tested value
+/// is found among the operands of that statement's own instructions, and it
+/// must still be the value `name` holds at the branch, so a reassignment
+/// between the check and the branch keeps its taint.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint::ssa_transfer) fn apply_charset_binding_narrowing(
+    true_state: &mut SsaTaintState,
+    false_state: &mut SsaTaintState,
+    cond_info: &NodeInfo,
+    condition: Option<&constraint::ConditionExpr>,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    block: BlockId,
+) {
+    let [result_name] = cond_info.condition_vars.as_slice() else {
+        return;
+    };
+    let result_val = match condition {
+        Some(constraint::ConditionExpr::BoolTest { var, .. }) => Some(*var),
+        _ => reaching_def_at_block_end(result_name, ssa, block),
+    };
+    let Some(def) = result_val.and_then(|v| ssa.value_defs.get(v.0 as usize)) else {
+        return;
+    };
+    if def.var_name.as_deref() != Some(result_name.as_str()) {
+        return;
+    }
+    let Some(binding) = cfg
+        .node_weight(def.cfg_node)
+        .and_then(|n| n.charset_binding.as_deref())
+    else {
+        return;
+    };
+    if binding.result_var != *result_name {
+        return;
+    }
+    let Some(subject) = reaching_def_at_block_end(&binding.subject, ssa, block) else {
+        return;
+    };
+    // Operands read by the binding statement's instructions.
+    let stmt = def.cfg_node;
+    let tested = ssa.blocks.iter().flat_map(|b| b.body.iter()).any(|inst| {
+        ssa.value_defs
+            .get(inst.value.0 as usize)
+            .is_some_and(|d| d.cfg_node == stmt)
+            && inst.uses_iter().contains(&subject)
+    });
+    if !tested {
+        return;
+    }
+    let passing = if cond_info.condition_negated {
+        false_state
+    } else {
+        true_state
+    };
+    clear_value_cap(passing, subject, binding.caps);
+}
+
 /// Whether some statement in the lookup's function stores a tainted key into
 /// the looked-up map.  Key identifiers with no definition in the function
 /// (constants, package-level names) are not request data.  Stores made by
