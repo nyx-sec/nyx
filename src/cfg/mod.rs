@@ -128,6 +128,10 @@ use imports::{
     collect_python_noreturn_imports, extract_import_bindings, extract_local_import_view,
     extract_promisify_aliases, extract_python_import_paths, rust_bare_join_crate_prefix,
 };
+pub(crate) use imports::{
+    enter_go_function, go_import_at, go_import_binding, go_imports, go_package_names,
+    with_go_imports,
+};
 #[cfg(not(feature = "dynamic"))]
 use literals::extract_php_arg_const_names;
 use literals::go_leading_arg_is_context;

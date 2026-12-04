@@ -3,13 +3,13 @@
 use super::matching::{CalleeView, match_suffix_cs, starts_with_cs};
 #[cfg(not(feature = "dynamic"))]
 use super::matching::{head_end, same_bytes};
-use super::receivers::{aliased_receiver_text, is_python_lang};
+use super::receivers::{aliased_receiver_text, import_qualified_texts};
 use super::registry::{label_index_bucketed, label_index_for};
 #[cfg(not(feature = "dynamic"))]
 use super::rust;
 use super::{
     Cap, DataLabel, POLYMORPHIC_DECODE, RuntimeLabelRule, go, is_excluded, normalize_chained_call,
-    python_import_qualified, receiver_alias_prefix,
+    receiver_alias_prefix,
 };
 use smallvec::SmallVec;
 
@@ -29,11 +29,12 @@ use smallvec::SmallVec;
 /// literal text matches nothing.
 pub fn classify(lang: &str, text: &str, extra: Option<&[RuntimeLabelRule]>) -> Option<DataLabel> {
     let direct = classify_aliased(lang, text, extra);
-    if direct.is_some() || !is_python_lang(lang) {
+    if direct.is_some() {
         return direct;
     }
-    let qualified = python_import_qualified(text)?;
-    classify_aliased(lang, &qualified, extra)
+    import_qualified_texts(lang, text)
+        .iter()
+        .find_map(|qualified| classify_aliased(lang, qualified, extra))
 }
 
 /// [`classify_text`], retried on the receiver-aliased text when the literal
@@ -227,9 +228,7 @@ pub fn classify_all(
     extra: Option<&[RuntimeLabelRule]>,
 ) -> SmallVec<[DataLabel; 2]> {
     let mut out = classify_all_aliased(lang, text, extra);
-    if is_python_lang(lang)
-        && let Some(qualified) = python_import_qualified(text)
-    {
+    for qualified in import_qualified_texts(lang, text) {
         for label in classify_all_aliased(lang, &qualified, extra) {
             if !out.contains(&label) {
                 out.push(label);
