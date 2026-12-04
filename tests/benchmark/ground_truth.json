@@ -3,7 +3,7 @@
   "metadata": {
     "description": "Nyx benchmark ground truth",
     "created": "2026-03-20",
-    "corpus_size": 1279
+    "corpus_size": 1302
   },
   "cases": [
     {
@@ -2540,7 +2540,7 @@
     },
     {
       "case_id": "go-safe-004",
-      "file": "go/safe/safe_non_security_sink.go",
+      "file": "go/safe/safe_quoted_log_record.go",
       "language": "go",
       "is_vulnerable": false,
       "vuln_class": "safe",
@@ -2556,11 +2556,11 @@
       "expected_sink_lines": [],
       "expected_source_lines": [],
       "tags": [
-        "non-security-sink",
+        "quoted-log-record",
         "log-printf"
       ],
       "disabled": false,
-      "notes": "User input flows to log.Printf and length output; no security-sensitive sink"
+      "notes": "The plain-text logger formats the request value with %q, escaping record delimiters."
     },
     {
       "case_id": "go-safe-005",
@@ -41872,6 +41872,42 @@
       ],
       "disabled": false,
       "notes": "The canonical path is checked against a root taken from another header. Safe twin: rust-safe-canonical-strip-prefix-is-err-001."
+    },
+    {
+      "case_id": "go-log_injection-001",
+      "file": "go/log_injection/unescaped_request_value.go",
+      "language": "go",
+      "is_vulnerable": true,
+      "vuln_class": "log_injection",
+      "cwe": "CWE-117",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-log-injection"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "LOW",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          11,
+          11
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          10,
+          10
+        ]
+      ],
+      "tags": [
+        "raw-log-record",
+        "log-printf"
+      ],
+      "disabled": false,
+      "notes": "The plain-text logger writes request data with %s. Embedded record delimiters survive."
     }
   ]
 }
