@@ -1,5 +1,5 @@
 use super::config::AuthAnalysisRules;
-use super::model::{AuthCheck, AuthCheckKind, AuthorizationModel, CallSite, Framework};
+use super::model::{AuthCheck, AuthCheckKind, AuthorizationModel, CallSite, ClosureArg, Framework};
 use crate::utils::project::{FrameworkContext, rust_file_imports_web_framework};
 use std::collections::HashMap;
 use std::path::Path;
@@ -164,37 +164,49 @@ pub fn extract_authorization_model(
         mark_internal_python_helpers(&mut model);
     }
     if lang == "go" {
-        mark_admin_wrapped_closures(&mut model, tree.root_node(), bytes);
+        mark_admin_wrapped_closures(&mut model, tree.root_node(), bytes, rules);
     }
 
     model
 }
 
-/// Go middleware written in the same file: `func adminOnly(next
-/// http.HandlerFunc) http.HandlerFunc` whose body calls `next` only behind an
-/// admin check of the caller's role.  A function literal passed to it in
-/// that position runs only for an admin, so its byte range joins the
-/// caller's `admin_gated_spans`.
+/// Function literals handed to an admin-only wrapper run only for an admin,
+/// so their byte ranges join the caller's `admin_gated_spans`.  A wrapper is
+/// either named as an admin guard (`RequireAdmin(func(w, r) { .. })`) or is
+/// Go middleware written in the same file, `func withAdmin(next
+/// http.HandlerFunc) http.HandlerFunc`, whose body uses `next` only to call
+/// it behind an admin check of the caller's role.  A caller that declares a
+/// local of the wrapper's name calls that local instead.
 fn mark_admin_wrapped_closures(
     model: &mut AuthorizationModel,
     root: tree_sitter::Node<'_>,
     bytes: &[u8],
+    rules: &AuthAnalysisRules,
 ) {
-    if model.units.iter().all(|u| u.admin_gated_spans.is_empty()) {
+    if model.units.iter().all(|u| u.closure_args.is_empty()) {
         return;
     }
-    let params_of = go_scope::top_level_function_params(root, bytes);
-    // Wrapper name to the argument positions whose function it calls only
-    // behind the admin check.
+    // Named guards first, so a same-file wrapper that hands its parameter to
+    // one inside a function literal is admin-only below.
+    mark_gated_closures(model, root, bytes, |c| rules.is_admin_guard(&c.callee, &[]));
+    let functions = go_scope::top_level_functions(root, bytes);
+    // Same-file wrapper name to the argument positions whose function it
+    // calls only behind the admin check.
     let mut wrappers: HashMap<String, Vec<usize>> = HashMap::new();
     for unit in &model.units {
+        if unit.admin_gated_spans.is_empty() {
+            continue;
+        }
         let Some(name) = unit.name.as_deref() else {
             continue;
         };
-        let Some(params) = params_of.get(name) else {
+        let Some((decl, params)) = functions.get(name) else {
             continue;
         };
-        if unit.admin_gated_spans.is_empty() {
+        let Some(body) = decl.child_by_field_name("body") else {
+            continue;
+        };
+        if decl.start_byte() < unit.span.0 || decl.end_byte() > unit.span.1 {
             continue;
         }
         let gated = |s: (usize, usize)| {
@@ -206,11 +218,7 @@ fn mark_admin_wrapped_closures(
             if param.is_empty() || param == "_" {
                 continue;
             }
-            let serve = format!("{param}.ServeHTTP");
-            let calls_param = |c: &CallSite| c.name == *param || c.name == serve;
-            // Every call of the parameter must sit behind the check.
-            let mut calls = unit.call_sites.iter().filter(|c| calls_param(c)).peekable();
-            if calls.peek().is_some() && calls.all(|c| gated(c.span)) {
+            if go_scope::param_only_called_where(body, param, bytes, gated) {
                 wrappers.entry(name.to_string()).or_default().push(idx);
             }
         }
@@ -218,14 +226,27 @@ fn mark_admin_wrapped_closures(
     if wrappers.is_empty() {
         return;
     }
+    mark_gated_closures(model, root, bytes, |c| {
+        wrappers
+            .get(&c.callee)
+            .is_some_and(|indexes| indexes.contains(&c.index))
+    });
+}
+
+/// Add to each unit's `admin_gated_spans` the function literals it passes to
+/// a wrapper `is_gate` accepts, unless the unit shadows the wrapper's name.
+fn mark_gated_closures(
+    model: &mut AuthorizationModel,
+    root: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    is_gate: impl Fn(&ClosureArg) -> bool,
+) {
     for unit in &mut model.units {
         let spans: Vec<(usize, usize)> = unit
             .closure_args
             .iter()
             .filter(|c| {
-                wrappers
-                    .get(&c.callee)
-                    .is_some_and(|indexes| indexes.contains(&c.index))
+                is_gate(c) && !go_scope::name_shadowed_around(root, c.span, &c.callee, bytes)
             })
             .map(|c| c.span)
             .collect();

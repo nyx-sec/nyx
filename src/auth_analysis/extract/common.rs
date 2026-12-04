@@ -44,7 +44,9 @@ use identity::{
 #[cfg(test)]
 use identity::{is_self_actor_type_text, is_self_scoped_session_base_text};
 use nextauth::body_returns_nextauth_options;
-use ownership::{collect_sql_authorized_binding, detect_ownership_equality_check};
+use ownership::{
+    collect_sql_authorized_binding, detect_go_actor_equality_guard, detect_ownership_equality_check,
+};
 #[cfg(test)]
 pub(super) use ownership::{is_owner_field_subject, is_self_actor_subject};
 #[cfg(test)]
@@ -811,10 +813,38 @@ struct UnitState<'a> {
     /// Go: the SQL statement behind `row := db.QueryRow(LIT, ..)`.  `None`
     /// marks a name also bound to something else.
     sql_result_vars: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: the lookup behind `err := row.Scan(&x)` when that is a direct
+    /// statement of the function body and the last binding of `err` so far.
+    sql_scan_errors: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: the lookup a count or flag was scanned from by a direct statement
+    /// of the function body, while nothing else has written the local.
+    sql_scan_values: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: for a local a lookup's `Scan` wrote, the bind values that pick the
+    /// lookup's row.  `None` once something else may have written the local,
+    /// or when the row filters are unknown.
+    sql_scan_keys: HashMap<String, Option<Vec<ValueRef>>>,
     /// See [`AnalysisUnit::admin_gated_spans`].
     admin_gated_spans: Vec<(usize, usize)>,
     /// See [`AnalysisUnit::closure_args`].
     closure_args: Vec<crate::auth_analysis::model::ClosureArg>,
+}
+
+/// Go facts read from SQL lookups and the guards built on them.  Kept out of
+/// `collect_unit_state`, whose stack frame is paid once per level of a deeply
+/// nested expression.
+#[inline(never)]
+fn collect_go_node_facts(node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+    match node.kind() {
+        "if_statement" => {
+            sql::detect_actor_role_guard(node, bytes, state);
+            detect_go_actor_equality_guard(node, bytes, state);
+            sql::detect_sql_lookup_gate(node, bytes, state);
+        }
+        "short_var_declaration" | "assignment_statement" | "var_spec" => {
+            sql::collect_sql_result_binding(node, bytes, state);
+        }
+        _ => {}
+    }
 }
 
 fn collect_unit_state(
@@ -860,9 +890,6 @@ fn collect_unit_state(
                 collect_condition(condition, bytes, rules, state);
             }
             detect_ownership_equality_check(node, bytes, state);
-            if rules.is_go_lang() {
-                sql::detect_actor_role_guard(node, bytes, state);
-            }
         }
         "conditional_expression" => collect_condition(node, bytes, rules, state),
         "let_declaration" => {
@@ -926,9 +953,6 @@ fn collect_unit_state(
                 collect_non_sink_binding(node, bytes, rules, state);
                 collect_row_population(node, bytes, state);
                 collect_row_derived_binding(node, bytes, state);
-                if rules.is_go_lang() {
-                    sql::collect_sql_result_binding(node, bytes, state);
-                }
             }
             // Ruby `@issue = Issue.find(params[:id])` is the canonical
             // controller idiom: instance-variable assignment whose RHS
@@ -971,6 +995,9 @@ fn collect_unit_state(
             collect_trpc_ctx_param(node, bytes, state);
         }
         _ => {}
+    }
+    if rules.is_go_lang() {
+        collect_go_node_facts(node, bytes, state);
     }
 
     // O(1) per-node shallow value-ref emission, then descend.

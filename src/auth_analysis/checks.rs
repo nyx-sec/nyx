@@ -475,10 +475,14 @@ fn op_is_admin_gated(unit: &AnalysisUnit, op: &SensitiveOperation) -> bool {
 /// the caller's own id selects the rows: it fills a placeholder of the
 /// `WHERE`, `ON` or `FROM` part (`DELETE FROM items WHERE id = ? AND
 /// owner_id = ?`).  A value written by `UPDATE .. SET owner_id = ?` selects
-/// nothing.  `None` when the statement or its binds are unknown.
+/// nothing, and neither does a filter the `WHERE` joins with `OR`.  `None`
+/// when the statement or its binds are unknown.
 fn sql_actor_pin(op: &SensitiveOperation, unit: &AnalysisUnit) -> Option<bool> {
     let sql = op.sql.as_ref()?;
     let binds = sql.binds.as_ref()?;
+    if !sql.statement.filters_all_hold() {
+        return Some(false);
+    }
     let is_actor = |ordinal: usize| {
         binds.get(ordinal).is_some_and(|refs| {
             refs.iter()
@@ -981,11 +985,13 @@ fn fetch_site_is_authorised_elsewhere(unit: &AnalysisUnit, line: usize, args: &[
     }
     // A SQL lookup by a secret token (`SELECT user_id FROM reset_tokens WHERE
     // token = ?`): holding the token is the grant to that row.
-    if unit
-        .operations
-        .iter()
-        .any(|o| o.line == line && o.kind == OperationKind::TokenLookup && o.sql.is_some())
-    {
+    if unit.operations.iter().any(|o| {
+        o.line == line
+            && o.kind == OperationKind::TokenLookup
+            && o.sql
+                .as_ref()
+                .is_some_and(|sql| sql.statement.is_secret_keyed())
+    }) {
         return true;
     }
     let modelled = unit

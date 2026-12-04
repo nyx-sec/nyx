@@ -10,7 +10,7 @@ import (
 
 var db *sql.DB
 
-func adminOnly(next http.HandlerFunc) http.HandlerFunc {
+func withAdminSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var role string
 		token := r.Header.Get("Authorization")
@@ -27,7 +27,7 @@ func adminOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func PurgeAccount(w http.ResponseWriter, r *http.Request) {
-	handler := adminOnly(func(w http.ResponseWriter, r *http.Request) {
+	handler := withAdminSession(func(w http.ResponseWriter, r *http.Request) {
 		accountID := r.URL.Query().Get("account_id")
 		db.Exec("DELETE FROM accounts WHERE id = ?", accountID)
 		w.WriteHeader(http.StatusNoContent)

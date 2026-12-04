@@ -396,13 +396,14 @@ fn collect_consts(decl: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
     }
 }
 
-/// Parameter names of the file's top-level functions, one entry per
-/// position (an unnamed parameter is `""`).  Unlike the unit's own `params`,
-/// nothing is filtered out, so a call argument's index finds its parameter.
-pub(super) fn top_level_function_params(
-    root: Node<'_>,
+/// The file's top-level functions by name, with their parameter names, one
+/// entry per position (an unnamed parameter is `""`).  Unlike the unit's own
+/// `params`, nothing is filtered out, so a call argument's index finds its
+/// parameter.
+pub(super) fn top_level_functions<'t>(
+    root: Node<'t>,
     bytes: &[u8],
-) -> HashMap<String, Vec<String>> {
+) -> HashMap<String, (Node<'t>, Vec<String>)> {
     let mut out = HashMap::new();
     for decl in named_children(root) {
         if decl.kind() != "function_declaration" {
@@ -431,9 +432,87 @@ pub(super) fn top_level_function_params(
                 names.push(String::new());
             }
         }
-        out.insert(text(name, bytes), names);
+        out.insert(text(name, bytes), (decl, names));
     }
     out
+}
+
+/// Every use of `param` in `body` is a call of it (`next(w, r)`,
+/// `next.ServeHTTP(w, r)`) whose byte range satisfies `gated`, and there is
+/// at least one.  Returning, storing or passing the parameter on lets the
+/// handler it holds run some other way.
+pub(super) fn param_only_called_where(
+    body: Node<'_>,
+    param: &str,
+    bytes: &[u8],
+    gated: impl Fn((usize, usize)) -> bool,
+) -> bool {
+    let mut called = false;
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" && node_str(node, bytes) == param {
+            match call_of_handler_use(node, bytes) {
+                Some(call) if gated((call.start_byte(), call.end_byte())) => called = true,
+                _ => return false,
+            }
+            continue;
+        }
+        for idx in 0..node.named_child_count() {
+            if let Some(child) = node.named_child(idx as u32) {
+                stack.push(child);
+            }
+        }
+    }
+    called
+}
+
+/// The call `ident` is the callee of: `ident(..)` or `ident.ServeHTTP(..)`.
+fn call_of_handler_use<'t>(ident: Node<'t>, bytes: &[u8]) -> Option<Node<'t>> {
+    let parent = ident.parent()?;
+    let callee = match parent.kind() {
+        "call_expression" => ident,
+        "selector_expression"
+            if parent.child_by_field_name("operand") == Some(ident)
+                && parent
+                    .child_by_field_name("field")
+                    .is_some_and(|f| node_str(f, bytes) == "ServeHTTP") =>
+        {
+            parent
+        }
+        _ => return None,
+    };
+    let call = if callee == ident {
+        parent
+    } else {
+        callee.parent()?
+    };
+    (call.kind() == "call_expression" && call.child_by_field_name("function") == Some(callee))
+        .then_some(call)
+}
+
+/// Some function around `span` (the function literal itself excluded)
+/// declares a local or parameter called `name`, so a call of `name` there
+/// does not reach the package-level function of that name.
+pub(super) fn name_shadowed_around(
+    root: Node<'_>,
+    span: (usize, usize),
+    name: &str,
+    bytes: &[u8],
+) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(span.0, span.1) else {
+        return true;
+    };
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) && declared_names(parent, bytes).contains(name)
+        {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// Every name a function declares for itself: parameters, results, receiver,

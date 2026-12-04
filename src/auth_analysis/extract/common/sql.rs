@@ -5,11 +5,14 @@
 //! id)` deletes a row whatever the receiver is called, and the verb, not the
 //! method name, says whether the call reads or writes.
 
-use super::ownership::branch_has_early_exit;
+use super::ownership::{
+    binary_operands, binary_operator_text, chain_terms, enclosing_function_body,
+    go_exit_guard_body, unwrap_parens_local,
+};
 use super::rows::{note_row_derived, record_row_binding};
 use super::{UnitState, call_name, extract_value_refs, named_children, span, text};
 use crate::auth_analysis::config::{names_privileged_role, strip_quotes};
-use crate::auth_analysis::model::{SqlCall, ValueRef};
+use crate::auth_analysis::model::{AuthCheck, AuthCheckKind, SqlCall, ValueRef};
 use crate::auth_analysis::sql_semantics::{SqlStatement, SqlVerb, parse_sql_statement};
 use crate::labels::bare_method_name;
 use tree_sitter::Node;
@@ -126,7 +129,10 @@ pub(super) fn sql_call(
 
 /// `row := db.QueryRow(LIT, ..)`, `rows, err := db.Query(LIT, ..)`: remember
 /// the statement behind the result so a later `row.Scan(&x)` can be read.
-/// A name bound to anything else forgets it.
+/// `err := row.Scan(&x)` as a direct statement of the function body: remember
+/// which lookup the error reports on.  Every other name the statement binds
+/// forgets what it held, so a later `if err != nil` is only read against the
+/// lookup when that lookup is the last thing bound to `err`.
 pub(super) fn collect_sql_result_binding(node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
     let (Some(left), Some(right)) = (
         node.child_by_field_name("left")
@@ -136,19 +142,274 @@ pub(super) fn collect_sql_result_binding(node: Node<'_>, bytes: &[u8], state: &m
     ) else {
         return;
     };
-    let Some(name) = named_children_or_self(left)
-        .first()
-        .filter(|n| n.kind() == "identifier")
-        .map(|n| text(*n, bytes))
-    else {
-        return;
-    };
+    let names = named_children_or_self(left);
     let rhs = named_children_or_self(right);
-    let result = match rhs.as_slice() {
-        [call] if call.kind() == "call_expression" => sql_result_of_call(*call, bytes, state),
+    let call = match rhs.as_slice() {
+        [call] if call.kind() == "call_expression" => Some(*call),
         _ => None,
     };
-    state.sql_result_vars.insert(name, result);
+    let result = call.and_then(|call| sql_result_of_call(call, bytes, state));
+    let scan_error = match (names.as_slice(), call) {
+        ([_], Some(call)) if enclosing_function_body(node).is_some() => {
+            scan_source(call, bytes, state)
+        }
+        _ => None,
+    };
+    for (idx, name) in names.iter().enumerate() {
+        if name.kind() != "identifier" {
+            continue;
+        }
+        let name = text(*name, bytes);
+        let first = idx == 0;
+        state
+            .sql_result_vars
+            .insert(name.clone(), if first { result.clone() } else { None });
+        state
+            .sql_scan_errors
+            .insert(name.clone(), if first { scan_error.clone() } else { None });
+        if let Some(keys) = state.sql_scan_keys.get_mut(&name) {
+            *keys = None;
+        }
+        state.sql_scan_values.insert(name, None);
+    }
+}
+
+/// The lookup a `Scan` call reads: `db.QueryRow(LIT, ..).Scan(..)`, or
+/// `row.Scan(..)` for a `row` bound to one.
+fn scan_source(call: Node<'_>, bytes: &[u8], state: &UnitState) -> Option<SqlCall> {
+    let function = call.child_by_field_name("function")?;
+    if function.kind() != "selector_expression"
+        || function
+            .child_by_field_name("field")
+            .is_none_or(|f| text(f, bytes) != "Scan")
+    {
+        return None;
+    }
+    let operand = function.child_by_field_name("operand")?;
+    match operand.kind() {
+        "call_expression" => sql_result_of_call(operand, bytes, state),
+        "identifier" => state
+            .sql_result_vars
+            .get(&text(operand, bytes))
+            .cloned()
+            .flatten(),
+        _ => None,
+    }
+}
+
+/// `&x` arguments of a call other than a lookup's `Scan` may change `x`, so a
+/// count or flag scanned into `x` earlier no longer says what the lookup
+/// found.
+pub(super) fn forget_address_taken_scan_values(
+    args: &[Node<'_>],
+    bytes: &[u8],
+    state: &mut UnitState,
+) {
+    if state.sql_scan_values.is_empty() && state.sql_scan_keys.is_empty() {
+        return;
+    }
+    for arg in args {
+        let Some(name) = scan_target_name(*arg, bytes) else {
+            continue;
+        };
+        if let Some(value) = state.sql_scan_values.get_mut(&name) {
+            *value = None;
+        }
+        if let Some(keys) = state.sql_scan_keys.get_mut(&name) {
+            *keys = None;
+        }
+    }
+}
+
+/// Go: an `if` that leaves the function when a lookup pinned to the caller
+/// finds no row.  `err := db.QueryRow("SELECT 1 FROM members WHERE user_id =
+/// ? AND project_id = ?", me, projectID).Scan(&one)` followed by `if err !=
+/// nil { return }`, the same check written in the `if` initializer, or a
+/// count or flag scanned out of it (`if n == 0 { return }`, `if !ok {
+/// return }`).
+///
+/// One filter of the statement is bound to the caller's own id, so a row
+/// exists only when the caller is tied to the values of the other filters,
+/// and the rest of the function runs only then.  Records a membership check
+/// on those values at the `if` line.  A lookup whose result is not tested,
+/// or tested by a nested or falling-through `if`, covers nothing.
+pub(super) fn detect_sql_lookup_gate(if_node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+    if state.self_actor_id_vars.is_empty() {
+        return;
+    }
+    let Some(condition) = if_node.child_by_field_name("condition") else {
+        return;
+    };
+    if go_exit_guard_body(if_node, bytes).is_none() {
+        return;
+    }
+    // `if err := row.Scan(&x); err != nil { .. }`
+    let initializer = if_node
+        .child_by_field_name("initializer")
+        .and_then(|init| scan_error_binding(init, bytes, state));
+    let mut subjects = Vec::new();
+    for term in chain_terms(condition, "||", bytes) {
+        let source = if let Some(name) = name_compared_with_nil(term, bytes) {
+            match &initializer {
+                Some((error, sql)) if *error == name => Some(sql.clone()),
+                _ => state.sql_scan_errors.get(&name).cloned().flatten(),
+            }
+        } else if let Some(name) = name_tested_empty(term, bytes) {
+            state.sql_scan_values.get(&name).cloned().flatten()
+        } else {
+            None
+        };
+        if let Some(sql) = source {
+            subjects.extend(caller_scoped_binds(&sql, state));
+        }
+    }
+    if subjects.is_empty() {
+        return;
+    }
+    state.auth_checks.push(AuthCheck {
+        kind: AuthCheckKind::Membership,
+        callee: "(sql lookup gate)".into(),
+        subjects,
+        span: span(if_node),
+        line: if_node.start_position().row + 1,
+        args: Vec::new(),
+        condition_text: Some(text(condition, bytes)),
+        is_route_level: false,
+        dominates_body: false,
+    });
+}
+
+/// `err := row.Scan(&x)` or `err = row.Scan(&x)`: the error name and the
+/// lookup it reports on.
+fn scan_error_binding(
+    node: Node<'_>,
+    bytes: &[u8],
+    state: &UnitState,
+) -> Option<(String, SqlCall)> {
+    if !matches!(
+        node.kind(),
+        "short_var_declaration" | "assignment_statement"
+    ) {
+        return None;
+    }
+    let left = named_children_or_self(node.child_by_field_name("left")?);
+    let right = named_children_or_self(node.child_by_field_name("right")?);
+    let ([name], [call]) = (left.as_slice(), right.as_slice()) else {
+        return None;
+    };
+    if name.kind() != "identifier" || call.kind() != "call_expression" {
+        return None;
+    }
+    Some((text(*name, bytes), scan_source(*call, bytes, state)?))
+}
+
+/// `err != nil` or `nil != err`: the name compared.
+fn name_compared_with_nil(term: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if term.kind() != "binary_expression"
+        || binary_operator_text(term, bytes).as_deref() != Some("!=")
+    {
+        return None;
+    }
+    let (left, right) = binary_operands(term)?;
+    let (left, right) = (unwrap_parens_local(left), unwrap_parens_local(right));
+    match (left.kind(), right.kind()) {
+        ("identifier", "nil") => Some(text(left, bytes)),
+        ("nil", "identifier") => Some(text(right, bytes)),
+        _ => None,
+    }
+}
+
+/// A test that holds when a scanned count or flag says the lookup found
+/// nothing: `!found`, `n == 0`, `n < 1`, `n <= 0`, `found == false`.
+fn name_tested_empty(term: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if term.kind() == "unary_expression" {
+        let operator = term.child_by_field_name("operator")?;
+        let operand = unwrap_parens_local(term.child_by_field_name("operand")?);
+        return (text(operator, bytes) == "!" && operand.kind() == "identifier")
+            .then(|| text(operand, bytes));
+    }
+    if term.kind() != "binary_expression" {
+        return None;
+    }
+    let operator = binary_operator_text(term, bytes)?;
+    let (left, right) = binary_operands(term)?;
+    let (left, right) = (unwrap_parens_local(left), unwrap_parens_local(right));
+    let literal = |n: Node<'_>| (n.kind() != "identifier").then(|| text(n, bytes));
+    let (name, literal, operator) = match (left.kind(), literal(right), literal(left)) {
+        ("identifier", Some(lit), _) => (text(left, bytes), lit, operator),
+        (_, _, Some(lit)) if right.kind() == "identifier" => {
+            // `0 == n` reads as `n == 0`; `1 > n` as `n < 1`.
+            let flipped = match operator.as_str() {
+                ">" => "<".to_string(),
+                ">=" => "<=".to_string(),
+                other => other.to_string(),
+            };
+            (text(right, bytes), lit, flipped)
+        }
+        _ => return None,
+    };
+    matches!(
+        (operator.as_str(), literal.as_str()),
+        ("==", "0") | ("==", "false") | ("<", "1") | ("<=", "0")
+    )
+    .then_some(name)
+}
+
+/// The bind values a `SELECT` ties to the caller: when one row filter is
+/// bound to the caller's own id and every filter must hold, the values of
+/// its other row filters.
+fn caller_scoped_binds(sql: &SqlCall, state: &UnitState) -> Vec<ValueRef> {
+    let Some(binds) = sql.binds.as_ref() else {
+        return Vec::new();
+    };
+    if sql.statement.verb != SqlVerb::Select || !sql.statement.filters_all_hold() {
+        return Vec::new();
+    }
+    let is_caller = |r: &ValueRef| r.base.is_none() && state.self_actor_id_vars.contains(&r.name);
+    let mut pinned = false;
+    let mut others = Vec::new();
+    for ordinal in sql.statement.filter_ordinals() {
+        let Some(refs) = binds.get(ordinal) else {
+            continue;
+        };
+        if !refs.is_empty() && refs.iter().all(is_caller) {
+            pinned = true;
+        } else {
+            others.extend(refs.iter().filter(|r| !is_caller(r)).cloned());
+        }
+    }
+    if pinned { others } else { Vec::new() }
+}
+
+/// The bind values that pick the row of a `SELECT` whose every row filter
+/// must hold: the row a later `Scan` reads is the one those values name.
+fn row_filter_binds(sql: &SqlCall) -> Option<Vec<ValueRef>> {
+    let binds = sql.binds.as_ref()?;
+    if sql.statement.verb != SqlVerb::Select || !sql.statement.filters_all_hold() {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for ordinal in sql.statement.filter_ordinals() {
+        keys.extend(binds.get(ordinal)?.iter().cloned());
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// The statement a call sits in, when the call is the whole expression of
+/// it or the value it binds (`db.QueryRow(..).Scan(&n)`, `err :=
+/// row.Scan(&n)`).
+fn statement_of_call(call: Node<'_>) -> Option<Node<'_>> {
+    let mut node = call;
+    loop {
+        let parent = node.parent()?;
+        match parent.kind() {
+            "expression_statement" | "short_var_declaration" | "assignment_statement" => {
+                return Some(parent);
+            }
+            "expression_list" | "parenthesized_expression" => node = parent,
+            _ => return None,
+        }
+    }
 }
 
 fn named_children_or_self(node: Node<'_>) -> Vec<Node<'_>> {
@@ -221,6 +482,17 @@ pub(super) fn collect_scan_targets(node: Node<'_>, bytes: &[u8], state: &mut Uni
         }
         _ => None,
     };
+    // A count or flag scanned by a direct statement of the function body
+    // says whether the lookup found a row; `detect_sql_lookup_gate` reads
+    // a later test of it.
+    let top_level = statement_of_call(node).is_some_and(|s| enclosing_function_body(s).is_some());
+    let keys = source.as_ref().and_then(row_filter_binds);
+    for name in targets.iter().flatten() {
+        state
+            .sql_scan_values
+            .insert(name.clone(), source.clone().filter(|_| top_level));
+        state.sql_scan_keys.insert(name.clone(), keys.clone());
+    }
     let Some(source) = source else {
         return;
     };
@@ -326,52 +598,34 @@ pub(super) fn detect_actor_role_guard(if_node: Node<'_>, bytes: &[u8], state: &m
     ) else {
         return;
     };
-    // A Go block wraps its statements in a `statement_list`.
-    let statements = match named_children(consequence).as_slice() {
-        [list] if list.kind() == "statement_list" => *list,
-        _ => consequence,
+    let some_term = |joiner: &str, op: &str| {
+        chain_terms(condition, joiner, bytes)
+            .into_iter()
+            .any(|term| compares_admin_role(term, op, bytes, state))
     };
-    if terms_hold_admin_role(condition, "||", "!=", bytes, state)
-        && branch_has_early_exit(statements, bytes)
-        && let Some(body) = enclosing_function_body(if_node)
+    if some_term("||", "!=")
+        && let Some(body) = go_exit_guard_body(if_node, bytes)
     {
         state
             .admin_gated_spans
             .push((if_node.end_byte(), body.end_byte()));
-    } else if terms_hold_admin_role(condition, "&&", "==", bytes, state) {
+    } else if some_term("&&", "==") {
         state.admin_gated_spans.push(span(consequence));
     }
 }
 
-/// Some term of a `joiner`-chain compares the caller's role with `op` against
-/// a privileged role literal.
-fn terms_hold_admin_role(
-    node: Node<'_>,
-    joiner: &str,
-    op: &str,
-    bytes: &[u8],
-    state: &UnitState,
-) -> bool {
-    let node = unwrap_parens(node);
-    if node.kind() != "binary_expression" {
+/// `term` compares the caller's role with `op` against a privileged role
+/// literal: `role != "admin"`, `"admin" == role`.
+fn compares_admin_role(term: Node<'_>, op: &str, bytes: &[u8], state: &UnitState) -> bool {
+    if term.kind() != "binary_expression"
+        || binary_operator_text(term, bytes).as_deref() != Some(op)
+    {
         return false;
     }
-    let (Some(left), Some(right), Some(operator)) = (
-        node.child_by_field_name("left"),
-        node.child_by_field_name("right"),
-        node.child_by_field_name("operator"),
-    ) else {
+    let Some((left, right)) = binary_operands(term) else {
         return false;
     };
-    let operator = text(operator, bytes);
-    if operator == joiner {
-        return terms_hold_admin_role(left, joiner, op, bytes, state)
-            || terms_hold_admin_role(right, joiner, op, bytes, state);
-    }
-    if operator != op {
-        return false;
-    }
-    let (left, right) = (unwrap_parens(left), unwrap_parens(right));
+    let (left, right) = (unwrap_parens_local(left), unwrap_parens_local(right));
     let is_role =
         |n: Node<'_>| n.kind() == "identifier" && state.actor_role_vars.contains(&text(n, bytes));
     let is_admin_literal = |n: Node<'_>| {
@@ -381,33 +635,4 @@ fn terms_hold_admin_role(
         ) && names_privileged_role(&strip_quotes(&text(n, bytes)))
     };
     (is_role(left) && is_admin_literal(right)) || (is_role(right) && is_admin_literal(left))
-}
-
-fn unwrap_parens(node: Node<'_>) -> Node<'_> {
-    let mut node = node;
-    while node.kind() == "parenthesized_expression" {
-        match node.named_child(0) {
-            Some(inner) => node = inner,
-            None => break,
-        }
-    }
-    node
-}
-
-/// The body block when `stmt` is a direct statement of a function or
-/// function literal body.
-fn enclosing_function_body(stmt: Node<'_>) -> Option<Node<'_>> {
-    let mut parent = stmt.parent()?;
-    if parent.kind() == "statement_list" {
-        parent = parent.parent()?;
-    }
-    if parent.kind() != "block" {
-        return None;
-    }
-    let function = parent.parent()?;
-    matches!(
-        function.kind(),
-        "function_declaration" | "method_declaration" | "func_literal"
-    )
-    .then_some(parent)
 }

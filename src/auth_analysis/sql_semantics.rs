@@ -291,6 +291,16 @@ impl SqlStatement {
             .map(|p| p.ordinal)
     }
 
+    /// Every row filter of the `WHERE` must hold: the clause has no `OR`, so
+    /// a filter bound to one value narrows the rows whatever the other
+    /// filters say.  `WHERE id = ? OR owner_id = ?` picks a row by either.
+    pub fn filters_all_hold(&self) -> bool {
+        !self
+            .where_clause
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word == "or")
+    }
+
     /// How many bind values the placeholders take, 0 when they could not be
     /// put in order.
     pub fn bind_count(&self) -> usize {
@@ -347,6 +357,20 @@ impl SqlStatement {
                             && self
                                 .column_table(c)
                                 .is_some_and(|t| is_session_table_name(t.bare_name()))
+                    })
+            })
+    }
+
+    /// The statement finds rows by a secret the request carries: the caller's
+    /// session credential, or a token column (`WHERE token = ?`,
+    /// `WHERE reset_token = $1`).  Knowing the value is what grants the row.
+    pub fn is_secret_keyed(&self) -> bool {
+        self.is_session_keyed()
+            || self.placeholders.iter().any(|p| {
+                matches!(p.clause, SqlClause::Where | SqlClause::On)
+                    && p.column.as_deref().is_some_and(|c| {
+                        let bare = c.rsplit('.').next().unwrap_or(c);
+                        bare == "token" || bare.ends_with("_token")
                     })
             })
     }
@@ -1007,6 +1031,23 @@ mod tests {
         assert_eq!(stmt.filter_ordinals().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(stmt.placeholders[1].column.as_deref(), Some("owner_id"));
         assert_eq!(stmt.where_clause, "id = $1 and owner_id = $2");
+        assert!(stmt.filters_all_hold());
+    }
+
+    #[test]
+    fn where_joined_with_or_does_not_pin_every_filter() {
+        let either = parse_sql_statement("DELETE FROM notes WHERE id = $1 OR owner_id = $2")
+            .expect("parsed");
+        assert!(!either.filters_all_hold());
+        let grouped =
+            parse_sql_statement("SELECT 1 FROM members WHERE (user_id = ?)or(team_id = ?)")
+                .expect("parsed");
+        assert!(!grouped.filters_all_hold());
+        let ordered = parse_sql_statement(
+            "SELECT 1 FROM members WHERE user_id = ? AND origin = ? ORDER BY id",
+        )
+        .expect("parsed");
+        assert!(ordered.filters_all_hold());
     }
 
     #[test]

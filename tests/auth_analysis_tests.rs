@@ -1579,3 +1579,106 @@ fn go_sql_insert_and_session_keyed_write_are_clean() {
         "go.auth.missing_ownership_check",
     );
 }
+
+/// A local function value named like the gated wrapper shadows it, so the
+/// inline handler runs without the role check.
+#[test]
+fn go_sql_shadowed_admin_wrapper_flags() {
+    assert_has(
+        "go_sql_admin_wrapper_shadowed_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A wrapper that also registers the handler on its own route lets it run
+/// without the role check.
+#[test]
+fn go_sql_leaking_admin_wrapper_flags() {
+    assert_has(
+        "go_sql_admin_wrapper_leaks_handler_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// `caller != id` with an early return pins the request id to the caller.
+#[test]
+fn go_sql_actor_equality_guard_is_clean() {
+    assert_absent(
+        "go_sql_actor_equality_guard_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// The same comparison inside a method branch does not guard the write
+/// that follows the branch.
+#[test]
+fn go_sql_nested_actor_equality_guard_flags() {
+    assert_has(
+        "go_sql_actor_equality_guard_nested_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// An owner column scanned by the row id and compared with the caller
+/// guards the later write on that id.  The lookup ran before the guard and
+/// keeps its own verdict.
+#[test]
+fn go_sql_owner_column_guard_covers_delete() {
+    let lines = lines_for(
+        "go_sql_owner_column_guard_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+    assert!(!lines.contains(&28), "DELETE reported: {lines:?}");
+}
+
+/// An owner column overwritten from the request before the guard says
+/// nothing about the board row.
+#[test]
+fn go_sql_owner_column_overwritten_flags() {
+    assert!(
+        lines_for(
+            "go_sql_owner_column_reassigned_missing.go",
+            "go.auth.missing_ownership_check",
+        )
+        .contains(&28)
+    );
+}
+
+/// A membership lookup keyed by the caller and the request id, whose miss
+/// returns early, authorises the request id.
+#[test]
+fn go_sql_membership_lookup_gate_is_clean() {
+    assert_absent(
+        "go_sql_membership_gate_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// The same lookup read through a scanned count tested against zero.
+#[test]
+fn go_sql_membership_count_gate_is_clean() {
+    assert_absent(
+        "go_sql_membership_count_gate_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A caller bind joined to the row filter with `OR` pins nothing: the
+/// `DELETE` reaches any row by its id.
+#[test]
+fn go_sql_actor_bind_under_or_flags() {
+    assert_has(
+        "go_sql_exec_or_pin_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A membership lookup whose error is overwritten before the test guards
+/// nothing.
+#[test]
+fn go_sql_untested_membership_lookup_flags() {
+    assert_has(
+        "go_sql_membership_untested_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}

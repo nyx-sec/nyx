@@ -1,6 +1,8 @@
 //! Call sites, sensitive operations, and checks derived from calls.
 
-use super::sql::{collect_scan_targets, go_sql_statement, sql_call};
+use super::sql::{
+    collect_scan_targets, forget_address_taken_scan_values, go_sql_statement, sql_call,
+};
 use super::syntax::is_inline_function;
 use super::values::{call_value_ref, member_value_ref, subscript_value_ref};
 use super::{
@@ -115,7 +117,7 @@ pub(super) fn collect_call(
         .collect();
 
     let go_sql = if rules.is_go_lang() {
-        go_and_closure_facts(node, &callee, &args, bytes, rules, state);
+        go_call_facts(node, &callee, &args, bytes, state);
         go_sql_statement(&callee, &args, bytes)
             .map(|(statement, literal)| sql_call(statement, &args, literal, &args_value_refs))
     } else {
@@ -286,33 +288,27 @@ pub(super) fn collect_call(
 }
 
 /// Go facts a call contributes beyond its own classification: the targets of
-/// a `Scan`, and the function literals it passes along.  A literal handed to
-/// an admin-only wrapper (`RequireAdmin(func(w, r) { .. })`) runs only for an
-/// admin.
-fn go_and_closure_facts(
+/// a `Scan`, and the function literals it passes along (read by the post-pass
+/// that finds admin-only wrappers).
+fn go_call_facts(
     node: Node<'_>,
     callee: &str,
     args: &[Node<'_>],
     bytes: &[u8],
-    rules: &AuthAnalysisRules,
     state: &mut UnitState,
 ) {
+    forget_address_taken_scan_values(args, bytes, state);
     if bare_method_name(callee) == "Scan" {
         collect_scan_targets(node, bytes, state);
     }
-    let admin_wrapper = rules.is_admin_guard(callee, &[]);
     for (index, arg) in args.iter().enumerate() {
-        if !is_inline_function(*arg) {
-            continue;
+        if is_inline_function(*arg) {
+            state.closure_args.push(ClosureArg {
+                callee: callee.to_string(),
+                index,
+                span: span(*arg),
+            });
         }
-        if admin_wrapper {
-            state.admin_gated_spans.push(span(*arg));
-        }
-        state.closure_args.push(ClosureArg {
-            callee: callee.to_string(),
-            index,
-            span: span(*arg),
-        });
     }
 }
 
