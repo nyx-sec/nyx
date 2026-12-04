@@ -262,6 +262,15 @@ fn go_zero_arg_group() {
     validate_expectations(&diags, &dir);
 }
 
+// `func f(dir, name string)` declares two formals.  Only the first was kept,
+// so a two-argument call never reached the helper's summary.
+#[test]
+fn go_grouped_params() {
+    let dir = fixture_path("go_grouped_params");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 #[test]
 fn c_utils() {
     let dir = fixture_path("c_utils");
