@@ -1,0 +1,25 @@
+{
+  "description": "A literal-pattern arm returns only an allowed column.",
+  "tags": [
+    "taint",
+    "negative",
+    "sqli",
+    "match"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true
+    }
+  ]
+}

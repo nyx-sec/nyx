@@ -318,7 +318,66 @@ pub(in crate::taint) fn transfer_inst(
     state: &mut SsaTaintState,
 ) {
     let info = &cfg[inst.cfg_node];
+    transfer_inst_value(inst, info, cfg, ssa, transfer, state);
+    if let Some(proof) = info.literal_arm_value {
+        let supported = match proof {
+            crate::cfg::LiteralArmValue::Scalar => true,
+            crate::cfg::LiteralArmValue::StringReceiver => {
+                // The AST proved that the arm has no call arguments. The
+                // implicit SSA argument group can include unrelated names.
+                let subject = match &inst.op {
+                    SsaOp::Call { receiver, .. } => *receiver,
+                    SsaOp::Assign(uses) if uses.len() == 1 => Some(uses[0]),
+                    _ => None,
+                };
+                subject.is_some_and(|v| {
+                    let ty = crate::ssa::type_facts::TypeKind::String;
+                    let source = &cfg[ssa.def_of(v).cfg_node];
+                    // Type inference defaults an untyped source to String.
+                    // A user-defined receiver can compute unrelated text in
+                    // methods with the same names.
+                    let untyped_source = source.call.callee.is_none()
+                        && source
+                            .taint
+                            .labels
+                            .iter()
+                            .any(|l| matches!(l, DataLabel::Source(_)))
+                        && source.decl_type.as_ref() != Some(&ty);
+                    !untyped_source
+                        && transfer
+                            .type_facts
+                            .is_some_and(|facts| facts.is_type(v, &ty))
+                })
+            }
+        };
+        if supported {
+            // The choice can still carry an authorization or confidentiality
+            // decision. Only its spelling is restricted to program literals.
+            super::super::branch::validation::clear_value_cap(
+                state,
+                inst.value,
+                Cap::SQL_QUERY
+                    | Cap::SHELL_ESCAPE
+                    | Cap::CODE_EXEC
+                    | Cap::HTML_ESCAPE
+                    | Cap::FMT_STRING
+                    | Cap::LDAP_INJECTION
+                    | Cap::XPATH_INJECTION
+                    | Cap::HEADER_INJECTION
+                    | Cap::SSTI,
+            );
+        }
+    }
+}
 
+fn transfer_inst_value(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
     kill_redefined_symbol_facts(inst, info, ssa, transfer, state);
     kill_elem_facts_on_index_store(info, transfer, state);
 
