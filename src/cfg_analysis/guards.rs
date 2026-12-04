@@ -887,6 +887,19 @@ fn ssa_operand_constant(
         if !visited.insert((v, use_node)) {
             continue;
         }
+        // A name the node only passes to calls that return a literal on
+        // every path (`CallMeta::constant_call_uses`) does not reach the
+        // node's value, whatever it holds.
+        if let Some(n) = use_node
+            && let Some(name) = facts
+                .ssa
+                .value_defs
+                .get(v.0 as usize)
+                .and_then(|d| d.var_name.as_deref())
+            && passed_only_to_constant_calls(cfg, n, name)
+        {
+            continue;
+        }
         match facts.const_values.get(&v) {
             Some(ConstLattice::Str(_))
             | Some(ConstLattice::Int(_))
@@ -959,6 +972,56 @@ fn ssa_operand_constant(
         }
     }
     true
+}
+
+/// True when node `n` passes `name` only to calls that return a literal on
+/// every path (`CallMeta::constant_call_uses`) and reads no copy of it
+/// anywhere else.
+///
+/// Operands are matched to that list by the variable name of their SSA
+/// value, and copy propagation gives a copy the value of what it copied: in
+/// `let alias = &cmd; Command::new(alias).arg(fixed(&cmd))` the operand read
+/// through `alias` is the value named `cmd`.  So the name only qualifies
+/// when no other name the node reads may be such a copy: none is defined
+/// from `name` by another node, directly or through other names defined
+/// from it.  A field write (`o.f = cmd`) also rebinds every prefix of the
+/// path (`o`).  The node's own definition is left out: it is computed from
+/// the node's expression, where `name` only feeds the constant calls, so it
+/// is no copy of `name`.
+fn passed_only_to_constant_calls(cfg: &crate::cfg::Cfg, n: NodeIndex, name: &str) -> bool {
+    let info = &cfg[n];
+    let only_inside = &info.call.constant_call_uses;
+    if !only_inside.iter().any(|u| u == name) {
+        return false;
+    }
+    let mut derived: Vec<&str> = vec![name];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for idx in cfg.node_indices() {
+            let d = &cfg[idx];
+            if idx == n || !d.taint.uses.iter().any(|u| derived.contains(&u.as_str())) {
+                continue;
+            }
+            for def in d.taint.defines.iter().chain(&d.taint.extra_defines) {
+                let mut path = def.as_str();
+                loop {
+                    if !derived.contains(&path) {
+                        derived.push(path);
+                        grew = true;
+                    }
+                    match path.rfind('.') {
+                        Some(dot) => path = &path[..dot],
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    info.taint
+        .uses
+        .iter()
+        .all(|u| only_inside.contains(u) || !derived.contains(&u.as_str()))
 }
 
 fn is_callee_fragment(
