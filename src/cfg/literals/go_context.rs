@@ -34,7 +34,7 @@ pub(in crate::cfg) fn go_leading_arg_is_context(call: Node, code: &[u8]) -> bool
     }
 }
 
-fn go_call_yields_context(call: Node, code: &[u8]) -> bool {
+pub(super) fn go_call_yields_context(call: Node, code: &[u8]) -> bool {
     let Some(f) = call.child_by_field_name("function") else {
         return false;
     };

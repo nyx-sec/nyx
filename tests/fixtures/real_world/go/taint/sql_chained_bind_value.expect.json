@@ -1,0 +1,62 @@
+{
+  "description": "Request data in the bind position of a chained QueryRow(..).Scan(..) is not SQL text",
+  "tags": [
+    "taint",
+    "sqli",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        15,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the SQL text is a literal and id is a bound parameter"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        23,
+        23
+      ],
+      "evidence_contains": [],
+      "notes": "the same chain on a struct field handle"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        31,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "q holds a literal statement and id is bound"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        31,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "q holds a literal statement and id is bound"
+    }
+  ]
+}
