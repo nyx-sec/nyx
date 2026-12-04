@@ -231,6 +231,13 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
                 }
             }
         }
+        // `self` inside a list (`use ntex::web::{self, App}`) binds the
+        // list's own path under its last segment.
+        "self" => {
+            if let Some(last) = prefix.last() {
+                map.aliases.insert(last.clone(), prefix.join("::"));
+            }
+        }
         // Bare `use_list`, e.g. `use {foo, bar};` (rare at top level).
         "use_list" => {
             let mut cursor = node.walk();
@@ -511,6 +518,18 @@ mod tests {
         let m = parse_rust_use_map(src, &tree);
         assert!(m.aliases.is_empty());
         assert_eq!(m.wildcards, vec!["crate::auth::token".to_string()]);
+    }
+
+    #[test]
+    fn use_map_self_in_group_binds_the_group_path() {
+        let src = b"use ntex::web::{self, App};";
+        let tree = parse(std::str::from_utf8(src).unwrap());
+        let m = parse_rust_use_map(src, &tree);
+        assert_eq!(m.aliases.get("web").map(String::as_str), Some("ntex::web"));
+        assert_eq!(
+            m.aliases.get("App").map(String::as_str),
+            Some("ntex::web::App")
+        );
     }
 
     #[test]

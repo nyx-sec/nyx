@@ -77,6 +77,88 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
+    // Accessors of a server framework's inbound request (http / hyper /
+    // axum `Request`, actix and ntex `HttpRequest` / `ServiceRequest`, tide,
+    // poem, salvo, rocket, tonic, lambda_http).  The CFG gives a formal of
+    // such a type the `Request` receiver prefix (`cfg::rust_request`), so
+    // these match only on that receiver, never on a local that happens to
+    // be called `request`.  Server state reached through the same object
+    // (`state`, `app_data`, `extensions`, `ext`, `data`, `depot`,
+    // `request_context`, `lambda_context`) and connection facts (`method`,
+    // `version`, `peer_addr`, `remote_addr`) are left out on purpose.
+    LabelRule {
+        matchers: &[
+            // http::Request and its re-exports.
+            "Request.body",
+            "Request.into_body",
+            "Request.into_parts",
+            // actix-web / ntex.
+            "Request.head",
+            "Request.path",
+            "Request.full_url",
+            "Request.query_string",
+            "Request.match_info",
+            "Request.connection_info",
+            "Request.take_payload",
+            "Request.cookie",
+            "Request.cookie_raw",
+            "Request.cookies_raw",
+            // tide.
+            "Request.param",
+            "Request.query",
+            "Request.header",
+            "Request.url",
+            "Request.host",
+            "Request.take_body",
+            "Request.body_string",
+            "Request.body_json",
+            "Request.body_bytes",
+            "Request.body_form",
+            // poem.
+            "Request.original_uri",
+            "Request.params",
+            "Request.path_params",
+            "Request.raw_path_param",
+            // salvo.
+            "Request.try_header",
+            "Request.try_param",
+            "Request.queries",
+            "Request.try_query",
+            "Request.form",
+            "Request.try_form",
+            "Request.form_or_query",
+            "Request.query_or_form",
+            "Request.form_data",
+            "Request.file",
+            "Request.files",
+            "Request.first_file",
+            "Request.all_files",
+            "Request.payload",
+            "Request.parse_params",
+            "Request.parse_queries",
+            "Request.parse_headers",
+            "Request.parse_cookies",
+            "Request.parse_json",
+            "Request.parse_form",
+            "Request.parse_body",
+            // rocket.
+            "Request.segments",
+            "Request.query_value",
+            // tonic: the message and its metadata (headers).
+            "Request.into_inner",
+            "Request.get_ref",
+            "Request.metadata",
+            // lambda_http `RequestExt` / `RequestPayloadExt`.
+            "Request.raw_http_path",
+            "Request.query_string_parameters",
+            "Request.query_string_parameters_ref",
+            "Request.path_parameters",
+            "Request.path_parameters_ref",
+            "Request.json",
+        ],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
     // ───────── Sanitizers ──────────
     LabelRule {
         matchers: &["html_escape::encode_safe", "sanitize_", "sanitize_html"],
@@ -718,7 +800,10 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
                 "web::Json".into(),
                 "web::Form".into(),
                 "web::Bytes".into(),
-                "HttpRequest".into(),
+                // An `HttpRequest` formal is not request data as a whole: it
+                // also carries `app_data` and `extensions`.  It is typed as a
+                // request receiver instead, so only its accessors are
+                // sources (`Request.*` in `RULES`).
                 "HttpRequest.headers".into(),
                 "HttpRequest.cookie".into(),
                 "HttpRequest.match_info".into(),
@@ -727,13 +812,15 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
             label: DataLabel::Source(Cap::all()),
             case_sensitive: true,
         });
+        // `.json(value)` is not here: it serialises the value with
+        // `Content-Type: application/json`, which a browser does not render
+        // as HTML, and the bare name also matched a client's
+        // `response.json()` read.
         rules.push(RuntimeLabelRule {
             matchers: vec![
                 "HttpResponse.body".into(),
-                "HttpResponse.json".into(),
                 "HttpResponse.content_type".into(),
                 "body".into(),
-                "json".into(),
             ],
             label: DataLabel::Sink(Cap::HTML_ESCAPE),
             case_sensitive: true,

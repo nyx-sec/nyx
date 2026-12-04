@@ -2061,7 +2061,19 @@ pub fn analyze_types_with_param_types(
                         _ => TypeFact::unknown(),
                     }
                 }
-                SsaOp::Source => TypeFact::from_kind(TypeKind::String),
+                // A Rust framework-bound formal (`Path(id): Path<i64>`) is
+                // defined by a source node that carries the extractor's
+                // proven type.
+                SsaOp::Source => TypeFact::from_kind(
+                    cfg.node_weight(inst.cfg_node)
+                        .filter(|n| {
+                            lang == Some(Lang::Rust)
+                                && n.call.callee.is_none()
+                                && n.taint.defines == inst.var_name
+                        })
+                        .and_then(|n| n.decl_type.clone())
+                        .unwrap_or(TypeKind::String),
+                ),
                 SsaOp::Param { index } => {
                     // Seed from the function's BodyMeta.param_types when
                     // a TypeKind was recovered at CFG construction time.

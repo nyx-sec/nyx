@@ -1,0 +1,324 @@
+//! Server request types and request extractors of the Rust web frameworks.
+//!
+//! A formal whose declared type is a framework's inbound request
+//! (`http::Request`, actix `HttpRequest`, `tide::Request`, ...) is typed
+//! [`crate::ssa::type_facts::TypeKind::Request`], so its accessors resolve to
+//! the type-qualified `Request.<accessor>` source rules in
+//! `labels/rust.rs`.  A formal whose type is a request extractor
+//! (`Path<T>`, `Query<T>`, `web::Json<T>`, ...) is request data as a whole.
+//!
+//! The type is resolved through the file's own `use` declarations, never by
+//! its leaf name alone: projects often define their own `Request` (an
+//! outbound client request, a DTO, a test double), and that type must stay
+//! untyped.  A path written out in full (`hyper::Request<Incoming>`) needs no
+//! import.
+
+use crate::rust_resolve::{RustUseMap, parse_rust_use_map};
+use crate::utils::project::DetectedFramework;
+use std::cell::RefCell;
+use tree_sitter::Tree;
+
+/// Inbound request types of the server frameworks, by fully qualified path
+/// (including the re-exports the frameworks document).
+const SERVER_REQUEST_TYPES: &[&str] = &[
+    // http, and hyper / axum, which re-export it.
+    "http::Request",
+    "http::request::Request",
+    "hyper::Request",
+    "hyper::http::Request",
+    "axum::extract::Request",
+    "axum::http::Request",
+    "axum_core::extract::Request",
+    "lambda_http::Request",
+    "lambda_http::http::Request",
+    // actix-web, including the middleware view of a request.
+    "actix_web::HttpRequest",
+    "actix_web::dev::ServiceRequest",
+    "ntex::web::HttpRequest",
+    "ntex::web::WebRequest",
+    "tide::Request",
+    "poem::Request",
+    "salvo::Request",
+    "salvo::http::Request",
+    "salvo::prelude::Request",
+    "salvo_core::Request",
+    "salvo_core::http::Request",
+    "salvo_core::prelude::Request",
+    "rocket::Request",
+    "rocket::request::Request",
+    "tonic::Request",
+];
+
+/// Request extractors: a handler formal of one of these types holds request
+/// data (path segments, query, body, headers, multipart parts).  Extractors
+/// of server state (`State`, `Extension`, `web::Data`, poem `Data`,
+/// `ConnectInfo`, `MatchedPath`) are deliberately absent, as are `Bytes`,
+/// `String` and `HeaderMap`, which are plain types outside a handler.
+const REQUEST_EXTRACTOR_TYPES: &[&str] = &[
+    "axum::extract::Path",
+    "axum::extract::Query",
+    "axum::extract::Json",
+    "axum::extract::Form",
+    "axum::extract::RawQuery",
+    "axum::extract::RawForm",
+    "axum::extract::RawPathParams",
+    "axum::extract::Multipart",
+    "axum::extract::OriginalUri",
+    "axum::Json",
+    "axum::Form",
+    "axum_extra::TypedHeader",
+    "axum_extra::typed_header::TypedHeader",
+    "axum_extra::extract::Query",
+    "axum_extra::extract::Form",
+    "axum_extra::extract::Multipart",
+    "axum_extra::extract::CookieJar",
+    "actix_web::web::Path",
+    "actix_web::web::Query",
+    "actix_web::web::Json",
+    "actix_web::web::Form",
+    "actix_web::web::Payload",
+    "actix_web::web::Header",
+    "actix_multipart::Multipart",
+    "actix_multipart::form::MultipartForm",
+    "ntex::web::types::Path",
+    "ntex::web::types::Query",
+    "ntex::web::types::Json",
+    "ntex::web::types::Form",
+    "ntex::web::types::Payload",
+    "poem::web::Path",
+    "poem::web::Query",
+    "poem::web::Json",
+    "poem::web::Form",
+    "poem::web::Multipart",
+    "poem::web::TypedHeader",
+    "poem::web::cookie::CookieJar",
+    "salvo::oapi::extract::QueryParam",
+    "salvo::oapi::extract::PathParam",
+    "salvo::oapi::extract::HeaderParam",
+    "salvo::oapi::extract::CookieParam",
+    "salvo::oapi::extract::JsonBody",
+    "salvo::oapi::extract::FormBody",
+    "rocket::serde::json::Json",
+    "rocket::form::Form",
+    "rocket::fs::TempFile",
+];
+
+#[derive(Default)]
+struct FileScope {
+    uses: RustUseMap,
+    /// The project manifest names actix-web, so an `HttpRequest` that no
+    /// `use` binds is taken to be actix's (reached through a prelude glob
+    /// or a re-export).
+    manifest_actix: bool,
+    /// The manifest names rocket, or the file imports it: `<name>` segments
+    /// of a route attribute bind request data.
+    rocket: bool,
+}
+
+thread_local! {
+    static FILE_SCOPE: RefCell<FileScope> = RefCell::new(FileScope::default());
+}
+
+/// Read the file's `use` declarations and the manifest's frameworks.
+/// Replaces the previous file's scope.
+pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFramework]>) {
+    let uses = parse_rust_use_map(code, tree);
+    let has = |fw| frameworks.is_some_and(|f| f.contains(&fw));
+    let rocket = has(DetectedFramework::Rocket)
+        || uses
+            .aliases
+            .values()
+            .chain(uses.wildcards.iter())
+            .any(|p| p == "rocket" || p.starts_with("rocket::"));
+    let scope = FileScope {
+        manifest_actix: has(DetectedFramework::ActixWeb),
+        rocket,
+        uses,
+    };
+    FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
+}
+
+pub(super) fn clear() {
+    FILE_SCOPE.with(|c| *c.borrow_mut() = FileScope::default());
+}
+
+/// Does `rocket` route-attribute binding apply in this file?
+pub(super) fn rocket_in_scope() -> bool {
+    FILE_SCOPE.with(|c| c.borrow().rocket)
+}
+
+/// The path of a type with references, lifetimes, `mut` and generic
+/// arguments removed: `&'a mut tide::Request<State>` is `tide::Request`.
+fn type_head(t: &str) -> &str {
+    let s = super::params::rust_peel_wrappers(t);
+    let s = s.split('<').next().unwrap_or(s).trim();
+    s.strip_prefix("::").unwrap_or(s)
+}
+
+/// Is the type path `head`, as written in this file, one of `known`?  The
+/// first segment is resolved through the file's `use` aliases, a single
+/// segment also through its glob imports; a path no `use` binds is taken as
+/// written.
+fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
+    if head.is_empty() {
+        return false;
+    }
+    let (first, rest) = match head.split_once("::") {
+        Some((f, r)) => (f, Some(r)),
+        None => (head, None),
+    };
+    if let Some(full) = scope.uses.aliases.get(first) {
+        let resolved = match rest {
+            Some(r) => format!("{full}::{r}"),
+            None => full.clone(),
+        };
+        return known.contains(&resolved.as_str());
+    }
+    if rest.is_some() {
+        return known.contains(&head);
+    }
+    let leaf = format!("::{head}");
+    scope.uses.wildcards.iter().any(|w| {
+        known
+            .iter()
+            .any(|k| k.strip_prefix(w.as_str()) == Some(leaf.as_str()))
+    })
+}
+
+/// Is a formal of declared type `type_text` an inbound request of a server
+/// framework?  This is the known-type recognition; it reads the scope of the
+/// file whose CFG is being built.
+pub(crate) fn is_server_request_type(type_text: &str) -> bool {
+    let head = type_head(type_text);
+    FILE_SCOPE.with(|c| {
+        let scope = c.borrow();
+        resolves_to(&scope, head, SERVER_REQUEST_TYPES)
+            || (head == "HttpRequest"
+                && scope.manifest_actix
+                && !scope.uses.aliases.contains_key("HttpRequest"))
+    })
+}
+
+/// Is a formal of declared type `type_text` a request extractor?
+pub(super) fn is_request_extractor_type(type_text: &str) -> bool {
+    let head = type_head(type_text);
+    FILE_SCOPE.with(|c| resolves_to(&c.borrow(), head, REQUEST_EXTRACTOR_TYPES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_file<R>(src: &str, manifest: &[DetectedFramework], f: impl FnOnce() -> R) -> R {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_rust::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        populate(&tree, src.as_bytes(), Some(manifest));
+        let out = f();
+        clear();
+        out
+    }
+
+    #[test]
+    fn framework_request_types_resolve_through_imports() {
+        let cases: &[(&str, &str)] = &[
+            ("use hyper::{Body, Request};", "Request<Body>"),
+            ("use http::Request;", "&mut Request<B>"),
+            ("use axum::extract::Request;", "Request"),
+            ("use actix_web::{web, HttpRequest};", "&HttpRequest"),
+            ("use actix_web::dev::ServiceRequest;", "ServiceRequest"),
+            ("use tide::Request;", "Request<State>"),
+            ("use poem::{handler, Request};", "&Request"),
+            ("use salvo::prelude::*;", "&mut Request"),
+            ("use rocket::request::Request;", "&'r Request<'_>"),
+            (
+                "use tonic::{Request, Response, Status};",
+                "Request<HelloRequest>",
+            ),
+            ("use lambda_http::{run, Request};", "Request"),
+            ("use ntex::web::{self, HttpRequest};", "HttpRequest"),
+            ("", "hyper::Request<Incoming>"),
+            ("", "&tide::Request<State>"),
+            ("", "actix_web::HttpRequest"),
+            ("use actix_web as aw;", "aw::HttpRequest"),
+        ];
+        for (uses, ty) in cases {
+            assert!(
+                with_file(uses, &[], || is_server_request_type(ty)),
+                "{uses} / {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn own_and_client_request_types_stay_untyped() {
+        let cases: &[(&str, &str)] = &[
+            // No import binds the name: a project's own type.
+            ("", "Request<Body>"),
+            ("", "&Request"),
+            ("", "HttpRequest"),
+            ("use crate::api::Request;", "Request"),
+            ("use reqwest::Request;", "Request"),
+            ("use awc::ClientRequest;", "ClientRequest"),
+            ("use surf::Request;", "Request"),
+            ("use hyper::Request;", "RequestBuilder"),
+            ("use hyper::Request;", "GetPostRequest"),
+            ("use crate::Request;\nuse salvo::prelude::*;", "Request"),
+        ];
+        for (uses, ty) in cases {
+            assert!(
+                !with_file(uses, &[], || is_server_request_type(ty)),
+                "{uses} / {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_actix_types_an_unimported_http_request_only() {
+        let actix = [DetectedFramework::ActixWeb];
+        assert!(with_file("", &actix, || is_server_request_type(
+            "&HttpRequest"
+        )));
+        assert!(!with_file("use crate::HttpRequest;", &actix, || {
+            is_server_request_type("&HttpRequest")
+        }));
+        assert!(!with_file("", &[], || is_server_request_type(
+            "&HttpRequest"
+        )));
+    }
+
+    #[test]
+    fn extractors_resolve_and_state_does_not() {
+        let src = "use axum::{extract::{Path, Query, State}, Extension, Json};\n\
+                   use actix_web::web;\n";
+        with_file(src, &[], || {
+            for t in [
+                "Path<String>",
+                "Query<HashMap<String, String>>",
+                "Json<Payload>",
+                "web::Json<Info>",
+                "web::Path<(u32, String)>",
+                "Option<Query<Params>>",
+            ] {
+                assert!(is_request_extractor_type(t), "{t}");
+            }
+            for t in [
+                "State<AppState>",
+                "Extension<Arc<Db>>",
+                "web::Data<Pool>",
+                "web::Bytes",
+                "String",
+            ] {
+                assert!(!is_request_extractor_type(t), "{t}");
+            }
+        });
+        // `Path` with no framework import is `std::path::Path` or the
+        // project's own.
+        assert!(!with_file("use std::path::Path;", &[], || {
+            is_request_extractor_type("&Path")
+        }));
+        assert!(!with_file("", &[], || is_request_extractor_type("Json<T>")));
+    }
+}
