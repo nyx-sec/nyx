@@ -178,6 +178,17 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1: Go `exec.Command("ping", "-c", "1", host)`.  `os/exec`
+        // never starts a shell, so only the program position is a command;
+        // a literal program that cannot run commands through its arguments
+        // leaves nothing to inject, and a local or field named `exec` is not
+        // the package (see `go_spawn_call_is_benign`).
+        if meta.id == "go.cmdi.exec_command"
+            && find_enclosing_call(layer_a_node)
+                .is_some_and(|c| crate::labels::go_spawn_call_is_benign(c, self.bytes))
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.

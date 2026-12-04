@@ -1,0 +1,38 @@
+{
+  "description": "A graceful restart that spawns the running program's own executable with its own arguments cannot run a command a caller picks",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        73
+      ],
+      "evidence_contains": [],
+      "notes": "the program is the path os.Executable() returns, possibly through exec.LookPath or filepath.EvalSymlinks, and argv is os.Args, its elements or literals"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        73
+      ],
+      "evidence_contains": [],
+      "notes": "no caller data reaches the spawn"
+    }
+  ]
+}

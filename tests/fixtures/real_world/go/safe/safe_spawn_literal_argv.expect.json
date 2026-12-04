@@ -1,0 +1,38 @@
+{
+  "description": "os.StartProcess and syscall.Exec of a constant program with a composite literal argv of literals run a fixed command",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        28
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a constant and every argv entry is a literal; only the environment or attributes vary"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        28
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a constant and every argv entry is a literal; only the environment or attributes vary"
+    }
+  ]
+}
