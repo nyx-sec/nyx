@@ -27,6 +27,7 @@ use crate::cfg::fast_kind::{FastKind, lookup_node};
 #[cfg(not(feature = "dynamic"))]
 use crate::labels::{DataLabel, Kind, LangAnalysisRules, classify};
 
+use super::MatchGuardBindings;
 use crate::utils::snippet::truncate_at_char_boundary;
 use petgraph::graph::NodeIndex;
 use smallvec::SmallVec;
@@ -764,6 +765,7 @@ pub(super) fn emit_rust_match_guard_if<'a>(
             condition_text: text,
             condition_vars: vars,
             condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
             ..Default::default()
         })
     }
@@ -780,9 +782,54 @@ pub(super) fn emit_rust_match_guard_if<'a>(
             condition_vars: vars,
             condition_tested_vars: Some(tested),
             condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
             ..Default::default()
         })
     }
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+fn rust_match_guard_alias(
+    guard: Node,
+    let_name: &str,
+    code: &[u8],
+) -> Option<Box<MatchGuardBindings>> {
+    let match_pattern = guard.parent()?;
+    let arm = match_pattern.parent()?;
+    let mut bound = Vec::new();
+    let mut cursor = match_pattern.walk();
+    for child in match_pattern.named_children(&mut cursor) {
+        if child != guard {
+            collect_idents(child, code, &mut bound);
+        }
+    }
+    bound.sort();
+    bound.dedup();
+    // An earlier arm can take the value without the guard running.
+    let first_arm = !arm
+        .prev_named_sibling()
+        .is_some_and(|p| matches!(p.fkind(), "match_arm" | "last_match_arm"));
+    let pattern = match_pattern.named_child(0)?;
+    let alias = if first_arm && pattern.fkind() == "identifier" {
+        let binding = text_of(pattern, code)?;
+        let value: String = text_of(arm.child_by_field_name("value")?, code)?
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let copies = [
+            binding.clone(),
+            format!("{binding}.to_string()"),
+            format!("{binding}.to_owned()"),
+            format!("{binding}.clone()"),
+            format!("String::from({binding})"),
+        ];
+        copies
+            .contains(&value)
+            .then(|| (binding, let_name.to_string()))
+    } else {
+        None
+    };
+    Some(Box::new(MatchGuardBindings { bound, alias }))
 }
 
 /// Decompose an assignment whose RHS is a ternary (`lhs = cond ? a : b`) into

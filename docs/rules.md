@@ -52,6 +52,7 @@ Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`).
 | `cfg-error-fallthrough` | Medium |
 | `cfg-resource-leak` | Medium |
 | `cfg-lock-not-released` | Medium |
+| `cfg-buffer-overflow` | High |
 
 ### State model
 

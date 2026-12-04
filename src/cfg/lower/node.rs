@@ -37,8 +37,8 @@ use crate::cfg::lower::calls::{
 };
 use crate::cfg::lower::emit::classify_assignment_lhs;
 use crate::cfg::lower::sink_labels::{
-    SinkSlots, apply_js_sql_template_params, call_arg_nesting, js_shell_option_payload,
-    runs_unconditionally,
+    SinkSlots, apply_js_sql_template_params, call_arg_nesting, enclosing_arg_position,
+    inner_payload_idents, js_shell_option_payload, runs_unconditionally,
 };
 use crate::cfg::lower::stores::assignment_target_is_indirect;
 use crate::cfg::*;
@@ -400,6 +400,11 @@ pub(in crate::cfg) fn push_node<'a>(
     // the node's own callee.  Consumed by the CFG node's
     // `CallMeta.hoisted_sink`.
     let mut hoisted_sink: Option<Box<HoistedSink>> = None;
+    // Go sink call nested in an argument of an unclassified call
+    // (`check(os.MkdirAll(dir, mode))`, `conn.Del(ldap.NewDelRequest(dn,
+    // nil))`).  The gate below matches the inner callee, but its payload
+    // positions index the inner call's arguments, not the outer call's.
+    let mut go_nested_sink: Option<Node> = None;
     // Go `for _, c := range strings.Split(r.URL.Query().Get("k"), ",")`: the
     // iterable's own text names no source, but a source call nested in it
     // taints the loop binding exactly as it would when bound to a variable
@@ -581,6 +586,14 @@ pub(in crate::cfg) fn push_node<'a>(
                     paths.extend(idents);
                     if !paths.is_empty() {
                         sink_reaching_uses = Some(paths);
+                    }
+                    if lang == "go"
+                        && matches!(
+                            lookup_node(lang, inner_node),
+                            Kind::CallFn | Kind::CallMethod
+                        )
+                    {
+                        go_nested_sink = Some(inner_node);
                     }
                 }
             }
@@ -1437,6 +1450,41 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    // A Go sink nested in an argument reads only its own payload arguments:
+    // `check(os.MkdirAll(dir, os.FileMode(m)))` writes `dir`, and
+    // `conn.PasswordModify(ldap.NewPasswordModifyRequest(dn, old, new))`
+    // names the entry `dn`.  The node's operands are grouped by the outer
+    // call's arguments, so scan the identifiers inside the inner payload
+    // arguments, in the outer argument that holds the call.  The inner
+    // call's own payload positions and literals go on `hoisted_sink`, for
+    // the structural check and for a source call nested in the sink call.
+    if let Some(inner) = go_nested_sink
+        && let Some(outer) = call_ast
+        && outer.id() != inner.id()
+        && labels.iter().any(|l| matches!(l, DataLabel::Sink(_)))
+    {
+        let nested = compute_hoisted_sink(inner, lang, code);
+        sink_reaching_uses = Some(inner_payload_idents(
+            inner,
+            nested.payload_args.as_deref().unwrap_or(&[]),
+            code,
+        ));
+        match enclosing_arg_position(outer, (inner.start_byte(), inner.end_byte())) {
+            Some(position) => {
+                sink_payload_args = Some(vec![position]);
+                for f in &mut gate_filters {
+                    f.payload_args = vec![position];
+                }
+            }
+            None => {
+                sink_payload_args = None;
+                gate_filters.clear();
+                destination_uses = None;
+            }
+        }
+        hoisted_sink = Some(Box::new(nested));
+    }
+
     // `child_process.spawn(bin, argv, { shell: true })` and the other
     // argv-taking forms: the gate above restricted the sink to the binary,
     // but an enabled `shell` option makes the argv array part of the shell
@@ -1642,6 +1690,15 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // Rust `x.chars().filter(PRED).collect()` keeps only the characters
+    // PRED admits: a sanitizer for the sink classes that set is safe for.
+    if lang == "rust"
+        && !labels.iter().any(|l| matches!(l, DataLabel::Sanitizer(_)))
+        && let Some(caps) = call_ast.and_then(|cn| detect_rust_charset_filter_sanitizer(cn, code))
+    {
+        labels.push(DataLabel::Sanitizer(caps));
     }
 
     // Pattern-based sanitizer synthesis for Go's `strings.Replace` /
@@ -3078,6 +3135,12 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        charset_binding: if lang == "rust" {
+            rust_charset_binding(ast, code)
+        } else {
+            None
+        },
+        match_guard_alias: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)
@@ -3213,6 +3276,12 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             None
         },
+        charset_binding: if lang == "rust" {
+            rust_charset_binding(ast, code)
+        } else {
+            None
+        },
+        match_guard_alias: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)
@@ -3263,4 +3332,37 @@ fn ruby_other_call_outside(stmt: Node, block_call: Node) -> bool {
         stack.extend(n.named_children(&mut c));
     }
     false
+}
+
+/// `let ok = name.chars().all(|c| ...);` with a plain identifier pattern and
+/// a set that is safe for at least one cap.  See [`NodeInfo::charset_binding`].
+fn rust_charset_binding(ast: Node, code: &[u8]) -> Option<Box<CharsetBinding>> {
+    if ast.fkind() != "let_declaration" {
+        return None;
+    }
+    let pattern = ast.child_by_field_name("pattern")?;
+    if pattern.fkind() != "identifier" {
+        return None;
+    }
+    let value = ast.child_by_field_name("value")?;
+    // Read the text only when it can hold a scan: every Rust `let` passes
+    // through here.
+    if !code
+        .get(value.start_byte()..value.end_byte())?
+        .windows(5)
+        .any(|w| w == b".all(")
+    {
+        return None;
+    }
+    let check = crate::taint::charset_allowlist::rust_chars_all_check(&text_of(value, code)?)?;
+    if check.guard_caps.is_empty() {
+        return None;
+    }
+    Some(Box::new(CharsetBinding {
+        result_var: text_of(pattern, code)?,
+        subject: check.subject,
+        caps: check.caps,
+        guard_caps: check.guard_caps,
+        negated: check.negated,
+    }))
 }
