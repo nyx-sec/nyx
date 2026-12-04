@@ -497,7 +497,7 @@ fn strip_auth_scheme(value: &str) -> Option<&str> {
 }
 
 /// `%s`, `%v` and kindred `fmt` verbs.
-pub(super) fn has_format_verb(value: &str) -> bool {
+fn has_format_verb(value: &str) -> bool {
     value
         .as_bytes()
         .windows(2)

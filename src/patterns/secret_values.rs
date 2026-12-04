@@ -15,7 +15,32 @@ fn literal_password(value: &str) -> bool {
         && !lower.contains("${")
         && !lower.bytes().all(|b| matches!(b, b'*' | b'x' | b'-'))
         && !lower.contains("your_password")
-        && !super::go_secrets::has_format_verb(value)
+        && !contains_format_argument(value)
+}
+
+/// Indexed and padded Go directives can fill the whole password at runtime.
+/// Percent escapes in URLs are decoded separately before checking the value.
+fn contains_format_argument(value: &str) -> bool {
+    let mut bytes = value.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            continue;
+        }
+        if bytes.next_if_eq(&b'%').is_some() {
+            continue;
+        }
+        while bytes
+            .next_if(|b| b.is_ascii_digit() || b"[]#+- .*".contains(b))
+            .is_some()
+        {}
+        if bytes
+            .peek()
+            .is_some_and(|b| b"vTtbcdoOxXUeEfFgGspq".contains(b))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn uri_password(value: &str) -> bool {
@@ -41,7 +66,10 @@ fn uri_password(value: &str) -> bool {
     let Some((_, password)) = user_info.split_once(':') else {
         return false;
     };
-    if !valid_server(server) {
+    let valid_user_info = user_info
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:%@".contains(&b));
+    if !valid_user_info || !valid_server(server) {
         return false;
     }
     // A percent-encoded special character is part of the password. A
