@@ -330,48 +330,9 @@ fn add_import_name(spec: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
     };
     let path = text(path, bytes);
     let path = path.trim_matches(['"', '`']);
-    for name in package_names_for_import_path(path) {
+    for name in crate::cfg::go_package_names(path) {
         out.insert(name);
     }
-}
-
-/// Candidate package names for an import path.  The package clause is not in
-/// the path, so this takes the last element, drops a `/vN` major suffix, and
-/// also yields the usual `go-foo` / `foo.v3` / `foo-bar` spellings.
-fn package_names_for_import_path(path: &str) -> Vec<String> {
-    let mut elems: Vec<&str> = path.split('/').collect();
-    if let Some(last) = elems.last().copied()
-        && elems.len() > 1
-        && last.len() > 1
-        && last.starts_with('v')
-        && last[1..].bytes().all(|b| b.is_ascii_digit())
-    {
-        elems.pop();
-    }
-    let Some(last) = elems.last().copied() else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    let base = last.split(".v").next().unwrap_or(last);
-    let mut push = |name: String| {
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    };
-    push(base.replace(['-', '.'], "_"));
-    if let Some(rest) = base
-        .strip_prefix("go-")
-        .or_else(|| base.strip_prefix("go_"))
-    {
-        push(rest.replace(['-', '.'], "_"));
-    }
-    if let Some(rest) = base
-        .strip_suffix("-go")
-        .or_else(|| base.strip_suffix("_go"))
-    {
-        push(rest.replace(['-', '.'], "_"));
-    }
-    names
 }
 
 fn collect_consts(decl: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {

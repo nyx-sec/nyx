@@ -129,6 +129,10 @@ use imports::{
     collect_python_noreturn_imports, extract_import_bindings, extract_local_import_view,
     extract_promisify_aliases, extract_python_import_paths, rust_bare_join_crate_prefix,
 };
+pub(crate) use imports::{
+    enter_go_function, go_import_at, go_import_binding, go_imports, go_package_names,
+    with_go_imports,
+};
 #[cfg(not(feature = "dynamic"))]
 use literals::extract_php_arg_const_names;
 use literals::go_leading_arg_is_context;
@@ -225,8 +229,8 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PassedPointer, PointerReads,
+    PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

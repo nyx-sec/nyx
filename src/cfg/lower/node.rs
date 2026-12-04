@@ -2249,6 +2249,17 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         callee = Some(format!("(*{c})"));
     }
+    // A Go call the label rules know only through an import alias
+    // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
+    // default name as its callee, so checks that read the callee later (the
+    // same-request redirect, resource pairs) see it as the plain call.
+    if lang == "go"
+        && !labels.is_empty()
+        && let Some(c) = callee.as_deref()
+        && let [plain] = crate::labels::go_import_qualified(c).as_slice()
+    {
+        callee = Some(plain.clone());
+    }
 
     // Call nesting for statement-level nodes that lower to an SSA `Call`.
     // The anchor is the call `text` was taken from: the classified inner
@@ -2929,6 +2940,17 @@ pub(in crate::cfg) fn push_node<'a>(
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
     }
+    let pointer_reads = if matches!(lang, "c" | "cpp")
+        && matches!(
+            kind,
+            StmtKind::Seq | StmtKind::Call | StmtKind::If | StmtKind::Loop | StmtKind::Return
+        ) {
+        scope.and_then(|s| {
+            literals::extract_c_pointer_reads(s, kind == StmtKind::Return, lang, code)
+        })
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
@@ -2999,6 +3021,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
         value_arm: false,
         cond_arith,
@@ -3130,6 +3153,7 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
         value_arm: false,
         cond_arith,
