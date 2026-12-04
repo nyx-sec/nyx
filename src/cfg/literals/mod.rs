@@ -33,7 +33,7 @@ pub(super) use call_nodes::{
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    is_syntactic_literal, literal_scalar_collection_rhs,
+    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{

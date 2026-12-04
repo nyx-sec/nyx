@@ -152,8 +152,8 @@ use literals::{
     js_arg_is_prototype_object, js_arg_is_string_valued, js_arg_is_structured_condition,
     js_chain_arg0_kind_for_method, js_chain_outer_method_for_inner, js_orm_query_arg0_is_uid_ref,
     js_positional_arity, js_shell_option_argv_positions, js_sql_template_raw_splices,
-    parameterized_query_shape, python_positional_arity, ruby_statement_ar_queries_safe,
-    walk_chain_inner_call_args,
+    parameterized_query_shape, python_positional_arity, returns_literal_choice,
+    ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
 };
 
 use params::{

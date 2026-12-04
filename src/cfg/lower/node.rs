@@ -2085,6 +2085,16 @@ pub(in crate::cfg) fn push_node<'a>(
         uses.clear();
         php_output_value_uses(construct.operand, code, &mut uses);
     }
+    // `return p.has('debug') ? 'on' : 'off'` returns one of the literals.
+    // The condition only picks which, as in the split ternary assignment,
+    // so its reads are not the returned value.
+    if kind == StmtKind::Return
+        && crate::cfg::file::ternary_split_lang(lang)
+        && returns_literal_choice(ast, code)
+    {
+        uses.clear();
+        labels.retain(|l| !matches!(l, DataLabel::Source(_)));
+    }
     let rhs_object_literal = match defines.as_deref() {
         Some(name) if extra_defines.is_empty() => collect_rhs_object_literal(ast, lang, code, name),
         _ => None,
