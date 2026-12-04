@@ -37,6 +37,21 @@ func replace(w http.ResponseWriter, r *http.Request) {
 	syscall.Exec("/bin/sh", []string{"sh", "-c", script}, os.Environ())
 }
 
+func thumbnail(w http.ResponseWriter, r *http.Request) {
+	file := r.URL.Query().Get("file")
+	exec.Command("convert", file, "/tmp/thumb.png").Run()
+}
+
+func repeat(w http.ResponseWriter, r *http.Request) {
+	check := r.URL.Query().Get("check")
+	exec.Command("watch", "-n", "5", check).Run()
+}
+
+func batch(w http.ResponseWriter, r *http.Request) {
+	target := r.URL.Query().Get("target")
+	exec.Command("scripts/deploy.bat", target).Run()
+}
+
 func main() {
 	http.HandleFunc("/shell", shell)
 	http.HandleFunc("/wrapped", wrapped)
@@ -44,5 +59,8 @@ func main() {
 	http.HandleFunc("/tool", tool)
 	http.HandleFunc("/start", start)
 	http.HandleFunc("/replace", replace)
+	http.HandleFunc("/thumbnail", thumbnail)
+	http.HandleFunc("/repeat", repeat)
+	http.HandleFunc("/batch", batch)
 	http.ListenAndServe(":8080", nil)
 }

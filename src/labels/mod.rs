@@ -53,7 +53,10 @@ pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
-pub(crate) use go::spawn_call_runs_fixed_program as go_spawn_call_runs_fixed_program;
+pub(crate) use go::{
+    spawn_call_runs_fixed_program as go_spawn_call_runs_fixed_program,
+    spawn_calls_run_fixed_programs as go_spawn_calls_run_fixed_programs,
+};
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,
 };

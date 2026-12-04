@@ -355,33 +355,121 @@ pub fn is_wrapper_command(name: &str) -> bool {
     is_wrapper_program(&program_leaf(name))
 }
 
-/// True when `name` is a program that is not a shell or interpreter but can
-/// still be made to run another command or a script through one of its
-/// arguments: `git` (`--upload-pack=`, `-c core.sshCommand=`, `ext::` URLs),
-/// `ssh` (`-oProxyCommand=`), `scp` / `sftp` / `rsync` (`-S`, `-e`), `tar`
-/// (`--to-command=`), `find` (`-exec`), `zip` (`-TT`), `awk` and `sed`
-/// (the script is code), `make` (`--eval=`) and `tcpdump` (`-z`).  Passing
-/// caller data to such a program as argv is not enough to rule out command
-/// execution.
+/// True when `name` is a program that is not in the shell, interpreter and
+/// wrapper lists but can still be made to run another command, a script or
+/// code through one of its arguments: `git` (`--upload-pack=`, `ext::` URLs),
+/// `hg` (`--config` shell aliases), `ssh` (`-oProxyCommand=`), `nc` (`-e`),
+/// `socat` (`EXEC:` addresses), `wget` (`--use-askpass=`), `tar`
+/// (`--to-command=`), `find` (`-exec`), ImageMagick and Ghostscript (`|cmd`
+/// and `%pipe%` file names), editors and pagers (`vim -c`, `man -P`), database
+/// shells (`psql -c '\!'`), programs that run the command line they are given
+/// (`watch`, `strace`, `nsenter`), package and container tools (`npx`,
+/// `go -toolexec=`, `docker run`) and interpreters such as `tclsh` or
+/// `osascript`.  Passing caller data to such a program as argv is not enough
+/// to rule out command execution.
 pub fn is_option_runner_program(name: &str) -> bool {
     matches!(
         program_leaf(name).as_str(),
+        // Version control and remote copy.
         "git"
+            | "hg"
+            | "svn"
             | "ssh"
             | "scp"
             | "sftp"
             | "rsync"
+            // Network relays and clients.
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "wget"
+            | "lftp"
+            | "smbclient"
+            // Archivers, finders, build tools, capture.
             | "tar"
-            | "find"
             | "zip"
+            | "find"
+            | "make"
+            | "gmake"
+            | "tcpdump"
+            // Text tools whose script is code.
             | "awk"
             | "gawk"
             | "mawk"
             | "nawk"
             | "sed"
-            | "make"
-            | "gmake"
-            | "tcpdump"
+            | "dc"
+            // Image and document converters.
+            | "convert"
+            | "magick"
+            | "mogrify"
+            | "identify"
+            | "composite"
+            | "montage"
+            | "gm"
+            | "gs"
+            | "gsc"
+            | "gswin32c"
+            | "gswin64c"
+            | "pandoc"
+            // Editors, pagers, database shells, debuggers.
+            | "vi"
+            | "vim"
+            | "nvim"
+            | "ex"
+            | "view"
+            | "emacs"
+            | "man"
+            | "psql"
+            | "mysql"
+            | "sqlite3"
+            | "gdb"
+            // Programs that run the command line they are given.
+            | "watch"
+            | "parallel"
+            | "script"
+            | "flock"
+            | "strace"
+            | "ltrace"
+            | "valgrind"
+            | "nsenter"
+            | "unshare"
+            | "taskset"
+            | "chrt"
+            | "systemd-run"
+            | "pkexec"
+            | "xterm"
+            | "tmux"
+            | "screen"
+            // Package, build and container tools.
+            | "npm"
+            | "npx"
+            | "yarn"
+            | "pnpm"
+            | "pip"
+            | "pip3"
+            | "go"
+            | "cargo"
+            | "apt"
+            | "apt-get"
+            | "rpm"
+            | "docker"
+            | "podman"
+            | "kubectl"
+            // Interpreters and script hosts outside the shared list.
+            | "java"
+            | "tclsh"
+            | "wish"
+            | "expect"
+            | "rscript"
+            | "osascript"
+            | "cscript"
+            | "wscript"
+            | "mshta"
+            | "rundll32"
+            | "regsvr32"
+            | "msiexec"
     )
 }
 

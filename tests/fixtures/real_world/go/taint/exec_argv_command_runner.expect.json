@@ -1,5 +1,5 @@
 {
-  "description": "Process spawns whose program is a shell, wrapper, option runner or request value still run caller text as a command",
+  "description": "Process spawns whose program is a shell, wrapper, option runner, batch file or request value still run caller text as a command",
   "tags": [
     "taint",
     "cmdi",
@@ -116,6 +116,42 @@
       ],
       "evidence_contains": [],
       "notes": "argv slice runs sh -c"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        42,
+        42
+      ],
+      "evidence_contains": [],
+      "notes": "ImageMagick runs a file name that starts with | as a command"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        47,
+        47
+      ],
+      "evidence_contains": [],
+      "notes": "watch runs its arguments through sh -c"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        52,
+        52
+      ],
+      "evidence_contains": [],
+      "notes": "Windows runs a batch file through cmd.exe, which parses the arguments again"
     }
   ]
 }

@@ -1771,7 +1771,9 @@ fn spawn_program_position(callee: &str) -> Option<usize> {
 /// other arguments cannot become a command.
 ///
 /// A program held in a variable, a constant or an escaped string literal is
-/// not proven, and neither is a callee spelled through an import alias.
+/// not proven, and neither is a callee spelled through an import alias.  A
+/// `.bat` or `.cmd` program is not proven either: Windows runs it through
+/// `cmd.exe`, which parses the arguments again.
 pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bool {
     if call.kind() != "call_expression" {
         return false;
@@ -1798,12 +1800,69 @@ pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bo
     };
     match plain_string_value(program, code) {
         Some(name) => {
-            !name.trim().is_empty()
+            let lower = name.trim().to_ascii_lowercase();
+            !lower.is_empty()
+                && !lower.ends_with(".bat")
+                && !lower.ends_with(".cmd")
                 && !super::is_command_runner_program(&name)
                 && !super::is_option_runner_program(&name)
         }
         None => false,
     }
+}
+
+/// True when `root` calls at least one Go process spawn, every spawn it
+/// calls outside nested function literals runs a fixed program
+/// ([`spawn_call_runs_fixed_program`]), and no other call there is a command
+/// sink.  One statement can hold several calls
+/// (`a, b := exec.Command("ls", d), exec.Command(prog)`), and the command
+/// label of its CFG node speaks for all of them.  A method called on a call
+/// result (`exec.Command(..).Run`) is not classified: its text classifies on
+/// the inner call, which the walk checks on its own.  A parenthesised spawn
+/// callee (`(exec.Command)(p)`) is a spawn whose program is not proven.
+pub fn spawn_calls_run_fixed_programs(
+    root: tree_sitter::Node,
+    code: &[u8],
+    extra: Option<&[RuntimeLabelRule]>,
+) -> bool {
+    let mut found = false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "func_literal" && node.id() != root.id() {
+            continue;
+        }
+        if node.kind() == "call_expression" {
+            let mut function = node.child_by_field_name("function");
+            while let Some(f) = function
+                && f.kind() == "parenthesized_expression"
+            {
+                function = f.named_child(0);
+            }
+            let chained = function.is_some_and(|f| {
+                f.kind() == "selector_expression"
+                    && f.child_by_field_name("operand")
+                        .is_some_and(|o| o.kind() == "call_expression")
+            });
+            let callee = function
+                .and_then(|f| f.utf8_text(code).ok())
+                .unwrap_or_default();
+            if spawn_program_position(callee).is_some() {
+                if !spawn_call_runs_fixed_program(node, code) {
+                    return false;
+                }
+                found = true;
+            } else if !chained
+                && super::classify_all("go", callee, extra)
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+            {
+                return false;
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    found
 }
 
 /// Value of a Go string literal without escape sequences, `None` otherwise.
@@ -1959,7 +2018,7 @@ mod tests {
             r#"exec.Command("ping", "-c", "1", x)"#,
             r#"exec.Command(`/usr/bin/nslookup`, x)"#,
             r#"exec.CommandContext(ctx, "ls", x)"#,
-            r#"execabs.Command("convert", x)"#,
+            r#"execabs.Command("pdftotext", x)"#,
             r#"os.StartProcess("/usr/bin/file", []string{"file", x}, nil)"#,
             r#"syscall.Exec("/bin/date", []string{"date", x}, nil)"#,
         ] {
@@ -1976,9 +2035,51 @@ mod tests {
             r#"exec.CommandContext("ls", x)"#,
             r#"syscall.Exec("/bin/sh", []string{"sh", "-c", x}, nil)"#,
             r#"cli.Command("ping", x)"#,
+            r#"exec.Command("convert", x, "out.png")"#,
+            r#"exec.Command("watch", "-n", "1", x)"#,
+            r#"exec.Command("nc", "-z", x, "80")"#,
+            r#"exec.Command("hg", "clone", x)"#,
+            r#"exec.Command("scripts/build.bat", x)"#,
+            r#"exec.Command(`tools\deploy.CMD`, x)"#,
         ] {
             assert!(!first_call_runs_fixed_program(&wrap(call)), "{call}");
         }
+    }
+
+    #[test]
+    fn every_spawn_in_a_statement_must_run_a_fixed_program() {
+        let check = |body: &str| {
+            let src = format!("package p\nfunc f(x, p string) {{ {body} }}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+                .unwrap();
+            let tree = parser.parse(&src, None).unwrap();
+            let func = tree.root_node().named_child(1).unwrap();
+            let mut stmt = func.child_by_field_name("body").unwrap();
+            while matches!(stmt.kind(), "block" | "statement_list") {
+                stmt = stmt.named_child(0).unwrap();
+            }
+            super::spawn_calls_run_fixed_programs(stmt, src.as_bytes(), None)
+        };
+        assert!(check(r#"exec.Command("ls", x).Run()"#));
+        assert!(check(
+            r#"a, b := exec.Command("ls", x), exec.Command("cat", x)"#
+        ));
+        assert!(check(
+            r#"c := exec.Command("ls", f(func() string { exec.Command(p).Run(); return x }))"#
+        ));
+        assert!(!check(r#"a, b := exec.Command("ls", x), exec.Command(p)"#));
+        assert!(!check(
+            r#"exec.Command("echo", out(exec.Command(p))).Run()"#
+        ));
+        assert!(!check(
+            r#"return exec.Command("ls", x), exec.Command("sh", "-c", p)"#
+        ));
+        assert!(!check(
+            r#"a, b := exec.Command("ls", x), (exec.Command)(p)"#
+        ));
+        assert!(!check(r#"fmt.Println(x)"#));
     }
 
     #[test]

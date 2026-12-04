@@ -1639,15 +1639,19 @@ pub(in crate::cfg) fn push_node<'a>(
     // is a literal that cannot run commands through its arguments, the only
     // command position holds a constant, so the call is not a command sink
     // (see `go_spawn_call_runs_fixed_program`).  The spawn may be the
-    // receiver of the node's call (`exec.Command(..).Output()`).
+    // receiver of the node's call (`exec.Command(..).Output()`).  Every other
+    // spawn in the statement must run a fixed program too, since the label
+    // covers them all (`a, b := exec.Command("ls", d), exec.Command(prog)`).
     if lang == "go"
         && labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
-        && let Some(cn) = call_ast.or_else(|| scope.and_then(|s| find_call_node_deep(s, lang, 4)))
+        && let Some(root) = scope
+        && let Some(cn) = call_ast.or_else(|| find_call_node_deep(root, lang, 4))
         && std::iter::once(cn)
             .chain(literals::chain_receiver_calls(cn, lang))
             .any(|c| crate::labels::go_spawn_call_runs_fixed_program(c, code))
+        && crate::labels::go_spawn_calls_run_fixed_programs(root, code, extra)
     {
         for label in labels.iter_mut() {
             if let DataLabel::Sink(c) = label {
