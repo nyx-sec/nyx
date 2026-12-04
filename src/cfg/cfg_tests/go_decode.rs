@@ -270,3 +270,178 @@ func h(body []byte, label string) {
     assert!(reaching.iter().any(|u| u == "body"));
     assert!(!reaching.iter().any(|u| u == "label"));
 }
+
+#[test]
+fn go_decode_operands_are_the_document_not_the_target() {
+    let cfg = go_cfg(
+        r#"package p
+import (
+	"encoding/json"
+	"net/http"
+)
+func h(r *http.Request) {
+	var v interface{}
+	json.NewDecoder(r.Body).Decode(&v)
+	dec := json.NewDecoder(r.Body)
+	dec.Decode(&v)
+}
+"#,
+    );
+    let sinks: Vec<NodeInfo> = decode_nodes(&cfg, "Decode")
+        .into_iter()
+        .filter(|n| has_sink(n, Cap::DESERIALIZE))
+        .collect();
+    assert_eq!(sinks.len(), 2);
+    for n in &sinks {
+        let reaching = n.call.sink_reaching_uses.as_ref().expect("decode operands");
+        assert!(
+            !reaching.iter().any(|u| u == "v"),
+            "target is written: {reaching:?}"
+        );
+    }
+    let chained = sinks
+        .iter()
+        .find(|n| n.call.callee.as_deref() != Some("dec.Decode"))
+        .expect("chained decode");
+    let reaching = chained.call.sink_reaching_uses.as_ref().unwrap();
+    assert!(reaching.iter().any(|u| u == "r.Body"));
+    // The request body source emitted for the decoder chain.
+    assert!(reaching.iter().any(|u| u.starts_with("__nyx_chainsrc_")));
+    let two_step = sinks
+        .iter()
+        .find(|n| n.call.callee.as_deref() == Some("dec.Decode"))
+        .expect("two-step decode");
+    assert_eq!(
+        two_step.call.sink_reaching_uses.as_deref(),
+        Some(&["dec".to_string()][..])
+    );
+}
+
+#[test]
+fn go_interface_holding_a_value_is_not_an_untyped_target() {
+    let cfg = go_cfg(
+        r#"package p
+import "encoding/json"
+type CreateReq struct{ Name string }
+type DeleteReq struct{ ID int }
+func a(body []byte, op string) {
+	var req interface{}
+	if op == "create" {
+		req = &CreateReq{}
+	} else {
+		req = &DeleteReq{}
+	}
+	json.Unmarshal(body, &req)
+}
+func b(body []byte) {
+	var target interface{} = &CreateReq{}
+	json.Unmarshal(body, &target)
+}
+"#,
+    );
+    assert!(deser_sink(&cfg, "Unmarshal").is_none());
+
+    // The same name assigned in another function does not count.
+    let cfg = go_cfg(
+        r#"package p
+import "encoding/json"
+func a() {
+	var payload interface{}
+	payload = 1
+	_ = payload
+}
+func b(body []byte) {
+	var payload interface{}
+	json.Unmarshal(body, &payload)
+}
+"#,
+    );
+    assert!(deser_sink(&cfg, "Unmarshal").is_some());
+}
+
+#[test]
+fn go_reflect_lookup_by_constant_key_is_not_type_selecting() {
+    let cfg = go_cfg(
+        r#"package p
+import (
+	"encoding/json"
+	"reflect"
+)
+type Event struct{ Name string }
+const eventKind = "event"
+var types = map[string]reflect.Type{}
+var list = []reflect.Type{}
+func h(body []byte) {
+	a := reflect.New(types["event"]).Interface()
+	json.Unmarshal(body, a)
+	b := reflect.New(list[0]).Interface()
+	json.Unmarshal(body, b)
+	t := types[eventKind]
+	c := reflect.New(t).Interface()
+	json.Unmarshal(body, c)
+}
+"#,
+    );
+    assert!(deser_sink(&cfg, "Unmarshal").is_none());
+}
+
+#[test]
+fn go_decode_type_names_resolve_in_scope() {
+    // `Payload` in `h` is the top-level struct, not the alias local to `other`.
+    let cfg = go_cfg(
+        r#"package p
+import "encoding/json"
+func other() {
+	type Payload = interface{}
+	_ = Payload(nil)
+}
+type Payload struct{ ID int }
+func h(body []byte) {
+	var p Payload
+	json.Unmarshal(body, &p)
+}
+"#,
+    );
+    assert!(deser_sink(&cfg, "Unmarshal").is_none());
+
+    let cfg = go_cfg(
+        r#"package p
+import "encoding/json"
+func h(body []byte) {
+	type Doc map[string]interface{}
+	var d Doc
+	json.Unmarshal(body, &d)
+}
+"#,
+    );
+    assert!(deser_sink(&cfg, "Unmarshal").is_some());
+}
+
+#[test]
+fn go_nested_decode_reads_the_source_of_its_own_argument() {
+    let cfg = go_cfg(
+        r#"package p
+import (
+	"encoding/json"
+	"net/http"
+)
+func check(err error, ctx string) {}
+func h(r *http.Request) {
+	var v interface{}
+	check(json.NewDecoder(r.Body).Decode(&v), r.URL.Path)
+}
+"#,
+    );
+    let n = deser_sink(&cfg, "Decode").expect("nested decode is a sink");
+    let reaching = n.call.sink_reaching_uses.expect("decode operands");
+    // The source emitted for the decode argument is an operand; the one for
+    // the second argument, and the target, are not.
+    let synth: Vec<&String> = reaching
+        .iter()
+        .filter(|u| u.starts_with("__nyx_src_"))
+        .collect();
+    assert_eq!(synth.len(), 1, "{reaching:?}");
+    assert!(synth[0].ends_with("_0"), "{reaching:?}");
+    assert!(!reaching.iter().any(|u| u.starts_with("__nyx_argsrc_")));
+    assert!(!reaching.iter().any(|u| u == "v"));
+}

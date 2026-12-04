@@ -6,7 +6,6 @@ use crate::commands::scan::Diag;
 use crate::evidence::{Evidence, FlowStep, SpanEvidence};
 use crate::labels::severity_for_source_kind;
 use crate::patterns::{FindingCategory, Severity};
-#[cfg(not(feature = "dynamic"))]
 use crate::symbol::Lang;
 use crate::utils::Config;
 use crate::utils::snippet::line_snippet as extract_line_snippet;
@@ -101,7 +100,7 @@ pub(super) fn build_taint_diag(
     path: &Path,
     src: &[u8],
     scan_root: Option<&Path>,
-    #[cfg(not(feature = "dynamic"))] lang: Lang,
+    lang: Lang,
 ) -> Option<Diag> {
     let call_site_byte = cfg_graph[finding.sink].classification_span().0;
     let call_site_point = byte_offset_to_point(tree, call_site_byte);
@@ -589,12 +588,24 @@ pub(super) fn build_taint_diag(
         // edit to `CAP_RULE_REGISTRY` cascades through SARIF, the dashboard,
         // and the integration suite without per-language source-kind nudges.
         meta.severity
-    } else if effective_caps == crate::labels::Cap::DESERIALIZE
-        && cfg_graph[finding.sink].call.go_decode_target
-            == Some(crate::cfg::GoDecodeTarget::Untyped)
+    } else if lang == Lang::Go
+        && effective_caps == crate::labels::Cap::DESERIALIZE
+        && match cfg_graph[finding.sink].call.go_decode_target {
+            Some(target) => target == crate::cfg::GoDecodeTarget::Untyped,
+            None => {
+                !cfg_graph[finding.sink]
+                    .taint
+                    .labels
+                    .contains(&crate::labels::DataLabel::Sink(
+                        crate::labels::Cap::DESERIALIZE,
+                    ))
+            }
+        }
     {
         // A Go decode into `interface{}` or a map of them builds generic
-        // values only; the input cannot pick a type to instantiate.
+        // values only; the input cannot pick a type to instantiate.  A flow
+        // into a helper that decodes is held to the same level, since the
+        // helper's summary does not say which kind of target it decodes.
         crate::patterns::Severity::Low
     } else {
         severity_for_source_kind(finding.source_kind)

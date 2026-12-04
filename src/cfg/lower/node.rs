@@ -979,16 +979,24 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    // A decode nested in a call that is a sink of its own would narrow that
-    // sink's operands to the decode's, so it is left out.
-    let go_decode_sink = go_decode_sink.and_then(|(sink, reaching)| {
-        if reaching.is_some() {
-            if labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+    // The decode's operands are the names in its document only; the target
+    // is written, not read.  A decode nested in a call that is a sink of its
+    // own would narrow that sink's operands to the decode's, so it is left
+    // out, and a decode call with another sink label keeps its operands.
+    // A source emitted for the argument that holds a nested decode is named
+    // through its placeholder (see `apply_arg_source_bindings`).
+    let go_decode_sink = go_decode_sink.and_then(|mut d| {
+        if labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            if d.nested_arg.is_some() {
                 return None;
             }
-            sink_reaching_uses = reaching;
+        } else if d.nested_arg.is_some() || sink_reaching_uses.is_none() {
+            if let (Some(pos), Some(reaching)) = (d.nested_arg, d.reaching.as_mut()) {
+                reaching.push(arg_source_placeholder(pos));
+            }
+            sink_reaching_uses = d.reaching;
         }
-        Some(sink)
+        Some(d.sink)
     });
     if go_decode_sink.is_some() && !labels.contains(&DataLabel::Sink(Cap::DESERIALIZE)) {
         labels.push(DataLabel::Sink(Cap::DESERIALIZE));
