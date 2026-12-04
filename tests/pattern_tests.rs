@@ -419,6 +419,30 @@ fn go_hardcoded_secret_binding_forms() {
             "const adminPassword = \"Adm1n-2024\"",
             "const tplResetPassword = \"user/auth/reset_passwd\"",
         ),
+        (
+            "func ok(password string) bool { return \"S3cr3t-Adm1n\" == password }",
+            "func ok(token string) bool { return token == \"X-Auth-Token\" }",
+        ),
+        (
+            "func f() string { privateKey := \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEow\\n-----END RSA PRIVATE KEY-----\"; return privateKey }",
+            "func f() string { privateKey := \"-----BEGIN PUBLIC KEY-----\\nMIIBIj\\n-----END PUBLIC KEY-----\"; return privateKey }",
+        ),
+        (
+            "const sessionToken = \"s3ss-81ab-x9\"",
+            "type ctxKey string\nconst sessionToken ctxKey = \"current-user\"",
+        ),
+        (
+            "var items = []Item{{Token: \"tok_81ab22\"}}",
+            "var items = []Item{{Token: \"select\"}, {Token: \"where\"}}",
+        ),
+        (
+            "const IDToken = \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln\"",
+            "const TokenTypeIDToken = \"urn:ietf:params:oauth:token-type:id_token\"",
+        ),
+        (
+            "const dbPassword = \"user_pass\"",
+            "const formPassword = \"user_pass\"",
+        ),
     ];
     for (vulnerable, safe) in pairs {
         assert!(reported(vulnerable), "not reported: {vulnerable}");

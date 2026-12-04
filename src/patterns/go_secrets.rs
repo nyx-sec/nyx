@@ -7,9 +7,14 @@
 //! side of an `==` / `!=` comparison.  The name must end in a credential noun
 //! (`password`, `secret`, `token`, `apiKey`), so names that only locate or
 //! describe a secret (`secretPath`, `tokenHeader`, `passwordMinLength`) do
-//! not count.  The value must be able to hold a credential: empty strings,
-//! placeholders, format strings, paths, URLs without userinfo, environment
-//! variable names, header names and labels that repeat the name do not.
+//! not count, and a constant of a named type (`TokenTypeBearer TokenType =
+//! "bearer"`) is an enum value.  The value must be able to hold a
+//! credential: empty strings, placeholders, format strings, paths, URNs,
+//! URLs without userinfo, environment variable names, header names, option
+//! lists and labels that repeat the name do not.  Services issue tokens and
+//! API keys as generated strings, so a word or snake_case identifier bound
+//! to one is a keyword or label; people choose passwords and secrets, so
+//! there a word still counts.
 
 use crate::evidence::Confidence;
 use crate::patterns::crypto_purpose::segments;
@@ -55,7 +60,10 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8]) -> bool {
         return false;
     };
     let name_segs = segments(name);
-    if !names_a_credential(&name_segs) || !value_may_be_credential(value, &name_segs, as_bytes) {
+    let Some(kind) = names_a_credential(&name_segs) else {
+        return false;
+    };
+    if !value_may_be_credential(value, &name_segs, kind, as_bytes) {
         return false;
     }
     // A comparison with a plain lowercase word tests for a protocol marker
@@ -98,7 +106,11 @@ fn binding_name<'a>(expr: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
                     target_name(target, code)
                 }
                 "const_spec" | "var_spec" => {
-                    if holder.child_by_field_name("value")? != parent {
+                    if holder.child_by_field_name("value")? != parent
+                        || holder
+                            .child_by_field_name("type")
+                            .is_some_and(|ty| is_label_type(ty, code))
+                    {
                         return None;
                     }
                     let mut cursor = holder.walk();
@@ -191,6 +203,19 @@ fn nth_expression(list: Node<'_>, idx: usize) -> Option<Node<'_>> {
         .nth(idx)
 }
 
+/// A declared named type makes the constant a value of that type
+/// (`TokenTypeBearer TokenType = "bearer"`, a context key, a template name),
+/// unless the type itself names a credential.  `string` declares nothing.
+fn is_label_type(ty: Node<'_>, code: &[u8]) -> bool {
+    let name = match ty.kind() {
+        "type_identifier" => Some(ty),
+        "qualified_type" => ty.child_by_field_name("name"),
+        _ => None,
+    };
+    name.and_then(|n| n.utf8_text(code).ok())
+        .is_some_and(|n| n != "string" && names_a_credential(&segments(n)).is_none())
+}
+
 /// `[]byte` or `[]uint8`.
 fn is_byte_slice(ty: Option<Node<'_>>, code: &[u8]) -> bool {
     ty.filter(|t| t.kind() == "slice_type")
@@ -211,28 +236,40 @@ fn string_content<'a>(lit: Node<'_>, code: &'a [u8]) -> Option<&'a str> {
 
 // ── Names ───────────────────────────────────────────────────────────────
 
-/// Words that name a credential when they end an identifier.
-const CREDENTIAL_NOUNS: &[&str] = &[
+/// Who makes the credential a name holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CredentialKind {
+    /// People pick passwords and secrets, so a plain word can be one.
+    Chosen,
+    /// A service issues tokens and API keys as generated strings.
+    Issued,
+}
+
+/// Words that name a credential people choose when they end an identifier.
+const CHOSEN_NOUNS: &[&str] = &[
     "password",
     "passwd",
     "pwd",
     "passphrase",
     "secret",
+    "privatekey",
+    "secretkey",
+];
+
+/// Words that name an issued credential when they end an identifier.
+const ISSUED_NOUNS: &[&str] = &[
     "token",
     "credential",
     "credentials",
     "creds",
     "authorization",
     "apikey",
-    "privatekey",
-    "secretkey",
     "accesskey",
 ];
 
-/// Words before a final `key` that make it a secret key (`apiKey`,
-/// `signingKey`).  A bare `key`, `cacheKey` or `sortKey` is a lookup key.
-const KEY_QUALIFIERS: &[&str] = &[
-    "api",
+/// Words before a final `key` that make it a secret key people choose
+/// (`signingKey`).  A bare `key`, `cacheKey` or `sortKey` is a lookup key.
+const CHOSEN_KEY_QUALIFIERS: &[&str] = &[
     "secret",
     "private",
     "signing",
@@ -241,8 +278,10 @@ const KEY_QUALIFIERS: &[&str] = &[
     "master",
     "jwt",
     "hmac",
-    "access",
 ];
+
+/// Words before a final `key` that make it an issued key (`apiKey`).
+const ISSUED_KEY_QUALIFIERS: &[&str] = &["api", "access"];
 
 /// Words before a final `token` that make it a position in a listing or a
 /// cancellation handle, not a credential (`nextPageToken`).
@@ -256,19 +295,52 @@ const NON_CREDENTIAL_TOKEN_QUALIFIERS: &[&str] = &[
     "cancellation",
 ];
 
+/// First words that make the name the key of a form field, query
+/// parameter, column, flag or environment variable (`formPassword`,
+/// `paramToken`): the binding holds that key, not the credential.
+const SLOT_PREFIXES: &[&str] = &[
+    "arg", "attr", "col", "column", "env", "field", "flag", "form", "json", "label", "param",
+    "query", "xml", "yaml",
+];
+
 /// The last word of the name is what the binding holds: `secretPath` holds
 /// a path and `passwordMinLength` a length, while `dbPassword` and
 /// `GitHubToken` hold credentials.
-fn names_a_credential(segs: &[String]) -> bool {
-    let Some((last, rest)) = segs.split_last() else {
-        return false;
-    };
-    let prev = rest.last().map(String::as_str);
-    match last.as_str() {
-        "key" => prev.is_some_and(|p| KEY_QUALIFIERS.contains(&p)),
-        "token" => !prev.is_some_and(|p| NON_CREDENTIAL_TOKEN_QUALIFIERS.contains(&p)),
-        word => CREDENTIAL_NOUNS.contains(&word),
+fn names_a_credential(segs: &[String]) -> Option<CredentialKind> {
+    if segs.len() > 1 && SLOT_PREFIXES.contains(&segs[0].as_str()) {
+        return None;
     }
+    let (last, rest) = segs.split_last()?;
+    let prev = rest.last().map(String::as_str).unwrap_or("");
+    let issued = match last.as_str() {
+        "key" if CHOSEN_KEY_QUALIFIERS.contains(&prev) => false,
+        "key" if ISSUED_KEY_QUALIFIERS.contains(&prev) => true,
+        "key" => return None,
+        "token" if NON_CREDENTIAL_TOKEN_QUALIFIERS.contains(&prev) => return None,
+        word if CHOSEN_NOUNS.contains(&word) => false,
+        word if ISSUED_NOUNS.contains(&word) => true,
+        _ => return None,
+    };
+    Some(if issued {
+        CredentialKind::Issued
+    } else {
+        CredentialKind::Chosen
+    })
+}
+
+/// Whether a value is a single credential noun (`passwd`, `api_key`): it
+/// names the field it would fill.  `password1` and `secret!` hold one.
+fn is_credential_noun(value: &str) -> bool {
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    let joined = segments(value).concat();
+    joined == "pass"
+        || CHOSEN_NOUNS.contains(&joined.as_str())
+        || ISSUED_NOUNS.contains(&joined.as_str())
 }
 
 // ── Values ──────────────────────────────────────────────────────────────
@@ -302,6 +374,8 @@ const PLACEHOLDER_PARTS: &[&str] = &[
     ">",
     "todo",
     "fixme",
+    "dummy",
+    "fake",
 ];
 
 /// File extensions of key, certificate and config files: a value ending in
@@ -311,14 +385,22 @@ const FILE_EXTENSIONS: &[&str] = &[
     ".toml", ".txt", ".env", ".conf", ".ini",
 ];
 
-fn value_may_be_credential(raw: &str, name_segs: &[String], as_bytes: bool) -> bool {
+fn value_may_be_credential(
+    raw: &str,
+    name_segs: &[String],
+    kind: CredentialKind,
+    as_bytes: bool,
+) -> bool {
     let Some(value) = strip_auth_scheme(raw.trim()) else {
         return false;
     };
+    // A PEM private key block spans lines and words.
+    if value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----") {
+        return true;
+    }
     if value.chars().count() < MIN_CREDENTIAL_LEN
         || value.chars().any(char::is_whitespace)
-        || !value.chars().any(char::is_alphanumeric)
-        || value.chars().all(|c| value.starts_with(c))
+        || is_filler(value)
     {
         return false;
     }
@@ -332,14 +414,46 @@ fn value_may_be_credential(raw: &str, name_segs: &[String], as_bytes: bool) -> b
         || is_constant_name(value)
         || is_header_name(value)
         || is_dotted_key(value)
+        || is_option_list(value)
+        || is_anchored_pattern(value)
     {
         return false;
     }
+    // A `[]byte` conversion is key material, so the checks below, which
+    // tell a name or label from a credential, do not apply to it.
+    if as_bytes {
+        return true;
+    }
     // A label that repeats the binding's own words (`GrantTypePassword =
-    // "password"`, `ClientSecret = "client_secret"`) names the credential
-    // instead of holding it.  A `[]byte` conversion is key material, so it
-    // keeps the finding.
-    as_bytes || !repeats_name(value, name_segs)
+    // "password"`, `ClientSecret = "client_secret"`) or is a credential
+    // noun (`fieldPassword = "passwd"`) names the credential instead of
+    // holding it.
+    if repeats_name(value, name_segs) || is_credential_noun(value) {
+        return false;
+    }
+    // People choose passwords and secrets that are words (`"letmein"`), but
+    // an issued token or key is never one.
+    kind == CredentialKind::Chosen || !is_word(value)
+}
+
+/// A word, keyword or snake_case identifier (`select`, `Jeton`,
+/// `email_verify`).  Mixed case after the first letter (`dXNlcjpwYXNz`) is
+/// encoded data.
+fn is_word(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+/// No more than one distinct letter or digit: `****`, `0000-0000`.
+fn is_filler(value: &str) -> bool {
+    let mut alnum = value.chars().filter(|c| c.is_alphanumeric());
+    match alnum.next() {
+        Some(first) => alnum.all(|c| c == first),
+        None => true,
+    }
 }
 
 /// The credential after an authorization scheme (`Bearer abc` -> `abc`), or
@@ -378,6 +492,7 @@ fn is_locator(lower: &str) -> bool {
         || lower.starts_with("./")
         || lower.starts_with("../")
         || lower.starts_with("~/")
+        || lower.starts_with("urn:")
         || lower.as_bytes().get(1..3) == Some(&b":\\"[..])
         || FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
     {
@@ -417,13 +532,35 @@ fn is_constant_name(value: &str) -> bool {
         && (value.contains('_') || !value.chars().any(|c| c.is_ascii_digit()))
 }
 
-/// `X-Vault-Token`, an HTTP header name.
+/// `X-Vault-Token` or `x-api-key`, an HTTP header or gRPC metadata name.
+/// Capitalised words only, so `S3cr3t-Adm1n` stays.
 fn is_header_name(value: &str) -> bool {
-    value.contains('-')
+    let capitalised = value.contains('-')
         && value.split('-').all(|p| {
             p.starts_with(|c: char| c.is_ascii_uppercase())
-                && p.chars().all(|c| c.is_ascii_alphanumeric())
+                && p.chars().all(|c| c.is_ascii_alphabetic())
+        });
+    let lowercase = value.strip_prefix("x-").is_some_and(|rest| {
+        rest.split('-')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase()))
+    });
+    capitalised || lowercase
+}
+
+/// `required,min=8` or `read,write`: a list of options or scopes.
+/// `admin:pw1,root:pw2` lists credentials and stays.
+fn is_option_list(value: &str) -> bool {
+    value.contains(',')
+        && value.split(',').all(|item| {
+            let name = item.split_once('=').map_or(item, |(name, _)| name);
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
         })
+}
+
+/// `^[a-z]+$`, a regular expression, or `{token}`, a template slot.
+fn is_anchored_pattern(value: &str) -> bool {
+    (value.starts_with('^') && value.ends_with('$'))
+        || (value.starts_with('{') && value.ends_with('}'))
 }
 
 /// `settings.password`, a config or message key.
@@ -452,11 +589,13 @@ mod tests {
     use super::*;
 
     fn named(name: &str) -> bool {
-        names_a_credential(&segments(name))
+        names_a_credential(&segments(name)).is_some()
     }
 
     fn credential(name: &str, value: &str) -> bool {
-        value_may_be_credential(value, &segments(name), false)
+        let segs = segments(name);
+        let kind = names_a_credential(&segs).unwrap_or(CredentialKind::Chosen);
+        value_may_be_credential(value, &segs, kind, false)
     }
 
     #[test]
@@ -491,6 +630,9 @@ mod tests {
             "nextPageToken",
             "defaultUsername",
             "tokens",
+            "formPassword",
+            "paramToken",
+            "queryAPIKey",
         ] {
             assert!(!named(name), "{name}");
         }
@@ -498,19 +640,30 @@ mod tests {
 
     #[test]
     fn credential_values() {
-        assert!(credential("apiKey", "sk-live-4eC39HqLyjWDarjtT1zdp7dc"));
-        assert!(credential("password", "admin123!"));
-        assert!(credential("Authorization", "Bearer abc123def456"));
-        assert!(credential("Authorization", "Basic dXNlcjpwYXNz"));
-        assert!(credential(
-            "secret",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-        ));
-        assert!(credential("jwtSecret", "my-jwt-signing-key"));
-        assert!(credential("password", "password123"));
-        assert!(credential("dsnPassword", "postgres://app:hunter2@db/app"));
-        assert!(credential("accessKey", "AKIAIOSFODNN7EXAMPLE"));
-        assert!(credential("SecretKey", "!#@FDEWREWR&*("));
+        for (name, value) in [
+            ("apiKey", "sk-live-4eC39HqLyjWDarjtT1zdp7dc"),
+            ("password", "admin123!"),
+            ("password", "S3cr3t-Adm1n"),
+            ("password", "letmein"),
+            ("jwtSecret", "mysecret"),
+            ("jwtSecret", "my_secret_key"),
+            ("Authorization", "Bearer abc123def456"),
+            ("Authorization", "Basic dXNlcjpwYXNz"),
+            ("secret", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            ("jwtSecret", "my-jwt-signing-key"),
+            ("AdminToken", "secret-admin-token"),
+            ("password", "password123"),
+            ("dsnPassword", "postgres://app:hunter2@db/app"),
+            ("accessKey", "AKIAIOSFODNN7EXAMPLE"),
+            ("SecretKey", "!#@FDEWREWR&*("),
+            ("users", "admin:pw1,root:pw2"),
+            (
+                "privateKey",
+                "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEAu1SU1L\\n-----END RSA PRIVATE KEY-----",
+            ),
+        ] {
+            assert!(credential(name, value), "{name} = {value:?}");
+        }
     }
 
     #[test]
@@ -528,27 +681,57 @@ mod tests {
             ("token", "Bearer %s"),
             ("Authorization", "Bearer"),
             ("Authorization", "Bearer "),
+            ("Authorization", "Bearer {token}"),
             ("secretPath", "/run/secrets/db"),
             ("privateKey", "server.pem"),
             ("tokenURL", "https://example.com/oauth/token"),
+            (
+                "TokenTypeIDToken",
+                "urn:ietf:params:oauth:token-type:id_token",
+            ),
             ("password", "DB_PASSWORD"),
             ("sectionToken", "THESECTION"),
             ("tplResetPassword", "user/auth/reset_passwd"),
             ("vaultToken", "X-Vault-Token"),
+            ("headerToken", "x-auth-token"),
             ("password", "settings.password"),
             ("GrantTypePassword", "password"),
             ("ClientSecret", "client_secret"),
             ("APIKey", "apikey"),
+            ("fieldPassword", "passwd"),
             ("password", "none"),
+            ("password", "dummy-pass-1"),
+            ("token", "select"),
+            ("token", "Jeton"),
+            ("authToken", "access_token"),
+            ("emailVerifyToken", "email_verify"),
+            ("password", "required,min=8"),
+            ("token", "^[a-z]+$"),
+            ("nilToken", "00000000-0000-0000-0000-000000000000"),
         ] {
             assert!(!credential(name, value), "{name} = {value:?}");
         }
     }
 
     #[test]
-    fn byte_conversion_keeps_a_repeated_word() {
+    fn byte_conversion_keeps_a_word() {
         let segs = segments("jwtSecret");
-        assert!(value_may_be_credential("secret", &segs, true));
-        assert!(!value_may_be_credential("secret", &segs, false));
+        let chosen = CredentialKind::Chosen;
+        assert!(value_may_be_credential("secret", &segs, chosen, true));
+        assert!(!value_may_be_credential("secret", &segs, chosen, false));
+        let segs = segments("hmacToken");
+        let issued = CredentialKind::Issued;
+        assert!(value_may_be_credential(
+            "signing_token",
+            &segs,
+            issued,
+            true
+        ));
+        assert!(!value_may_be_credential(
+            "signing_token",
+            &segs,
+            issued,
+            false
+        ));
     }
 }
