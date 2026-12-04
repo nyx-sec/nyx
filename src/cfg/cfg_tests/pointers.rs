@@ -625,3 +625,92 @@ fn c_and_cpp_names_only_under_sizeof_are_unevaluated() {
         );
     }
 }
+
+#[test]
+fn c_and_cpp_pointer_reads_list_derefs_hand_offs_and_returns() {
+    let src = b"char *g(struct S *p, char *q, char *r, char *s, char *t, int i) { use(p->a, q[i], *r, &p->b, &q[1], s + 2, sizeof(*s)); load(&t); return s; }";
+    // A name whose address the function takes anywhere has no reads.
+    let taken = b"char *h(char *s) { use(*s); load(&s); return s; }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let reads_of = |cfg: &Cfg, callee: &str| {
+            cfg[call_named(cfg, callee)]
+                .pointer_reads
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let returned = |cfg: &Cfg| {
+            cfg.node_weights()
+                .find(|n| n.kind == StmtKind::Return)
+                .and_then(|n| n.pointer_reads.as_deref())
+                .and_then(|r| r.returned.clone())
+        };
+        let (cfg, _) = parse_and_build(src, lang, grammar.clone());
+        let reads = reads_of(&cfg, "use");
+        assert_eq!(reads.deref, ["p", "q", "r"], "{lang}");
+        let passed: Vec<(&str, bool)> = reads
+            .passed
+            .iter()
+            .map(|p| {
+                assert_eq!(p.callee, "use", "{lang}");
+                (p.name.as_str(), p.whole)
+            })
+            .collect();
+        assert_eq!(passed, [("p", false), ("q", false), ("s", false)], "{lang}");
+        assert!(reads.addressed.is_empty(), "{lang}");
+        assert_eq!(reads_of(&cfg, "load").addressed, ["t"], "{lang}");
+        assert_eq!(returned(&cfg).as_deref(), Some("s"), "{lang}");
+
+        let (cfg, _) = parse_and_build(taken, lang, grammar);
+        assert!(reads_of(&cfg, "use").deref.is_empty(), "{lang}");
+        assert_eq!(returned(&cfg), None, "{lang}");
+    }
+}
+
+#[test]
+fn c_and_cpp_pointer_reads_cover_stores_and_operands_but_not_shadowed_or_captured_names() {
+    let deref_names = |cfg: &Cfg| {
+        let mut names: Vec<String> = cfg
+            .node_weights()
+            .filter_map(|n| n.pointer_reads.as_deref())
+            .flat_map(|r| r.deref.iter().cloned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        // A store through `buf[i]` and a short-circuit operand read through
+        // `it->id` both count.
+        let src = b"void f(char *buf, struct item *it, int i, int ok) { buf[i] = 1; if (ok && it->id) i++; }";
+        let (cfg, _) = with_pointer_on(|| parse_and_build(src, lang, grammar.clone()));
+        assert_eq!(deref_names(&cfg), ["buf", "it"], "{lang}");
+
+        // `p` names the parameter and, inside the loop, a local: the two
+        // are told apart by scope only, which the analysis keys away.
+        let src = b"int g(struct item *p, struct item *q) { for (;;) { struct item *p = 0; q->id = p->id; } return p->id; }";
+        let (cfg, _) = parse_and_build(src, lang, grammar);
+        assert_eq!(deref_names(&cfg), ["q"], "{lang}");
+    }
+
+    // A C++ lambda capturing `p` by reference, explicitly or by default,
+    // can store into it whenever it runs.
+    let grammar = Language::from(tree_sitter_cpp::LANGUAGE);
+    for src in [
+        &b"int h(T *p, T *q) { auto f = [&p]() { p = 0; }; f(); return p->x + q->x; }"[..],
+        &b"int h(T *p, T *q) { auto f = [&]() { p = 0; }; f(); return p->x + q->x; }"[..],
+    ] {
+        let (cfg, _) = parse_and_build(src, "cpp", grammar.clone());
+        assert_eq!(deref_names(&cfg), ["q"]);
+    }
+    // A copy capture leaves the caller's `p` alone.
+    let src = b"int h(T *p, T *q) { auto f = [p]() { return p->x; }; return f() + p->x + q->x; }";
+    let (cfg, _) = parse_and_build(src, "cpp", grammar);
+    assert_eq!(deref_names(&cfg), ["p", "q"]);
+}

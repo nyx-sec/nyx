@@ -60,6 +60,39 @@ pub enum RhsShape {
     CastView,
 }
 
+/// How a C / C++ node touches the memory its pointer names point to, for the
+/// use-after-free check.  Built from the node's own expression; operands of
+/// `sizeof`, `alignof`, `offsetof` and `decltype` and the bodies of lambdas
+/// are not part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PointerReads {
+    /// Names read or written through in an evaluated position: `*p`, `p[i]`,
+    /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
+    /// are not listed.
+    pub deref: Vec<String>,
+    /// Each call of the node that receives a pointer into a named block;
+    /// see [`PassedPointer`].
+    pub passed: Vec<PassedPointer>,
+    /// Names whose address is taken (`&p`): a write through that address is
+    /// a new value the node's own definitions do not show.
+    pub addressed: Vec<String>,
+    /// For a Return node: the name returned whole (`return p;`).
+    pub returned: Option<String>,
+}
+
+/// A call argument that points into the block `name` points to: `f(p)`
+/// (`whole`), or `f(p + i)`, `f(&p[i])`, `f(&p->m)`, through parentheses and
+/// pointer casts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PassedPointer {
+    /// Spelled like `CallMeta::callee`.
+    pub callee: String,
+    pub name: String,
+    pub whole: bool,
+    /// Zero-based argument position.
+    pub arg: usize,
+}
+
 /// Shape of the whole value assigned or returned by a Python expression.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonValue {
@@ -175,6 +208,10 @@ pub struct NodeInfo {
     /// Shape of this C / C++ assignment's value; see [`RhsShape`].
     #[serde(default)]
     pub rhs_shape: RhsShape,
+    /// C / C++ only: the pointers this node reads through, passes on or
+    /// returns; see [`PointerReads`].  `None` when it has none.
+    #[serde(default)]
+    pub pointer_reads: Option<Box<PointerReads>>,
     /// Go: the variable this node defines has its address taken (`&p`) or is
     /// assigned inside a nested function literal, so it can change without
     /// an assignment the SSA form sees.  Abstract string facts that rest on
@@ -324,6 +361,21 @@ pub struct NodeInfo {
     /// follows the `/`), not just the literal prefix.  Go only for now.
     #[serde(default)]
     pub string_concat_tail: bool,
+    /// Rust only: this node binds exactly a `format!` whose every placeholder
+    /// fills whole path components under a rooted literal directory
+    /// (`format!("/srv/files/{}", name)`); holds that directory, the
+    /// template's literal head up to its first placeholder (`/srv/files/`).
+    /// Set after lowering by `literals::mark_rust_path_shapes`; the taint
+    /// transfer reads it.
+    #[serde(default)]
+    pub format_path_root: Option<String>,
+    /// Rust only: this node binds the final component of a `std::path::Path`
+    /// (`Path::new(s).file_name()`), at most converted to a string or
+    /// defaulted to a plain-name literal.  Set by
+    /// `literals::mark_rust_path_shapes`; the abstract path transfer reads
+    /// it.
+    #[serde(default)]
+    pub path_leaf_value: bool,
     /// `(identifier, literal tail)` when the string this node builds starts
     /// with a bare identifier instead of a literal (`API + p`,
     /// `` `${API}/x/${id}` ``).  Resolved into [`Self::string_prefix`] at the

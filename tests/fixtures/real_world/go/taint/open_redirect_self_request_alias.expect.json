@@ -1,0 +1,38 @@
+{
+  "description": "net/http imported under an alias: a redirect to the inbound request's own URL stays on the same origin, a redirect to a query value does not.",
+  "tags": [
+    "taint",
+    "go",
+    "open-redirect",
+    "import-alias"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        11,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "same-request redirect through the alias"
+    },
+    {
+      "rule_id": "taint-open-redirect",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        20,
+        20
+      ],
+      "evidence_contains": [],
+      "notes": "query value as the destination"
+    }
+  ]
+}

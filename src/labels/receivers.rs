@@ -1,6 +1,7 @@
 //! Receiver qualification from declared types or file imports.
 
 use super::go;
+use smallvec::SmallVec;
 
 #[inline]
 pub(super) fn is_python_lang(lang: &str) -> bool {
@@ -21,6 +22,46 @@ pub(crate) fn python_import_qualified(text: &str) -> Option<String> {
     let end = text.find(['.', '(', '[', ' ']).unwrap_or(text.len());
     let path = crate::ssa::type_facts::file_import_path(&text[..end])?;
     (path != text[..end]).then(|| format!("{path}{}", &text[end..]))
+}
+
+/// Go: `text` with a leading import alias replaced by the package's default
+/// name (`text_template.New.Parse` with `text_template "text/template"` is
+/// also `template.New.Parse`), which is how the label rules spell it.  Empty
+/// when the root is not an aliased import of the file being built, or the
+/// function being built rebinds that name (see
+/// [`crate::cfg::enter_go_function`]).  Like the Python view, this only adds
+/// labels to those of the written text.
+pub(crate) fn go_import_qualified(text: &str) -> SmallVec<[String; 2]> {
+    let mut out = SmallVec::new();
+    let Some(dot) = text.find('.') else {
+        return out;
+    };
+    let root = &text[..dot];
+    if root.is_empty() || !root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return out;
+    }
+    let Some(import) = crate::cfg::go_import_binding(root).filter(|i| i.aliased) else {
+        return out;
+    };
+    for name in crate::cfg::go_package_names(&import.path) {
+        if name != root {
+            out.push(format!("{name}{}", &text[dot..]));
+        }
+    }
+    out
+}
+
+/// The spellings of `text` with its leading name resolved through the file's
+/// imports ([`python_import_qualified`], [`go_import_qualified`]).  Each is
+/// classified in addition to the written text.
+pub(super) fn import_qualified_texts(lang: &str, text: &str) -> SmallVec<[String; 2]> {
+    if is_python_lang(lang) {
+        python_import_qualified(text).into_iter().collect()
+    } else if lang == "go" {
+        go_import_qualified(text)
+    } else {
+        SmallVec::new()
+    }
 }
 
 // ── Declared-type receiver aliases ──────────────────────────────────────────

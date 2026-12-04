@@ -208,6 +208,28 @@ pub struct SensitiveOperation {
     pub span: (usize, usize),
     pub line: usize,
     pub text: String,
+    /// The literal SQL statement the call runs (`db.Exec("DELETE FROM ..",
+    /// id)`), when there is one.
+    pub sql: Option<SqlCall>,
+}
+
+/// A literal SQL statement passed to a call, and the value-refs of each bind
+/// value.
+#[derive(Debug, Clone)]
+pub struct SqlCall {
+    pub statement: crate::auth_analysis::sql_semantics::SqlStatement,
+    /// Value-refs of each bind value, by ordinal.  `None` when the arguments
+    /// cannot be lined up with the placeholders: a spread `args...`, an
+    /// argument count that does not match, or binds of unknown order.
+    pub binds: Option<Vec<Vec<ValueRef>>>,
+}
+
+/// A function literal passed as a call argument: `wrap(func(w, r) { .. })`.
+#[derive(Debug, Clone)]
+pub struct ClosureArg {
+    pub callee: String,
+    pub index: usize,
+    pub span: (usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -386,6 +408,15 @@ pub struct AnalysisUnit {
     /// (`scope = Project.visible`), so `scope.find(params[:id])` is a scoped
     /// read.  Rails only, driven by `AuthAnalysisRules::authorization_scope_segments`.
     pub authorization_scoped_vars: HashSet<String>,
+    /// Byte ranges of the unit that only run after the caller was shown to be
+    /// an admin: the statements after a top-level `if role != "admin" {
+    /// return }` of a function body, or a function literal handed to an admin
+    /// wrapper.  An admin may act on any resource, so an operation inside one
+    /// needs no further check.
+    pub admin_gated_spans: Vec<(usize, usize)>,
+    /// Function literals the unit passes as call arguments.  Read by the Go
+    /// post-pass that finds admin wrappers among the file's functions.
+    pub closure_args: Vec<ClosureArg>,
 }
 
 /// Per-function summary of which positional parameters are
