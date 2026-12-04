@@ -313,3 +313,47 @@ fn go_raymond_render_with_tainted_source_fires() {
 fn go_raymond_render_with_tainted_context_does_not_fire() {
     assert_clean("go", "safe_raymond_render_context.go");
 }
+
+#[test]
+fn go_template_inline_source_on_execute_receiver_fires() {
+    assert_unsafe("go", "unsafe_template_must_execute_inline.go");
+}
+
+/// A request value elsewhere in a template statement is not the template's
+/// source, so neither the taint rule nor the structural sink rule reports it.
+fn assert_clean_with_structural(lang: &str, file_suffix: &str) {
+    assert_clean(lang, file_suffix);
+    let diags = diags_for_file(&fixture_dir(lang), file_suffix);
+    assert_eq!(
+        count_by_prefix(&diags, "cfg-unguarded-sink"),
+        0,
+        "{lang}/{file_suffix}: {:#?}",
+        diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn go_template_inline_source_as_execute_data_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_execute_inline_data.go");
+}
+
+#[test]
+fn go_template_inline_source_as_template_name_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_must_inline_name.go");
+}
+
+#[test]
+fn go_template_inline_source_as_delims_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_delims_inline_source.go");
+}
+
+#[test]
+fn go_raymond_render_in_request_body_keeps_ssrf() {
+    assert_clean("go", "safe_raymond_render_request_body.go");
+    let diags = diags_for_file(&fixture_dir("go"), "safe_raymond_render_request_body.go");
+    assert!(
+        count_by_prefix(&diags, "taint-unsanitised-flow") >= 1,
+        "the request URL must still be reported: {:#?}",
+        diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+    );
+}

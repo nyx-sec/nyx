@@ -425,18 +425,20 @@ pub(in crate::cfg) fn push_node<'a>(
     // which package the chain starts at or which links take template text,
     // so the chain is read from the AST and only those arguments reach the
     // sink.  It replaces the flat `template.New.Parse` label, which sees one
-    // chain only, so a second chain in the statement is checked too.
-    let mut go_template_sink = false;
+    // chain only, so a second chain in the statement is checked too.  The
+    // spans of the inputs go on the call nesting record below, so a source
+    // call counts only inside them.
+    let mut go_template_inputs: Option<Vec<(usize, usize)>> = None;
     if lang == "go"
         && !labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if *c != Cap::SSTI))
-        && let Some((caps, uses)) = scope.and_then(|s| language::go::go_template_sink_uses(s, code))
+        && let Some(sink) = scope.and_then(|s| language::go::go_template_sink_uses(s, code, extra))
     {
         labels.retain(|l| !matches!(l, DataLabel::Sink(_)));
-        labels.push(DataLabel::Sink(caps));
-        sink_reaching_uses = Some(uses);
-        go_template_sink = true;
+        labels.push(DataLabel::Sink(sink.caps));
+        sink_reaching_uses = Some(sink.uses);
+        go_template_inputs = Some(sink.input_spans);
     }
     let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     if !outer_has_sink_label
@@ -2395,13 +2397,18 @@ pub(in crate::cfg) fn push_node<'a>(
         || java_xpath_call.is_some()
         || xpath_gate_labelled
         || pathlib_operand.is_some()
-        || go_template_sink)
+        || go_template_inputs.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
         let call = &mut tree.calls[usize::from(anchor)];
         call.label_sink = true;
         call.labelled = true;
+    }
+    if let Some(spans) = go_template_inputs.as_deref()
+        && let Some(tree) = nested_calls.as_mut()
+    {
+        tree.sink_inputs = spans.to_vec();
     }
 
     let ConditionFacts {
@@ -2653,7 +2660,7 @@ pub(in crate::cfg) fn push_node<'a>(
     let all_args_literal = if kind == StmtKind::Call
         && !rust_call_rebound
         && pathlib_operand.is_none()
-        && !go_template_sink
+        && go_template_inputs.is_none()
     {
         call_ast
             .map(|cn| has_only_literal_args(cn, code))

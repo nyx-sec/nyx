@@ -83,6 +83,12 @@ pub struct NestedCallTree {
     /// Value-use occurrences in source order.  Assignment targets are left
     /// out (they are written, not read), except for compound assignments.
     pub uses: Vec<NestedUse>,
+    /// Byte spans of the expressions the node's sink reads when they are not
+    /// the arguments of one call: the template text and file arguments of a
+    /// Go template chain, at any link of it.  When set, a source call nested
+    /// in the node reaches the sink only from inside one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sink_inputs: Vec<(usize, usize)>,
 }
 
 impl NestedCallTree {
