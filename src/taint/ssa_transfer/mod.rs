@@ -81,7 +81,7 @@ mod flow;
 mod sinks;
 mod worklist;
 use branch::classification::{
-    PathBranchClass, classify_branch_cond_cached, root_checked_path_class,
+    PathBranchClass, classify_branch_cond_cached, root_checked_path_class, rust_gated_path_class,
 };
 #[cfg(test)]
 use branch::classification::{classify_branch_cond, classify_path_branch};

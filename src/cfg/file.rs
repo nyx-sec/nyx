@@ -135,6 +135,9 @@ pub(crate) fn build_cfg<'a>(
         })
     } else if lang == "java" {
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
+    } else if lang == "go" {
+        // Go label rules read import aliases while the nodes are built.
+        with_go_imports(go_imports(tree.root_node(), code), build_top_level)
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
             if js_imports
@@ -262,6 +265,9 @@ pub(crate) fn build_cfg<'a>(
     // the file's module-level string constants, now that every body exists.
     module_consts::resolve_prefix_idents(&mut bodies);
     module_consts::resolve_root_idents(&mut bodies, lang, code);
+    if lang == "rust" {
+        literals::mark_rust_path_shapes(&mut bodies, tree.root_node(), code);
+    }
 
     // Extract import alias bindings for JS/TS files.
     let import_bindings = if matches!(
