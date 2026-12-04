@@ -2394,10 +2394,13 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         (0, Vec::new())
     };
-    // Out-parameter rebinding is only modelled in the static-only build.
-    #[cfg(feature = "dynamic")]
-    let _ = out_param_names;
-
+    let unevaluated_names = if matches!(lang, "c" | "cpp") {
+        call_ast
+            .map(|c| literals::extract_c_unevaluated_names(c, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let arg_raw_string_mask = if lang == "go" {
         call_ast.map(extract_arg_raw_string_mask).unwrap_or(0)
     } else {
@@ -2856,6 +2859,8 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_bare_names,
             arg_raw_string_mask,
             arg_projection_mask,
+            out_param_names,
+            unevaluated_names,
             destination_uses,
             gate_filters,
             is_constructor,
@@ -2979,6 +2984,7 @@ pub(in crate::cfg) fn push_node<'a>(
             php_filter_args,
             arg_projection_mask,
             out_param_names,
+            unevaluated_names,
             arg_zero_literal_mask,
             destination_uses,
             gate_filters,

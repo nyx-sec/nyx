@@ -634,6 +634,9 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
                 self.apply_call(node_idx, info, &mut state, &mut events);
             }
             StmtKind::If => {
+                // `if (asprintf(&p, ..) < 0)`: the condition's call runs
+                // before either branch.
+                self.forget_out_param_handles(info, &mut state);
                 self.apply_cond_release(node_idx, info, &mut state, &mut events);
                 self.apply_if(info, edge, &mut state);
             }
@@ -1071,6 +1074,10 @@ impl DefaultTransfer<'_> {
             if !any_mention && !operands.contains(&used.as_str()) {
                 continue;
             }
+            // `sizeof(*p)` reads nothing through `p`.
+            if info.call.unevaluated_names.contains(used) {
+                continue;
+            }
             if let Some(sym) = self.get_sym(info, used)
                 && !reported.contains(&sym)
                 && state.resource.get(sym) == ResourceLifecycle::CLOSED
@@ -1138,6 +1145,10 @@ impl DefaultTransfer<'_> {
         let mut reported: smallvec::SmallVec<[SymbolId; 2]> = smallvec::SmallVec::new();
         for used in &info.taint.uses {
             if !any_mention && !operands.contains(&used.as_str()) {
+                continue;
+            }
+            // `sizeof(*p)` reads nothing through `p`.
+            if info.call.unevaluated_names.contains(used) {
                 continue;
             }
             if let Some(sym) = self.get_sym(info, used)
@@ -1290,16 +1301,14 @@ impl DefaultTransfer<'_> {
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
-    /// The out-parameter half of [`Self::forget_rebound_define`]: each name
-    /// a C / C++ call receives as `&p`.
+    /// The out-parameter half of `forget_rebound_define`: each name a C /
+    /// C++ call receives as `&p`.
     fn forget_out_param_handles(&self, info: &NodeInfo, state: &mut ProductState) {
         for name in &info.call.out_param_names {
             self.forget_released(info, name, state);
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     fn forget_released(&self, info: &NodeInfo, name: &str, state: &mut ProductState) {
         if let Some(sym) = self.get_sym(info, name) {
             let lc = state.resource.get(sym);
@@ -2067,6 +2076,13 @@ impl DefaultTransfer<'_> {
 
         #[cfg(feature = "dynamic")]
         // ── Resource use (pair-specific patterns, then the global fallback)
+        // `&p` hands the callee the variable, not the memory it points to,
+        // so rebinding through it comes before the use check.
+        if !direct_acquire && !direct_release {
+            self.forget_out_param_handles(info, state);
+        }
+
+        #[cfg(feature = "dynamic")]
         if self.is_use_callee(&callee) {
             self.emit_use_after_close(node_idx, info, state, events);
         }

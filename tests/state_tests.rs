@@ -2009,6 +2009,20 @@ fn c_preproc_constant_group_silences_only_the_arm_never_compiled() {
 }
 
 #[test]
+fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
+    // `asprintf(&msg, ..)` stores a new value into `msg`, and `sizeof(*p)`
+    // reads nothing; `memcpy(dst, p, sizeof(*p))` reads the freed block.
+    assert_absent("c_out_param_rebind_clean.c", "state-use-after-close");
+    assert_absent("c_out_param_rebind_clean.c", "state-double-close");
+    let lines: Vec<usize> = state_diags_for("c_read_freed_beside_sizeof.c")
+        .iter()
+        .filter(|d| d.id == "state-use-after-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![15], "use-after-close lines");
+}
+
+#[test]
 fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
     // A group inside the body chooses between closes, and alternative
     // definitions of one function share a name.

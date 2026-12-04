@@ -20,7 +20,8 @@ mod sql_templates;
 pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
-    extract_c_arg_shapes, js_positional_arity, python_positional_arity,
+    extract_c_arg_shapes, extract_c_unevaluated_names, js_positional_arity,
+    python_positional_arity,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};

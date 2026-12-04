@@ -217,13 +217,17 @@ pub struct CallMeta {
     /// that part, not the object.  Positions past 63 are never set.
     #[serde(default)]
     pub arg_projection_mask: u64,
-    #[cfg(not(feature = "dynamic"))]
     /// C / C++ only.  Plain names whose address (`&p`) is an argument of
     /// this call or of a call nested in its arguments
     /// (`check(posix_memalign(&p, a, n))`): the callee may store a new value
     /// into `p`.
     #[serde(default)]
     pub out_param_names: Vec<String>,
+    /// C / C++ only.  Names the arguments mention only inside an operand
+    /// that is never evaluated (`sizeof(*p)`, `decltype(p)`): the call
+    /// reads no value or memory through them.
+    #[serde(default)]
+    pub unevaluated_names: Vec<String>,
     #[cfg(not(feature = "dynamic"))]
     /// Positional arguments that are the integer literal zero (bit `i` for
     /// argument `i`), so the resource pass can read `realloc(p, 0)` as a
