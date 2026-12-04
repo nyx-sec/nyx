@@ -322,6 +322,7 @@ impl ParsedFile<'_> {
                 self.source.path,
                 self.source.bytes,
                 scan_root,
+                caller_lang,
             ) {
                 out.push(diag);
             }

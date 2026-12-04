@@ -1,0 +1,27 @@
+{
+  "description": "sprintf_s that reads its own tainted destination keeps the taint even though its size argument names the destination.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "notes": "self-appending sprintf_s keeps the input"
+    }
+  ]
+}

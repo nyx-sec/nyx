@@ -7,12 +7,11 @@ use super::matching::head_end;
 use super::matching::{CalleeView, match_suffix_cs, starts_with_cs, starts_with_ignore_ascii_case};
 #[cfg(feature = "dynamic")]
 use super::receivers::aliased_receiver_text;
-use super::receivers::is_python_lang;
+use super::receivers::import_qualified_texts;
 use super::registry::{GATED_LABEL_REGISTRY, GATED_REGISTRY};
 use super::{
     ALL_ARGS_PAYLOAD, ClassificationContext, DataLabel, GateActivation, GatedLabelMatch,
     GatedLabelRule, LabelGate, RuntimeLabelRule, classify_all, is_excluded, normalize_chained_call,
-    python_import_qualified,
 };
 use smallvec::SmallVec;
 
@@ -351,10 +350,9 @@ pub fn classify_gated_sink_with_presence(
         &arg_present,
     );
     // `from subprocess import run` calls `run(cmd, shell=True)`: gate it as
-    // `subprocess.run` too.
-    if is_python_lang(lang)
-        && let Some(qualified) = python_import_qualified(callee_text)
-    {
+    // `subprocess.run` too.  A Go import alias gates under the package's
+    // default name.
+    for qualified in import_qualified_texts(lang, callee_text) {
         for m in gated_sink_matches(
             lang,
             &qualified,

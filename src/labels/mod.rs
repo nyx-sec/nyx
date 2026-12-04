@@ -36,11 +36,11 @@ mod typescript;
 mod tests;
 
 pub use call_models::{
-    ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, is_any_promise_combinator,
-    is_code_flag, is_command_runner_program, is_express_request_field_name,
-    is_handler_response_param_name, is_js_ts_handler_param_name, is_option_runner_program,
-    is_promise_callback_method, is_promise_combinator, is_wrapper_command,
-    output_param_source_positions,
+    ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, arg_propagation_size_args,
+    is_any_promise_combinator, is_code_flag, is_command_runner_program,
+    is_express_request_field_name, is_handler_response_param_name, is_js_ts_handler_param_name,
+    is_option_runner_program, is_promise_callback_method, is_promise_combinator,
+    is_wrapper_command, output_param_size_args, output_param_source_positions,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use call_models::{is_status_return_output_source, output_param_source_returns_status};
@@ -58,9 +58,10 @@ pub(crate) use go::{
     binding_is_own_executable as go_binding_is_own_executable,
     composite_of_literals as go_composite_of_literals,
     expr_is_literal_string as go_expr_is_literal_string,
-    local_writes_visible as go_local_writes_visible,
-    spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
-    spawn_reexecs_self as go_spawn_reexecs_self, sql_text_argument as go_sql_text_argument,
+    local_writes_visible as go_local_writes_visible, name_bound_locally as go_name_bound_locally,
+    package_call as go_package_call, spawn_call_is_benign as go_spawn_call_is_benign,
+    spawn_calls_all as go_spawn_calls_all, spawn_reexecs_self as go_spawn_reexecs_self,
+    sql_text_argument as go_sql_text_argument,
 };
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,
@@ -69,8 +70,8 @@ pub use matching::{bare_method_name, normalize_chained_call_for_classify};
 pub(crate) use python::imported_elementpath_selector;
 pub use receivers::go_request_receiver_prefix;
 pub(crate) use receivers::{
-    ReceiverAliasFrame, ReceiverAliasScope, clear_receiver_aliases, push_receiver_aliases,
-    python_import_qualified, receiver_alias_prefix,
+    ReceiverAliasFrame, ReceiverAliasScope, clear_receiver_aliases, go_import_qualified,
+    push_receiver_aliases, python_import_qualified, receiver_alias_prefix,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(crate) use registry::builtin_sink_method_names;

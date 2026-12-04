@@ -1,5 +1,8 @@
 //! Call sites, sensitive operations, and checks derived from calls.
 
+use super::sql::{
+    collect_scan_targets, forget_address_taken_scan_values, go_sql_statement, sql_call,
+};
 use super::syntax::is_inline_function;
 use super::values::{call_value_ref, member_value_ref, subscript_value_ref};
 use super::{
@@ -8,8 +11,8 @@ use super::{
 };
 use crate::auth_analysis::config::{AuthAnalysisRules, matches_name};
 use crate::auth_analysis::model::{
-    AuthCheck, AuthCheckKind, CallSite, OperationKind, SensitiveOperation, SinkClass, ValueRef,
-    ValueSourceKind,
+    AuthCheck, AuthCheckKind, CallSite, ClosureArg, OperationKind, SensitiveOperation, SinkClass,
+    ValueRef, ValueSourceKind,
 };
 use crate::labels::bare_method_name;
 use std::collections::HashSet;
@@ -113,6 +116,14 @@ pub(super) fn collect_call(
         })
         .collect();
 
+    let go_sql = if rules.is_go_lang() {
+        go_call_facts(node, &callee, &args, bytes, state);
+        go_sql_statement(&callee, &args, bytes)
+            .map(|(statement, literal)| sql_call(statement, &args, literal, &args_value_refs))
+    } else {
+        None
+    };
+
     // Borrow the call text.  The classification below reads it as `&str`, and
     // only a sensitive operation materializes it into an owned `String` (its
     // `text` field).  Ordinary calls — neither token-lookup nor sink, the
@@ -124,7 +135,28 @@ pub(super) fn collect_call(
     // SinkClass (what resource?).  The sink class drives the
     // ownership gate; OperationKind is kept for partial-batch / stale-
     // session checks that care about read-vs-mutation semantics.
-    let (op_kind, sink_class) = if rules.is_token_lookup_call(&callee, node_text) {
+    let (op_kind, sink_class) = if let Some(sql) = &go_sql {
+        // The statement's verb decides, whatever the method is called.  A
+        // session lookup authenticates the caller, like a token lookup.  An
+        // `INSERT` picks no existing row, and a write that reaches session
+        // rows by the credential the request carries can only reach the
+        // caller's own, so neither has an owner to check.
+        let statement = &sql.statement;
+        if statement.verb.creates_rows()
+            || (statement.verb.writes() && statement.is_session_keyed())
+        {
+            (None, None)
+        } else if statement.verb.writes() {
+            (Some(OperationKind::Mutation), Some(SinkClass::DbMutation))
+        } else if statement.is_session_lookup() || rules.is_token_lookup_call(&callee, node_text) {
+            (Some(OperationKind::TokenLookup), None)
+        } else {
+            (
+                Some(OperationKind::Read),
+                Some(SinkClass::DbCrossTenantRead),
+            )
+        }
+    } else if rules.is_token_lookup_call(&callee, node_text) {
         (Some(OperationKind::TokenLookup), None)
     } else if rules.is_object_literal_lang()
         && callee.contains('.')
@@ -250,7 +282,33 @@ pub(super) fn collect_call(
             span: span(node),
             line,
             text: node_text.to_string(),
+            sql: go_sql,
         });
+    }
+}
+
+/// Go facts a call contributes beyond its own classification: the targets of
+/// a `Scan`, and the function literals it passes along (read by the post-pass
+/// that finds admin-only wrappers).
+fn go_call_facts(
+    node: Node<'_>,
+    callee: &str,
+    args: &[Node<'_>],
+    bytes: &[u8],
+    state: &mut UnitState,
+) {
+    forget_address_taken_scan_values(args, bytes, state);
+    if bare_method_name(callee) == "Scan" {
+        collect_scan_targets(node, bytes, state);
+    }
+    for (index, arg) in args.iter().enumerate() {
+        if is_inline_function(*arg) {
+            state.closure_args.push(ClosureArg {
+                callee: callee.to_string(),
+                index,
+                span: span(*arg),
+            });
+        }
     }
 }
 

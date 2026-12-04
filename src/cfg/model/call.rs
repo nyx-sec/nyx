@@ -340,6 +340,10 @@ pub struct CallMeta {
     /// Named the way `NodeInfo::arg_callees` names an inline function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_value_callbacks: Vec<String>,
+    /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
+    /// and which kind (see `cfg::go_decode_target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_decode_target: Option<GoDecodeTarget>,
     #[cfg(not(feature = "dynamic"))]
     /// Java: simple name of the receiver's declared class or interface
     /// (`LogServer` for `private LogServer logServer;`), generics and
@@ -349,6 +353,20 @@ pub struct CallMeta {
     /// type variables and receivers the file does not declare.
     #[serde(default)]
     pub receiver_decl_class: Option<String>,
+}
+
+/// The dynamic target of a Go decode sink.  Either way the decode is a
+/// weakness only for untrusted input, so it is reported only on a taint flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GoDecodeTarget {
+    /// `interface{}`, `any` or a container of them.  json and yaml build
+    /// generic values (maps, slices, strings, numbers) and xml skips an
+    /// `interface{}`; none instantiates a type the input picks, so findings
+    /// are reported at low severity.
+    Untyped,
+    /// `reflect.New(t)` with `t` looked up by key at run time: the input
+    /// selects the type that is instantiated.
+    TypeSelected,
 }
 
 /// Recorded provenance of a callback-nested inner sink call whose `Sink` label

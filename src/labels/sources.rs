@@ -263,6 +263,9 @@ pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
         || cl.contains("fgets")
         || cl.contains("scanf")
         || cl.contains("gets")
+        // Wide and generic-text line readers (`fgetws`, `_getws`, `_fgetts`).
+        || cl.contains("getws")
+        || cl.contains("getts")
         || cl.contains("recv")
         || cl.contains("request")
         || cl.contains("form")

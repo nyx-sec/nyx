@@ -1,0 +1,27 @@
+{
+  "description": "The C++ array overload of wcstombs_s takes the wide source as arg 2 and narrows it into the destination.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "fgetws line narrowed by wcstombs_s reaches system"
+    }
+  ]
+}

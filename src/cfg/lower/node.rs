@@ -887,7 +887,9 @@ pub(in crate::cfg) fn push_node<'a>(
     // The gate's payload positions and the literal-SQL check refer to the sink
     // call's arguments, so rebind to that call the way the block below does
     // for an unclassified outer call.
-    if matches!(lang, "python" | "rust")
+    //
+    // Go `db.QueryRow(sql, v).Scan(&x)` classifies on its head the same way.
+    if matches!(lang, "python" | "rust" | "go")
         && text.contains('(')
         && labels.iter().any(|l| matches!(l, DataLabel::Sink(_)))
         && let Some(outer) = call_ast
@@ -896,19 +898,28 @@ pub(in crate::cfg) fn push_node<'a>(
         && {
             let inner_gates =
                 classify_gated_sink(lang, &inner_callee_text, |_| None, |_| None, |_| false);
-            // Rust: the outer sink keeps its own arguments unless the inner
-            // gate is the same sink class (`sqlx::query(sql).bind(v)`).  A
-            // different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
-            // must not displace the outer sink's argument scan.
+            let outer_caps = labels.iter().fold(Cap::empty(), |acc, l| match l {
+                DataLabel::Sink(c) => acc | *c,
+                _ => acc,
+            });
+            // Rust and Go: the outer sink keeps its own arguments unless the
+            // inner gate is the same sink class (`sqlx::query(sql).bind(v)`).
+            // A different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
+            // must not displace the outer sink's argument scan.  Go also keeps
+            // the scan unless the inner gate can judge the whole statement.
             !inner_gates.is_empty()
-                && (lang != "rust"
-                    || inner_gates.iter().any(|g| match g.label {
-                        DataLabel::Sink(c) => labels.iter().any(|l| match l {
-                            DataLabel::Sink(oc) => !(*oc & c).is_empty(),
-                            _ => false,
-                        }),
-                        _ => false,
-                    }))
+                && (lang == "python"
+                    || inner_gates
+                        .iter()
+                        .any(|g| matches!(g.label, DataLabel::Sink(c) if c.intersects(outer_caps))))
+                && (lang != "go"
+                    || literals::go_chain_gate_covers_statement(
+                        scope.unwrap_or(ast),
+                        outer,
+                        inner,
+                        code,
+                        extra,
+                    ))
         }
     {
         call_ast = Some(inner);
@@ -975,6 +986,37 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sink(Cap::SQL_QUERY));
     }
 
+    // Go `json.Unmarshal(body, &v)` with `var v interface{}`, or a decode into
+    // `reflect.New(types[name]).Interface()`: the target type does not fix
+    // what the document may hold, so the decode is a deserialization sink.
+    let go_decode_sink = if lang == "go" {
+        call_ast.and_then(|call| crate::cfg::go_decode_target::node_decode_sink(call, code))
+    } else {
+        None
+    };
+    // The decode's operands are the names in its document only; the target
+    // is written, not read.  A decode nested in a call that is a sink of its
+    // own would narrow that sink's operands to the decode's, so it is left
+    // out, and a decode call with another sink label keeps its operands.
+    // A source emitted for the argument that holds a nested decode is named
+    // through its placeholder (see `apply_arg_source_bindings`).
+    let go_decode_sink = go_decode_sink.and_then(|mut d| {
+        if labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            if d.nested_arg.is_some() {
+                return None;
+            }
+        } else if d.nested_arg.is_some() || sink_reaching_uses.is_none() {
+            if let (Some(pos), Some(reaching)) = (d.nested_arg, d.reaching.as_mut()) {
+                reaching.push(arg_source_placeholder(pos));
+            }
+            sink_reaching_uses = d.reaching;
+        }
+        Some(d.sink)
+    });
+    if go_decode_sink.is_some() && !labels.contains(&DataLabel::Sink(Cap::DESERIALIZE)) {
+        labels.push(DataLabel::Sink(Cap::DESERIALIZE));
+    }
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -991,6 +1033,7 @@ pub(in crate::cfg) fn push_node<'a>(
             || express_end_html_sink
             || sqlite_prepare_sink.is_some())
         .then(|| vec![0])
+        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
     });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
@@ -2078,6 +2121,16 @@ pub(in crate::cfg) fn push_node<'a>(
         uses.clear();
         php_output_value_uses(construct.operand, code, &mut uses);
     }
+    // `return p.has('debug') ? 'on' : 'off'` returns one of the literals.
+    // The condition only picks which, as in the split ternary assignment,
+    // so its reads are not the returned value.
+    if kind == StmtKind::Return
+        && crate::cfg::file::ternary_split_lang(lang)
+        && returns_literal_choice(ast, code)
+    {
+        uses.clear();
+        labels.retain(|l| !matches!(l, DataLabel::Source(_)));
+    }
     let rhs_object_literal = match defines.as_deref() {
         Some(name) if extra_defines.is_empty() => collect_rhs_object_literal(ast, lang, code, name),
         _ => None,
@@ -2209,6 +2262,17 @@ pub(in crate::cfg) fn push_node<'a>(
         && helpers::c_callee_is_local_pointer(cn, c, code)
     {
         callee = Some(format!("(*{c})"));
+    }
+    // A Go call the label rules know only through an import alias
+    // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
+    // default name as its callee, so checks that read the callee later (the
+    // same-request redirect, resource pairs) see it as the plain call.
+    if lang == "go"
+        && !labels.is_empty()
+        && let Some(c) = callee.as_deref()
+        && let [plain] = crate::labels::go_import_qualified(c).as_slice()
+    {
+        callee = Some(plain.clone());
     }
 
     // Call nesting for statement-level nodes that lower to an SSA `Call`.
@@ -2890,6 +2954,17 @@ pub(in crate::cfg) fn push_node<'a>(
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
     }
+    let pointer_reads = if matches!(lang, "c" | "cpp")
+        && matches!(
+            kind,
+            StmtKind::Seq | StmtKind::Call | StmtKind::If | StmtKind::Loop | StmtKind::Return
+        ) {
+        scope.and_then(|s| {
+            literals::extract_c_pointer_reads(s, kind == StmtKind::Return, lang, code)
+        })
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
@@ -2928,6 +3003,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             receiver_decl_type,
             resolved_value_callbacks,
+            go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
             labels,
@@ -2960,7 +3036,9 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -2983,6 +3061,8 @@ pub(in crate::cfg) fn push_node<'a>(
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
+        format_path_root: None,
+        path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
         is_eq_with_const: rmw.is_none() && detect_eq_with_const(ast, lang),
@@ -3055,6 +3135,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             receiver_decl_type,
             resolved_value_callbacks,
+            go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },
         taint: TaintMeta {
@@ -3090,7 +3171,9 @@ pub(in crate::cfg) fn push_node<'a>(
         } else {
             RhsShape::Whole
         },
+        pointer_reads,
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3114,6 +3197,8 @@ pub(in crate::cfg) fn push_node<'a>(
         parameterized_query_interpolated,
         string_prefix,
         string_concat_tail,
+        format_path_root: None,
+        path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
         is_eq_with_const: rmw.is_none() && detect_eq_with_const(ast, lang),

@@ -2023,6 +2023,54 @@ fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
 }
 
 #[test]
+fn c_use_after_free_counts_reads_hand_offs_and_returns() {
+    // A read or write through a freed pointer (`*n`, `v[2]`, `it->id`,
+    // `buf[i] = ..`, also in a short-circuit operand or a switch case), the
+    // pointer handed to a call whole or as an element address, and its
+    // return all use freed memory, in C and C++ and inside a function a
+    // feature guard wraps.  A read after a hand-off is not reported again,
+    // but a hand-off repeated by a loop still is.  A hand-off to a function
+    // this file defines counts when some definition of it reads the
+    // parameter, in any build.
+    for (file, want) in [
+        ("c_use_after_free_read.c", vec![20, 29, 39]),
+        ("c_use_after_free_escape.c", vec![21, 30, 40]),
+        ("cpp_use_after_delete.cpp", vec![16, 23, 31]),
+        ("c_use_after_free_store.c", vec![21, 31, 42, 54, 66]),
+        ("c_use_after_free_local_helper.c", vec![46, 55, 64, 73]),
+    ] {
+        let mut lines: Vec<usize> = state_diags_for(file)
+            .iter()
+            .filter(|d| d.id == "state-use-after-close")
+            .map(|d| d.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, want, "use-after-close lines in {file}");
+    }
+}
+
+#[test]
+fn c_freed_pointer_rebound_nulled_or_unread_is_no_use_after_free() {
+    // A new value from a call or another pointer (also on a loop's back
+    // edge or on the only path that reads it), `NULL`, a store through `&p`
+    // or a by-reference lambda capture, a free-and-null macro, a release on
+    // another branch or inside a callee that frees on some paths only, a
+    // shadowing local, operands of `sizeof` / `alignof` / `offsetof` and
+    // `&p->f`, and a hand-off to a function this file defines that never
+    // evaluates the parameter or only tests it leave no read of freed memory.
+    for file in [
+        "c_use_after_free_rebound_clean.c",
+        "c_use_after_free_scoped_clean.c",
+        "cpp_use_after_delete_clean.cpp",
+        "cpp_use_after_delete_captured_clean.cpp",
+        "c_use_after_free_local_helper_clean.c",
+    ] {
+        assert_absent(file, "state-use-after-close");
+        assert_absent(file, "state-double-close");
+    }
+}
+
+#[test]
 fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
     // A group inside the body chooses between closes, and alternative
     // definitions of one function share a name.
