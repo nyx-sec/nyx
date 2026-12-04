@@ -587,7 +587,6 @@ void f(int x) { DONE(x); goto b; a: visit(); return; b: finish(); }";
     ));
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn c_and_cpp_address_of_a_projection_preserves_possible_owner_aliases() {
     let src = b"void inspect(struct S *obj, int *arr, int i) { view(&obj->member, &arr[i], &obj, &*obj, &arr[0UL], &arr[1]); free(&obj->member); }";
@@ -600,5 +599,29 @@ fn c_and_cpp_address_of_a_projection_preserves_possible_owner_aliases() {
         assert_eq!(cfg[view].call.arg_projection_mask, 0b100000, "{lang}");
         assert_eq!(cfg[call_named(&cfg, "free")].call.arg_projection_mask, 0);
         assert_eq!(cfg[view].call.out_param_names, ["obj"]);
+    }
+}
+
+#[test]
+fn c_and_cpp_names_only_under_sizeof_are_unevaluated() {
+    let src =
+        b"void g(char *p, char *q, char *d) { memset(d, 0, sizeof(*p)); memcpy(d, q, sizeof *q); }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let (cfg, _) = parse_and_build(src, lang, grammar);
+        assert_eq!(
+            cfg[call_named(&cfg, "memset")].call.unevaluated_names,
+            ["p"],
+            "{lang}"
+        );
+        assert!(
+            cfg[call_named(&cfg, "memcpy")]
+                .call
+                .unevaluated_names
+                .is_empty(),
+            "{lang}"
+        );
     }
 }

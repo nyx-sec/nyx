@@ -1,10 +1,6 @@
 use super::lattice::Lattice;
 use super::symbol::SymbolId;
 use bitflags::bitflags;
-#[cfg(feature = "dynamic")]
-use std::collections::{BTreeSet, HashMap, HashSet};
-
-#[cfg(not(feature = "dynamic"))]
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 // ── ResourceLifecycle ────────────────────────────────────────────────────
@@ -382,6 +378,10 @@ pub struct ProductState {
     pub chain_proxies: HashMap<String, ChainProxyState>,
     /// Go `(err, resource)` acquire pairs still valid at this node.
     pub err_companions: ErrCompanions,
+    /// C / C++ handles marked CLOSED because a member was freed through
+    /// them (`free(c->buf)`), with the member paths freed on every path
+    /// here.  Same meaning as in the static-only build.
+    pub member_released: BTreeMap<SymbolId, BTreeSet<String>>,
 }
 #[cfg(not(feature = "dynamic"))]
 /// Composable product of resource and auth domains.
@@ -452,6 +452,7 @@ impl ProductState {
                 sub_aliases: HashMap::new(),
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::empty(),
+                member_released: BTreeMap::new(),
             }
         }
 
@@ -473,7 +474,6 @@ impl ProductState {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Join of [`ProductState::member_released`]: every owner either side lists,
 /// with the member paths freed on both sides when both list it.
 fn join_member_released(
@@ -511,6 +511,7 @@ impl Lattice for ProductState {
                 sub_aliases: HashMap::new(),
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::bot(),
+                member_released: BTreeMap::new(),
             }
         }
 
@@ -587,6 +588,10 @@ impl Lattice for ProductState {
                 sub_aliases,
                 chain_proxies: chain,
                 err_companions: self.err_companions.join(&other.err_companions),
+                member_released: join_member_released(
+                    &self.member_released,
+                    &other.member_released,
+                ),
             }
         }
 
