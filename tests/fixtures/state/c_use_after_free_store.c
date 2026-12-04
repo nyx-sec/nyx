@@ -6,9 +6,10 @@ struct item {
 
 void keep(void *p);
 
-/* A store into a freed buffer and a read in the second operand of `&&` use
-   freed memory.  Handing the pointer on is reported once: a macro or a C++
-   reference parameter may store a new pointer into it. */
+/* A store into a freed buffer, a read in the second operand of `&&` and a
+   read inside a switch case use freed memory, the last one at the read.
+   Handing the pointer on is reported once: a macro or a C++ reference
+   parameter may store a new pointer into it. */
 
 void store_element(int i)
 {
@@ -51,4 +52,19 @@ void hand_on_in_loop(int n)
 	free(name);
 	for (i = 0; i < n; i++)
 		keep(name);
+}
+
+int read_in_case(int k)
+{
+	struct item *it = malloc(sizeof(*it));
+	if (!it)
+		return 0;
+	free(it);
+	switch (k) {
+	case 1:
+		k = 2;
+		return it->id;
+	default:
+		return 0;
+	}
 }

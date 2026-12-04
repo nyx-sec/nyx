@@ -2025,17 +2025,18 @@ fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
 #[test]
 fn c_use_after_free_counts_reads_hand_offs_and_returns() {
     // A read or write through a freed pointer (`*n`, `v[2]`, `it->id`,
-    // `buf[i] = ..`, also in a short-circuit operand), the pointer handed to
-    // a call whole or as an element address, and its return all use freed
-    // memory, in C and C++ and inside a function a feature guard wraps.  A
-    // read after a hand-off is not reported again, but a hand-off repeated
-    // by a loop still is.  A hand-off to a function this file defines counts
-    // when some definition of it reads the parameter, in any build.
+    // `buf[i] = ..`, also in a short-circuit operand or a switch case), the
+    // pointer handed to a call whole or as an element address, and its
+    // return all use freed memory, in C and C++ and inside a function a
+    // feature guard wraps.  A read after a hand-off is not reported again,
+    // but a hand-off repeated by a loop still is.  A hand-off to a function
+    // this file defines counts when some definition of it reads the
+    // parameter, in any build.
     for (file, want) in [
         ("c_use_after_free_read.c", vec![20, 29, 39]),
         ("c_use_after_free_escape.c", vec![21, 30, 40]),
         ("cpp_use_after_delete.cpp", vec![16, 23, 31]),
-        ("c_use_after_free_store.c", vec![20, 30, 41, 53]),
+        ("c_use_after_free_store.c", vec![21, 31, 42, 54, 66]),
         ("c_use_after_free_local_helper.c", vec![46, 55, 64, 73]),
     ] {
         let mut lines: Vec<usize> = state_diags_for(file)
