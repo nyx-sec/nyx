@@ -376,10 +376,13 @@ pub(in crate::cfg) fn extract_literal_rhs(ast: Node, lang: &str, code: &[u8]) ->
     None
 }
 
-/// C / C++ `char buf[N] = "..."`: the literal only seeds a writable buffer
-/// that `fgets`, `recv` or `strcat` may fill later, so it is not the value of
-/// `buf`.  A `const` or `constexpr` array cannot be written and keeps its
-/// literal, as does a pointer (`char *p = "lit"`).
+/// C / C++ `char buf[N] = "..."` in a function: the literal only seeds a
+/// writable buffer that `fgets`, `recv` or `strcat` may fill later, so it is
+/// not the value of `buf`.  A `const` or `constexpr` array cannot be written
+/// and keeps its literal, as does a pointer (`char *p = "lit"`).  A file-scope
+/// array keeps it too: function bodies never read top-level constants, and
+/// the file-scope constant checks lose it once a call in the file writes the
+/// array (`drop_written_file_scope_literals` in `cfg::file`).
 fn c_mutable_array_init(decl: Node, init: Node, lang: &str, code: &[u8]) -> bool {
     if !matches!(lang, "c" | "cpp") || init.fkind() != "init_declarator" {
         return false;
@@ -388,6 +391,16 @@ fn c_mutable_array_init(decl: Node, init: Node, lang: &str, code: &[u8]) -> bool
         .child_by_field_name("declarator")
         .is_none_or(|d| d.fkind() != "array_declarator")
     {
+        return false;
+    }
+    let mut scope = decl.parent();
+    while let Some(n) = scope {
+        if matches!(n.fkind(), "function_definition" | "lambda_expression") {
+            break;
+        }
+        scope = n.parent();
+    }
+    if scope.is_none() {
         return false;
     }
     let mut cursor = decl.walk();

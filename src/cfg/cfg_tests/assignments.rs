@@ -1448,3 +1448,46 @@ fn c_array_literal_initialiser_is_not_constant() {
         Some("\"/etc\"")
     );
 }
+
+/// A file-scope array keeps its literal until a call in the file writes it
+/// through a modelled output argument.
+#[test]
+fn c_file_scope_array_literal_dropped_when_written() {
+    let top_const_text = |src: &str, var: &str| {
+        let fc = parse_to_file_cfg(src.as_bytes(), "c", Language::from(tree_sitter_c::LANGUAGE));
+        let top = fc
+            .bodies
+            .iter()
+            .find(|b| b.meta.kind == BodyKind::TopLevel)
+            .expect("top-level body");
+        top.graph
+            .node_weights()
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .unwrap_or_else(|| panic!("no file-scope definition of {var} in {src}"))
+            .taint
+            .const_text
+            .clone()
+    };
+    assert_eq!(
+        top_const_text(
+            "static char cmd[] = \"ls\";\nint main(void) { return system(cmd); }",
+            "cmd"
+        )
+        .as_deref(),
+        Some("\"ls\"")
+    );
+    assert_eq!(
+        top_const_text(
+            "static char cmd[64] = \"ls \";\nvoid add(const char *a) { strcat(cmd, a); }",
+            "cmd"
+        ),
+        None
+    );
+    assert_eq!(
+        top_const_text(
+            "static char name[64] = \"\";\nvoid f(void) { if (fgets(name, 64, stdin)) {} }",
+            "name"
+        ),
+        None
+    );
+}
