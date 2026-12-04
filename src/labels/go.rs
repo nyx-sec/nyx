@@ -492,8 +492,10 @@ pub static RULES: &[LabelRule] = &[
     // ─── LDAP sanitizers ───
     //
     // go-ldap exposes `ldap.EscapeFilter(s string) string` (RFC 4515 metachar
-    // escaping) and `ldap.EscapeDN(s string) string` (RFC 4514).  The engine
-    // has one LDAP cap, so each clears both the filter and the DN positions.
+    // escaping) and `ldap.EscapeDN(s string) string` (RFC 4514).  Each covers
+    // one context only: the one LDAP cap is cleared by either, and the sink
+    // check restores the taint of a DN escaped with `EscapeFilter` or a
+    // filter escaped with `EscapeDN` (`taint::ssa_transfer::sinks::go_ldap`).
     LabelRule {
         matchers: &["ldap.EscapeFilter", "ldap.EscapeDN"],
         label: DataLabel::Sanitizer(Cap::LDAP_INJECTION),
