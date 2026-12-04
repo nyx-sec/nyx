@@ -319,6 +319,22 @@ func Echo(c echo.Context) error {
 }
 "#,
     );
+    // echo v5 hands handlers a `*echo.Context`.
+    assert_cookie_lines(
+        r#"package web
+
+import (
+	"net/http"
+
+	"github.com/labstack/echo/v5"
+)
+
+func Echo(c *echo.Context) error {
+	c.SetCookie(&http.Cookie{Name: "session", Value: c.FormValue("t")}) // want: secure httponly
+	return nil
+}
+"#,
+    );
 }
 
 #[test]
@@ -401,6 +417,111 @@ func Raw(w http.ResponseWriter, token, attrs string) {
 
 func Request(req *http.Request, token string) {
 	req.Header.Set("Set-Cookie", "session="+token)
+}
+"#,
+    );
+}
+
+#[test]
+fn cleared_and_constant_values() {
+    assert_cookie_lines(
+        r#"package web
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+)
+
+func Logout(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: "session", Path: "/", Expires: time.Now()})
+	http.SetCookie(w, &http.Cookie{Name: "session", Path: "/"})
+	c := new(http.Cookie)
+	c.Name = "session"
+	http.SetCookie(w, c)
+}
+
+func Markers(w http.ResponseWriter, user string, exp time.Time) {
+	http.SetCookie(w, &http.Cookie{Name: "authenticated", Value: "1", Secure: true})
+	http.SetCookie(w, &http.Cookie{Name: "comment_author", Value: user, Secure: true})
+	http.SetCookie(w, &http.Cookie{Name: "session_expires_at", Value: strconv.FormatInt(exp.Unix(), 10), Secure: true})
+	http.SetCookie(w, &http.Cookie{Name: "authorization", Value: user, Secure: true}) // want: httponly
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: "1"}) // want: secure
+}
+"#,
+    );
+}
+
+#[test]
+fn names_resolve_in_scope() {
+    assert_cookie_lines(
+        r#"package web
+
+import "net/http"
+
+var tlsOn = false
+
+var shared = &http.Cookie{Name: "pref", Value: "x", Secure: true}
+
+var opts = struct{ Secure, HttpOnly bool }{Secure: true, HttpOnly: true}
+
+func init() { opts.Secure = tlsOn || opts.Secure }
+
+type cookieOpts struct{ Secure, HttpOnly bool }
+
+func OtherBlock(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method == "HEAD" {
+		opts := cookieOpts{}
+		const tlsOn = false
+		shared := &http.Cookie{Name: "session", Value: token}
+		_, _, _ = opts.Secure, tlsOn, shared.Name
+	}
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Secure: opts.Secure, HttpOnly: opts.HttpOnly})
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Secure: tlsOn, HttpOnly: true})
+	http.SetCookie(w, shared)
+}
+
+func SameBlock(w http.ResponseWriter, token string) {
+	const tlsOn = false
+	http.SetCookie(w, &http.Cookie{Name: "session", Value: token, Secure: tlsOn, HttpOnly: true}) // want: secure
+}
+"#,
+    );
+}
+
+#[test]
+fn session_options_written_elsewhere() {
+    assert_cookie_lines(
+        r#"package web
+
+import (
+	"net/http"
+
+	"github.com/gorilla/sessions"
+)
+
+type Config struct{ Secure bool }
+
+var store = sessions.NewCookieStore([]byte("k"))
+
+func init() {
+	store.Options = &sessions.Options{Path: "/", MaxAge: 3600, HttpOnly: true}
+}
+
+func Configure(cfg Config) {
+	store.Options.Secure = cfg.Secure
+}
+
+func Login(w http.ResponseWriter, r *http.Request) {
+	session, _ := store.Get(r, "app")
+	session.Options = &sessions.Options{Path: "/", HttpOnly: true} // want: secure
+	session.Save(r, w)
+}
+
+func Logout(w http.ResponseWriter, r *http.Request) {
+	session, _ := store.Get(r, "app")
+	session.Options.MaxAge = -1
+	session.Save(r, w)
 }
 "#,
     );

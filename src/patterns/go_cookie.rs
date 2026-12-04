@@ -14,20 +14,26 @@
 //!   counts, `SameSite=None` ones included.
 //! * `go.config.insecure_cookie_httponly`: a session or auth cookie (its
 //!   name says session, sid, auth, token, jwt or remember, or it is a
-//!   session store's cookie) is sent without `HttpOnly`, so page scripts can
-//!   read it.  CSRF double-submit tokens and preference cookies must stay
-//!   readable, and a name the file does not spell out is not judged.
+//!   session store's cookie) holding a value the code does not spell out is
+//!   sent without `HttpOnly`, so page scripts can read it.  CSRF
+//!   double-submit tokens, session metadata such as an expiry time and
+//!   preference cookies must stay readable, a constant value is no secret,
+//!   and a name the file does not spell out is not judged.
 //!
 //! A flag is missing when the field is absent or a constant `false` (a
 //! literal, a `const`, or a field of a local struct literal that nothing
 //! writes).  Any other value (`cfg.Secure`, `r.TLS != nil`, a parameter)
 //! may be true and stays silent.  Deletion cookies (negative `MaxAge`,
-//! `Expires` in the past, `Max-Age=0`) and cookies with an empty value carry
-//! nothing to protect.  A cookie held in a local is judged after every field
-//! write the function makes on it; when the local is passed anywhere but a
+//! `Expires` now or in the past, `Max-Age=0`) and cookies whose value is
+//! empty or never set carry nothing to protect.  Names resolve with Go's
+//! scope rules, so a declaration in another block or a shadowing one is not
+//! the value read.  A cookie held in a local is judged after every field
+//! write in the local's scope; when the local is passed anywhere but a
 //! sender, returned or stored, other code may still set the flags and the
-//! rules stay silent.  So do `sessions.Options` stored where a later write
-//! in the file sets the flag (`store.Options.Secure = true`).
+//! rules stay silent.  `sessions.Options` stored on a store take the later
+//! writes to `store.Options`: all of them in the function, and for a store
+//! that is not a local also the flag writes elsewhere in the file
+//! (`store.Options.Secure = true` in `main`).
 
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
@@ -76,8 +82,9 @@ pub(super) const HTTP_ONLY_PATTERN: Pattern = Pattern {
     confidence: Confidence::Medium,
 };
 
-/// Size limit of the function a cookie is judged in.  Each judgement walks
-/// it a few times; a larger function is generated code.
+/// Size limit of the function a cookie is judged in, and of the file whose
+/// other functions may configure a session store.  A judgement walks the
+/// scope of the local it follows; a larger function is generated code.
 const MAX_SCOPE_BYTES: usize = 64 * 1024;
 
 /// How deep `const` and struct field references are followed.
@@ -134,60 +141,13 @@ fn pkg_for_path(path: &str) -> Option<Pkg> {
     }
 }
 
-/// Local names of the packages the rules know.  Kept in this one function
-/// so a shared Go import view can replace it.
+/// Local names of the packages the rules know, from the Go import view
+/// (`_` and `.` imports bind no qualifier).
 fn cookie_imports(root: Node, code: &[u8]) -> Imports {
-    let mut out = Imports::new();
-    let mut cursor = root.walk();
-    for decl in root.named_children(&mut cursor) {
-        if decl.kind() != "import_declaration" {
-            continue;
-        }
-        let mut specs: SmallVec<[Node; 8]> = SmallVec::new();
-        let mut dw = decl.walk();
-        for child in decl.named_children(&mut dw) {
-            match child.kind() {
-                "import_spec" => specs.push(child),
-                "import_spec_list" => {
-                    let mut lw = child.walk();
-                    specs.extend(
-                        child
-                            .named_children(&mut lw)
-                            .filter(|s| s.kind() == "import_spec"),
-                    );
-                }
-                _ => {}
-            }
-        }
-        for spec in specs {
-            let Some(path) = spec
-                .child_by_field_name("path")
-                .and_then(|p| p.utf8_text(code).ok())
-            else {
-                continue;
-            };
-            let Some(pkg) = pkg_for_path(path.trim_matches(|c| c == '"' || c == '`')) else {
-                continue;
-            };
-            // `_` and `.` imports give no qualifier to match.
-            let local = match spec.child_by_field_name("name") {
-                Some(n) if n.kind() == "package_identifier" => n.utf8_text(code).ok(),
-                Some(_) => None,
-                None => Some(match pkg {
-                    Pkg::Http => "http",
-                    Pkg::Sessions => "sessions",
-                    Pkg::Gin => "gin",
-                    Pkg::Echo => "echo",
-                    Pkg::Time => "time",
-                    Pkg::Fmt => "fmt",
-                }),
-            };
-            if let Some(local) = local {
-                out.push((local.to_string(), pkg));
-            }
-        }
-    }
-    out
+    crate::cfg::go_imports(root, code)
+        .into_iter()
+        .filter_map(|import| Some((import.name, pkg_for_path(&import.path)?)))
+        .collect()
 }
 
 /// What a cookie construction builds.
@@ -224,12 +184,14 @@ struct Attrs {
     http_only: Flag,
     /// Proven to delete the cookie.
     deletion: bool,
-    /// The construction gives the value as the empty string.
+    /// The construction leaves the value empty (`""`, or not set).
     empty_literal: bool,
     /// A field write sets the value to the empty string.
     empty_write: bool,
     /// A field write sets the value to something else.
     value_written: bool,
+    /// The value may be something the code does not spell out.
+    secret: bool,
     /// Every name the cookie may be given.
     names: SmallVec<[Name; 2]>,
 }
@@ -240,6 +202,15 @@ struct Verdict {
 }
 
 impl Attrs {
+    /// A cookie constructed without a value: `new(http.Cookie)`,
+    /// `var c http.Cookie`, or a literal before its fields are read.
+    fn unset() -> Self {
+        Attrs {
+            empty_literal: true,
+            ..Attrs::default()
+        }
+    }
+
     fn verdict(&self, kind: Kind) -> Verdict {
         let empty = self.empty_write || (self.empty_literal && !self.value_written);
         let quiet = self.deletion || empty;
@@ -247,16 +218,20 @@ impl Attrs {
             || (!self.names.is_empty() && self.names.iter().all(|n| *n == Name::Session));
         Verdict {
             secure_missing: !quiet && self.secure == Flag::Off,
-            http_only_missing: !quiet && session && self.http_only == Flag::Off,
+            http_only_missing: !quiet && session && self.secret && self.http_only == Flag::Off,
         }
     }
 }
 
 /// Names of session and auth cookies.  CSRF tokens are read by page
-/// scripts on purpose (double-submit), so they never count.
+/// scripts on purpose (double-submit), and so is session metadata such as
+/// an expiry time, so they never count.
 fn is_session_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("csrf") || lower.contains("xsrf") {
+    if ["csrf", "xsrf", "expir", "timeout"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
         return false;
     }
     lower
@@ -265,7 +240,9 @@ fn is_session_name(name: &str) -> bool {
             seg.starts_with("sess")
                 || seg.contains("session")
                 || seg.ends_with("sid")
-                || seg.starts_with("auth")
+                // `auth`, `authToken`, `authorization`, not `author`.
+                || (seg.starts_with("auth")
+                    && (!seg.starts_with("author") || seg.starts_with("authoriz")))
                 || seg.contains("token")
                 || seg.contains("jwt")
                 || seg.starts_with("remember")
@@ -334,20 +311,16 @@ fn outer_function(n: Node) -> Option<Node> {
         .last()
 }
 
-/// The innermost function around `n`.
-fn inner_function(n: Node) -> Option<Node> {
-    std::iter::successors(n.parent(), |p| p.parent()).find(|p| is_function(*p))
-}
-
-/// Named nodes under `root` (itself included) in document order, walked with
-/// one cursor.
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+/// Named nodes under `root` (itself included) that start at or after byte
+/// `from`, in document order, walked with one cursor that skips subtrees
+/// ending before `from`.
+fn descendants(root: Node, from: usize) -> impl Iterator<Item = Node> {
     let mut cursor = root.walk();
     let mut done = false;
     std::iter::from_fn(move || {
         while !done {
             let node = cursor.node();
-            if !cursor.goto_first_child() {
+            if node.end_byte() <= from || !cursor.goto_first_child() {
                 while !cursor.goto_next_sibling() {
                     if !cursor.goto_parent() {
                         done = true;
@@ -355,12 +328,35 @@ fn descendants(root: Node) -> impl Iterator<Item = Node> {
                     }
                 }
             }
-            if node.is_named() {
+            if node.is_named() && node.start_byte() >= from {
                 return Some(node);
             }
         }
         None
     })
+}
+
+/// The node a local declared by the identifier `decl` is visible in: the
+/// statement list, `if`, `for`, `switch` or select case that declares it,
+/// or the function of a parameter.  `None` at package level.
+fn decl_scope(decl: Node) -> Option<Node> {
+    std::iter::successors(decl.parent(), |p| p.parent())
+        .find(|p| {
+            matches!(
+                p.kind(),
+                "statement_list"
+                    | "if_statement"
+                    | "for_statement"
+                    | "expression_switch_statement"
+                    | "type_switch_statement"
+                    | "communication_case"
+                    | "func_literal"
+                    | "function_declaration"
+                    | "method_declaration"
+                    | "source_file"
+            )
+        })
+        .filter(|s| s.kind() != "source_file")
 }
 
 fn unparen(mut n: Node) -> Node {
@@ -580,31 +576,34 @@ impl<'t> Ctx<'t> {
         Some((self.package(pkg)?, function))
     }
 
-    /// Calls `visit` with every reference to `name` in `scope` and returns
-    /// the identifier that declares it when `scope` declares it exactly
-    /// once, so every reference means that variable.
-    fn references(
-        &self,
-        scope: Node<'t>,
-        name: &str,
-        mut visit: impl FnMut(Node<'t>),
-    ) -> Option<Node<'t>> {
-        let mut declaration = None;
-        let mut count = 0usize;
-        for node in descendants(scope) {
+    /// The local declaration of the identifier `ident` in scope where it
+    /// is written, `None` when it names a package-level declaration.
+    fn binding(&self, ident: Node<'t>) -> Option<Node<'t>> {
+        crate::labels::go_local_binding(ident, self.text(ident), self.code)
+    }
+
+    /// Every reference to the local the identifier `decl` declares: the
+    /// identifiers spelling its name after it in its scope.  `None` when the
+    /// scope declares the name again after it, since a reference may then
+    /// mean that other variable, or when the scope is too large.
+    fn uses_of(&self, decl: Node<'t>) -> Option<SmallVec<[Node<'t>; 8]>> {
+        let scope = decl_scope(decl)?;
+        if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+            return None;
+        }
+        let name = self.text(decl);
+        let mut out = SmallVec::new();
+        for node in descendants(scope, decl.end_byte()) {
             if node.kind() != "identifier" || self.text(node) != name {
                 continue;
             }
             match role(node) {
-                Role::Declaration => {
-                    count += 1;
-                    declaration = Some(node);
-                }
+                Role::Declaration => return None,
                 Role::Key => {}
-                Role::Reference => visit(node),
+                Role::Reference => out.push(node),
             }
         }
-        declaration.filter(|_| count == 1)
+        Some(out)
     }
 
     /// The value a declaring identifier is initialised with
@@ -686,30 +685,16 @@ impl<'t> Ctx<'t> {
         }
     }
 
-    /// The value of the `const` an identifier names: a local one when the
-    /// function declares the name once as a constant, else a package one.
+    /// The value of the `const` an identifier names: the local declaration
+    /// in scope where it is written, else a package-level one in this file.
     fn const_value(&self, ident: Node<'t>, depth: u8) -> Option<Node<'t>> {
-        let name = self.text(ident);
-        if let Some(scope) = outer_function(ident) {
-            let mut count = 0usize;
-            let mut local = None;
-            for node in descendants(scope) {
-                if node.kind() == "identifier"
-                    && self.text(node) == name
-                    && matches!(role(node), Role::Declaration)
-                {
-                    count += 1;
-                    local = Some(node);
-                }
+        if let Some(decl) = self.binding(ident) {
+            if decl.parent()?.kind() != "const_spec" {
+                return None;
             }
-            match (count, local) {
-                (0, _) => {}
-                (1, Some(decl)) if decl.parent().is_some_and(|p| p.kind() == "const_spec") => {
-                    return self.constant(self.declared_value(decl)?, depth + 1);
-                }
-                _ => return None,
-            }
+            return self.constant(self.declared_value(decl)?, depth + 1);
         }
+        let name = self.text(ident);
         let mut cursor = self.root.walk();
         for decl in self.root.named_children(&mut cursor) {
             if decl.kind() != "const_declaration" {
@@ -729,22 +714,18 @@ impl<'t> Ctx<'t> {
         None
     }
 
-    /// `opts.F` where `opts` is declared once in the function as a keyed
-    /// struct literal and every reference only reads a field: the value the
-    /// literal gives `F`.  A field the literal leaves out may be promoted
-    /// from an embedded struct, so it is not resolved.
+    /// `opts.F` where `opts` is a local declared as a keyed struct literal
+    /// and every reference to it only reads a field: the value the literal
+    /// gives `F`.  A field the literal leaves out may be promoted from an
+    /// embedded struct, so it is not resolved.
     fn struct_field(&self, sel: Node<'t>, depth: u8) -> Option<Node<'t>> {
         let operand = sel.child_by_field_name("operand")?;
         if operand.kind() != "identifier" {
             return None;
         }
         let field = self.text(sel.child_by_field_name("field")?);
-        let scope = inner_function(sel)?;
-        let mut read_only = true;
-        let decl = self.references(scope, self.text(operand), |r| {
-            read_only &= is_field_read(r);
-        })?;
-        if !read_only {
+        let decl = self.binding(operand)?;
+        if !self.uses_of(decl)?.iter().all(|r| is_field_read(*r)) {
             return None;
         }
         let mut lit = unparen(self.declared_value(decl)?);
@@ -785,8 +766,9 @@ impl<'t> Ctx<'t> {
         self.constant(v, 0).is_some_and(|n| is_unary(n, "-"))
     }
 
-    /// `Expires` set to a fixed instant (`time.Unix(0, 0)`) or to a time
-    /// moved back (`time.Now().Add(-time.Hour)`, `AddDate(-1, 0, 0)`).
+    /// `Expires` set to now (`time.Now()`), to a fixed instant
+    /// (`time.Unix(0, 0)`) or to a time moved back
+    /// (`time.Now().Add(-time.Hour)`, `AddDate(-1, 0, 0)`).
     fn is_past(&self, v: Node<'t>) -> bool {
         let v = unparen(v);
         if v.kind() != "call_expression" {
@@ -794,12 +776,17 @@ impl<'t> Ctx<'t> {
         }
         let args = call_args(v);
         if let Some((Pkg::Time, f)) = self.package_call(v) {
-            return matches!(f, "Unix" | "UnixMilli" | "UnixMicro")
-                && !args.is_empty()
-                && args.iter().all(|a| {
-                    self.constant(*a, 0)
-                        .is_some_and(|n| !matches!(n.kind(), "true" | "false"))
-                });
+            return match f {
+                "Now" => args.is_empty(),
+                "Unix" | "UnixMilli" | "UnixMicro" => {
+                    !args.is_empty()
+                        && args.iter().all(|a| {
+                            self.constant(*a, 0)
+                                .is_some_and(|n| !matches!(n.kind(), "true" | "false"))
+                        })
+                }
+                _ => false,
+            };
         }
         let method = v
             .child_by_field_name("function")
@@ -819,7 +806,7 @@ impl<'t> Ctx<'t> {
 
     /// Attributes a cookie or options literal spells out.
     fn literal_attrs(&self, lit: Node<'t>) -> Option<Attrs> {
-        let mut attrs = Attrs::default();
+        let mut attrs = Attrs::unset();
         for (key, value) in self.keyed_fields(lit)? {
             match key {
                 "Secure" => attrs.secure = self.flag(value),
@@ -827,7 +814,10 @@ impl<'t> Ctx<'t> {
                 "MaxAge" => attrs.deletion |= self.is_negative(value),
                 "Expires" => attrs.deletion |= self.is_past(value),
                 // An empty value is spelled out where it is set.
-                "Value" => attrs.empty_literal = is_empty_string(value),
+                "Value" => {
+                    attrs.empty_literal = is_empty_string(value);
+                    attrs.secret = self.const_string(value).is_none();
+                }
                 "Name" => attrs.names.push(self.name_of(value)),
                 _ => {}
             }
@@ -846,7 +836,10 @@ impl<'t> Ctx<'t> {
             "MaxAge" => attrs.deletion |= value.is_some_and(|v| self.is_negative(v)),
             "Expires" => attrs.deletion |= value.is_some_and(|v| self.is_past(v)),
             "Value" if value.is_some_and(is_empty_string) => attrs.empty_write = true,
-            "Value" => attrs.value_written = true,
+            "Value" => {
+                attrs.value_written = true;
+                attrs.secret |= value.is_none_or(|v| self.const_string(v).is_none());
+            }
             "Name" => attrs
                 .names
                 .push(value.map_or(Name::Unknown, |v| self.name_of(v))),
@@ -888,52 +881,35 @@ impl<'t> Ctx<'t> {
             .then_some(args[1])
     }
 
-    /// Whether the innermost function around `recv` that has it as a
-    /// parameter declares it with type `pkg.Context` (a pointer when
-    /// `pointer`), and nothing else in that function declares the name.
-    fn receiver_is(&self, recv: Node<'t>, pkg: Pkg, pointer: bool) -> bool {
+    /// The framework context type `recv` is declared with when it is a
+    /// parameter `name *gin.Context`, `name echo.Context` (echo v4) or
+    /// `name *echo.Context` (echo v5) in scope where it is written: the
+    /// package and whether it is a pointer.
+    fn context_param(&self, recv: Node<'t>) -> Option<(Pkg, bool)> {
         if recv.kind() != "identifier" {
-            return false;
+            return None;
         }
-        let name = self.text(recv);
-        let declares = |f: &Node<'t>| {
-            ["receiver", "parameters"].iter().any(|field| {
-                f.child_by_field_name(field).is_some_and(|list| {
-                    let mut cursor = list.walk();
-                    list.named_children(&mut cursor).any(|p| {
-                        let mut pw = p.walk();
-                        p.children_by_field_name("name", &mut pw)
-                            .any(|n| self.text(n) == name)
-                    })
-                })
-            })
+        let param = self
+            .binding(recv)?
+            .parent()
+            .filter(|p| p.kind() == "parameter_declaration")?;
+        let ty = param.child_by_field_name("type")?;
+        let (ty, pointer) = match ty.kind() {
+            "pointer_type" => (ty.named_child(0)?, true),
+            _ => (ty, false),
         };
-        let Some(function) = std::iter::successors(recv.parent(), |p| p.parent())
-            .filter(|p| is_function(*p))
-            .find(declares)
-        else {
-            return false;
-        };
-        if function.end_byte() - function.start_byte() > MAX_SCOPE_BYTES {
-            return false;
+        match self.named_type(ty)? {
+            (pkg, "Context") => Some((pkg, pointer)),
+            _ => None,
         }
-        let Some(param) = self
-            .references(function, name, |_| {})
-            .and_then(|decl| decl.parent())
-            .filter(|p| p.kind() == "parameter_declaration")
-        else {
-            return false;
-        };
-        let Some(mut ty) = param.child_by_field_name("type") else {
-            return false;
-        };
-        if pointer {
-            match ty.named_child(0) {
-                Some(inner) if ty.kind() == "pointer_type" => ty = inner,
-                _ => return false,
-            }
-        }
-        self.named_type(ty) == Some((pkg, "Context"))
+    }
+
+    fn is_gin_context(&self, recv: Node<'t>) -> bool {
+        self.context_param(recv) == Some((Pkg::Gin, true))
+    }
+
+    fn is_echo_context(&self, recv: Node<'t>) -> bool {
+        matches!(self.context_param(recv), Some((Pkg::Echo, _)))
     }
 
     /// Whether `call` sends the cookie or options `arg` it is given.
@@ -960,8 +936,8 @@ impl<'t> Ctx<'t> {
                     return false;
                 };
                 match method {
-                    "SetCookie" => self.receiver_is(recv, Pkg::Echo, false),
-                    "SetCookieData" => self.receiver_is(recv, Pkg::Gin, true),
+                    "SetCookie" => self.is_echo_context(recv),
+                    "SetCookieData" => self.is_gin_context(recv),
                     _ => false,
                 }
             }
@@ -1125,20 +1101,31 @@ impl<'t> Ctx<'t> {
         }
     }
 
-    /// Writes in the file to the options a store got from `target`
+    /// Folds the later writes to the options a store got from `target`
     /// (`store.Options = &sessions.Options{..}`, then
-    /// `store.Options.Secure = true`).
-    fn late_writes(&self, target: Node<'t>, attrs: &mut Attrs) {
-        let Some(store) = target.child_by_field_name("operand").map(|o| self.text(o)) else {
-            return;
-        };
-        for node in descendants(self.root) {
+    /// `store.Options.Secure = true`).  Every write in the function counts.
+    /// A store that is not a local of the function may be configured by
+    /// other functions of the file too, so their flag writes count as well;
+    /// their deletions belong to other requests.  `None` when that file is
+    /// too large to read.
+    fn late_writes(&self, target: Node<'t>, attrs: &mut Attrs) -> Option<()> {
+        let store = target.child_by_field_name("operand")?;
+        let name = self.text(store);
+        let function = outer_function(target)?;
+        let local = store.kind() == "identifier" && self.binding(store).is_some();
+        let region = if local { function } else { self.root };
+        if region.end_byte() - region.start_byte() > MAX_SCOPE_BYTES {
+            return None;
+        }
+        for node in descendants(region, 0) {
             if node.kind() != "assignment_statement" {
                 continue;
             }
             let Some(left) = node.child_by_field_name("left") else {
                 continue;
             };
+            let inside = function.start_byte() <= node.start_byte()
+                && node.end_byte() <= function.end_byte();
             for t in list_items(left) {
                 let Some(options) = t
                     .child_by_field_name("operand")
@@ -1152,39 +1139,30 @@ impl<'t> Ctx<'t> {
                     .is_some_and(|f| self.text(f) == "Options")
                     && options
                         .child_by_field_name("operand")
-                        .is_some_and(|o| self.text(o) == store)
-                    && let Some(field) = t.child_by_field_name("field")
+                        .is_some_and(|o| self.text(o) == name)
+                    && let Some(field) = t.child_by_field_name("field").map(|f| self.text(f))
+                    && (inside || matches!(field, "Secure" | "HttpOnly"))
                 {
-                    self.apply_write(self.text(field), assigned_value(t), attrs);
+                    self.apply_write(field, assigned_value(t), attrs);
                 }
             }
         }
+        Some(())
     }
 
     /// Follows the local `decl` holds a construction in: every field write
     /// is folded into `attrs`.  `None` unless the local reaches a sender and
     /// goes nowhere else.
     fn follow(&self, decl: Node<'t>, kind: Kind, attrs: &mut Attrs) -> Option<()> {
-        let scope = inner_function(decl)?;
-        if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
-            return None;
-        }
-        let mut uses: SmallVec<[Use<'t>; 8]> = SmallVec::new();
-        let declared = self.references(scope, self.text(decl), |r| {
-            uses.push(self.use_of(outermost(r), kind));
-        })?;
-        if !same(declared, decl) {
-            return None;
-        }
         let mut sent = false;
-        for u in uses {
-            match u {
+        for r in self.uses_of(decl)? {
+            match self.use_of(outermost(r), kind) {
                 Use::Lost => return None,
                 Use::Read => {}
                 Use::Sent(store) => {
                     sent = true;
                     if let Some(target) = store {
-                        self.late_writes(target, attrs);
+                        self.late_writes(target, attrs)?;
                     }
                 }
                 Use::Write(field, value) => self.apply_write(field, value, attrs),
@@ -1203,7 +1181,13 @@ impl<'t> Ctx<'t> {
                     (Pkg::Sessions, "Options") => Kind::Options,
                     _ => return None,
                 };
-                (kind, self.literal_attrs(vuln)?, self.fate(vuln, kind))
+                let mut attrs = self.literal_attrs(vuln)?;
+                if kind == Kind::Options {
+                    // The store sets the value: the encoded session.
+                    attrs.empty_literal = false;
+                    attrs.secret = true;
+                }
+                (kind, attrs, self.fate(vuln, kind))
             }
             "call_expression" => {
                 let args = call_args(vuln);
@@ -1213,11 +1197,7 @@ impl<'t> Ctx<'t> {
                 if self.named_type(*ty)? != (Pkg::Http, "Cookie") {
                     return None;
                 }
-                (
-                    Kind::Cookie,
-                    Attrs::default(),
-                    self.fate(vuln, Kind::Cookie),
-                )
+                (Kind::Cookie, Attrs::unset(), self.fate(vuln, Kind::Cookie))
             }
             "var_spec" => {
                 if vuln.child_by_field_name("value").is_some()
@@ -1231,7 +1211,7 @@ impl<'t> Ctx<'t> {
                 let [name] = names.as_slice() else {
                     return None;
                 };
-                (Kind::Cookie, Attrs::default(), Fate::Held(*name))
+                (Kind::Cookie, Attrs::unset(), Fate::Held(*name))
             }
             _ => return None,
         };
@@ -1239,7 +1219,7 @@ impl<'t> Ctx<'t> {
             Fate::Lost => return None,
             Fate::Sent(store) => {
                 if let Some(target) = store {
-                    self.late_writes(target, &mut attrs);
+                    self.late_writes(target, &mut attrs)?;
                 }
             }
             Fate::Held(decl) => self.follow(decl, kind, &mut attrs)?,
@@ -1267,12 +1247,13 @@ impl<'t> Ctx<'t> {
             return None;
         }
         let recv = unparen(function.child_by_field_name("operand")?);
-        if !self.receiver_is(recv, Pkg::Gin, true) {
+        if !self.is_gin_context(recv) {
             return None;
         }
         let mut attrs = Attrs::default();
         attrs.names.push(self.name_of(args[0]));
         attrs.empty_literal = is_empty_string(args[1]);
+        attrs.secret = self.const_string(args[1]).is_none();
         attrs.deletion = self.is_negative(args[2]);
         attrs.secure = self.flag(args[5]);
         attrs.http_only = self.flag(args[6]);
@@ -1347,6 +1328,7 @@ impl<'t> Ctx<'t> {
             Name::Other
         });
         attrs.empty_literal = value.trim().is_empty();
+        attrs.secret = value.contains('\0');
         for attribute in tail.split(';') {
             let (key, v) = attribute.split_once('=').unwrap_or((attribute, ""));
             let v = v.trim();
