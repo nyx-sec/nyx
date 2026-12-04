@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/des"
 
+	"golang.org/x/crypto/blowfish"
 	"golang.org/x/crypto/chacha20poly1305"
 
 	"example.com/app/internal/rc4"
@@ -47,3 +48,16 @@ func projectPackage(key []byte) error {
 }
 
 func blockSize() int { return des.BlockSize }
+
+// bcryptSetup is the eksblowfish key schedule of bcrypt, a password hash.
+func bcryptSetup(password, salt []byte, cost uint) (*blowfish.Cipher, error) {
+	c, err := blowfish.NewSaltedCipher(password, salt)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < 1<<cost; i++ {
+		blowfish.ExpandKey(password, c)
+		blowfish.ExpandKey(salt, c)
+	}
+	return c, nil
+}

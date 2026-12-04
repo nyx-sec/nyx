@@ -22,7 +22,7 @@ func rc4Stream() (*rc4.Cipher, error) {
 }
 
 func blowfishBlock(key []byte) (cipher.Block, error) {
-	return legacy.NewSaltedCipher(key, []byte("salt"))
+	return legacy.NewCipher(key)
 }
 
 func teaBlock(key []byte) (cipher.Block, error) {

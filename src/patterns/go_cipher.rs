@@ -11,7 +11,10 @@
 //! and no local declaration shadows it.  `aes.NewCipher`, a local or field
 //! named `des`, and a project package of the same name stay silent, while an
 //! aliased import (`legacy "crypto/des"`) still reports.  Triple DES
-//! (`des.NewTripleDESCipher`) is not reported here.
+//! (`des.NewTripleDESCipher`) is not reported here, and neither is
+//! `blowfish.NewSaltedCipher`: it is the bcrypt key schedule
+//! (`x/crypto/bcrypt`, bcrypt_pbkdf), a password hash rather than a cipher
+//! that encrypts data.
 
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
@@ -26,7 +29,7 @@ pub(super) const PATTERN: Pattern = Pattern {
                  function: (selector_expression
                    operand: (identifier) @pkg
                    field: (field_identifier) @f
-                     (#match? @f "^(NewCipher|NewSaltedCipher|NewCipherWithRounds)$")))
+                     (#match? @f "^(NewCipher|NewCipherWithRounds)$")))
                @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
@@ -47,19 +50,17 @@ pub(crate) fn is_broken_cipher_constructor(call: Node, code: &[u8]) -> bool {
     };
     matches!(
         (path, function),
-        ("crypto/des" | "crypto/rc4", "NewCipher")
-            | (
-                "golang.org/x/crypto/blowfish",
-                "NewCipher" | "NewSaltedCipher"
-            )
-            | (
-                "golang.org/x/crypto/cast5" | "golang.org/x/crypto/xtea",
-                "NewCipher"
-            )
-            | (
-                "golang.org/x/crypto/tea",
-                "NewCipher" | "NewCipherWithRounds"
-            )
+        (
+            "crypto/des"
+                | "crypto/rc4"
+                | "golang.org/x/crypto/blowfish"
+                | "golang.org/x/crypto/cast5"
+                | "golang.org/x/crypto/xtea",
+            "NewCipher"
+        ) | (
+            "golang.org/x/crypto/tea",
+            "NewCipher" | "NewCipherWithRounds"
+        )
     )
 }
 
@@ -75,8 +76,11 @@ fn imported_path<'c>(at: Node, name: &str, code: &'c [u8]) -> Option<&'c str> {
     let mut cursor = root.walk();
     let mut specs = Vec::new();
     for decl in root.named_children(&mut cursor) {
-        if decl.kind() != "import_declaration" {
-            continue;
+        match decl.kind() {
+            "import_declaration" => {}
+            "package_clause" | "comment" => continue,
+            // Go puts every import before the first other declaration.
+            _ => break,
         }
         let mut dw = decl.walk();
         for child in decl.named_children(&mut dw) {
