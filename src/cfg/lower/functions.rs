@@ -3,6 +3,8 @@ use crate::cfg::context::fn_dfs_index;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::language::ruby::mark_implicit_return;
 #[cfg(not(feature = "dynamic"))]
+use crate::cfg::language::rust_returns::mark_literal_tail_return;
+#[cfg(not(feature = "dynamic"))]
 use crate::cfg::lower::calls::awaited_call;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::lower::emit::create_body_graph;
@@ -236,6 +238,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
             body_ast
         };
         mark_implicit_return(&mut fn_graph, returned, &body_exits, lang, code);
+    }
+    if lang == "rust" {
+        mark_literal_tail_return(&mut fn_graph, body_ast, &body_exits, code);
     }
 
     // ── 3) Wire exits to Exit node ────────────────────────────────────

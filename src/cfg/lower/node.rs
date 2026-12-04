@@ -2862,6 +2862,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
         },
         taint: TaintMeta {
@@ -2986,6 +2987,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
             receiver_decl_class,
         },

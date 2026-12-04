@@ -6,4 +6,5 @@ pub(super) mod nest;
 #[cfg(not(feature = "dynamic"))]
 pub(super) mod php_filters;
 pub(super) mod ruby;
+pub(super) mod rust_returns;
 pub(super) mod spring;

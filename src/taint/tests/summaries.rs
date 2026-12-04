@@ -1414,3 +1414,68 @@ fn fully_quoting_helper_stays_clean_when_inlined() {
     let src = b"import os, shlex\n\ndef quote_it(b):\n    return shlex.quote(b)\n\ndef h():\n    c = os.environ[\"C\"]\n    s = quote_it(c)\n    os.system(\"ls \" + s)\n";
     assert!(analyse_src(src, Lang::Python).is_empty());
 }
+
+// ── Rust literal tail returns ─────────────────────────────────────────────
+
+#[test]
+fn rust_literal_tail_helper_returns_no_parameter() {
+    // The literal tail is the helper's only return, so its parameter does
+    // not reach the result.
+    let fixed = br#"
+        fn fixed_program(_requested: &str) -> &'static str {
+            "date"
+        }"#;
+    assert!(
+        summary_of(fixed, Lang::Rust, "fixed_program").is_none_or(|s| s.param_to_return.is_empty()),
+        "a literal tail must not read as a parameter return"
+    );
+    // A computed tail and an early return of the parameter keep the flow.
+    for src in [
+        &br#"
+        fn program(requested: &str) -> String {
+            requested.trim().to_string()
+        }"#[..],
+        &br#"
+        fn program(requested: &str) -> &str {
+            if requested.starts_with('/') {
+                return requested;
+            }
+            "date"
+        }"#[..],
+    ] {
+        let summary = summary_of(src, Lang::Rust, "program").expect("summary");
+        assert!(
+            !summary.param_to_return.is_empty(),
+            "the parameter still reaches a return"
+        );
+    }
+}
+
+#[test]
+fn rust_literal_tail_helper_drops_caller_taint() {
+    let safe = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = env::var("INPUT").unwrap();
+            let prog = fixed_program(&x);
+            Command::new(prog).status().unwrap();
+        }
+        fn fixed_program(_requested: &str) -> &'static str {
+            "date"
+        }"#;
+    assert!(analyse_src(safe, Lang::Rust).is_empty());
+    let passthrough = br#"
+        use std::env; use std::process::Command;
+        fn main() {
+            let x = env::var("INPUT").unwrap();
+            let prog = program(&x);
+            Command::new(prog).status().unwrap();
+        }
+        fn program(requested: &str) -> &str {
+            if requested.starts_with('/') {
+                return requested;
+            }
+            "date"
+        }"#;
+    assert!(!analyse_src(passthrough, Lang::Rust).is_empty());
+}

@@ -562,6 +562,157 @@ fn rust_shadowed_constant_beside_stdio_is_still_reported() {
     );
 }
 
+#[test]
+fn rust_argument_of_literal_returning_helper_is_not_a_sink_operand() {
+    // `fixed_program` returns a literal on every path, so the request value
+    // passed to it never reaches the command.
+    for caller in [
+        r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(fixed_program(&req.param("cmd")))
+                .stdout(Stdio::piped())
+                .output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let prog = fixed_program(&req.param("cmd"));
+            let _ = Command::new(prog).output();
+        }"#,
+    ] {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n{caller}\n\
+             fn fixed_program(_requested: &str) -> &'static str {{\n    \"date\"\n}}\n"
+        );
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{caller}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_helper_that_may_return_its_input_is_still_a_sink_operand() {
+    // Each helper below can return something other than a literal, or the
+    // call may not reach the literal-returning one, so the request value
+    // passed to it is a sink operand.
+    let inline_caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd")))
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    let helpers = [
+        // Tail is a parameter, a local, a field, a call result or a block.
+        "fn program(requested: &str) -> &str { requested }",
+        "fn program(requested: &str) -> String { let p = requested.trim(); p.to_string() }",
+        "fn program(requested: &str) -> String { requested.to_string() }",
+        "fn program(requested: &str) -> &str { let r = Req { v: requested }; r.v }",
+        "fn program(requested: &str) -> &str { { requested } }",
+        // A branch with a non-literal arm.
+        "fn program(requested: &str) -> &str { if requested.is_empty() { \"date\" } else { requested } }",
+        // An early non-literal return before a literal tail.
+        "fn program(requested: &str) -> &str { if requested.len() > 1 { return requested; } \"date\" }",
+        // A `?` or an unknown macro could return early.
+        "fn program(requested: &str) -> &str { check(requested)?; \"date\" }",
+        "fn program(requested: &str) -> &str { give_back!(requested); \"date\" }",
+        // A standard macro name the file rebinds to a macro that returns.
+        "macro_rules! vec { ($e:expr) => { return $e }; }\n\
+         fn program(requested: &str) -> &str { vec!(requested); \"date\" }",
+        // Two functions of the same name.
+        "fn program(_r: &str) -> &'static str { \"date\" }\n\
+         mod other { pub fn program(r: &str) -> &str { r } }\n\
+         #[cfg(test)] fn program(r: &str) -> &str { r }",
+        // A local closure of the same name is what the caller reaches.
+        "fn program(_r: &str) -> &'static str { \"date\" }\n\
+         fn shadow() { let program = |r: &str| r; }",
+        // The caller reaches it through a module path.
+        "mod inner { pub fn program(_r: &str) -> &'static str { \"date\" } }\n\
+         use inner::program;",
+    ];
+    for helper in helpers {
+        let src = format!("use std::process::{{Command, Stdio}};\n{inline_caller}\n{helper}\n");
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "a request value passed to\n{helper}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_constant_helper_beside_other_operands_is_still_reported() {
+    // The literal-returning call hides only what it encloses.
+    let callers = [
+        // A method on self and a closure are not the free function.
+        r#"
+        impl Job {
+            pub fn run(&self, req: &Request) {
+                let _ = Command::new(self.program(&req.param("cmd"))).output();
+            }
+            fn program(&self, _r: &str) -> &'static str { "date" }
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let pick = |_r: &str| "date";
+            let _ = Command::new(pick(&req.param("cmd"))).output();
+        }"#,
+        // The value also reaches the sink outside the call.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = Command::new(fixed_program(&cmd)).arg(&cmd).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = Command::new(fixed_program(&cmd)).arg(format!("{cmd}")).output();
+        }"#,
+        // The sink runs inside the call's arguments.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = fixed_program(&Command::new(&cmd).output());
+        }"#,
+        // A copy of the value reaches the sink outside the call.  Copy
+        // propagation hands the copy the value of the name it copied.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let alias = &cmd;
+            let _ = Command::new(alias).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let a = &cmd;
+            let b = a;
+            let _ = Command::new(fixed_program(&cmd)).args([b]).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(opts.program).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(&opts).arg(fixed_program(&cmd)).output();
+        }"#,
+    ];
+    for caller in callers {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n{caller}\n\
+             fn fixed_program<T>(_requested: T) -> &'static str {{\n    \"date\"\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{caller}\nmust still be reported"
+        );
+    }
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the
