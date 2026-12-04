@@ -890,6 +890,26 @@ pub(in crate::cfg) fn push_node<'a>(
         call_ast = Some(inner);
         rust_call_rebound = true;
     }
+    // Rust collection shape of the call whose arguments the node records.
+    // It is dropped below if a later rule rebinds `call_ast`.  A branch or
+    // loop header instead records the locals its condition may change.
+    let rust_collection_site = if lang == "rust" {
+        call_ast.and_then(|c| {
+            crate::cfg::rust_collections::statement_collection_call(ast, c, code)
+                .map(|s| (c.id(), s))
+        })
+    } else {
+        None
+    };
+    // A condition operand or match guard is pushed as an `If` node over the
+    // operand itself.
+    let rust_header_writes = match header {
+        _ if lang != "rust" => None,
+        Some(HeaderExpr::Condition(expr) | HeaderExpr::Iterable(expr)) => Some(expr),
+        None if kind == StmtKind::If => Some(ast),
+        _ => None,
+    }
+    .map(|expr| crate::cfg::rust_collections::header_writes(expr, code));
 
     // Rust `sqlx::query(sql).bind(v).fetch_all(pool)` takes the same route: the
     // head classifies as the SQL sink and the outermost call is `.fetch_all`.
@@ -3003,6 +3023,11 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    let rust_collection = rust_header_writes.or_else(|| {
+        rust_collection_site
+            .filter(|(id, _)| call_ast.is_some_and(|c| c.id() == *id))
+            .map(|(_, shape)| shape)
+    });
     let mut condition_vars = condition_vars;
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
@@ -3054,6 +3079,7 @@ pub(in crate::cfg) fn push_node<'a>(
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
+            rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
         },
@@ -3191,6 +3217,7 @@ pub(in crate::cfg) fn push_node<'a>(
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
+            rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,

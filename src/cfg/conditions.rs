@@ -548,6 +548,14 @@ pub(super) fn push_condition_node<'a>(
         return node;
     }
 
+    // A Rust operand that is itself a call (`v.contains(&x)`) has no call
+    // below it and lands here; record what it may change, as `push_node`
+    // does for a header.
+    let call = crate::cfg::CallMeta {
+        rust_collection: (lang == "rust")
+            .then(|| super::rust_collections::header_writes(cond_ast, code)),
+        ..Default::default()
+    };
     // A C / C++ operand without a call still reads through the pointers
     // it dereferences (`if (c && p->ok)`).
     let pointer_reads = if matches!(lang, "c" | "cpp") {
@@ -569,6 +577,7 @@ pub(super) fn push_condition_node<'a>(
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
             pointer_reads,
+            call,
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
                 ..Default::default()
@@ -593,6 +602,7 @@ pub(super) fn push_condition_node<'a>(
             null_check: extract_null_check(cond_ast, lang, code),
             pointer_reads,
             ptr_equality: extract_ptr_equality(cond_ast, lang, code).map(Box::new),
+            call,
             taint: crate::cfg::TaintMeta {
                 uses: uses_for_taint,
                 ..Default::default()
