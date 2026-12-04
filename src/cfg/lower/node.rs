@@ -887,7 +887,9 @@ pub(in crate::cfg) fn push_node<'a>(
     // The gate's payload positions and the literal-SQL check refer to the sink
     // call's arguments, so rebind to that call the way the block below does
     // for an unclassified outer call.
-    if matches!(lang, "python" | "rust")
+    //
+    // Go `db.QueryRow(sql, v).Scan(&x)` classifies on its head the same way.
+    if matches!(lang, "python" | "rust" | "go")
         && text.contains('(')
         && labels.iter().any(|l| matches!(l, DataLabel::Sink(_)))
         && let Some(outer) = call_ast
@@ -896,19 +898,28 @@ pub(in crate::cfg) fn push_node<'a>(
         && {
             let inner_gates =
                 classify_gated_sink(lang, &inner_callee_text, |_| None, |_| None, |_| false);
-            // Rust: the outer sink keeps its own arguments unless the inner
-            // gate is the same sink class (`sqlx::query(sql).bind(v)`).  A
-            // different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
-            // must not displace the outer sink's argument scan.
+            let outer_caps = labels.iter().fold(Cap::empty(), |acc, l| match l {
+                DataLabel::Sink(c) => acc | *c,
+                _ => acc,
+            });
+            // Rust and Go: the outer sink keeps its own arguments unless the
+            // inner gate is the same sink class (`sqlx::query(sql).bind(v)`).
+            // A different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
+            // must not displace the outer sink's argument scan.  Go also keeps
+            // the scan unless the inner gate can judge the whole statement.
             !inner_gates.is_empty()
-                && (lang != "rust"
-                    || inner_gates.iter().any(|g| match g.label {
-                        DataLabel::Sink(c) => labels.iter().any(|l| match l {
-                            DataLabel::Sink(oc) => !(*oc & c).is_empty(),
-                            _ => false,
-                        }),
-                        _ => false,
-                    }))
+                && (lang == "python"
+                    || inner_gates
+                        .iter()
+                        .any(|g| matches!(g.label, DataLabel::Sink(c) if c.intersects(outer_caps))))
+                && (lang != "go"
+                    || literals::go_chain_gate_covers_statement(
+                        scope.unwrap_or(ast),
+                        outer,
+                        inner,
+                        code,
+                        extra,
+                    ))
         }
     {
         call_ast = Some(inner);
@@ -1643,6 +1654,46 @@ pub(in crate::cfg) fn push_node<'a>(
             }
         }
         labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+    }
+
+    // Go `exec.Command("ping", "-c", "1", host)` and the other process
+    // spawns exec their program directly, without a shell.  When the program
+    // is a literal that cannot run commands through its arguments, the only
+    // command position holds a constant, so the call is not a command sink.
+    // Nor is a call that only looks like a spawn because a field, local or
+    // parameter is named like the package (`var os runner;
+    // os.StartProcess(q, nil)`, see `go_spawn_call_is_benign`).  The spawn
+    // may be the receiver of the node's call (`exec.Command(..).Output()`).
+    // Every other spawn in the statement must be benign too, since the label
+    // covers them all (`a, b := exec.Command("ls", d), exec.Command(prog)`).
+    if lang == "go"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && let Some(root) = scope
+        && let Some(cn) = call_ast.or_else(|| find_call_node_deep(root, lang, 4))
+        && std::iter::once(cn)
+            .chain(literals::chain_receiver_calls(cn, lang))
+            .any(|c| crate::labels::go_spawn_call_is_benign(c, code))
+        && crate::labels::go_spawn_calls_all(root, code, extra, |c| {
+            crate::labels::go_spawn_call_is_benign(c, code)
+        })
+    {
+        for label in labels.iter_mut() {
+            if let DataLabel::Sink(c) = label {
+                *c &= !Cap::SHELL_ESCAPE;
+            }
+        }
+        labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+        for f in gate_filters.iter_mut() {
+            f.label_caps &= !Cap::SHELL_ESCAPE;
+        }
+        gate_filters.retain(|f| !f.label_caps.is_empty());
+        if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            sink_payload_args = None;
+            destination_uses = None;
+            gate_filters.clear();
+        }
     }
 
     if matches!(lang, "javascript" | "typescript" | "tsx")
@@ -2408,7 +2459,6 @@ pub(in crate::cfg) fn push_node<'a>(
     };
 
     let arg_bare_names = call_ast.map(extract_arg_bare_name_mask).unwrap_or(0);
-    #[cfg(not(feature = "dynamic"))]
     let (arg_projection_mask, out_param_names) = if matches!(lang, "c" | "cpp") {
         call_ast
             .map(|c| literals::extract_c_arg_shapes(c, code))
@@ -2416,7 +2466,13 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         (0, Vec::new())
     };
-
+    let unevaluated_names = if matches!(lang, "c" | "cpp") {
+        call_ast
+            .map(|c| literals::extract_c_unevaluated_names(c, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let arg_raw_string_mask = if lang == "go" {
         call_ast.map(extract_arg_raw_string_mask).unwrap_or(0)
     } else {
@@ -2874,6 +2930,9 @@ pub(in crate::cfg) fn push_node<'a>(
             arg_string_prefixes,
             arg_bare_names,
             arg_raw_string_mask,
+            arg_projection_mask,
+            out_param_names,
+            unevaluated_names,
             destination_uses,
             gate_filters,
             is_constructor,
@@ -2883,6 +2942,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
         },
         taint: TaintMeta {
@@ -2917,6 +2977,7 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -2997,6 +3058,7 @@ pub(in crate::cfg) fn push_node<'a>(
             php_filter_args,
             arg_projection_mask,
             out_param_names,
+            unevaluated_names,
             arg_zero_literal_mask,
             destination_uses,
             gate_filters,
@@ -3007,6 +3069,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
             receiver_decl_class,
         },
@@ -3044,6 +3107,7 @@ pub(in crate::cfg) fn push_node<'a>(
             RhsShape::Whole
         },
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,

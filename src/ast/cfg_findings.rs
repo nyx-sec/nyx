@@ -34,9 +34,50 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
     ) || id.starts_with("cfg-unreachable-")
 }
 
-/// 1-based inclusive line ranges of every preprocessor conditional group
-/// (`#if`, `#ifdef`, `#elif`, `#else`) in a C / C++ tree.
-fn preproc_group_line_ranges(tree: &tree_sitter::Tree) -> Vec<(usize, usize)> {
+/// Rules whose findings stay meaningful in a function that a preprocessor
+/// group wraps whole: the group does not change the function's own CFG.
+/// Leak and structural rules keep the stricter group silencing.
+fn is_preproc_whole_function_rule(id: &str) -> bool {
+    matches!(id, "state-double-close" | "state-use-after-close")
+}
+
+/// One preprocessor conditional group (`#if`, `#ifdef`, `#elif`, `#else`).
+struct PreprocGroup {
+    /// Byte range of the whole node (an `#if` node runs to its `#endif`).
+    bytes: (usize, usize),
+    /// 1-based inclusive line range of the node.
+    lines: (usize, usize),
+    /// Byte range of the group's own arm, without the `#elif` / `#else`
+    /// alternative nested inside it.
+    arm: (usize, usize),
+    /// Byte range no build compiles: the arm of `#if 0`, or the `#elif` /
+    /// `#else` alternatives of `#if 1`.
+    dead: Option<(usize, usize)>,
+}
+
+/// Whether a `#if` / `#elif` condition is an integer literal, and if so
+/// whether it is nonzero.  `None` for anything else (`#if X`, `#if 0 && Y`).
+fn preproc_constant_condition(cond: tree_sitter::Node, code: &[u8]) -> Option<bool> {
+    let mut n = cond;
+    while n.kind() == "parenthesized_expression" && n.named_child_count() == 1 {
+        n = n.named_child(0)?;
+    }
+    if n.kind() != "number_literal" {
+        return None;
+    }
+    let text = std::str::from_utf8(code.get(n.start_byte()..n.end_byte())?).ok()?;
+    let text = text.trim_end_matches(['u', 'U', 'l', 'L']);
+    let digits = ["0x", "0X", "0b", "0B"]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(digits.bytes().any(|b| b != b'0'))
+}
+
+fn preproc_groups(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<PreprocGroup> {
     let mut out = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(n) = stack.pop() {
@@ -44,7 +85,26 @@ fn preproc_group_line_ranges(tree: &tree_sitter::Tree) -> Vec<(usize, usize)> {
             n.kind(),
             "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" | "preproc_else"
         ) {
-            out.push((n.start_position().row + 1, n.end_position().row + 1));
+            let alternative = n.child_by_field_name("alternative");
+            let arm_end = alternative.map_or(n.end_byte(), |alt| alt.start_byte());
+            let arm = (n.start_byte(), arm_end);
+            let dead = match n.kind() {
+                "preproc_if" | "preproc_elif" => n
+                    .child_by_field_name("condition")
+                    .and_then(|c| preproc_constant_condition(c, code))
+                    .and_then(|taken| match (taken, alternative) {
+                        (false, _) => Some(arm),
+                        (true, Some(alt)) => Some((alt.start_byte(), alt.end_byte())),
+                        (true, None) => None,
+                    }),
+                _ => None,
+            };
+            out.push(PreprocGroup {
+                bytes: (n.start_byte(), n.end_byte()),
+                lines: (n.start_position().row + 1, n.end_position().row + 1),
+                arm,
+                dead,
+            });
         }
         let mut c = n.walk();
         for ch in n.children(&mut c) {
@@ -52,6 +112,74 @@ fn preproc_group_line_ranges(tree: &tree_sitter::Tree) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// 1-based inclusive line ranges of function bodies, split into those whose
+/// CFG no preprocessor group can distort and the rest.  A body is clean when
+/// every group either contains it whole or lies outside it, it parses
+/// without errors (a group that splits a function head leaves an error), no
+/// other arm defines a function of the same name (a caller or summary could
+/// pick either definition), and it is not in an arm no build compiles
+/// (`#if 0`).
+fn preproc_whole_function_lines(
+    tree: &tree_sitter::Tree,
+    bodies: &[crate::cfg::BodyCfg],
+    groups: &[PreprocGroup],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let contains =
+        |outer: (usize, usize), inner: (usize, usize)| outer.0 <= inner.0 && inner.1 <= outer.1;
+    let innermost_arm = |span: (usize, usize)| {
+        groups
+            .iter()
+            .map(|g| g.arm)
+            .filter(|&arm| contains(arm, span))
+            .min_by_key(|arm| arm.1 - arm.0)
+    };
+    let funcs: Vec<_> = bodies
+        .iter()
+        .filter(|b| b.meta.kind != crate::cfg::BodyKind::TopLevel)
+        .map(|b| {
+            let span = b.meta.span;
+            let ident = b
+                .meta
+                .func_key
+                .as_ref()
+                .map(|k| (k.container.as_str(), k.name.as_str()));
+            (b, span, ident, innermost_arm(span))
+        })
+        .collect();
+    // The arms holding each named function's definitions.
+    let mut arms_by_name: std::collections::HashMap<_, std::collections::HashSet<_>> =
+        std::collections::HashMap::new();
+    for &(b, _, ident, arm) in &funcs {
+        if b.meta.kind == crate::cfg::BodyKind::NamedFunction {
+            arms_by_name.entry(ident).or_default().insert(arm);
+        }
+    }
+    let mut clean = Vec::new();
+    let mut unclean = Vec::new();
+    for &(b, span, ident, _) in &funcs {
+        let split_by_group = groups.iter().any(|g| {
+            let overlaps = g.bytes.0 < span.1 && span.0 < g.bytes.1;
+            overlaps && !contains(g.bytes, span)
+        });
+        let alternative_def = b.meta.kind == crate::cfg::BodyKind::NamedFunction
+            && arms_by_name.get(&ident).is_some_and(|arms| arms.len() > 1);
+        let dead = groups
+            .iter()
+            .filter_map(|g| g.dead)
+            .any(|d| contains(d, span));
+        let Some(node) = tree.root_node().descendant_for_byte_range(span.0, span.1) else {
+            continue;
+        };
+        let lines = (node.start_position().row + 1, node.end_position().row + 1);
+        if split_by_group || alternative_def || dead || node.has_error() {
+            unclean.push(lines);
+        } else {
+            clean.push(lines);
+        }
+    }
+    (clean, unclean)
 }
 
 impl ParsedFile<'_> {
@@ -335,7 +463,8 @@ impl ParsedFile<'_> {
                     &self.source.tree,
                     &cf,
                     &java_raw_lexing,
-                ) {
+                ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                {
                     continue;
                 }
                 // Layer C4 mirror at the CFG-emission point: Python
@@ -523,7 +652,8 @@ impl ParsedFile<'_> {
                     &self.source.tree,
                     &cf,
                     &java_raw_lexing,
-                ) {
+                ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                {
                     continue;
                 }
                 if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
@@ -749,11 +879,25 @@ impl ParsedFile<'_> {
         // they stay silent inside a group, as they were before groups were
         // lowered.
         if matches!(self.source.lang_slug, "c" | "cpp") {
-            let ranges = preproc_group_line_ranges(&self.source.tree);
-            if !ranges.is_empty() {
+            let groups = preproc_groups(&self.source.tree, self.source.bytes);
+            if !groups.is_empty() {
+                // A group that wraps a whole function (a feature guard, an
+                // include guard) leaves that function's paths intact, so
+                // double-close and use-after-close stay reported there.
+                let (clean, unclean) =
+                    preproc_whole_function_lines(&self.source.tree, &self.file_cfg.bodies, &groups);
+                let within = |ranges: &[(usize, usize)], line: usize| {
+                    ranges.iter().any(|&(a, b)| line >= a && line <= b)
+                };
                 out.retain(|d| {
-                    !(is_preproc_silenced_rule(&d.id)
-                        && ranges.iter().any(|&(a, b)| d.line >= a && d.line <= b))
+                    if !is_preproc_silenced_rule(&d.id)
+                        || !groups.iter().any(|g| within(&[g.lines], d.line))
+                    {
+                        return true;
+                    }
+                    is_preproc_whole_function_rule(&d.id)
+                        && within(&clean, d.line)
+                        && !within(&unclean, d.line)
                 });
             }
         }

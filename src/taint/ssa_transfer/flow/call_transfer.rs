@@ -9,7 +9,7 @@ use crate::taint::ssa_transfer::calls::resolve::{
     python_call_ldap_type, python_imported_method_source,
 };
 use crate::taint::ssa_transfer::flow::abstract_values::{
-    forget_abstract_value, has_source_label_on_node,
+    bare_name_arg, forget_abstract_value, has_source_label_on_node,
 };
 use crate::taint::ssa_transfer::flow::aliases::{
     find_inst_for_value, propagate_sanitization_to_aliases, propagate_taint_to_aliases,
@@ -1483,6 +1483,7 @@ pub(super) fn transfer_call(
                     }
                 }
             }
+            clear_replaced_destination(transfer.lang, info, callee, args, state);
 
             // No labels and no summary, default propagation (gen/kill).
             // A SQL query call that declares its payload positions
@@ -1694,6 +1695,7 @@ pub(super) fn transfer_call(
                     }
                 }
             }
+            clear_replaced_destination(transfer.lang, info, callee, args, state);
 
             // No labels and no summary, default propagation (gen/kill).
             // A SQL query call that declares its payload positions
@@ -2648,6 +2650,49 @@ fn strip_cap_from_call_args(
             let mut updated = current.clone();
             updated.caps &= !cap;
             state.set(v, updated);
+        }
+    }
+}
+
+/// `strcpy(dst, src)`, `stpcpy`, `sprintf(dst, fmt, ...)` and
+/// `snprintf(dst, n, fmt, ...)` replace the whole string in `dst`.  When no
+/// argument from the first input on carries taint, `dst` holds only clean
+/// bytes afterwards and loses the taint an earlier read left on it
+/// (`fgets(buf, ..); strcpy(buf, "/tmp/out")`).  Only a destination named
+/// by a plain identifier is cleared: `strcpy(buf + n, "x")`, a field or an
+/// element keeps the rest of the buffer, as do the appending and bounded
+/// forms (`strcat`, `strncpy`, `memcpy`).  A node that also reads a source
+/// (`sprintf(dst, "%s", read_header(h))`) is left alone.  C++ calls the same
+/// functions, so both languages read the argument layout from the C table.
+fn clear_replaced_destination(
+    lang: Lang,
+    info: &NodeInfo,
+    callee: &str,
+    args: &[SmallVec<[SsaValue; 2]>],
+    state: &mut SsaTaintState,
+) {
+    if !matches!(lang, Lang::C | Lang::Cpp) || has_source_label_on_node(info) {
+        return;
+    }
+    let Some(prop) = crate::labels::arg_propagation("c", callee)
+        .filter(|p| matches!(p.callee, "strcpy" | "stpcpy" | "sprintf" | "snprintf"))
+    else {
+        return;
+    };
+    let Some(&first_input) = prop.from_args.iter().min() else {
+        return;
+    };
+    let input_tainted = args
+        .iter()
+        .skip(first_input)
+        .flatten()
+        .any(|v| state.get(*v).is_some_and(|t| !t.caps.is_empty()));
+    if input_tainted {
+        return;
+    }
+    for &pos in prop.to_args {
+        if let Some(v) = bare_name_arg(info, callee, args, pos) {
+            state.remove(v);
         }
     }
 }

@@ -1410,3 +1410,116 @@ fn module_record_fields_require_direct_non_escaping_accesses() {
         );
     }
 }
+
+#[test]
+fn rust_if_value_arm_tails_define_the_binding() {
+    // `let x = if c { a } else { "lit" };`: each arm tail defines `x`, the
+    // condition stays on the If node, and the literal tail keeps its text.
+    // A labeled block arm can also yield a `break 'label v` value, so `z`
+    // keeps the plain branch lowering and no arm defines it.
+    let src = br#"
+        fn f(c: bool, a: String) {
+            let x = if c { a.clone() } else { "lit".to_string() };
+            let y = if c { "-la" } else { return; };
+            let z = if c { "-a" } else { 'b: { if a.is_empty() { break 'b "-b"; } "-c" } };
+            use_it(x, y, z);
+        }"#;
+    let (cfg, _) = parse_and_build(src, "rust", Language::from(tree_sitter_rust::LANGUAGE));
+    let defining = |var: &str| -> Vec<&NodeInfo> {
+        cfg.node_weights()
+            .filter(|n| n.taint.defines.as_deref() == Some(var))
+            .collect()
+    };
+    let x_defs = defining("x");
+    assert_eq!(x_defs.len(), 2, "one definition per arm, got {x_defs:?}");
+    assert!(
+        x_defs
+            .iter()
+            .all(|n| n.value_arm && !n.taint.uses.iter().any(|u| u == "c"))
+    );
+    let y_defs = defining("y");
+    assert_eq!(y_defs.len(), 1, "the returning arm defines nothing");
+    assert_eq!(y_defs[0].taint.const_text.as_deref(), Some("\"-la\""));
+    assert!(defining("z").is_empty(), "a labeled block arm is not split");
+}
+
+/// A literal-initialised C array is a buffer later calls may fill, so its
+/// initialiser is not a constant value.  A `const` array and a pointer to a
+/// literal keep it.
+#[test]
+fn c_array_literal_initialiser_is_not_constant() {
+    let const_text_of = |src: &str, lang: &str, ts_lang: Language, var: &str| {
+        rmw_all_nodes(src.as_bytes(), lang, ts_lang)
+            .into_iter()
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .unwrap_or_else(|| panic!("no definition of {var} in {src}"))
+            .taint
+            .const_text
+    };
+    let c = || Language::from(tree_sitter_c::LANGUAGE);
+    let cpp = || Language::from(tree_sitter_cpp::LANGUAGE);
+    assert_eq!(
+        const_text_of("void f(void) { char buf[64] = \"\"; }", "c", c(), "buf"),
+        None
+    );
+    assert_eq!(
+        const_text_of(
+            "void f() { char buf[64] = \"data/\"; }",
+            "cpp",
+            cpp(),
+            "buf"
+        ),
+        None
+    );
+    assert_eq!(
+        const_text_of("void f(void) { const char p[] = \"/etc\"; }", "c", c(), "p").as_deref(),
+        Some("\"/etc\"")
+    );
+    assert_eq!(
+        const_text_of("void f(void) { char *p = \"/etc\"; }", "c", c(), "p").as_deref(),
+        Some("\"/etc\"")
+    );
+}
+
+/// A file-scope array keeps its literal until a call in the file writes it
+/// through a modelled output argument.
+#[test]
+fn c_file_scope_array_literal_dropped_when_written() {
+    let top_const_text = |src: &str, var: &str| {
+        let fc = parse_to_file_cfg(src.as_bytes(), "c", Language::from(tree_sitter_c::LANGUAGE));
+        let top = fc
+            .bodies
+            .iter()
+            .find(|b| b.meta.kind == BodyKind::TopLevel)
+            .expect("top-level body");
+        top.graph
+            .node_weights()
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .unwrap_or_else(|| panic!("no file-scope definition of {var} in {src}"))
+            .taint
+            .const_text
+            .clone()
+    };
+    assert_eq!(
+        top_const_text(
+            "static char cmd[] = \"ls\";\nint main(void) { return system(cmd); }",
+            "cmd"
+        )
+        .as_deref(),
+        Some("\"ls\"")
+    );
+    assert_eq!(
+        top_const_text(
+            "static char cmd[64] = \"ls \";\nvoid add(const char *a) { strcat(cmd, a); }",
+            "cmd"
+        ),
+        None
+    );
+    assert_eq!(
+        top_const_text(
+            "static char name[64] = \"\";\nvoid f(void) { if (fgets(name, 64, stdin)) {} }",
+            "name"
+        ),
+        None
+    );
+}

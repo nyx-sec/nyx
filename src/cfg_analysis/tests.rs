@@ -436,6 +436,464 @@ fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
     );
 }
 
+/// `cfg-unguarded-sink` findings of the first body of a Rust snippet.
+fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src,
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    )
+    .into_iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .collect()
+}
+
+#[test]
+fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
+    // `Stdio` in `Stdio::piped()` and `to_string` in `"uptime".to_string()`
+    // are recorded as uses, but they name a constant stream selector and a
+    // method, not runtime values.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let mut prog = user_cmd.to_string();
+            prog = "uptime".to_string();
+            let _ = Command::new(&prog)
+                .arg("-p")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "constant program and literal args must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_value_inside_path_call_is_still_a_sink_operand() {
+    // `Stdio::piped()` is skipped, but `PathBuf::from(&prog)` is a call on
+    // request data.
+    let src = br#"
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let prog = user_cmd.trim().to_string();
+            let _ = Command::new(PathBuf::from(&prog))
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        !findings.is_empty(),
+        "a request-derived program inside PathBuf::from must still be reported"
+    );
+}
+
+#[test]
+fn rust_path_call_result_is_still_a_sink_operand() {
+    // Only the constant `Stdio` constructors are skipped.  `input::read_line()`
+    // names a call whose result is unknown, inline or through a local.
+    let inline = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(input::read_line())
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(inline).is_empty(),
+        "a module function result passed to arg must still be reported"
+    );
+    let via_local = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let line = input::read_line();
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(&line)
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(via_local).is_empty(),
+        "a module function result bound to a local must still be reported"
+    );
+}
+
+#[test]
+fn rust_self_method_result_is_still_a_sink_operand() {
+    // `self` is not recorded on its own, so `self.program` is the only use
+    // that carries the receiver of `self.program()`.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        impl Job {
+            pub fn run(&self, verbose: bool) {
+                let _ = Command::new(self.program()).stdout(Stdio::null()).output();
+            }
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a program read from self must still be reported"
+    );
+}
+
+#[test]
+fn rust_shadowed_constant_beside_stdio_is_still_reported() {
+    // The first `cmd` is a literal, but the one that reaches the sink is
+    // request data.  Skipping `Stdio` must not let the name-based trace
+    // judge `cmd` by the shadowed literal.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let cmd = "ls";
+            let cmd = req.param("cmd");
+            let _ = Command::new(cmd).stdout(Stdio::piped()).output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a shadowed request value must still be reported"
+    );
+}
+
+#[test]
+fn rust_argument_of_literal_returning_helper_is_not_a_sink_operand() {
+    // `fixed_program` returns a literal on every path, so the request value
+    // passed to it never reaches the command.
+    for caller in [
+        r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(fixed_program(&req.param("cmd")))
+                .stdout(Stdio::piped())
+                .output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let prog = fixed_program(&req.param("cmd"));
+            let _ = Command::new(prog).output();
+        }"#,
+    ] {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n{caller}\n\
+             fn fixed_program(_requested: &str) -> &'static str {{\n    \"date\"\n}}\n"
+        );
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{caller}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_helper_that_may_return_its_input_is_still_a_sink_operand() {
+    // Each helper below can return something other than a literal, or the
+    // call may not reach the literal-returning one, so the request value
+    // passed to it is a sink operand.
+    let inline_caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd")))
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    let helpers = [
+        // Tail is a parameter, a local, a field, a call result or a block.
+        "fn program(requested: &str) -> &str { requested }",
+        "fn program(requested: &str) -> String { let p = requested.trim(); p.to_string() }",
+        "fn program(requested: &str) -> String { requested.to_string() }",
+        "fn program(requested: &str) -> &str { let r = Req { v: requested }; r.v }",
+        "fn program(requested: &str) -> &str { { requested } }",
+        // A branch with a non-literal arm.
+        "fn program(requested: &str) -> &str { if requested.is_empty() { \"date\" } else { requested } }",
+        // An early non-literal return before a literal tail.
+        "fn program(requested: &str) -> &str { if requested.len() > 1 { return requested; } \"date\" }",
+        // A `?` or an unknown macro could return early.
+        "fn program(requested: &str) -> &str { check(requested)?; \"date\" }",
+        "fn program(requested: &str) -> &str { give_back!(requested); \"date\" }",
+        // A standard macro name the file rebinds to a macro that returns.
+        "macro_rules! vec { ($e:expr) => { return $e }; }\n\
+         fn program(requested: &str) -> &str { vec!(requested); \"date\" }",
+        // Two functions of the same name.
+        "fn program(_r: &str) -> &'static str { \"date\" }\n\
+         mod other { pub fn program(r: &str) -> &str { r } }\n\
+         #[cfg(test)] fn program(r: &str) -> &str { r }",
+        // A local closure of the same name is what the caller reaches.
+        "fn program(_r: &str) -> &'static str { \"date\" }\n\
+         fn shadow() { let program = |r: &str| r; }",
+        // The caller reaches it through a module path.
+        "mod inner { pub fn program(_r: &str) -> &'static str { \"date\" } }\n\
+         use inner::program;",
+    ];
+    for helper in helpers {
+        let src = format!("use std::process::{{Command, Stdio}};\n{inline_caller}\n{helper}\n");
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "a request value passed to\n{helper}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_constant_helper_beside_other_operands_is_still_reported() {
+    // The literal-returning call hides only what it encloses.
+    let callers = [
+        // A method on self and a closure are not the free function.
+        r#"
+        impl Job {
+            pub fn run(&self, req: &Request) {
+                let _ = Command::new(self.program(&req.param("cmd"))).output();
+            }
+            fn program(&self, _r: &str) -> &'static str { "date" }
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let pick = |_r: &str| "date";
+            let _ = Command::new(pick(&req.param("cmd"))).output();
+        }"#,
+        // The value also reaches the sink outside the call.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = Command::new(fixed_program(&cmd)).arg(&cmd).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = Command::new(fixed_program(&cmd)).arg(format!("{cmd}")).output();
+        }"#,
+        // The sink runs inside the call's arguments.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let _ = fixed_program(&Command::new(&cmd).output());
+        }"#,
+        // A copy of the value reaches the sink outside the call.  Copy
+        // propagation hands the copy the value of the name it copied.
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let alias = &cmd;
+            let _ = Command::new(alias).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request) {
+            let cmd = req.param("cmd");
+            let a = &cmd;
+            let b = a;
+            let _ = Command::new(fixed_program(&cmd)).args([b]).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(opts.program).arg(fixed_program(&cmd)).output();
+        }"#,
+        r#"
+        pub fn handle(req: &Request, mut opts: Opts) {
+            let cmd = req.param("cmd");
+            opts.program = &cmd;
+            let _ = Command::new(&opts).arg(fixed_program(&cmd)).output();
+        }"#,
+    ];
+    for caller in callers {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n{caller}\n\
+             fn fixed_program<T>(_requested: T) -> &'static str {{\n    \"date\"\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{caller}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
+    // The request value only picks between two literals.  `flag` is defined
+    // by the arm tails, so it is one of two constants at the sink.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let mode = req.param("mode");
+            let flag = if mode == "long" { "-la" } else { "-a" };
+            let _ = Command::new("ls").arg(flag).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
+    // `7 * 6 > 40` always holds, so the request arm is dead.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let prog = if 7 * 6 > 40 { "date" } else { req.param("cmd").as_str() };
+            let _ = Command::new(prog).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "the dead request arm must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_request_arm_is_still_a_sink_operand() {
+    // One arm yields request data, directly, after statements in a block,
+    // through an alias, in a nested `if`, or next to an arm that returns.
+    // A constant in the other arm that is no string or number literal (a
+    // char) is one arm value, not the name's only definition.  A labeled
+    // block also yields the value of a `break 'label v` inside it.
+    let arms = [
+        r#"let prog = if verbose { req.param("cmd") } else { "date".to_string() };"#,
+        r#"let prog = if verbose {
+                let p = req.param("cmd");
+                log(&p);
+                p
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let cmd = req.param("cmd");
+            let alias = &cmd;
+            let prog = if verbose { alias.as_str() } else { "date" };"#,
+        r#"let prog = if verbose {
+                if quiet { "id".to_string() } else { req.param("cmd") }
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let prog = if verbose { req.param("cmd") } else { return; };"#,
+        r#"let mut prog = String::new();
+            prog = if verbose { "date".to_string() } else { req.param("cmd") };"#,
+        r#"let prog = if verbose { req.ch("sep") } else { ',' };"#,
+        r#"let prog = if verbose {
+                "date"
+            } else {
+                'pick: {
+                    if quiet {
+                        break 'pick req.param_str("cmd");
+                    }
+                    "id"
+                }
+            };"#,
+    ];
+    for arm in arms {
+        let src = format!(
+            "use std::process::Command;\n\
+             pub fn handle(req: &Request, verbose: bool, quiet: bool) {{\n    {arm}\n    \
+             let _ = Command::new(prog).output();\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{arm}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_match_value_with_literal_arms_is_not_a_sink_operand() {
+    // The request value only picks a literal, or leaves the function.  A
+    // sink call in the scrutinee whose arguments are all literals is a sink
+    // node of its own, and the arm bindings are no operands of it.
+    let bodies = [
+        r#"let flag = match req.param("format").as_str() {
+                "long" => "-la",
+                _ => "-a",
+            };
+            let _ = Command::new("ls").arg(flag).stdout(Stdio::piped()).output();"#,
+        r#"let prog = match req.param("action").as_str() {
+                "date" => "date",
+                "whoami" => "whoami",
+                _ => return,
+            };
+            let _ = Command::new(prog).stdout(Stdio::piped()).output();"#,
+        r#"let mut child = match Command::new("sleep").arg("10").stdout(Stdio::piped()).spawn() {
+                Ok(c) => c,
+                Err(e) => return log(&e.to_string()),
+            };
+            let _ = child.kill();"#,
+    ];
+    for body in bodies {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n\
+             pub fn handle(req: &Request) {{\n    {body}\n}}\n"
+        );
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{body}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_match_value_with_request_arm_is_still_a_sink_operand() {
+    // Request data reaches the bound name through one arm, a pattern
+    // binding, a block or nested arm, an alias, or a guarded arm (which keeps
+    // the single-node lowering).  A sink call in the scrutinee with a request
+    // argument is reported on its own.
+    let bodies = [
+        r#"let prog = match mode { "a" => req.param("cmd"), _ => "date".to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match req.param("cmd").as_str() { "x" => "id".to_string(), other => other.to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match Some(req.param("cmd")) { Some(v) => v, None => return };
+            let _ = Command::new(prog).output();"#,
+        r#"let r: Result<String, String> = Err(req.param("cmd"));
+            let prog = match r { Ok(v) | Err(v) => v };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match (req.param("cmd"), 1) { (p @ _, _) => p };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode {
+                "a" => {
+                    let p = req.param("cmd");
+                    log(&p);
+                    p
+                }
+                _ => panic!("no command"),
+            };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode {
+                "a" => match mode.len() { 1 => req.param("cmd"), _ => "id".to_string() },
+                _ => if mode.is_empty() { "date".to_string() } else { req.param("alt") },
+            };
+            let _ = Command::new(prog).output();"#,
+        r#"let cmd = req.param("cmd");
+            let alias = &cmd;
+            let prog = match mode { "a" => alias.as_str(), _ => "date" };
+            let _ = Command::new(prog).output();"#,
+        r#"let mut prog = String::new();
+            prog = match mode { "a" => "date".to_string(), _ => req.param("cmd") };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode { m if m.len() > 1 => req.param("cmd"), _ => "date".to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let mut child = match Command::new(req.param("cmd")).spawn() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let _ = child.kill();"#,
+    ];
+    for body in bodies {
+        let src = format!(
+            "use std::process::Command;\n\
+             pub fn handle(req: &Request, mode: &str) {{\n    {body}\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{body}\nmust still be reported"
+        );
+    }
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the

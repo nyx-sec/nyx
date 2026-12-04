@@ -173,9 +173,10 @@ pub(crate) use context::{
 };
 pub(crate) use context::{anon_fn_name, is_anon_fn_name, local_receiver_type_prefix};
 pub(crate) use expressions::assignments::is_numeric_length_property;
-use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_negation};
+use expressions::conditions::parse_int_literal;
 #[cfg(not(feature = "dynamic"))]
-use expressions::conditions::{parse_int_literal, tested_condition_vars};
+use expressions::conditions::tested_condition_vars;
+use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_negation};
 pub(crate) use expressions::go_collections::go_base_def_count;
 use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;

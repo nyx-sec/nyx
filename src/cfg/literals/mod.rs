@@ -20,19 +20,19 @@ mod sql_templates;
 pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
-    js_positional_arity, python_positional_arity,
+    extract_c_arg_shapes, extract_c_unevaluated_names, js_positional_arity,
+    python_positional_arity,
 };
 #[cfg(not(feature = "dynamic"))]
-pub(super) use argument_shapes::{
-    extract_arg_zero_literal_mask, extract_c_arg_shapes, extract_php_arg_const_names,
-};
+pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};
 pub(super) use call_nodes::{
     call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
-    find_chained_gated_sink_call, find_chained_inner_call, walk_chain_inner_call_args,
+    find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
+    walk_chain_inner_call_args,
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    literal_scalar_collection_rhs, returns_literal_choice,
+    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
@@ -63,7 +63,7 @@ pub(super) use replace_sanitizers::{
     detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
-pub(super) use rust_macros::is_rust_format_style_macro;
+pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};
 pub(super) use sql_templates::js_sql_template_raw_splices;
 
