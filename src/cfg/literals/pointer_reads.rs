@@ -306,24 +306,25 @@ fn push(list: &mut Vec<String>, name: String) {
 ///   at any later node, and the analysis keys pointers by name, so no node
 ///   can tell what such a pointer holds.
 /// - A pointer handed to a function this file defines, at a parameter that
-///   function never reads, writes or passes on, reaches no memory through
-///   that call (`log_freed(p)` with a body that ignores `p`).
+///   function never evaluates beyond testing its value, reaches no memory
+///   through that call (`log_freed(p)` with a body that ignores `p`).
 pub(in crate::cfg) fn drop_address_taken_pointer_reads(
     bodies: &mut [BodyCfg],
     lang: &str,
     root: Node,
     code: &[u8],
 ) {
-    if !matches!(lang, "c" | "cpp") {
+    let has_reads = |body: &BodyCfg| {
+        body.graph
+            .node_weights()
+            .any(|info| info.pointer_reads.is_some())
+    };
+    if !matches!(lang, "c" | "cpp") || !bodies.iter().any(has_reads) {
         return;
     }
     let ignored = ignored_params(bodies, root, code);
     for body in bodies.iter_mut() {
-        let has_reads = body
-            .graph
-            .node_weights()
-            .any(|info| info.pointer_reads.is_some());
-        if !has_reads {
+        if !has_reads(body) {
             continue;
         }
         let mut taken: HashSet<String> = HashSet::new();
