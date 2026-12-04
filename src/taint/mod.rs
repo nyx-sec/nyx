@@ -76,6 +76,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod backwards;
+pub mod charset_allowlist;
 pub mod domain;
 pub mod path_state;
 pub mod ssa_transfer;

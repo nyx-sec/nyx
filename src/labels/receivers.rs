@@ -1,6 +1,7 @@
 //! Receiver qualification from declared types or file imports.
 
 use super::go;
+use smallvec::SmallVec;
 
 #[inline]
 pub(super) fn is_python_lang(lang: &str) -> bool {
@@ -21,6 +22,46 @@ pub(crate) fn python_import_qualified(text: &str) -> Option<String> {
     let end = text.find(['.', '(', '[', ' ']).unwrap_or(text.len());
     let path = crate::ssa::type_facts::file_import_path(&text[..end])?;
     (path != text[..end]).then(|| format!("{path}{}", &text[end..]))
+}
+
+/// Go: `text` with a leading import alias replaced by the package's default
+/// name (`text_template.New.Parse` with `text_template "text/template"` is
+/// also `template.New.Parse`), which is how the label rules spell it.  Empty
+/// when the root is not an aliased import of the file being built, or the
+/// function being built rebinds that name (see
+/// [`crate::cfg::enter_go_function`]).  Like the Python view, this only adds
+/// labels to those of the written text.
+pub(crate) fn go_import_qualified(text: &str) -> SmallVec<[String; 2]> {
+    let mut out = SmallVec::new();
+    let Some(dot) = text.find('.') else {
+        return out;
+    };
+    let root = &text[..dot];
+    if root.is_empty() || !root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return out;
+    }
+    let Some(import) = crate::cfg::go_import_binding(root).filter(|i| i.aliased) else {
+        return out;
+    };
+    for name in crate::cfg::go_package_names(&import.path) {
+        if name != root {
+            out.push(format!("{name}{}", &text[dot..]));
+        }
+    }
+    out
+}
+
+/// The spellings of `text` with its leading name resolved through the file's
+/// imports ([`python_import_qualified`], [`go_import_qualified`]).  Each is
+/// classified in addition to the written text.
+pub(super) fn import_qualified_texts(lang: &str, text: &str) -> SmallVec<[String; 2]> {
+    if is_python_lang(lang) {
+        python_import_qualified(text).into_iter().collect()
+    } else if lang == "go" {
+        go_import_qualified(text)
+    } else {
+        SmallVec::new()
+    }
 }
 
 // ── Declared-type receiver aliases ──────────────────────────────────────────
@@ -107,7 +148,10 @@ pub(crate) fn receiver_alias_prefix(name: &str) -> Option<&'static str> {
 /// to the canonical prefix of the innermost formal that binds it
 /// (`Request.Header.Get`).  Returns `None` when no frame is active, the text
 /// has no `.` member access after a plain identifier root, or the binding
-/// formal has no recognised type.
+/// formal has no recognised type.  A chain a formatter broke before the
+/// first `.` (`req\n    .match_info()`) has the same root, and a turbofish
+/// on the first method (`req.param::<i64>`) is dropped: on a typed receiver
+/// it picks the return type, not the method.
 pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
     RECEIVER_ALIASES.with(|s| {
         let s = s.borrow();
@@ -115,7 +159,7 @@ pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
             return None;
         }
         let dot = text.find('.')?;
-        let root = &text[..dot];
+        let root = text[..dot].trim_end();
         if root.is_empty() || !root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
@@ -131,11 +175,45 @@ pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
             if let Some((_, prefix)) = frame.iter().find(|(name, _)| name == root) {
                 return prefix
                     .filter(|p| *p != root)
-                    .map(|p| format!("{p}{}", &text[dot..]));
+                    .map(|p| format!("{p}{}", without_method_turbofish(&text[dot..])));
             }
         }
         None
     })
+}
+
+/// `.method::<T>(..)` as `.method(..)`.  `member` starts at the `.` of the
+/// first member access.  An unterminated group leaves the text as it is, and
+/// so does a number or boolean `T` (`req.param::<i64>("id")`): the call then
+/// classifies as before, since its value cannot carry a payload.
+fn without_method_turbofish(member: &str) -> std::borrow::Cow<'_, str> {
+    let name_end = member[1..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(member.len(), |i| i + 1);
+    let Some(args) = member[name_end..].strip_prefix("::<") else {
+        return std::borrow::Cow::Borrowed(member);
+    };
+    let bytes = args.as_bytes();
+    let mut depth = 1u32;
+    let mut end = 0;
+    while end < bytes.len() && depth > 0 {
+        match bytes[end] {
+            b'<' => depth += 1,
+            // `->` inside a `fn(..) -> T` argument is not a closer.
+            b'>' if end == 0 || bytes[end - 1] != b'-' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    if depth > 0
+        || matches!(
+            crate::ssa::type_facts::rust_annotation_type_kind(&args[..end - 1]),
+            Some(crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool)
+        )
+    {
+        return std::borrow::Cow::Borrowed(member);
+    }
+    std::borrow::Cow::Owned(format!("{}{}", &member[..name_end], &args[end..]))
 }
 
 /// Canonical receiver prefix for a Go formal parameter type

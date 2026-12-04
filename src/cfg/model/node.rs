@@ -378,6 +378,21 @@ pub struct NodeInfo {
     /// follows the `/`), not just the literal prefix.  Go only for now.
     #[serde(default)]
     pub string_concat_tail: bool,
+    /// Rust only: this node binds exactly a `format!` whose every placeholder
+    /// fills whole path components under a rooted literal directory
+    /// (`format!("/srv/files/{}", name)`); holds that directory, the
+    /// template's literal head up to its first placeholder (`/srv/files/`).
+    /// Set after lowering by `literals::mark_rust_path_shapes`; the taint
+    /// transfer reads it.
+    #[serde(default)]
+    pub format_path_root: Option<String>,
+    /// Rust only: this node binds the final component of a `std::path::Path`
+    /// (`Path::new(s).file_name()`), at most converted to a string or
+    /// defaulted to a plain-name literal.  Set by
+    /// `literals::mark_rust_path_shapes`; the abstract path transfer reads
+    /// it.
+    #[serde(default)]
+    pub path_leaf_value: bool,
     /// `(identifier, literal tail)` when the string this node builds starts
     /// with a bare identifier instead of a literal (`API + p`,
     /// `` `${API}/x/${id}` ``).  Resolved into [`Self::string_prefix`] at the
@@ -495,6 +510,19 @@ pub struct NodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_lookup: Option<MembershipLookup>,
 
+    /// Rust: this `let` binds a boolean to a per-character allow-list over a
+    /// plain variable (`let ok = name.chars().all(|c| ...)`), so a later
+    /// `if !ok { return }` is the same check as the inline form.  `None`
+    /// everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset_binding: Option<Box<CharsetBinding>>,
+    /// Rust match-guard If node of `let name = match x { v if <guard> => v,
+    /// .. }`: the names the guarded arm's pattern binds and, when the arm
+    /// yields its binding unchanged, which `let` name holds that value on
+    /// the guarded edge.  `None` on every other node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_guard_alias: Option<Box<MatchGuardBindings>>,
+
     /// True for the `If` node `build_ternary_diamond` creates for the
     /// condition of `x = c ? a : b` / `x = a if c else b`.  Both arms yield
     /// a value, so rules about a branch that should have returned
@@ -541,6 +569,33 @@ pub struct MapStore {
     pub base: String,
     /// Identifiers read by the key expression (empty for a literal key).
     pub key_idents: Vec<String>,
+}
+
+/// See [`NodeInfo::charset_binding`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CharsetBinding {
+    /// Variable holding the boolean result.
+    pub result_var: String,
+    /// The variable whose characters were tested.
+    pub subject: String,
+    /// Caps the admitted character set makes safe.
+    pub caps: crate::labels::Cap,
+    /// Caps the structural guard credits (see
+    /// [`crate::taint::charset_allowlist::CharsetCheck`]).
+    pub guard_caps: crate::labels::Cap,
+    /// The boolean holds when the scan fails (`let bad = !x.chars().all(..)`).
+    pub negated: bool,
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatchGuardBindings {
+    /// Identifiers in the guarded arm's pattern.  The guard reads these, not
+    /// outer variables of the same name.
+    pub bound: Vec<String>,
+    /// `(binding, let name)` when the guarded arm is the first arm and its
+    /// value is the binding itself or a plain owned copy of it.
+    pub alias: Option<(String, String)>,
 }
 
 /// A `map[key]` read whose presence result lands in `result_var`.  See

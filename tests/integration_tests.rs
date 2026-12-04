@@ -1103,6 +1103,42 @@ fn cross_file_js_seed_named_helper() {
     );
 }
 
+/// JS: zero-argument helpers in query.js return a value read from
+/// `window.location.search` through `new URLSearchParams(..)`.  The captured
+/// `window` also flows to the return, and its transform once claimed to strip
+/// the bits the source carries, so callers cancelled the helper's own source.
+/// The four innerHTML sinks in page.js must be reported.  Helpers that return
+/// a constant, discard the read, overwrite it, sanitize it, only test it to
+/// pick between two literals, or log a caught exception and fall off the end
+/// of the function stay quiet.  In track.js a request body that carries the
+/// URL-derived value is not a leak, while one that carries an environment
+/// secret read by a helper is.
+#[test]
+fn cross_file_js_zero_param_source() {
+    let dir = fixture_path("cross_file_js_zero_param_source");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+    let page_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with("page.js"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        [5, 9, 13, 17].iter().all(|l| page_lines.contains(l)),
+        "every innerHTML sink in page.js must be reported, got lines {page_lines:?}"
+    );
+    let exfil_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-data-exfiltration") && d.path.ends_with("track.js"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        exfil_lines,
+        HashSet::from([14]),
+        "only the environment secret is reported as leaked"
+    );
+}
+
 /// Python: 3-file chain, os.environ in input_reader.py → passthrough in
 /// transform.py → subprocess.call in executor.py.  Taint must survive two
 /// inter-file hops with no sanitisation.
@@ -2283,6 +2319,46 @@ fn fp_guard_c_buffer_literal_src() {
     let dir = fixture_path("fp_guards/c_buffer_literal_src");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
+}
+
+/// Bounded copies and counted loop writes past the proven capacity of their
+/// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
+/// no other line does.  The safe files hold the same writes with enough
+/// room, and destinations whose size is unknown (a runtime length, a
+/// parameter, a struct hack, a pointer whose address escapes, a C++
+/// reference parameter, a loop that may stop early, a platform-sized type,
+/// a shadowed name, a macro or a condition that replaces the pointer).
+#[test]
+fn c_buffer_capacity_overflow_and_safe_twins() {
+    let dir = fixture_path("c_buffer_capacity");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    for name in ["overflow.c", "safe.c", "overflow.cpp", "safe.cpp"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        let expected: HashSet<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("VULN"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        let reported: HashSet<usize> = diags
+            .iter()
+            .filter(|d| d.id == "cfg-buffer-overflow" && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(reported, expected, "cfg-buffer-overflow lines in {name}");
+    }
+    // `strcpy` from a 32 byte array into another 32 byte array fits; from a
+    // 64 byte array into a 16 byte one it does not.  A destination replaced
+    // where the SSA form does not show it keeps the finding.
+    let strcpy_in = |name: &str| {
+        diags
+            .iter()
+            .filter(|d| d.id == "c.memory.strcpy" && d.path.ends_with(name))
+            .count()
+    };
+    assert_eq!(strcpy_in("strcpy_fits.c"), 0);
+    assert_eq!(strcpy_in("strcpy_overflow.c"), 1);
+    assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
 }
 
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every

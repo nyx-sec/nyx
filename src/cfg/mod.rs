@@ -45,6 +45,7 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+pub(crate) mod go_decode_target;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
@@ -93,7 +94,9 @@ mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+mod rust_collections;
 mod rust_receivers;
+mod rust_request;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
@@ -128,6 +131,10 @@ use imports::{
     collect_python_noreturn_imports, extract_import_bindings, extract_local_import_view,
     extract_promisify_aliases, extract_python_import_paths, rust_bare_join_crate_prefix,
 };
+pub(crate) use imports::{
+    enter_go_function, go_import_at, go_import_binding, go_imports, go_package_names,
+    with_go_imports,
+};
 #[cfg(not(feature = "dynamic"))]
 use literals::extract_php_arg_const_names;
 use literals::go_leading_arg_is_context;
@@ -136,10 +143,10 @@ use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
-    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer,
-    extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
-    extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
-    extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
+    detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
+    detect_rust_replace_chain_sanitizer, extract_arg_bare_name_mask, extract_arg_callees,
+    extract_arg_raw_string_mask, extract_arg_string_literals, extract_arg_string_prefixes,
+    extract_arg_uses, extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
     extract_destination_field_pairs, extract_destination_kwarg_pairs, extract_kwargs,
     extract_literal_rhs, extract_object_arg_property, extract_shell_array_payload_idents,
     find_call_node, find_call_node_deep, find_chained_gated_sink_call, find_chained_inner_call,
@@ -148,8 +155,8 @@ use literals::{
     js_arg_is_prototype_object, js_arg_is_string_valued, js_arg_is_structured_condition,
     js_chain_arg0_kind_for_method, js_chain_outer_method_for_inner, js_orm_query_arg0_is_uid_ref,
     js_positional_arity, js_shell_option_argv_positions, js_sql_template_raw_splices,
-    parameterized_query_shape, python_positional_arity, ruby_statement_ar_queries_safe,
-    walk_chain_inner_call_args,
+    parameterized_query_shape, python_positional_arity, returns_literal_choice,
+    ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
 };
 
 use params::{
@@ -212,8 +219,8 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigInterpolation,
-    PythonConfigKey, PythonImportedMethod,
+    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;
@@ -224,8 +231,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PassedPointer,
-    PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings,
+    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
+    RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

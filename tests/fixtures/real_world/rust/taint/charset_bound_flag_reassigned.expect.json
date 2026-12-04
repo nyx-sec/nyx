@@ -1,0 +1,25 @@
+{
+  "description": "The bound flag tested an earlier value of the name; the value that reaches the shell was rebound from an unchecked header.",
+  "tags": [
+    "taint",
+    "positive",
+    "cmdi",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        22,
+        22
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}
