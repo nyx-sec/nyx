@@ -436,6 +436,132 @@ fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
     );
 }
 
+/// `cfg-unguarded-sink` findings of the first body of a Rust snippet.
+fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src,
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    )
+    .into_iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .collect()
+}
+
+#[test]
+fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
+    // `Stdio` in `Stdio::piped()` and `to_string` in `"uptime".to_string()`
+    // are recorded as uses, but they name a constant stream selector and a
+    // method, not runtime values.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let mut prog = user_cmd.to_string();
+            prog = "uptime".to_string();
+            let _ = Command::new(&prog)
+                .arg("-p")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "constant program and literal args must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_value_inside_path_call_is_still_a_sink_operand() {
+    // `Stdio::piped()` is skipped, but `PathBuf::from(&prog)` is a call on
+    // request data.
+    let src = br#"
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let prog = user_cmd.trim().to_string();
+            let _ = Command::new(PathBuf::from(&prog))
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        !findings.is_empty(),
+        "a request-derived program inside PathBuf::from must still be reported"
+    );
+}
+
+#[test]
+fn rust_path_call_result_is_still_a_sink_operand() {
+    // Only the constant `Stdio` constructors are skipped.  `input::read_line()`
+    // names a call whose result is unknown, inline or through a local.
+    let inline = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(input::read_line())
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(inline).is_empty(),
+        "a module function result passed to arg must still be reported"
+    );
+    let via_local = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let line = input::read_line();
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(&line)
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(via_local).is_empty(),
+        "a module function result bound to a local must still be reported"
+    );
+}
+
+#[test]
+fn rust_self_method_result_is_still_a_sink_operand() {
+    // `self` is not recorded on its own, so `self.program` is the only use
+    // that carries the receiver of `self.program()`.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        impl Job {
+            pub fn run(&self, verbose: bool) {
+                let _ = Command::new(self.program()).stdout(Stdio::null()).output();
+            }
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a program read from self must still be reported"
+    );
+}
+
+#[test]
+fn rust_shadowed_constant_beside_stdio_is_still_reported() {
+    // The first `cmd` is a literal, but the one that reaches the sink is
+    // request data.  Skipping `Stdio` must not let the name-based trace
+    // judge `cmd` by the shadowed literal.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let cmd = "ls";
+            let cmd = req.param("cmd");
+            let _ = Command::new(cmd).stdout(Stdio::piped()).output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a shadowed request value must still be reported"
+    );
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the
