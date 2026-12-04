@@ -148,7 +148,10 @@ pub(crate) fn receiver_alias_prefix(name: &str) -> Option<&'static str> {
 /// to the canonical prefix of the innermost formal that binds it
 /// (`Request.Header.Get`).  Returns `None` when no frame is active, the text
 /// has no `.` member access after a plain identifier root, or the binding
-/// formal has no recognised type.
+/// formal has no recognised type.  A chain a formatter broke before the
+/// first `.` (`req\n    .match_info()`) has the same root, and a turbofish
+/// on the first method (`req.param::<i64>`) is dropped: on a typed receiver
+/// it picks the return type, not the method.
 pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
     RECEIVER_ALIASES.with(|s| {
         let s = s.borrow();
@@ -156,7 +159,7 @@ pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
             return None;
         }
         let dot = text.find('.')?;
-        let root = &text[..dot];
+        let root = text[..dot].trim_end();
         if root.is_empty() || !root.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
@@ -172,11 +175,45 @@ pub(super) fn aliased_receiver_text(text: &str) -> Option<String> {
             if let Some((_, prefix)) = frame.iter().find(|(name, _)| name == root) {
                 return prefix
                     .filter(|p| *p != root)
-                    .map(|p| format!("{p}{}", &text[dot..]));
+                    .map(|p| format!("{p}{}", without_method_turbofish(&text[dot..])));
             }
         }
         None
     })
+}
+
+/// `.method::<T>(..)` as `.method(..)`.  `member` starts at the `.` of the
+/// first member access.  An unterminated group leaves the text as it is, and
+/// so does a number or boolean `T` (`req.param::<i64>("id")`): the call then
+/// classifies as before, since its value cannot carry a payload.
+fn without_method_turbofish(member: &str) -> std::borrow::Cow<'_, str> {
+    let name_end = member[1..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(member.len(), |i| i + 1);
+    let Some(args) = member[name_end..].strip_prefix("::<") else {
+        return std::borrow::Cow::Borrowed(member);
+    };
+    let bytes = args.as_bytes();
+    let mut depth = 1u32;
+    let mut end = 0;
+    while end < bytes.len() && depth > 0 {
+        match bytes[end] {
+            b'<' => depth += 1,
+            // `->` inside a `fn(..) -> T` argument is not a closer.
+            b'>' if end == 0 || bytes[end - 1] != b'-' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    if depth > 0
+        || matches!(
+            crate::ssa::type_facts::rust_annotation_type_kind(&args[..end - 1]),
+            Some(crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool)
+        )
+    {
+        return std::borrow::Cow::Borrowed(member);
+    }
+    std::borrow::Cow::Owned(format!("{}{}", &member[..name_end], &args[end..]))
 }
 
 /// Canonical receiver prefix for a Go formal parameter type

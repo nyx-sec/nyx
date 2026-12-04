@@ -96,6 +96,7 @@ mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
 mod rust_receivers;
+mod rust_request;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{

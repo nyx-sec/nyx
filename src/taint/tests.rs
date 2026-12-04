@@ -18,6 +18,7 @@ mod interop;
 mod javascript;
 mod languages;
 mod operands;
+mod rust_request;
 mod sinks;
 mod summaries;
 mod validation;
