@@ -451,8 +451,9 @@ fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
 
 #[test]
 fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
-    // `Stdio` in `Stdio::piped()` and `to_string` in `"ls".to_string()` are
-    // recorded as uses but are a type and a method, not runtime values.
+    // `Stdio` in `Stdio::piped()` and `to_string` in `"uptime".to_string()`
+    // are recorded as uses, but they name a constant stream selector and a
+    // method, not runtime values.
     let src = br#"
         use std::process::{Command, Stdio};
         fn main() {
@@ -474,8 +475,8 @@ fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
 
 #[test]
 fn rust_value_inside_path_call_is_still_a_sink_operand() {
-    // The `PathBuf::` qualifier is skipped, but the argument of
-    // `PathBuf::from` is a real operand and carries request data.
+    // `Stdio::piped()` is skipped, but `PathBuf::from(&prog)` is a call on
+    // request data.
     let src = br#"
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
@@ -490,6 +491,74 @@ fn rust_value_inside_path_call_is_still_a_sink_operand() {
     assert!(
         !findings.is_empty(),
         "a request-derived program inside PathBuf::from must still be reported"
+    );
+}
+
+#[test]
+fn rust_path_call_result_is_still_a_sink_operand() {
+    // Only the constant `Stdio` constructors are skipped.  `input::read_line()`
+    // names a call whose result is unknown, inline or through a local.
+    let inline = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(input::read_line())
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(inline).is_empty(),
+        "a module function result passed to arg must still be reported"
+    );
+    let via_local = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let line = input::read_line();
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(&line)
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(via_local).is_empty(),
+        "a module function result bound to a local must still be reported"
+    );
+}
+
+#[test]
+fn rust_self_method_result_is_still_a_sink_operand() {
+    // `self` is not recorded on its own, so `self.program` is the only use
+    // that carries the receiver of `self.program()`.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        impl Job {
+            pub fn run(&self, verbose: bool) {
+                let _ = Command::new(self.program()).stdout(Stdio::null()).output();
+            }
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a program read from self must still be reported"
+    );
+}
+
+#[test]
+fn rust_shadowed_constant_beside_stdio_is_still_reported() {
+    // The first `cmd` is a literal, but the one that reaches the sink is
+    // request data.  Skipping `Stdio` must not let the name-based trace
+    // judge `cmd` by the shadowed literal.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn handle(req: &Request) {
+            let cmd = "ls";
+            let cmd = req.param("cmd");
+            let _ = Command::new(cmd).stdout(Stdio::piped()).output();
+        }"#;
+    assert!(
+        !rust_unguarded_sinks(src).is_empty(),
+        "a shadowed request value must still be reported"
     );
 }
 

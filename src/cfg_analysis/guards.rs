@@ -102,15 +102,18 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         })
         .unwrap_or_default();
     let sink_func = sink_info.ast.enclosing_func.as_deref();
-    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
+    // Rust path and method pseudo-uses (`rust_name_is_path_or_method`) are
+    // not skipped here: this trace matches names without reaching
+    // definitions, so a skipped `Stdio` would leave a shadowed or reassigned
+    // local judged by any constant definition of its name.  The SSA check
+    // below skips them with each operand resolved to its reaching definition.
     sink_info.taint.uses.iter().all(|u| {
         // Part of the callee name itself → not an argument, skip
         // Check both individual parts and the full dotted callee path
         if callee_parts.contains(&u.as_str())
             || u == callee_desc
             || outer_parts.contains(&u.as_str())
-            || rust_name_is_path_or_method(ctx.lang, u, sink_text)
         {
             return true;
         }
@@ -990,47 +993,159 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
     src.get(start..end).unwrap_or(&[])
 }
 
-/// True when `name` is a use the CFG recorded only because of Rust path or
-/// method syntax inside `text`, the source of the node that reads it.
+/// True when `name` is a use the CFG recorded only because of Rust syntax
+/// inside `text`, the source of the node that reads it, so it stands for no
+/// runtime value of its own.
 ///
-/// The use collector keeps every identifier under a call, so the type in
-/// `.stdout(Stdio::piped())` and the method in `"ls".to_string()` become
-/// uses.  Nothing assigns them, so SSA lowers them as free parameters and the
-/// constant-argument checks would count them as runtime inputs.  In Rust a
-/// name next to `::` is a module, type, variant, function or turbofish
-/// method segment, and a name called right after `.` is a method; neither can
-/// be a local.  The name qualifies only when every occurrence in `text` has
-/// that shape, so a local that also appears as a real operand is kept.
+/// The use collector keeps every identifier under a call, so the method in
+/// `"ls".to_string()` and the type in `.stdout(Stdio::piped())` become uses.
+/// Nothing assigns them, so SSA lowers them as free parameters and the
+/// constant-argument checks would count them as runtime inputs.  Three shapes
+/// qualify.  A method name called right after `.` (`x.trim()`,
+/// `n.parse::<u32>()`): the call's value comes from its receiver and its
+/// arguments, which are operands of their own.  The dotted path of a method
+/// called on a literal (`"ls".to_string`): its receiver is a constant.  A
+/// segment of a call to [`RUST_CONSTANT_STDIO_CTORS`]: those take no input and
+/// pick a fixed stream mode.  A dotted path on any other receiver stays, since
+/// it can be the only use that carries the receiver (`self` is not recorded
+/// on its own in `self.program()`).  Any other path call
+/// (`input::read_line()`, `Self::cmd()`) keeps its names, because they stand
+/// for a call whose result is unknown.
+///
+/// The name qualifies only when every occurrence in `text` has one of these
+/// shapes, so a local that also appears as a real operand is kept.  Nothing
+/// qualifies in a node that reads `self`: the use collector does not record
+/// Rust `self`, so in `Command::new(self.program()).stdout(Stdio::null())` a
+/// pseudo-use is the only operand that keeps the node from looking constant.
 fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
-    if lang != Lang::Rust || name.is_empty() {
+    if lang != Lang::Rust || name.is_empty() || reads_rust_self(text) {
         return false;
     }
     let needle = name.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let dotted = needle.contains(&b'.');
+    if dotted && !starts_with_rust_literal(needle) {
+        return false;
+    }
     let mut seen = false;
     let mut from = 0;
     while let Some(off) = find_subslice(&text[from..], needle) {
         let start = from + off;
         let end = start + needle.len();
         from = start + 1;
-        let starts_mid_ident = is_ident(needle[0]) && start > 0 && is_ident(text[start - 1]);
-        let ends_mid_ident =
-            is_ident(needle[needle.len() - 1]) && text.get(end).is_some_and(|b| is_ident(*b));
+        let starts_mid_ident =
+            is_rust_ident_byte(needle[0]) && start > 0 && is_rust_ident_byte(text[start - 1]);
+        let ends_mid_ident = is_rust_ident_byte(needle[needle.len() - 1])
+            && text.get(end).is_some_and(|b| is_rust_ident_byte(*b));
         if starts_mid_ident || ends_mid_ident {
             continue;
         }
         seen = true;
         let before = text[..start].trim_ascii_end();
         let after = text[end..].trim_ascii_start();
-        let path_segment = after.starts_with(b"::") || before.ends_with(b"::");
-        let method_call = after.starts_with(b"(")
-            && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
-        if !(path_segment || method_call) {
+        // `.name(` or the turbofish `.name::<T>(`.
+        let called = after.starts_with(b"(")
+            || after
+                .strip_prefix(b"::")
+                .is_some_and(|r| r.trim_ascii_start().starts_with(b"<"));
+        let method_call =
+            called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
+        if !(method_call || (!dotted && in_constant_stdio_ctor_call(text, start, end))) {
             return false;
         }
     }
     seen
+}
+
+/// `std::process::Stdio` constructors that take no input and return a fixed
+/// stream mode, so their result is a constant.
+const RUST_CONSTANT_STDIO_CTORS: &[&str] = &["piped", "null", "inherit"];
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// True when `text` holds the token `self` other than as a `self::` module
+/// path.  Erring towards true only keeps more uses.
+fn reads_rust_self(text: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], b"self") {
+        let start = from + off;
+        let end = start + 4;
+        from = end;
+        let bounded = (start == 0 || !is_rust_ident_byte(text[start - 1]))
+            && text.get(end).is_none_or(|b| !is_rust_ident_byte(*b));
+        if bounded && !text[end..].trim_ascii_start().starts_with(b"::") {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `s` starts with a Rust string, byte string, raw string, char or
+/// number literal.  A raw identifier (`r#type`) is not a literal.
+fn starts_with_rust_literal(s: &[u8]) -> bool {
+    let s = s.strip_prefix(b"b").unwrap_or(s);
+    if let Some(raw) = s.strip_prefix(b"r") {
+        let hashes = raw.iter().take_while(|b| **b == b'#').count();
+        return raw.get(hashes) == Some(&b'"');
+    }
+    matches!(s.first(), Some(b'"' | b'\'' | b'0'..=b'9'))
+}
+
+/// True when the identifier at `text[start..end]` is a segment of a path call
+/// `[std::process::]Stdio::<ctor>()` with `<ctor>` one of
+/// [`RUST_CONSTANT_STDIO_CTORS`] and an empty argument list.
+fn in_constant_stdio_ctor_call(text: &[u8], start: usize, end: usize) -> bool {
+    // Segments to the left, nearest first.
+    let mut left: Vec<&[u8]> = Vec::new();
+    let mut at = start;
+    while let Some(rest) = text[..at].trim_ascii_end().strip_suffix(b"::") {
+        let rest = rest.trim_ascii_end();
+        let seg_start = rest
+            .iter()
+            .rposition(|b| !is_rust_ident_byte(*b))
+            .map_or(0, |i| i + 1);
+        if seg_start == rest.len() {
+            return false;
+        }
+        left.push(&rest[seg_start..]);
+        at = seg_start;
+    }
+    let mut path: Vec<&[u8]> = left.into_iter().rev().collect();
+    path.push(&text[start..end]);
+    // Segments to the right, then the argument list.
+    let mut after = &text[end..];
+    while let Some(rest) = after.trim_ascii_start().strip_prefix(b"::") {
+        let rest = rest.trim_ascii_start();
+        let seg_len = rest
+            .iter()
+            .position(|b| !is_rust_ident_byte(*b))
+            .unwrap_or(rest.len());
+        if seg_len == 0 {
+            return false;
+        }
+        path.push(&rest[..seg_len]);
+        after = &rest[seg_len..];
+    }
+    let empty_args = after
+        .trim_ascii_start()
+        .strip_prefix(b"(")
+        .is_some_and(|r| r.trim_ascii_start().starts_with(b")"));
+    let Some((ctor, ty)) = path.split_last() else {
+        return false;
+    };
+    const STDIO_PATHS: &[&[&str]] = &[
+        &["Stdio"],
+        &["process", "Stdio"],
+        &["std", "process", "Stdio"],
+    ];
+    empty_args
+        && RUST_CONSTANT_STDIO_CTORS
+            .iter()
+            .any(|c| c.as_bytes() == *ctor)
+        && STDIO_PATHS.iter().any(|p| {
+            p.len() == ty.len() && p.iter().zip(ty).all(|(seg, got)| seg.as_bytes() == *got)
+        })
 }
 
 fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
@@ -5243,11 +5358,14 @@ mod rust_syntax_name_tests {
     }
 
     #[test]
-    fn path_segments_and_method_names_are_syntax() {
+    fn constant_stdio_ctors_and_method_names_are_syntax() {
         let sink = "Command::new(\"df\")\n    .stdout(Stdio::piped())\n    .stderr(Stdio::null())";
         assert!(syntax_only("Stdio", sink));
         assert!(syntax_only("null", sink));
-        assert!(syntax_only("error", "super::Response::error(&e)"));
+        let full = "c.stdin(std::process::Stdio::inherit())";
+        assert!(syntax_only("std", full));
+        assert!(syntax_only("process", full));
+        assert!(syntax_only("Stdio", full));
         assert!(syntax_only("parse", "n.parse::<u32>()"));
         let def = "cmd = \"ls\".to_string()";
         assert!(syntax_only("to_string", def));
@@ -5263,6 +5381,20 @@ mod rust_syntax_name_tests {
         // A local that also appears as a qualifier elsewhere stays an operand.
         assert!(!syntax_only("io", "Command::new(io).stdin(io::stdin())"));
         assert!(!syntax_only("user", "user.to_string()"));
+        // A dotted path keeps its receiver unless the receiver is a literal:
+        // `self` is not recorded as a use of its own.
+        assert!(!syntax_only("self.program", "Command::new(self.program())"));
+        assert!(!syntax_only("user.to_string", "user.to_string()"));
+        assert!(!syntax_only("r#type.trim", "r#type.trim()"));
+        assert!(syntax_only("b\"ls\".to_vec", "b\"ls\".to_vec()"));
+        // `self` is never a recorded use, so a node reading it keeps all.
+        let on_self = "Command::new(self.program()).stdout(Stdio::null())";
+        assert!(!syntax_only("Stdio", on_self));
+        assert!(!syntax_only("program", on_self));
+        assert!(syntax_only(
+            "Stdio",
+            "Command::new(self::PROG).stdout(Stdio::null())"
+        ));
         assert!(!syntax_only("f", "0..f(x)"));
         assert!(!syntax_only("run", "run(x)"));
         // Absent names and other languages are never skipped.
@@ -5272,6 +5404,19 @@ mod rust_syntax_name_tests {
             "Stdio",
             b"Stdio::piped()"
         ));
+    }
+
+    #[test]
+    fn other_path_calls_stand_for_their_result() {
+        // The path names a call whose value is unknown.
+        assert!(!syntax_only("input", ".arg(input::read_line())"));
+        assert!(!syntax_only("Self", ".arg(Self::user_cmd())"));
+        assert!(!syntax_only("env", "std::env::args().nth(1)"));
+        assert!(!syntax_only("error", "super::Response::error(&e)"));
+        // `Stdio::from` carries its argument, so it is not a constant.
+        assert!(!syntax_only("Stdio", ".stdin(Stdio::from(file))"));
+        assert!(!syntax_only("Stdio", ".stdout(Stdio::piped(x))"));
+        assert!(!syntax_only("Stdio", ".stdout(MyStdio::Stdio::piped())"));
     }
 }
 
