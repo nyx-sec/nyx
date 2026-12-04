@@ -669,3 +669,48 @@ fn c_and_cpp_pointer_reads_list_derefs_hand_offs_and_returns() {
         assert_eq!(returned(&cfg), None, "{lang}");
     }
 }
+
+#[test]
+fn c_and_cpp_pointer_reads_cover_stores_and_operands_but_not_shadowed_or_captured_names() {
+    let deref_names = |cfg: &Cfg| {
+        let mut names: Vec<String> = cfg
+            .node_weights()
+            .filter_map(|n| n.pointer_reads.as_deref())
+            .flat_map(|r| r.deref.iter().cloned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        // A store through `buf[i]` and a short-circuit operand read through
+        // `it->id` both count.
+        let src = b"void f(char *buf, struct item *it, int i, int ok) { buf[i] = 1; if (ok && it->id) i++; }";
+        let (cfg, _) = with_pointer_on(|| parse_and_build(src, lang, grammar.clone()));
+        assert_eq!(deref_names(&cfg), ["buf", "it"], "{lang}");
+
+        // `p` names the parameter and, inside the loop, a local: the two
+        // are told apart by scope only, which the analysis keys away.
+        let src = b"int g(struct item *p, struct item *q) { for (;;) { struct item *p = 0; q->id = p->id; } return p->id; }";
+        let (cfg, _) = parse_and_build(src, lang, grammar);
+        assert_eq!(deref_names(&cfg), ["q"], "{lang}");
+    }
+
+    // A C++ lambda capturing `p` by reference, explicitly or by default,
+    // can store into it whenever it runs.
+    let grammar = Language::from(tree_sitter_cpp::LANGUAGE);
+    for src in [
+        &b"int h(T *p, T *q) { auto f = [&p]() { p = 0; }; f(); return p->x + q->x; }"[..],
+        &b"int h(T *p, T *q) { auto f = [&]() { p = 0; }; f(); return p->x + q->x; }"[..],
+    ] {
+        let (cfg, _) = parse_and_build(src, "cpp", grammar.clone());
+        assert_eq!(deref_names(&cfg), ["q"]);
+    }
+    // A copy capture leaves the caller's `p` alone.
+    let src = b"int h(T *p, T *q) { auto f = [p]() { return p->x; }; return f() + p->x + q->x; }";
+    let (cfg, _) = parse_and_build(src, "cpp", grammar);
+    assert_eq!(deref_names(&cfg), ["p", "q"]);
+}

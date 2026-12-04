@@ -46,12 +46,14 @@ pub(in crate::cfg) fn extract_c_pointer_reads(
 
 fn walk(n: Node, ctx: Ctx, lang: &str, code: &[u8], depth: usize, out: &mut PointerReads) {
     // A lambda body or a nested block runs elsewhere, not as part of this
-    // node; an unevaluated operand never runs.
+    // node; an unevaluated operand never runs.  A lambda that captures a
+    // name by reference can store into it whenever it is called.
+    if n.fkind() == "lambda_expression" {
+        record_reference_captures(n, code, out);
+        return;
+    }
     if depth > MAX_DEPTH
-        || matches!(
-            n.fkind(),
-            "lambda_expression" | "compound_statement" | "ERROR"
-        )
+        || matches!(n.fkind(), "compound_statement" | "ERROR")
         || is_c_unevaluated_operand(n, code)
     {
         return;
@@ -127,6 +129,53 @@ fn walk(n: Node, ctx: Ctx, lang: &str, code: &[u8], depth: usize, out: &mut Poin
             for child in n.named_children(&mut cursor) {
                 walk(child, Ctx::Value, lang, code, depth, out);
             }
+        }
+    }
+}
+
+/// Add to `out.addressed` the names a C++ lambda captures by reference:
+/// `[&p]`, and with a `[&]` default every name its body mentions.
+fn record_reference_captures(lambda: Node, code: &[u8], out: &mut PointerReads) {
+    let Some(captures) = lambda.child_by_field_name("captures") else {
+        return;
+    };
+    let mut by_reference_default = false;
+    let mut after_ampersand = false;
+    let mut cursor = captures.walk();
+    for child in captures.children(&mut cursor) {
+        match child.fkind() {
+            "lambda_default_capture" => {
+                by_reference_default |= text_of(child, code).is_some_and(|t| t.trim() == "&");
+            }
+            "identifier" if after_ampersand => {
+                if let Some(name) = text_of(child, code) {
+                    push(&mut out.addressed, name);
+                }
+            }
+            _ => {}
+        }
+        after_ampersand = child.fkind() == "&";
+    }
+    if !by_reference_default {
+        return;
+    }
+    let Some(body) = lambda.child_by_field_name("body") else {
+        return;
+    };
+    let mut stack = vec![(body, 0usize)];
+    while let Some((n, depth)) = stack.pop() {
+        if n.fkind() == "identifier" {
+            if let Some(name) = text_of(n, code) {
+                push(&mut out.addressed, name);
+            }
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let mut cursor = n.walk();
+        for child in n.named_children(&mut cursor) {
+            stack.push((child, depth + 1));
         }
     }
 }
@@ -243,19 +292,38 @@ fn push(list: &mut Vec<String>, name: String) {
 }
 
 /// Drop from each C / C++ body's pointer reads the names whose address the
-/// body takes somewhere (`&p`, `load(&p)`).  A write through that address can
-/// happen at any later node, so no node can tell what such a pointer holds.
-pub(in crate::cfg) fn drop_address_taken_pointer_reads(bodies: &mut [BodyCfg], lang: &str) {
+/// body takes somewhere (`&p`, `load(&p)`), and the names it declares more
+/// than once (a parameter or local shadowed in a nested block).  A write
+/// through that address can happen at any later node, and the analysis keys
+/// pointers by name, so no node can tell what such a pointer holds.
+pub(in crate::cfg) fn drop_address_taken_pointer_reads(
+    bodies: &mut [BodyCfg],
+    lang: &str,
+    root: Node,
+    code: &[u8],
+) {
     if !matches!(lang, "c" | "cpp") {
         return;
     }
     for body in bodies.iter_mut() {
+        let has_reads = body
+            .graph
+            .node_weights()
+            .any(|info| info.pointer_reads.is_some());
+        if !has_reads {
+            continue;
+        }
         let mut taken: HashSet<String> = HashSet::new();
         for info in body.graph.node_weights() {
             taken.extend(info.call.out_param_names.iter().cloned());
             if let Some(reads) = info.pointer_reads.as_deref() {
                 taken.extend(reads.addressed.iter().cloned());
             }
+        }
+        if let Some(func) = root.descendant_for_byte_range(body.meta.span.0, body.meta.span.1)
+            && func.fkind() == "function_definition"
+        {
+            taken.extend(redeclared_names(func, &body.meta.params, code));
         }
         if taken.is_empty() {
             continue;
@@ -271,4 +339,73 @@ pub(in crate::cfg) fn drop_address_taken_pointer_reads(bodies: &mut [BodyCfg], l
             }
         }
     }
+}
+
+/// Names the C / C++ function `func` declares more than once, counting its
+/// parameters: `void f(char *p) { for (..) { char *p = ..; } }`.  Nested
+/// functions, lambdas and the parameter lists of local prototypes are not
+/// part of the function's own scopes.
+fn redeclared_names(func: Node, params: &[String], code: &[u8]) -> Vec<String> {
+    let Some(body) = func.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = params.iter().cloned().collect();
+    let mut twice: Vec<String> = Vec::new();
+    let mut note = |name: String| {
+        if !seen.insert(name.clone()) && !twice.contains(&name) {
+            twice.push(name);
+        }
+    };
+    let mut stack = vec![(body, 0usize)];
+    while let Some((n, depth)) = stack.pop() {
+        if depth > MAX_DEPTH
+            || matches!(
+                n.fkind(),
+                "function_definition"
+                    | "lambda_expression"
+                    | "parameter_list"
+                    | "field_declaration_list"
+            )
+        {
+            continue;
+        }
+        if matches!(n.fkind(), "declaration" | "for_range_loop") {
+            let mut cursor = n.walk();
+            for declarator in n.children_by_field_name("declarator", &mut cursor) {
+                if let Some(name) = declared_name(declarator, code) {
+                    note(name);
+                }
+            }
+        }
+        let mut cursor = n.walk();
+        for child in n.named_children(&mut cursor) {
+            stack.push((child, depth + 1));
+        }
+    }
+    twice
+}
+
+/// The identifier a C / C++ declarator introduces: `p` in `p`, `*p`,
+/// `p[4]`, `*p = ..`, `&p` and `(*p)`.
+fn declared_name(declarator: Node, code: &[u8]) -> Option<String> {
+    let mut d = declarator;
+    for _ in 0..16 {
+        match d.fkind() {
+            "identifier" => return text_of(d, code),
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "reference_declarator"
+            | "attributed_declarator"
+            | "parenthesized_declarator" => {
+                d = d.child_by_field_name("declarator").or_else(|| {
+                    let mut cursor = d.walk();
+                    d.named_children(&mut cursor)
+                        .find(|c| !matches!(c.fkind(), "type_qualifier" | "ms_pointer_modifier"))
+                })?;
+            }
+            _ => return None,
+        }
+    }
+    None
 }

@@ -1414,6 +1414,7 @@ impl DefaultTransfer<'_> {
                 continue;
             };
             if !state.dangling.contains(&sym)
+                || state.handed_on.contains(&sym)
                 || state.resource.get(sym) != ResourceLifecycle::CLOSED
             {
                 continue;
@@ -1430,8 +1431,10 @@ impl DefaultTransfer<'_> {
     }
 
     /// After the node ran: a pointer the node writes (`p = ..`, a call
-    /// receiving `&p`, `&p` stored elsewhere) no longer dangles, and the
-    /// pointer a plain release freed here starts to.
+    /// receiving `&p`, `&p` stored elsewhere) no longer dangles, one it hands
+    /// whole to a call is marked handed on (see
+    /// [`ProductState::handed_on`]), and the pointer a plain release freed
+    /// here starts to dangle.
     fn update_dangling(&self, info: &NodeInfo, freed: Option<SymbolId>, state: &mut ProductState) {
         if !state.dangling.is_empty() {
             let written = info
@@ -1442,8 +1445,24 @@ impl DefaultTransfer<'_> {
                 .chain(info.call.out_param_names.iter())
                 .chain(info.pointer_reads.iter().flat_map(|r| r.addressed.iter()));
             for name in written {
-                if let Some(sym) = self.get_sym(info, name) {
-                    state.dangling.remove(&sym);
+                if let Some(sym) = self.get_sym(info, name)
+                    && state.dangling.remove(&sym)
+                {
+                    state.handed_on.remove(&sym);
+                    state.rewritten.insert(sym);
+                }
+            }
+            let handed_whole = info.pointer_reads.iter().flat_map(|r| {
+                r.passed
+                    .iter()
+                    .filter(|(callee, _, whole)| *whole && !self.is_pair_call(callee))
+                    .map(|(_, name, _)| name)
+            });
+            for name in handed_whole {
+                if let Some(sym) = self.get_sym(info, name)
+                    && state.dangling.contains(&sym)
+                {
+                    state.handed_on.insert(sym);
                 }
             }
         }
@@ -1451,6 +1470,8 @@ impl DefaultTransfer<'_> {
             && state.resource.get(sym) == ResourceLifecycle::CLOSED
         {
             state.dangling.insert(sym);
+            state.rewritten.remove(&sym);
+            state.handed_on.remove(&sym);
         }
     }
 

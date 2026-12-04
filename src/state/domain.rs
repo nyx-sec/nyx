@@ -386,6 +386,12 @@ pub struct ProductState {
     /// pointer itself released, with no write to the pointer since.  Same
     /// meaning as in the static-only build.
     pub dangling: BTreeSet<SymbolId>,
+    /// C / C++ pointers written since they were last listed in `dangling`.
+    /// Same meaning as in the static-only build.
+    pub rewritten: BTreeSet<SymbolId>,
+    /// Dangling C / C++ pointers handed whole to a call since their release.
+    /// Same meaning as in the static-only build.
+    pub handed_on: BTreeSet<SymbolId>,
 }
 #[cfg(not(feature = "dynamic"))]
 /// Composable product of resource and auth domains.
@@ -448,6 +454,20 @@ pub struct ProductState {
     /// marks the pointer CLOSED without listing it, since the pointer may be
     /// NULL afterwards.  See `join_dangling` for joins.
     pub dangling: BTreeSet<SymbolId>,
+    /// C / C++ pointers written since they were last listed in `dangling`
+    /// (`p = next(p)`, `p = NULL`, `load(&p)`).  Their lifecycle can be
+    /// empty again, like on a path that never allocated them, so
+    /// `join_dangling` needs this to tell the two apart.  Joins union the
+    /// sets.
+    pub rewritten: BTreeSet<SymbolId>,
+    /// Dangling C / C++ pointers handed whole to a call other than an
+    /// acquire or release since their release.  That call is the reported
+    /// use; a function-like macro (`ALLOC_ARRAY(p, n)`) or a C++ reference
+    /// parameter may also have stored a new pointer into `p`, so later reads
+    /// are not reported.  A join keeps a pointer here only when every side
+    /// where it dangles lists it, so a hand-off on a loop's back edge does
+    /// not hide the same hand-off on the first iteration.
+    pub handed_on: BTreeSet<SymbolId>,
 }
 
 impl ProductState {
@@ -465,6 +485,8 @@ impl ProductState {
                 err_companions: ErrCompanions::empty(),
                 member_released: BTreeMap::new(),
                 dangling: BTreeSet::new(),
+                rewritten: BTreeSet::new(),
+                handed_on: BTreeSet::new(),
             }
         }
 
@@ -482,6 +504,8 @@ impl ProductState {
                 err_companions: ErrCompanions::empty(),
                 member_released: BTreeMap::new(),
                 dangling: BTreeSet::new(),
+                rewritten: BTreeSet::new(),
+                handed_on: BTreeSet::new(),
             }
         }
     }
@@ -512,20 +536,39 @@ fn join_member_released(
 }
 
 /// Join of [`ProductState::dangling`]: a pointer stays listed when each side
-/// lists it or does not track it at all (empty lifecycle, as on the path
-/// that never allocated it).  This matches the lifecycle join, where an
+/// lists it or never held it (empty lifecycle and not rewritten, as on the
+/// path that never allocated it).  This matches the lifecycle join, where an
 /// untracked path does not weaken CLOSED.  A side where the pointer is
-/// tracked but not listed (released through a wrapper, rebound, still OPEN)
-/// drops it.
+/// tracked but not listed (released through a wrapper, still OPEN) or was
+/// written after its release (`p = next(p)`, `p = NULL`) drops it: on that
+/// path the pointer holds something else, so a later read is a use after
+/// free on some paths only.
 fn join_dangling(a: &ProductState, b: &ProductState) -> BTreeSet<SymbolId> {
     if a.dangling.is_empty() && b.dangling.is_empty() {
         return BTreeSet::new();
     }
     let holds = |side: &ProductState, sym: &SymbolId| {
-        side.dangling.contains(sym) || side.resource.get(*sym).is_empty()
+        side.dangling.contains(sym)
+            || (side.resource.get(*sym).is_empty() && !side.rewritten.contains(sym))
     };
     a.dangling
         .union(&b.dangling)
+        .filter(|sym| holds(a, sym) && holds(b, sym))
+        .copied()
+        .collect()
+}
+
+/// Join of [`ProductState::handed_on`]: a pointer stays listed when each
+/// side lists it or does not hold it dangling.
+fn join_handed_on(a: &ProductState, b: &ProductState) -> BTreeSet<SymbolId> {
+    if a.handed_on.is_empty() && b.handed_on.is_empty() {
+        return BTreeSet::new();
+    }
+    let holds = |side: &ProductState, sym: &SymbolId| {
+        side.handed_on.contains(sym) || !side.dangling.contains(sym)
+    };
+    a.handed_on
+        .union(&b.handed_on)
         .filter(|sym| holds(a, sym) && holds(b, sym))
         .copied()
         .collect()
@@ -546,6 +589,8 @@ impl Lattice for ProductState {
                 err_companions: ErrCompanions::bot(),
                 member_released: BTreeMap::new(),
                 dangling: BTreeSet::new(),
+                rewritten: BTreeSet::new(),
+                handed_on: BTreeSet::new(),
             }
         }
 
@@ -563,6 +608,8 @@ impl Lattice for ProductState {
                 err_companions: ErrCompanions::bot(),
                 member_released: BTreeMap::new(),
                 dangling: BTreeSet::new(),
+                rewritten: BTreeSet::new(),
+                handed_on: BTreeSet::new(),
             }
         }
     }
@@ -628,6 +675,8 @@ impl Lattice for ProductState {
                     &other.member_released,
                 ),
                 dangling: join_dangling(self, other),
+                rewritten: self.rewritten.union(&other.rewritten).copied().collect(),
+                handed_on: join_handed_on(self, other),
             }
         }
 
@@ -648,6 +697,8 @@ impl Lattice for ProductState {
                     &other.member_released,
                 ),
                 dangling: join_dangling(self, other),
+                rewritten: self.rewritten.union(&other.rewritten).copied().collect(),
+                handed_on: join_handed_on(self, other),
             }
         }
     }
