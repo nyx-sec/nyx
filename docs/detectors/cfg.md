@@ -17,6 +17,7 @@ These detectors use dominator analysis. A guard dominates a sink when the guard 
 | `cfg-error-fallthrough` | Medium |
 | `cfg-resource-leak` | Medium |
 | `cfg-lock-not-released` | Medium |
+| `cfg-buffer-overflow` | High |
 
 ## What it detects
 
@@ -29,6 +30,8 @@ These detectors use dominator analysis. A guard dominates a sink when the guard 
 `cfg-error-fallthrough`: an error-handling branch (null check, error-return check) does not terminate, so execution falls through to a dangerous operation on the error path. A sink whose payload arguments are all constant literals (`exec.Command("sync")`, `res.send('saved')`) does not count, since nothing from the failed call can reach it.
 
 `cfg-resource-leak`, `cfg-lock-not-released`: a resource acquisition (`File::open`, `fopen`, `socket`, `Lock`) is not matched by a release on every exit path from the function.
+
+`cfg-buffer-overflow` (C and C++): a bounded copy (`memcpy`, `memmove`, `memset`, `strncpy`, `strncat`, `snprintf`, `fgets` and their wide forms) or a counted loop writing `p[i]` asks for more room than the destination is proven to have. The capacity comes from a local array, a `malloc`, `calloc`, `alloca` or `new T[N]` with a constant size, followed through assignments and branches. A finding needs a constant length and a known capacity on at least one path; when either side is unknown, or the pointer may be written where the analysis cannot see it (address taken, passed by reference, a non-trivial `goto`), nothing is reported. The same proof clears a `strcpy` finding when the source buffer fits the destination on every path.
 
 ## Coverage and limits
 

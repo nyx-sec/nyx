@@ -2285,6 +2285,43 @@ fn fp_guard_c_buffer_literal_src() {
     validate_expectations(&diags, &dir);
 }
 
+/// Bounded copies and counted loop writes past the proven capacity of their
+/// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
+/// no other line does.  The safe files hold the same writes with enough
+/// room, and destinations whose size is unknown (a runtime length, a
+/// parameter, a struct hack, a pointer whose address escapes, a C++
+/// reference parameter, a loop that may stop early, a platform-sized type).
+#[test]
+fn c_buffer_capacity_overflow_and_safe_twins() {
+    let dir = fixture_path("c_buffer_capacity");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    for name in ["overflow.c", "safe.c", "overflow.cpp", "safe.cpp"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        let expected: HashSet<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("VULN"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        let reported: HashSet<usize> = diags
+            .iter()
+            .filter(|d| d.id == "cfg-buffer-overflow" && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(reported, expected, "cfg-buffer-overflow lines in {name}");
+    }
+    // `strcpy` from a 32 byte array into another 32 byte array fits; from a
+    // 64 byte array into a 16 byte one it does not.
+    let strcpy_in = |name: &str| {
+        diags
+            .iter()
+            .filter(|d| d.id == "c.memory.strcpy" && d.path.ends_with(name))
+            .count()
+    };
+    assert_eq!(strcpy_in("strcpy_fits.c"), 0);
+    assert_eq!(strcpy_in("strcpy_overflow.c"), 1);
+}
+
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every
 /// `reinterpret_cast<T>(x)` syntactically — including the canonical
 /// well-defined-by-aliasing-rules targets: byte-pointer family
