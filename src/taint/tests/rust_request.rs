@@ -102,6 +102,19 @@ fn actix_http_request_accessors_but_not_app_data() {
              HttpResponse::Ok().finish()\n\
          }\n",
     );
+    // `head()` is read for the peer address and method, which carry no
+    // payload; the URI and headers have their own accessors.
+    assert!(
+        !reported(
+            "use actix_web::{HttpRequest, HttpResponse};\n\
+             async fn show(req: HttpRequest) -> HttpResponse {\n\
+                 let addr = req.head().peer_addr.map(|a| a.to_string()).unwrap_or_default();\n\
+                 let body = std::fs::read_to_string(&addr).unwrap_or_default();\n\
+                 HttpResponse::Ok().finish()\n\
+             }\n"
+        ),
+        "actix: the peer address read through head() is not request data"
+    );
 }
 
 #[test]
@@ -375,6 +388,120 @@ fn extractor_sources_keep_their_proven_type() {
         "use axum::extract::Path;\n\
          async fn show(Path((id, name)): Path<(u32, String)>) -> String {\n\
              std::fs::read_to_string(&name).unwrap_or_default()\n\
+         }\n",
+    ));
+}
+
+/// A request formal rebound to an unrelated value is no longer the request:
+/// `req.path()` after `let req = Job { .. }`, in a `for` loop over jobs, in an
+/// `if let` over another value, or in a closure whose own formal is `req`.
+#[test]
+fn rebound_request_formal_is_not_a_receiver() {
+    let job = "pub struct Job { path: String }\n\
+               impl Job { pub fn path(&self) -> &str { &self.path } }\n";
+    for body in [
+        "let req = Job { path: String::from(\"/srv/a.txt\") };\n\
+         let _ = std::fs::read_to_string(req.path());\n",
+        "for req in jobs.iter() { let _ = std::fs::read_to_string(req.path()); }\n",
+        "if let Some(req) = jobs.first() { let _ = std::fs::read_to_string(req.path()); }\n",
+        "jobs.iter().for_each(|req| { let _ = std::fs::read_to_string(req.path()); });\n",
+    ] {
+        let src = format!(
+            "use actix_web::HttpRequest;\n{job}\
+             pub async fn run(req: HttpRequest, jobs: Vec<Job>) {{\n\
+                 let _ = req.method();\n{body}}}\n"
+        );
+        assert!(!reported(&src), "{src}");
+    }
+    // Rebinding the request to itself or to its own message keeps its data.
+    assert!(reported(
+        "use actix_web::HttpRequest;\n\
+         pub async fn show(req: HttpRequest) -> String {\n\
+             let req = req;\n\
+             let name = req.match_info().query(\"name\").to_string();\n\
+             std::fs::read_to_string(&name).unwrap_or_default()\n\
+         }\n",
+    ));
+    assert!(reported(
+        "use tonic::{Request, Response, Status};\n\
+         pub struct FileRequest { pub path: String }\n\
+         async fn read_file(request: Request<FileRequest>) -> Result<Response<String>, Status> {\n\
+             let request = request.into_inner();\n\
+             let body = std::fs::read_to_string(&request.path).unwrap_or_default();\n\
+             Ok(Response::new(body))\n\
+         }\n",
+    ));
+}
+
+/// A type the file defines itself shadows a framework glob import.
+#[test]
+fn own_type_beside_a_framework_glob_is_not_a_request() {
+    assert!(!reported(
+        "use salvo::prelude::*;\n\
+         pub struct Request { pub path: String }\n\
+         impl Request { pub fn param(&self, _n: &str) -> Option<String> { Some(self.path.clone()) } }\n\
+         pub fn load(req: &Request) -> String {\n\
+             std::fs::read_to_string(req.param(\"x\").unwrap_or_default()).unwrap_or_default()\n\
+         }\n",
+    ));
+}
+
+/// Accessor reads written the way rustfmt and the framework docs write them:
+/// a chain broken before its first method, and a turbofish selecting the
+/// parsed type.  A turbofish naming a number reads a number.
+#[test]
+fn formatted_and_turbofish_accessor_reads_are_sources() {
+    assert!(!reported(
+        "use salvo::prelude::*;\n\
+         #[handler]\n\
+         async fn item(req: &mut Request, res: &mut Response) {\n\
+             let id = req.query::<i64>(\"id\").unwrap_or(0);\n\
+             let body = std::fs::read_to_string(format!(\"/srv/{}.json\", id)).unwrap_or_default();\n\
+             res.render(body);\n\
+         }\n",
+    ));
+    assert!(reported(
+        "use actix_web::HttpRequest;\n\
+         pub async fn show(req: HttpRequest) -> String {\n\
+             let name = req\n\
+                 .match_info()\n\
+                 .query(\"name\")\n\
+                 .to_string();\n\
+             std::fs::read_to_string(&name).unwrap_or_default()\n\
+         }\n",
+    ));
+    assert!(reported(
+        "use salvo::prelude::*;\n\
+         #[handler]\n\
+         async fn file(req: &mut Request, res: &mut Response) {\n\
+             let name = req.query::<String>(\"name\").unwrap_or_default();\n\
+             let body = std::fs::read_to_string(&name).unwrap_or_default();\n\
+             res.render(body);\n\
+         }\n",
+    ));
+}
+
+/// A plain request extractor passed on in an outbound request body is the
+/// user's own data, not exfiltration; the same value used as the URL is
+/// still SSRF.
+#[test]
+fn plain_extractor_forwarded_in_a_request_body_is_not_exfiltration() {
+    assert!(!reported(
+        "use axum::Json;\n\
+         use serde_json::Value;\n\
+         pub async fn forward(Json(body): Json<Value>) -> String {\n\
+             let client = reqwest::Client::new();\n\
+             let _ = client.post(\"http://images.internal/upload\").json(&body).send().await;\n\
+             String::new()\n\
+         }\n",
+    ));
+    assert!(reported(
+        "use axum::Json;\n\
+         use serde_json::Value;\n\
+         pub async fn forward(Json(body): Json<Value>) -> String {\n\
+             let url = body[\"url\"].as_str().unwrap_or_default().to_string();\n\
+             let _ = reqwest::get(&url).await;\n\
+             String::new()\n\
          }\n",
     ));
 }

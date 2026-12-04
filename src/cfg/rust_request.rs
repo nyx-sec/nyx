@@ -13,10 +13,12 @@
 //! untyped.  A path written out in full (`hyper::Request<Incoming>`) needs no
 //! import.
 
+use crate::labels::Cap;
 use crate::rust_resolve::{RustUseMap, parse_rust_use_map};
 use crate::utils::project::DetectedFramework;
 use std::cell::RefCell;
-use tree_sitter::Tree;
+use std::collections::BTreeSet;
+use tree_sitter::{Node, Tree};
 
 /// Inbound request types of the server frameworks, by fully qualified path
 /// (including the re-exports the frameworks document).
@@ -103,9 +105,27 @@ const REQUEST_EXTRACTOR_TYPES: &[&str] = &[
     "rocket::fs::TempFile",
 ];
 
+/// The request extractors that hold headers or cookies, where a credential
+/// (`Authorization`, a session cookie) can arrive.
+const CREDENTIAL_EXTRACTOR_TYPES: &[&str] = &[
+    "axum_extra::TypedHeader",
+    "axum_extra::typed_header::TypedHeader",
+    "axum_extra::extract::CookieJar",
+    "actix_web::web::Header",
+    "poem::web::TypedHeader",
+    "poem::web::cookie::CookieJar",
+    "salvo::oapi::extract::HeaderParam",
+    "salvo::oapi::extract::CookieParam",
+];
+
 #[derive(Default)]
 struct FileScope {
     uses: RustUseMap,
+    /// Names of the types and modules the file defines itself, in any of its
+    /// inline modules.  Such a name shadows a glob import of the same name,
+    /// and a path that starts at one of the file's modules is the project's
+    /// own.
+    own_items: BTreeSet<String>,
     /// The project manifest names actix-web, so an `HttpRequest` that no
     /// `use` binds is taken to be actix's (reached through a prelude glob
     /// or a re-export).
@@ -119,8 +139,8 @@ thread_local! {
     static FILE_SCOPE: RefCell<FileScope> = RefCell::new(FileScope::default());
 }
 
-/// Read the file's `use` declarations and the manifest's frameworks.
-/// Replaces the previous file's scope.
+/// Read the file's `use` declarations, its own type and module names, and
+/// the manifest's frameworks.  Replaces the previous file's scope.
 pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFramework]>) {
     let uses = parse_rust_use_map(code, tree);
     let has = |fw| frameworks.is_some_and(|f| f.contains(&fw));
@@ -130,12 +150,40 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
             .values()
             .chain(uses.wildcards.iter())
             .any(|p| p == "rocket" || p.starts_with("rocket::"));
+    let mut own_items = BTreeSet::new();
+    collect_own_items(tree.root_node(), code, &mut own_items);
     let scope = FileScope {
         manifest_actix: has(DetectedFramework::ActixWeb),
         rocket,
         uses,
+        own_items,
     };
     FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
+}
+
+/// Names of the type and module items declared in `scope` and in the inline
+/// modules below it.
+fn collect_own_items(scope: Node<'_>, code: &[u8], out: &mut BTreeSet<String>) {
+    let mut cursor = scope.walk();
+    for item in scope.named_children(&mut cursor) {
+        if !matches!(
+            item.kind(),
+            "struct_item" | "enum_item" | "union_item" | "type_item" | "trait_item" | "mod_item"
+        ) {
+            continue;
+        }
+        if let Some(name) = item
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(code).ok())
+        {
+            out.insert(name.to_string());
+        }
+        if let Some(body) = item.child_by_field_name("body")
+            && item.kind() == "mod_item"
+        {
+            collect_own_items(body, code, out);
+        }
+    }
 }
 
 pub(super) fn clear() {
@@ -158,7 +206,8 @@ fn type_head(t: &str) -> &str {
 /// Is the type path `head`, as written in this file, one of `known`?  The
 /// first segment is resolved through the file's `use` aliases, a single
 /// segment also through its glob imports; a path no `use` binds is taken as
-/// written.
+/// written.  A name the file defines itself (`struct Request`, `mod http`)
+/// is never a framework's.
 fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
     if head.is_empty() {
         return false;
@@ -168,11 +217,22 @@ fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
         None => (head, None),
     };
     if let Some(full) = scope.uses.aliases.get(first) {
+        // `use http::Request;` beside `mod http;` names the file's module.
+        if full
+            .split("::")
+            .next()
+            .is_some_and(|root| scope.own_items.contains(root))
+        {
+            return false;
+        }
         let resolved = match rest {
             Some(r) => format!("{full}::{r}"),
             None => full.clone(),
         };
         return known.contains(&resolved.as_str());
+    }
+    if scope.own_items.contains(first) {
+        return false;
     }
     if rest.is_some() {
         return known.contains(&head);
@@ -195,14 +255,29 @@ pub(crate) fn is_server_request_type(type_text: &str) -> bool {
         resolves_to(&scope, head, SERVER_REQUEST_TYPES)
             || (head == "HttpRequest"
                 && scope.manifest_actix
-                && !scope.uses.aliases.contains_key("HttpRequest"))
+                && !scope.uses.aliases.contains_key("HttpRequest")
+                && !scope.own_items.contains("HttpRequest"))
     })
 }
 
-/// Is a formal of declared type `type_text` a request extractor?
-pub(super) fn is_request_extractor_type(type_text: &str) -> bool {
+/// Source capabilities of a formal of declared type `type_text` when it is a
+/// request extractor, `None` when it is not.  Path, query, body, form and
+/// multipart data is the user's own, so passing it on in an outbound request
+/// is not data exfiltration, the rule a `req.body()` read already gets from
+/// its source kind; a header or cookie extractor keeps that capability.
+pub(super) fn request_extractor_caps(type_text: &str) -> Option<Cap> {
     let head = type_head(type_text);
-    FILE_SCOPE.with(|c| resolves_to(&c.borrow(), head, REQUEST_EXTRACTOR_TYPES))
+    FILE_SCOPE.with(|c| {
+        let scope = c.borrow();
+        if !resolves_to(&scope, head, REQUEST_EXTRACTOR_TYPES) {
+            return None;
+        }
+        Some(if resolves_to(&scope, head, CREDENTIAL_EXTRACTOR_TYPES) {
+            Cap::all()
+        } else {
+            Cap::all().difference(Cap::DATA_EXFIL)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +318,8 @@ mod tests {
             ("", "&tide::Request<State>"),
             ("", "actix_web::HttpRequest"),
             ("use actix_web as aw;", "aw::HttpRequest"),
+            ("use actix_web::{self as aw};", "aw::HttpRequest"),
+            ("use poem::*;", "&Request"),
         ];
         for (uses, ty) in cases {
             assert!(
@@ -266,6 +343,21 @@ mod tests {
             ("use hyper::Request;", "RequestBuilder"),
             ("use hyper::Request;", "GetPostRequest"),
             ("use crate::Request;\nuse salvo::prelude::*;", "Request"),
+            // A type the file defines shadows the glob import, and a path
+            // into one of the file's own modules is the project's.
+            (
+                "use salvo::prelude::*;\npub struct Request { pub path: String }",
+                "&Request",
+            ),
+            (
+                "use poem::*;\nmod inner { pub enum Request { Get } }",
+                "Request",
+            ),
+            (
+                "mod http { pub struct Request; }\nuse http::Request;",
+                "Request",
+            ),
+            ("mod tide { pub struct Request; }", "tide::Request"),
         ];
         for (uses, ty) in cases {
             assert!(
@@ -282,6 +374,9 @@ mod tests {
             "&HttpRequest"
         )));
         assert!(!with_file("use crate::HttpRequest;", &actix, || {
+            is_server_request_type("&HttpRequest")
+        }));
+        assert!(!with_file("pub struct HttpRequest;", &actix, || {
             is_server_request_type("&HttpRequest")
         }));
         assert!(!with_file("", &[], || is_server_request_type(
@@ -302,7 +397,7 @@ mod tests {
                 "web::Path<(u32, String)>",
                 "Option<Query<Params>>",
             ] {
-                assert!(is_request_extractor_type(t), "{t}");
+                assert!(request_extractor_caps(t).is_some(), "{t}");
             }
             for t in [
                 "State<AppState>",
@@ -311,14 +406,33 @@ mod tests {
                 "web::Bytes",
                 "String",
             ] {
-                assert!(!is_request_extractor_type(t), "{t}");
+                assert!(request_extractor_caps(t).is_none(), "{t}");
             }
         });
         // `Path` with no framework import is `std::path::Path` or the
         // project's own.
-        assert!(!with_file("use std::path::Path;", &[], || {
-            is_request_extractor_type("&Path")
-        }));
-        assert!(!with_file("", &[], || is_request_extractor_type("Json<T>")));
+        assert!(
+            with_file("use std::path::Path;", &[], || {
+                request_extractor_caps("&Path")
+            })
+            .is_none()
+        );
+        assert!(with_file("", &[], || request_extractor_caps("Json<T>")).is_none());
+    }
+
+    #[test]
+    fn plain_extractors_are_not_exfiltration_sources() {
+        let src = "use axum::{extract::Query, Json};\n\
+                   use axum_extra::{TypedHeader, extract::CookieJar};\n";
+        with_file(src, &[], || {
+            for t in ["Json<Value>", "Query<Params>"] {
+                let caps = request_extractor_caps(t).unwrap();
+                assert!(!caps.contains(Cap::DATA_EXFIL), "{t}");
+                assert!(caps.contains(Cap::SSRF | Cap::FILE_IO), "{t}");
+            }
+            for t in ["TypedHeader<Authorization<Bearer>>", "CookieJar"] {
+                assert_eq!(request_extractor_caps(t), Some(Cap::all()), "{t}");
+            }
+        });
     }
 }

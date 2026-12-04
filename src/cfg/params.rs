@@ -724,8 +724,8 @@ pub(super) fn rust_framework_param_sources<'a>(
 
         let type_text = rust_param_type_text(child, code);
         let type_caps = type_text.as_deref().and_then(|type_text| {
-            if super::rust_request::is_request_extractor_type(type_text) {
-                return Some(crate::labels::Cap::all());
+            if let Some(caps) = super::rust_request::request_extractor_caps(type_text) {
+                return Some(caps);
             }
             if extra.is_empty() {
                 return None;
@@ -1692,6 +1692,10 @@ fn rust_db_connection_type(t: &str) -> Option<TypeKind> {
 /// facts; classifying the callee text under the prefix while the body is built
 /// (the Go formals use the same channel) makes `conn.execute(sql, params)` hit
 /// the type-qualified SQL gate whether the handle is a local or a parameter.
+///
+/// The prefix holds for the whole body, so a typed formal the body rebinds to
+/// another value ([`rust_formal_rebound`]) is left untyped, and a closure's
+/// untyped or destructured formals shadow the enclosing function's.
 pub(super) fn rust_receiver_alias_frame(
     func_node: Node<'_>,
     code: &[u8],
@@ -1699,16 +1703,26 @@ pub(super) fn rust_receiver_alias_frame(
     let Some(params) = func_node.child_by_field_name("parameters") else {
         return Vec::new();
     };
+    let body = func_node.child_by_field_name("body");
     let mut frame = Vec::new();
+    let mut bound = Vec::new();
     let mut cursor = params.walk();
     for param in params.named_children(&mut cursor) {
-        if param.fkind() != "parameter" {
-            continue;
-        }
-        let Some(pattern) = param.child_by_field_name("pattern") else {
+        let pattern = if param.fkind() == "parameter" {
+            param.child_by_field_name("pattern")
+        } else if func_node.fkind() == "closure_expression" {
+            // `|req| ..`, `|(a, req)| ..`: an untyped closure formal.
+            Some(param)
+        } else {
+            None
+        };
+        let Some(pattern) = pattern else {
             continue;
         };
-        if pattern.fkind() != "identifier" {
+        if param.fkind() != "parameter" || pattern.fkind() != "identifier" {
+            bound.clear();
+            rust_pattern_binding_names(pattern, code, &mut bound);
+            frame.extend(bound.drain(..).map(|name| (name, None)));
             continue;
         }
         let Some(name) = text_of(pattern, code) else {
@@ -1716,10 +1730,106 @@ pub(super) fn rust_receiver_alias_frame(
         };
         let prefix = rust_param_type_text(param, code)
             .and_then(|t| rust_receiver_type(&t))
-            .and_then(|k| k.label_prefix());
+            .and_then(|k| k.label_prefix())
+            .filter(|_| !body.is_some_and(|b| rust_formal_rebound(b, &name, code)));
         frame.push((name, prefix));
     }
     frame
+}
+
+/// Whether `body` rebinds the formal `name` to a value that does not come
+/// from the formal itself: `let req = Job::new()`, `for req in jobs`,
+/// `if let Some(req) = other`, a match arm binding `req`.  `let mut req =
+/// req;` and `let req = req.into_inner();` keep the formal's own data, so
+/// they do not count.
+fn rust_formal_rebound(body: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut stack = vec![body];
+    let mut bound = Vec::new();
+    while let Some(n) = stack.pop() {
+        let binding = match n.fkind() {
+            "let_declaration" | "let_condition" | "for_expression" => Some((
+                n.child_by_field_name("pattern"),
+                n.child_by_field_name("value"),
+            )),
+            // `match value { pattern => .. }`: arm, match block, match.
+            "match_arm" => Some((
+                n.child_by_field_name("pattern"),
+                n.parent()
+                    .and_then(|block| block.parent())
+                    .and_then(|m| m.child_by_field_name("value")),
+            )),
+            _ => None,
+        };
+        if let Some((Some(pattern), value)) = binding {
+            bound.clear();
+            rust_pattern_binding_names(pattern, code, &mut bound);
+            if bound.iter().any(|b| b == name)
+                && !value.is_some_and(|v| rust_expr_rooted_at(v, name, code))
+            {
+                return true;
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// The names a Rust pattern binds: `req`, `mut req`, `&req`, `(a, req)`,
+/// `Some(req)`, `Foo { req, path: p }`.  The path of a variant or struct
+/// pattern and a match arm's guard bind nothing.
+fn rust_pattern_binding_names(pattern: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+    let mut stack = vec![pattern];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "identifier" | "shorthand_field_identifier" => {
+                out.extend(text_of(n, code));
+                continue;
+            }
+            "match_pattern" => {
+                stack.extend(n.named_child(0));
+                continue;
+            }
+            "scoped_identifier"
+            | "scoped_type_identifier"
+            | "type_identifier"
+            | "macro_invocation" => continue,
+            _ => {}
+        }
+        let path = matches!(n.fkind(), "tuple_struct_pattern" | "struct_pattern")
+            .then(|| n.child_by_field_name("type"))
+            .flatten();
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).filter(|c| Some(*c) != path));
+    }
+}
+
+/// Whether the expression's value is reached from the variable `name`
+/// through method calls, field reads, references, `?` and `.await`:
+/// `req`, `&mut req`, `req.into_inner()`, `req.into_parts().0`.
+fn rust_expr_rooted_at(expr: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut e = expr;
+    loop {
+        let next = match e.fkind() {
+            "identifier" => return text_of(e, code).is_some_and(|t| t == name),
+            "field_expression" | "reference_expression" | "type_cast_expression" => {
+                e.child_by_field_name("value")
+            }
+            "call_expression" => e
+                .child_by_field_name("function")
+                .filter(|f| matches!(f.fkind(), "field_expression" | "generic_function")),
+            "generic_function" => e.child_by_field_name("function"),
+            "try_expression"
+            | "await_expression"
+            | "parenthesized_expression"
+            | "unary_expression" => e.named_child(0),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        e = next;
+    }
 }
 
 /// A Rust type with its reference markers and smart-pointer / lock wrappers

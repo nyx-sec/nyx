@@ -85,7 +85,9 @@ pub static RULES: &[LabelRule] = &[
     // be called `request`.  Server state reached through the same object
     // (`state`, `app_data`, `extensions`, `ext`, `data`, `depot`,
     // `request_context`, `lambda_context`) and connection facts (`method`,
-    // `version`, `peer_addr`, `remote_addr`) are left out on purpose.
+    // `version`, `peer_addr`, `remote_addr`) are left out on purpose, and so
+    // is actix `head()`, which is read for those facts far more often than
+    // for the URI or headers that have their own accessors here.
     LabelRule {
         matchers: &[
             // http::Request and its re-exports.
@@ -93,7 +95,6 @@ pub static RULES: &[LabelRule] = &[
             "Request.into_body",
             "Request.into_parts",
             // actix-web / ntex.
-            "Request.head",
             "Request.path",
             "Request.full_url",
             "Request.query_string",
