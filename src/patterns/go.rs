@@ -79,6 +79,7 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
+    super::go_cipher::PATTERN,
     // ── Tier B: SQL injection (concatenation heuristic) ────────────────
     Pattern {
         id: "go.sqli.query_concat",

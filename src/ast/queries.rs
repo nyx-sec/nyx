@@ -200,7 +200,16 @@ impl ParsedSource<'_> {
         {
             return None;
         }
-        // Layer A1c: Go string literals in binding positions.  Only one bound
+        // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
+        // import of a broken cipher package, not `aes` or a local named `des`.
+        if meta.id == crate::patterns::go_cipher::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
+            })
+        {
+            return None;
+        }
+        // Layer A1d: Go string literals in binding positions.  Only one bound
         // to, compared with or returned under a credential name, with a value
         // that can hold a credential, is a hardcoded secret.
         if meta.id == crate::patterns::go_secrets::RULE_ID

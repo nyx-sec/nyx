@@ -713,6 +713,187 @@ fn rust_constant_helper_beside_other_operands_is_still_reported() {
     }
 }
 
+#[test]
+fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
+    // The request value only picks between two literals.  `flag` is defined
+    // by the arm tails, so it is one of two constants at the sink.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let mode = req.param("mode");
+            let flag = if mode == "long" { "-la" } else { "-a" };
+            let _ = Command::new("ls").arg(flag).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
+    // `7 * 6 > 40` always holds, so the request arm is dead.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let prog = if 7 * 6 > 40 { "date" } else { req.param("cmd").as_str() };
+            let _ = Command::new(prog).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "the dead request arm must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_request_arm_is_still_a_sink_operand() {
+    // One arm yields request data, directly, after statements in a block,
+    // through an alias, in a nested `if`, or next to an arm that returns.
+    // A constant in the other arm that is no string or number literal (a
+    // char) is one arm value, not the name's only definition.  A labeled
+    // block also yields the value of a `break 'label v` inside it.
+    let arms = [
+        r#"let prog = if verbose { req.param("cmd") } else { "date".to_string() };"#,
+        r#"let prog = if verbose {
+                let p = req.param("cmd");
+                log(&p);
+                p
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let cmd = req.param("cmd");
+            let alias = &cmd;
+            let prog = if verbose { alias.as_str() } else { "date" };"#,
+        r#"let prog = if verbose {
+                if quiet { "id".to_string() } else { req.param("cmd") }
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let prog = if verbose { req.param("cmd") } else { return; };"#,
+        r#"let mut prog = String::new();
+            prog = if verbose { "date".to_string() } else { req.param("cmd") };"#,
+        r#"let prog = if verbose { req.ch("sep") } else { ',' };"#,
+        r#"let prog = if verbose {
+                "date"
+            } else {
+                'pick: {
+                    if quiet {
+                        break 'pick req.param_str("cmd");
+                    }
+                    "id"
+                }
+            };"#,
+    ];
+    for arm in arms {
+        let src = format!(
+            "use std::process::Command;\n\
+             pub fn handle(req: &Request, verbose: bool, quiet: bool) {{\n    {arm}\n    \
+             let _ = Command::new(prog).output();\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{arm}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_match_value_with_literal_arms_is_not_a_sink_operand() {
+    // The request value only picks a literal, or leaves the function.  A
+    // sink call in the scrutinee whose arguments are all literals is a sink
+    // node of its own, and the arm bindings are no operands of it.
+    let bodies = [
+        r#"let flag = match req.param("format").as_str() {
+                "long" => "-la",
+                _ => "-a",
+            };
+            let _ = Command::new("ls").arg(flag).stdout(Stdio::piped()).output();"#,
+        r#"let prog = match req.param("action").as_str() {
+                "date" => "date",
+                "whoami" => "whoami",
+                _ => return,
+            };
+            let _ = Command::new(prog).stdout(Stdio::piped()).output();"#,
+        r#"let mut child = match Command::new("sleep").arg("10").stdout(Stdio::piped()).spawn() {
+                Ok(c) => c,
+                Err(e) => return log(&e.to_string()),
+            };
+            let _ = child.kill();"#,
+    ];
+    for body in bodies {
+        let src = format!(
+            "use std::process::{{Command, Stdio}};\n\
+             pub fn handle(req: &Request) {{\n    {body}\n}}\n"
+        );
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{body}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_match_value_with_request_arm_is_still_a_sink_operand() {
+    // Request data reaches the bound name through one arm, a pattern
+    // binding, a block or nested arm, an alias, or a guarded arm (which keeps
+    // the single-node lowering).  A sink call in the scrutinee with a request
+    // argument is reported on its own.
+    let bodies = [
+        r#"let prog = match mode { "a" => req.param("cmd"), _ => "date".to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match req.param("cmd").as_str() { "x" => "id".to_string(), other => other.to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match Some(req.param("cmd")) { Some(v) => v, None => return };
+            let _ = Command::new(prog).output();"#,
+        r#"let r: Result<String, String> = Err(req.param("cmd"));
+            let prog = match r { Ok(v) | Err(v) => v };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match (req.param("cmd"), 1) { (p @ _, _) => p };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode {
+                "a" => {
+                    let p = req.param("cmd");
+                    log(&p);
+                    p
+                }
+                _ => panic!("no command"),
+            };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode {
+                "a" => match mode.len() { 1 => req.param("cmd"), _ => "id".to_string() },
+                _ => if mode.is_empty() { "date".to_string() } else { req.param("alt") },
+            };
+            let _ = Command::new(prog).output();"#,
+        r#"let cmd = req.param("cmd");
+            let alias = &cmd;
+            let prog = match mode { "a" => alias.as_str(), _ => "date" };
+            let _ = Command::new(prog).output();"#,
+        r#"let mut prog = String::new();
+            prog = match mode { "a" => "date".to_string(), _ => req.param("cmd") };
+            let _ = Command::new(prog).output();"#,
+        r#"let prog = match mode { m if m.len() > 1 => req.param("cmd"), _ => "date".to_string() };
+            let _ = Command::new(prog).output();"#,
+        r#"let mut child = match Command::new(req.param("cmd")).spawn() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let _ = child.kill();"#,
+    ];
+    for body in bodies {
+        let src = format!(
+            "use std::process::Command;\n\
+             pub fn handle(req: &Request, mode: &str) {{\n    {body}\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{body}\nmust still be reported"
+        );
+    }
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the
