@@ -341,6 +341,9 @@ pub(crate) fn build_cfg<'a>(
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
     }
+    if lang == "rust" {
+        language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
+    }
 
     // Clear the per-file DFS-index map so it does not leak to the next
     // file built on this thread.
