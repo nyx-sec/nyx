@@ -2411,11 +2411,13 @@ fn is_own_args_element(node: tree_sitter::Node, code: &[u8]) -> bool {
 /// assignment the SSA form of its function shows: one declaration in the
 /// enclosing function declaration binds the name, that declaration is in
 /// scope at `ident`, nothing takes the variable's address, no function
-/// literal assigns it, and no range clause, select receive or parenthesised
-/// target assigns it with `=`.  A shadowing declaration (`if self, err :=
-/// os.Executable(); ...`), a pointer (`p := &self; *p = q`), a closure
-/// (`func() { self = q }()`) or a select case (`case self = <-ch:`)
-/// changes the variable where its SSA definitions do not show it.
+/// literal assigns it, no range clause, select receive or parenthesised
+/// target assigns it with `=`, and the function has no `goto`.  A shadowing
+/// declaration (`if self, err := os.Executable(); ...`), a pointer (`p :=
+/// &self; *p = q`), a closure (`func() { self = q }()`) or a select case
+/// (`case self = <-ch:`) changes the variable where its SSA definitions do
+/// not show it, and the Go CFG has no edge for a `goto`, so a jump over an
+/// assignment leaves a definition reaching where it does not.
 pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
     let Ok(name) = ident.utf8_text(code) else {
         return false;
@@ -2492,6 +2494,7 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
             "inc_statement" | "dec_statement" if writes(node.named_child(0), in_literal) => {
                 return false;
             }
+            "goto_statement" => return false,
             _ => {}
         }
         let in_literal = in_literal || node.kind() == "func_literal";
@@ -3085,6 +3088,8 @@ mod tests {
             "self, _ := os.Executable(); for _, self = range xs {}",
             "self, _ := os.Executable(); select { case self = <-ch: }",
             "self, _ := os.Executable(); (self) = q",
+            // A goto, whose jump the CFG does not model.
+            "self := q; if q != \"\" { goto run }; self, _ = os.Executable(); run: _ = self",
         ] {
             assert!(!visible(body), "{body}");
         }
