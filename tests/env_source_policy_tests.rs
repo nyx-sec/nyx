@@ -7,6 +7,10 @@
 //! fills from a request.  Both pass the value to a command sink.  Under the
 //! attacker policy both flows are reported; under the operator policy only
 //! the request read is.
+//!
+//! `cargo_build/` is a crate whose build script and program both read a
+//! variable by a computed name.  Only the operator policy exempts the read
+//! in the build script, which runs under cargo, not in a deployment.
 
 mod common;
 
@@ -47,7 +51,9 @@ fn taint_flows<'a>(diags: &'a [Diag], stem: &str) -> Vec<&'a Diag> {
         .collect()
 }
 
-const EXTENSIONS: [&str; 5] = ["c", "go", "js", "py", "rb"];
+const EXTENSIONS: [&str; 10] = [
+    "c", "cpp", "go", "java", "js", "php", "py", "rb", "rs", "ts",
+];
 
 fn flows_by_extension(diags: &[Diag], stem: &str, ext: &str) -> usize {
     taint_flows(diags, stem)
@@ -87,6 +93,36 @@ fn operator_policy_reports_only_request_filled_reads() {
             "operator policy: request-filled read in .{ext} must stay a source"
         );
     }
+}
+
+/// Taint findings in the `cargo_build/` crate file `rel`.
+fn cargo_flows(diags: &[Diag], rel: &str) -> usize {
+    diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-"))
+        .filter(|d| Path::new(&d.path).ends_with(Path::new("cargo_build").join(rel)))
+        .count()
+}
+
+#[test]
+fn only_operator_policy_exempts_build_script_reads() {
+    let attacker = scan_under(EnvSourcePolicy::Attacker);
+    assert!(
+        cargo_flows(&attacker, "build.rs") > 0,
+        "attacker policy: a build script read is a source"
+    );
+    assert!(cargo_flows(&attacker, "src/main.rs") > 0);
+
+    let operator = scan_under(EnvSourcePolicy::Operator);
+    assert_eq!(
+        cargo_flows(&operator, "build.rs"),
+        0,
+        "operator policy: a build script read is set by whoever runs cargo"
+    );
+    assert!(
+        cargo_flows(&operator, "src/main.rs") > 0,
+        "operator policy: a computed-name read in the program stays a source"
+    );
 }
 
 #[test]
