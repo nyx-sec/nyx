@@ -1,0 +1,23 @@
+{
+  "description": "AES-GCM, XChaCha20-Poly1305, a parameter, field or local named des, and a project package named rc4 build no broken cipher",
+  "tags": [
+    "crypto",
+    "weak-cipher",
+    "safe"
+  ],
+  "modes": [
+    "full",
+    "ast"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.crypto.weak_cipher",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 50],
+      "evidence_contains": [],
+      "notes": "only an import of crypto/des, crypto/rc4 or a legacy x/crypto block cipher, not shadowed by a local, is a broken cipher constructor"
+    }
+  ]
+}
