@@ -54,6 +54,7 @@ pub(crate) mod crypto_purpose;
 
 pub mod ejs;
 mod go;
+pub(crate) mod go_cipher;
 pub(crate) mod go_jwt;
 mod java;
 pub mod javascript;

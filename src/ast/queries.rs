@@ -200,6 +200,15 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
+        // import of a broken cipher package, not `aes` or a local named `des`.
+        if meta.id == crate::patterns::go_cipher::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
+            })
+        {
+            return None;
+        }
         // Go JWT rules: the query finds the call shape only; the jwt package is
         // resolved through the imports and the call judged in `go_jwt`.
         if crate::patterns::go_jwt::is_rule(meta.id)
