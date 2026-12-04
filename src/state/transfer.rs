@@ -1360,8 +1360,8 @@ impl DefaultTransfer<'_> {
         let mut whole = reads
             .passed
             .iter()
-            .filter(|(c, _, whole)| c == callee && *whole);
-        let (_, name, _) = whole.next()?;
+            .filter(|p| p.callee == callee && p.whole);
+        let name = &whole.next()?.name;
         if whole.next().is_some() {
             return None;
         }
@@ -1400,10 +1400,8 @@ impl DefaultTransfer<'_> {
         let passed = reads
             .passed
             .iter()
-            .filter(|(callee, name, _)| {
-                !reads.addressed.contains(name) && !self.is_pair_call(callee)
-            })
-            .map(|(_, name, _)| name);
+            .filter(|p| !reads.addressed.contains(&p.name) && !self.is_pair_call(&p.callee))
+            .map(|p| &p.name);
         for name in reads
             .deref
             .iter()
@@ -1455,8 +1453,8 @@ impl DefaultTransfer<'_> {
             let handed_whole = info.pointer_reads.iter().flat_map(|r| {
                 r.passed
                     .iter()
-                    .filter(|(callee, _, whole)| *whole && !self.is_pair_call(callee))
-                    .map(|(_, name, _)| name)
+                    .filter(|p| p.whole && !self.is_pair_call(&p.callee))
+                    .map(|p| &p.name)
             });
             for name in handed_whole {
                 if let Some(sym) = self.get_sym(info, name)

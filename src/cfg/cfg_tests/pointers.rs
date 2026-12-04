@@ -654,9 +654,9 @@ fn c_and_cpp_pointer_reads_list_derefs_hand_offs_and_returns() {
         let passed: Vec<(&str, bool)> = reads
             .passed
             .iter()
-            .map(|(callee, name, whole)| {
-                assert_eq!(callee, "use", "{lang}");
-                (name.as_str(), *whole)
+            .map(|p| {
+                assert_eq!(p.callee, "use", "{lang}");
+                (p.name.as_str(), p.whole)
             })
             .collect();
         assert_eq!(passed, [("p", false), ("q", false), ("s", false)], "{lang}");

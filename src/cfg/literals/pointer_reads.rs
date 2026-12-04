@@ -5,7 +5,8 @@ use super::argument_shapes::{is_c_unevaluated_operand, peel_c_value_wrappers};
 use super::call_nodes::call_ident_of;
 use crate::cfg::fast_kind::FastKind;
 use crate::cfg::helpers::text_of;
-use crate::cfg::{BodyCfg, PointerReads};
+use crate::cfg::{BodyCfg, PassedPointer, PointerReads};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use tree_sitter::Node;
 
@@ -199,7 +200,7 @@ fn record_passed(call: Node, lang: &str, code: &[u8], out: &mut PointerReads) {
             None => return,
         }
     };
-    for arg in args {
+    for (pos, arg) in args.into_iter().enumerate() {
         let value = peel_c_value_wrappers(arg);
         let entry = if let Some(name) = plain_name(value, code) {
             Some((name, true))
@@ -216,7 +217,12 @@ fn record_passed(call: Node, lang: &str, code: &[u8], out: &mut PointerReads) {
             None
         };
         if let Some((name, whole)) = entry {
-            let item = (callee.clone(), name, whole);
+            let item = PassedPointer {
+                callee: callee.clone(),
+                name,
+                whole,
+                arg: pos,
+            };
             if !out.passed.contains(&item) {
                 out.passed.push(item);
             }
@@ -291,11 +297,17 @@ fn push(list: &mut Vec<String>, name: String) {
     }
 }
 
-/// Drop from each C / C++ body's pointer reads the names whose address the
-/// body takes somewhere (`&p`, `load(&p)`), and the names it declares more
-/// than once (a parameter or local shadowed in a nested block).  A write
-/// through that address can happen at any later node, and the analysis keys
-/// pointers by name, so no node can tell what such a pointer holds.
+/// Settle the pointer reads of every C / C++ body once the whole file is
+/// lowered.
+///
+/// - A name whose address the body takes somewhere (`&p`, `load(&p)`), or
+///   that the body declares more than once (a parameter or local shadowed in
+///   a nested block), has no reads: a write through that address can happen
+///   at any later node, and the analysis keys pointers by name, so no node
+///   can tell what such a pointer holds.
+/// - A pointer handed to a function this file defines, at a parameter that
+///   function never reads, writes or passes on, reaches no memory through
+///   that call (`log_freed(p)` with a body that ignores `p`).
 pub(in crate::cfg) fn drop_address_taken_pointer_reads(
     bodies: &mut [BodyCfg],
     lang: &str,
@@ -305,6 +317,7 @@ pub(in crate::cfg) fn drop_address_taken_pointer_reads(
     if !matches!(lang, "c" | "cpp") {
         return;
     }
+    let ignored = ignored_params(bodies, root, code);
     for body in bodies.iter_mut() {
         let has_reads = body
             .graph
@@ -325,20 +338,236 @@ pub(in crate::cfg) fn drop_address_taken_pointer_reads(
         {
             taken.extend(redeclared_names(func, &body.meta.params, code));
         }
-        if taken.is_empty() {
+        if taken.is_empty() && ignored.is_empty() {
             continue;
         }
+        let ignores = |p: &PassedPointer| {
+            ignored
+                .get(p.callee.as_str())
+                .and_then(|params| params.get(p.arg))
+                .copied()
+                .unwrap_or(false)
+        };
         for info in body.graph.node_weights_mut() {
             let Some(reads) = info.pointer_reads.as_deref_mut() else {
                 continue;
             };
             reads.deref.retain(|n| !taken.contains(n));
-            reads.passed.retain(|(_, n, _)| !taken.contains(n));
+            reads
+                .passed
+                .retain(|p| !taken.contains(&p.name) && !ignores(p));
             if reads.returned.as_ref().is_some_and(|n| taken.contains(n)) {
                 reads.returned = None;
             }
         }
     }
+}
+
+/// For each function the file defines, by name: per parameter, whether its
+/// body never evaluates it beyond testing its value (`if (p)`, `p == q`,
+/// `(void)p`).  An unnamed parameter is never used.  Parameters are read
+/// from the definition's own parameter list, so a position always means
+/// the same argument at a call; arguments from a `...` on are left out.
+/// Only plain `name(..)` definitions count, so a call never matches a
+/// method of some other class.  A name defined by more than one body
+/// (alternative definitions under `#if`) keeps a parameter only when every
+/// body ignores it, and a parameter named in a file-scope macro is used.
+fn ignored_params(bodies: &[BodyCfg], root: Node, code: &[u8]) -> HashMap<String, Vec<bool>> {
+    let mut out: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut unreadable: HashSet<String> = HashSet::new();
+    let mut macros: Option<Vec<&str>> = None;
+    for body in bodies {
+        let Some(name) = body.meta.name.as_deref() else {
+            continue;
+        };
+        if unreadable.contains(name) {
+            continue;
+        }
+        let ignored = root
+            .descendant_for_byte_range(body.meta.span.0, body.meta.span.1)
+            .filter(|f| f.fkind() == "function_definition")
+            .and_then(|func| {
+                let block = func.child_by_field_name("body")?;
+                let params = declared_params(func, name, code)?;
+                if block.has_error() {
+                    return None;
+                }
+                let macros = macros.get_or_insert_with(|| macro_bodies(root, code));
+                Some(
+                    params
+                        .iter()
+                        .map(|p| {
+                            p.as_deref().is_none_or(|p| {
+                                !evaluates(block, p, code, 0)
+                                    && !macros.iter().any(|m| mentions_word(m, p))
+                            })
+                        })
+                        .collect::<Vec<bool>>(),
+                )
+            });
+        let Some(ignored) = ignored else {
+            // A definition this cannot read hides what the others show.
+            out.remove(name);
+            unreadable.insert(name.to_string());
+            continue;
+        };
+        match out.get_mut(name) {
+            Some(prev) => {
+                let len = prev.len().min(ignored.len());
+                prev.truncate(len);
+                for (keep, now) in prev.iter_mut().zip(ignored) {
+                    *keep &= now;
+                }
+            }
+            None => {
+                out.insert(name.to_string(), ignored);
+            }
+        }
+    }
+    out.retain(|_, params| params.iter().any(|ignored| *ignored));
+    out
+}
+
+/// The parameter names of the C / C++ function definition `func` in order,
+/// `None` for an unnamed one, up to a `...`.  `None` when the definition is
+/// not a plain `name(..)` or its list holds anything else (a K&R list).
+fn declared_params(func: Node, name: &str, code: &[u8]) -> Option<Vec<Option<String>>> {
+    let mut d = func.child_by_field_name("declarator")?;
+    for _ in 0..16 {
+        if d.fkind() == "function_declarator" {
+            break;
+        }
+        d = d.child_by_field_name("declarator").or_else(|| {
+            let mut cursor = d.walk();
+            d.named_children(&mut cursor)
+                .find(|c| !matches!(c.fkind(), "type_qualifier" | "ms_pointer_modifier"))
+        })?;
+    }
+    let declared = d.child_by_field_name("declarator")?;
+    if declared.fkind() != "identifier" || text_of(declared, code).as_deref() != Some(name) {
+        return None;
+    }
+    let list = d.child_by_field_name("parameters")?;
+    let mut out = Vec::new();
+    let mut cursor = list.walk();
+    for param in list.named_children(&mut cursor) {
+        match param.fkind() {
+            "parameter_declaration" | "optional_parameter_declaration" => {
+                out.push(
+                    param
+                        .child_by_field_name("declarator")
+                        .and_then(|d| declared_name(d, code)),
+                );
+            }
+            "variadic_parameter_declaration" | "variadic_parameter" => break,
+            "comment" => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether `node` evaluates the name `name` beyond testing its value.  An
+/// unevaluated operand (`sizeof *p`) does not run, and a mention in
+/// preprocessor text the grammar leaves unparsed counts as a use.
+fn evaluates(node: Node, name: &str, code: &[u8], depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    match node.fkind() {
+        "identifier" => {
+            return text_of(node, code).as_deref() == Some(name) && !only_tested(node, code);
+        }
+        "preproc_arg" => {
+            return node
+                .utf8_text(code)
+                .is_ok_and(|text| mentions_word(text, name));
+        }
+        _ => {}
+    }
+    if is_c_unevaluated_operand(node, code) {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| evaluates(child, name, code, depth + 1))
+}
+
+/// Whether the identifier `ident` only has its value tested: it is a
+/// branch or loop condition, a comparison or logical operand, or cast to
+/// `void`.
+fn only_tested(ident: Node, code: &[u8]) -> bool {
+    let mut child = ident;
+    let mut parent = ident.parent();
+    while let Some(p) = parent
+        && p.fkind() == "parenthesized_expression"
+    {
+        child = p;
+        parent = p.parent();
+    }
+    let Some(parent) = parent else {
+        return false;
+    };
+    match parent.fkind() {
+        "binary_expression" => parent.child_by_field_name("operator").is_some_and(|op| {
+            matches!(
+                op.fkind(),
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
+            )
+        }),
+        "unary_expression" => parent
+            .child_by_field_name("operator")
+            .is_some_and(|op| op.fkind() == "!"),
+        "if_statement" | "while_statement" | "do_statement" | "conditional_expression" => {
+            parent.child_by_field_name("condition") == Some(child)
+        }
+        "condition_clause" => parent.child_by_field_name("value") == Some(child),
+        "cast_expression" => parent
+            .child_by_field_name("type")
+            .and_then(|t| t.utf8_text(code).ok())
+            .is_some_and(|t| t.trim() == "void"),
+        _ => false,
+    }
+}
+
+/// The replacement text of every macro the file defines outside function
+/// bodies.
+fn macro_bodies<'a>(root: Node, code: &'a [u8]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    while let Some((n, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        match n.fkind() {
+            "preproc_def" | "preproc_function_def" => {
+                if let Some(text) = n
+                    .child_by_field_name("value")
+                    .and_then(|v| v.utf8_text(code).ok())
+                {
+                    out.push(text);
+                }
+            }
+            "function_definition" | "compound_statement" | "field_declaration_list" => {}
+            _ => {
+                let mut cursor = n.walk();
+                for child in n.named_children(&mut cursor) {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` holds `word` as a whole C identifier.
+fn mentions_word(text: &str, word: &str) -> bool {
+    let is_ident = |c: char| c == '_' || c.is_ascii_alphanumeric();
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
 }
 
 /// Names the C / C++ function `func` declares more than once, counting its

@@ -70,16 +70,27 @@ pub struct PointerReads {
     /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
     /// are not listed.
     pub deref: Vec<String>,
-    /// `(callee, name, whole)` for each call of the node that receives a
-    /// pointer into the block `name` points to: `f(p)` (`whole`), or
-    /// `f(p + i)`, `f(&p[i])`, `f(&p->m)`, through parentheses and pointer
-    /// casts.  `callee` is spelled like `CallMeta::callee`.
-    pub passed: Vec<(String, String, bool)>,
+    /// Each call of the node that receives a pointer into a named block;
+    /// see [`PassedPointer`].
+    pub passed: Vec<PassedPointer>,
     /// Names whose address is taken (`&p`): a write through that address is
     /// a new value the node's own definitions do not show.
     pub addressed: Vec<String>,
     /// For a Return node: the name returned whole (`return p;`).
     pub returned: Option<String>,
+}
+
+/// A call argument that points into the block `name` points to: `f(p)`
+/// (`whole`), or `f(p + i)`, `f(&p[i])`, `f(&p->m)`, through parentheses and
+/// pointer casts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PassedPointer {
+    /// Spelled like `CallMeta::callee`.
+    pub callee: String,
+    pub name: String,
+    pub whole: bool,
+    /// Zero-based argument position.
+    pub arg: usize,
 }
 
 /// Shape of the whole value assigned or returned by a Python expression.
