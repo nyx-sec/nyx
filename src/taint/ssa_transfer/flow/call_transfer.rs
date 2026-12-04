@@ -2655,7 +2655,10 @@ fn strip_cap_from_call_args(
 }
 
 /// `strcpy(dst, src)`, `stpcpy`, `sprintf(dst, fmt, ...)` and
-/// `snprintf(dst, n, fmt, ...)` replace the whole string in `dst`.  When no
+/// `snprintf(dst, n, fmt, ...)` replace the whole string in `dst`, as do
+/// their wide and `_s` twins (`wcscpy`, `strcpy_s`, `swprintf`).  `_snprintf`
+/// is left out: it does not terminate a truncated result, so older bytes
+/// can stay readable.  When no
 /// argument from the first input on carries taint, `dst` holds only clean
 /// bytes afterwards and loses the taint an earlier read left on it
 /// (`fgets(buf, ..); strcpy(buf, "/tmp/out")`).  Only a destination named
@@ -2674,9 +2677,22 @@ fn clear_replaced_destination(
     if !matches!(lang, Lang::C | Lang::Cpp) || has_source_label_on_node(info) {
         return;
     }
-    let Some(prop) = crate::labels::arg_propagation("c", callee)
-        .filter(|p| matches!(p.callee, "strcpy" | "stpcpy" | "sprintf" | "snprintf"))
-    else {
+    let Some(prop) = crate::labels::arg_propagation("c", callee).filter(|p| {
+        matches!(
+            p.callee,
+            "strcpy"
+                | "stpcpy"
+                | "sprintf"
+                | "snprintf"
+                | "wcscpy"
+                | "wcpcpy"
+                | "strcpy_s"
+                | "wcscpy_s"
+                | "swprintf"
+                | "sprintf_s"
+                | "swprintf_s"
+        )
+    }) else {
         return;
     };
     let Some(&first_input) = prop.from_args.iter().min() else {

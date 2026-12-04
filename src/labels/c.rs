@@ -17,7 +17,12 @@ pub static RULES: &[LabelRule] = &[
         case_sensitive: false,
     },
     LabelRule {
-        matchers: &["fgets", "scanf", "fscanf", "sscanf", "gets", "read"],
+        matchers: STDIO_INPUT_SOURCES,
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    LabelRule {
+        matchers: &["read", "_read"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -322,40 +327,146 @@ pub static PARAM_CONFIG: ParamConfig = ParamConfig {
 /// Benchmark-driven output-parameter source positions for known C APIs.
 /// Maps callee name → argument positions that receive Source taint.
 pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
-    ("fgets", &[0]),    // fgets(buf, size, stream), buf receives input
-    ("gets", &[0]),     // gets(buf), buf receives input
     ("recv", &[1]),     // recv(fd, buf, len, flags)
     ("recvfrom", &[1]), // recvfrom(fd, buf, len, flags, ...)
     ("read", &[1]),     // read(fd, buf, len), buf receives attacker bytes
-    // `scanf`/`fscanf`/`sscanf` return a match count; the attacker-controlled
-    // bytes land in the variadic output pointers after the format string.
-    // OUTPUT_PARAM_SOURCES stores a fixed position list, so we enumerate a
-    // conservative span of trailing argument positions to cover the common
-    // single- and multi-conversion forms.
-    ("scanf", &[1, 2, 3, 4, 5, 6, 7, 8]), // scanf("%s", buf, ...) , outputs start at arg 1
-    ("fscanf", &[2, 3, 4, 5, 6, 7, 8]),   // fscanf(stream, "%s", buf, ...) , outputs at arg 2+
-    ("sscanf", &[2, 3, 4, 5, 6, 7, 8]),   // sscanf(src, "%s", buf, ...) , outputs at arg 2+
+    ("_read", &[1]),    // Microsoft CRT _read(fd, buf, count)
 ];
 #[cfg(not(feature = "dynamic"))]
 /// Benchmark-driven output-parameter source positions for known C APIs.
 /// Maps callee name → argument positions that receive Source taint.
 pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
-    ("fgets", &[0]),    // fgets(buf, size, stream), buf receives input
-    ("gets", &[0]),     // gets(buf), buf receives input
     ("recv", &[1]),     // recv(fd, buf, len, flags)
     ("recvfrom", &[1]), // recvfrom(fd, buf, len, flags, ...)
     ("read", &[1]),     // read(fd, buf, len), buf receives attacker bytes
-    // `scanf`/`fscanf`/`sscanf` return a match count; the attacker-controlled
-    // bytes land in the variadic output pointers after the format string.
-    // OUTPUT_PARAM_SOURCES stores a fixed position list, so we enumerate a
-    // conservative span of trailing argument positions to cover the common
-    // single- and multi-conversion forms.
-    ("scanf", &[1, 2, 3, 4, 5, 6, 7, 8]), // scanf("%s", buf, ...) , outputs start at arg 1
-    ("fscanf", &[2, 3, 4, 5, 6, 7, 8]),   // fscanf(stream, "%s", buf, ...) , outputs at arg 2+
-    ("sscanf", &[2, 3, 4, 5, 6, 7, 8]),   // sscanf(src, "%s", buf, ...) , outputs at arg 2+
+    ("_read", &[1]),    // Microsoft CRT _read(fd, buf, count)
     // archive_read_next_header(a, &entry) / archive_read_next_header2(a, entry)
     ("archive_read_next_header", &[1]),
     ("archive_read_next_header2", &[1]),
+];
+
+/// The C standard input readers and their wide-character, bounds-checked
+/// (`_s`), locale (`_l`) and Microsoft generic-text (`_t`) twins.  Each twin
+/// reads the same attacker bytes as its narrow form, so a `wchar_t` program
+/// (`fgetws`, `wscanf`) is not blind where the `char` one is covered.  C++
+/// calls the same functions, so `cpp::RULES` uses this list too.  The buffer
+/// each one fills is in [`STDIO_INPUT_OUTPUT_PARAMS`].
+pub(super) static STDIO_INPUT_SOURCES: &[&str] = &[
+    "fgets",
+    "fgetws",
+    "_fgetts",
+    "gets",
+    "gets_s",
+    "_getws",
+    "_getws_s",
+    "_getts",
+    "_getts_s",
+    "scanf",
+    "wscanf",
+    "scanf_s",
+    "wscanf_s",
+    "_tscanf",
+    "_tscanf_s",
+    "_scanf_l",
+    "_wscanf_l",
+    "_scanf_s_l",
+    "_wscanf_s_l",
+    "fscanf",
+    "fwscanf",
+    "fscanf_s",
+    "fwscanf_s",
+    "_ftscanf",
+    "_ftscanf_s",
+    "_fscanf_l",
+    "_fwscanf_l",
+    "_fscanf_s_l",
+    "_fwscanf_s_l",
+    "sscanf",
+    "swscanf",
+    "sscanf_s",
+    "swscanf_s",
+    "_stscanf",
+    "_stscanf_s",
+    "_sscanf_l",
+    "_swscanf_l",
+    "_sscanf_s_l",
+    "_swscanf_s_l",
+    "_snscanf",
+    "_snwscanf",
+    "_snscanf_s",
+    "_snwscanf_s",
+    "_snscanf_l",
+    "_snwscanf_l",
+    "_snscanf_s_l",
+    "_snwscanf_s_l",
+];
+
+/// `scanf` family: the converted input lands in the pointers after the
+/// format (and the locale of the `_l` forms).  The list is a fixed span of
+/// trailing positions that covers the common conversion counts.  In the `_s`
+/// forms the span also holds the by-value size after each `%s` buffer.
+const SCAN_OUT_1: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8];
+const SCAN_OUT_2: &[usize] = &[2, 3, 4, 5, 6, 7, 8];
+const SCAN_OUT_3: &[usize] = &[3, 4, 5, 6, 7, 8];
+const SCAN_OUT_4: &[usize] = &[4, 5, 6, 7, 8];
+
+/// Buffers the [`STDIO_INPUT_SOURCES`] fill, by argument position.  The
+/// `FILE *` or source string argument is never tainted.  Layouts follow C11
+/// 7.21.6, 7.29.2 and Annex K and the Microsoft CRT reference.
+pub(super) static STDIO_INPUT_OUTPUT_PARAMS: &[(&str, &[usize])] = &[
+    // fgets(buf, n, stream), fgetws(wbuf, n, stream)
+    ("fgets", &[0]),
+    ("fgetws", &[0]),
+    ("_fgetts", &[0]),
+    // gets(buf), gets_s(buf, n), _getws(wbuf), _getws_s(wbuf, n)
+    ("gets", &[0]),
+    ("gets_s", &[0]),
+    ("_getws", &[0]),
+    ("_getws_s", &[0]),
+    ("_getts", &[0]),
+    ("_getts_s", &[0]),
+    // scanf(fmt, ...), _scanf_l(fmt, locale, ...)
+    ("scanf", SCAN_OUT_1),
+    ("wscanf", SCAN_OUT_1),
+    ("scanf_s", SCAN_OUT_1),
+    ("wscanf_s", SCAN_OUT_1),
+    ("_tscanf", SCAN_OUT_1),
+    ("_tscanf_s", SCAN_OUT_1),
+    ("_scanf_l", SCAN_OUT_2),
+    ("_wscanf_l", SCAN_OUT_2),
+    ("_scanf_s_l", SCAN_OUT_2),
+    ("_wscanf_s_l", SCAN_OUT_2),
+    // fscanf(stream, fmt, ...), _fscanf_l(stream, fmt, locale, ...)
+    ("fscanf", SCAN_OUT_2),
+    ("fwscanf", SCAN_OUT_2),
+    ("fscanf_s", SCAN_OUT_2),
+    ("fwscanf_s", SCAN_OUT_2),
+    ("_ftscanf", SCAN_OUT_2),
+    ("_ftscanf_s", SCAN_OUT_2),
+    ("_fscanf_l", SCAN_OUT_3),
+    ("_fwscanf_l", SCAN_OUT_3),
+    ("_fscanf_s_l", SCAN_OUT_3),
+    ("_fwscanf_s_l", SCAN_OUT_3),
+    // sscanf(src, fmt, ...), _sscanf_l(src, fmt, locale, ...)
+    ("sscanf", SCAN_OUT_2),
+    ("swscanf", SCAN_OUT_2),
+    ("sscanf_s", SCAN_OUT_2),
+    ("swscanf_s", SCAN_OUT_2),
+    ("_stscanf", SCAN_OUT_2),
+    ("_stscanf_s", SCAN_OUT_2),
+    ("_sscanf_l", SCAN_OUT_3),
+    ("_swscanf_l", SCAN_OUT_3),
+    ("_sscanf_s_l", SCAN_OUT_3),
+    ("_swscanf_s_l", SCAN_OUT_3),
+    // _snscanf(src, len, fmt, ...), _snscanf_l(src, len, fmt, locale, ...)
+    ("_snscanf", SCAN_OUT_3),
+    ("_snwscanf", SCAN_OUT_3),
+    ("_snscanf_s", SCAN_OUT_3),
+    ("_snwscanf_s", SCAN_OUT_3),
+    ("_snscanf_l", SCAN_OUT_4),
+    ("_snwscanf_l", SCAN_OUT_4),
+    ("_snscanf_s_l", SCAN_OUT_4),
+    ("_snwscanf_s_l", SCAN_OUT_4),
 ];
 
 #[cfg(not(feature = "dynamic"))]
@@ -459,7 +570,134 @@ pub static ARG_PROPAGATIONS: &[super::ArgPropagation] = &[
         from_args: &[0],
         to_args: &[1],
     },
+    // ── Wide, bounds-checked and Microsoft CRT twins of the rows above ──
+    //
+    // Layouts follow C11 7.24, 7.29.4 and Annex K and the Microsoft CRT
+    // reference.  The `_s` string forms take the destination size as arg 1
+    // in C, while their C++ template overloads on an array destination drop
+    // it (`strcpy_s(buf, src)`), so the source may sit at arg 1 or 2.
+    // `memcpy_s` has no such overload.
+    into_dst("wcscpy", &[1]),
+    into_dst("wcpcpy", &[1]),
+    into_dst("_mbscpy", &[1]),
+    into_dst("_tcscpy", &[1]),
+    into_dst("strcpy_s", &[1, 2]),
+    into_dst("wcscpy_s", &[1, 2]),
+    into_dst("_mbscpy_s", &[1, 2]),
+    into_dst("_mbscpy_s_l", &[1, 2]),
+    into_dst("_tcscpy_s", &[1, 2]),
+    into_dst("wcsncpy", &[1]),
+    into_dst("_mbsncpy", &[1]),
+    into_dst("_mbsncpy_l", &[1]),
+    into_dst("_mbsnbcpy", &[1]),
+    into_dst("_mbsnbcpy_l", &[1]),
+    into_dst("_tcsncpy", &[1]),
+    into_dst("strncpy_s", &[1, 2]),
+    into_dst("_strncpy_s_l", &[1, 2]),
+    into_dst("wcsncpy_s", &[1, 2]),
+    into_dst("_wcsncpy_s_l", &[1, 2]),
+    into_dst("_mbsncpy_s", &[1, 2]),
+    into_dst("_mbsncpy_s_l", &[1, 2]),
+    into_dst("_mbsnbcpy_s", &[1, 2]),
+    into_dst("_mbsnbcpy_s_l", &[1, 2]),
+    into_dst("_tcsncpy_s", &[1, 2]),
+    into_dst("wcscat", &[1]),
+    into_dst("_mbscat", &[1]),
+    into_dst("_tcscat", &[1]),
+    into_dst("strcat_s", &[1, 2]),
+    into_dst("wcscat_s", &[1, 2]),
+    into_dst("_mbscat_s", &[1, 2]),
+    into_dst("_mbscat_s_l", &[1, 2]),
+    into_dst("_tcscat_s", &[1, 2]),
+    into_dst("wcsncat", &[1]),
+    into_dst("_mbsncat", &[1]),
+    into_dst("_mbsncat_l", &[1]),
+    into_dst("_mbsnbcat", &[1]),
+    into_dst("_mbsnbcat_l", &[1]),
+    into_dst("_tcsncat", &[1]),
+    into_dst("strncat_s", &[1, 2]),
+    into_dst("_strncat_s_l", &[1, 2]),
+    into_dst("wcsncat_s", &[1, 2]),
+    into_dst("_wcsncat_s_l", &[1, 2]),
+    into_dst("_mbsncat_s", &[1, 2]),
+    into_dst("_mbsncat_s_l", &[1, 2]),
+    into_dst("_mbsnbcat_s", &[1, 2]),
+    into_dst("_mbsnbcat_s_l", &[1, 2]),
+    into_dst("_tcsncat_s", &[1, 2]),
+    into_dst("wcslcpy", &[1]),
+    into_dst("wcslcat", &[1]),
+    into_dst("wmemcpy", &[1]),
+    into_dst("wmemmove", &[1]),
+    into_dst("memcpy_s", &[2]),
+    into_dst("wmemcpy_s", &[2]),
+    into_dst("memmove_s", &[2]),
+    into_dst("wmemmove_s", &[2]),
+    // `swprintf(dst, n, fmt, ...)` has the C99 `snprintf` layout;
+    // `_snprintf(dst, count, fmt, ...)` and the `_l` forms (locale after the
+    // format) too.
+    into_dst("swprintf", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_snprintf", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_snwprintf", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_sntprintf", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_snprintf_l", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_snwprintf_l", &[2, 3, 4, 5, 6, 7]),
+    into_dst("_swprintf_l", &[2, 3, 4, 5, 6, 7]),
+    into_dst("snprintf_s", &[2, 3, 4, 5, 6, 7]),
+    into_dst("snwprintf_s", &[2, 3, 4, 5, 6, 7]),
+    // `_snprintf_s(dst, size, count, fmt, ...)`; the C++ overload drops size.
+    into_dst("_snprintf_s", &[2, 3, 4, 5, 6, 7, 8]),
+    into_dst("_snwprintf_s", &[2, 3, 4, 5, 6, 7, 8]),
+    into_dst("_sntprintf_s", &[2, 3, 4, 5, 6, 7, 8]),
+    into_dst("_snprintf_s_l", &[2, 3, 4, 5, 6, 7, 8]),
+    into_dst("_snwprintf_s_l", &[2, 3, 4, 5, 6, 7, 8]),
+    // `sprintf_s(dst, size, fmt, ...)`; the C++ overload drops size.
+    into_dst("sprintf_s", &[1, 2, 3, 4, 5, 6, 7]),
+    into_dst("swprintf_s", &[1, 2, 3, 4, 5, 6, 7]),
+    into_dst("_stprintf_s", &[1, 2, 3, 4, 5, 6, 7]),
+    into_dst("_sprintf_s_l", &[1, 2, 3, 4, 5, 6, 7]),
+    into_dst("_swprintf_s_l", &[1, 2, 3, 4, 5, 6, 7]),
+    // `sprintf` layout without a size: `_swprintf(dst, fmt, ...)` (the
+    // pre-standard `swprintf`), `_sprintf_l(dst, fmt, locale, ...)`.
+    into_dst("_swprintf", &[1, 2, 3, 4, 5, 6]),
+    into_dst("__swprintf_l", &[1, 2, 3, 4, 5, 6]),
+    into_dst("_sprintf_l", &[1, 2, 3, 4, 5, 6]),
+    into_dst("_stprintf", &[1, 2, 3, 4, 5, 6]),
+    // Wide and multibyte conversions carry the text across: a wide input
+    // line is narrowed with `wcstombs` before it reaches `fopen` or `system`.
+    // The Annex K forms are `wcstombs_s(&len, dst, dstmax, src, n)`.
+    into_dst("wcstombs", &[1]),
+    into_dst("mbstowcs", &[1]),
+    super::ArgPropagation {
+        callee: "wcstombs_s",
+        from_args: &[3],
+        to_args: &[1],
+    },
+    super::ArgPropagation {
+        callee: "mbstowcs_s",
+        from_args: &[3],
+        to_args: &[1],
+    },
+    // `_fullpath(abs, rel, max)`: the Microsoft CRT `realpath`, with the
+    // output buffer first.
+    into_dst("_fullpath", &[1]),
+    into_dst("_wfullpath", &[1]),
+    into_dst("_tfullpath", &[1]),
+    // `InetPtonW(family, src, dst)`: the Winsock `inet_pton`.
+    super::ArgPropagation {
+        callee: "InetPtonW",
+        from_args: &[1],
+        to_args: &[2],
+    },
 ];
+
+/// A builder that writes its inputs into the destination at arg 0.
+const fn into_dst(callee: &'static str, from_args: &'static [usize]) -> super::ArgPropagation {
+    super::ArgPropagation {
+        callee,
+        from_args,
+        to_args: &[0],
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -502,7 +740,6 @@ mod tests {
         assert_eq!(rp.to_args, &[1]);
     }
 
-    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn cpp_shares_the_c_string_builder_propagations() {
         for callee in [
@@ -585,5 +822,100 @@ mod tests {
             output_param_source_positions("c", "std::sscanf"),
             Some([2usize, 3, 4, 5, 6, 7, 8].as_slice())
         );
+    }
+
+    #[test]
+    fn every_stdio_reader_has_a_buffer_layout() {
+        use super::{STDIO_INPUT_OUTPUT_PARAMS, STDIO_INPUT_SOURCES};
+        for name in STDIO_INPUT_SOURCES {
+            assert!(
+                STDIO_INPUT_OUTPUT_PARAMS.iter().any(|(n, _)| n == name),
+                "{name} has no output layout"
+            );
+        }
+        for (name, _) in STDIO_INPUT_OUTPUT_PARAMS {
+            assert!(STDIO_INPUT_SOURCES.contains(name), "{name} is not a source");
+        }
+    }
+
+    #[test]
+    fn wide_and_bounded_readers_fill_the_buffer_of_their_narrow_twin() {
+        // (twin, narrow form with the same layout)
+        for (twin, narrow) in [
+            ("fgetws", "fgets"),
+            ("_getws", "gets"),
+            ("gets_s", "gets"),
+            ("wscanf", "scanf"),
+            ("scanf_s", "scanf"),
+            ("fwscanf", "fscanf"),
+            ("fwscanf_s", "fscanf"),
+            ("swscanf", "sscanf"),
+            ("swscanf_s", "sscanf"),
+        ] {
+            for lang in ["c", "cpp"] {
+                assert_eq!(
+                    output_param_source_positions(lang, twin),
+                    output_param_source_positions("c", narrow),
+                    "{lang} {twin}"
+                );
+            }
+        }
+        // The stream of `fgetws(buf, n, stream)`, the stream and format of
+        // `fwscanf`, and the input string of `swscanf` are never filled.
+        assert_eq!(output_param_source_positions("c", "fgetws"), Some(&[0][..]));
+        for (reader, first_out) in [
+            ("fwscanf", 2),
+            ("_fwscanf_l", 3),
+            ("swscanf", 2),
+            ("_snwscanf", 3),
+            ("_snwscanf_l", 4),
+            ("wscanf", 1),
+            ("_wscanf_l", 2),
+        ] {
+            let positions = output_param_source_positions("c", reader).expect(reader);
+            assert_eq!(positions.iter().min(), Some(&first_out), "{reader}");
+        }
+        assert_eq!(output_param_source_positions("c", "_read"), Some(&[1][..]));
+        // `read` and `_read` stay C only (`std::istream::read(buf, n)`).
+        assert_eq!(output_param_source_positions("cpp", "_read"), None);
+        assert_eq!(
+            output_param_source_positions("cpp", "std::fgetws"),
+            Some(&[0][..])
+        );
+    }
+
+    #[test]
+    fn wide_and_bounded_builders_propagate_into_the_destination() {
+        // (builder, source positions)
+        for (callee, from) in [
+            ("wcscpy", &[1][..]),
+            ("wcsncpy", &[1]),
+            ("wcscat", &[1]),
+            ("wcsncat", &[1]),
+            ("wmemcpy", &[1]),
+            ("wmemmove", &[1]),
+            ("strcpy_s", &[1, 2]),
+            ("wcsncat_s", &[1, 2]),
+            ("memcpy_s", &[2]),
+            ("wcstombs", &[1]),
+        ] {
+            for lang in ["c", "cpp"] {
+                let prop = arg_propagation(lang, callee)
+                    .unwrap_or_else(|| panic!("{lang} {callee} should propagate"));
+                assert_eq!(prop.from_args, from, "{callee}");
+                assert_eq!(prop.to_args, &[0], "{callee}");
+            }
+        }
+        // The size of `swprintf(dst, n, fmt, ...)` is not an input.
+        let swp = arg_propagation("c", "swprintf").expect("swprintf");
+        assert_eq!(swp.from_args.first(), Some(&2));
+        // `_snwprintf_s(dst, size, count, fmt, ...)` or the C++ overload
+        // `_snwprintf_s(dst, count, fmt, ...)`.
+        let snw = arg_propagation("c", "_snwprintf_s").expect("_snwprintf_s");
+        assert!(snw.from_args.contains(&2) && snw.from_args.contains(&3));
+        let conv = arg_propagation("c", "wcstombs_s").expect("wcstombs_s");
+        assert_eq!((conv.from_args, conv.to_args), (&[3][..], &[1][..]));
+        // Microsoft upper-case spellings resolve the same way.
+        assert!(arg_propagation("c", "WCSCPY").is_some());
     }
 }

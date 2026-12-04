@@ -60,8 +60,14 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         .rsplit('.')
         .next()
         .unwrap_or(callee);
+    // C and C++ share the stdio reader layouts (`fgets`, `fgetws`, `scanf_s`).
+    let stdio: &[(&str, &[usize])] = match lang {
+        "c" | "cpp" => c::STDIO_INPUT_OUTPUT_PARAMS,
+        _ => &[],
+    };
     registry
         .iter()
+        .chain(stdio)
         .find(|(name, _)| name.eq_ignore_ascii_case(normalized))
         .map(|(_, positions)| *positions)
 }
@@ -102,14 +108,6 @@ fn c_condition_operand_callee(callee: &str) -> &str {
 
 /// Look up arg-to-arg propagation rules for known C/C++ functions.
 pub fn arg_propagation(lang: &str, callee: &str) -> Option<&'static ArgPropagation> {
-    #[cfg(feature = "dynamic")]
-    let registry: &[ArgPropagation] = match lang {
-        "c" => c::ARG_PROPAGATIONS,
-        "cpp" => cpp::ARG_PROPAGATIONS,
-        _ => return None,
-    };
-
-    #[cfg(not(feature = "dynamic"))]
     // C++ calls the C string and buffer builders by the same names
     // (`snprintf`, `strncat`, `std::memcpy`), so it shares C's table.
     let registry: &[ArgPropagation] = match lang {
