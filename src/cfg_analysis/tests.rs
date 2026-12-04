@@ -436,6 +436,63 @@ fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
     );
 }
 
+/// `cfg-unguarded-sink` findings of the first body of a Rust snippet.
+fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
+    parse_and_analyse_with_ssa(
+        &guards::UnguardedSink,
+        src,
+        "rust",
+        Language::from(tree_sitter_rust::LANGUAGE),
+    )
+    .into_iter()
+    .filter(|f| f.rule_id == "cfg-unguarded-sink")
+    .collect()
+}
+
+#[test]
+fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
+    // `Stdio` in `Stdio::piped()` and `to_string` in `"ls".to_string()` are
+    // recorded as uses but are a type and a method, not runtime values.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let mut prog = user_cmd.to_string();
+            prog = "uptime".to_string();
+            let _ = Command::new(&prog)
+                .arg("-p")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "constant program and literal args must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_value_inside_path_call_is_still_a_sink_operand() {
+    // The `PathBuf::` qualifier is skipped, but the argument of
+    // `PathBuf::from` is a real operand and carries request data.
+    let src = br#"
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        fn main() {
+            let user_cmd = headers.get("user-cmd").unwrap().to_str().unwrap();
+            let prog = user_cmd.trim().to_string();
+            let _ = Command::new(PathBuf::from(&prog))
+                .stdout(Stdio::piped())
+                .output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        !findings.is_empty(),
+        "a request-derived program inside PathBuf::from must still be reported"
+    );
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the

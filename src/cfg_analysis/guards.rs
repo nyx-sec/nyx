@@ -102,6 +102,7 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         })
         .unwrap_or_default();
     let sink_func = sink_info.ast.enclosing_func.as_deref();
+    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
     sink_info.taint.uses.iter().all(|u| {
         // Part of the callee name itself → not an argument, skip
@@ -109,6 +110,7 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         if callee_parts.contains(&u.as_str())
             || u == callee_desc
             || outer_parts.contains(&u.as_str())
+            || rust_name_is_path_or_method(ctx.lang, u, sink_text)
         {
             return true;
         }
@@ -168,7 +170,7 @@ fn ssa_all_sink_operands_constant(
     };
 
     let operand_const = |v: SsaValue| -> bool {
-        ssa_operand_constant(v, facts, ctx.cfg, callee_desc, callee_parts, outer_parts)
+        ssa_operand_constant(ctx, v, sink, facts, callee_desc, callee_parts, outer_parts)
     };
     let args_ok = args
         .iter()
@@ -862,18 +864,24 @@ fn ssa_operand_const_or_param(
 /// fragment pseudo-use (not a real runtime value), or transitively composed
 /// of such operands.  Returns false for sources, parameters with non-callee
 /// names, `Varying` const-prop facts, and any unresolved definition.
+///
+/// Each value is walked with the CFG node whose uses produced it (the sink
+/// for its own operands, a defining call or assignment below it), so a
+/// pseudo-use is judged against the source text that recorded it.
 fn ssa_operand_constant(
+    ctx: &AnalysisContext,
     root: SsaValue,
+    sink: NodeIndex,
     facts: &BodyConstFacts,
-    cfg: &crate::cfg::Cfg,
     callee_desc: &str,
     callee_parts: &[&str],
     outer_parts: &[&str],
 ) -> bool {
-    let mut visited: HashSet<SsaValue> = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(v) = stack.pop() {
-        if !visited.insert(v) {
+    let cfg = ctx.cfg;
+    let mut visited: HashSet<(SsaValue, Option<NodeIndex>)> = HashSet::new();
+    let mut stack = vec![(root, Some(sink))];
+    while let Some((v, use_node)) = stack.pop() {
+        if !visited.insert((v, use_node)) {
             continue;
         }
         match facts.const_values.get(&v) {
@@ -906,28 +914,35 @@ fn ssa_operand_constant(
         {
             return false;
         }
+        // Operands of a call or assignment are judged against that node's
+        // text.  Phi inputs and receivers carry data, so they get no node.
         match &inst.op {
             SsaOp::Const(_) => {}
-            SsaOp::Assign(vals) => stack.extend(vals.iter().copied()),
-            SsaOp::Phi(ops) => stack.extend(ops.iter().map(|(_, v)| *v)),
+            SsaOp::Assign(vals) => stack.extend(vals.iter().map(|v| (*v, Some(cfg_node)))),
+            SsaOp::Phi(ops) => stack.extend(ops.iter().map(|(_, v)| (*v, None))),
             SsaOp::Call { args, receiver, .. } => {
                 for group in args {
-                    stack.extend(group.iter().copied());
+                    stack.extend(group.iter().map(|v| (*v, Some(cfg_node))));
                 }
                 if let Some(r) = receiver {
-                    stack.push(*r);
+                    stack.push((*r, None));
                 }
             }
             SsaOp::Param { .. } | SsaOp::SelfParam | SsaOp::CatchParam | SsaOp::Source => {
                 // Only acceptable when the param's `var_name` is a callee
                 // fragment, i.e. an identifier that only appears because
                 // the CFG recorded name components of the dotted/chained
-                // callee as uses.  Real parameters and sources are dynamic.
+                // callee as uses, or path / method syntax in the node that
+                // read it.  Real parameters and sources are dynamic.
                 let name = inst.var_name.as_deref().unwrap_or("");
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
                 }
-                if !is_callee_fragment(name, callee_desc, callee_parts, outer_parts) {
+                let syntax_only = use_node.is_some_and(|n| {
+                    rust_name_is_path_or_method(ctx.lang, name, node_text(cfg, ctx.source_bytes, n))
+                });
+                if !syntax_only && !is_callee_fragment(name, callee_desc, callee_parts, outer_parts)
+                {
                     return false;
                 }
             }
@@ -937,7 +952,7 @@ fn ssa_operand_constant(
             SsaOp::Undef => {}
             // FieldProj: structural field read; constness reduces to the
             // receiver's constness.
-            SsaOp::FieldProj { receiver, .. } => stack.push(*receiver),
+            SsaOp::FieldProj { receiver, .. } => stack.push((*receiver, None)),
         }
     }
     true
@@ -967,6 +982,55 @@ fn is_callee_fragment(
         }
     }
     false
+}
+
+/// Source text of a CFG node, empty when the span is out of range.
+fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [u8] {
+    let (start, end) = cfg[node].ast.span;
+    src.get(start..end).unwrap_or(&[])
+}
+
+/// True when `name` is a use the CFG recorded only because of Rust path or
+/// method syntax inside `text`, the source of the node that reads it.
+///
+/// The use collector keeps every identifier under a call, so the type in
+/// `.stdout(Stdio::piped())` and the method in `"ls".to_string()` become
+/// uses.  Nothing assigns them, so SSA lowers them as free parameters and the
+/// constant-argument checks would count them as runtime inputs.  In Rust a
+/// name next to `::` is a module, type, variant, function or turbofish
+/// method segment, and a name called right after `.` is a method; neither can
+/// be a local.  The name qualifies only when every occurrence in `text` has
+/// that shape, so a local that also appears as a real operand is kept.
+fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
+    if lang != Lang::Rust || name.is_empty() {
+        return false;
+    }
+    let needle = name.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let dotted = needle.contains(&b'.');
+    let mut seen = false;
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], needle) {
+        let start = from + off;
+        let end = start + needle.len();
+        from = start + 1;
+        let starts_mid_ident = is_ident(needle[0]) && start > 0 && is_ident(text[start - 1]);
+        let ends_mid_ident =
+            is_ident(needle[needle.len() - 1]) && text.get(end).is_some_and(|b| is_ident(*b));
+        if starts_mid_ident || ends_mid_ident {
+            continue;
+        }
+        seen = true;
+        let before = text[..start].trim_ascii_end();
+        let after = text[end..].trim_ascii_start();
+        let path_segment = after.starts_with(b"::") || before.ends_with(b"::");
+        let method_call = after.starts_with(b"(")
+            && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
+        if !(path_segment || method_call) {
+            return false;
+        }
+    }
+    seen
 }
 
 fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
@@ -1024,6 +1088,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
                 .collect()
         })
         .unwrap_or_default();
+    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
     let is_real_arg = |v: SsaValue| -> bool {
         let Some(def) = find_inst(&facts.ssa, v) else {
@@ -1037,6 +1102,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             SsaOp::Param { .. } => {
                 let name = def.var_name.as_deref().unwrap_or("");
                 !is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
+                    && !rust_name_is_path_or_method(ctx.lang, name, sink_text)
             }
             // Constant string literals used as inline args (e.g. `"listener"`,
             // `"-c"`) are not user-controlled, treat as non-real for the
@@ -1329,6 +1395,7 @@ fn sink_args_numeric_confined(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .collect()
         })
         .unwrap_or_default();
+    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
     // A "real" arg is a non-constant, non-callee-fragment SSA value.  Its
     // var_name must be listed in `numeric_confined_uses`; otherwise the sink
@@ -1345,6 +1412,7 @@ fn sink_args_numeric_confined(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
         let name = def.var_name.as_deref().unwrap_or("");
         if matches!(def.op, SsaOp::Param { .. })
             && (is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
+                || rust_name_is_path_or_method(ctx.lang, name, sink_text)
                 || sink_info
                     .format_macro_method_idents
                     .iter()
@@ -5162,6 +5230,48 @@ mod guard_suffix_boundary_tests {
             "validate"
         ));
         assert!(!suffix_matches_at_leaf_boundary("os.system", "quote"));
+    }
+}
+
+#[cfg(test)]
+mod rust_syntax_name_tests {
+    use super::rust_name_is_path_or_method;
+    use crate::symbol::Lang;
+
+    fn syntax_only(name: &str, text: &str) -> bool {
+        rust_name_is_path_or_method(Lang::Rust, name, text.as_bytes())
+    }
+
+    #[test]
+    fn path_segments_and_method_names_are_syntax() {
+        let sink = "Command::new(\"df\")\n    .stdout(Stdio::piped())\n    .stderr(Stdio::null())";
+        assert!(syntax_only("Stdio", sink));
+        assert!(syntax_only("null", sink));
+        assert!(syntax_only("error", "super::Response::error(&e)"));
+        assert!(syntax_only("parse", "n.parse::<u32>()"));
+        let def = "cmd = \"ls\".to_string()";
+        assert!(syntax_only("to_string", def));
+        assert!(syntax_only("\"ls\".to_string", def));
+    }
+
+    #[test]
+    fn value_occurrences_are_operands() {
+        assert!(!syntax_only(
+            "cmd",
+            "Command::new(&cmd).stdout(Stdio::piped())"
+        ));
+        // A local that also appears as a qualifier elsewhere stays an operand.
+        assert!(!syntax_only("io", "Command::new(io).stdin(io::stdin())"));
+        assert!(!syntax_only("user", "user.to_string()"));
+        assert!(!syntax_only("f", "0..f(x)"));
+        assert!(!syntax_only("run", "run(x)"));
+        // Absent names and other languages are never skipped.
+        assert!(!syntax_only("Stdio", "Command::new(x)"));
+        assert!(!rust_name_is_path_or_method(
+            Lang::Cpp,
+            "Stdio",
+            b"Stdio::piped()"
+        ));
     }
 }
 
