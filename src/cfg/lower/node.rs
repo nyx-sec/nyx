@@ -661,6 +661,13 @@ pub(in crate::cfg) fn push_node<'a>(
     // never a sink assignment.  A return with a call is already split into a
     // Call node plus a Return node (whose argument sources are pre-emitted),
     // and a returned closure returns the closure, not what its body reads.
+    //
+    // Go names a package function by a selector (`filepath.Base(name)`), so
+    // this walk also finds a sanitizer called inside a gated sink's
+    // arguments (`http.ServeFile(w, r, dir+filepath.Base(name))`).  As in the
+    // nested-call search above, such a sanitizer cleans only its own result.
+    // On the node it would clear its caps from every operand, `dir`
+    // included; the node's call nesting applies it to `name` alone.
     let is_bare_return = lookup_node(lang, ast) == Kind::Return
         && !has_call_descendant(ast, lang)
         && !has_function_descendant(ast, lang);
@@ -670,6 +677,10 @@ pub(in crate::cfg) fn push_node<'a>(
                 && !rhs_is_function_literal(ast, lang)))
         && let Some((found, member)) = helpers::first_member_label_with_node(ast, lang, code, extra)
         && (!is_bare_return || matches!(found, DataLabel::Source(_)))
+        && !(lang == "go"
+            && matches!(found, DataLabel::Sanitizer(_))
+            && !text.is_empty()
+            && !classify_gated_sink(lang, &text, |_| None, |_| None, |_| false).is_empty())
         && !is_koa_json_body_node(ast, lang, code, &found)
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));

@@ -175,6 +175,8 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::HTML_ESCAPE),
         case_sensitive: true,
     },
+    // Not header sanitizers: the escaped value still picks the host after a
+    // `https://` prefix, and decoding it gives the raw value back.
     LabelRule {
         matchers: &["url.QueryEscape", "url.PathEscape"],
         label: DataLabel::Sanitizer(Cap::URL_ENCODE),
@@ -395,9 +397,8 @@ pub static RULES: &[LabelRule] = &[
     // body)` would fire SSRF on the body).  When a flat Sink does exist, the
     // CFG gate pass still narrows it to each gate's payload positions.
     //
-    // `net.Dial` / `net.DialTimeout` keep their flat-sink modeling: the
-    // first positional arg is the network address with no body / payload
-    // companion, so the over-flag concern does not apply.
+    // `net.Dial` / `net.DialTimeout` keep a flat rule; their gates below
+    // narrow the package call to the address (arg 1).
     LabelRule {
         matchers: &["net.Dial", "net.DialTimeout"],
         label: DataLabel::Sink(Cap::SSRF),
@@ -728,6 +729,13 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // `net.Dial(network, address)` and `net.DialTimeout(network, address,
+    // timeout)` connect to `address`.  The network name only picks the
+    // protocol and the timeout is a duration, so neither chooses the peer.
+    // Exact text only: a field or receiver named `net` (`s.net.Dial(addr)`)
+    // may have another signature, so it keeps the flat rule.
+    SinkGate::payload_positions("=net.Dial", DataLabel::Sink(Cap::SSRF), false, &[1]),
+    SinkGate::payload_positions("=net.DialTimeout", DataLabel::Sink(Cap::SSRF), false, &[1]),
     // ── DATA_EXFIL gates (body-bearing position) ─────────────────────────
     // `http.Post(url, contentType, body)` — body is arg 2.
     SinkGate {
@@ -1046,6 +1054,15 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // `os.WriteFile(name, data, perm)`: only the name can leave a directory.
+    // Exact text only, as for `net.Dial` above.
+    SinkGate::payload_positions("=os.WriteFile", DataLabel::Sink(Cap::FILE_IO), false, &[0]),
+    SinkGate::payload_positions(
+        "=ioutil.WriteFile",
+        DataLabel::Sink(Cap::FILE_IO),
+        false,
+        &[0],
+    ),
     // ── Response header writes (HEADER_INJECTION) ────────────────────────
     //
     // `http.ResponseWriter` exposes its header map through the `Header()`

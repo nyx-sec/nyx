@@ -1,0 +1,14 @@
+{
+  "description": "A request value written unescaped to a response header through a helper with grouped string formals is header injection.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [6, 13],
+      "notes": "the query value reaches w.Header().Set through setHeader"
+    }
+  ]
+}
