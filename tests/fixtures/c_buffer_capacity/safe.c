@@ -145,3 +145,79 @@ void fill_bytes_as_ints(void)
     }
     free(values);
 }
+
+/* The inner p ends with its block; the copy goes through the outer one. */
+void copy_after_shadow(const char *src)
+{
+    char large[128];
+    char small[8];
+    char *p = large;
+    {
+        char *p = small;
+        puts(p);
+    }
+    memcpy(p, src, 100);
+}
+
+/* Iterations past the end skip the write. */
+void fill_first_ten(void)
+{
+    int dst[10];
+    size_t i;
+    for (i = 0; i < 20; i++) {
+        if (i >= 10) {
+            continue;
+        }
+        dst[i] = 0;
+    }
+    printf("%d\n", dst[0]);
+}
+
+void die(const char *msg);
+
+/* The loop never gets past index 9: die does not return. */
+void fill_or_die(const int *src)
+{
+    int dst[10];
+    size_t i;
+    for (i = 0; i < 20; i++) {
+        if (src[i] < 0) {
+            die("negative");
+        }
+        dst[i] = src[i];
+    }
+    printf("%d\n", dst[0]);
+}
+
+#define SWAP_PTR(a, b) do { char *t_ = (a); (a) = (b); (b) = t_; } while (0)
+
+/* A macro can assign the pointers it is given. */
+void copy_after_swap(const char *src)
+{
+    char small[8];
+    char large[128];
+    char *p = small;
+    char *q = large;
+    SWAP_PTR(p, q);
+    memcpy(p, src, 100);
+}
+
+/* The pointer is replaced in the same statement as the copy. */
+void copy_after_comma(const char *src)
+{
+    char small[8];
+    char large[128];
+    char *p = small;
+    p = large, memcpy(p, src, 100);
+}
+
+/* The pointer is replaced inside the condition. */
+void copy_after_condition(const char *src, int ready)
+{
+    char small[8];
+    char large[128];
+    char *p = small;
+    if (ready && (p = large) != NULL) {
+        memcpy(p, src, 100);
+    }
+}

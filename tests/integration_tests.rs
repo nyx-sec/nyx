@@ -2290,7 +2290,8 @@ fn fp_guard_c_buffer_literal_src() {
 /// no other line does.  The safe files hold the same writes with enough
 /// room, and destinations whose size is unknown (a runtime length, a
 /// parameter, a struct hack, a pointer whose address escapes, a C++
-/// reference parameter, a loop that may stop early, a platform-sized type).
+/// reference parameter, a loop that may stop early, a platform-sized type,
+/// a shadowed name, a macro or a condition that replaces the pointer).
 #[test]
 fn c_buffer_capacity_overflow_and_safe_twins() {
     let dir = fixture_path("c_buffer_capacity");
@@ -2311,7 +2312,8 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
         assert_eq!(reported, expected, "cfg-buffer-overflow lines in {name}");
     }
     // `strcpy` from a 32 byte array into another 32 byte array fits; from a
-    // 64 byte array into a 16 byte one it does not.
+    // 64 byte array into a 16 byte one it does not.  A destination replaced
+    // where the SSA form does not show it keeps the finding.
     let strcpy_in = |name: &str| {
         diags
             .iter()
@@ -2320,6 +2322,7 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
     };
     assert_eq!(strcpy_in("strcpy_fits.c"), 0);
     assert_eq!(strcpy_in("strcpy_overflow.c"), 1);
+    assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
 }
 
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every

@@ -363,26 +363,9 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         n.utf8_text(self.code).unwrap_or("")
     }
 
-    /// The identifier a declarator names and the declarator wrapping it
-    /// directly.
-    fn declarator_name(&self, mut d: Node<'t>) -> Option<Node<'t>> {
-        for _ in 0..16 {
-            match d.kind() {
-                "identifier" => return Some(d),
-                "init_declarator"
-                | "pointer_declarator"
-                | "array_declarator"
-                | "reference_declarator"
-                | "parenthesized_declarator"
-                | "attributed_declarator" => {
-                    d = d
-                        .child_by_field_name("declarator")
-                        .or_else(|| d.named_child(0))?;
-                }
-                _ => return None,
-            }
-        }
-        None
+    /// The identifier a declarator names.
+    fn declarator_name(&self, d: Node<'t>) -> Option<Node<'t>> {
+        declarator_identifier(d)
     }
 
     /// Declarators of a declaration naming `name`.
@@ -693,27 +676,70 @@ fn combine(op: &str, l: Quantity, r: Quantity) -> Option<Quantity> {
 
 /// Names the function may write where their SSA definitions do not show,
 /// collected once per function.
-struct HiddenWrites<'t> {
+struct HiddenWrites<'t, 'c> {
+    lang: Lang,
+    root: Node<'t>,
+    code: &'c [u8],
     /// Names whose address is taken or that a C++ reference binds.
     aliased: HashSet<String>,
-    /// C++ calls passing a name bare, which a reference parameter could
-    /// rebind.  Library functions that take pointers by value are left out.
-    cpp_calls: Vec<(Node<'t>, Vec<String>)>,
+    /// Calls passing a name bare, with their callee.  A C++ reference
+    /// parameter or a C macro can rebind the name.  Library functions that
+    /// take pointers by value are left out.
+    calls: Vec<(Node<'t>, &'c str, Vec<String>)>,
+    /// Function-like macros the function body defines.
+    local_macros: HashSet<&'c str>,
+    /// Function-like macros the file defines, read on first use.
+    file_macros: std::cell::OnceCell<HashSet<&'c str>>,
+    /// Statements that rebind each name: its declarators, and assignments
+    /// and updates of the name itself.
+    writes: HashMap<String, Vec<Node<'t>>>,
     /// A lambda can capture any local by reference.
     has_lambda: bool,
 }
 
-impl<'t> HiddenWrites<'t> {
-    fn collect(body: Node<'t>, code: &[u8], lang: Lang) -> Self {
+impl<'t, 'c> HiddenWrites<'t, 'c> {
+    fn collect(body: Node<'t>, root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
         let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
         let mut out = HiddenWrites {
+            lang,
+            root,
+            code,
             aliased: HashSet::new(),
-            cpp_calls: Vec::new(),
+            calls: Vec::new(),
+            local_macros: HashSet::new(),
+            file_macros: std::cell::OnceCell::new(),
+            writes: HashMap::new(),
             has_lambda: false,
         };
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
+            let written = match n.kind() {
+                "assignment_expression" => n.child_by_field_name("left"),
+                "update_expression" => n.child_by_field_name("argument"),
+                "init_declarator" | "array_declarator" | "pointer_declarator" | "identifier"
+                    if n.parent().is_some_and(|p| p.kind() == "declaration") =>
+                {
+                    Some(n)
+                }
+                _ => None,
+            };
+            if let Some(id) = written.and_then(|w| match n.kind() {
+                "assignment_expression" | "update_expression" => {
+                    Some(strip_parens(w)).filter(|w| w.kind() == "identifier")
+                }
+                _ => declarator_identifier(w),
+            }) {
+                out.writes.entry(text(id)).or_default().push(n);
+            }
             match n.kind() {
+                "preproc_function_def" => {
+                    if let Some(name) = n
+                        .child_by_field_name("name")
+                        .and_then(|m| m.utf8_text(code).ok())
+                    {
+                        out.local_macros.insert(name);
+                    }
+                }
                 "pointer_expression"
                     if n.child_by_field_name("operator")
                         .is_some_and(|o| text(o) == "&") =>
@@ -739,8 +765,9 @@ impl<'t> HiddenWrites<'t> {
                     }
                 }
                 "lambda_expression" => out.has_lambda = true,
-                "call_expression" if lang == Lang::Cpp => {
-                    let library = callee_name(n, code).is_some_and(|c| {
+                "call_expression" => {
+                    let callee = callee_name(n, code);
+                    let library = callee.is_some_and(|c| {
                         copy_fn(c).is_some()
                             || allocator_size_args(c).is_some()
                             || is_c_library_reader(c)
@@ -753,7 +780,7 @@ impl<'t> HiddenWrites<'t> {
                             .map(text)
                             .collect();
                         if !names.is_empty() {
-                            out.cpp_calls.push((n, names));
+                            out.calls.push((n, callee.unwrap_or(""), names));
                         }
                     }
                 }
@@ -765,16 +792,95 @@ impl<'t> HiddenWrites<'t> {
         out
     }
 
+    /// Whether a call to `callee` can rebind a name passed to it bare: any
+    /// C++ call (a reference parameter), and a C macro, which is spelled in
+    /// upper case or defined in the file.
+    fn call_may_rebind(&self, callee: &str) -> bool {
+        self.lang == Lang::Cpp
+            || callee.is_empty()
+            || looks_like_macro(callee)
+            || self.local_macros.contains(callee)
+            || self
+                .file_macros
+                .get_or_init(|| function_like_macros(self.root, self.code))
+                .contains(callee)
+    }
+
     /// Whether `name`, read at `at`, may hold a value its SSA definitions do
     /// not show.
     fn may_change(&self, name: &str, at: Node) -> bool {
         self.has_lambda
             || self.aliased.contains(name)
-            || self.cpp_calls.iter().any(|(call, names)| {
+            || self.calls.iter().any(|(call, callee, names)| {
                 names.iter().any(|n| n == name)
                     && (call.start_byte() < at.start_byte() || shares_loop(*call, at))
+                    && self.call_may_rebind(callee)
             })
     }
+
+    /// Statements that rebind `name`.
+    fn writes_of(&self, name: &str) -> &[Node<'t>] {
+        self.writes.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The identifier a declarator declares.
+fn declarator_identifier(mut d: Node) -> Option<Node> {
+    for _ in 0..16 {
+        match d.kind() {
+            "identifier" => return Some(d),
+            "init_declarator"
+            | "pointer_declarator"
+            | "array_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_child(0))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A C macro name by convention: no lower case letter.
+fn looks_like_macro(name: &str) -> bool {
+    name.bytes().any(|b| b.is_ascii_uppercase()) && !name.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// Names of the function-like macros a file defines outside function
+/// bodies.
+fn function_like_macros<'c>(root: Node, code: &'c [u8]) -> HashSet<&'c str> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "preproc_function_def" => {
+                if let Some(name) = n
+                    .child_by_field_name("name")
+                    .and_then(|m| m.utf8_text(code).ok())
+                {
+                    out.insert(name);
+                }
+            }
+            "translation_unit"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "linkage_specification"
+            | "declaration_list"
+            | "namespace_definition" => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Whether every `goto` of the function jumps to the statement right after
@@ -804,6 +910,40 @@ fn gotos_are_trivial(body: Node, code: &[u8]) -> bool {
         stack.extend(n.named_children(&mut cursor));
     }
     true
+}
+
+/// C library functions that always return to their caller, spelled in
+/// lower case (an upper case spelling is a macro of unknown body).
+fn always_returns(name: &str) -> bool {
+    let lower_case = !name.bytes().any(|b| b.is_ascii_uppercase());
+    lower_case
+        && (copy_fn(name).is_some()
+            || allocator_size_args(name).is_some()
+            || is_c_library_reader(name)
+            || matches!(
+                name,
+                "tolower"
+                    | "toupper"
+                    | "towlower"
+                    | "towupper"
+                    | "isalpha"
+                    | "isdigit"
+                    | "isalnum"
+                    | "isspace"
+                    | "isupper"
+                    | "islower"
+                    | "isxdigit"
+                    | "isprint"
+                    | "abs"
+                    | "labs"
+                    | "rand"
+                    | "getc"
+                    | "fgetc"
+                    | "getchar"
+                    | "strchr"
+                    | "memchr"
+                    | "fprintf"
+            ))
 }
 
 /// C library functions that take a pointer by value only.
@@ -853,10 +993,17 @@ struct BodyFacts<'a, 't, 'c> {
     ssa: &'a SsaBody,
     defs: DefIndex<'a>,
     syn: FnSyntax<'t, 'c>,
-    hidden: HiddenWrites<'t>,
+    hidden: HiddenWrites<'t, 'c>,
     root: Node<'t>,
     cache: HashMap<SsaValue, ExtentFact>,
+    /// Per name, whether the SSA form has a definition for each statement
+    /// that rebinds it.
+    seen_writes: std::cell::RefCell<HashMap<String, bool>>,
 }
+
+/// Values a walk over the definitions of one variable visits before it
+/// gives up.
+const MAX_DEF_WALK: usize = 256;
 
 impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     fn new(
@@ -875,9 +1022,10 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 body: fn_body,
                 code,
             },
-            hidden: HiddenWrites::collect(fn_body, code, lang),
+            hidden: HiddenWrites::collect(fn_body, root, code, lang),
             root,
             cache: HashMap::new(),
+            seen_writes: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -886,6 +1034,100 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             .value_defs
             .get(v.0 as usize)
             .and_then(|d| d.var_name.as_deref())
+    }
+
+    /// Whether the pointer `name`, declared by `decl` and read at `at`, is
+    /// written only where its SSA definitions show: not `static` (a previous
+    /// call left its value), no hidden write ([`HiddenWrites::may_change`]),
+    /// and every statement rebinding it lowered to a definition at the CFG
+    /// node holding it.
+    fn follows_ssa(&self, name: &str, decl: LocalDecl<'t>, at: Node) -> bool {
+        if self.syn.is_static_or_extern(decl.decl) || self.hidden.may_change(name, at) {
+            return false;
+        }
+        if let Some(seen) = self.seen_writes.borrow().get(name) {
+            return *seen;
+        }
+        let seen = self.hidden.writes_of(name).iter().all(|w| {
+            self.node_covering(*w).is_some_and(|node| {
+                self.ssa.blocks.iter().any(|b| {
+                    b.body
+                        .iter()
+                        .any(|i| i.cfg_node == node && i.var_name.as_deref() == Some(name))
+                })
+            })
+        });
+        self.seen_writes.borrow_mut().insert(name.to_string(), seen);
+        seen
+    }
+
+    /// Whether a statement inside CFG node `node` rebinds `name`.  A read
+    /// in the same node may then see either value.
+    fn node_rebinds(&self, node: NodeIndex, name: &str) -> bool {
+        let (s, e) = self.cfg[node].ast.span;
+        self.hidden
+            .writes_of(name)
+            .iter()
+            .any(|w| s <= w.start_byte() && w.end_byte() <= e)
+    }
+
+    /// The declaration of the variable the definition `inst` of `name`
+    /// writes, with the construct that writes it.
+    fn def_decl(&self, inst: &SsaInst, name: &str) -> Option<(Node<'t>, LocalDecl<'t>)> {
+        let info = self.cfg.node_weight(inst.cfg_node)?;
+        let def = self.defining_construct(info.ast.span, name)?;
+        let decl = self.syn.lookup(name, def).or_else(|| {
+            // A declaration's own declarator is not visible to itself.
+            def.parent()
+                .filter(|p| p.kind() == "declaration")
+                .and_then(|d| {
+                    Some(LocalDecl {
+                        decl: d,
+                        declarator: self.syn.decl_declarator(d, name)?,
+                    })
+                })
+        })?;
+        Some((def, decl))
+    }
+
+    /// Whether every definition reaching `v` through phis writes the
+    /// variable `decl` declares.  The SSA form keys variables by name, so
+    /// the value of a `p` declared in an inner block can reach a read of
+    /// an outer `p` after the block.
+    fn defs_match_decl(&self, v: SsaValue, name: &str, decl: LocalDecl<'t>) -> bool {
+        let mut stack = vec![v];
+        let mut seen: HashSet<SsaValue> = HashSet::new();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > MAX_DEF_WALK {
+                return false;
+            }
+            let Some(inst) = self.defs.get(x) else {
+                continue;
+            };
+            if let SsaOp::Phi(ops) = &inst.op {
+                stack.extend(ops.iter().map(|(_, o)| *o));
+                continue;
+            }
+            match self.def_decl(inst, name) {
+                Some((_, d)) if d.decl.id() == decl.decl.id() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// `ExtentTransfer::Copy` of the value of the pointer `name` that
+    /// `inst` reads, when that value is the variable `decl` declares.
+    fn copy_of_var(&self, inst: &SsaInst, name: &str, decl: LocalDecl<'t>) -> ExtentTransfer {
+        match self.copy_of(inst, name) {
+            ExtentTransfer::Copy(u) if self.defs_match_decl(u, name, decl) => {
+                ExtentTransfer::Copy(u)
+            }
+            _ => ExtentTransfer::Seed(ExtentFact::Top),
+        }
     }
 
     /// The value a read of `name` at CFG node `node` sees. Phi operands
@@ -986,29 +1228,16 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         let Some(name) = inst.var_name.as_deref() else {
             return top;
         };
-        let Some(info) = self.cfg.node_weight(inst.cfg_node) else {
-            return top;
-        };
-        let Some(def) = self.defining_construct(info.ast.span, name) else {
-            return top;
-        };
-        // The declaration of the name must be a local of this function,
-        // and nothing may write it behind the SSA form.
-        let Some(decl) = self.syn.lookup(name, def).or_else(|| {
-            // A declaration's own declarator is not visible to itself.
-            def.parent()
-                .filter(|p| p.kind() == "declaration")
-                .and_then(|d| {
-                    Some(LocalDecl {
-                        decl: d,
-                        declarator: self.syn.decl_declarator(d, name)?,
-                    })
-                })
-        }) else {
+        // The declaration of the name must be a local of this function.
+        let Some((def, decl)) = self.def_decl(inst, name) else {
             return top;
         };
         let shape = self.syn.shape(decl);
-        if self.hidden.may_change(name, def) {
+        if let LocalShape::Array { elem, len } = shape {
+            return ExtentTransfer::Seed(ExtentFact::known(Size::exact(elem, len)));
+        }
+        // Nothing may write the pointer behind the SSA form.
+        if !matches!(shape, LocalShape::Pointer { .. }) || !self.follows_ssa(name, decl, def) {
             return top;
         }
         match def.kind() {
@@ -1017,7 +1246,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 if left.kind() != "identifier" {
                     // A store through the pointer (`p[0] = 0`, `p->f = x`)
                     // leaves the pointer as it was.
-                    return self.copy_of(inst, name);
+                    return self.copy_of_var(inst, name, decl);
                 }
                 let op = def
                     .child_by_field_name("operator")
@@ -1035,17 +1264,11 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 if arg.kind() == "identifier" {
                     top
                 } else {
-                    self.copy_of(inst, name)
+                    self.copy_of_var(inst, name, decl)
                 }
             }
             _ => {
-                // A declarator.
-                if let LocalShape::Array { elem, len } = &shape {
-                    return ExtentTransfer::Seed(ExtentFact::known(Size::exact(
-                        elem.clone(),
-                        *len,
-                    )));
-                }
+                // A declarator of a pointer that is not `static`.
                 let init = if def.kind() == "init_declarator" {
                     def.child_by_field_name("value")
                 } else {
@@ -1054,12 +1277,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 match init {
                     Some(v) => self.value_transfer(inst, v),
                     // `T *p;` at block scope holds no object yet.
-                    None if matches!(shape, LocalShape::Pointer { .. })
-                        && !self.syn.is_static_or_extern(decl.decl) =>
-                    {
-                        ExtentTransfer::Seed(ExtentFact::Bottom)
-                    }
-                    None => top,
+                    None => ExtentTransfer::Seed(ExtentFact::Bottom),
                 }
             }
         }
@@ -1097,18 +1315,15 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 if name == "NULL" {
                     return ExtentTransfer::Seed(ExtentFact::Bottom);
                 }
-                if let Some(d) = self.syn.lookup(name, v)
-                    && let LocalShape::Array { elem, len } = self.syn.shape(d)
-                {
-                    return ExtentTransfer::Seed(ExtentFact::known(Size::exact(elem, len)));
-                }
-                match self.copy_of(inst, name) {
-                    ExtentTransfer::Copy(u)
-                        if self.syn.lookup(name, v).is_some_and(|d| {
-                            matches!(self.syn.shape(d), LocalShape::Pointer { .. })
-                        }) =>
-                    {
-                        ExtentTransfer::Copy(u)
+                let Some(d) = self.syn.lookup(name, v) else {
+                    return top;
+                };
+                match self.syn.shape(d) {
+                    LocalShape::Array { elem, len } => {
+                        ExtentTransfer::Seed(ExtentFact::known(Size::exact(elem, len)))
+                    }
+                    LocalShape::Pointer { .. } if self.follows_ssa(name, d, v) => {
+                        self.copy_of_var(inst, name, d)
                     }
                     _ => top,
                 }
@@ -1174,10 +1389,13 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         match self.syn.shape(decl) {
             LocalShape::Array { elem, len } => ExtentFact::known(Size::exact(elem, len)),
             LocalShape::Pointer { .. } => {
-                if self.hidden.may_change(name, e) {
+                if !self.follows_ssa(name, decl, e) || self.node_rebinds(node, name) {
                     return ExtentFact::Top;
                 }
-                let Some(v) = self.value_read_at(node, name) else {
+                let Some(v) = self
+                    .value_read_at(node, name)
+                    .filter(|v| self.defs_match_decl(*v, name, decl))
+                else {
                     return ExtentFact::Top;
                 };
                 if let Some(f) = self.cache.get(&v) {
@@ -1281,6 +1499,20 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
         return Vec::new();
     };
     let (calls, loops) = collect(fn_body, code);
+    // Only writes with a constant length into a local array or pointer can
+    // be proven; the SSA form is built only when there is one.
+    let syn = FnSyntax {
+        body: fn_body,
+        code,
+    };
+    let calls: Vec<Node> = calls
+        .into_iter()
+        .filter(|c| call_need(&syn, *c).is_some())
+        .collect();
+    let loops: Vec<Node> = loops
+        .into_iter()
+        .filter(|l| counted_loop_max(&syn, *l).is_some())
+        .collect();
     if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
         return Vec::new();
     }
@@ -1300,21 +1532,39 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     out
 }
 
-fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
-    let name = callee_name(call, facts.syn.code)?;
-    let spec = copy_fn(name)?;
+/// The destination of a bounded copy call, the size its bound asks for,
+/// and the callee, when the bound folds to a constant and the destination
+/// is a local array or pointer.
+fn call_need<'t>(
+    syn: &FnSyntax<'t, '_>,
+    call: Node<'t>,
+) -> Option<(Node<'t>, Size, &'static CopyFn)> {
+    let spec = copy_fn(callee_name(call, syn.code)?)?;
     let args = call_args(call);
     let dest = *args.first()?;
-    let bound = facts.syn.eval(*args.get(spec.bound_arg)?)?;
+    let bound = syn.eval(*args.get(spec.bound_arg)?)?;
     let unit = match spec.unit {
         BoundUnit::Bytes => Unit::Byte,
         BoundUnit::Wide => Unit::of_type("wchar_t"),
-        BoundUnit::Chars => match facts.syn.element_unit(dest) {
+        BoundUnit::Chars => match syn.element_unit(dest) {
             Some(u @ Unit::Type(_)) if &*u_name(&u) == "wchar_t" => u,
             _ => Unit::Byte,
         },
     };
     let need = bound.as_size(&unit)?;
+    let d = strip(dest);
+    if d.kind() != "identifier" {
+        return None;
+    }
+    match syn.shape(syn.lookup(syn.text(d), d)?) {
+        LocalShape::Array { .. } | LocalShape::Pointer { .. } => Some((dest, need, spec)),
+        LocalShape::Other => None,
+    }
+}
+
+fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
+    let name = callee_name(call, facts.syn.code)?;
+    let (dest, need, spec) = call_need(&facts.syn, call)?;
     let node = facts.node_covering(call)?;
     let cap = facts.extent_at(node, dest);
     if !cap.some_definition_too_small(&need) {
@@ -1439,21 +1689,18 @@ fn counted_loop_max<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<(Node<'t>
     Some((body, name, max))
 }
 
-/// No statement of the loop body leaves it early, and nothing in it writes
-/// the counter `var`.
+/// No statement of the loop body leaves it or skips the rest of an
+/// iteration, and nothing in it writes the counter `var`.  A call may not
+/// return (`die`, `exit`) or be a macro hiding a `break`, so only library
+/// functions that always return are allowed.
 fn body_runs_to_the_end(syn: &FnSyntax, body: Node, var: &str) -> bool {
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
-            "break_statement" | "goto_statement" | "return_statement" | "throw_statement"
-            | "lambda_expression" => return false,
+            "break_statement" | "continue_statement" | "goto_statement" | "return_statement"
+            | "throw_statement" | "lambda_expression" => return false,
             "call_expression" => {
-                if callee_name(n, syn.code).is_some_and(|c| {
-                    matches!(
-                        c,
-                        "exit" | "_exit" | "abort" | "longjmp" | "siglongjmp" | "quick_exit"
-                    )
-                }) {
+                if !callee_name(n, syn.code).is_some_and(always_returns) {
                     return false;
                 }
             }
@@ -1538,6 +1785,13 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
     let Some((body, var, max)) = counted_loop_max(&facts.syn, l) else {
         return out;
     };
+    // A counter whose address is taken may be written through a pointer.
+    let Some(count) = max
+        .checked_add(1)
+        .filter(|_| !facts.hidden.aliased.contains(&var))
+    else {
+        return out;
+    };
     // Statements every iteration runs: the body's direct statements.
     let stmts: Vec<Node> = if body.kind() == "compound_statement" {
         let mut cursor = body.walk();
@@ -1580,7 +1834,7 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         let Some(elem) = facts.syn.element_unit(base) else {
             continue;
         };
-        let Some(need) = Size::exact(elem, max + 1) else {
+        let Some(need) = Size::exact(elem, count) else {
             continue;
         };
         let Some(node) = facts.node_covering(assign) else {
@@ -1619,12 +1873,28 @@ pub fn strcpy_source_fits(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, c
     let (Some(dst), Some(src)) = (args.first().copied(), args.get(1).copied()) else {
         return false;
     };
-    if !gotos_are_trivial(fn_body, code) {
+    let syn = FnSyntax {
+        body: fn_body,
+        code,
+    };
+    let local = |e: Node| {
+        let e = strip(e);
+        e.kind() == "identifier"
+            && syn
+                .lookup(syn.text(e), e)
+                .is_some_and(|d| syn.shape(d) != LocalShape::Other)
+    };
+    if !local(src) || !local(dst) || !gotos_are_trivial(fn_body, code) {
         return false;
     }
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
         return false;
     };
+    // A branch folded on a variable's value drops the definitions on the
+    // other side, and the proof needs every definition.
+    if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
+        return false;
+    }
     let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
     let Some(node) = facts.node_covering(call) else {
         return false;
