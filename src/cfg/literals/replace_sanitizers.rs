@@ -153,6 +153,62 @@ pub(in crate::cfg) fn detect_rust_replace_chain_sanitizer(
     None
 }
 
+/// Recognise a Rust `x.chars().filter(PRED)[.take(N)].collect()` rewrite and
+/// return the caps the predicate's admitted character set makes safe (see
+/// [`crate::taint::charset_allowlist`]).  The result holds only characters
+/// the predicate accepted, whatever `x` held, so it is a sanitizer for those
+/// caps.  The call must be the whole value of its statement (a `let` or
+/// assignment value, a `return` value or a block's tail), so the label
+/// never covers another operand of the same statement.
+pub(in crate::cfg) fn detect_rust_charset_filter_sanitizer(
+    call_ast: Node,
+    code: &[u8],
+) -> Option<Cap> {
+    let parent = call_ast.parent()?;
+    let whole_value = match parent.fkind() {
+        "let_declaration" => parent.child_by_field_name("value") == Some(call_ast),
+        "assignment_expression" => parent.child_by_field_name("right") == Some(call_ast),
+        "return_expression" => true,
+        "block" => {
+            parent.named_child(u32::try_from(parent.named_child_count().checked_sub(1)?).ok()?)
+                == Some(call_ast)
+        }
+        _ => false,
+    };
+    if !whole_value {
+        return None;
+    }
+    // Walk `collect` -> optional `take` -> `filter` -> `chars`.
+    fn method_call<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
+        if call.fkind() != "call_expression" {
+            return None;
+        }
+        let mut func = call.child_by_field_name("function")?;
+        if func.fkind() == "generic_function" {
+            func = func.child_by_field_name("function")?;
+        }
+        if func.fkind() != "field_expression"
+            || text_of(func.child_by_field_name("field")?, code)? != name
+        {
+            return None;
+        }
+        func.child_by_field_name("value")
+    }
+    let mut inner = method_call(call_ast, "collect", code)?;
+    if let Some(below_take) = method_call(inner, "take", code) {
+        inner = below_take;
+    }
+    let args = inner.child_by_field_name("arguments")?;
+    let chars_call = method_call(inner, "filter", code)?;
+    method_call(chars_call, "chars", code)?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let pred = text_of(args.named_child(0)?, code)?;
+    let caps = crate::taint::charset_allowlist::predicate_safe_caps(&pred);
+    (!caps.is_empty()).then_some(caps)
+}
+
 /// Recognise a Go `strings.Replace(s, OLD, NEW, n)` /
 /// `strings.ReplaceAll(s, OLD, NEW)` call that provably strips one of the
 /// known-dangerous metacharacter classes from its first argument.

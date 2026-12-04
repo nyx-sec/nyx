@@ -377,10 +377,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
             let Some(t) = state.get(v) else {
                 continue;
             };
-            let caps = through(
-                &hops,
-                t.caps & !self.receiver_type_strip(u, v, c, ssa, state),
-            );
+            let caps = through(&hops, t.caps);
             if caps.is_empty() {
                 continue;
             }
@@ -621,60 +618,6 @@ impl<'a, 't> NestedOperands<'a, 't> {
         caps
     }
 
-    /// [`Self::occurrence_caps`] for an occurrence of the value `v`, which
-    /// also takes the type-qualified sanitizer of a call `v` is the receiver
-    /// of ([`Self::receiver_type_strip`]).
-    fn value_occurrence_caps(
-        &self,
-        u: &NestedUse,
-        v: SsaValue,
-        caps: Cap,
-        ssa: &SsaBody,
-        state: &SsaTaintState,
-    ) -> Cap {
-        let caps = caps & !self.receiver_type_strip(u, v, self.anchor, ssa, state);
-        self.occurrence_caps(u, caps, state)
-    }
-
-    /// Sanitizer caps of the call that occurrence `u` of `v` is the receiver
-    /// of, when the CFG gave that call no label: the labels of its
-    /// type-qualified name from `v`'s type, which the Call transfer resolves
-    /// for an unlabelled call of its own (`cookie.String()` on an
-    /// `*http.Cookie` is `HttpCookie.String`).  A nested call has no op of
-    /// its own, so without this its receiver's type is never consulted.
-    /// Empty when that call is `stop`, whose effect the caller applies.
-    fn receiver_type_strip(
-        &self,
-        u: &NestedUse,
-        v: SsaValue,
-        stop: u16,
-        ssa: &SsaBody,
-        state: &SsaTaintState,
-    ) -> Cap {
-        let Some(c) = u.call else {
-            return Cap::empty();
-        };
-        let call = &self.tree.calls[c as usize];
-        if c == stop || u.slot != CallSlot::Receiver || call.labelled {
-            return Cap::empty();
-        }
-        super::sinks::labels::resolve_type_qualified_labels(
-            &call.callee,
-            Some(v),
-            self.transfer.type_facts,
-            state.path_env.as_deref(),
-            None,
-            self.transfer.lang,
-            self.transfer.extra_labels,
-            Some(ssa),
-        )
-        .iter()
-        .fold(Cap::empty(), |strip, l| match l {
-            DataLabel::Sanitizer(bits) => strip | *bits,
-            _ => strip,
-        })
-    }
-
     /// Caps `v` carries past the calls wrapping it.  `None` when the value
     /// has no recorded occurrence in the node.
     pub(super) fn value_caps(
@@ -688,7 +631,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
         let mut out = Cap::empty();
         for u in self.occurrences(v, ssa) {
             seen = true;
-            out |= self.value_occurrence_caps(u, v, caps, ssa, state);
+            out |= self.occurrence_caps(u, caps, state);
         }
         seen.then_some(out)
     }
@@ -714,7 +657,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
                 ))
             });
             if !feeds_predicate {
-                out |= self.value_occurrence_caps(u, v, caps, ssa, state);
+                out |= self.occurrence_caps(u, caps, state);
             }
         }
         seen.then_some(out)
@@ -1145,7 +1088,7 @@ pub(super) fn sibling_taint(
         let mut caps = Cap::empty();
         for u in ops.occurrences(v, ssa) {
             if !ops.within_anchor(u) {
-                caps |= ops.value_occurrence_caps(u, v, t.caps, ssa, state);
+                caps |= ops.occurrence_caps(u, t.caps, state);
             }
         }
         if caps.is_empty() {

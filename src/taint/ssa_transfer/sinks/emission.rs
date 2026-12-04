@@ -711,6 +711,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             continue;
         }
 
+        // Only the cookie value can carry input at this specific Set-Cookie
+        // write. Go's Cookie.String confines that field during serialization.
+        if sink_caps.intersects(Cap::HEADER_INJECTION)
+            && info.call.nested_calls.as_ref().is_some_and(|tree| {
+                tree.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+            })
+        {
+            sink_caps &= !Cap::HEADER_INJECTION;
+        }
         if sink_caps.is_empty() {
             continue;
         }
@@ -1234,6 +1243,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                     .is_none()
                 {
                     let lang = transfer.lang;
+                    // A nested source reports its slot in the sink call.  For
+                    // a Go sink nested in an argument that is the inner call,
+                    // whose payload positions `hoisted_sink` keeps; the
+                    // node's own positions index the outer call.
+                    let source_positions = match &info.call.hoisted_sink {
+                        Some(h) if lang == Lang::Go => h.payload_args.as_deref(),
+                        _ => positions_override.or(info.call.sink_payload_args.as_deref()),
+                    };
                     let mut inline_tainted = Vec::new();
                     let via_summary = operands::add_nested_source_values(
                         ops,
@@ -1243,7 +1260,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         ssa,
                         &state,
                         filter_caps,
-                        positions_override.or(info.call.sink_payload_args.as_deref()),
+                        source_positions,
                         &sink_info.param_to_sink,
                         sink_fully_type_suppressible(filter_caps),
                         |c: &str| {
@@ -1267,6 +1284,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         );
                     }
                 }
+            }
+            // A go-ldap DN escaped for a filter, or a filter escaped for a
+            // DN, is still injectable.
+            if transfer.lang == Lang::Go && filter_caps.contains(Cap::LDAP_INJECTION) {
+                let wrong = super::go_ldap::wrong_escaper_values(
+                    inst, info, &state, ssa, cfg, transfer, &tainted,
+                );
+                tainted.extend(wrong);
             }
             if tainted.is_empty() {
                 #[cfg(not(feature = "dynamic"))]

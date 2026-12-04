@@ -1363,44 +1363,59 @@ fn go_constant_index_reads_are_recorded() {
     assert_eq!(reads.len(), 3, "{reads:?}");
 }
 
-/// A Go local built as a `net/http` cookie (`&http.Cookie{..}`, `http.Cookie{..}`,
-/// `var c http.Cookie`), under the default package name or an import alias,
-/// is typed `HttpCookie`, whose `String` serialiser the label rules key on.
-/// A `Cookie` of another package is not, whatever the file calls it.
 #[test]
-fn go_net_http_cookie_local_is_typed_by_package() {
-    use crate::ssa::type_facts::TypeKind;
+fn go_cookie_header_confines_only_the_field_value() {
     let ts_lang = Language::from(tree_sitter_go::LANGUAGE);
-    let decl_type = |imports: &str, stmt: &str| {
-        let src = format!("package p\n\n{imports}\n\nfunc f(v string) {{\n\t{stmt}\n\t_ = c\n}}\n");
+    for (fields, statement, expected) in [
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", c.String())"#,
+            true,
+        ),
+        (
+            r#"Name:"accent", Domain:raw, Value:"blue""#,
+            r#"w.Header().Add("Set-Cookie", c.String())"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Location", c.String())"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", fmt.Sprintf("%.2s", c.String()))"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", fmt.Sprintf("%s; Secure", c.String()))"#,
+            true,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"update(c); w.Header().Add("Set-Cookie", c.String())"#,
+            false,
+        ),
+    ] {
+        let src = format!(
+            "package p\nimport (\"net/http\";\"fmt\")\nfunc f(w http.ResponseWriter, raw string) {{ c := &http.Cookie{{{fields}}}; {statement} }}"
+        );
         let (cfg, _) = parse_and_build(src.as_bytes(), "go", ts_lang.clone());
-        cfg.node_weights().find_map(|n| n.decl_type.clone())
-    };
-    let std = "import \"net/http\"";
-    assert_eq!(
-        decl_type(std, "c := &http.Cookie{Name: \"a\", Value: v}"),
-        Some(TypeKind::HttpCookie)
-    );
-    assert_eq!(
-        decl_type(std, "c := http.Cookie{Name: \"a\", Value: v}"),
-        Some(TypeKind::HttpCookie)
-    );
-    assert_eq!(
-        decl_type(std, "var c http.Cookie"),
-        Some(TypeKind::HttpCookie)
-    );
-    assert_eq!(
-        decl_type(
-            "import nethttp \"net/http\"",
-            "c := &nethttp.Cookie{Value: v}"
-        ),
-        Some(TypeKind::HttpCookie)
-    );
-    assert_eq!(
-        decl_type(
-            "import http \"example.com/web/http\"",
-            "c := &http.Cookie{Value: v}"
-        ),
-        None
-    );
+        let header = cfg
+            .node_weights()
+            .find(|n| {
+                n.call
+                    .callee
+                    .as_ref()
+                    .is_some_and(|c| c.ends_with(".Header().Add"))
+            })
+            .expect("header sink");
+        let tree = header.call.nested_calls.as_ref().expect("nested calls");
+        assert_eq!(
+            tree.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload),
+            expected,
+            "{src}: {tree:?}"
+        );
+    }
 }

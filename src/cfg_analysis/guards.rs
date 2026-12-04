@@ -3244,6 +3244,44 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
+/// Guard caps of the Rust per-character allow-list bound to the condition's lone
+/// variable (`let ok = name.chars().all(..); if !ok`), taken from the
+/// textually last same-function definition of that variable before the
+/// condition, which must be the binding itself, and whether the scan passes
+/// on the condition's TRUE edge.  The condition must be the flag itself
+/// (`ok`, `!ok`), not a call or comparison that merely reads it.
+fn cond_charset_binding_caps(
+    info: &crate::cfg::NodeInfo,
+    ctx: &AnalysisContext,
+) -> Option<(Cap, bool)> {
+    if ctx.lang != Lang::Rust {
+        return None;
+    }
+    let [var] = info.condition_vars.as_slice() else {
+        return None;
+    };
+    let flag_negated = crate::taint::charset_allowlist::bool_var_test_negated(
+        info.condition_text.as_deref()?,
+        var,
+    )?;
+    let func = info.ast.enclosing_func.as_deref();
+    let mut best: Option<&crate::cfg::NodeInfo> = None;
+    for nidx in ctx.cfg.node_indices() {
+        let n = &ctx.cfg[nidx];
+        if n.taint.defines.as_deref() != Some(var.as_str())
+            || n.ast.enclosing_func.as_deref() != func
+            || n.ast.span.0 >= info.ast.span.0
+        {
+            continue;
+        }
+        if best.is_none_or(|b| b.ast.span.0 < n.ast.span.0) {
+            best = Some(n);
+        }
+    }
+    let binding = best?.charset_binding.as_deref()?;
+    (binding.result_var == *var).then_some((binding.guard_caps, flag_negated == binding.negated))
+}
+
 /// Behaviour-based path-confinement guard recognition for
 /// `cfg-unguarded-sink`.
 ///
@@ -3782,6 +3820,25 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     result.push((idx, Cap::OPEN_REDIRECT));
                 } else if kind == PredicateKind::HostDenylistRejected {
                     result.push((idx, Cap::SSRF));
+                } else if kind == PredicateKind::CharsetAllowlist {
+                    // Rust per-character allow-list: guards only the sink
+                    // classes its admitted set is safe for, from the first
+                    // node on the edge where every character passed.  The
+                    // condition text counts every `!` and `== false`.  An
+                    // option prefix (`-`) does not void SHELL_ESCAPE here.
+                    if let Some(check) =
+                        crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+                        && let Some(succ) = sole_successor_on_edge(idx, !check.negated, ctx)
+                    {
+                        result.push((succ, check.guard_caps));
+                    }
+                } else if kind == PredicateKind::Unknown
+                    && let Some((caps, passes_on_true)) = cond_charset_binding_caps(info, ctx)
+                {
+                    // `let ok = name.chars().all(..); if !ok { return }`.
+                    if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
+                        result.push((succ, caps));
+                    }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {
                     // Indirect-validator pattern:
                     //   const err = validate(x); if (err) throw …;
@@ -3913,9 +3970,15 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
 /// sanitizers such as `escapeHtml` or `DOMPurify.sanitize` count.
 fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Cap {
     let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
-    let mut caps = Cap::empty();
+    let info = &ctx.cfg[sink];
+    let mut caps = if info.call.nested_calls.as_ref().is_some_and(|t| {
+        t.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+    }) {
+        Cap::HEADER_INJECTION
+    } else {
+        Cap::empty()
+    };
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
-        caps |= arg_callee_typed_sanitizer_caps(ctx, sink, callee, extra);
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
             continue;
@@ -3927,52 +3990,6 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
         }
     }
     caps
-}
-
-/// Sanitizer caps of an argument call `recv.method` whose receiver is a sink
-/// operand of a type with a label prefix: the labels of the type-qualified
-/// name (`cookie.String` on an `*http.Cookie` is `HttpCookie.String`).
-/// Mirrors the taint engine, which resolves such a nested call through its
-/// receiver's type.
-fn arg_callee_typed_sanitizer_caps(
-    ctx: &AnalysisContext,
-    sink: NodeIndex,
-    callee: &str,
-    extra: Option<&[RuntimeLabelRule]>,
-) -> Cap {
-    let Some((recv, method)) = callee.rsplit_once('.') else {
-        return Cap::empty();
-    };
-    let (Some(facts), Some(type_facts)) = (ctx.body_const_facts, ctx.type_facts) else {
-        return Cap::empty();
-    };
-    let Some(inst) = facts
-        .ssa
-        .cfg_node_map
-        .get(&sink)
-        .and_then(|&v| find_inst(&facts.ssa, v))
-    else {
-        return Cap::empty();
-    };
-    let SsaOp::Call { args, receiver, .. } = &inst.op else {
-        return Cap::empty();
-    };
-    let Some(prefix) = args
-        .iter()
-        .flatten()
-        .chain(receiver.iter())
-        .find(|&&v| find_inst(&facts.ssa, v).and_then(|d| d.var_name.as_deref()) == Some(recv))
-        .and_then(|&v| type_facts.get_type(v))
-        .and_then(|t| t.label_prefix())
-    else {
-        return Cap::empty();
-    };
-    crate::labels::classify_all(ctx.lang.as_str(), &format!("{prefix}.{method}"), extra)
-        .iter()
-        .fold(Cap::empty(), |caps, l| match l {
-            DataLabel::Sanitizer(c) => caps | *c,
-            _ => caps,
-        })
 }
 
 /// Whether the receiver of `callee` is known to be an instance of a project
@@ -4206,6 +4223,20 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .labels
                 .iter()
                 .any(|l| matches!(l, DataLabel::Source(bits) if bits.intersects(sink_caps)))
+        {
+            continue;
+        }
+        // A Rust binding the compiler holds to a number or a boolean
+        // (`let id: u64 = ..`, a `Path<u32>` extractor) carries no payload
+        // into the sinks the taint engine clears for scalars.
+        if ctx.lang == Lang::Rust
+            && crate::ssa::type_facts::SCALAR_SAFE_SINK_CAPS.contains(sink_caps)
+            && matches!(
+                info.decl_type,
+                Some(
+                    crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool
+                )
+            )
         {
             continue;
         }
@@ -5009,6 +5040,13 @@ impl CfgAnalysis for UnguardedSink {
             // If sink args are all constants (including one-hop constant bindings)
             // and taint didn't confirm, this is a false positive, skip it.
             if is_all_args_constant(ctx, *sink) && !has_taint {
+                continue;
+            }
+
+            // A Go decode into a dynamic target is a weakness only for an
+            // untrusted document; without a taint flow the bytes are the
+            // program's own (a config file, a cache entry).
+            if !has_taint && sink_info.call.go_decode_target.is_some() {
                 continue;
             }
 
