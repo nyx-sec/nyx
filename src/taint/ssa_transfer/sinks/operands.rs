@@ -450,11 +450,53 @@ pub(in crate::taint::ssa_transfer) fn trace_tainted_leaf_values(
     cfg: &Cfg,
     lang: Lang,
 ) -> SmallVec<[SsaValue; 4]> {
+    trace_leaves(inst, state, ssa, cfg, LeafTrace { lang, path: false })
+}
+
+/// The leaves whose [`crate::abstract_interp::PathFact`] decides a FILE_IO
+/// sink.  As [`trace_tainted_leaf_values`], except that in Rust the walk
+/// stops at a call that may rewrite the text of its input: a decoder turns
+/// `%2e%2e` into `..` after the input passed its path check, so the call's
+/// own result is the leaf there.
+pub(in crate::taint::ssa_transfer) fn trace_path_leaf_values(
+    inst: &SsaInst,
+    state: &SsaTaintState,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    lang: Lang,
+) -> SmallVec<[SsaValue; 4]> {
+    trace_leaves(inst, state, ssa, cfg, LeafTrace { lang, path: true })
+}
+
+/// What a leaf trace is for: the value types of the dual gates, or the
+/// path facts of the FILE_IO gate.
+#[derive(Clone, Copy)]
+struct LeafTrace {
+    lang: Lang,
+    path: bool,
+}
+
+impl LeafTrace {
+    /// Rust path facts survive only calls that keep the path text.
+    fn stops_at(self, callee: &str) -> bool {
+        self.path
+            && self.lang == Lang::Rust
+            && !crate::abstract_interp::path_domain::rust_call_keeps_path_text(callee)
+    }
+}
+
+fn trace_leaves(
+    inst: &SsaInst,
+    state: &SsaTaintState,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    mode: LeafTrace,
+) -> SmallVec<[SsaValue; 4]> {
     let mut leaves = SmallVec::new();
     let used = inst_use_values(inst);
     for &v in &used {
         if state.get(v).is_some() {
-            trace_single_leaf(v, state, ssa, cfg, lang, &mut leaves, 0);
+            trace_single_leaf(v, state, ssa, cfg, mode, &mut leaves, 0);
         }
     }
     leaves
@@ -465,7 +507,7 @@ fn trace_single_leaf(
     state: &SsaTaintState,
     ssa: &SsaBody,
     cfg: &Cfg,
-    lang: Lang,
+    mode: LeafTrace,
     leaves: &mut SmallVec<[SsaValue; 4]>,
     depth: usize,
 ) {
@@ -532,7 +574,7 @@ fn trace_single_leaf(
             let mut found = false;
             for &u in uses {
                 if state.get(u).is_some() {
-                    trace_single_leaf(u, state, ssa, cfg, lang, leaves, depth + 1);
+                    trace_single_leaf(u, state, ssa, cfg, mode, leaves, depth + 1);
                     found = true;
                 }
             }
@@ -540,7 +582,15 @@ fn trace_single_leaf(
                 leaves.push(v);
             }
         }
-        SsaOp::Call { callee, args, .. } if is_stringify_callee(callee) => {
+        SsaOp::Call { callee, .. } if mode.stops_at(callee) => {
+            leaves.push(v);
+        }
+        SsaOp::Call { callee, args, .. }
+            if is_stringify_callee(callee)
+                && !(mode.path
+                    && mode.lang == Lang::Rust
+                    && proves_path_traversal_safe(state, v)) =>
+        {
             // String-producing conversion of already-bounded values.  Trace
             // through the arguments so the dual-gate check sees the upstream
             // Int/bounded leaves.  Examples: `x.to_string()`, `format!(...)`.
@@ -548,7 +598,7 @@ fn trace_single_leaf(
             for arg in args {
                 for &u in arg {
                     if state.get(u).is_some() {
-                        trace_single_leaf(u, state, ssa, cfg, lang, leaves, depth + 1);
+                        trace_single_leaf(u, state, ssa, cfg, mode, leaves, depth + 1);
                         found = true;
                     }
                 }
@@ -558,7 +608,7 @@ fn trace_single_leaf(
             }
         }
         SsaOp::Call { callee, .. }
-            if crate::ssa::type_facts::is_int_producing_callee(Some(lang), callee) =>
+            if crate::ssa::type_facts::is_int_producing_callee(Some(mode.lang), callee) =>
         {
             // Int-producing conversion (`str.parse::<u32>()`, `Atoi`,
             // `parseInt`, ...).  Tracing past the Call would land on the
@@ -598,18 +648,14 @@ fn trace_single_leaf(
             // proves a non-Top fact, so source-labeled Calls (already
             // caught above) and unrelated calls fall back to the
             // existing trace-through-args behaviour.
-            let proves_path_safe = state.abstract_state.as_ref().is_some_and(|abs_state| {
-                let f = abs_state.get(v).path;
-                !f.is_top() && f.is_path_traversal_safe()
-            });
-            if is_source || proves_path_safe {
+            if is_source || proves_path_traversal_safe(state, v) {
                 leaves.push(v);
             } else {
                 let mut found = false;
                 for arg in args {
                     for &u in arg {
                         if state.get(u).is_some() {
-                            trace_single_leaf(u, state, ssa, cfg, lang, leaves, depth + 1);
+                            trace_single_leaf(u, state, ssa, cfg, mode, leaves, depth + 1);
                             found = true;
                         }
                     }
@@ -635,15 +681,10 @@ fn trace_single_leaf(
             // full.canonicalize() { Ok(p) => p, .. }` binds a copy of the
             // canonicalized value).
             let u = uses[0];
-            let proves_path_safe = lang == Lang::Rust
-                && state.abstract_state.as_ref().is_some_and(|abs_state| {
-                    let f = abs_state.get(v).path;
-                    !f.is_top() && f.is_path_traversal_safe()
-                });
-            if proves_path_safe {
+            if mode.lang == Lang::Rust && proves_path_traversal_safe(state, v) {
                 leaves.push(v);
             } else if state.get(u).is_some() {
-                trace_single_leaf(u, state, ssa, cfg, lang, leaves, depth + 1);
+                trace_single_leaf(u, state, ssa, cfg, mode, leaves, depth + 1);
             } else {
                 leaves.push(v);
             }
@@ -652,6 +693,17 @@ fn trace_single_leaf(
             leaves.push(v);
         }
     }
+}
+
+/// The abstract state proves `v` a path that cannot leave its root, so a
+/// call producing it is the proof point and its inputs are not traced.  A
+/// string conversion qualifies too: `format!("/srv/files/{}", leaf)` builds
+/// the path whose fact the taint transfer proved.
+fn proves_path_traversal_safe(state: &SsaTaintState, v: SsaValue) -> bool {
+    state.abstract_state.as_ref().is_some_and(|abs_state| {
+        let f = abs_state.get(v).path;
+        !f.is_top() && f.is_path_traversal_safe()
+    })
 }
 
 /// Call verbs that convert a value to a String without introducing attacker-
