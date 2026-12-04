@@ -118,8 +118,9 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             return true;
         }
         // One-hop trace: find the defining node in the same function.  A
-        // Rust `if` arm value is one of several values the name can take,
-        // so it proves nothing here; the SSA check below joins the arms.
+        // Rust `if` or `match` arm value is one of several values the name
+        // can take, so it proves nothing here; the SSA check below joins the
+        // arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -619,9 +620,9 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg
@@ -672,9 +673,9 @@ fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedCo
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg

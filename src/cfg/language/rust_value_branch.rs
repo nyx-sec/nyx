@@ -1,12 +1,15 @@
-//! Rust `if` expressions whose value is bound: `let x = if c { a } else { b };`
-//! and `x = if c { a } else { b };`.
+//! Rust `if` and `match` expressions whose value is bound:
+//! `let x = if c { a } else { b };`, `let x = match s { p => a, _ => b };`
+//! and the assignments `x = if ..;` and `x = match ..;`.
 //!
-//! The statement wrapper lowers the `if` as an ordinary branch, so the arms
-//! get their own nodes and the condition stays control flow.  Nothing defined
-//! the bound name, though: it reached later uses as a free name, and a value
-//! carried by an arm's tail expression was lost.  [`value_if_binding`] finds
-//! the binding and the tail expressions that produce the value, and
-//! [`define_value_if_tails`] makes the node built for each tail define the
+//! The statement wrapper lowers the `if` or `match` as an ordinary branch, so
+//! the arms get their own nodes, the condition stays control flow, a `match`
+//! scrutinee with a call is a call node of its own and each arm's pattern
+//! bindings are defined from the scrutinee.  Nothing defined the bound name,
+//! though: it reached later uses as a free name, and a value carried by an
+//! arm's tail expression was lost.  [`value_branch_binding`] finds the
+//! binding and the tail expressions that produce the value, and
+//! [`define_value_arm_tails`] makes the node built for each tail define the
 //! name, so SSA joins the arm values with a phi like a two-armed assignment.
 
 use crate::cfg::fast_kind::{FastKind, lookup_node};
@@ -15,20 +18,30 @@ use crate::cfg::{Cfg, NodeIndex, text_of};
 use crate::labels::Kind;
 use tree_sitter::Node;
 
-/// A Rust `if` expression bound to a plain local, with the tail expressions
-/// that give it its value.
-pub(in crate::cfg) struct ValueIf<'a> {
+/// Most `match` arms one bound value may have, nested matches included.  Each
+/// arm becomes one more dispatch test, and SSA renaming recurses once per
+/// test the arms are chained by; past this many the whole `match` stays one
+/// node, as it was before value matches were split.
+const MAX_VALUE_MATCH_ARMS: usize = 64;
+
+/// A Rust `if` or `match` expression bound to a plain local, with the tail
+/// expressions that give it its value.
+pub(in crate::cfg) struct ValueBranch<'a> {
     pub(in crate::cfg) name: String,
-    pub(in crate::cfg) if_expr: Node<'a>,
+    pub(in crate::cfg) expr: Node<'a>,
     tails: Vec<Node<'a>>,
 }
 
-/// Match `let <ident> = if ..` (optionally `mut` or typed) and the statement
-/// `<ident> = if ..;`.  Returns `None` for any other shape, or when an arm
-/// ends in an expression that does not lower to a single node of its own
-/// span (a `match`, a loop, a closure, a struct literal, a labeled block):
-/// those keep the plain branch lowering.
-pub(in crate::cfg) fn value_if_binding<'a>(ast: Node<'a>, code: &[u8]) -> Option<ValueIf<'a>> {
+/// Match `let <ident> = if ..` or `let <ident> = match ..` (optionally `mut`
+/// or typed) and the statements `<ident> = if ..;` and `<ident> = match ..;`.
+/// Returns `None` for any other shape, or when an arm ends in an expression
+/// that does not lower to a single node of its own span (a loop, a closure,
+/// a struct literal, a labeled block), or when a `match` arm has a guard:
+/// those keep the old lowering.
+pub(in crate::cfg) fn value_branch_binding<'a>(
+    ast: Node<'a>,
+    code: &[u8],
+) -> Option<ValueBranch<'a>> {
     let (target, value) = match ast.fkind() {
         "let_declaration" => {
             if ast.child_by_field_name("alternative").is_some() {
@@ -51,47 +64,78 @@ pub(in crate::cfg) fn value_if_binding<'a>(ast: Node<'a>, code: &[u8]) -> Option
         }
         _ => return None,
     };
-    if target.fkind() != "identifier" || value.fkind() != "if_expression" {
+    if target.fkind() != "identifier"
+        || !matches!(value.fkind(), "if_expression" | "match_expression")
+    {
         return None;
     }
     let mut tails = Vec::new();
-    if !collect_value_tails(value, &mut tails) {
+    let mut arm_budget = MAX_VALUE_MATCH_ARMS;
+    if !collect_value_tails(value, &mut tails, &mut arm_budget) {
         return None;
     }
-    Some(ValueIf {
+    Some(ValueBranch {
         name: text_of(target, code)?,
-        if_expr: value,
+        expr: value,
         tails,
     })
 }
 
-/// Collect the expressions whose value an `if` or block yields.  Returns
-/// false when one of them is a construct the branch lowering does not build
-/// as one node spanning exactly that expression.
-fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
+/// Collect the expressions whose value an `if`, `match` or block yields.
+/// Returns false when one of them is a construct the branch lowering does
+/// not build as one node spanning exactly that expression.
+fn collect_value_tails<'a>(
+    expr: Node<'a>,
+    out: &mut Vec<Node<'a>>,
+    arm_budget: &mut usize,
+) -> bool {
     match expr.fkind() {
         "if_expression" => {
             let Some(then) = expr.child_by_field_name("consequence") else {
                 return false;
             };
-            if !collect_value_tails(then, out) {
+            if !collect_value_tails(then, out, arm_budget) {
                 return false;
             }
             match expr.child_by_field_name("alternative") {
                 // `else { .. }` or `else if ..`.
                 Some(alt) => alt
                     .named_child(0)
-                    .is_some_and(|inner| collect_value_tails(inner, out)),
+                    .is_some_and(|inner| collect_value_tails(inner, out, arm_budget)),
                 // No `else`: the value is `()`.
                 None => true,
             }
+        }
+        "match_expression" => {
+            let Some(body) = expr.child_by_field_name("body") else {
+                return false;
+            };
+            let mut cursor = body.walk();
+            body.named_children(&mut cursor)
+                .filter(|arm| !arm.is_extra())
+                .all(|arm| {
+                    let Some(rest) = arm_budget.checked_sub(1) else {
+                        return false;
+                    };
+                    *arm_budget = rest;
+                    arm.fkind() == "match_arm"
+                        // A guard narrows the bound name only through the
+                        // check `detect_rust_let_match_guard` adds to the
+                        // old lowering.
+                        && arm
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| p.child_by_field_name("condition").is_none())
+                        && arm
+                            .child_by_field_name("value")
+                            .is_some_and(|v| collect_value_tails(v, out, arm_budget))
+                })
         }
         "unsafe_block" => {
             let mut cursor = expr.walk();
             let block = expr
                 .named_children(&mut cursor)
                 .find(|c| c.fkind() == "block");
-            block.is_some_and(|b| collect_value_tails(b, out))
+            block.is_some_and(|b| collect_value_tails(b, out, arm_budget))
         }
         "block" => {
             let mut cursor = expr.walk();
@@ -115,7 +159,7 @@ fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
                     if stmt.fkind() == "expression_statement" && !ends_with_semicolon(stmt) =>
                 {
                     stmt.named_child(0)
-                        .is_some_and(|inner| collect_value_tails(inner, out))
+                        .is_some_and(|inner| collect_value_tails(inner, out, arm_budget))
                 }
                 // A block ending in a statement yields `()`.
                 Some(stmt)
@@ -126,7 +170,7 @@ fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
                 {
                     true
                 }
-                Some(tail) => collect_value_tails(tail, out),
+                Some(tail) => collect_value_tails(tail, out, arm_budget),
             }
         }
         _ => match lookup_node("rust", expr) {
@@ -150,10 +194,10 @@ fn collect_value_tails<'a>(expr: Node<'a>, out: &mut Vec<Node<'a>>) -> bool {
 /// Make each exit node built for a tail of `value` define the bound name and
 /// mark it as an arm value ([`crate::cfg::NodeInfo::value_arm`]).  A literal
 /// tail also records its text, so SSA lowers it to that constant.
-pub(in crate::cfg) fn define_value_if_tails(
+pub(in crate::cfg) fn define_value_arm_tails(
     g: &mut Cfg,
     exits: &[NodeIndex],
-    value: &ValueIf,
+    value: &ValueBranch,
     code: &[u8],
 ) {
     for &idx in exits {
