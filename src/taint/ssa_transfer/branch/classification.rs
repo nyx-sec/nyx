@@ -30,6 +30,13 @@ pub(in crate::taint::ssa_transfer) struct PathBranchClass {
     /// Text-derived here (a source call in the argument); the caller adds
     /// the state-dependent case where the root variable derives from a source.
     pub(in crate::taint::ssa_transfer) view_root_untrusted: bool,
+    /// Path separators the condition proves absent from its receiver on the
+    /// edge where the rejection axes hold (`name.contains('/')`).  Rust only;
+    /// see [`rust_gated_path_class`].
+    pub(in crate::taint::ssa_transfer) rejected_separators:
+        crate::abstract_interp::string_domain::AsciiSet,
+    /// The root lock comes from a Rust `Path::strip_prefix` test.
+    pub(in crate::taint::ssa_transfer) strip_prefix_test: bool,
 }
 
 /// Conversions that turn a path object into a plain string.
@@ -85,12 +92,34 @@ pub(in crate::taint::ssa_transfer) fn root_checked_path_class<'c>(
     std::borrow::Cow::Owned(dropped)
 }
 
+/// Drop the Rust-only parts of a path classification for other languages:
+/// the separator rejection (`contains('/')`) and the `strip_prefix` lock are
+/// read from Rust method names and proven for Rust's `str` and `Path`.
+pub(in crate::taint::ssa_transfer) fn rust_gated_path_class<'c>(
+    class: std::borrow::Cow<'c, PathBranchClass>,
+    lang: Lang,
+) -> std::borrow::Cow<'c, PathBranchClass> {
+    if lang == Lang::Rust || (class.rejected_separators.is_empty() && !class.strip_prefix_test) {
+        return class;
+    }
+    let mut class = class;
+    let gated = class.to_mut();
+    gated.rejected_separators = crate::abstract_interp::string_domain::AsciiSet::EMPTY;
+    if gated.strip_prefix_test {
+        gated.strip_prefix_test = false;
+        gated.component_wise_test = false;
+        gated.assertion = crate::abstract_interp::path_domain::PathAssertion::None;
+    }
+    class
+}
+
 /// Classify a branch condition's text against the PathFact rejection /
 /// assertion idioms.  Pure function of `cond_text`.
 pub(in crate::taint::ssa_transfer) fn classify_path_branch(cond_text: &str) -> PathBranchClass {
     use crate::abstract_interp::path_domain::{
-        classify_path_assertion, classify_path_rejection_axes, classify_starts_with_receiver_view,
-        cond_has_pre_negated_islocal_clause,
+        classify_path_assertion, classify_path_rejection_axes, classify_separator_rejection,
+        classify_starts_with_receiver_view, cond_has_pre_negated_islocal_clause,
+        is_strip_prefix_test,
     };
     let assertion = classify_path_assertion(cond_text);
     let has_root_lock = !matches!(
@@ -116,12 +145,17 @@ pub(in crate::taint::ssa_transfer) fn classify_path_branch(cond_text: &str) -> P
                 .any(|l| matches!(l, DataLabel::Source(_)))
         })
     });
+    // `Path::strip_prefix` compares whole components, like `is_relative_to`.
+    let strip_prefix_test = has_root_lock && is_strip_prefix_test(cond_text);
     PathBranchClass {
         view,
         view_root_untrusted,
         rejection_axes: classify_path_rejection_axes(cond_text),
         rejection_pre_negated: cond_has_pre_negated_islocal_clause(cond_text),
-        component_wise_test: has_root_lock && cond_text.contains(".is_relative_to("),
+        component_wise_test: has_root_lock
+            && (cond_text.contains(".is_relative_to(") || strip_prefix_test),
+        rejected_separators: classify_separator_rejection(cond_text),
+        strip_prefix_test,
         receiver_stringified,
         assertion,
     }
@@ -172,6 +206,11 @@ pub(in crate::taint::ssa_transfer) struct BranchCondClass {
     pub(in crate::taint::ssa_transfer) host_compare:
         Option<crate::taint::path_state::UrlHostCompare>,
     pub(in crate::taint::ssa_transfer) path: PathBranchClass,
+    /// For [`PredicateKind::CharsetAllowlist`]: the scanned value, the caps
+    /// its admitted character set makes safe and the edge the scan passes
+    /// on.  `None` for every other kind.
+    pub(in crate::taint::ssa_transfer) charset:
+        Option<crate::taint::charset_allowlist::CharsetCheck>,
 }
 
 /// Compute the (state-independent) classification of a branch condition.
@@ -196,6 +235,7 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
             | PredicateKind::ShellMetaValidated
             | PredicateKind::RedirectValidator
             | PredicateKind::HostDenylistRejected
+            | PredicateKind::CharsetAllowlist
     );
 
     #[cfg(not(feature = "dynamic"))]
@@ -214,6 +254,7 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
             | PredicateKind::ShellMetaValidated
             | PredicateKind::RedirectValidator
             | PredicateKind::HostDenylistRejected
+            | PredicateKind::CharsetAllowlist
             | PredicateKind::PublicAddressValidated
     );
 
@@ -260,6 +301,11 @@ pub(in crate::taint::ssa_transfer) fn classify_branch_cond(cond_text: &str) -> B
         eq_guard,
         host_compare: crate::taint::path_state::url_host_compare(cond_text),
         path: classify_path_branch(cond_text),
+        charset: if kind == PredicateKind::CharsetAllowlist {
+            crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+        } else {
+            None
+        },
     }
 }
 

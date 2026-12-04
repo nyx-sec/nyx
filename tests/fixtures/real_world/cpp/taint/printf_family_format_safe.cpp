@@ -39,3 +39,59 @@ void member_with_library_name() {
         return;
     Report::asprintf("%s", line);
 }
+
+#include <cstring>
+
+void numeric_call_safe() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    sprintf_s(out, strlen("catalog"), "%s", input);
+}
+
+void early_shadow() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    const char *routes[] = {"%s", input};
+    {
+        const char *const routes[] = {"%s", "<%s>"};
+        fprintf(stdout, routes[input[0] != 0], input);
+    }
+}
+
+void immutable_table() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    const char *const routes[] = {"%s", "<%s>"};
+    fprintf(stdout, routes[input[0] != 0], input);
+}
+
+void literal_choice() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    fprintf(stdout, input[0] ? "%s" : "<%s>", input);
+}
+
+void array_overload_safe() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    const char *fmt = "%s";
+    sprintf_s(out, fmt, input);
+}
+
+void wrapped_literal() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    _stprintf_s(out, _T("%s"), input);
+}

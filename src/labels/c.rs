@@ -893,8 +893,10 @@ const fn format_at(callee: &'static str, format: &'static [usize]) -> SinkGate {
 /// `labels::registry`).  Only the format argument is the payload: a tainted
 /// value printed through a literal format, a constant array or a macro that
 /// expands to a literal is not a format-string bug, and those formats carry
-/// no taint.  A translation lookup of a literal (`printf(_("%s"), x)`) or a
-/// format picked from a table of literals is untainted the same way.
+/// no taint.  A translation lookup of a literal (`printf(_("%s"), x)`) is
+/// untainted the same way.  A format that is a literal, or an element of an
+/// immutable table of literals whatever index picks it, leaves the call
+/// without a format sink.
 ///
 /// Layouts follow C11 7.21.6 and 7.29.2, Annex K, POSIX and the Microsoft
 /// CRT reference.  Every narrow, wide (`w`), generic-text (`_t`),
@@ -902,8 +904,8 @@ const fn format_at(callee: &'static str, format: &'static [usize]) -> SinkGate {
 /// is listed; the locale of the `_l` forms comes after the format.  The
 /// builders among them also write their output into a destination through
 /// [`ARG_PROPAGATIONS`].  `sprintf` itself is left to its flat sink, which
-/// already checks every argument.  The `_s` builders whose Microsoft C++
-/// template overload drops the size are in [`SIZE_OVERLOADED_PRINTF`].
+/// already checks every argument.  The builders with a second layout that
+/// drops the size are in [`SIZE_OVERLOADED_PRINTF`].
 /// Gates are matched only on a library call (`printf`, `std::printf`), see
 /// [`printf_format_arg`].  The `va_list` forms slot in here with the same
 /// layouts.
@@ -1010,11 +1012,13 @@ pub(super) static PRINTF_FORMAT_GATES: &[SinkGate] = &[
     format_at("_sntprintf_s_l", FORMAT_AT_3),
 ];
 
-/// Bounds-checked builders in [`PRINTF_FORMAT_GATES`] whose Microsoft C++
-/// template overload on an array destination drops the size argument:
-/// `sprintf_s(dst, fmt, ...)` and `_snprintf_s(dst, count, fmt, ...)`, so
-/// their format sits one position earlier.
+/// Builders in [`PRINTF_FORMAT_GATES`] with a second layout that drops the
+/// size argument, so their format sits one position earlier: the Microsoft
+/// C++ template overloads on an array destination, `sprintf_s(dst, fmt, ...)`
+/// and `_snprintf_s(dst, count, fmt, ...)`, and the pre-standard Microsoft
+/// `swprintf(dst, fmt, ...)`.
 const SIZE_OVERLOADED_PRINTF: &[&str] = &[
+    "swprintf",
     "sprintf_s",
     "swprintf_s",
     "_stprintf_s",
@@ -1032,7 +1036,8 @@ const SIZE_OVERLOADED_PRINTF: &[&str] = &[
 /// The format argument of a call to `callee`, a function a gate in
 /// [`PRINTF_FORMAT_GATES`] matched with format position `format`, for a
 /// call with `arity` arguments where `string_literal_at(i)` tells whether
-/// argument `i` is a string literal.
+/// argument `i` is a string literal and `text_at(i)` whether it is text
+/// rather than a number (a literal wrapped in `_T(..)`, a `char *`).
 ///
 /// `None` when the callee is not the library function: a member
 /// (`log.printf`) or a name in another namespace (`QString::asprintf`, whose
@@ -1041,12 +1046,15 @@ const SIZE_OVERLOADED_PRINTF: &[&str] = &[
 /// or count (the C++ overload `sprintf_s(dst, "%s", s)` or the
 /// pre-standard Microsoft `swprintf(dst, L"%s", s)`), so the argument at the
 /// usual format position is a value there.  A size-overloaded builder
-/// called with nothing at the format position is the C++ overload too.
+/// called with nothing at the format position, or with text where the size
+/// would be (`_stprintf_s(dst, _T("%s"), s)`, `sprintf_s(dst, fmt, s)`), is
+/// that layout too.
 pub(crate) fn printf_format_arg(
     callee: &str,
     format: usize,
     arity: usize,
     string_literal_at: impl Fn(usize) -> bool,
+    text_at: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     let name = callee.strip_prefix("::").unwrap_or(callee);
     let name = name.strip_prefix("std::").unwrap_or(name);
@@ -1056,12 +1064,13 @@ pub(crate) fn printf_format_arg(
     if let Some(earlier) = (0..format).find(|&pos| string_literal_at(pos)) {
         return Some(earlier);
     }
-    if arity == format
+    if let Some(size) = format.checked_sub(1)
         && SIZE_OVERLOADED_PRINTF
             .iter()
             .any(|form| form.eq_ignore_ascii_case(name))
+        && (arity == format || text_at(size))
     {
-        return format.checked_sub(1);
+        return Some(size);
     }
     Some(format)
 }
@@ -1451,40 +1460,42 @@ mod tests {
     #[test]
     fn printf_format_follows_the_call_layout() {
         use super::printf_format_arg;
-        let literals = |at: &'static [usize]| move |pos: usize| at.contains(&pos);
+        let at = |at: &'static [usize]| move |pos: usize| at.contains(&pos);
+        let layout = |callee: &str,
+                      format: usize,
+                      arity: usize,
+                      literals: &'static [usize],
+                      text: &'static [usize]| {
+            printf_format_arg(callee, format, arity, at(literals), at(text))
+        };
         // The standard layouts keep their format position.
-        assert_eq!(printf_format_arg("snprintf", 2, 3, literals(&[])), Some(2));
-        assert_eq!(
-            printf_format_arg("std::snprintf", 2, 4, literals(&[2])),
-            Some(2)
-        );
-        assert_eq!(printf_format_arg("::fprintf", 1, 2, literals(&[])), Some(1));
+        assert_eq!(layout("snprintf", 2, 3, &[], &[]), Some(2));
+        assert_eq!(layout("std::snprintf", 2, 4, &[2], &[2]), Some(2));
+        assert_eq!(layout("::fprintf", 1, 2, &[], &[0]), Some(1));
         // sprintf_s(dst, "%s", s) and _snprintf_s(dst, count, "%s", s): the
         // literal is the format, the value is not.
-        assert_eq!(
-            printf_format_arg("sprintf_s", 2, 3, literals(&[1])),
-            Some(1)
-        );
-        assert_eq!(
-            printf_format_arg("_snprintf_s", 3, 4, literals(&[2])),
-            Some(2)
-        );
+        assert_eq!(layout("sprintf_s", 2, 3, &[1], &[1]), Some(1));
+        assert_eq!(layout("_snprintf_s", 3, 4, &[2], &[2]), Some(2));
         // The pre-standard Microsoft swprintf(dst, L"%s", s).
-        assert_eq!(printf_format_arg("swprintf", 2, 3, literals(&[1])), Some(1));
+        assert_eq!(layout("swprintf", 2, 3, &[1], &[1]), Some(1));
         // sprintf_s(dst, fmt) and _snwprintf_s(dst, count, fmt): the C++
         // overloads with the format last.
-        assert_eq!(printf_format_arg("sprintf_s", 2, 2, literals(&[])), Some(1));
-        assert_eq!(
-            printf_format_arg("_snwprintf_s", 3, 3, literals(&[])),
-            Some(2)
-        );
-        // Without a literal the C layout holds: sprintf_s(dst, size, fmt).
-        assert_eq!(printf_format_arg("sprintf_s", 2, 3, literals(&[])), Some(2));
+        assert_eq!(layout("sprintf_s", 2, 2, &[], &[]), Some(1));
+        assert_eq!(layout("_snwprintf_s", 3, 3, &[], &[]), Some(2));
+        // _stprintf_s(dst, _T("%s"), s) and sprintf_s(dst, fmt, s) with a
+        // `char *fmt`: text where the size would be is the format.
+        assert_eq!(layout("_stprintf_s", 2, 3, &[], &[1]), Some(1));
+        assert_eq!(layout("_sntprintf_s", 3, 4, &[], &[2]), Some(2));
+        // Without a literal or text the C layout holds: sprintf_s(dst, size,
+        // fmt), _snprintf_s(dst, size, _TRUNCATE, fmt).
+        assert_eq!(layout("sprintf_s", 2, 3, &[], &[]), Some(2));
+        assert_eq!(layout("_snprintf_s", 3, 4, &[], &[]), Some(3));
+        // Text before the format of a form with one layout changes nothing:
+        // the stream of fprintf is a pointer.
+        assert_eq!(layout("fprintf", 1, 2, &[], &[0]), Some(1));
+        assert_eq!(layout("snprintf", 2, 3, &[], &[0, 1]), Some(2));
         // A member or a function of another namespace only shares the name.
-        assert_eq!(printf_format_arg("log.printf", 0, 1, literals(&[])), None);
-        assert_eq!(
-            printf_format_arg("QString::asprintf", 1, 2, literals(&[])),
-            None
-        );
+        assert_eq!(layout("log.printf", 0, 1, &[], &[]), None);
+        assert_eq!(layout("QString::asprintf", 1, 2, &[], &[]), None);
     }
 }

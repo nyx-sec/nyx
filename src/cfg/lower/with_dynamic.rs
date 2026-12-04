@@ -1200,6 +1200,11 @@ pub(in crate::cfg) fn build_sub<'a>(
                 )),
                 _ => None,
             };
+            // Import names a local rebinds in this function do not resolve to
+            // the package while it is built.
+            if lang == "go" {
+                crate::cfg::enter_go_function(ast, code);
+            }
 
             let mut fn_call_ordinal: u32 = 0;
             let mut fn_breaks = Vec::new();
@@ -1599,6 +1604,22 @@ pub(in crate::cfg) fn build_sub<'a>(
                     preds,
                     g,
                     lang,
+                    code,
+                    enclosing_func,
+                    call_ordinal,
+                )
+            {
+                return vec![n];
+            }
+
+            // Rust `let x = &v[0];` reads one element (see
+            // `try_lower_rust_index_read`).
+            if lang == "rust"
+                && crate::pointer::is_enabled()
+                && let Some(n) = crate::cfg::rust_collections::try_lower_rust_index_read(
+                    ast,
+                    preds,
+                    g,
                     code,
                     enclosing_func,
                     call_ordinal,

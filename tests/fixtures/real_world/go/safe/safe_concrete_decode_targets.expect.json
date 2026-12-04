@@ -1,0 +1,25 @@
+{
+  "description": "decodes into concrete program types, a fixed reflect type and a caller-owned helper target are not deserialization sinks",
+  "tags": ["taint", "deserialization", "go", "safe"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 51],
+      "evidence_contains": [],
+      "notes": "concrete decode targets"
+    },
+    {
+      "rule_id": "go.deser.gob_decode",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 51],
+      "evidence_contains": [],
+      "notes": "gob into a struct of basic fields"
+    }
+  ]
+}

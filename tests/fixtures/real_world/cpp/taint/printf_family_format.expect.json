@@ -55,6 +55,33 @@
       ],
       "evidence_contains": [],
       "notes": "stdin line is the format of the _snprintf_s array overload"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        45,
+        45
+      ],
+      "notes": "The numeric size comes from strlen. The following argument is the format."
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        55,
+        55
+      ],
+      "notes": "The literal table declaration follows this call, so the mutable outer table supplies the format."
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        65,
+        65
+      ],
+      "notes": "The input buffer supplies the format of the no-size overload."
     }
   ]
 }

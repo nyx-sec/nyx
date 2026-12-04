@@ -504,7 +504,18 @@ fn transfer_abstract_inner(inst: &SsaInst, cfg: &Cfg, abs: &mut AbstractState, l
 
             // Primary path-producing primitives, per-language dispatch.
             let lang_unwrapped = lang.expect("guard ensures lang.is_some()");
-            if let Some(pf) =
+            if lang_unwrapped == Lang::Rust
+                && info.path_leaf_value
+                && node_describes_call(info, callee)
+            {
+                // `Path::new(s).file_name()` and its string conversions: one
+                // normal component, never `..`, `.`, a separator or a root.
+                // The node flag is set only for a `std::path` receiver.
+                let fact = PathFact::top()
+                    .with_dotdot_cleared()
+                    .with_absolute_cleared();
+                abs.set(inst.value, AbstractValue::with_path_fact(fact));
+            } else if let Some(pf) =
                 segment_join_under_rooted_base(lang_unwrapped, callee, info, args, abs)
             {
                 abs.set(inst.value, AbstractValue::with_path_fact(pf));

@@ -34,3 +34,33 @@ void format_into_array_with_count() {
     _snprintf_s(out, sizeof(out) - 1, line);
     std::puts(out);
 }
+
+#include <cstring>
+
+void numeric_call() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    sprintf_s(out, strlen("catalog"), input);
+}
+
+void later_shadow() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    const char *routes[] = {"%s", input};
+    {
+        fprintf(stdout, routes[input[0] != 0], input);
+        const char *const routes[] = {"%s", "<%s>"};
+    }
+}
+
+void array_overload() {
+    char input[40];
+    char out[80];
+    if (std::fgets(input, sizeof(input), stdin) == nullptr)
+        return;
+    sprintf_s(out, input, 3);
+}
