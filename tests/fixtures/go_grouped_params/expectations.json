@@ -3,7 +3,8 @@
     { "id_prefix": "taint-unsanitised-flow", "min_count": 2 }
   ],
   "forbidden_findings": [
-    { "id_prefix": "taint-unsanitised-flow", "file_glob": "**/safe.go" }
+    { "id_prefix": "taint-unsanitised-flow", "file_glob": "**/safe.go" },
+    { "id_prefix": "cfg-unguarded-sink", "file_glob": "**/unnamed.go" }
   ],
   "noise_budget": {
     "max_total_findings": 6,

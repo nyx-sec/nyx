@@ -432,9 +432,17 @@ impl<'a> AnalysisContext<'a> {
     ///
     /// `func_summaries` cannot answer this: it covers the whole file, and a
     /// summary's `entry` indexes its own body's graph, not `self.cfg`.
+    ///
+    /// A Go blank formal (`_ string`, or an unnamed one, which formal
+    /// extraction names `_`) keeps its call position but binds nothing the
+    /// body can read, so no caller data enters through it and it is left out.
     pub fn scope_param_names(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let (own, captured) = (self.body_params, self.captured_params);
-        own.iter().chain(captured).map(String::as_str)
+        let blank_binds_nothing = self.lang == Lang::Go;
+        own.iter()
+            .chain(captured)
+            .map(String::as_str)
+            .filter(move |name| !(blank_binds_nothing && *name == "_"))
     }
 }
 

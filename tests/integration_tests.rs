@@ -263,7 +263,8 @@ fn go_zero_arg_group() {
 }
 
 // `func f(dir, name string)` declares two formals.  Only the first was kept,
-// so a two-argument call never reached the helper's summary.
+// so a two-argument call never reached the helper's summary.  An unnamed
+// formal keeps its position but gives the body nothing to read.
 #[test]
 fn go_grouped_params() {
     let dir = fixture_path("go_grouped_params");
