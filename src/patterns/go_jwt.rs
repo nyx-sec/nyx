@@ -356,14 +356,93 @@ enum WholeUse {
 
 /// What a name is bound to inside the scope.
 #[derive(Clone, Copy)]
-enum Binding<'t> {
+pub(crate) enum Binding<'t> {
     /// `x := v`, `var x = v`, `x = v`.
     Value(Node<'t>),
     /// `var x T` without a value.
     Declared(Node<'t>),
-    /// A formal, a range or receive target, a multi-value call result.
+    /// Result `i` of the one value on the right: `x, err := f()`, the
+    /// comma-ok `x, ok := v.(T)` and `x, ok := m[k]`.
+    Result(Node<'t>, usize),
+    /// A formal with its declared type.
+    Param(Node<'t>),
+    /// A variadic formal, a range or receive target, a type switch alias.
     Opaque,
 }
+
+/// Every binding of the Go local `name` in the outermost function around
+/// `at`, closures included, as the JWT rules see it.  `None` outside a
+/// function or in one too large to walk.
+pub(crate) fn local_bindings<'t>(
+    at: Node<'t>,
+    name: &str,
+    code: &'t [u8],
+) -> Option<SmallVec<[Binding<'t>; 2]>> {
+    with_scope(at, code, |ctx| ctx.bindings(name))
+}
+
+/// The one binding of the Go local `name` in the outermost function around
+/// `at`, when nothing writes through its address either.
+pub(crate) fn sole_local_binding<'t>(
+    at: Node<'t>,
+    name: &str,
+    code: &'t [u8],
+) -> Option<Binding<'t>> {
+    with_scope(at, code, |ctx| ctx.sole_value(name)).flatten()
+}
+
+fn with_scope<'t, R>(at: Node<'t>, code: &'t [u8], f: impl FnOnce(&Ctx<'t, 't>) -> R) -> Option<R> {
+    let scope = outer_function(at)?;
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+        return None;
+    }
+    // Binding lookups never resolve a package.
+    static NO_IMPORTS: std::sync::OnceLock<Imports> = std::sync::OnceLock::new();
+    Some(f(&Ctx {
+        code,
+        imports: NO_IMPORTS.get_or_init(Imports::new),
+        scope,
+    }))
+}
+
+/// Locals of the outermost function around `at` that hold the token or the
+/// claims of a parse `go.auth.jwt_unverified_parse` reports, each with the
+/// byte after which it holds them.  Empty when no such parse is in view.
+pub(crate) fn unverified_claim_holders(at: Node, code: &[u8]) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let Some(root) = std::iter::successors(Some(at), |n| n.parent()).last() else {
+        return out;
+    };
+    let imports = jwt_imports(root, code);
+    let Some(scope) = outer_function(at) else {
+        return out;
+    };
+    if imports.is_empty() || scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+        return out;
+    }
+    let ctx = Ctx {
+        code,
+        imports: &imports,
+        scope,
+    };
+    for call in descendants(scope).filter(|n| n.kind() == "call_expression") {
+        if !ctx
+            .method(call)
+            .is_some_and(|(_, m)| matches!(m, "ParseUnverified" | "ParseInsecure" | "WithVerify"))
+        {
+            continue;
+        }
+        let mut holders = SmallVec::new();
+        if ctx.unverified_parse_with(call, Some(&mut holders)) {
+            out.extend(holders.into_iter().map(|(n, after)| (n.to_string(), after)));
+        }
+    }
+    out
+}
+
+/// Names holding an unverified token or its claims, with the byte after
+/// which they hold them.
+type Holders<'a> = SmallVec<[(&'a str, usize); 4]>;
 
 struct Ctx<'a, 't> {
     code: &'a [u8],
@@ -449,7 +528,10 @@ where
                     if n.children_by_field_name("name", &mut w)
                         .any(|id| self.text(id) == name)
                     {
-                        out.push(Binding::Opaque);
+                        out.push(match n.child_by_field_name("type") {
+                            Some(t) if n.kind() == "parameter_declaration" => Binding::Param(t),
+                            _ => Binding::Opaque,
+                        });
                     }
                 }
                 "short_var_declaration" | "assignment_statement" => {
@@ -468,10 +550,12 @@ where
                         if t.kind() != "identifier" || self.text(*t) != name {
                             continue;
                         }
-                        let value = (plain && values.len() == targets.len())
-                            .then(|| values.get(i).copied())
-                            .flatten();
-                        out.push(value.map_or(Binding::Opaque, Binding::Value));
+                        out.push(match values.as_slice() {
+                            _ if !plain => Binding::Opaque,
+                            [one] if targets.len() > 1 => Binding::Result(*one, i),
+                            _ if values.len() == targets.len() => Binding::Value(values[i]),
+                            _ => Binding::Opaque,
+                        });
                     }
                 }
                 "var_spec" | "const_spec" => {
@@ -488,6 +572,8 @@ where
                         }
                         out.push(if values.len() == names.len() {
                             Binding::Value(values[i])
+                        } else if let [one] = values.as_slice() {
+                            Binding::Result(*one, i)
                         } else if values.is_empty()
                             && let Some(t) = n.child_by_field_name("type")
                         {
@@ -633,6 +719,12 @@ where
     // ── go.auth.jwt_unverified_parse ────────────────────────────────────
 
     fn unverified_parse(&self, call: Node<'t>) -> bool {
+        self.unverified_parse_with(call, None)
+    }
+
+    /// [`Self::unverified_parse`], also collecting into `holders` the locals
+    /// that hold the token or its claims.
+    fn unverified_parse_with(&self, call: Node<'t>, holders: Option<&mut Holders<'a>>) -> bool {
         let Some((receiver, method)) = self.method(call) else {
             return false;
         };
@@ -678,7 +770,7 @@ where
         let claims_arg = (method == "ParseUnverified")
             .then(|| call_args(parse_call).get(1).copied())
             .flatten();
-        self.claims_trusted(parse_call, jwt_go_token, claims_arg)
+        self.claims_trusted(parse_call, jwt_go_token, claims_arg, holders)
     }
 
     /// Whether the scope verifies a token by some other call: a jwt-go style
@@ -742,6 +834,7 @@ where
         call: Node<'t>,
         jwt_go_token: bool,
         claims_arg: Option<Node<'t>>,
+        mut holders: Option<&mut Holders<'a>>,
     ) -> bool {
         let end = call.end_byte();
         // Names holding the token or its claims, whether each is a jwt-go
@@ -770,6 +863,9 @@ where
                 continue;
             }
             seen.push(name);
+            if let Some(holders) = holders.as_deref_mut() {
+                holders.push((name, after));
+            }
             for u in self.uses_after(name, after) {
                 let value = if token {
                     let Some(sel) = selector_of(u) else {

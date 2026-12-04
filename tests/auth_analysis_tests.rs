@@ -1682,3 +1682,83 @@ fn go_sql_untested_membership_lookup_flags() {
         "go.auth.missing_ownership_check",
     );
 }
+
+const CLIENT_AUTHZ: &str = "go.auth.client_controlled_authorization";
+
+/// A role read from a request header decides who may run the `DELETE`.
+#[test]
+fn go_client_role_header_flags() {
+    assert_lines("go_client_role_header_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// gin: a query flag named for a privilege, through a bool local.
+#[test]
+fn go_client_role_query_flag_flags() {
+    assert_lines("go_client_role_query_flag_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// A cookie value grants the branch that answers; the 403 follows it.
+#[test]
+fn go_client_role_cookie_flags() {
+    assert_lines("go_client_role_cookie_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// Middleware: the granted side hands the request to the wrapped handler.
+#[test]
+fn go_client_role_middleware_flags() {
+    assert_lines("go_client_role_middleware_missing.go", CLIENT_AUTHZ, &[9]);
+}
+
+/// echo: a header accepted in place of the stored admin bit.
+#[test]
+fn go_client_role_or_bypass_flags() {
+    assert_lines("go_client_role_or_bypass_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// The role claim of a token parsed without its signature is client data.
+/// The parse itself is the JWT rule's finding, on its own line.
+#[test]
+fn go_client_role_unverified_claim_flags() {
+    let file = "go_client_role_unverified_claim_missing.go";
+    assert_lines(file, CLIENT_AUTHZ, &[22]);
+    assert_lines(file, "go.auth.jwt_unverified_parse", &[15]);
+}
+
+/// A role from the caller's users row, from a verified token, or from the
+/// request context that middleware fills is the server's.
+#[test]
+fn go_client_role_server_side_origins_are_clean() {
+    for file in [
+        "go_client_role_session_clean.go",
+        "go_client_role_verified_claim_clean.go",
+        "go_client_role_context_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A proxy identity header is the deployment's; a flag that names no
+/// privilege is a feature switch.
+#[test]
+fn go_client_role_proxy_and_flag_are_clean() {
+    for file in [
+        "go_client_role_proxy_header_clean.go",
+        "go_client_role_feature_flag_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A header value overwritten by a lookup is no longer the request's, a
+/// role being granted to someone else is not the caller's claim, and a test
+/// that lets an ordinary role through decides no privilege.
+#[test]
+fn go_client_role_overwritten_and_target_role_are_clean() {
+    for file in [
+        "go_client_role_overwritten_clean.go",
+        "go_client_role_target_role_clean.go",
+        "go_client_role_any_role_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
