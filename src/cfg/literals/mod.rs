@@ -28,7 +28,7 @@ pub(super) use argument_shapes::{
 };
 pub(super) use call_nodes::{
     call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
-    find_chained_gated_sink_call, find_chained_inner_call, go_chain_has_sink_above,
+    find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
     walk_chain_inner_call_args,
 };
 pub(super) use constant_values::{

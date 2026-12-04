@@ -895,18 +895,17 @@ pub(in crate::cfg) fn push_node<'a>(
             // inner gate is the same sink class (`sqlx::query(sql).bind(v)`).
             // A different-cap inner gate (`File::create(p).unwrap().write_all(..)`)
             // must not displace the outer sink's argument scan.  Go also keeps
-            // the scan when another level of the chain is a sink of its own.
+            // the scan unless the inner gate can judge the whole statement.
             !inner_gates.is_empty()
                 && (lang == "python"
                     || inner_gates
                         .iter()
                         .any(|g| matches!(g.label, DataLabel::Sink(c) if c.intersects(outer_caps))))
                 && (lang != "go"
-                    || !literals::go_chain_has_sink_above(
+                    || literals::go_chain_gate_covers_statement(
+                        scope.unwrap_or(ast),
                         outer,
                         inner,
-                        &inner_callee_text,
-                        outer_caps,
                         code,
                         extra,
                     ))
