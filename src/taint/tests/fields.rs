@@ -532,3 +532,144 @@ fn field_stored_by_a_helper_that_returns_the_object_stays_tainted() {
         "the stored value is still reachable through the returned object"
     );
 }
+
+// Rust local maps keyed by literals and vectors with known contents keep one
+// heap slot per element.  `headers.get(..)` is the source and
+// `std::fs::read_to_string` the sink in each fixture.
+
+const RUST_USER: &str =
+    "    let user = headers.get(\"f\").unwrap().to_str().unwrap().to_string();\n";
+
+fn rust_fixture(params: &str, body: &str) -> String {
+    format!(
+        "use std::collections::HashMap;\npub fn h(headers: &http::HeaderMap{params}) {{\n{RUST_USER}{body}}}\n"
+    )
+}
+
+#[test]
+fn rust_map_read_of_other_literal_key_is_clean() {
+    let src = rust_fixture(
+        "",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
+    );
+    assert_taint_clean("rust", &src);
+}
+
+#[test]
+fn rust_map_inline_source_under_other_key_is_clean() {
+    let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"user\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
+    assert_taint_clean("rust", src);
+}
+
+#[test]
+fn rust_map_read_of_same_literal_key_is_tainted() {
+    let src = rust_fixture(
+        "",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get(\"user\").unwrap();\n    let _ = std::fs::read_to_string(p);\n",
+    );
+    assert_taint_fires("rust", &src);
+}
+
+#[test]
+fn rust_map_inline_source_read_back_is_tainted() {
+    let src = "use std::collections::HashMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    let p = m.get(\"user\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
+    assert_taint_fires("rust", src);
+}
+
+#[test]
+fn rust_map_read_through_non_literal_key_is_tainted() {
+    for key in ["k", "&key"] {
+        let src = rust_fixture(
+            ", k: &str",
+            &format!(
+                "    let key = \"safe\";\n    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n    let p = m.get({key}).unwrap();\n    let _ = std::fs::read_to_string(p);\n"
+            ),
+        );
+        assert_taint_fires("rust", &src);
+    }
+}
+
+#[test]
+fn rust_map_iteration_is_tainted() {
+    let src = rust_fixture(
+        "",
+        "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    for v in m.values() {\n        let _ = std::fs::read_to_string(v);\n    }\n",
+    );
+    assert_taint_fires("rust", &src);
+}
+
+#[test]
+fn rust_map_that_escapes_keeps_whole_container_taint() {
+    let tails = [
+        // Passed by `&mut` to a helper that may move values between keys.
+        "    shuffle(&mut m);\n",
+        // Captured by a closure.
+        "    let mut f = || { let u = m.remove(\"user\").unwrap(); m.insert(\"safe\", u); };\n    f();\n",
+        // Captured by a closure passed straight to a call.
+        "    (0..1).for_each(|_| { let u = m.remove(\"user\").unwrap(); m.insert(\"safe\", u); });\n",
+        // Borrowed into another binding.
+        "    let alias = &mut m;\n    let u = alias.remove(\"user\").unwrap();\n    alias.insert(\"safe\", u);\n",
+    ];
+    for tail in tails {
+        let src = rust_fixture(
+            "",
+            &format!(
+                "    let mut m: HashMap<&str, String> = HashMap::new();\n    m.insert(\"user\", user);\n    m.insert(\"safe\", \"/files/report.txt\".to_string());\n{tail}    let p = m.get(\"safe\").unwrap();\n    let _ = std::fs::read_to_string(p);\n"
+            ),
+        );
+        let src = format!(
+            "{src}fn shuffle(m: &mut HashMap<&'static str, String>) {{\n    let u = m.remove(\"user\").unwrap();\n    m.insert(\"safe\", u);\n}}\n"
+        );
+        assert_taint_fires("rust", &src);
+    }
+}
+
+#[test]
+fn rust_vec_read_after_tainted_element_removed_is_clean() {
+    let src = rust_fixture(
+        "",
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    paths.push(\"/safe/fallback.txt\".to_string());\n    paths.remove(1);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    );
+    assert_taint_clean("rust", &src);
+}
+
+#[test]
+fn rust_vec_read_of_element_shifted_by_remove_is_tainted() {
+    let src = rust_fixture(
+        "",
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    paths.remove(0);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    );
+    assert_taint_fires("rust", &src);
+}
+
+#[test]
+fn rust_vec_with_unmodelled_writes_keeps_whole_container_taint() {
+    let bodies = [
+        // Iteration reads every element.
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    for p in paths.iter() {\n        let _ = std::fs::read_to_string(p);\n    }\n",
+        // A closure reorders the elements.
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    let mut rot = || paths.rotate_left(1);\n    rot();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        // An insert inside a loop runs an unknown number of times.
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    for _ in 0..2 {\n        paths.insert(0, user.clone());\n    }\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        // A method outside the model.
+        "    let mut paths = Vec::new();\n    paths.push(\"/safe\".to_string());\n    paths.push(user);\n    let _ = std::fs::read_to_string(paths.join(\"/\"));\n",
+        // A removal at a position that is not a literal.
+        "    let mut paths = vec![\"/safe/default.txt\".to_string()];\n    paths.push(user);\n    let i = paths.len() - 2;\n    paths.remove(i);\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    ];
+    for body in bodies {
+        assert_taint_fires("rust", &rust_fixture("", body));
+    }
+}
+
+#[test]
+fn rust_vec_literal_element_taint_is_kept() {
+    let bodies = [
+        "    let paths = vec![user];\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let paths = vec![\"/safe\".to_string(), user.clone()];\n    let path = &paths[1];\n    let _ = std::fs::read_to_string(path);\n",
+        "    let paths = vec![user.clone()];\n    let path = paths.first().unwrap();\n    let _ = std::fs::read_to_string(path);\n",
+        "    let mut paths = vec![user, \"/safe\".to_string()];\n    paths.pop();\n    let path = &paths[0];\n    let _ = std::fs::read_to_string(path);\n",
+    ];
+    for body in bodies {
+        assert_taint_fires("rust", &rust_fixture("", body));
+    }
+}

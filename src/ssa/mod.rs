@@ -29,6 +29,7 @@ pub mod ir;
 pub mod lower;
 pub mod param_points_to;
 pub mod pointsto;
+pub(crate) mod rust_collections;
 pub mod static_map;
 pub mod type_facts;
 pub mod xml_config;

@@ -877,6 +877,15 @@ pub(in crate::cfg) fn push_node<'a>(
         call_ast = Some(inner);
         rust_call_rebound = true;
     }
+    // Rust collection shape of the call whose arguments the node records.
+    // It is dropped below if a later rule rebinds `call_ast`.
+    let rust_collection_site = if lang == "rust" {
+        call_ast.and_then(|c| {
+            crate::cfg::rust_collections::rust_collection_call(c, code).map(|s| (c.id(), s))
+        })
+    } else {
+        None
+    };
 
     // Rust `sqlx::query(sql).bind(v).fetch_all(pool)` takes the same route: the
     // head classifies as the SQL sink and the outermost call is `.fetch_all`.
@@ -2882,6 +2891,9 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    let rust_collection = rust_collection_site
+        .filter(|(id, _)| call_ast.is_some_and(|c| c.id() == *id))
+        .map(|(_, shape)| shape);
     let mut condition_vars = condition_vars;
     if matches!(lookup_node(lang, ast), Kind::If) {
         condition_vars.extend(elem_reads.iter().map(|e| e.to_string()));
@@ -2922,6 +2934,7 @@ pub(in crate::cfg) fn push_node<'a>(
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
+            rust_collection,
             receiver_decl_type,
         },
         taint: TaintMeta {
@@ -3049,6 +3062,7 @@ pub(in crate::cfg) fn push_node<'a>(
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
+            rust_collection,
             receiver_decl_type,
             receiver_decl_class,
         },
