@@ -53,6 +53,12 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         callee
     };
 
+    let callee = if matches!(lang, "rust" | "rs") {
+        rust_unwrapped_read_callee(callee)
+    } else {
+        callee
+    };
+
     let normalized = callee
         .rsplit("::")
         .next()
@@ -64,6 +70,33 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(normalized))
         .map(|(_, positions)| *positions)
+}
+
+/// A Rust read whose `io::Result` is unwrapped in the same expression,
+/// `file.read_to_end(&mut buf).unwrap()`, is one call node named by the
+/// whole chain.  The read is the call before the `.unwrap` or `.expect`:
+/// return its callee (`file.read_to_end`) so the output-argument lookup
+/// sees it.  Any other callee is returned unchanged.
+fn rust_unwrapped_read_callee(callee: &str) -> &str {
+    let Some(inner) = callee
+        .strip_suffix(".unwrap")
+        .or_else(|| callee.strip_suffix(".expect"))
+    else {
+        return callee;
+    };
+    let Some(args) = inner.strip_suffix(')') else {
+        return callee;
+    };
+    let mut depth = 0usize;
+    for (i, c) in args.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => return &inner[..i],
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    callee
 }
 
 #[cfg(not(feature = "dynamic"))]

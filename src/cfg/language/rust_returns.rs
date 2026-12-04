@@ -3,15 +3,18 @@
 //! The literal tail of a function body (`fn cmd(_: &str) -> &'static str {
 //! "date" }`) lowers to a node that reads and defines nothing, so SSA drops
 //! it and takes the return value from the instruction before it, often a
-//! parameter.  [`mark_literal_tail_return`] makes that node a `Return` of the
-//! literal.
+//! parameter.  [`mark_tail_returns`] makes that node a `Return` of the
+//! literal, and does the same for the other tails SSA would misread: a tail
+//! that only reads names, and the arm tails of an `if` or `match` that gives
+//! the function its value.
 //!
 //! [`mark_constant_call_uses`] finds the calls in a file that can only reach
 //! such a function and records on each CFG node the names it passes only to
 //! them.  Those names cannot reach the value the node computes.
 
+use crate::cfg::language::rust_value_branch::value_tails;
 use crate::cfg::literals::{extract_rust_format_macro_named_idents, is_syntactic_literal};
-use crate::cfg::{BodyCfg, Cfg, NodeIndex, StmtKind, collect_idents_with_paths, text_of};
+use crate::cfg::{BodyCfg, Cfg, NodeIndex, NodeInfo, StmtKind, collect_idents_with_paths, text_of};
 use crate::labels::DataLabel;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -53,31 +56,316 @@ fn literal_tail<'a>(block: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
     is_syntactic_literal(tail, code).then_some(tail)
 }
 
-/// Turn the node built for the literal tail of a function body into a
-/// `Return` of that literal, so SSA returns the literal instead of the last
-/// value computed before it.
-pub(in crate::cfg) fn mark_literal_tail_return(
+/// How a node that gives the function its value becomes a `Return`.
+enum TailReturn {
+    /// A literal or another value that reads nothing: SSA returns a constant.
+    Constant(Option<String>),
+    /// `None`, which the CFG records as a read of a name.
+    NoneVariant,
+    /// A call that builds a constant, or an expression that only reads
+    /// names: SSA returns the value the node computes.
+    Value,
+}
+
+/// Turn the nodes that give a function body its value into returns.
+///
+/// SSA takes the return value of a block that falls off the end of the
+/// function from the last value computed in it.  A literal tail computes
+/// nothing, so that is an earlier value, often a parameter (`fn cmd(_: &str)
+/// -> &'static str { "date" }`), and so is a tail that only reads a name
+/// (`{ log("x"); a }` returns the log call, `fn f(a, b) { a }` returns `b`).
+/// When the tail is an `if` or `match`, its arms join at the end, where SSA
+/// has no return value at all and the summary keeps every parameter.
+///
+/// Each tail that is a literal, `None`, a value [`is_constant_value`] builds
+/// from literals, or an expression that only reads names becomes a `Return`
+/// of that value.  A name read must be one of `params`, `self` or a name some
+/// node of the function defines: a binding the CFG does not model (`if let
+/// S { path, .. } = r { path }`) would otherwise read as a free variable,
+/// unrelated to the parameters.  A call that is the body's own tail is left
+/// alone: it is the last value computed.  When an arm ends in anything else
+/// (a call that reads a name, a macro), no node changes, because the arms
+/// left in place could then be a single path into the end and get a wrong
+/// value there.  A standard macro that never returns (`unreachable!()`)
+/// gives no value and does not stop the others.
+pub(in crate::cfg) fn mark_tail_returns(
     g: &mut Cfg,
     body: Node,
     exits: &[NodeIndex],
+    params: &[String],
     code: &[u8],
 ) {
-    let Some(tail) = literal_tail(body, code) else {
+    if body.kind() != "block" {
+        return;
+    }
+    let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
+    else {
         return;
     };
-    let span = (tail.start_byte(), tail.end_byte());
-    for &idx in exits {
-        let info = &mut g[idx];
-        if info.ast.span == span
-            && info.kind == StmtKind::Seq
-            && info.taint.uses.is_empty()
-            && info.taint.defines.is_none()
-            && info.taint.labels.is_empty()
-        {
-            info.kind = StmtKind::Return;
-            info.taint.const_text = text_of(tail, code);
+    let mut marks: Vec<(NodeIndex, TailReturn)> = Vec::with_capacity(tails.len());
+    let mut defined: Option<HashSet<String>> = None;
+    for tail in tails {
+        let own = tail.parent() == Some(body);
+        if !own && is_diverging_macro(tail, code) {
+            continue;
+        }
+        let span = (tail.start_byte(), tail.end_byte());
+        let mark = exits
+            .iter()
+            .copied()
+            .find(|&idx| g[idx].ast.span == span)
+            .and_then(|idx| tail_return(&g[idx], tail, code, own).map(|m| (idx, m)))
+            .filter(|(idx, m)| {
+                !matches!(m, TailReturn::Value)
+                    || g[*idx].call.callee.is_some()
+                    || reads_only_defined(g, tail, code, params, &mut defined)
+            });
+        match mark {
+            Some(m) => marks.push(m),
+            None if own => {}
+            None => return,
         }
     }
+    for (idx, mark) in marks {
+        let info = &mut g[idx];
+        info.kind = StmtKind::Return;
+        match mark {
+            TailReturn::Constant(text) => info.taint.const_text = text,
+            TailReturn::NoneVariant => {
+                info.taint.uses.clear();
+                info.taint.const_text = Some("None".to_string());
+            }
+            TailReturn::Value => {}
+        }
+    }
+}
+
+/// True when every variable `tail` names is one of `params`, `self`, or
+/// defined by some node of `g` (collected into `defined` on first use).
+/// Field names are not variables, though the CFG lists them as uses.
+fn reads_only_defined(
+    g: &Cfg,
+    tail: Node,
+    code: &[u8],
+    params: &[String],
+    defined: &mut Option<HashSet<String>>,
+) -> bool {
+    let defined = defined.get_or_insert_with(|| {
+        g.node_weights()
+            .flat_map(|n| n.taint.defines.iter().chain(n.taint.extra_defines.iter()))
+            .cloned()
+            .collect()
+    });
+    let mut stack = vec![tail];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" {
+            let Ok(name) = n.utf8_text(code) else {
+                return false;
+            };
+            if !params.iter().any(|p| p == name) && !defined.contains(name) {
+                return false;
+            }
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    true
+}
+
+/// How the node `info` built for `tail` becomes a `Return`, or `None` when
+/// it cannot.  `own` is true for the body's own tail.
+fn tail_return(info: &NodeInfo, tail: Node, code: &[u8], own: bool) -> Option<TailReturn> {
+    if info.taint.defines.is_some() || !info.taint.labels.is_empty() {
+        return None;
+    }
+    let read_only = info.kind == StmtKind::Seq && info.call.callee.is_none();
+    if read_only && info.taint.uses.is_empty() {
+        let constant = is_syntactic_literal(tail, code) || is_constant_value(tail, code);
+        return constant.then(|| TailReturn::Constant(text_of(tail, code)));
+    }
+    if read_only && tail.kind() == "identifier" && tail.utf8_text(code) == Ok("None") {
+        return Some(TailReturn::NoneVariant);
+    }
+    if read_only && only_reads_names(tail) {
+        return Some(TailReturn::Value);
+    }
+    // A call node keeps its call; only one that builds a constant changes
+    // kind, so nothing that looks for calls loses a real one.
+    if !own && info.kind == StmtKind::Call && is_constant_value(tail, code) {
+        return Some(TailReturn::Value);
+    }
+    None
+}
+
+/// True when `expr` reads names and computes from them without a call, a
+/// macro or a closure, which the CFG may build as nodes of their own.
+fn only_reads_names(expr: Node) -> bool {
+    let mut stack = vec![expr];
+    while let Some(n) = stack.pop() {
+        if !matches!(
+            n.kind(),
+            "identifier"
+                | "self"
+                | "field_identifier"
+                | "integer_literal"
+                | "string_literal"
+                | "string_content"
+                | "escape_sequence"
+                | "field_expression"
+                | "reference_expression"
+                | "mutable_specifier"
+                | "index_expression"
+                | "range_expression"
+                | "parenthesized_expression"
+                | "unary_expression"
+                | "binary_expression"
+                | "tuple_expression"
+                | "type_cast_expression"
+                | "primitive_type"
+                | "try_expression"
+        ) {
+            return false;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).filter(|c| !c.is_extra()));
+    }
+    true
+}
+
+/// Standard macros that never yield a value.
+const DIVERGING_STD_MACROS: &[&str] = &["panic", "todo", "unimplemented", "unreachable"];
+
+/// True when `tail` invokes a macro from [`DIVERGING_STD_MACROS`] whose name
+/// the file does not rebind with `macro_rules!` or a `use`.
+fn is_diverging_macro(tail: Node, code: &[u8]) -> bool {
+    if tail.kind() != "macro_invocation" {
+        return false;
+    }
+    let Some(name) = tail
+        .child_by_field_name("macro")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let qualified = name
+        .strip_prefix("std::")
+        .or_else(|| name.strip_prefix("core::"));
+    let bare = qualified.unwrap_or(name);
+    if !DIVERGING_STD_MACROS.contains(&bare) {
+        return false;
+    }
+    if qualified.is_some() {
+        return true;
+    }
+    let mut root = tail;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let rebinds = match n.kind() {
+            "macro_definition" => n
+                .child_by_field_name("name")
+                .is_some_and(|m| m.utf8_text(code) == Ok(bare)),
+            "identifier" => {
+                n.utf8_text(code) == Ok(bare)
+                    && std::iter::successors(n.parent(), |p| p.parent())
+                        .any(|p| p.kind() == "use_declaration")
+            }
+            _ => false,
+        };
+        if rebinds {
+            return false;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    true
+}
+
+/// Last segments of std paths whose call builds an owned or wrapped value
+/// from its arguments and reads nothing else.
+const STD_VALUE_CONSTRUCTORS: &[&str] = &[
+    "Arc::new",
+    "Box::new",
+    "Cow::from",
+    "OsString::from",
+    "Path::new",
+    "PathBuf::from",
+    "Rc::new",
+    "String::from",
+    "String::new",
+    "Vec::from",
+    "Vec::new",
+];
+
+/// True when `expr` builds its value from literals alone: a literal, `None`,
+/// `()`, a variant or tuple struct constructor (`Some(..)`, `Ok(..)`,
+/// `Cow::Borrowed(..)`), a std constructor from [`STD_VALUE_CONSTRUCTORS`] or
+/// a method call on such a value (`"x".to_string()`, `"/home".into()`), with
+/// every receiver and argument built the same way.  Any name (a local, a
+/// parameter, a constant, a static), any other call and any macro rejects
+/// it: those can read what the function stored earlier.
+fn is_constant_value(expr: Node, code: &[u8]) -> bool {
+    let mut stack = vec![expr];
+    while let Some(n) = stack.pop() {
+        if n.is_extra() || is_syntactic_literal(n, code) {
+            continue;
+        }
+        match n.kind() {
+            "char_literal" | "unit_expression" => {}
+            "identifier" if n.utf8_text(code) == Ok("None") => {}
+            "parenthesized_expression" | "arguments" => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            "reference_expression" => match n.child_by_field_name("value") {
+                Some(v) => stack.push(v),
+                None => return false,
+            },
+            "call_expression" => {
+                let (Some(f), Some(args)) = (
+                    n.child_by_field_name("function"),
+                    n.child_by_field_name("arguments"),
+                ) else {
+                    return false;
+                };
+                let callee_ok = match f.kind() {
+                    "field_expression" => match f.child_by_field_name("value") {
+                        Some(receiver) => {
+                            stack.push(receiver);
+                            true
+                        }
+                        None => false,
+                    },
+                    "identifier" => f.utf8_text(code).is_ok_and(is_constructor_name),
+                    "scoped_identifier" => {
+                        let path = f.utf8_text(code).unwrap_or_default();
+                        let mut segments = path.rsplit("::");
+                        let last = segments.next().unwrap_or_default();
+                        let owner = segments.next().unwrap_or_default();
+                        is_constructor_name(last)
+                            || STD_VALUE_CONSTRUCTORS
+                                .iter()
+                                .any(|c| c.split_once("::") == Some((owner, last)))
+                    }
+                    _ => false,
+                };
+                if !callee_ok {
+                    return false;
+                }
+                stack.push(args);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A variant or tuple struct name (`Some`, `Borrowed`).  An all-caps name
+/// is a constant or static, which may hold a function pointer.
+fn is_constructor_name(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase) && name.chars().any(char::is_lowercase)
 }
 
 /// True when `func`, a Rust `function_item`, returns a literal on every path:

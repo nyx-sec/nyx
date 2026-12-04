@@ -2,7 +2,7 @@ use crate::cfg::blocks::push_pass_node;
 use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
-use crate::cfg::language::rust_returns::mark_literal_tail_return;
+use crate::cfg::language::rust_returns::mark_tail_returns;
 use crate::cfg::language::rust_value_branch::{define_value_arm_tails, value_branch_binding};
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
@@ -1236,7 +1236,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                 mark_implicit_return(&mut fn_graph, body_ast, &body_exits, lang, code);
             }
             if lang == "rust" {
-                mark_literal_tail_return(&mut fn_graph, body_ast, &body_exits, code);
+                mark_tail_returns(&mut fn_graph, body_ast, &body_exits, &param_names, code);
             }
 
             // ── 3) Wire exits to Exit node ────────────────────────────────────

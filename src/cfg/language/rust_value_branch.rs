@@ -81,6 +81,15 @@ pub(in crate::cfg) fn value_branch_binding<'a>(
     })
 }
 
+/// The tail expressions that give the value of `expr`, an `if`, `match` or
+/// block, or `None` when one of them does not lower to a single node of its
+/// own span.
+pub(in crate::cfg) fn value_tails(expr: Node<'_>) -> Option<Vec<Node<'_>>> {
+    let mut tails = Vec::new();
+    let mut arm_budget = MAX_VALUE_MATCH_ARMS;
+    collect_value_tails(expr, &mut tails, &mut arm_budget).then_some(tails)
+}
+
 /// Collect the expressions whose value an `if`, `match` or block yields.
 /// Returns false when one of them is a construct the branch lowering does
 /// not build as one node spanning exactly that expression.
