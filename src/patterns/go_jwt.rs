@@ -8,10 +8,13 @@
 //!
 //! Each rule reports one contract:
 //!
-//! * `go.auth.jwt_unverified_parse`: the claims of a token parsed without a
-//!   signature check (`Parser.ParseUnverified`, jwx `ParseInsecure` or
-//!   `WithVerify(false)`) are read, and the function never verifies a token.
-//!   Reading only the header (`kid`, `alg`) to pick a key is not reported.
+//! * `go.auth.jwt_unverified_parse`: a token is parsed without a signature
+//!   check (`Parser.ParseUnverified`, jwx `ParseInsecure` or
+//!   `WithVerify(false)`), the function reads its subject, token id or a
+//!   private claim, or passes the claims on, and it never verifies a token.
+//!   Reading only the header (`kid`, `alg`) or the time, issuer and audience
+//!   claims (a key lookup, a client checking expiry) is not reported, nor is
+//!   a parse helper that returns the token or claims to its caller.
 //! * `go.auth.jwt_none_algorithm`: a keyfunc returns
 //!   `UnsafeAllowNoneSignatureType`, so unsigned `alg: none` tokens pass.
 //! * `go.auth.jwt_parse_error_ignored`: the error of `Parse` or
@@ -23,8 +26,8 @@
 //!   verification algorithm (HMAC with a public key, for one).
 //!
 //! When a value the check needs cannot be seen in the file (a keyfunc or
-//! parser passed in, options spread from a slice, a token handed to another
-//! function) the rule stays silent.
+//! parser passed in or handed out, options spread from a slice, a verified
+//! token handed to code that may read `token.Valid`) the rule stays silent.
 
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
@@ -91,6 +94,9 @@ pub(super) const UNPINNED_ALGORITHM_PATTERN: Pattern = Pattern {
     confidence: Confidence::Medium,
 };
 
+/// Size limit of the function a call is judged in.
+const MAX_SCOPE_BYTES: usize = 64 * 1024;
+
 /// Whether `rule_id` is one of the rules gated by [`confirms`].
 pub(crate) fn is_rule(rule_id: &str) -> bool {
     matches!(
@@ -109,10 +115,17 @@ pub(crate) fn confirms(rule_id: &str, vuln: Node, code: &[u8]) -> bool {
     if imports.is_empty() {
         return false;
     }
+    let scope = outer_function(vuln).unwrap_or(root);
+    // Each check walks the enclosing function a few times, once per call it
+    // judges.  A function this large is generated code; the rules stay
+    // silent there rather than go quadratic.
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES {
+        return false;
+    }
     let ctx = Ctx {
         code,
         imports: &imports,
-        scope: outer_function(vuln).unwrap_or(root),
+        scope,
     };
     match rule_id {
         UNVERIFIED_PARSE => ctx.unverified_parse(vuln),
@@ -224,12 +237,27 @@ fn outer_function(n: Node) -> Option<Node> {
         .last()
 }
 
+/// Named nodes under `root` (itself included) in document order, walked with
+/// one cursor: the rules walk a function once per question asked.
 fn descendants(root: Node) -> impl Iterator<Item = Node> {
-    let mut pending = vec![root];
+    let mut cursor = root.walk();
+    let mut done = false;
     std::iter::from_fn(move || {
-        let node = pending.pop()?;
-        pending.extend(node.named_children(&mut node.walk()));
-        Some(node)
+        while !done {
+            let node = cursor.node();
+            if !cursor.goto_first_child() {
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if node.is_named() {
+                return Some(node);
+            }
+        }
+        None
     })
 }
 
@@ -259,6 +287,71 @@ fn call_args(call: Node) -> SmallVec<[Node; 4]> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `x` for `&x` and `(x)`.
+fn strip_address(n: Node) -> Node {
+    let n = unparen(n);
+    if n.kind() == "unary_expression" {
+        n.child_by_field_name("operand").map_or(n, unparen)
+    } else {
+        n
+    }
+}
+
+/// The selector expression `n` is the operand of (`n.field`).
+fn selector_of(n: Node) -> Option<Node> {
+    n.parent().filter(|p| {
+        p.kind() == "selector_expression"
+            && p.child_by_field_name("operand").map(|o| o.id()) == Some(n.id())
+    })
+}
+
+/// Fields and methods of a claims value that read the registered time,
+/// issuer or audience claims (jwt-go claims types and the jwx token).  The
+/// jwt-go v3/v4 `Verify*` claim checks among them look at no signature.
+const ROUTING_CLAIMS: &[&str] = &[
+    "Audience",
+    "Expiration",
+    "ExpiresAt",
+    "GetAudience",
+    "GetExpirationTime",
+    "GetIssuedAt",
+    "GetIssuer",
+    "GetNotBefore",
+    "IssuedAt",
+    "Issuer",
+    "NotBefore",
+    "Valid",
+    "VerifyAudience",
+    "VerifyExpiresAt",
+    "VerifyIssuedAt",
+    "VerifyIssuer",
+    "VerifyNotBefore",
+];
+
+/// The same claims as map keys.
+const ROUTING_CLAIM_KEYS: &[&str] = &["aud", "exp", "iat", "iss", "nbf"];
+
+/// How a claims value is used.
+enum ClaimsUse<'a> {
+    /// A routing claim is read, or the value is compared with nil.
+    Ignored,
+    /// Returned whole to the caller.
+    Returned,
+    /// Another claim is read, or the value is passed on or stored.
+    Read,
+    /// Copied to a local, whose uses after the byte count instead.
+    Copy(&'a str, usize),
+}
+
+/// How a token or claims value is used as a whole.
+enum WholeUse {
+    /// Compared with nil.
+    Ignored,
+    /// Returned to the caller.
+    Returned,
+    Other,
 }
 
 /// What a name is bound to inside the scope.
@@ -543,7 +636,7 @@ where
         let Some((receiver, method)) = self.method(call) else {
             return false;
         };
-        let (parse_call, header_only_ok) = match method {
+        let (parse_call, jwt_go_token) = match method {
             "ParseUnverified" => {
                 // The name is unique to the jwt-go Parser; a receiver that is
                 // not built in view (a field, a formal) still counts when the
@@ -561,11 +654,10 @@ where
             "ParseInsecure" if self.package(unparen(receiver)) == Some(Library::Jwx) => {
                 (call, false)
             }
-            "WithVerify" if self.package(unparen(receiver)) == Some(Library::Jwx) => {
+            "WithVerify" => {
                 // jwx v2 `jwt.Parse(buf, jwt.WithVerify(false))`.  The v1
                 // `WithVerify(alg, key)` turns verification on.
-                let args = call_args(call);
-                if args.len() != 1 || unparen(args[0]).kind() != "false" {
+                if !self.is_verify_off(call) {
                     return false;
                 }
                 let Some(outer) = call
@@ -586,11 +678,13 @@ where
         let claims_arg = (method == "ParseUnverified")
             .then(|| call_args(parse_call).get(1).copied())
             .flatten();
-        self.result_read(parse_call, header_only_ok, claims_arg)
+        self.claims_trusted(parse_call, jwt_go_token, claims_arg)
     }
 
     /// Whether the scope verifies a token by some other call: a jwt-go style
-    /// `Parse(s, keyfunc)`, a jwx parse with options, or any `*verif*` call.
+    /// `Parse(s, keyfunc)`, a jwx parse with options, or a `*verif*` call.
+    /// Another unverified parse and the jwt-go claim checks
+    /// (`VerifyExpiresAt` and kin) verify nothing.
     fn verifies_elsewhere(&self, unverified: Node<'t>) -> bool {
         descendants(self.scope).any(|n| {
             // The unverified call itself, its options and the calls around it.
@@ -611,52 +705,237 @@ where
             let Some(leaf) = leaf else {
                 return false;
             };
-            leaf.to_ascii_lowercase().contains("verif")
-                || (matches!(leaf, "Parse" | "ParseWithClaims" | "ParseString")
-                    && call_args(n).len() >= 2)
+            let lower = leaf.to_ascii_lowercase();
+            if lower.contains("verif") {
+                return !lower.contains("unverif")
+                    && leaf != "WithVerify"
+                    && !ROUTING_CLAIMS.contains(&leaf);
+            }
+            matches!(leaf, "Parse" | "ParseWithClaims" | "ParseString")
+                && call_args(n).len() >= 2
+                && !call_args(n).iter().any(|a| self.is_verify_off(*a))
         })
     }
 
-    /// Whether the token or claims that `call` produces are read.  With
-    /// `header_only_ok`, uses of `token.Header`, `token.Method` and
-    /// `token.Raw` do not count: a key lookup by `kid` reads only those.
-    fn result_read(
+    /// A jwx v2 `<jwt>.WithVerify(false)` option.
+    fn is_verify_off(&self, arg: Node<'t>) -> bool {
+        let arg = unparen(arg);
+        arg.kind() == "call_expression"
+            && self.method(arg).is_some_and(|(receiver, method)| {
+                method == "WithVerify" && self.package(unparen(receiver)) == Some(Library::Jwx)
+            })
+            && matches!(call_args(arg).as_slice(), [a] if unparen(*a).kind() == "false")
+    }
+
+    /// Whether the function trusts claims of the unverified token `call`
+    /// produces: it reads the subject, the token id or a private claim.
+    /// Header fields (a key lookup by `kid`) and the registered time, issuer
+    /// and audience claims (a client checking expiry, a key picked by
+    /// issuer) do not count.  When the token or its claims are returned
+    /// whole, the function is a parse helper and its caller decides, so the
+    /// rule stays silent.
+    ///
+    /// `jwt_go_token` says the first result is a jwt-go `*Token`, whose
+    /// claims sit in its `Claims` field; a jwx token is its own claims.
+    fn claims_trusted(
         &self,
         call: Node<'t>,
-        header_only_ok: bool,
+        jwt_go_token: bool,
         claims_arg: Option<Node<'t>>,
     ) -> bool {
         let end = call.end_byte();
-        if let Some(arg) = claims_arg.map(unparen) {
-            let arg = if arg.kind() == "unary_expression" {
-                arg.child_by_field_name("operand")
-                    .map(unparen)
-                    .unwrap_or(arg)
-            } else {
-                arg
-            };
-            if arg.kind() == "identifier" && !self.uses_after(self.text(arg), end).is_empty() {
-                return true;
+        // Names holding the token or its claims, whether each is a jwt-go
+        // token, and the byte after which their uses count.
+        let mut pending: SmallVec<[(&'a str, bool, usize); 4]> = SmallVec::new();
+        if let Some(arg) = claims_arg.map(strip_address)
+            && arg.kind() == "identifier"
+        {
+            pending.push((self.text(arg), false, end));
+        }
+        match self.assigned_result(call, 0) {
+            Some(Some(token)) => pending.push((token, jwt_go_token, end)),
+            Some(None) => {}
+            // Dropped as a statement: only the claims argument is left.
+            None if call
+                .parent()
+                .is_some_and(|p| p.kind() == "expression_statement") => {}
+            // Returned or passed on whole.
+            None => return false,
+        }
+        let mut trusted = false;
+        let mut seen: SmallVec<[&str; 4]> = SmallVec::new();
+        while let Some((name, token, after)) = pending.pop() {
+            // Copies of copies are followed a few levels deep.
+            if seen.contains(&name) || seen.len() >= 8 {
+                continue;
+            }
+            seen.push(name);
+            for u in self.uses_after(name, after) {
+                let value = if token {
+                    let Some(sel) = selector_of(u) else {
+                        match self.whole_use(u) {
+                            WholeUse::Ignored => {}
+                            WholeUse::Returned => return false,
+                            WholeUse::Other => match self.copy_target(u) {
+                                Some(Some((local, after))) => pending.push((local, true, after)),
+                                Some(None) => {}
+                                None => trusted = true,
+                            },
+                        }
+                        continue;
+                    };
+                    match sel.child_by_field_name("field").map(|f| self.text(f)) {
+                        Some("Claims") => sel,
+                        Some("Header" | "Method" | "Raw" | "Signature" | "Valid") => continue,
+                        _ => {
+                            trusted = true;
+                            continue;
+                        }
+                    }
+                } else {
+                    u
+                };
+                match self.claims_use(value) {
+                    ClaimsUse::Ignored => {}
+                    ClaimsUse::Returned => return false,
+                    ClaimsUse::Read => trusted = true,
+                    ClaimsUse::Copy(local, after) => pending.push((local, false, after)),
+                }
             }
         }
-        let Some(token) = self.assigned_result(call, 0) else {
-            // Not bound to names: returned, passed on, or used in place.
-            return call
-                .parent()
-                .is_none_or(|p| p.kind() != "expression_statement");
+        trusted
+    }
+
+    /// How a claims value `e` (a claims local, or `token.Claims`) is used.
+    fn claims_use(&self, e: Node<'t>) -> ClaimsUse<'a> {
+        let mut w = e;
+        loop {
+            // `claims.(jwt.MapClaims)`, `(claims)`.
+            while let Some(p) = w.parent().filter(|p| {
+                p.kind() == "parenthesized_expression"
+                    || (p.kind() == "type_assertion_expression"
+                        && p.child_by_field_name("operand").map(|o| o.id()) == Some(w.id()))
+            }) {
+                w = p;
+            }
+            if let Some(sel) = selector_of(w) {
+                let field = sel
+                    .child_by_field_name("field")
+                    .map_or("", |f| self.text(f));
+                if matches!(field, "RegisteredClaims" | "StandardClaims") {
+                    // An embedded claims struct: look at what is read from it.
+                    w = sel;
+                    continue;
+                }
+                return if ROUTING_CLAIMS.contains(&field) {
+                    ClaimsUse::Ignored
+                } else {
+                    ClaimsUse::Read
+                };
+            }
+            break;
+        }
+        let Some(parent) = w.parent() else {
+            return ClaimsUse::Read;
         };
-        let Some(token) = token else {
-            return false;
+        if parent.kind() == "index_expression"
+            && parent.child_by_field_name("operand").map(|o| o.id()) == Some(w.id())
+        {
+            let routing = parent.child_by_field_name("index").is_some_and(|i| {
+                matches!(
+                    i.kind(),
+                    "interpreted_string_literal" | "raw_string_literal"
+                ) && ROUTING_CLAIM_KEYS
+                    .contains(&self.text(i).trim_matches(|c| c == '"' || c == '`'))
+            });
+            return if routing {
+                ClaimsUse::Ignored
+            } else {
+                ClaimsUse::Read
+            };
+        }
+        match self.whole_use(w) {
+            WholeUse::Ignored => return ClaimsUse::Ignored,
+            WholeUse::Returned => return ClaimsUse::Returned,
+            WholeUse::Other => {}
+        }
+        match self.copy_target(w) {
+            Some(Some((local, after))) => ClaimsUse::Copy(local, after),
+            Some(None) => ClaimsUse::Ignored,
+            None => ClaimsUse::Read,
+        }
+    }
+
+    /// The local `w` is copied to by `x := w`, `x = w`, `var x = w` or a
+    /// comma-ok `x, ok := w.(T)`, with the end of that statement.
+    /// `Some(None)` when it goes to `_`, `None` when `w` is not such a value
+    /// or goes to a field or an element.
+    fn copy_target(&self, w: Node<'t>) -> Option<Option<(&'a str, usize)>> {
+        let parent = w.parent().filter(|p| p.kind() == "expression_list")?;
+        let stmt = parent.parent()?;
+        let (targets, values) = match stmt.kind() {
+            "short_var_declaration" | "assignment_statement"
+                if stmt.child_by_field_name("right").map(|r| r.id()) == Some(parent.id()) =>
+            {
+                (
+                    list_items(stmt.child_by_field_name("left")?),
+                    list_items(parent),
+                )
+            }
+            "var_spec" => {
+                let mut cw = stmt.walk();
+                (
+                    stmt.children_by_field_name("name", &mut cw).collect(),
+                    list_items(parent),
+                )
+            }
+            _ => return None,
         };
-        self.uses_after(token, end).iter().any(|u| {
-            let field = u
-                .parent()
-                .filter(|p| p.kind() == "selector_expression")
-                .filter(|p| p.child_by_field_name("operand").map(|o| o.id()) == Some(u.id()))
-                .and_then(|p| p.child_by_field_name("field"))
-                .map(|f| self.text(f));
-            !(header_only_ok && matches!(field, Some("Header" | "Method" | "Raw")))
-        })
+        let i = values.iter().position(|v| v.id() == w.id())?;
+        let comma_ok = values.len() == 1 && w.kind() == "type_assertion_expression";
+        let t = (values.len() == targets.len() || (comma_ok && i == 0))
+            .then(|| targets.get(i))
+            .flatten()
+            .filter(|t| t.kind() == "identifier")?;
+        let name = self.text(*t);
+        Some((name != "_").then_some((name, stmt.end_byte())))
+    }
+
+    /// A use of the token or claims value as a whole.
+    fn whole_use(&self, w: Node<'t>) -> WholeUse {
+        let mut w = w;
+        while let Some(p) = w.parent().filter(|p| {
+            p.kind() == "parenthesized_expression"
+                || (p.kind() == "unary_expression"
+                    && p.child_by_field_name("operator")
+                        .is_some_and(|op| matches!(self.text(op), "&" | "*")))
+        }) {
+            w = p;
+        }
+        let Some(parent) = w.parent() else {
+            return WholeUse::Other;
+        };
+        // `token == nil` reads nothing.
+        if parent.kind() == "binary_expression"
+            && parent
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(self.text(op), "==" | "!="))
+            && parent
+                .named_children(&mut parent.walk())
+                .any(|c| c.kind() == "nil")
+        {
+            return WholeUse::Ignored;
+        }
+        let returned = parent.kind() == "return_statement"
+            || (parent.kind() == "expression_list"
+                && parent
+                    .parent()
+                    .is_some_and(|g| g.kind() == "return_statement"));
+        if returned {
+            WholeUse::Returned
+        } else {
+            WholeUse::Other
+        }
     }
 
     /// The name result `i` of `call` is assigned to.  `None` when the call
@@ -724,7 +1003,7 @@ where
         };
         let args = call_args(call);
         let with_claims = method == "ParseWithClaims";
-        if args.len() < if with_claims { 3 } else { 2 } || self.parser_shape(receiver).is_none() {
+        if args.len() < if with_claims { 3 } else { 2 } {
             return false;
         }
         let token = match self.assigned_result(call, 0) {
@@ -743,17 +1022,15 @@ where
             }
             None => return false,
         };
+        // The call shape is checked first: resolving the receiver walks the
+        // function.
+        if self.parser_shape(receiver).is_none() {
+            return false;
+        }
         let end = call.end_byte();
         // `ParseWithClaims` fills the claims value even when the check fails.
         let mut read = with_claims && {
-            let arg = unparen(args[1]);
-            let arg = if arg.kind() == "unary_expression" {
-                arg.child_by_field_name("operand")
-                    .map(unparen)
-                    .unwrap_or(arg)
-            } else {
-                arg
-            };
+            let arg = strip_address(args[1]);
             arg.kind() == "identifier" && !self.uses_after(self.text(arg), end).is_empty()
         };
         let Some(token) = token else {
@@ -792,6 +1069,9 @@ where
         let Some(&keyfunc) = args.get(kf_index) else {
             return false;
         };
+        if !matches!(unparen(keyfunc).kind(), "func_literal" | "identifier") {
+            return false;
+        }
         let Some(shape) = self.parser_shape(receiver) else {
             return false;
         };
@@ -802,15 +1082,18 @@ where
         } = &shape
         {
             options.extend(built.iter().copied());
-            // v4 `p.ValidMethods = []string{...}` after construction.
+            // v4 `p.ValidMethods = []string{...}` after construction, or the
+            // parser handed to code that may set it.
             if let Some(name) = name
-                && self.uses_after(name, 0).iter().any(|u| {
-                    u.parent().is_some_and(|p| {
-                        p.kind() == "selector_expression"
-                            && p.child_by_field_name("field")
-                                .is_some_and(|f| self.text(f) == "ValidMethods")
+                && self
+                    .uses_after(name, 0)
+                    .iter()
+                    .any(|u| match selector_of(*u) {
+                        Some(sel) => sel
+                            .child_by_field_name("field")
+                            .is_some_and(|f| self.text(f) == "ValidMethods"),
+                        None => self.parser_escapes(*u),
                     })
-                })
             {
                 return false;
             }
@@ -822,6 +1105,25 @@ where
             return false;
         };
         !self.keyfunc_checks_method(func)
+    }
+
+    /// Whether a bare use of a parser name may let other code change the
+    /// parser: passed, returned, copied or stored.  Its own binding and a
+    /// nil comparison do not.
+    fn parser_escapes(&self, u: Node<'t>) -> bool {
+        let Some(parent) = u.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "var_spec" => false,
+            "expression_list" => parent.parent().is_none_or(|stmt| {
+                !(matches!(
+                    stmt.kind(),
+                    "short_var_declaration" | "assignment_statement"
+                ) && stmt.child_by_field_name("left").map(|l| l.id()) == Some(parent.id()))
+            }),
+            _ => !matches!(self.whole_use(u), WholeUse::Ignored),
+        }
     }
 
     /// Every option is visible and none pins the accepted methods.

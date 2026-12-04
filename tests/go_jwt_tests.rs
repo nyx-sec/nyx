@@ -80,6 +80,16 @@ func (s *service) subject(raw string) (string, error) {
 	}
 	return token.Claims.GetSubject()
 }
+
+func Copied(r *http.Request) string {
+	tok, _, err := jwtlib.NewParser().ParseUnverified(r.Header.Get("X-Token"), jwtlib.MapClaims{}) // unverified
+	if err != nil {
+		return ""
+	}
+	t := tok
+	sub, _ := t.Claims.GetSubject()
+	return sub
+}
 "#,
     );
 }
@@ -137,6 +147,116 @@ func WellFormed(raw string) bool {
 }
 
 #[test]
+fn another_unverified_parse_or_claim_check_is_no_verification() {
+    assert_rule_lines(
+        UNVERIFIED,
+        "unverified",
+        r#"package auth
+
+import (
+	"net/http"
+	"time"
+
+	jwtv4 "github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func Login(w http.ResponseWriter, r *http.Request) {
+	p := jwt.NewParser()
+	access, _, err := p.ParseUnverified(r.Header.Get("X-Access"), jwt.MapClaims{}) // unverified
+	if err != nil {
+		return
+	}
+	id, _, err := p.ParseUnverified(r.Header.Get("X-Id"), jwt.MapClaims{}) // unverified
+	if err != nil {
+		return
+	}
+	sub, _ := access.Claims.GetSubject()
+	email, _ := id.Claims.(jwt.MapClaims)["email"].(string)
+	w.Write([]byte(sub + email))
+}
+
+func Fresh(r *http.Request) string {
+	claims := jwtv4.MapClaims{}
+	if _, _, err := new(jwtv4.Parser).ParseUnverified(r.Header.Get("X-Token"), claims); err != nil { // unverified
+		return ""
+	}
+	if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
+		return ""
+	}
+	return claims["sub"].(string)
+}
+"#,
+    );
+}
+
+#[test]
+fn unverified_expiry_reads_and_parse_helpers_are_silent() {
+    assert_rule_lines(
+        UNVERIFIED,
+        "unverified",
+        r#"package client
+
+import (
+	"errors"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// A client checks whether its own cached token needs a refresh.
+func expired(access string) bool {
+	claims := jwt.RegisteredClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(access, &claims); err != nil {
+		return true
+	}
+	return claims.ExpiresAt == nil || claims.ExpiresAt.Before(time.Now())
+}
+
+func expiresAt(access string) (time.Time, error) {
+	tok, _, err := jwt.NewParser().ParseUnverified(access, jwt.MapClaims{})
+	if err != nil || tok == nil {
+		return time.Time{}, err
+	}
+	exp, err := tok.Claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		return time.Time{}, err
+	}
+	return exp.Time, nil
+}
+
+// Helpers hand the unverified claims to a caller that picks the key.
+func ParseUnverifiedClaims(raw string) (jwt.MapClaims, error) {
+	tok, _, err := jwt.NewParser().ParseUnverified(raw, jwt.MapClaims{})
+	if err != nil {
+		return nil, err
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil, errors.New("claims")
+	}
+	return claims, nil
+}
+
+func peek(raw string) (*jwt.Token, error) {
+	t, _, err := jwt.NewParser().ParseUnverified(raw, jwt.MapClaims{})
+	return t, err
+}
+
+func keyID(raw string) string {
+	t, _, err := jwt.NewParser().ParseUnverified(raw, jwt.MapClaims{})
+	if err != nil || t == nil {
+		return ""
+	}
+	h := t
+	kid, _ := h.Header["kid"].(string)
+	return kid
+}
+"#,
+    );
+}
+
+#[test]
 fn unverified_needs_a_jwt_import() {
     assert_rule_lines(
         UNVERIFIED,
@@ -181,6 +301,18 @@ func NoVerify(r *http.Request) string {
 		return ""
 	}
 	return token.Subject()
+}
+
+func Both(r *http.Request) string {
+	a, err := jwt.Parse([]byte(r.Header.Get("X-A")), jwt.WithVerify(false)) // unverified
+	if err != nil {
+		return ""
+	}
+	b, err := jwt.Parse([]byte(r.Header.Get("X-B")), jwt.WithVerify(false)) // unverified
+	if err != nil {
+		return ""
+	}
+	return a.Subject() + b.Subject()
 }
 
 func Verified(r *http.Request, key []byte) string {
@@ -428,6 +560,14 @@ func (v *verifier) Field(raw string) (*jwt.Token, error) {
 
 func Spread(raw string, opts ...jwt.ParserOption) (*jwt.Token, error) {
 	return jwt.Parse(raw, plain, opts...)
+}
+
+func configure(p *jwtv4.Parser) { p.ValidMethods = []string{"HS256"} }
+
+func Configured(raw string) (*jwtv4.Token, error) {
+	p := &jwtv4.Parser{}
+	configure(p)
+	return p.Parse(raw, func(t *jwtv4.Token) (interface{}, error) { return secret, nil })
 }
 
 func Lookalikes(raw string) {
