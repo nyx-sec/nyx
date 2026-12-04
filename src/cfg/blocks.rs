@@ -2032,7 +2032,11 @@ fn push_binding_node(
 }
 
 /// Synthetic pass-through node giving a branch edge a concrete target.
-fn push_pass_node(g: &mut Cfg, at: usize, enclosing_func: Option<&str>) -> NodeIndex {
+pub(in crate::cfg) fn push_pass_node(
+    g: &mut Cfg,
+    at: usize,
+    enclosing_func: Option<&str>,
+) -> NodeIndex {
     g.add_node(NodeInfo {
         kind: StmtKind::Seq,
         ast: AstMeta {

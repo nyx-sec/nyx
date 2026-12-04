@@ -1,0 +1,25 @@
+{
+  "description": "A concatenation in the SQL text after a context argument is still the SQL text",
+  "tags": [
+    "ast",
+    "sqli",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the first argument is the context, the concatenation is the statement"
+    }
+  ]
+}

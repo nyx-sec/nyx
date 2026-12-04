@@ -319,6 +319,11 @@ pub struct CallMeta {
     /// `arg_uses` / `taint.uses` view already describes exactly.
     #[serde(default)]
     pub nested_calls: Option<Box<NestedCallTree>>,
+    /// Rust: names whose every occurrence in this node lies inside a call to
+    /// a function of the same file that returns a literal on every path (see
+    /// `cfg::language::rust_returns`).  They cannot reach the node's value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constant_call_uses: Vec<String>,
     /// Java: service kind of the call's receiver taken from its declared
     /// type (a field, formal or local such as `private JdbcTemplate jdbc;`).
     /// Spring injects these receivers, so no constructor in the method body

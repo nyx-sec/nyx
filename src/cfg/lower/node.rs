@@ -661,6 +661,13 @@ pub(in crate::cfg) fn push_node<'a>(
     // never a sink assignment.  A return with a call is already split into a
     // Call node plus a Return node (whose argument sources are pre-emitted),
     // and a returned closure returns the closure, not what its body reads.
+    //
+    // Go names a package function by a selector (`filepath.Base(name)`), so
+    // this walk also finds a sanitizer called inside a gated sink's
+    // arguments (`http.ServeFile(w, r, dir+filepath.Base(name))`).  As in the
+    // nested-call search above, such a sanitizer cleans only its own result.
+    // On the node it would clear its caps from every operand, `dir`
+    // included; the node's call nesting applies it to `name` alone.
     let is_bare_return = lookup_node(lang, ast) == Kind::Return
         && !has_call_descendant(ast, lang)
         && !has_function_descendant(ast, lang);
@@ -670,6 +677,10 @@ pub(in crate::cfg) fn push_node<'a>(
                 && !rhs_is_function_literal(ast, lang)))
         && let Some((found, member)) = helpers::first_member_label_with_node(ast, lang, code, extra)
         && (!is_bare_return || matches!(found, DataLabel::Source(_)))
+        && !(lang == "go"
+            && matches!(found, DataLabel::Sanitizer(_))
+            && !text.is_empty()
+            && !classify_gated_sink(lang, &text, |_| None, |_| None, |_| false).is_empty())
         && !is_koa_json_body_node(ast, lang, code, &found)
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));
@@ -1632,6 +1643,46 @@ pub(in crate::cfg) fn push_node<'a>(
             }
         }
         labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+    }
+
+    // Go `exec.Command("ping", "-c", "1", host)` and the other process
+    // spawns exec their program directly, without a shell.  When the program
+    // is a literal that cannot run commands through its arguments, the only
+    // command position holds a constant, so the call is not a command sink.
+    // Nor is a call that only looks like a spawn because a field, local or
+    // parameter is named like the package (`var os runner;
+    // os.StartProcess(q, nil)`, see `go_spawn_call_is_benign`).  The spawn
+    // may be the receiver of the node's call (`exec.Command(..).Output()`).
+    // Every other spawn in the statement must be benign too, since the label
+    // covers them all (`a, b := exec.Command("ls", d), exec.Command(prog)`).
+    if lang == "go"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && let Some(root) = scope
+        && let Some(cn) = call_ast.or_else(|| find_call_node_deep(root, lang, 4))
+        && std::iter::once(cn)
+            .chain(literals::chain_receiver_calls(cn, lang))
+            .any(|c| crate::labels::go_spawn_call_is_benign(c, code))
+        && crate::labels::go_spawn_calls_all(root, code, extra, |c| {
+            crate::labels::go_spawn_call_is_benign(c, code)
+        })
+    {
+        for label in labels.iter_mut() {
+            if let DataLabel::Sink(c) = label {
+                *c &= !Cap::SHELL_ESCAPE;
+            }
+        }
+        labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+        for f in gate_filters.iter_mut() {
+            f.label_caps &= !Cap::SHELL_ESCAPE;
+        }
+        gate_filters.retain(|f| !f.label_caps.is_empty());
+        if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            sink_payload_args = None;
+            destination_uses = None;
+            gate_filters.clear();
+        }
     }
 
     if matches!(lang, "javascript" | "typescript" | "tsx")
@@ -2881,6 +2932,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
         },
         taint: TaintMeta {
@@ -2916,6 +2968,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         pointer_reads,
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3007,6 +3060,7 @@ pub(in crate::cfg) fn push_node<'a>(
             produces_null_proto,
             hoisted_sink,
             nested_calls,
+            constant_call_uses: Vec::new(),
             receiver_decl_type,
             receiver_decl_class,
         },
@@ -3045,6 +3099,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         pointer_reads,
         aliased_def: false,
+        value_arm: false,
         cond_arith,
         all_args_literal,
         catch_param: false,

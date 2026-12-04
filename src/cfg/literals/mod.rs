@@ -32,7 +32,7 @@ pub(super) use call_nodes::{
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    literal_scalar_collection_rhs,
+    is_syntactic_literal, literal_scalar_collection_rhs,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
@@ -64,7 +64,7 @@ pub(super) use replace_sanitizers::{
     detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
-pub(super) use rust_macros::is_rust_format_style_macro;
+pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};
 pub(super) use sql_templates::js_sql_template_raw_splices;
 

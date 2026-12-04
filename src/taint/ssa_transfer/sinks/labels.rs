@@ -440,7 +440,10 @@ fn classify_type_qualified_sink(
 /// The instruction that defines `v`. The value table names the defining block,
 /// so only that block is searched; a hand-built body whose table disagrees with
 /// its block layout falls back to scanning every block.
-pub(super) fn defining_inst(body: &SsaBody, v: SsaValue) -> Option<&SsaInst> {
+pub(in crate::taint::ssa_transfer) fn defining_inst(
+    body: &SsaBody,
+    v: SsaValue,
+) -> Option<&SsaInst> {
     fn in_block(b: &SsaBlock, v: SsaValue) -> Option<&SsaInst> {
         b.phis
             .iter()

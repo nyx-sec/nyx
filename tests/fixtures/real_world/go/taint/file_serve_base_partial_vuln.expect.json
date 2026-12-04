@@ -1,0 +1,14 @@
+{
+  "description": "A sanitizer nested in a gated sink's argument cleans only its own result.  The raw request directory beside filepath.Base(name) still reaches http.ServeFile.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [14, 14],
+      "notes": "dir reaches the ServeFile path next to filepath.Base(name)"
+    }
+  ]
+}

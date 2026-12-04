@@ -1,0 +1,25 @@
+{
+  "description": "A statement with a constant spawn and a second spawn of a parameter script still reports the spawn",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        8,
+        8
+      ],
+      "evidence_contains": [],
+      "notes": "the second syscall.Exec runs the script parameter through sh -c"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "description": "Only the address of net.DialTimeout chooses the peer.  A request value that reaches the timeout is not SSRF.",
+  "tags": ["taint", "go", "ssrf", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [1, 22],
+      "notes": "the request value reaches the timeout argument only",
+      "must_not_match": true
+    }
+  ]
+}

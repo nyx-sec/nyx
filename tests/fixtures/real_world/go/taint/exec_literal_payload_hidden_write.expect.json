@@ -1,0 +1,37 @@
+{
+  "description": "A command variable initialised with a literal and changed through a pointer or a closure stays reported",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "the write through p is not an SSA definition of cmd"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        20,
+        20
+      ],
+      "evidence_contains": [],
+      "notes": "the closure assigns cmd where its SSA definitions do not show it"
+    }
+  ]
+}
