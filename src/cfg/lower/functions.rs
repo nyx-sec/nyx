@@ -193,6 +193,11 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         )),
         _ => None,
     };
+    // Import names a local rebinds in this function do not resolve to
+    // the package while it is built.
+    if lang == "go" {
+        crate::cfg::enter_go_function(ast, code);
+    }
 
     let mut fn_call_ordinal: u32 = 0;
     let mut fn_breaks = Vec::new();

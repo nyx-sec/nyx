@@ -760,6 +760,7 @@ pub(super) fn collect_session_identity_alias(node: Node<'_>, bytes: &[u8], state
         state.self_actor_id_vars.insert(name);
     } else {
         state.self_actor_id_vars.remove(&name);
+        state.actor_role_vars.remove(&name);
         state.non_identity_bound_vars.insert(name);
     }
 }

@@ -1,0 +1,15 @@
+{
+  "description": "the request picks the decode target type from a registry through reflect.New",
+  "tags": ["taint", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [27, 27],
+      "evidence_contains": [],
+      "notes": "type selected at run time"
+    }
+  ]
+}

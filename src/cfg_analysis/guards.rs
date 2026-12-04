@@ -4965,6 +4965,13 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
+            // A Go decode into a dynamic target is a weakness only for an
+            // untrusted document; without a taint flow the bytes are the
+            // program's own (a config file, a cache entry).
+            if !has_taint && sink_info.call.go_decode_target.is_some() {
+                continue;
+            }
+
             // Name-based sink label on a call that resolves to project
             // methods of that name (`cond.eval(data)` on a project class).
             if !has_taint && sink_is_project_method_name_collision(ctx, *sink, sink_caps) {

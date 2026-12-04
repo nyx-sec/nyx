@@ -1113,6 +1113,42 @@ fn cross_file_js_seed_named_helper() {
     );
 }
 
+/// JS: zero-argument helpers in query.js return a value read from
+/// `window.location.search` through `new URLSearchParams(..)`.  The captured
+/// `window` also flows to the return, and its transform once claimed to strip
+/// the bits the source carries, so callers cancelled the helper's own source.
+/// The four innerHTML sinks in page.js must be reported.  Helpers that return
+/// a constant, discard the read, overwrite it, sanitize it, only test it to
+/// pick between two literals, or log a caught exception and fall off the end
+/// of the function stay quiet.  In track.js a request body that carries the
+/// URL-derived value is not a leak, while one that carries an environment
+/// secret read by a helper is.
+#[test]
+fn cross_file_js_zero_param_source() {
+    let dir = fixture_path("cross_file_js_zero_param_source");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+    let page_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with("page.js"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        [5, 9, 13, 17].iter().all(|l| page_lines.contains(l)),
+        "every innerHTML sink in page.js must be reported, got lines {page_lines:?}"
+    );
+    let exfil_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-data-exfiltration") && d.path.ends_with("track.js"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        exfil_lines,
+        HashSet::from([14]),
+        "only the environment secret is reported as leaked"
+    );
+}
+
 /// Python: 3-file chain, os.environ in input_reader.py → passthrough in
 /// transform.py → subprocess.call in executor.py.  Taint must survive two
 /// inter-file hops with no sanitisation.

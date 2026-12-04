@@ -1038,6 +1038,32 @@ pub(crate) fn member_expr_text_inner(n: Node, code: &[u8]) -> Option<String> {
     }
 }
 
+/// The object of a member access that names a read accessor of a map-like
+/// value (`headers.get`, `params.has`, `env.keys`), when that object is itself
+/// a plain member path.  `None` otherwise, including when the object is a call
+/// (`db.prepare(q).get`), whose callee may be the operation.
+fn read_accessor_object<'a>(member: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    let prop = member
+        .child_by_field_name("property")
+        .or_else(|| member.child_by_field_name("attribute"))
+        .or_else(|| member.child_by_field_name("field"))?;
+    if !matches!(
+        text_of(prop, code)?.as_str(),
+        "get" | "getAll" | "has" | "keys" | "values" | "entries" | "items" | "forEach"
+    ) {
+        return None;
+    }
+    let obj = member
+        .child_by_field_name("object")
+        .or_else(|| member.child_by_field_name("value"))
+        .or_else(|| member.child_by_field_name("operand"))?;
+    matches!(
+        obj.fkind(),
+        "member_expression" | "attribute" | "selector_expression"
+    )
+    .then_some(obj)
+}
+
 /// Recursively search `n` for a member expression whose text classifies as a label.
 pub(crate) fn first_member_label(
     n: Node,
@@ -1094,6 +1120,14 @@ pub(super) fn first_member_label_with_node<'a>(
                         None => break,
                     }
                 }
+            }
+            // `res.headers.get('content-type')` reads from the object.  A Sink
+            // the object names (`res.headers`, written as `res.headers[k] =
+            // v`) is not this operation, so as for a subscript read below only
+            // a Source on the object carries over.
+            if let Some(obj) = read_accessor_object(n, code) {
+                return first_member_label_with_node(obj, lang, code, extra_labels)
+                    .filter(|(label, _)| matches!(label, DataLabel::Source(_)));
             }
         }
         // PHP/Python/Ruby subscript access: `$_GET['cmd']`, `os.environ['KEY']`, `params[:cmd]`

@@ -1,0 +1,15 @@
+{
+  "description": "gob decode into interface{} lets the stream choose the concrete type",
+  "tags": ["pattern", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "go.deser.gob_decode",
+      "severity": null,
+      "must_match": true,
+      "line_range": [17, 17],
+      "evidence_contains": [],
+      "notes": "interface-typed gob target"
+    }
+  ]
+}

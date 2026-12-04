@@ -10,10 +10,12 @@ mod javascript_args;
 mod js_request_headers;
 mod js_string_values;
 mod named_args;
+mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
 mod rust_macros;
+mod rust_paths;
 mod shell_args;
 mod sql_templates;
 
@@ -32,7 +34,7 @@ pub(super) use call_nodes::{
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    is_syntactic_literal, literal_scalar_collection_rhs,
+    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
@@ -52,6 +54,7 @@ pub(super) use named_args::{
     extract_ruby_kw_arg_positions, has_keyword_arg, has_object_arg_property,
     object_arg_sets_property_without_spread,
 };
+pub(super) use pointer_reads::{drop_address_taken_pointer_reads, extract_c_pointer_reads};
 #[cfg(test)]
 pub(super) use query_shapes::has_sql_placeholders;
 pub(super) use query_shapes::{
@@ -64,6 +67,7 @@ pub(super) use replace_sanitizers::{
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
 pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};
+pub(super) use rust_paths::mark_rust_path_shapes;
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};
 pub(super) use sql_templates::js_sql_template_raw_splices;
 
