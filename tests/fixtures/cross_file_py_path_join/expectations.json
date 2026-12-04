@@ -3,7 +3,8 @@
     { "id_prefix": "taint-unsanitised-flow", "min_count": 1 }
   ],
   "forbidden_findings": [
-    { "id_prefix": "taint-unsanitised-flow", "file_glob": "**/banners.py" }
+    { "id_prefix": "taint-unsanitised-flow", "file_glob": "**/banners.py" },
+    { "id_prefix": "taint-unsanitised-flow", "file_glob": "**/uploads.py" }
   ],
   "noise_budget": {
     "max_total_findings": 6,
