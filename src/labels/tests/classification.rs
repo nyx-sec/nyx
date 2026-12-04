@@ -140,6 +140,37 @@ fn classify_go_os_remove_all_is_file_io_sink() {
     assert_eq!(result, Some(DataLabel::Sink(Cap::FILE_IO)));
 }
 
+// Listing, creating, moving, linking and permission calls take a path too.
+// Metadata reads and the symlink resolver a confinement check uses do not.
+#[test]
+fn classify_go_path_operations_are_file_io_sinks() {
+    for callee in [
+        "os.ReadDir",
+        "os.MkdirAll",
+        "os.Rename",
+        "os.Symlink",
+        "os.Link",
+        "os.Chmod",
+        "ioutil.ReadDir",
+        "filepath.WalkDir",
+        "http.Dir",
+    ] {
+        assert_eq!(
+            classify("go", callee, None),
+            Some(DataLabel::Sink(Cap::FILE_IO)),
+            "{callee}"
+        );
+    }
+    for callee in [
+        "os.Stat",
+        "os.Lstat",
+        "filepath.EvalSymlinks",
+        "filepath.Abs",
+    ] {
+        assert_eq!(classify("go", callee, None), None, "{callee}");
+    }
+}
+
 // CVE Hunt Session 6 (Go CVE-2026-41422 daptin SQL injection): goqu's
 // raw SQL literal builders `goqu.L(s)` / `goqu.Lit(s)` insert `s`
 // verbatim into the generated query.  Modeled by name as SQL_QUERY
