@@ -354,6 +354,47 @@ fn go_exec_command_needs_the_exec_package_operand() {
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
 }
 
+#[test]
+fn go_hardcoded_connection_values() {
+    for (value, expected) in [
+        ("redis://:copper42@cache.internal/2", true),
+        ("redis://:north@pine7@cache.internal:6380/3", true),
+        ("https://visitor@local@store.internal/", false),
+        ("https://worker:silv%40pine@[::1]:8443/app", true),
+        (
+            "host=db.internal dbname=inventory password='violet quartz'",
+            true,
+        ),
+        ("Server=srv;UID=reader;PWD=pine7;Database=books", true),
+        ("https://reader@store.internal:8443/path", false),
+        ("redis://:password@cache.internal", false),
+        ("https://user:pass%77ord@store.internal", false),
+        ("https://example.org/r?next=reader:pines7@data", false),
+        ("redis://:%s@cache.internal", false),
+        ("postgres://reader:pine7@", false),
+        ("host=dsn.internal password=%s", false),
+        ("host=dsn.internal password=${DB_PASSWORD}", false),
+        ("reset password=pine7 user=admin", false),
+        ("password=pine7", false),
+        ("host=db password=pine7 password=''", false),
+    ] {
+        let src = format!("package record\nfunc connection() {{ connect(`{value}`) }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/adapter.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|diag| diag.id == "go.secrets.hardcoded_key")
+                .count(),
+            usize::from(expected),
+            "{value}"
+        );
+    }
+}
+
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
 fn go_hardcoded_secret_binding_forms() {

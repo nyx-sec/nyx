@@ -1,6 +1,6 @@
 //! Hardcoded credentials in Go.
 //!
-//! A finding needs two pieces of evidence: a string literal (or a `[]byte`
+//! A connection literal may embed its own password. Other findings need a string literal (or a `[]byte`
 //! conversion of one) and a binding that names a credential.  The binding is
 //! the target of `:=`, `=`, `const` or `var`, the field or string key of a
 //! composite literal entry, the function a `return` leaves, or the other
@@ -23,18 +23,12 @@ use tree_sitter::Node;
 
 pub(crate) const RULE_ID: &str = "go.secrets.hardcoded_key";
 
-/// The query only names string literals in the positions a binding can give
-/// them; [`is_hardcoded_secret`] pairs each with its name and judges both.
+/// One capture per literal. Connection values can also occur directly in
+/// arguments without any intermediate binding.
 pub(super) const PATTERN: Pattern = Pattern {
     id: RULE_ID,
-    description: "Secret-named variable, field, map key, return value or comparison uses a string literal",
-    query: r#"[
-                 (expression_list [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (literal_element [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (binary_expression [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (type_conversion_expression
-                   operand: [(interpreted_string_literal) (raw_string_literal)] @vuln)
-               ]"#,
+    description: "A Go literal embeds a credential in a connection or a secret-named binding",
+    query: r#"[(interpreted_string_literal) (raw_string_literal)] @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
     category: PatternCategory::Secrets,
@@ -47,6 +41,9 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) ->
     let Some(value) = string_content(lit, code) else {
         return false;
     };
+    if super::secret_values::has_connection_password(value) {
+        return !imports_testing(root, code);
+    }
     let (expr, as_bytes) = match lit.parent() {
         Some(conv) if conv.kind() == "type_conversion_expression" => {
             if !is_byte_slice(conv.child_by_field_name("type"), code) {
@@ -500,7 +497,7 @@ fn strip_auth_scheme(value: &str) -> Option<&str> {
 }
 
 /// `%s`, `%v` and kindred `fmt` verbs.
-fn has_format_verb(value: &str) -> bool {
+pub(super) fn has_format_verb(value: &str) -> bool {
     value
         .as_bytes()
         .windows(2)
