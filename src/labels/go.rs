@@ -2092,6 +2092,17 @@ fn package_call_resolved<'c>(
 /// Go reads `name.F` as a package member only when none of these bind
 /// `name`.
 pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    local_binding(at, name, code).is_some()
+}
+
+/// The declared identifier of the innermost local binding of `name` in scope
+/// at `at` (see [`name_bound_locally`]), or `None` when only a package-level
+/// declaration or an import can bind it.
+pub fn local_binding<'t>(
+    at: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {
         let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
@@ -2099,10 +2110,10 @@ pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> boo
             "function_declaration" | "method_declaration" | "func_literal" => {
                 ["receiver", "type_parameters", "parameters", "result"]
                     .iter()
-                    .any(|f| {
+                    .find_map(|f| {
                         parent
                             .child_by_field_name(f)
-                            .is_some_and(|list| parameters_bind(list, name, code))
+                            .and_then(|list| parameters_binding(list, name, code))
                     })
             }
             "statement_list" => {
@@ -2110,54 +2121,71 @@ pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> boo
                 parent
                     .named_children(&mut cursor)
                     .take_while(|s| before(*s))
-                    .any(|s| declaration_binds(s, name, code))
+                    .find_map(|s| declaration_binding(s, name, code))
             }
             "if_statement"
             | "expression_switch_statement"
             | "type_switch_statement"
-            | "for_clause" => {
-                parent
-                    .child_by_field_name("initializer")
-                    .is_some_and(|i| before(i) && declaration_binds(i, name, code))
-                    || (parent.kind() == "type_switch_statement"
+            | "for_clause" => parent
+                .child_by_field_name("initializer")
+                .filter(|i| before(*i))
+                .and_then(|i| declaration_binding(i, name, code))
+                .or_else(|| {
+                    if parent.kind() == "type_switch_statement"
                         && matches!(child.kind(), "type_case" | "default_case")
-                        && parent
+                    {
+                        parent
                             .child_by_field_name("alias")
-                            .is_some_and(|a| identifiers_bind(a, name, code)))
-            }
-            "for_statement" => {
-                parent
-                    .child_by_field_name("body")
-                    .is_some_and(|b| b.id() == child.id())
-                    && {
-                        let mut cursor = parent.walk();
-                        parent.named_children(&mut cursor).any(|c| match c.kind() {
-                            "for_clause" => c
-                                .child_by_field_name("initializer")
-                                .is_some_and(|i| declaration_binds(i, name, code)),
-                            "range_clause" => declaration_binds(c, name, code),
-                            _ => false,
-                        })
+                            .and_then(|a| identifiers_binding(a, name, code))
+                    } else {
+                        None
                     }
+                }),
+            "for_statement"
+                if parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == child.id()) =>
+            {
+                let mut cursor = parent.walk();
+                parent
+                    .named_children(&mut cursor)
+                    .find_map(|c| match c.kind() {
+                        "for_clause" => c
+                            .child_by_field_name("initializer")
+                            .and_then(|i| declaration_binding(i, name, code)),
+                        "range_clause" => declaration_binding(c, name, code),
+                        _ => None,
+                    })
             }
             "communication_case" => parent
                 .child_by_field_name("communication")
-                .is_some_and(|c| c.id() != child.id() && declaration_binds(c, name, code)),
-            _ => false,
+                .filter(|c| c.id() != child.id())
+                .and_then(|c| declaration_binding(c, name, code)),
+            _ => None,
         };
-        if bound {
-            return true;
+        if bound.is_some() {
+            return bound;
         }
         if matches!(parent.kind(), "function_declaration" | "method_declaration") {
-            return false;
+            return None;
         }
         child = parent;
     }
-    false
+    None
 }
 
 /// Whether the declaration or simple statement `stmt` binds `name`.
 fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    declaration_binding(stmt, name, code).is_some()
+}
+
+/// The identifier with which the declaration or simple statement `stmt`
+/// binds `name`.
+fn declaration_binding<'t>(
+    stmt: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let defines = || {
         let mut cursor = stmt.walk();
         stmt.children(&mut cursor).any(|c| c.kind() == ":=")
@@ -2165,52 +2193,63 @@ fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
     match stmt.kind() {
         "short_var_declaration" => stmt
             .child_by_field_name("left")
-            .is_some_and(|l| identifiers_bind(l, name, code)),
-        "range_clause" | "receive_statement" => {
-            defines()
-                && stmt
-                    .child_by_field_name("left")
-                    .is_some_and(|l| identifiers_bind(l, name, code))
-        }
+            .and_then(|l| identifiers_binding(l, name, code)),
+        "range_clause" | "receive_statement" if defines() => stmt
+            .child_by_field_name("left")
+            .and_then(|l| identifiers_binding(l, name, code)),
         "var_declaration" | "var_spec_list" | "const_declaration" | "type_declaration" => {
             let mut cursor = stmt.walk();
             stmt.named_children(&mut cursor)
-                .any(|c| declaration_binds(c, name, code))
+                .find_map(|c| declaration_binding(c, name, code))
         }
         "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
             let mut cursor = stmt.walk();
             stmt.children_by_field_name("name", &mut cursor)
-                .any(|n| n.utf8_text(code).ok() == Some(name))
+                .find(|n| n.utf8_text(code).ok() == Some(name))
         }
-        _ => false,
+        _ => None,
     }
 }
 
 /// Whether the identifier or expression list `list` names `name`.
 fn identifiers_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+    identifiers_binding(list, name, code).is_some()
+}
+
+/// The identifier `name` in the identifier or expression list `list`.
+fn identifiers_binding<'t>(
+    list: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     if list.kind() == "identifier" {
-        return list.utf8_text(code).ok() == Some(name);
+        return (list.utf8_text(code).ok() == Some(name)).then_some(list);
     }
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
-        .any(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
+        .find(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
 }
 
-/// Whether a parameter, receiver, result or type parameter list declares
-/// `name`.
-fn parameters_bind(list: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
+/// The identifier with which a parameter, receiver, result or type
+/// parameter list declares `name`.
+fn parameters_binding<'t>(
+    list: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
     let mut cursor = list.walk();
-    list.named_children(&mut cursor).any(|p| {
-        matches!(
+    list.named_children(&mut cursor).find_map(|p| {
+        if !matches!(
             p.kind(),
             "parameter_declaration"
                 | "variadic_parameter_declaration"
                 | "type_parameter_declaration"
-        ) && {
-            let mut names = p.walk();
-            p.children_by_field_name("name", &mut names)
-                .any(|n| n.utf8_text(code).ok() == Some(name))
+        ) {
+            return None;
         }
+        let mut names = p.walk();
+        p.children_by_field_name("name", &mut names)
+            .find(|n| n.utf8_text(code).ok() == Some(name))
     })
 }
 

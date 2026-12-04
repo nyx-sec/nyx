@@ -4246,6 +4246,20 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
             }
             continue;
         }
+        // A Rust binding the compiler holds to a number or a boolean
+        // (`let id: u64 = ..`, a `Path<u32>` extractor) carries no payload
+        // into the sinks the taint engine clears for scalars.
+        if ctx.lang == Lang::Rust
+            && crate::ssa::type_facts::SCALAR_SAFE_SINK_CAPS.contains(sink_caps)
+            && matches!(
+                info.decl_type,
+                Some(
+                    crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool
+                )
+            )
+        {
+            continue;
+        }
         // Source node defines a variable that the sink reads → source-derived
         if let Some(def) = &info.taint.defines
             && reaches_payload(def)
