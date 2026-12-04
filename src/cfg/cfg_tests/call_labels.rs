@@ -523,6 +523,76 @@ fn chained_builder_rebinds_to_middle_gated_location_sink() {
     );
 }
 
+/// Go `db.QueryRow(sql, v).Scan(&x)` classifies on its head.  The node binds
+/// to the `QueryRow` call, so the gate's SQL position indexes that call's
+/// arguments and the bound value is not a payload.  The head's gate judges
+/// the statement only when nothing else in it can carry a payload: a GORM
+/// level that takes SQL text of its own (`.Order(col)`, `.Select(col)`,
+/// `.First(&out, cond)`), a call that may build SQL in a bind position (a
+/// subquery, `gorm.Expr`) or a second sink call in the statement keeps the
+/// outer call and its full argument scan.
+#[test]
+fn go_chained_sql_sink_rebinds_only_when_its_gate_covers_the_statement() {
+    let ts_lang = Language::from(tree_sitter_go::LANGUAGE);
+    let callees = |stmt: &str| {
+        let src = format!("package p\n\nfunc f(id, col, q string) {{\n\t{stmt}\n}}\n");
+        let (cfg, _) = parse_and_build(src.as_bytes(), "go", ts_lang.clone());
+        cfg.node_indices()
+            .filter_map(|n| {
+                let call = &cfg[n].call;
+                let callee = call.callee.clone()?;
+                Some((
+                    callee,
+                    call.sink_payload_args.clone(),
+                    call.arg_uses.clone(),
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let bound = callees(r#"db.QueryRow("SELECT n FROM t WHERE id = ?", id).Scan(&n)"#);
+    assert!(
+        bound.contains(&(
+            "db.QueryRow".to_string(),
+            Some(vec![0]),
+            vec![Vec::new(), vec!["id".to_string()]],
+        )),
+        "the QueryRow chain binds to its head call: {bound:?}"
+    );
+    // A context argument is plain data; the SQL text follows it.
+    let ctx_bound =
+        callees(r#"db.QueryRowContext(r.Context(), "SELECT n FROM t WHERE id = ?", id).Scan(&n)"#);
+    assert!(
+        ctx_bound
+            .iter()
+            .any(|(c, p, _)| c == "db.QueryRowContext" && p.as_deref() == Some(&[1][..])),
+        "the QueryRowContext chain binds to its head call: {ctx_bound:?}"
+    );
+
+    for stmt in [
+        r#"db.Where("a = ?", id).Order(col).Find(&out)"#,
+        r#"db.Where("a = ?", id).Select(col).Find(&out)"#,
+        r#"db.Where("a = ?", id).First(&out, col)"#,
+        r#"db.Where("id IN (?)", db.Table(col).Select("id")).Find(&out)"#,
+        r#"db.Where("score > ?", gorm.Expr(col)).Find(&out)"#,
+        r#"e1, e2 := db.QueryRow("SELECT a FROM t WHERE id = ?", id).Scan(&a), db.QueryRow(q).Scan(&b)"#,
+    ] {
+        let found = callees(stmt);
+        assert!(
+            found
+                .iter()
+                .any(|(c, _, _)| c.starts_with("db.") && c.contains(").")),
+            "{stmt}: expected the outer chain call, got {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .all(|(c, _, _)| c != "db.Where" && c != "db.QueryRow"),
+            "{stmt}: must not bind to its head call, got {found:?}"
+        );
+    }
+}
+
 /// Interpolated inner SQL: the same wrapper shape but the inner query payload
 /// is a `${…}` template (non-const).  The recorded `HoistedSink` must leave
 /// payload position 0 non-literal so the syntactic payload-const suppression

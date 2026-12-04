@@ -175,6 +175,16 @@ fn typescript_subscript_set_with_strip_crlf_sanitized() {
 }
 
 #[test]
+fn javascript_header_read_is_not_a_header_write() {
+    assert_clean("javascript", "safe_headers_read.js");
+}
+
+#[test]
+fn typescript_header_read_is_not_a_header_write() {
+    assert_clean("typescript", "safe_headers_read.ts");
+}
+
+#[test]
 fn python_subscript_set_with_tainted_value_fires() {
     assert_unsafe("python", "unsafe_subscript_set.py");
 }

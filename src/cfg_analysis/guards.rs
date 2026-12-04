@@ -118,8 +118,9 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             return true;
         }
         // One-hop trace: find the defining node in the same function.  A
-        // Rust `if` arm value is one of several values the name can take,
-        // so it proves nothing here; the SSA check below joins the arms.
+        // Rust `if` or `match` arm value is one of several values the name
+        // can take, so it proves nothing here; the SSA check below joins the
+        // arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -619,9 +620,9 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg
@@ -672,9 +673,9 @@ fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedCo
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            // A Rust `if` arm literal (`let x = if c { "-a" } else { .. };`)
-            // picks one value among the arms and replaces none, so it is no
-            // evidence of the reassign-to-constant idiom.
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
             if inst.var_name.is_none()
                 || ctx
                     .cfg
@@ -3243,6 +3244,44 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
+/// Guard caps of the Rust per-character allow-list bound to the condition's lone
+/// variable (`let ok = name.chars().all(..); if !ok`), taken from the
+/// textually last same-function definition of that variable before the
+/// condition, which must be the binding itself, and whether the scan passes
+/// on the condition's TRUE edge.  The condition must be the flag itself
+/// (`ok`, `!ok`), not a call or comparison that merely reads it.
+fn cond_charset_binding_caps(
+    info: &crate::cfg::NodeInfo,
+    ctx: &AnalysisContext,
+) -> Option<(Cap, bool)> {
+    if ctx.lang != Lang::Rust {
+        return None;
+    }
+    let [var] = info.condition_vars.as_slice() else {
+        return None;
+    };
+    let flag_negated = crate::taint::charset_allowlist::bool_var_test_negated(
+        info.condition_text.as_deref()?,
+        var,
+    )?;
+    let func = info.ast.enclosing_func.as_deref();
+    let mut best: Option<&crate::cfg::NodeInfo> = None;
+    for nidx in ctx.cfg.node_indices() {
+        let n = &ctx.cfg[nidx];
+        if n.taint.defines.as_deref() != Some(var.as_str())
+            || n.ast.enclosing_func.as_deref() != func
+            || n.ast.span.0 >= info.ast.span.0
+        {
+            continue;
+        }
+        if best.is_none_or(|b| b.ast.span.0 < n.ast.span.0) {
+            best = Some(n);
+        }
+    }
+    let binding = best?.charset_binding.as_deref()?;
+    (binding.result_var == *var).then_some((binding.guard_caps, flag_negated == binding.negated))
+}
+
 /// Behaviour-based path-confinement guard recognition for
 /// `cfg-unguarded-sink`.
 ///
@@ -3781,6 +3820,25 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     result.push((idx, Cap::OPEN_REDIRECT));
                 } else if kind == PredicateKind::HostDenylistRejected {
                     result.push((idx, Cap::SSRF));
+                } else if kind == PredicateKind::CharsetAllowlist {
+                    // Rust per-character allow-list: guards only the sink
+                    // classes its admitted set is safe for, from the first
+                    // node on the edge where every character passed.  The
+                    // condition text counts every `!` and `== false`.  An
+                    // option prefix (`-`) does not void SHELL_ESCAPE here.
+                    if let Some(check) =
+                        crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+                        && let Some(succ) = sole_successor_on_edge(idx, !check.negated, ctx)
+                    {
+                        result.push((succ, check.guard_caps));
+                    }
+                } else if kind == PredicateKind::Unknown
+                    && let Some((caps, passes_on_true)) = cond_charset_binding_caps(info, ctx)
+                {
+                    // `let ok = name.chars().all(..); if !ok { return }`.
+                    if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
+                        result.push((succ, caps));
+                    }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {
                     // Indirect-validator pattern:
                     //   const err = validate(x); if (err) throw …;
@@ -4095,6 +4153,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// keeps the `.on` arguments while the SSRF gate is `http.get`'s), the two
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
+///
+/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
+/// when the callee is a call on the outer callee's receiver chain, the node
+/// records that call's arguments, so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -4104,6 +4166,13 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
+                || (lang == Lang::Go
+                    && info.call.callee.as_deref().is_some_and(|callee| {
+                        let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+                        outer
+                            .strip_prefix(callee)
+                            .is_some_and(|rest| rest.starts_with('('))
+                    }))
         }
     }
 }
@@ -4950,6 +5019,13 @@ impl CfgAnalysis for UnguardedSink {
             // If sink args are all constants (including one-hop constant bindings)
             // and taint didn't confirm, this is a false positive, skip it.
             if is_all_args_constant(ctx, *sink) && !has_taint {
+                continue;
+            }
+
+            // A Go decode into a dynamic target is a weakness only for an
+            // untrusted document; without a taint flow the bytes are the
+            // program's own (a config file, a cache entry).
+            if !has_taint && sink_info.call.go_decode_target.is_some() {
                 continue;
             }
 

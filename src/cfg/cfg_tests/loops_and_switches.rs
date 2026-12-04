@@ -1041,12 +1041,64 @@ fn rust_match_break_in_arm_targets_loop_exit() {
     );
 }
 
-/// `let y = match ..` keeps its single-node lowering.
+/// `let y = match ..` lowers as a dispatch whose arm tails define `y`: the
+/// scrutinee call is a node of its own, a pattern binding is defined from it,
+/// and a returning arm defines nothing.
 #[test]
-fn rust_let_match_stays_single_node() {
-    let (cfg, _) = rust_cfg(b"fn f(m: u8) {\n    let y = match m { 1 => a(), _ => b() };\n}\n");
+fn rust_let_match_arm_tails_define_the_binding() {
+    let (cfg, _) = rust_cfg(
+        b"fn f(m: u8) {\n    let y = match g(m) { 1 => \"-a\", Some(v) => v, _ => return };\n}\n",
+    );
+    assert!(!if_nodes(&cfg).is_empty());
+    let y_defs: Vec<&NodeInfo> = cfg
+        .node_weights()
+        .filter(|n| n.taint.defines.as_deref() == Some("y"))
+        .collect();
+    assert_eq!(
+        y_defs.len(),
+        2,
+        "one definition per value arm, got {y_defs:?}"
+    );
+    assert!(y_defs.iter().all(|n| n.value_arm));
+    assert!(
+        y_defs
+            .iter()
+            .any(|n| n.taint.const_text.as_deref() == Some("\"-a\""))
+    );
+    let v_def = find_node_defining(&cfg, "v").expect("the pattern binds `v`");
+    assert!(
+        v_def
+            .taint
+            .uses
+            .iter()
+            .any(|u| u.starts_with("__nyx_scrut_"))
+    );
+    assert_eq!(cfg[call_named(&cfg, "g")].kind, StmtKind::Call);
+}
+
+/// A `let y = match ..` with a guarded arm keeps its single-node lowering,
+/// where `detect_rust_let_match_guard` narrows `y` on the guard.
+#[test]
+fn rust_let_match_with_guard_stays_single_node() {
+    let (cfg, _) =
+        rust_cfg(b"fn f(m: u8) {\n    let y = match m { v if v > 1 => v, _ => return };\n}\n");
+    let y_def = find_node_defining(&cfg, "y").expect("the let defines `y`");
+    assert!(!y_def.value_arm);
+    let guard = if_nodes(&cfg);
+    assert_eq!(guard.len(), 1, "only the synthetic guard check");
+    assert!(cfg[guard[0]].condition_vars.iter().any(|v| v == "y"));
+}
+
+/// A `let y = match ..` with more arms than the value lowering takes stays
+/// one node, so a long dispatch chain does not deepen SSA renaming.
+#[test]
+fn rust_let_match_with_many_arms_stays_single_node() {
+    let arms: String = (0..200).map(|i| format!("{i} => \"v{i}\", ")).collect();
+    let src = format!("fn f(m: u8) {{\n    let y = match m {{ {arms}_ => \"x\" }};\n}}\n");
+    let (cfg, _) = rust_cfg(src.as_bytes());
     assert!(if_nodes(&cfg).is_empty());
-    assert!(find_node_defining(&cfg, "y").is_some());
+    let y_def = find_node_defining(&cfg, "y").expect("the let defines `y`");
+    assert!(!y_def.value_arm);
 }
 
 /// Statement-level `unsafe { .. }` and bare `{ .. }` blocks are walked, so

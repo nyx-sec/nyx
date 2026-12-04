@@ -1,8 +1,9 @@
+use crate::cfg::blocks::push_pass_node;
 use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::rust_returns::mark_literal_tail_return;
-use crate::cfg::language::rust_value_if::{define_value_if_tails, value_if_binding};
+use crate::cfg::language::rust_value_branch::{define_value_arm_tails, value_branch_binding};
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::control_flow::{
@@ -21,6 +22,9 @@ use crate::cfg::*;
 #[cfg(feature = "dynamic")]
 //    The recursive *work‑horse* that converts an AST node into a CFG slice.
 //    Returns the set of *exit* nodes that need to be wired further.
+//    build_sub recurses once per nesting level of the source, and an
+//    unoptimised build gives every `NodeInfo` value built here its own stack
+//    slot of about 2 KiB.  Build nodes in helpers such as `push_pass_node`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cfg) fn build_sub<'a>(
     ast: Node<'a>,
@@ -305,14 +309,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             } else {
                 // No explicit else → create a synthetic pass-through node
                 // for the false path.
-                let pass = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
+                let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
                 connect_all(g, else_preds, pass, else_edge);
                 vec![pass]
             };
@@ -1203,6 +1200,11 @@ pub(in crate::cfg) fn build_sub<'a>(
                 )),
                 _ => None,
             };
+            // Import names a local rebinds in this function do not resolve to
+            // the package while it is built.
+            if lang == "go" {
+                crate::cfg::enter_go_function(ast, code);
+            }
 
             let mut fn_call_ordinal: u32 = 0;
             let mut fn_breaks = Vec::new();
@@ -1482,13 +1484,14 @@ pub(in crate::cfg) fn build_sub<'a>(
         Kind::CallWrapper => {
             let mut cursor = ast.walk();
 
-            // `let x = if c { a } else { b };`: lower the `if` as a branch
-            // and let each arm's tail define `x`.
+            // `let x = if c { a } else { b };` and `let x = match s { .. };`:
+            // lower the `if` or `match` as a branch and let each arm's tail
+            // define `x`.
             if lang == "rust"
-                && let Some(value) = value_if_binding(ast, code)
+                && let Some(value) = value_branch_binding(ast, code)
             {
                 let exits = build_sub(
-                    value.if_expr,
+                    value.expr,
                     preds,
                     g,
                     lang,
@@ -1505,7 +1508,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     next_body_id,
                     current_body_id,
                 );
-                define_value_if_tails(g, &exits, &value, code);
+                define_value_arm_tails(g, &exits, &value, code);
                 return exits;
             }
 
@@ -1522,9 +1525,9 @@ pub(in crate::cfg) fn build_sub<'a>(
             // `unsafe { .. }` block is wrapped the same way.  Collapsing it
             // into one node would hide every source, sink and definition in
             // its arms or body, so walk it instead.  Only the statement
-            // wrapper qualifies: `let x = match ..` and `let v = unsafe { .. }`
-            // keep their single-node lowering (the let binding and
-            // `detect_rust_let_match_guard` depend on it), and `async` /
+            // wrapper qualifies: a `let x = match ..` the value lowering above
+            // declines (a guarded arm, see `detect_rust_let_match_guard`) and
+            // `let v = unsafe { .. }` keep their single-node lowering, and `async` /
             // `const` blocks stay collapsed because their bodies do not run
             // in place.  Known limit, shared with `if` bodies: SSA is keyed
             // by name, so a `let x` inside the block that shadows an outer
@@ -1772,22 +1775,8 @@ pub(in crate::cfg) fn build_sub<'a>(
             {
                 let if_node = emit_rust_match_guard_if(g, guard, &let_name, code, enclosing_func);
                 connect_all(g, &[node], if_node, EdgeKind::Seq);
-                let true_gate = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
-                let false_gate = g.add_node(NodeInfo {
-                    kind: StmtKind::Seq,
-                    ast: AstMeta {
-                        span: (ast.end_byte(), ast.end_byte()),
-                        enclosing_func: enclosing_func.map(|s| s.to_string()),
-                    },
-                    ..Default::default()
-                });
+                let true_gate = push_pass_node(g, ast.end_byte(), enclosing_func);
+                let false_gate = push_pass_node(g, ast.end_byte(), enclosing_func);
                 connect_all(g, &[if_node], true_gate, EdgeKind::True);
                 connect_all(g, &[if_node], false_gate, EdgeKind::False);
                 // When every other arm diverges (`_ => return`,

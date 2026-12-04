@@ -1,0 +1,26 @@
+{
+  "description": "An allow-list of letters, digits and option prefixes guards a command sink for the structural rule.",
+  "tags": [
+    "cfg",
+    "negative",
+    "cmdi",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [
+        1,
+        18
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true,
+      "notes": "Both checks exclude every shell metacharacter."
+    }
+  ]
+}

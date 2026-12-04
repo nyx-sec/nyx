@@ -1097,6 +1097,63 @@ pub(in crate::taint) fn transfer_inst(
             Arc::make_mut(abs).set(inst.value, abs_val.clone());
         }
     }
+
+    if transfer.lang == Lang::Rust {
+        rust_rooted_format_path(inst, info, state);
+    }
+}
+
+/// `format!("/srv/files/{}", name)` where every tainted argument is proven
+/// free of `..` components: the result is a path under the literal root.
+///
+/// The CFG pass sets [`NodeInfo::format_path_root`] only when every
+/// placeholder of the template fills whole components after a `/` and the
+/// literal text has no `..`, so a component of the result is `..` only when
+/// an argument has one.  Arguments the taint state does not mark are written
+/// by the program itself and are not read.  The root is the template's
+/// literal head, which ends in a separator, so a sibling directory sharing
+/// its name (`/srv/files-old`) is not inside it.
+fn rust_rooted_format_path(inst: &SsaInst, info: &NodeInfo, state: &mut SsaTaintState) {
+    let SsaOp::Call { callee, .. } = &inst.op else {
+        return;
+    };
+    if callee != "format" {
+        return;
+    }
+    let Some(root) = info.format_path_root.as_deref() else {
+        return;
+    };
+    if !root.starts_with('/')
+        || !crate::abstract_interp::path_domain::root_ends_with_separator(root)
+    {
+        return;
+    }
+    let Some(abs) = state.abstract_state.as_ref() else {
+        return;
+    };
+    let mut tainted = 0usize;
+    for v in inst_use_values(inst) {
+        if state.get(v).is_none_or(|t| t.caps.is_empty()) {
+            continue;
+        }
+        if abs.get(v).path.dotdot != crate::abstract_interp::Tri::No {
+            return;
+        }
+        tainted += 1;
+    }
+    if tainted == 0 {
+        return;
+    }
+    let mut fact = crate::abstract_interp::PathFact::top()
+        .with_dotdot_cleared()
+        .with_prefix_lock(root);
+    fact.absolute = crate::abstract_interp::Tri::Yes;
+    if let Some(abs) = state.abstract_state.as_mut() {
+        let abs = Arc::make_mut(abs);
+        let mut value = abs.get(inst.value);
+        value.path = fact;
+        abs.set(inst.value, value);
+    }
 }
 
 /// Get all SSA values used by an instruction.

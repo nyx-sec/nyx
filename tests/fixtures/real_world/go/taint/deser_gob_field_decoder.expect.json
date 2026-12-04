@@ -1,0 +1,15 @@
+{
+  "description": "gob decoder held in a struct field decodes into interface{}",
+  "tags": ["pattern", "deserialization", "go"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "go.deser.gob_decode",
+      "severity": null,
+      "must_match": true,
+      "line_range": [15, 15],
+      "evidence_contains": [],
+      "notes": "decoder stored in a field"
+    }
+  ]
+}
