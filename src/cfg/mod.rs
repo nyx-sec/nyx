@@ -46,7 +46,6 @@ mod env_reads;
 
 mod fast_kind;
 pub(crate) mod go_decode_target;
-#[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
 mod helpers;

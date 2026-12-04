@@ -19,6 +19,16 @@
 //! request channel).  Any other binding of the name, including a reuse for an
 //! unrelated value, drops it.  Package qualifiers are resolved through the
 //! file's imports, so a local package named `zip` does not count.
+//!
+//! The same inference types server-side web sessions, whose stores are sinks
+//! for request data (CWE-501): a gorilla `*sessions.Session` (also what
+//! echo-contrib's `session.Get` returns), a gin-contrib `sessions.Session` and
+//! an alexedwards/scs `*scs.SessionManager`.  A gorilla session usually comes
+//! from a store declared in another file, through the `sessions.Store`
+//! interface, so the result of `Get` or `New` called with the handler's
+//! request and a name, bound as `(session, err)`, is typed by that method
+//! signature whatever the receiver is.  Archive and SSH values are static
+//! builds only; sessions are typed in every build.
 
 use super::text_of;
 use crate::cfg::fast_kind::FastKind;
@@ -36,6 +46,10 @@ enum PeerType {
     SshNewChannelChan,
     SshRequest,
     SshRequestChan,
+    GorillaStore,
+    GorillaSession,
+    GinSession,
+    ScsManager,
 }
 
 impl PeerType {
@@ -44,6 +58,9 @@ impl PeerType {
             PeerType::ZipEntry => Some("ZipEntry"),
             PeerType::TarHeader => Some("TarHeader"),
             PeerType::SshRequest => Some("SshRequest"),
+            PeerType::GorillaSession => Some("GorillaSession"),
+            PeerType::GinSession => Some("GinSession"),
+            PeerType::ScsManager => Some("ScsSessionManager"),
             _ => None,
         }
     }
@@ -55,11 +72,24 @@ struct Packages {
     zip: Vec<String>,
     tar: Vec<String>,
     ssh: Vec<String>,
+    gorilla_sessions: Vec<String>,
+    gin_sessions: Vec<String>,
+    echo_session: Vec<String>,
+    scs: Vec<String>,
 }
 
 impl Packages {
     fn is_empty(&self) -> bool {
-        self.zip.is_empty() && self.tar.is_empty() && self.ssh.is_empty()
+        self.zip.is_empty()
+            && self.tar.is_empty()
+            && self.ssh.is_empty()
+            && self.gorilla_sessions.is_empty()
+            && self.gin_sessions.is_empty()
+            && self.echo_session.is_empty()
+            && self.scs.is_empty()
+    }
+    fn is(list: &[String], q: &str) -> bool {
+        list.iter().any(|p| p == q)
     }
     fn is_zip(&self, q: &str) -> bool {
         self.zip.iter().any(|p| p == q)
@@ -102,9 +132,16 @@ fn index_imports(root: Node<'_>, code: &[u8]) -> Packages {
     let mut pk = Packages::default();
     for import in super::go_imports(root, code) {
         let slot = match import.path.as_str() {
+            #[cfg(not(feature = "dynamic"))]
             "archive/zip" | "github.com/klauspost/compress/zip" => &mut pk.zip,
+            #[cfg(not(feature = "dynamic"))]
             "archive/tar" => &mut pk.tar,
+            #[cfg(not(feature = "dynamic"))]
             "golang.org/x/crypto/ssh" => &mut pk.ssh,
+            "github.com/gorilla/sessions" => &mut pk.gorilla_sessions,
+            "github.com/gin-contrib/sessions" => &mut pk.gin_sessions,
+            "github.com/labstack/echo-contrib/session" => &mut pk.echo_session,
+            "github.com/alexedwards/scs/v2" | "github.com/alexedwards/scs" => &mut pk.scs,
             _ => continue,
         };
         slot.push(import.name);
@@ -127,11 +164,14 @@ enum Binding<'a> {
 }
 
 /// `(name, prefix)` for every name in `func_node` bound only to a modelled
-/// archive entry, tar header or SSH request.  Empty when the file imports
-/// none of the modelled packages.
+/// archive entry, tar header, SSH request or web session.  Empty when the
+/// file imports none of the modelled packages and the function stores into
+/// no `.Values` map (the gorilla session typed by the `Store` signature).
 pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(String, &'static str)> {
-    let Some(pk) = file_packages(func_node, code) else {
-        return Vec::new();
+    let pk = match file_packages(func_node, code) {
+        Some(pk) => pk,
+        None if may_store_session_values(func_node, code) => Packages::default(),
+        None => return Vec::new(),
     };
     let mut bindings: HashMap<String, Vec<Binding<'_>>> = HashMap::new();
     for list in func_node
@@ -193,6 +233,13 @@ pub(super) fn peer_value_prefixes(func_node: Node<'_>, code: &[u8]) -> Vec<(Stri
         .collect();
     out.sort();
     out
+}
+
+/// Cheap byte test that keeps the binding walk off functions that cannot
+/// store into a gorilla session's `Values` map.
+fn may_store_session_values(func_node: Node<'_>, code: &[u8]) -> bool {
+    code.get(func_node.start_byte()..func_node.end_byte())
+        .is_some_and(|src| src.windows(8).any(|w| w == b".Values["))
 }
 
 fn collect_formals<'a>(
@@ -432,6 +479,16 @@ fn declared_type(t: &str, pk: &Packages) -> Option<PeerType> {
             "NewChannel" => PeerType::SshNewChannel,
             _ => return None,
         }
+    } else if Packages::is(&pk.gorilla_sessions, q) {
+        match name {
+            "Session" => PeerType::GorillaSession,
+            "Store" | "CookieStore" | "FilesystemStore" => PeerType::GorillaStore,
+            _ => return None,
+        }
+    } else if Packages::is(&pk.gin_sessions, q) && name == "Session" {
+        PeerType::GinSession
+    } else if Packages::is(&pk.scs, q) && name == "SessionManager" {
+        PeerType::ScsManager
     } else {
         return None;
     };
@@ -458,11 +515,16 @@ fn call_result(
         return None;
     }
     let operand = func.child_by_field_name("operand")?;
+    let method = text_of(func.child_by_field_name("field")?, code)?;
+    if idx == 0
+        && let Some(ty) = session_result(call, operand, &method, env, bindings, pk, code)
+    {
+        return Some(ty);
+    }
     if operand.fkind() != "identifier" {
         return None;
     }
     let recv = text_of(operand, code)?;
-    let method = text_of(func.child_by_field_name("field")?, code)?;
     // A package qualifier: the name must not be a binding in this function.
     if !bindings.contains_key(&recv) {
         let ty = if pk.is_zip(&recv) {
@@ -494,6 +556,144 @@ fn call_result(
         // `ch, reqs, err := newChannel.Accept()`
         (PeerType::SshNewChannel, "Accept", 1) => Some(PeerType::SshRequestChan),
         _ => None,
+    }
+}
+
+/// The session type of the first result of `call`, a method `method` called
+/// on `operand`: a gorilla store from `sessions.NewCookieStore` /
+/// `NewFilesystemStore` and a session from its `Get` / `New`, a session from
+/// `sessions.GetRegistry(r).Get(store, name)` or echo-contrib
+/// `session.Get(name, c)`, a gin-contrib session from `sessions.Default(c)`,
+/// an scs manager from `scs.New()`, and a gorilla session from any receiver
+/// whose `Get` / `New` has the `sessions.Store` signature.
+fn session_result(
+    call: Node<'_>,
+    operand: Node<'_>,
+    method: &str,
+    env: &HashMap<&str, PeerType>,
+    bindings: &HashMap<String, Vec<Binding<'_>>>,
+    pk: &Packages,
+    code: &[u8],
+) -> Option<PeerType> {
+    let store_method = matches!(method, "Get" | "New");
+    if operand.fkind() == "identifier" {
+        let recv = text_of(operand, code)?;
+        if !bindings.contains_key(&recv) {
+            let ty = if Packages::is(&pk.gorilla_sessions, &recv) {
+                matches!(method, "NewCookieStore" | "NewFilesystemStore")
+                    .then_some(PeerType::GorillaStore)
+            } else if Packages::is(&pk.echo_session, &recv) {
+                (method == "Get").then_some(PeerType::GorillaSession)
+            } else if Packages::is(&pk.gin_sessions, &recv) {
+                matches!(method, "Default" | "DefaultMany").then_some(PeerType::GinSession)
+            } else if Packages::is(&pk.scs, &recv) {
+                (method == "New").then_some(PeerType::ScsManager)
+            } else {
+                None
+            };
+            if ty.is_some() {
+                return ty;
+            }
+        } else if store_method && env.get(recv.as_str()) == Some(&PeerType::GorillaStore) {
+            return Some(PeerType::GorillaSession);
+        }
+    }
+    // `sessions.GetRegistry(r).Get(store, name)`
+    if method == "Get"
+        && operand.fkind() == "call_expression"
+        && let Some(inner) = operand
+            .child_by_field_name("function")
+            .filter(|f| f.fkind() == "selector_expression")
+        && let (Some(q), Some(f)) = (
+            inner.child_by_field_name("operand"),
+            inner.child_by_field_name("field"),
+        )
+        && q.fkind() == "identifier"
+        && let Some(q) = text_of(q, code)
+        && !bindings.contains_key(&q)
+        && Packages::is(&pk.gorilla_sessions, &q)
+        && text_of(f, code).as_deref() == Some("GetRegistry")
+    {
+        return Some(PeerType::GorillaSession);
+    }
+    (store_method && has_store_signature(call, bindings, code)).then_some(PeerType::GorillaSession)
+}
+
+/// True for a call shaped like gorilla's `sessions.Store` methods,
+/// `Get(r *http.Request, name string) (*Session, error)`: two arguments, the
+/// first the handler's request, and its two results bound to two names.
+fn has_store_signature(
+    call: Node<'_>,
+    bindings: &HashMap<String, Vec<Binding<'_>>>,
+    code: &[u8],
+) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let args: Vec<Node<'_>> = {
+        let mut w = args.walk();
+        args.named_children(&mut w).collect()
+    };
+    args.len() == 2 && is_request_expr(args[0], bindings, code) && bound_to_two_names(call)
+}
+
+/// `r` for a formal declared `*http.Request`, `c.Request` for a gin context
+/// formal, `c.Request()` for an echo context formal.
+fn is_request_expr(e: Node<'_>, bindings: &HashMap<String, Vec<Binding<'_>>>, code: &[u8]) -> bool {
+    let declared_as = |ident: Node<'_>, prefix: &str| {
+        ident.fkind() == "identifier"
+            && text_of(ident, code)
+                .and_then(|n| bindings.get(&n))
+                .is_some_and(|binds| {
+                    !binds.is_empty()
+                        && binds.iter().all(|b| {
+                            matches!(b, Binding::Declared(t)
+                                if crate::labels::go_request_receiver_prefix(t) == Some(prefix))
+                        })
+                })
+    };
+    let field_of = |sel: Node<'_>, prefix: &str| {
+        sel.fkind() == "selector_expression"
+            && sel
+                .child_by_field_name("field")
+                .and_then(|f| text_of(f, code))
+                .as_deref()
+                == Some("Request")
+            && sel
+                .child_by_field_name("operand")
+                .is_some_and(|o| declared_as(o, prefix))
+    };
+    match e.fkind() {
+        "identifier" => declared_as(e, "Request"),
+        "selector_expression" => field_of(e, "GinContext"),
+        "call_expression" => e
+            .child_by_field_name("function")
+            .is_some_and(|f| field_of(f, "EchoContext")),
+        _ => false,
+    }
+}
+
+/// True when `call` is the only value of a declaration or assignment with
+/// exactly two targets (`s, err := ...`, `var s, err = ...`).
+fn bound_to_two_names(call: Node<'_>) -> bool {
+    let Some(list) = call.parent().filter(|p| p.fkind() == "expression_list") else {
+        return false;
+    };
+    if list.named_child_count() != 1 {
+        return false;
+    }
+    let Some(stmt) = list.parent() else {
+        return false;
+    };
+    match stmt.fkind() {
+        "short_var_declaration" | "assignment_statement" => stmt
+            .child_by_field_name("left")
+            .is_some_and(|l| l.named_child_count() == 2),
+        "var_spec" => {
+            let mut w = stmt.walk();
+            stmt.children_by_field_name("name", &mut w).count() == 2
+        }
+        _ => false,
     }
 }
 
@@ -575,6 +775,8 @@ mod tests {
         out
     }
 
+    // Archive and SSH values are typed in static builds only.
+    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn alias_depth_is_independent_of_hash_order() {
         let src = r#"package p
@@ -587,6 +789,7 @@ func a(f *zip.File) { a := f; b := a; c := b; d := c; e := d; _ = e }
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn zip_range_entry_and_tar_next_header() {
         let src = r#"package p
@@ -605,6 +808,7 @@ func a(p string, in io.Reader) {
         );
     }
 
+    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn reused_name_is_not_an_entry() {
         let src = r#"package p
@@ -619,6 +823,7 @@ func a(p string) {
         assert!(prefixes(src, "a").is_empty());
     }
 
+    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn local_package_named_zip_is_not_archive_zip() {
         let src = r#"package p
@@ -631,6 +836,7 @@ func a(p string) {
         assert!(prefixes(src, "a").is_empty());
     }
 
+    #[cfg(not(feature = "dynamic"))]
     #[test]
     fn ssh_request_chain_through_accept() {
         let src = r#"package p
@@ -647,5 +853,91 @@ func b(in <-chan *ssh.Request) {
 "#;
         assert_eq!(prefixes(src, "a"), vec![("req".into(), "SshRequest")]);
         assert_eq!(prefixes(src, "b"), vec![("req".into(), "SshRequest")]);
+    }
+
+    #[test]
+    fn gorilla_session_from_store_signature_and_declared_type() {
+        let src = r#"package p
+import ("net/http"; "github.com/gorilla/sessions")
+var store = sessions.NewCookieStore([]byte("k"))
+func h(w http.ResponseWriter, r *http.Request) {
+	session, _ := store.Get(r, "app")
+	session.Values["role"] = r.FormValue("role")
+}
+func g(s *sessions.Session, v string) { s.Values["k"] = v }
+func reg(r *http.Request) {
+	s, _ := sessions.GetRegistry(r).Get(store, "app")
+	s.Values["k"] = 1
+}
+"#;
+        assert_eq!(
+            prefixes(src, "h"),
+            vec![("session".into(), "GorillaSession")]
+        );
+        assert_eq!(prefixes(src, "g"), vec![("s".into(), "GorillaSession")]);
+        assert_eq!(prefixes(src, "reg"), vec![("s".into(), "GorillaSession")]);
+    }
+
+    #[test]
+    fn store_signature_without_import_needs_request_and_two_results() {
+        let src = r#"package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	session, err := SessionStore.Get(r, "app")
+	if err != nil { return }
+	session.Values["role"] = r.FormValue("role")
+}
+func one(r *http.Request) {
+	v := Cache.Get(r, "app")
+	v.Values["x"] = 1
+}
+func notRequest(key string) {
+	s, _ := Cache.Get(key, "app")
+	s.Values["x"] = 1
+}
+"#;
+        assert_eq!(
+            prefixes(src, "h"),
+            vec![("session".into(), "GorillaSession")]
+        );
+        assert!(prefixes(src, "one").is_empty());
+        assert!(prefixes(src, "notRequest").is_empty());
+    }
+
+    #[test]
+    fn gin_echo_and_scs_sessions() {
+        let src = r#"package p
+import (
+	"net/http"
+	"github.com/gin-gonic/gin"
+	"github.com/gin-contrib/sessions"
+	"github.com/labstack/echo/v4"
+	session "github.com/labstack/echo-contrib/session"
+	"github.com/alexedwards/scs/v2"
+)
+func a(c *gin.Context) { s := sessions.Default(c); s.Set("u", c.Query("u")) }
+func b(c echo.Context) error {
+	sess, _ := session.Get("s", c)
+	sess.Values["u"] = c.QueryParam("u")
+	return nil
+}
+func d(sm *scs.SessionManager, r *http.Request) { sm.Put(r.Context(), "u", r.FormValue("u")) }
+func e() { m := scs.New(); _ = m }
+"#;
+        assert_eq!(prefixes(src, "a"), vec![("s".into(), "GinSession")]);
+        assert_eq!(prefixes(src, "b"), vec![("sess".into(), "GorillaSession")]);
+        assert_eq!(prefixes(src, "d"), vec![("sm".into(), "ScsSessionManager")]);
+        assert_eq!(prefixes(src, "e"), vec![("m".into(), "ScsSessionManager")]);
+    }
+
+    #[test]
+    fn local_package_named_sessions_is_not_a_session() {
+        let src = r#"package p
+import sessions "example.com/sessions"
+func g(s *sessions.Session, v string) { s.Values["k"] = v }
+func h() { s := sessions.Default(nil); s.Set("k", 1) }
+"#;
+        assert!(prefixes(src, "g").is_empty());
+        assert!(prefixes(src, "h").is_empty());
     }
 }

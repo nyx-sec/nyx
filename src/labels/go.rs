@@ -497,6 +497,26 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::SSTI),
         case_sensitive: false,
     },
+    // ─── Trust boundary sanitizer ───
+    //
+    // A jwt-go token parsed with a key function has had its signature
+    // checked, so its claims are what the issuer signed, not what the client
+    // chose, and storing them in a session is not a trust boundary
+    // violation.  Only that bit is cleared: a claim can still carry SQL or
+    // HTML.  `ParseUnverified` is not listed; a parse whose error is ignored
+    // is reported by `go.auth.jwt_parse_error_ignored`.  The session sinks
+    // are the gates at the end of `GATED_SINKS` and the `Values` map store
+    // lowered in `cfg::language::go`.
+    LabelRule {
+        matchers: &[
+            "jwt.Parse",
+            "jwt.ParseWithClaims",
+            "jwt.NewParser.Parse",
+            "jwt.NewParser.ParseWithClaims",
+        ],
+        label: DataLabel::Sanitizer(Cap::TRUST_BOUNDARY),
+        case_sensitive: true,
+    },
 ];
 
 /// Argument-role-aware Go sinks.  Two classes coexist on the outbound HTTP
@@ -1665,6 +1685,26 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // ── Session stores (TRUST_BOUNDARY, CWE-501) ─────────────────────────
+    //
+    // Request data written into a server-side session is later read back as
+    // state the server wrote.  The receiver prefixes are bound by
+    // `cfg::go_peer_values` only to values proven to be a session: a
+    // gin-contrib `sessions.Session` (`sessions.Default(c)` or a declared
+    // type) and an alexedwards/scs `*scs.SessionManager`.  The key and the
+    // value are the payload; the context argument of `Put` is not.
+    SinkGate::payload_positions(
+        "=GinSession.Set",
+        DataLabel::Sink(Cap::TRUST_BOUNDARY),
+        true,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "=ScsSessionManager.Put",
+        DataLabel::Sink(Cap::TRUST_BOUNDARY),
+        true,
+        &[1, 2],
+    ),
 ];
 
 pub static KINDS: Map<&'static str, Kind> = phf_map! {

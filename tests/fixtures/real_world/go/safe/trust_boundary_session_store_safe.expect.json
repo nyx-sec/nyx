@@ -1,0 +1,75 @@
+{
+  "description": "Session stores that hold no request data: constants, overwritten input, a database read-back, verified JWT claims, and a Values map on a type that is not a session",
+  "tags": [
+    "taint",
+    "trust_boundary"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-trust-boundary"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        22,
+        22
+      ],
+      "evidence_contains": [],
+      "notes": "constant value",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        30,
+        30
+      ],
+      "evidence_contains": [],
+      "notes": "request value overwritten by a constant before the store",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        41,
+        41
+      ],
+      "evidence_contains": [],
+      "notes": "value read back from the database, not the request",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        54,
+        54
+      ],
+      "evidence_contains": [],
+      "notes": "claims of a token parsed with a key function are the issuer's",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        59,
+        59
+      ],
+      "evidence_contains": [],
+      "notes": "formCache.Values is a plain map, not a session",
+      "must_not_match": true
+    }
+  ]
+}

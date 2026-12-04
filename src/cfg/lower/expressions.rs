@@ -499,6 +499,16 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
     connect_all(g, &effective_preds, n, EdgeKind::Seq);
     // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
     let n = split_rmw_call(g, n, ast, lang, code);
+    // Gorilla `sess.Values[k] = v`: a trust boundary sink on the stored value.
+    let n = crate::cfg::language::go::append_go_session_store_sink(
+        g,
+        n,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        call_ordinal,
+    );
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
     // (Phase 06): chained after the assignment for shapes like
     // `const el = <div .../>`. No-op when no matching JSX descendant
