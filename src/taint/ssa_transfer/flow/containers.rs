@@ -1,3 +1,4 @@
+use crate::taint::ssa_transfer::sinks::labels::defining_inst;
 use crate::taint::ssa_transfer::*;
 
 /// W4: container ELEM read counterpart.  When the call is a
@@ -356,6 +357,55 @@ fn is_java_class_receiver(ssa: &SsaBody, v: SsaValue) -> bool {
         && leaf.chars().any(|c| c.is_ascii_lowercase())
 }
 
+/// True when `v` is a path module the file imports under a free name: Node
+/// `path` (`path.posix`, `path.win32`, `path/posix`, `path/win32`) or Python
+/// `os.path`, `posixpath`, `ntpath`.  `path.join(dir, name)` builds a string
+/// from its arguments; read as a load from the module object it would drop
+/// their taint.  The name must reach a free variable of the body, so a
+/// parameter or local that happens to be called `path` or `os` keeps the
+/// container reading.
+fn is_path_module_receiver(ssa: &SsaBody, v: SsaValue, lang: Lang) -> bool {
+    let Some(name) = ssa
+        .value_defs
+        .get(v.0 as usize)
+        .and_then(|d| d.var_name.as_deref())
+    else {
+        return false;
+    };
+    // `os.path` lowers to a field projection off the free name `os`.
+    let mut root = v;
+    while let Some(SsaOp::FieldProj { receiver, .. }) =
+        defining_inst(ssa, root).map(|inst| &inst.op)
+    {
+        root = *receiver;
+    }
+    if !ssa.synthetic_externals.contains(&root) {
+        return false;
+    }
+    let (head, rest) = name.split_once('.').unwrap_or((name, ""));
+    let Some(module) = crate::ssa::type_facts::file_import_path(head) else {
+        return false;
+    };
+    match lang {
+        Lang::JavaScript | Lang::TypeScript => {
+            let module = module.strip_prefix("node:").unwrap_or(&module);
+            matches!(
+                (module, rest),
+                ("path", "" | "posix" | "win32") | ("path/posix" | "path/win32", "")
+            )
+        }
+        Lang::Python => {
+            let qualified = if rest.is_empty() {
+                module
+            } else {
+                format!("{module}.{rest}")
+            };
+            matches!(qualified.as_str(), "os.path" | "posixpath" | "ntpath")
+        }
+        _ => false,
+    }
+}
+
 /// Java `sb.append(x)` / `sb.insert(i, x)` on a receiver known to be a
 /// `StringBuilder` / `StringBuffer`: the argument is written into the
 /// builder.  The receiver type comes from the SSA type facts, the path
@@ -500,6 +550,14 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
         }
         None
     };
+
+    // `path.join` / `os.path.join` concatenate their arguments; the module
+    // is not a container, so the default call propagation applies.
+    if matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Python)
+        && resolve_container(receiver).is_some_and(|r| is_path_module_receiver(ssa, r, lang))
+    {
+        return false;
+    }
 
     match op {
         ContainerOp::Store {
