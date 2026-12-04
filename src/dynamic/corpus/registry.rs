@@ -44,8 +44,10 @@ use crate::symbol::Lang;
 /// sources / sanitizers with no sink behaviour and route through
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
 /// at run time.
-pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 =
-    Cap::ENV_VAR.bits() | Cap::SHELL_ESCAPE.bits() | Cap::URL_ENCODE.bits();
+pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
+    | Cap::SHELL_ESCAPE.bits()
+    | Cap::URL_ENCODE.bits()
+    | Cap::LOG_INJECTION.bits();
 
 /// Caps for which no sound oracle exists — emitted as
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
@@ -56,8 +58,10 @@ pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 =
 /// distinct constant so future caps that legitimately cannot be
 /// oracled (e.g. side-channel timing) can land here without
 /// expanding the lang-neutral unsupported set.
-pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 =
-    Cap::ENV_VAR.bits() | Cap::SHELL_ESCAPE.bits() | Cap::URL_ENCODE.bits();
+pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
+    | Cap::SHELL_ESCAPE.bits()
+    | Cap::URL_ENCODE.bits()
+    | Cap::LOG_INJECTION.bits();
 
 /// Human-actionable hint for [`CORPUS_SOUND_ORACLE_UNAVAILABLE`]
 /// caps, surfaced via

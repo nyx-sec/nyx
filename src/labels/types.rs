@@ -320,6 +320,8 @@ bitflags! {
         /// `Object.prototype` (`__proto__`, `constructor.prototype`, deep-merge
         /// helpers).
         const PROTOTYPE_POLLUTION  = 1 << 20;
+        /// Request-controlled text can create a second record in a plain-text log.
+        const LOG_INJECTION        = 1 << 22;
     }
 }
 

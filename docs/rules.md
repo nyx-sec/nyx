@@ -30,6 +30,7 @@ Nyx emits a dedicated ID for the capability classes listed below. Other taint fl
 | `taint-ldap-injection` | `ldap_injection` | High |
 | `taint-xpath-injection` | `xpath_injection` | High |
 | `taint-header-injection` | `header_injection` | High |
+| `taint-log-injection` | `log_injection` | Low |
 | `taint-open-redirect` | `open_redirect` | Medium |
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |

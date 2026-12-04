@@ -420,6 +420,20 @@ pub(in crate::cfg) fn push_node<'a>(
         text = inner_text;
         inner_callee_span = Some((inner_node.start_byte(), inner_node.end_byte()));
     }
+    if lang == "go" && scope.is_some_and(|stmt| crate::cfg::go_log::clean_definition(stmt, code)) {
+        labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+    }
+    let go_log_positions = if lang == "go" {
+        scope
+            .and_then(|stmt| find_call_node(stmt, lang))
+            .and_then(|call| crate::cfg::go_log::payload(call, code))
+            .filter(|positions| !positions.is_empty())
+    } else {
+        None
+    };
+    if go_log_positions.is_some() {
+        labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
+    }
     let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     if !outer_has_sink_label
         && matches!(
@@ -1056,14 +1070,16 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload.or_else(|| {
-        (java_batch_sink
-            || java_xpath_call.is_some()
-            || express_end_html_sink
-            || sqlite_prepare_sink.is_some())
-        .then(|| vec![0])
-        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
-    });
+    let mut sink_payload_args = go_log_positions
+        .or(java_response_format_payload)
+        .or_else(|| {
+            (java_batch_sink
+                || java_xpath_call.is_some()
+                || express_end_html_sink
+                || sqlite_prepare_sink.is_some())
+            .then(|| vec![0])
+            .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
+        });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;

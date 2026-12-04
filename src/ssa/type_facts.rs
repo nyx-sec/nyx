@@ -492,7 +492,8 @@ pub const SCALAR_SAFE_SINK_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QU
     .union(crate::labels::Cap::SSRF)
     .union(crate::labels::Cap::DATA_EXFIL)
     .union(crate::labels::Cap::HEADER_INJECTION)
-    .union(crate::labels::Cap::OPEN_REDIRECT);
+    .union(crate::labels::Cap::OPEN_REDIRECT)
+    .union(crate::labels::Cap::LOG_INJECTION);
 
 /// Check whether the given sink-operand SSA values are all type-safe for
 /// the sink's capability set.  Returns `false` when `sink_caps` carries
