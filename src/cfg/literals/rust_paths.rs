@@ -191,7 +191,7 @@ fn std_path_names(root: Node, code: &[u8]) -> StdPathNames {
 
 /// The `(bound name, full path)` pairs a `use` tree brings into scope; a
 /// glob binds `*`.  `use a::{b, c as d}` gives `(b, a::b)` and `(d, a::c)`.
-fn use_bindings(n: Node, prefix: &str, code: &[u8], out: &mut Vec<(String, String)>) {
+pub(super) fn use_bindings(n: Node, prefix: &str, code: &[u8], out: &mut Vec<(String, String)>) {
     let join = |p: &str, rest: &str| {
         if p.is_empty() {
             rest.to_string()

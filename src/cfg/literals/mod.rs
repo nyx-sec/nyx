@@ -14,6 +14,7 @@ mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
+mod rust_encoded_maps;
 mod rust_macros;
 mod rust_paths;
 mod shell_args;

@@ -212,6 +212,69 @@ fn strip_tags(s: &str) -> String {
     );
 }
 
+/// HTML credit of a character map in a helper's tail.
+fn rust_tail_html_credit(body: &str) -> bool {
+    let src = format!("fn esc(s: &str) -> String {{\n    {body}\n}}\n");
+    rust_body_sanitizer_caps(src.as_bytes())
+        .iter()
+        .any(|c| c.contains(Cap::HTML_ESCAPE))
+}
+
+#[test]
+fn char_map_unknown_output_keeps_taint() {
+    for arms in [
+        r#"b'X' => "X".to_owned(), _ => format!("{:02X}", Label(unit as char))"#,
+        r#"separator => "x".to_string(), _ => (unit as char).to_string()"#,
+        r#"#[cfg(any())] b'\x00'..=b'\x7f' => "_".to_string(), _ => (unit as char).to_string()"#,
+        r#"b'\x00' .. /* ..= */ b'>' => "x".to_owned(), _ => (unit as char).to_string()"#,
+    ] {
+        let body = format!("s.bytes().map(|unit| match unit {{ {arms} }}).collect::<String>()");
+        assert!(!rust_tail_html_credit(&body), "{body}");
+    }
+}
+
+#[test]
+fn byte_map_requires_standard_types_and_formatter() {
+    let body = r#"s.bytes().map(|b| match b { b'X' => "X".to_owned(), _ => format!("{:02X}", b) }).collect::<String>()"#;
+    for src in [
+        format!("fn encode(s: &Record) -> String {{ {body} }}"),
+        format!(
+            "macro_rules! format {{ ($fmt:literal, $c:expr) => {{ ($c as char).to_string() }} }}\nfn encode(s: &str) -> String {{ {body} }}"
+        ),
+        format!(
+            "fn encode(s: &str) -> DisplayText {{ {} }}",
+            body.replace("::<String>", "::<DisplayText>")
+        ),
+    ] {
+        assert!(rust_body_sanitizer_caps(src.as_bytes()).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn byte_map_percent_encoding_earns_html_escape_only() {
+    let src = br#"
+fn enc(s: &str) -> String {
+    let out: String = s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{:02X}", b),
+    }).collect();
+    out
+}
+"#;
+    assert_eq!(rust_body_sanitizer_caps(src), vec![Cap::HTML_ESCAPE]);
+    // Passing the quote through leaves an attribute hole.
+    let src = br#"
+fn enc(s: &str) -> String {
+    let out: String = s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'\'' => (b as char).to_string(),
+        _ => format!("%{:02X}", b),
+    }).collect();
+    out
+}
+"#;
+    assert!(rust_body_sanitizer_caps(src).is_empty());
+}
+
 #[test]
 fn replace_chain_rejects_unrecognised_literals() {
     // `.replace("foo", "bar")` contains no dangerous pattern, must NOT be
