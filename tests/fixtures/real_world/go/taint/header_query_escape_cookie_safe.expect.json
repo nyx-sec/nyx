@@ -1,0 +1,14 @@
+{
+  "description": "A request value passed through url.QueryEscape into a cookie set by a helper with grouped string formals is not header injection.",
+  "tags": ["taint", "go", "header", "negative", "sanitizer"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [1, 18],
+      "notes": "url.QueryEscape leaves no character with meaning in a header value",
+      "must_not_match": true
+    }
+  ]
+}

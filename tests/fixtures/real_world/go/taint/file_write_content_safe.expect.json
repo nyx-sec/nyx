@@ -1,0 +1,14 @@
+{
+  "description": "Only the name argument of os.WriteFile can leave a directory.  Request data written as the file content is not path traversal.",
+  "tags": ["taint", "go", "path-traversal", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [1, 18],
+      "notes": "the request value reaches the data argument only",
+      "must_not_match": true
+    }
+  ]
+}
