@@ -1178,15 +1178,24 @@ fn go_index_struct_typed_fields(
 /// analysis tracks: byte writers that are not a response
 /// ([`go_writer_type_to_kind`]), `http.ResponseWriter` as
 /// [`TypeKind::HttpResponse`], and `http.Client` (by value or pointer) as
-/// [`TypeKind::HttpClient`].  Every other type returns `None`.
+/// [`TypeKind::HttpClient`], and a `Cookie` of the imported `net/http`
+/// package as [`TypeKind::HttpCookie`].  Every other type returns `None`.
 pub(super) fn go_decl_type_to_kind(t: &str) -> Option<TypeKind> {
     if let Some(kind) = go_writer_type_to_kind(t) {
         return Some(kind);
     }
-    match t.trim().trim_start_matches('*').trim() {
+    let head = t.trim().trim_start_matches('*').trim();
+    match head {
         "http.ResponseWriter" => Some(TypeKind::HttpResponse),
         "http.Client" => Some(TypeKind::HttpClient),
-        _ => None,
+        // The cookie serialiser is credited as a sanitiser, so the package
+        // is checked through the import view: another package's `Cookie`
+        // does not sanitise its fields.
+        _ => head
+            .strip_suffix(".Cookie")
+            .and_then(crate::cfg::go_import_binding)
+            .is_some_and(|import| import.path == "net/http")
+            .then_some(TypeKind::HttpCookie),
     }
 }
 

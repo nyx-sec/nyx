@@ -3915,6 +3915,7 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
     let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut caps = Cap::empty();
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
+        caps |= arg_callee_typed_sanitizer_caps(ctx, sink, callee, extra);
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
             continue;
@@ -3926,6 +3927,52 @@ fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Ca
         }
     }
     caps
+}
+
+/// Sanitizer caps of an argument call `recv.method` whose receiver is a sink
+/// operand of a type with a label prefix: the labels of the type-qualified
+/// name (`cookie.String` on an `*http.Cookie` is `HttpCookie.String`).
+/// Mirrors the taint engine, which resolves such a nested call through its
+/// receiver's type.
+fn arg_callee_typed_sanitizer_caps(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    callee: &str,
+    extra: Option<&[RuntimeLabelRule]>,
+) -> Cap {
+    let Some((recv, method)) = callee.rsplit_once('.') else {
+        return Cap::empty();
+    };
+    let (Some(facts), Some(type_facts)) = (ctx.body_const_facts, ctx.type_facts) else {
+        return Cap::empty();
+    };
+    let Some(inst) = facts
+        .ssa
+        .cfg_node_map
+        .get(&sink)
+        .and_then(|&v| find_inst(&facts.ssa, v))
+    else {
+        return Cap::empty();
+    };
+    let SsaOp::Call { args, receiver, .. } = &inst.op else {
+        return Cap::empty();
+    };
+    let Some(prefix) = args
+        .iter()
+        .flatten()
+        .chain(receiver.iter())
+        .find(|&&v| find_inst(&facts.ssa, v).and_then(|d| d.var_name.as_deref()) == Some(recv))
+        .and_then(|&v| type_facts.get_type(v))
+        .and_then(|t| t.label_prefix())
+    else {
+        return Cap::empty();
+    };
+    crate::labels::classify_all(ctx.lang.as_str(), &format!("{prefix}.{method}"), extra)
+        .iter()
+        .fold(Cap::empty(), |caps, l| match l {
+            DataLabel::Sanitizer(c) => caps | *c,
+            _ => caps,
+        })
 }
 
 /// Whether the receiver of `callee` is known to be an instance of a project

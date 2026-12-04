@@ -459,6 +459,19 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::HEADER_INJECTION),
         case_sensitive: false,
     },
+    // `(*http.Cookie).String` is the `Set-Cookie` value `http.SetCookie`
+    // writes.  It returns "" for a name that is not a token, drops every
+    // byte outside the cookie-octet set (CR, LF, `;`, `"`, `\`) from the
+    // value and `;` and control bytes from the path, and leaves out a domain
+    // that is not a valid domain name.  A request value in any field can
+    // only become that cookie's text, never another attribute or header.
+    // The receiver is a `net/http` cookie by its declared or constructed
+    // type (`go_decl_type_to_kind`).
+    LabelRule {
+        matchers: &["HttpCookie.String"],
+        label: DataLabel::Sanitizer(Cap::HEADER_INJECTION),
+        case_sensitive: true,
+    },
     // ─── Open redirect sinks ───
     //
     // `net/http` `http.Redirect(w, r, url, code)` writes a `Location` header
@@ -3177,5 +3190,24 @@ mod tests {
             !classify_all("go", "r.Header.Set", None)
                 .contains(&DataLabel::Sink(Cap::HEADER_INJECTION))
         );
+    }
+
+    #[test]
+    fn cookie_serialiser_cleans_header_injection_only_on_typed_receiver() {
+        use crate::labels::{Cap, DataLabel, classify_all};
+        let header_clean = |callee: &str| {
+            classify_all("go", callee, None).contains(&DataLabel::Sanitizer(Cap::HEADER_INJECTION))
+        };
+        assert!(header_clean("HttpCookie.String"));
+        assert_eq!(
+            classify_all("go", "HttpCookie.String", None).as_slice(),
+            &[DataLabel::Sanitizer(Cap::HEADER_INJECTION)]
+        );
+        // An untyped receiver named like a cookie is not the serialiser.
+        assert!(!header_clean("cookie.String"));
+        assert!(!header_clean("c.String"));
+        // The percent-encoders stay URL encoders only.
+        assert!(!header_clean("url.QueryEscape"));
+        assert!(!header_clean("url.PathEscape"));
     }
 }

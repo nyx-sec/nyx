@@ -1203,6 +1203,7 @@ fn type_kind_tag(k: &TypeKind) -> String {
         TypeKind::StringBuilder => "StringBuilder".into(),
         TypeKind::Runtime => "Runtime".into(),
         TypeKind::JdbcTemplate => "JdbcTemplate".into(),
+        TypeKind::HttpCookie => "HttpCookie".into(),
     }
 }
 

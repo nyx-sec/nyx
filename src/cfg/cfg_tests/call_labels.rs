@@ -1362,3 +1362,45 @@ fn go_constant_index_reads_are_recorded() {
     );
     assert_eq!(reads.len(), 3, "{reads:?}");
 }
+
+/// A Go local built as a `net/http` cookie (`&http.Cookie{..}`, `http.Cookie{..}`,
+/// `var c http.Cookie`), under the default package name or an import alias,
+/// is typed `HttpCookie`, whose `String` serialiser the label rules key on.
+/// A `Cookie` of another package is not, whatever the file calls it.
+#[test]
+fn go_net_http_cookie_local_is_typed_by_package() {
+    use crate::ssa::type_facts::TypeKind;
+    let ts_lang = Language::from(tree_sitter_go::LANGUAGE);
+    let decl_type = |imports: &str, stmt: &str| {
+        let src = format!("package p\n\n{imports}\n\nfunc f(v string) {{\n\t{stmt}\n\t_ = c\n}}\n");
+        let (cfg, _) = parse_and_build(src.as_bytes(), "go", ts_lang.clone());
+        cfg.node_weights().find_map(|n| n.decl_type.clone())
+    };
+    let std = "import \"net/http\"";
+    assert_eq!(
+        decl_type(std, "c := &http.Cookie{Name: \"a\", Value: v}"),
+        Some(TypeKind::HttpCookie)
+    );
+    assert_eq!(
+        decl_type(std, "c := http.Cookie{Name: \"a\", Value: v}"),
+        Some(TypeKind::HttpCookie)
+    );
+    assert_eq!(
+        decl_type(std, "var c http.Cookie"),
+        Some(TypeKind::HttpCookie)
+    );
+    assert_eq!(
+        decl_type(
+            "import nethttp \"net/http\"",
+            "c := &nethttp.Cookie{Value: v}"
+        ),
+        Some(TypeKind::HttpCookie)
+    );
+    assert_eq!(
+        decl_type(
+            "import http \"example.com/web/http\"",
+            "c := &http.Cookie{Value: v}"
+        ),
+        None
+    );
+}

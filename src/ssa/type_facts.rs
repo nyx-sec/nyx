@@ -323,6 +323,10 @@ pub enum TypeKind {
     JavaIoFile,
     /// A concrete `pathlib` path carries the filename for its filesystem methods.
     PathlibPath,
+    /// A Go `net/http` `Cookie`.  Its `String` method is the serialiser
+    /// `http.SetCookie` writes with, which a type-qualified rule in
+    /// `labels/go.rs` keys on.
+    HttpCookie,
 }
 
 /// structural carrier for a recognised DTO type.  Maps
@@ -389,6 +393,7 @@ impl TypeKind {
             Self::ProcessBuilder => Some("ProcessBuilder"),
             Self::Runtime => Some("Runtime"),
             Self::JdbcTemplate => Some("JdbcTemplate"),
+            Self::HttpCookie => Some("HttpCookie"),
             _ => None,
         }
     }

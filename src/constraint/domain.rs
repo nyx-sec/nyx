@@ -264,6 +264,8 @@ fn type_kind_index(kind: &TypeKind) -> u32 {
         TypeKind::Runtime => 3,
         // Spring JdbcTemplate is the same kind of resolver-only receiver.
         TypeKind::JdbcTemplate => 3,
+        // Go `http.Cookie` is a resolver-only receiver kind too.
+        TypeKind::HttpCookie => 3,
     }
 }
 

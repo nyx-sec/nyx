@@ -1,0 +1,21 @@
+{
+  "description": "A site-cookie helper that builds an http.Cookie and writes cookie.String() as Set-Cookie: the caller's request value reaches only the cookie value.",
+  "tags": ["taint", "go", "header", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [1, 23],
+      "notes": "the helper writes the serialised cookie",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [1, 23],
+      "notes": "the structural rule sees the same typed serialiser",
+      "must_not_match": true
+    }
+  ]
+}
