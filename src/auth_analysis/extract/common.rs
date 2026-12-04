@@ -13,6 +13,7 @@ mod ownership;
 mod params;
 mod rows;
 mod ruby;
+mod sql;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -43,7 +44,9 @@ use identity::{
 #[cfg(test)]
 use identity::{is_self_actor_type_text, is_self_scoped_session_base_text};
 use nextauth::body_returns_nextauth_options;
-use ownership::{collect_sql_authorized_binding, detect_ownership_equality_check};
+use ownership::{
+    collect_sql_authorized_binding, detect_go_actor_equality_guard, detect_ownership_equality_check,
+};
 #[cfg(test)]
 pub(super) use ownership::{is_owner_field_subject, is_self_actor_subject};
 #[cfg(test)]
@@ -678,6 +681,8 @@ pub fn build_function_unit_with_meta(
             .difference(&state.unscoped_bound_vars)
             .cloned()
             .collect(),
+        admin_gated_spans: state.admin_gated_spans,
+        closure_args: state.closure_args,
         runtime,
         internal_helper: false,
     }
@@ -802,6 +807,44 @@ struct UnitState<'a> {
     request_scope_rebound: HashSet<String>,
     /// The unit builds JSX somewhere in its body.
     saw_jsx: bool,
+    /// Go: locals holding the caller's role as read from the database (the
+    /// session lookup, or the users row of the caller's own id).
+    actor_role_vars: HashSet<String>,
+    /// Go: the SQL statement behind `row := db.QueryRow(LIT, ..)`.  `None`
+    /// marks a name also bound to something else.
+    sql_result_vars: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: the lookup behind `err := row.Scan(&x)` when that is a direct
+    /// statement of the function body and the last binding of `err` so far.
+    sql_scan_errors: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: the lookup a count or flag was scanned from by a direct statement
+    /// of the function body, while nothing else has written the local.
+    sql_scan_values: HashMap<String, Option<crate::auth_analysis::model::SqlCall>>,
+    /// Go: for a local a lookup's `Scan` wrote, the bind values that pick the
+    /// lookup's row.  `None` once something else may have written the local,
+    /// or when the row filters are unknown.
+    sql_scan_keys: HashMap<String, Option<Vec<ValueRef>>>,
+    /// See [`AnalysisUnit::admin_gated_spans`].
+    admin_gated_spans: Vec<(usize, usize)>,
+    /// See [`AnalysisUnit::closure_args`].
+    closure_args: Vec<crate::auth_analysis::model::ClosureArg>,
+}
+
+/// Go facts read from SQL lookups and the guards built on them.  Kept out of
+/// `collect_unit_state`, whose stack frame is paid once per level of a deeply
+/// nested expression.
+#[inline(never)]
+fn collect_go_node_facts(node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
+    match node.kind() {
+        "if_statement" => {
+            sql::detect_actor_role_guard(node, bytes, state);
+            detect_go_actor_equality_guard(node, bytes, state);
+            sql::detect_sql_lookup_gate(node, bytes, state);
+        }
+        "short_var_declaration" | "assignment_statement" | "var_spec" => {
+            sql::collect_sql_result_binding(node, bytes, state);
+        }
+        _ => {}
+    }
 }
 
 fn collect_unit_state(
@@ -952,6 +995,9 @@ fn collect_unit_state(
             collect_trpc_ctx_param(node, bytes, state);
         }
         _ => {}
+    }
+    if rules.is_go_lang() {
+        collect_go_node_facts(node, bytes, state);
     }
 
     // O(1) per-node shallow value-ref emission, then descend.
