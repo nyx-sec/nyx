@@ -344,6 +344,9 @@ pub struct CallMeta {
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_decode_target: Option<GoDecodeTarget>,
+    /// A plain-text Go log sink at this call, with its own payload positions.
+    #[serde(default)]
+    pub go_log_record: bool,
     #[cfg(not(feature = "dynamic"))]
     /// Java: simple name of the receiver's declared class or interface
     /// (`LogServer` for `private LogServer logServer;`), generics and

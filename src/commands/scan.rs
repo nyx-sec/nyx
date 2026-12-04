@@ -577,6 +577,18 @@ pub(crate) fn with_js_http_contracts(
     Some(cfg)
 }
 
+pub(crate) fn with_go_builtins(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
+    let builtins = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::GoBuiltins::collect(paths))
+        .flatten();
+    if builtins.is_none() && cfg.go_builtins.is_none() {
+        return None;
+    }
+    let mut cfg = cfg.clone();
+    cfg.go_builtins = builtins.map(std::sync::Arc::new);
+    Some(cfg)
+}
+
 /// Snapshot classpath resources admitted by the same walk as the Java sources.
 pub(crate) fn with_java_resources(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
     let resources = crate::utils::java_resources::JavaResources::from_paths(paths);

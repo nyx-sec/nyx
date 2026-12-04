@@ -45,7 +45,9 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+pub(crate) mod go_builtins;
 pub(crate) mod go_decode_target;
+pub use go_builtins::GoBuiltins;
 mod go_log;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;

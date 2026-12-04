@@ -1,6 +1,15 @@
 use nyx_scanner::utils::config::{AnalysisMode, Config};
 use std::{collections::BTreeSet, path::Path};
 
+fn config() -> Config {
+    let mut config = Config::default();
+    config.scanner.mode = AnalysisMode::Full;
+    config.scanner.verify = false;
+    config.scanner.read_vcsignore = false;
+    config.scanner.include_nonprod = true;
+    config
+}
+
 #[test]
 fn go_log_reports_only_unescaped_record_values() {
     let dir = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/log_records/go");
@@ -15,13 +24,14 @@ fn go_log_reports_only_unescaped_record_values() {
             }
         }
     }
-    let mut config = Config::default();
-    config.scanner.mode = AnalysisMode::Full;
-    config.scanner.verify = false;
-    config.scanner.read_vcsignore = false;
-    config.scanner.include_nonprod = true;
-    let found: BTreeSet<_> = nyx_scanner::scan_no_index(&dir, &config)
-        .unwrap()
+    let config = config();
+    let findings = nyx_scanner::scan_no_index(&dir, &config).unwrap();
+    assert!(
+        findings
+            .iter()
+            .all(|d| !(d.path.ends_with("fixed_result.go") && d.id == "cfg-unguarded-sink"))
+    );
+    let found: BTreeSet<_> = findings
         .into_iter()
         .filter(|d| d.id.starts_with("taint-log-injection"))
         .map(|d| {
@@ -36,4 +46,51 @@ fn go_log_reports_only_unescaped_record_values() {
         })
         .collect();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn go_log_builtin_proofs_follow_sibling_declarations() {
+    use nyx_scanner::{commands::scan::scan_with_index_parallel, database::index::Indexer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("record.go");
+    std::fs::write(
+        &source,
+        r#"package records
+import ("log"; "net/http")
+func quoted(v string) { log.Printf("%q", v) }
+func record(r *http.Request) {
+    v := string(r.FormValue("topic"))
+    quoted(v)
+    size := len(v)
+    log.Printf("%d", size)
+}
+"#,
+    )
+    .unwrap();
+    let sibling = root.join("scalar.go");
+    let harmless = "package records\n";
+    let shadowed = r#"package records
+import "fmt"
+type string []byte
+func (s string) Format(out fmt.State, verb rune) { out.Write(s) }
+func len(s string) string { return s }
+"#;
+    let config = config();
+    let index = Indexer::init(&dir.path().join("snapshot.sqlite")).unwrap();
+    let count = |ds: Vec<nyx_scanner::commands::scan::Diag>| {
+        ds.into_iter()
+            .filter(|d| d.id.starts_with("taint-log-injection"))
+            .count()
+    };
+    for (declarations, expected) in [(harmless, 0), (shadowed, 2), (harmless, 0)] {
+        std::fs::write(&sibling, declarations).unwrap();
+        let fresh = nyx_scanner::scan_no_index(&root, &config).unwrap();
+        let indexed =
+            scan_with_index_parallel("go-records", index.clone(), &config, false, &root).unwrap();
+        assert_eq!(count(fresh), expected);
+        assert_eq!(count(indexed), expected);
+    }
 }

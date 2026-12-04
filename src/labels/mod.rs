@@ -53,6 +53,7 @@ pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
+pub(crate) use go::with_local_declarations as with_go_local_declarations;
 pub(crate) use go::{
     binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,

@@ -52,6 +52,11 @@ pub(crate) use scan::{
 pub(crate) use source::SUPPORTED_LANGUAGE_EXTENSIONS;
 pub use source::{extensions_for_lang, lang_slug_for_path, take_last_parse_timeout_ms};
 
+pub(crate) fn go_package_tree(bytes: &[u8], path: &std::path::Path) -> Option<tree_sitter::Tree> {
+    let source = source::ParsedSource::try_new(bytes, path, None).ok()??;
+    (source.lang_slug == "go").then_some(source.tree)
+}
+
 pub(crate) fn js_http_route_tree(
     bytes: &[u8],
     path: &std::path::Path,

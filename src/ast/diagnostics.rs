@@ -378,7 +378,8 @@ pub(super) fn build_taint_diag(
     // incidental logger; preserve the diagnostics for the primary operation.
     if effective_caps.contains(crate::labels::Cap::LOG_INJECTION)
         && (finding.source_kind == crate::labels::SourceKind::Unknown
-            || effective_caps != crate::labels::Cap::LOG_INJECTION)
+            || (effective_caps != crate::labels::Cap::LOG_INJECTION
+                && !cfg_graph[finding.sink].call.go_log_record))
     {
         effective_caps.remove(crate::labels::Cap::LOG_INJECTION);
         if effective_caps.is_empty() {

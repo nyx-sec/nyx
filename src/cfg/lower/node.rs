@@ -431,7 +431,8 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    if go_log_positions.is_some() {
+    let go_log_record = go_log_positions.is_some();
+    if go_log_record {
         labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
     }
     let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
@@ -3098,6 +3099,7 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_log_record,
         },
         taint: TaintMeta {
             labels,
@@ -3236,6 +3238,7 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_log_record,
             receiver_decl_class,
         },
         taint: TaintMeta {

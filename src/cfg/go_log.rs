@@ -65,18 +65,126 @@ fn in_request_handler(mut expr: Node<'_>, code: &[u8]) -> bool {
 }
 
 fn append_flag(node: Node<'_>, code: &[u8]) -> bool {
+    let mut append = false;
+    let mut write_only = false;
+    let mut read_write = false;
     let mut work = vec![node];
     for _ in 0..24 {
         let Some(flag) = work.pop() else { break };
         if let Some((a, b)) = binary_parts(flag, code, "|") {
             work.extend([a, b]);
-        } else if let Some((os, "O_APPEND")) = member(flag, code)
-            && imported(os, code, "os")
+            continue;
+        }
+        let Some((os, name)) = member(flag, code) else {
+            return false;
+        };
+        if !imported(os, code, "os") {
+            return false;
+        }
+        match name {
+            "O_APPEND" => append = true,
+            "O_WRONLY" => write_only = true,
+            "O_RDWR" => read_write = true,
+            "O_RDONLY" | "O_CREATE" | "O_EXCL" | "O_SYNC" | "O_TRUNC" => {}
+            _ => return false,
+        }
+    }
+    work.is_empty() && append && (write_only != read_write)
+}
+
+fn references_name(expr: Node<'_>, name: &str, code: &[u8]) -> bool {
+    let mut nodes = vec![expr];
+    let mut budget = 96usize;
+    while let Some(n) = nodes.pop() {
+        let Some(left) = budget.checked_sub(1) else {
+            return true;
+        };
+        budget = left;
+        if (n.kind() == "identifier" && node_str(n, code) == Some(name))
+            || n.named_child_count() > budget
         {
             return true;
         }
+        nodes.extend(n.named_children(&mut n.walk()));
     }
     false
+}
+
+/// Prove a fresh local has not escaped or changed before the read. Check
+/// siblings along the path, including nested blocks and call arguments.
+fn fresh_local(
+    read: Node<'_>,
+    open: Node<'_>,
+    code: &[u8],
+    mut harmless: impl FnMut(Node<'_>, &str) -> bool,
+) -> bool {
+    let Some(name) = node_str(read, code) else {
+        return false;
+    };
+    let Some(block) = open.parent() else {
+        return false;
+    };
+    let mut budget = 128usize;
+    let mut point = read;
+    loop {
+        let Some(parent) = point.parent() else {
+            return false;
+        };
+        // Loop backedges and arbitrary closures can reach a write that follows
+        // this read in source order.
+        if matches!(
+            parent.kind(),
+            "for_statement"
+                | "func_literal"
+                | "function_declaration"
+                | "method_declaration"
+                | "labeled_statement"
+        ) {
+            return false;
+        }
+        let mut sibling = point.prev_named_sibling();
+        while let Some(prev) = sibling {
+            if parent == block && prev == open {
+                return true;
+            }
+            sibling = prev.prev_named_sibling();
+            let Some(left) = budget.checked_sub(1) else {
+                return false;
+            };
+            budget = left;
+            if harmless(prev, name) {
+                continue;
+            }
+            let mut nodes = vec![prev];
+            while let Some(n) = nodes.pop() {
+                let Some(left) = budget.checked_sub(1) else {
+                    return false;
+                };
+                budget = left;
+                if n.kind() == "binary_expression"
+                    && ["==", "!="].iter().any(|op| {
+                        binary_parts(n, code, op).is_some_and(|(a, b)| {
+                            (node_str(a, code) == Some(name) && b.kind() == "nil")
+                                || (node_str(b, code) == Some(name) && a.kind() == "nil")
+                        })
+                    })
+                {
+                    continue;
+                }
+                if n.kind() == "labeled_statement"
+                    || (n.kind() == "identifier" && node_str(n, code) == Some(name))
+                    || n.named_child_count() > budget
+                {
+                    return false;
+                }
+                nodes.extend(n.named_children(&mut n.walk()));
+            }
+        }
+        if parent == block {
+            return false;
+        }
+        point = parent;
+    }
 }
 
 /// Check the common open/check/defer/write sequence. Limit the search and
@@ -89,7 +197,10 @@ fn append_log_file(value: Node<'_>, code: &[u8]) -> Option<bool> {
     let binding = crate::labels::go_local_binding(value, name, code)?;
     let left = binding.parent()?;
     let open = left.parent()?;
-    if open.kind() != "short_var_declaration" || left.named_child(0) != Some(binding) {
+    if open.kind() != "short_var_declaration"
+        || left.named_child(0) != Some(binding)
+        || crate::labels::go_local_binding(open, name, code).is_some()
+    {
         return None;
     }
     let call = single_rhs(open)?;
@@ -108,42 +219,17 @@ fn append_log_file(value: Node<'_>, code: &[u8]) -> Option<bool> {
     if !path.ends_with(".log") || !append_flag(args[1], code) {
         return None;
     }
-    let block = open.parent()?;
-    let mut statement = value;
-    while statement.parent()? != block {
-        statement = statement.parent()?;
-    }
-    let mut budget = 96usize;
-    for _ in 0..12 {
-        let previous = statement.prev_named_sibling()?;
-        if previous == open {
-            return Some(true);
-        }
-        statement = previous;
-        if previous.kind() == "defer_statement"
-            && let Some((recv, "Close")) = previous
+    fresh_local(value, open, code, |previous, name| {
+        previous.kind() == "defer_statement"
+            && previous
                 .named_child(0)
                 .and_then(|n| n.child_by_field_name("function"))
-                .and_then(|f| member(f, code))
-            && recv.kind() == "identifier"
-            && node_str(recv, code) == Some(name)
-        {
-            continue;
-        }
-        let mut nodes = vec![previous];
-        while let Some(node) = nodes.pop() {
-            budget = budget.checked_sub(1)?;
-            if node.kind() == "identifier" && node_str(node, code) == Some(name) {
-                return None;
-            }
-            if node.named_child_count() > budget {
-                return None;
-            }
-            let mut cursor = node.walk();
-            nodes.extend(node.named_children(&mut cursor));
-        }
-    }
-    None
+                .and_then(|fun| member(fun, code))
+                .is_some_and(|(recv, method)| {
+                    method == "Close" && node_str(recv, code) == Some(name)
+                })
+    })
+    .then_some(true)
 }
 
 fn log_writer(expr: Node<'_>, code: &[u8]) -> bool {
@@ -185,6 +271,10 @@ fn inferred_initializer<'a>(ident: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
     let stmt = left
         .parent()
         .filter(|s| s.kind() == "short_var_declaration")?;
+    if crate::labels::go_local_binding(stmt, node_str(binding, code)?, code).is_some() {
+        // A short declaration can also assign a previously declared interface.
+        return None;
+    }
     let right = stmt.child_by_field_name("right")?;
     if left.named_child_count() != right.named_child_count() {
         return None;
@@ -198,6 +288,15 @@ fn inferred_initializer<'a>(ident: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
 /// for %q. Limit quoting proofs to expressions with a known plain string type.
 fn plain_string(mut value: Node<'_>, code: &[u8]) -> bool {
     for _ in 0..4 {
+        if value.kind() == "identifier"
+            && let Some(binding) =
+                node_str(value, code).and_then(|n| crate::labels::go_local_binding(value, n, code))
+            && let Some(ty) = binding.parent().and_then(|p| p.child_by_field_name("type"))
+            && ty.kind() == "type_identifier"
+            && super::go_builtins::resolves(ty, "string", code)
+        {
+            return true;
+        }
         if let Some(initial) = inferred_initializer(value, code) {
             value = initial;
         } else {
@@ -241,34 +340,42 @@ fn plain_string(mut value: Node<'_>, code: &[u8]) -> bool {
 // strconv's parse functions return a builtin scalar and an error. Only the
 // first result has a numeric representation. Its type survives reassignment.
 fn parsed_integer(value: Node<'_>, code: &[u8]) -> bool {
-    if value.kind() != "identifier" {
-        return false;
-    }
-    let Some(binding) =
-        node_str(value, code).and_then(|s| crate::labels::go_local_binding(value, s, code))
-    else {
-        return false;
-    };
-    let Some(left) = binding
-        .parent()
-        .filter(|lhs| lhs.kind() == "expression_list" && lhs.named_child(0) == Some(binding))
-    else {
-        return false;
-    };
-    let Some(call) = left
-        .parent()
-        .filter(|decl| decl.kind() == "short_var_declaration")
-        .and_then(single_rhs)
-    else {
-        return false;
-    };
-    let Some((pkg, name)) = call
+    let init = inferred_initializer(value, code).unwrap_or(value);
+    if init
         .child_by_field_name("function")
-        .and_then(|fun| member(fun, code))
-    else {
-        return false;
-    };
-    matches!(name, "Atoi" | "ParseInt" | "ParseUint") && imported(pkg, code, "strconv")
+        .is_some_and(|f| f.kind() == "identifier" && super::go_builtins::resolves(f, "len", code))
+    {
+        return true;
+    }
+    parsed_result(value, code, 0).is_some()
+}
+
+fn parsed_result<'a>(value: Node<'a>, code: &[u8], position: u32) -> Option<Node<'a>> {
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let name = node_str(value, code)?;
+    let binding = crate::labels::go_local_binding(value, name, code)?;
+    let left = binding.parent()?;
+    if left.kind() != "expression_list" || left.named_child(position) != Some(binding) {
+        return None;
+    }
+    let decl = left.parent()?;
+    if decl.kind() != "short_var_declaration"
+        || crate::labels::go_local_binding(decl, name, code).is_some()
+    {
+        return None;
+    }
+    let call = single_rhs(decl)?;
+    let (pkg, function) = member(call.child_by_field_name("function")?, code)?;
+    (matches!(function, "Atoi" | "ParseInt" | "ParseUint") && imported(pkg, code, "strconv"))
+        .then_some(decl)
+}
+
+/// The standard parse error quotes its input when printed. An error interface
+/// can be reassigned, and a borrowed NumError can have its fields changed.
+fn quoted_parse_error(value: Node<'_>, code: &[u8]) -> bool {
+    parsed_result(value, code, 1).is_some_and(|decl| fresh_local(value, decl, code, |_, _| false))
 }
 
 fn digest_array(value: Node<'_>, code: &[u8]) -> bool {
@@ -287,6 +394,10 @@ fn digest_array(value: Node<'_>, code: &[u8]) -> bool {
     }
 }
 
+fn is_discard(expr: Node<'_>, code: &[u8]) -> bool {
+    member(expr, code).is_some_and(|(pkg, field)| field == "Discard" && imported(pkg, code, "io"))
+}
+
 fn standard_logger(recv: Node<'_>, code: &[u8]) -> bool {
     if imported(recv, code, "log") {
         return true;
@@ -298,11 +409,65 @@ fn standard_logger(recv: Node<'_>, code: &[u8]) -> bool {
     else {
         return false;
     };
-    matches!(name, "New" | "Default") && imported(pkg, code, "log")
+    if !matches!(name, "New" | "Default") || !imported(pkg, code, "log") {
+        return false;
+    }
+    if name == "Default" {
+        return true;
+    }
+    let initially_discarded = args_of(value)
+        .first()
+        .is_some_and(|arg| is_discard(*arg, code));
+    if value == recv {
+        return !initially_discarded;
+    }
+    let Some(decl) = value.parent().and_then(|rhs| rhs.parent()) else {
+        return true;
+    };
+    let mut last_output = None;
+    let local = fresh_local(recv, decl, code, |previous, local| {
+        if previous.kind() != "expression_statement" {
+            return false;
+        }
+        let Some(call) = previous.named_child(0) else {
+            return false;
+        };
+        let Some((receiver, method)) = call
+            .child_by_field_name("function")
+            .and_then(|f| member(f, code))
+        else {
+            return false;
+        };
+        if node_str(receiver, code) != Some(local) {
+            return false;
+        }
+        let args = args_of(call);
+        if args.iter().any(|arg| references_name(*arg, local, code)) {
+            return false;
+        }
+        match method {
+            "Print" | "Println" | "Printf" => true,
+            "SetOutput" if args.len() == 1 => {
+                last_output.get_or_insert_with(|| is_discard(args[0], code));
+                true
+            }
+            _ => false,
+        }
+    });
+    if !local || !last_output.unwrap_or(initially_discarded) {
+        return true;
+    }
+    let Some(call) = recv.parent().and_then(|selector| selector.parent()) else {
+        return true;
+    };
+    let local_name = node_str(recv, code).unwrap_or("");
+    args_of(call)
+        .iter()
+        .any(|arg| references_name(*arg, local_name, code))
 }
 
-/// Only recognize an ordinary literal format with sequential operands. Indexed
-/// verbs, stars and numeric escapes can move or construct a directive.
+/// Resolve literal verb positions, including an explicit value index. Width
+/// or precision taken from another operand needs separate argument tracking.
 fn quoted_positions(format: Node<'_>, code: &[u8], values: &[Node<'_>]) -> Vec<bool> {
     let argument_count = values.len();
     let unproven = || vec![false; argument_count];
@@ -323,7 +488,9 @@ fn quoted_positions(format: Node<'_>, code: &[u8], values: &[Node<'_>]) -> Vec<b
     {
         return unproven();
     }
-    let mut quoted = Vec::new();
+    let mut quoted = vec![true; argument_count];
+    let mut operand = 0usize;
+    let mut indexed = false;
     let mut chars = literal.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '%' {
@@ -339,28 +506,44 @@ fn quoted_positions(format: Node<'_>, code: &[u8], values: &[Node<'_>]) -> Vec<b
         if chars.next_if_eq(&'.').is_some() {
             while chars.next_if(char::is_ascii_digit).is_some() {}
         }
+        if chars.next_if_eq(&'[').is_some() {
+            let mut index = 0usize;
+            while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                let Some(next) = index
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(digit as usize - '0' as usize))
+                else {
+                    return unproven();
+                };
+                index = next;
+            }
+            if chars.next_if_eq(&']').is_none() || !(1..=argument_count).contains(&index) {
+                return unproven();
+            }
+            indexed = true;
+            operand = index - 1;
+        }
         let Some(verb) = chars.next() else {
             return unproven();
         };
-        if !verb.is_ascii_alphabetic() {
+        if !verb.is_ascii_alphabetic() || operand >= argument_count {
             return unproven();
         }
         let safe_hex = matches!(verb, 'x' | 'X')
             && values
-                .get(quoted.len())
-                .is_some_and(|arg| digest_array(*arg, code));
-        let safe_quote = verb == 'q'
-            && values
-                .get(quoted.len())
-                .is_some_and(|v| plain_string(*v, code));
+                .get(operand)
+                .is_some_and(|arg| digest_array(*arg, code) || plain_string(*arg, code));
+        let safe_quote = verb == 'q' && values.get(operand).is_some_and(|v| plain_string(*v, code));
         let numeric = matches!(verb, 'd' | 'b' | 'o' | 'O' | 'x' | 'X' | 'v' | 'q' | 'U')
             && values
-                .get(quoted.len())
+                .get(operand)
                 .is_some_and(|v| parsed_integer(*v, code));
-        quoted.push(safe_quote || safe_hex || numeric);
+        quoted[operand] &= safe_quote || safe_hex || numeric;
+        operand += 1;
     }
-    if quoted.len() != argument_count {
-        return unproven();
+    if !indexed {
+        // fmt appends a diagnostic with the value of each unused operand.
+        quoted[operand..].fill(false);
     }
     quoted
 }
@@ -655,7 +838,11 @@ pub(in crate::cfg) fn payload(call: Node<'_>, code: &[u8]) -> Option<Vec<usize>>
             args.iter()
                 .enumerate()
                 .skip(first)
-                .filter(|(_, arg)| !line_safe(**arg, code) && !parsed_integer(**arg, code))
+                .filter(|(_, arg)| {
+                    !line_safe(**arg, code)
+                        && !parsed_integer(**arg, code)
+                        && !(args.len() == first + 1 && quoted_parse_error(**arg, code))
+                })
                 .map(|(pos, _)| pos),
         );
     }
