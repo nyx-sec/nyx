@@ -713,6 +713,78 @@ fn rust_constant_helper_beside_other_operands_is_still_reported() {
     }
 }
 
+#[test]
+fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
+    // The request value only picks between two literals.  `flag` is defined
+    // by the arm tails, so it is one of two constants at the sink.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let mode = req.param("mode");
+            let flag = if mode == "long" { "-la" } else { "-a" };
+            let _ = Command::new("ls").arg(flag).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
+    // `7 * 6 > 40` always holds, so the request arm is dead.
+    let src = br#"
+        use std::process::{Command, Stdio};
+        pub fn handle(req: &Request) {
+            let prog = if 7 * 6 > 40 { "date" } else { req.param("cmd").as_str() };
+            let _ = Command::new(prog).stdout(Stdio::piped()).output();
+        }"#;
+    let findings = rust_unguarded_sinks(src);
+    assert!(
+        findings.is_empty(),
+        "the dead request arm must not be reported, got {findings:?}"
+    );
+}
+
+#[test]
+fn rust_if_value_with_request_arm_is_still_a_sink_operand() {
+    // One arm yields request data, directly, after statements in a block,
+    // through an alias, in a nested `if`, or next to an arm that returns.
+    let arms = [
+        r#"let prog = if verbose { req.param("cmd") } else { "date".to_string() };"#,
+        r#"let prog = if verbose {
+                let p = req.param("cmd");
+                log(&p);
+                p
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let cmd = req.param("cmd");
+            let alias = &cmd;
+            let prog = if verbose { alias.as_str() } else { "date" };"#,
+        r#"let prog = if verbose {
+                if quiet { "id".to_string() } else { req.param("cmd") }
+            } else {
+                "date".to_string()
+            };"#,
+        r#"let prog = if verbose { req.param("cmd") } else { return; };"#,
+        r#"let mut prog = String::new();
+            prog = if verbose { "date".to_string() } else { req.param("cmd") };"#,
+    ];
+    for arm in arms {
+        let src = format!(
+            "use std::process::Command;\n\
+             pub fn handle(req: &Request, verbose: bool, quiet: bool) {{\n    {arm}\n    \
+             let _ = Command::new(prog).output();\n}}\n"
+        );
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "{arm}\nmust still be reported"
+        );
+    }
+}
+
 /// outline migration idiom (top-level form): the SQL string (arg 0) is a
 /// constant template literal and the options object (arg 1) is a non-constant
 /// identifier.  The `sequelize.query` `payload_args=[0]` gate plus the

@@ -117,7 +117,9 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         {
             return true;
         }
-        // One-hop trace: find the defining node in the same function
+        // One-hop trace: find the defining node in the same function.  A
+        // Rust `if` arm literal is one of several values the name can take,
+        // so it proves nothing here; the SSA check below joins the arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -126,7 +128,10 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             if info.taint.defines.as_deref() == Some(u.as_str()) {
                 // If the defining node has no uses (pure constant) and is not
                 // a Source, the variable is constant.
-                if info.taint.uses.is_empty() && !node_introduces_untrusted_data(info) {
+                if info.taint.uses.is_empty()
+                    && !node_introduces_untrusted_data(info)
+                    && !is_rust_arm_literal(ctx, info)
+                {
                     return true;
                 }
             }
@@ -211,12 +216,12 @@ fn ssa_all_sink_operands_const_or_param(ctx: &AnalysisContext, sink: NodeIndex) 
     };
 
     #[cfg(feature = "dynamic")]
-    if !func_body_has_named_const_assign(facts) {
+    if !func_body_has_named_const_assign(ctx, facts) {
         return false;
     }
 
     #[cfg(not(feature = "dynamic"))]
-    let gate = named_const_assigns(facts);
+    let gate = named_const_assigns(ctx, facts);
 
     #[cfg(not(feature = "dynamic"))]
     if gate == NamedConstAssigns::None {
@@ -602,6 +607,24 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
     })
 }
 
+/// The literal tail of a Rust `if` arm that gives a binding its value
+/// (`let x = if c { "-a" } else { .. };`): a node that is the literal itself.
+/// It picks one value among the arms and replaces none, so it is no evidence
+/// of the reassign-to-constant idiom the operand-Param suppression is for,
+/// and the name it defines may still hold another arm's value.
+fn is_rust_arm_literal(ctx: &AnalysisContext, info: &crate::cfg::NodeInfo) -> bool {
+    if ctx.lang != Lang::Rust {
+        return false;
+    }
+    let (start, end) = info.ast.span;
+    info.kind == StmtKind::Seq
+        && info
+            .taint
+            .const_text
+            .as_deref()
+            .is_some_and(|text| ctx.source_bytes.get(start..end) == Some(text.as_bytes()))
+}
+
 #[cfg(feature = "dynamic")]
 /// Return true if the SSA body contains a *named* variable whose definition
 /// is a constant, the SSA signature of an explicit `name = "literal"`
@@ -611,10 +634,15 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 /// (`fn wrap(p) { sink(p) }` or `popen(buf, "r")` where `buf` is filled by
 /// `sprintf`), no such named const assignment exists and the suppression's
 /// rationale doesn't apply, so the bare-Param structural finding fires.
-fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
+fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| is_rust_arm_literal(ctx, info))
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
@@ -655,11 +683,16 @@ fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
 /// if (c != null) c.close(); }`, where the copy runs when the acquire
 /// raises) does not count: the copy keeps a dead initialiser live, and that
 /// is no reassignment of a sink operand.
-fn named_const_assigns(facts: &BodyConstFacts) -> NamedConstAssigns {
+fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedConstAssigns {
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| is_rust_arm_literal(ctx, info))
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
