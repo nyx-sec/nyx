@@ -309,8 +309,11 @@ pub struct CallMeta {
     /// literals so the `cfg-unguarded-sink` syntactic payload-const check
     /// (`sink_payload_args_syntactic_const`) can prove the *inner* payload is
     /// a constant (suppress the phantom wrapper finding) while a tainted inner
-    /// payload still fires.  `None` for the common case (no hoist, or the
-    /// hoisted label did not come from inside a callback body).
+    /// payload still fires.  JS/TS also record a constant sink call nested in
+    /// an argument, and Go every sink call nested in an argument
+    /// (`check(os.MkdirAll(dir, mode))`), whose positions the outer call's
+    /// operand groups do not describe.  `None` for the common case (no
+    /// hoist, or the hoisted label did not come from inside a callback body).
     #[serde(default)]
     pub hoisted_sink: Option<Box<HoistedSink>>,
     /// How the calls inside this node's expression nest and which operands
