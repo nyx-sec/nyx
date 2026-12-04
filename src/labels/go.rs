@@ -2060,6 +2060,25 @@ pub(crate) fn with_local_declarations<R>(
     run: impl FnOnce() -> R,
 ) -> R {
     let mut decls = LocalDecls::new();
+    let mut functions = std::collections::HashMap::new();
+    for decl in root
+        .named_children(&mut root.walk())
+        .filter(|n| n.kind() == "function_declaration")
+    {
+        if let Some(name) = decl
+            .child_by_field_name("name")
+            .and_then(|id| id.utf8_text(code).ok())
+        {
+            functions.insert(
+                name.to_owned(),
+                LocalDecl {
+                    visible_from: 0,
+                    span: (decl.start_byte(), decl.end_byte()),
+                },
+            );
+        }
+    }
+    decls.insert(root.id(), functions);
     let mut nodes = vec![root];
     while let Some(n) = nodes.pop() {
         if n.kind() == "statement_list" {
@@ -2113,6 +2132,24 @@ pub(crate) fn with_local_declarations<R>(
     }
     let _restore = Restore(STATEMENT_DECLS.replace(Some(decls)));
     run()
+}
+
+/// A direct call of an unshadowed function declared in the current file.
+pub(crate) fn file_function<'t>(
+    callee: tree_sitter::Node<'t>,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let name = callee.utf8_text(code).ok()?;
+    if callee.kind() != "identifier" || name_bound_locally(callee, name, code) {
+        return None;
+    }
+    let mut root = callee;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let span =
+        STATEMENT_DECLS.with(|v| Some(v.borrow().as_ref()?.get(&root.id())?.get(name)?.span))?;
+    root.named_descendant_for_byte_range(span.0, span.1)
 }
 
 /// The declared identifier of the innermost local binding of `name` in scope

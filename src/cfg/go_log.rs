@@ -755,6 +755,57 @@ fn mapped_to_line(mapper: Node<'_>, code: &[u8]) -> Option<bool> {
     Some(single || replacement == "-1")
 }
 
+/// A tuple summary can join its return values. Recover the exact selected
+/// value of a simple direct-return helper before classifying the log operand.
+fn constant_error_result(value: Node<'_>, code: &[u8]) -> Option<()> {
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let name = node_str(value, code)?;
+    let binding = crate::labels::go_local_binding(value, name, code)?;
+    let left = binding.parent()?;
+    if left.kind() != "expression_list" || left.named_child_count() < 2 {
+        return None;
+    }
+    let pos = left
+        .named_children(&mut left.walk())
+        .position(|id| id == binding)?;
+    let decl = left.parent()?;
+    if decl.kind() != "short_var_declaration"
+        || crate::labels::go_local_binding(decl, name, code).is_some()
+    {
+        return None;
+    }
+    let call = single_rhs(decl)?;
+    let function = crate::labels::go_file_function(call.child_by_field_name("function")?, code)?;
+    let body = function.child_by_field_name("body")?.named_child(0)?;
+    if body.named_child_count() != 1 {
+        return None;
+    }
+    let ret = body.named_child(0)?;
+    if ret.kind() != "return_statement" {
+        return None;
+    }
+    let values = ret.named_child(0)?;
+    if values.named_child_count() != left.named_child_count() {
+        return None;
+    }
+    let result = values.named_child(pos.try_into().ok()?)?;
+    let callee = result.child_by_field_name("function")?;
+    let (pkg, "New") = member(callee, code)? else {
+        return None;
+    };
+    // This expression is in the callee, outside the caller's import view.
+    if !super::go_import_at(pkg, code).is_some_and(|i| i.path == "errors") {
+        return None;
+    }
+    let args = args_of(result);
+    (args.len() == 1
+        && single_line_literal(args[0], code)
+        && fresh_local(value, decl, code, |_, _| false))
+    .then_some(())
+}
+
 /// A known quoted string, numeric value or encoded digest cannot supply CR or LF.
 fn line_safe(expr: Node<'_>, code: &[u8]) -> bool {
     if removed_breaks(expr, code).1 == 3 {
@@ -829,7 +880,7 @@ pub(in crate::cfg) fn payload(call: Node<'_>, code: &[u8]) -> Option<Vec<usize>>
         }
         let quoted = quoted_positions(fmt, code, &args[first + 1..]);
         for (offset, (arg, &is_quoted)) in args[first + 1..].iter().zip(&quoted).enumerate() {
-            if !is_quoted && !line_safe(*arg, code) {
+            if !is_quoted && !line_safe(*arg, code) && constant_error_result(*arg, code).is_none() {
                 positions.push(first + 1 + offset);
             }
         }
@@ -840,6 +891,7 @@ pub(in crate::cfg) fn payload(call: Node<'_>, code: &[u8]) -> Option<Vec<usize>>
                 .skip(first)
                 .filter(|(_, arg)| {
                     !line_safe(**arg, code)
+                        && constant_error_result(**arg, code).is_none()
                         && !parsed_integer(**arg, code)
                         && !(args.len() == first + 1 && quoted_parse_error(**arg, code))
                 })
