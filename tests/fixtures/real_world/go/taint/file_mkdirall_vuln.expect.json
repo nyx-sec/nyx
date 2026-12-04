@@ -1,0 +1,14 @@
+{
+  "description": "os.MkdirAll creates the directories of its path argument.  A request value joined under a root can create them anywhere.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [12, 12],
+      "notes": "the form value reaches the path argument of os.MkdirAll"
+    }
+  ]
+}

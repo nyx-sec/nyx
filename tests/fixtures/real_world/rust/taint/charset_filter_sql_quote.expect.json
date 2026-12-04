@@ -1,0 +1,25 @@
+{
+  "description": "A chars().filter(..).collect() rewrite that keeps quotes and spaces is no SQL sanitizer.",
+  "tags": [
+    "taint",
+    "positive",
+    "sqli",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        14,
+        14
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

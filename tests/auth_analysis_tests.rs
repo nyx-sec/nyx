@@ -1796,3 +1796,12 @@ fn go_client_role_query_alias_flags() {
     assert_lines("go_client_role_query_alias_missing.go", CLIENT_AUTHZ, &[14]);
     assert_absent("go_client_role_built_values_clean.go", CLIENT_AUTHZ);
 }
+
+#[test]
+fn go_client_role_requires_a_denial_response() {
+    assert_lines(
+        "go_client_role_public_status_values.go",
+        CLIENT_AUTHZ,
+        &[17],
+    );
+}

@@ -72,6 +72,180 @@ pub(in crate::taint::ssa_transfer) fn apply_membership_result_narrowing(
     }
 }
 
+/// Branch on a boolean bound to a Rust per-character allow-list
+/// (`let ok = name.chars().all(|c| ...); if !ok { return }`): on the edge
+/// where `ok` holds, clear the caps the admitted set makes safe from the
+/// value that was tested.
+///
+/// The `ok` definition must be the one reaching the branch and must be a
+/// CFG node stamped with [`crate::cfg::CharsetBinding`].  The tested value
+/// is found among the operands of that statement's own instructions, and it
+/// must still be the value `name` holds at the branch, so a reassignment
+/// between the check and the branch keeps its taint.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::taint::ssa_transfer) fn apply_charset_binding_narrowing(
+    true_state: &mut SsaTaintState,
+    false_state: &mut SsaTaintState,
+    cond_info: &NodeInfo,
+    condition: Option<&constraint::ConditionExpr>,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    block: BlockId,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+) {
+    let [result_name] = cond_info.condition_vars.as_slice() else {
+        return;
+    };
+    // The condition must be the flag itself (`ok`, `!ok`, `!!ok`); its own
+    // text says which edge the flag holds on.
+    let Some(flag_negated) = cond_info
+        .condition_text
+        .as_deref()
+        .and_then(|t| crate::taint::charset_allowlist::bool_var_test_negated(t, result_name))
+    else {
+        return;
+    };
+    let result_val = match condition {
+        Some(constraint::ConditionExpr::BoolTest { var, .. }) => Some(*var),
+        _ => reaching_def_at_block_end(result_name, ssa, block)
+            .filter(|v| no_dropped_redefinition(result_name, *v, cond_info.ast.span.0, ssa, cfg)),
+    };
+    let Some(def) = result_val.and_then(|v| ssa.value_defs.get(v.0 as usize)) else {
+        return;
+    };
+    if def.var_name.as_deref() != Some(result_name.as_str()) {
+        return;
+    }
+    let Some(binding) = cfg
+        .node_weight(def.cfg_node)
+        .and_then(|n| n.charset_binding.as_deref())
+    else {
+        return;
+    };
+    if binding.result_var != *result_name {
+        return;
+    }
+    let Some(subject) = reaching_def_at_block_end(&binding.subject, ssa, block) else {
+        return;
+    };
+    // Operands read by the binding statement's instructions.
+    let stmt = def.cfg_node;
+    let tested = ssa.blocks.iter().flat_map(|b| b.body.iter()).any(|inst| {
+        ssa.value_defs
+            .get(inst.value.0 as usize)
+            .is_some_and(|d| d.cfg_node == stmt)
+            && inst.uses_iter().contains(&subject)
+    });
+    if !tested {
+        return;
+    }
+    // `if !ok` on `let ok = scan` and `if bad` on `let bad = !scan` both
+    // continue on the false edge.
+    let passing = if flag_negated != binding.negated {
+        false_state
+    } else {
+        true_state
+    };
+    clear_value_and_arm_copies(passing, subject, binding.caps, base_aliases);
+}
+
+/// [`clear_value_cap`] on `value` and on every Rust `if` or `match` arm copy
+/// of it (`cmd` in `let cmd = if c { s } else { return }`), which holds the
+/// same value but is kept apart by copy propagation.
+pub(in crate::taint::ssa_transfer) fn clear_value_and_arm_copies(
+    state: &mut SsaTaintState,
+    value: SsaValue,
+    cap: Cap,
+    base_aliases: Option<&crate::ssa::alias::BaseAliasResult>,
+) {
+    let mut stack: SmallVec<[SsaValue; 4]> = smallvec::smallvec![value];
+    let mut seen = stack.clone();
+    while let Some(v) = stack.pop() {
+        clear_value_cap(state, v, cap);
+        for copy in base_aliases.into_iter().flat_map(|a| a.arm_copies_of(v)) {
+            if !seen.contains(&copy) {
+                seen.push(copy);
+                stack.push(copy);
+            }
+        }
+    }
+}
+
+/// The value a Rust per-character allow-list condition tested, as it stands
+/// at the end of `block`: the reaching definition of the scanned name, or
+/// for a match guard on the arm binding, of the `let` that receives the
+/// binding.  `None` when no definition can be trusted to be that value.
+pub(in crate::taint::ssa_transfer) fn charset_tested_value(
+    check: &crate::taint::charset_allowlist::CharsetCheck,
+    cond_info: &NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    block: BlockId,
+) -> Option<SsaValue> {
+    let guard = cond_info.match_guard_alias.as_deref();
+    let name = match guard {
+        // A name the guarded arm's pattern binds is that binding, not an
+        // outer variable of the same name; only the `let` it is copied
+        // into can stand for it.
+        Some(g) if g.bound.contains(&check.subject) => match &g.alias {
+            Some((binding, let_name)) if *binding == check.subject => let_name.as_str(),
+            _ => return None,
+        },
+        _ => check.subject.as_str(),
+    };
+    let value = reaching_def_at_block_end(name, ssa, block)?;
+    if !no_dropped_redefinition(name, value, cond_info.ast.span.0, ssa, cfg) {
+        return None;
+    }
+    if name != check.subject {
+        // The `let` whose arm the guard belongs to must define the value.
+        let def = cfg.node_weight(ssa.value_defs.get(value.0 as usize)?.cfg_node)?;
+        let (g, d) = (cond_info.ast.span, def.ast.span);
+        if !(d.0 <= g.0 && g.1 <= d.1) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// Whether `value`, found for `name` by [`reaching_def_at_block_end`], can
+/// stand for what `name` holds there.  Copy propagation folds a plain copy
+/// (`let t = w;`) into its source and DCE then drops the copy, so a name
+/// lookup walks past that redefinition to an older value of `name`.  Any
+/// definition of `name` between `value`'s own (a phi's is its join node)
+/// and the use at `use_start` that left no SSA instruction makes the
+/// lookup untrustworthy.  A redefinition after the use can only reach it
+/// around a loop, through a phi that already holds it.
+pub(in crate::taint::ssa_transfer) fn no_dropped_redefinition(
+    name: &str,
+    value: SsaValue,
+    use_start: usize,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    let Some(def_node) = ssa.value_defs.get(value.0 as usize).map(|d| d.cfg_node) else {
+        return false;
+    };
+    let Some(def_start) = cfg.node_weight(def_node).map(|n| n.ast.span.0) else {
+        return false;
+    };
+    let live: HashSet<NodeIndex> = ssa
+        .blocks
+        .iter()
+        .flat_map(|b| b.phis.iter().chain(b.body.iter()))
+        .filter(|inst| inst.var_name.as_deref() == Some(name) && !matches!(inst.op, SsaOp::Nop))
+        .map(|inst| inst.cfg_node)
+        .collect();
+    !cfg.node_indices().any(|n| {
+        let info = &cfg[n];
+        n != def_node
+            && info.taint.defines.as_deref() == Some(name)
+            && info.ast.span.0 > def_start
+            && info.ast.span.0 < use_start
+            && !live.contains(&n)
+    })
+}
+
 /// Whether some statement in the lookup's function stores a tainted key into
 /// the looked-up map.  Key identifiers with no definition in the function
 /// (constants, package-level names) are not request data.  Stores made by

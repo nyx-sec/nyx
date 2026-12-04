@@ -665,7 +665,10 @@ fn sole_binding<'t>(
     let statement = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
         matches!(
             p.kind(),
-            "short_var_declaration" | "assignment_statement" | "var_declaration"
+            "short_var_declaration"
+                | "assignment_statement"
+                | "var_declaration"
+                | "const_declaration"
         )
     })?;
     let scope = statement.parent()?;
@@ -863,11 +866,7 @@ fn framework_type(ty: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
     match (path.as_str(), name.as_str()) {
         ("net/http", "Request") => Some("Request"),
         ("github.com/gin-gonic/gin", "Context") => Some("GinContext"),
-        (p, "Context")
-            if p == "github.com/labstack/echo" || p.starts_with("github.com/labstack/echo/v") =>
-        {
-            Some("EchoContext")
-        }
+        (p, "Context") if is_echo_import(p) => Some("EchoContext"),
         _ => None,
     }
 }
@@ -1000,28 +999,168 @@ fn names_privilege_state(term: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
-/// The branch answers 401 or 403.
+/// A denial is an HTTP status written by the handler, or an HTTP error
+/// returned by it. A code used as an ordinary value does not deny access.
 fn denies(branch: Node<'_>, bytes: &[u8]) -> bool {
     let mut stack = vec![branch];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "identifier" | "field_identifier" | "type_identifier" => {
-                if matches!(
-                    text(node, bytes).as_str(),
-                    "StatusForbidden" | "StatusUnauthorized" | "ErrForbidden" | "ErrUnauthorized"
-                ) {
-                    return true;
-                }
-            }
-            "int_literal" => {
-                if matches!(text(node, bytes).as_str(), "401" | "403") {
-                    return true;
-                }
-            }
-            _ => stack.extend(named_children(node)),
+            "block"
+            | "statement_list"
+            | "expression_statement"
+            | "return_statement"
+            | "expression_list"
+            | "parenthesized_expression" => stack.extend(named_children(node)),
+            "call_expression" if writes_denied_status(node, bytes) => return true,
+            "selector_expression" if returned_echo_error(node, bytes) => return true,
+            _ => {}
         }
     }
     false
+}
+
+fn returned_echo_error(node: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(field) = node.child_by_field_name("field") else {
+        return false;
+    };
+    if !matches!(
+        field.utf8_text(bytes),
+        Ok("ErrForbidden" | "ErrUnauthorized")
+    ) {
+        return false;
+    }
+    node.child_by_field_name("operand")
+        .and_then(|pkg| go_import_at(pkg, bytes))
+        .is_some_and(|pkg| is_echo_import(&pkg.path))
+}
+
+fn is_echo_import(path: &str) -> bool {
+    path == "github.com/labstack/echo"
+        || path
+            .strip_prefix("github.com/labstack/echo/v")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Resolve only a local's unique earlier binding. This keeps a status code
+/// in another scope, a reassignment or an argument expression from counting.
+fn denied_status<'t>(mut value: Node<'t>, bytes: &'t [u8]) -> bool {
+    for _ in 0..MAX_DEPTH {
+        value = unwrap_parens_local(value);
+        match value.kind() {
+            "int_literal" => return matches!(value.utf8_text(bytes), Ok("401" | "403")),
+            "selector_expression" => {
+                return value.child_by_field_name("field").is_some_and(|field| {
+                    matches!(
+                        field.utf8_text(bytes),
+                        Ok("StatusForbidden" | "StatusUnauthorized")
+                    )
+                }) && value
+                    .child_by_field_name("operand")
+                    .and_then(|pkg| go_import_at(pkg, bytes))
+                    .is_some_and(|pkg| pkg.path == "net/http");
+            }
+            "identifier" => {
+                let Some(Binding::Value(origin)) =
+                    sole_binding(value, &text(value, bytes), value, bytes)
+                else {
+                    return false;
+                };
+                value = origin;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn writes_denied_status(call: Node<'_>, bytes: &[u8]) -> bool {
+    let Some(selector) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let (Some(receiver), Some(method)) = (
+        selector.child_by_field_name("operand"),
+        selector.child_by_field_name("field"),
+    ) else {
+        return false;
+    };
+    let method = method.utf8_text(bytes).unwrap_or_default();
+    let args = call_args(call);
+    let slot = match method {
+        "Error" => 2,
+        "WriteHeader"
+        | "AbortWithStatus"
+        | "AbortWithStatusJSON"
+        | "AbortWithError"
+        | "Status"
+        | "JSON"
+        | "String"
+        | "NoContent"
+        | "HTML"
+        | "Blob"
+        | "NewHTTPError" => 0,
+        _ => return false,
+    };
+    if !args.get(slot).is_some_and(|&arg| denied_status(arg, bytes)) {
+        return false;
+    }
+    if method == "Error" {
+        return go_import_at(receiver, bytes).is_some_and(|pkg| pkg.path == "net/http")
+            && args
+                .first()
+                .is_some_and(|&writer| response_type(writer, bytes) == Some("ResponseWriter"));
+    }
+    if method == "NewHTTPError" {
+        return go_import_at(receiver, bytes).is_some_and(|pkg| is_echo_import(&pkg.path))
+            && call
+                .parent()
+                .and_then(|n| n.parent())
+                .is_some_and(|n| n.kind() == "return_statement");
+    }
+    matches!(
+        (response_type(receiver, bytes), method),
+        (Some("ResponseWriter"), "WriteHeader")
+            | (
+                Some("GinContext"),
+                "AbortWithStatus"
+                    | "AbortWithStatusJSON"
+                    | "AbortWithError"
+                    | "Status"
+                    | "JSON"
+                    | "String"
+                    | "HTML"
+            )
+            | (
+                Some("EchoContext"),
+                "NoContent" | "JSON" | "String" | "HTML" | "Blob"
+            )
+    )
+}
+
+fn response_type<'t>(mut name: Node<'t>, bytes: &'t [u8]) -> Option<&'static str> {
+    for _ in 0..MAX_DEPTH {
+        name = unwrap_parens_local(name);
+        if name.kind() != "identifier" {
+            return None;
+        }
+        match go_jwt::sole_local_binding(name, &text(name, bytes), bytes)? {
+            Binding::Param(ty) => {
+                return framework_type(ty, bytes).or_else(|| {
+                    imported_type(ty, bytes)
+                        .is_some_and(|(path, ty)| path == "net/http" && ty == "ResponseWriter")
+                        .then_some("ResponseWriter")
+                });
+            }
+            Binding::Value(_) => {
+                let Binding::Value(origin) = sole_binding(name, &text(name, bytes), name, bytes)?
+                else {
+                    return None;
+                };
+                name = origin;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The block leaves the function.
