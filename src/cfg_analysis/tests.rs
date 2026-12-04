@@ -714,6 +714,44 @@ fn rust_constant_helper_beside_other_operands_is_still_reported() {
 }
 
 #[test]
+fn rust_number_typed_request_value_does_not_reach_a_file_sink() {
+    // A request value the compiler holds to a number (a `u64` binding, a
+    // `Path<u32>` extractor) cannot steer a file path.  The text twins are
+    // reported.
+    let numbers = [
+        r#"
+        fn main() {
+            let id: u64 = headers.get("id").unwrap().to_str().unwrap().parse().unwrap();
+            let _ = std::fs::read_to_string(format!("/srv/{}.json", id));
+        }"#,
+        r#"
+        use axum::extract::Path;
+        async fn show(Path(id): Path<u32>) {
+            let _ = std::fs::read_to_string(format!("/srv/{}.json", id));
+        }"#,
+    ];
+    for src in numbers {
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(findings.is_empty(), "{src}\n{findings:?}");
+    }
+    let texts = [
+        r#"
+        fn main() {
+            let id = headers.get("id").unwrap().to_str().unwrap().to_string();
+            let _ = std::fs::read_to_string(format!("/srv/{}.json", id));
+        }"#,
+        r#"
+        use axum::extract::Path;
+        async fn show(Path(id): Path<String>) {
+            let _ = std::fs::read_to_string(format!("/srv/{}.json", id));
+        }"#,
+    ];
+    for src in texts {
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
     // The request value only picks between two literals.  `flag` is defined
     // by the arm tails, so it is one of two constants at the sink.

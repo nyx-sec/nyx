@@ -94,7 +94,9 @@ mod python_match;
 mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
+mod rust_collections;
 mod rust_receivers;
+mod rust_request;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
@@ -141,10 +143,10 @@ use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
-    detect_go_replace_call_sanitizer, detect_rust_replace_chain_sanitizer,
-    extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
-    extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,
-    extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
+    detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
+    detect_rust_replace_chain_sanitizer, extract_arg_bare_name_mask, extract_arg_callees,
+    extract_arg_raw_string_mask, extract_arg_string_literals, extract_arg_string_prefixes,
+    extract_arg_uses, extract_const_keyword_arg, extract_const_macro_arg, extract_const_string_arg,
     extract_destination_field_pairs, extract_destination_kwarg_pairs, extract_kwargs,
     extract_literal_rhs, extract_object_arg_property, extract_shell_array_payload_idents,
     find_call_node, find_call_node_deep, find_chained_gated_sink_call, find_chained_inner_call,
@@ -218,7 +220,7 @@ use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
     CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
-    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod,
+    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;
@@ -229,8 +231,8 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AstMeta, EdgeKind, MapStore, MembershipLookup, NodeInfo, PassedPointer, PointerReads,
-    PythonLdapSearch, PythonValue, RhsShape, StmtKind,
+    AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo,
+    PassedPointer, PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

@@ -1,0 +1,26 @@
+{
+  "description": "A chars().all allow-list of letters, digits, '_' and '-' keeps the header value one path component, so fs::read_to_string is not reported.",
+  "tags": [
+    "taint",
+    "negative",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true,
+      "notes": "The allow-list proves the value safe for this sink class."
+    }
+  ]
+}

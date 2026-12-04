@@ -2,9 +2,10 @@ use crate::taint::ssa_transfer::branch::path_safety::{
     apply_url_host_compare_narrowing, path_view_root_from_source, strip_prefix_root_tainted,
 };
 use crate::taint::ssa_transfer::branch::validation::{
-    apply_equality_literal_narrowing, apply_input_validator_branch_narrowing,
-    apply_membership_result_narrowing, apply_validation_err_check_narrowing, clear_cap_alias_aware,
-    clear_value_cap,
+    apply_charset_binding_narrowing, apply_equality_literal_narrowing,
+    apply_input_validator_branch_narrowing, apply_membership_result_narrowing,
+    apply_validation_err_check_narrowing, charset_tested_value, clear_cap_alias_aware,
+    clear_value_and_arm_copies, clear_value_cap,
 };
 use crate::taint::ssa_transfer::calls::confinement::apply_summary_confinement_narrowing;
 use crate::taint::ssa_transfer::*;
@@ -110,6 +111,28 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     ssa,
                     transfer.base_aliases,
                 );
+
+                // Rust per-character allow-list: on the edge where every
+                // character passed, clear the caps the admitted set makes
+                // safe from the value the condition tested.  The value, not
+                // the name, so a later redefinition keeps its own taint.
+                // A match guard tests the arm binding; the `let` name holds
+                // that value when the arm yields the binding unchanged.  The
+                // passing edge comes from the condition text itself, which
+                // counts every `!` and `== false` (a match guard carries no
+                // AST negation flag).
+                if kind == PredicateKind::CharsetAllowlist
+                    && let Some(check) = class.charset.as_ref()
+                    && cond_info.condition_vars.contains(&check.subject)
+                    && let Some(value) = charset_tested_value(check, cond_info, ssa, cfg, block.id)
+                {
+                    let passing = if check.negated {
+                        &mut false_state
+                    } else {
+                        &mut true_state
+                    };
+                    clear_value_and_arm_copies(passing, value, check.caps, transfer.base_aliases);
+                }
 
                 if let Some(value) = cond_info
                     .html_token_guard
@@ -313,6 +336,19 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                         ssa,
                         block.id,
                         transfer.interner,
+                    );
+                }
+                // Rust `let ok = name.chars().all(..); if !ok`.
+                if kind == PredicateKind::Unknown && transfer.lang == Lang::Rust {
+                    apply_charset_binding_narrowing(
+                        &mut true_state,
+                        &mut false_state,
+                        cond_info,
+                        condition.as_deref(),
+                        ssa,
+                        cfg,
+                        block.id,
+                        transfer.base_aliases,
                     );
                 }
                 // Go comma-ok allowlist: `_, ok := allowed[cmd]; if !ok`.
