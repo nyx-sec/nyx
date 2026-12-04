@@ -1996,6 +1996,19 @@ fn c_preproc_group_wrapping_a_whole_function_keeps_double_close() {
 }
 
 #[test]
+fn c_preproc_constant_group_silences_only_the_arm_never_compiled() {
+    // `#if 0` and the alternatives of `#if 1` are dead code; the `#else` of
+    // `#if 0` and the arm of `#if 1` are compiled in every build.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_constant_group.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![17, 26], "double-close lines");
+}
+
+#[test]
 fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
     // A group inside the body chooses between closes, and alternative
     // definitions of one function share a name.
