@@ -354,6 +354,87 @@ fn go_exec_command_needs_the_exec_package_operand() {
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
 }
 
+/// Each binding form of a hardcoded Go credential, next to its safe twin.
+#[test]
+fn go_hardcoded_secret_binding_forms() {
+    let reported = |src: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            format!("package main\n{src}\n").as_bytes(),
+            Path::new("src/creds.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.secrets.hardcoded_key")
+    };
+    let pairs = [
+        (
+            "func f() { password := \"hunter2-prod\"; use(password) }",
+            "func f() { password := os.Getenv(\"DB_PASSWORD\"); use(password) }",
+        ),
+        (
+            "const stripeAPIKey = \"sk_live_9fQ2xLm\"",
+            "const stripeAPIKeyEnv = \"STRIPE_API_KEY\"",
+        ),
+        (
+            "const (\n\tregion = \"us-east-1\"\n\tawsSecret = \"q8Zr/Lk2Vm\"\n)",
+            "const (\n\tregion = \"us-east-1\"\n\tawsSecret = \"\"\n)",
+        ),
+        (
+            "var jwtKey = []byte(\"signing-key-2024\")",
+            "var jwtKey = []byte(os.Getenv(\"JWT_KEY\"))",
+        ),
+        (
+            "var webhookSecret string\nfunc init() { webhookSecret = \"whsec_4kd9\" }",
+            "var webhookSecret string\nfunc init() { webhookSecret = os.Getenv(\"WEBHOOK_SECRET\") }",
+        ),
+        (
+            "func f() Config { return Config{Host: \"db\", Password: \"s3cr3t-pw\"} }",
+            "func f() Config { return Config{Host: \"db\", PasswordFile: \"/run/secrets/db\"} }",
+        ),
+        (
+            "var headers = map[string]string{\"Authorization\": \"Bearer 7f3a9c2e\"}",
+            "var headers = map[string]string{\"Authorization\": \"Bearer \"}",
+        ),
+        (
+            "func defaultToken() string { return \"tok_81ab22\" }",
+            "func defaultToken() string { return \"\" }",
+        ),
+        (
+            "func ok(password string) bool { return password == \"letmein42\" }",
+            "func ok(password string) bool { return password != \"\" }",
+        ),
+        (
+            "func f() { secret := \"a8f2-k9q1\"; use(secret) }",
+            "func f() { secretPath := \"/run/secrets/app\"; use(secretPath) }",
+        ),
+        (
+            "const GitHubToken = \"ghp_x81Kq0\"",
+            "const GrantTypePassword = \"password\"",
+        ),
+        (
+            "func basic(token string) bool { return token == \"tok_81ab22\" }",
+            "func basic(passwd string) bool { return passwd == \"x-oauth-basic\" }",
+        ),
+        (
+            "const adminPassword = \"Adm1n-2024\"",
+            "const tplResetPassword = \"user/auth/reset_passwd\"",
+        ),
+    ];
+    for (vulnerable, safe) in pairs {
+        assert!(reported(vulnerable), "not reported: {vulnerable}");
+        assert!(!reported(safe), "reported: {safe}");
+    }
+    // Test modules keep fixture credentials.
+    assert!(
+        nyx_scanner::ast::bench_run_ast_queries(
+            b"package main\nconst apiKey = \"sk_live_9fQ2xLm\"\n",
+            Path::new("src/creds_test.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .is_empty()
+    );
+}
+
 #[test]
 fn java_method_invoke_query_needs_a_receiver_and_an_argument() {
     let hit = |body: &str| {
@@ -490,7 +571,12 @@ fn positive_go() {
     assert_positive_match(
         "go",
         "positive.go",
-        &["go.cmdi.exec_command", "go.crypto.md5", "go.crypto.sha1"],
+        &[
+            "go.cmdi.exec_command",
+            "go.crypto.md5",
+            "go.crypto.sha1",
+            "go.secrets.hardcoded_key",
+        ],
     );
 }
 
@@ -550,12 +636,12 @@ fn assert_negative_no_security_match(lang: &str, fixture_file: &str) {
         return;
     }
     let source = std::fs::read(&path).expect("read fixture");
-    let matched = if lang == "python" {
-        // Python rules can use broad query candidates and resolve the import
-        // and use at the match site. Assert against the emitted findings.
+    let matched = if matches!(lang, "python" | "go") {
+        // Python and Go rules can use broad query candidates and judge them
+        // at the match site. Assert against the emitted findings.
         nyx_scanner::ast::bench_run_ast_queries(
             &source,
-            Path::new("src/negative.py"),
+            &Path::new("src").join(fixture_file),
             &nyx_scanner::utils::config::Config::default(),
         )
         .into_iter()

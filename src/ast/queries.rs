@@ -200,6 +200,14 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Layer A1c: Go string literals in binding positions.  Only one bound
+        // to, compared with or returned under a credential name, with a value
+        // that can hold a credential, is a hardcoded secret.
+        if meta.id == crate::patterns::go_secrets::RULE_ID
+            && !crate::patterns::go_secrets::is_hardcoded_secret(cap_node, self.bytes)
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.

@@ -95,20 +95,7 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::Medium,
     },
     // ── Tier A: Hardcoded secrets ──────────────────────────────────────
-    Pattern {
-        id: "go.secrets.hardcoded_key",
-        description: "Variable with secret-like name assigned a string literal",
-        query: r#"(short_var_declaration
-                     left: (expression_list
-                       (identifier) @name (#match? @name "(?i)(password|secret|api_?key|token|private_?key)"))
-                     right: (expression_list
-                       (interpreted_string_literal) @val))
-                   @vuln"#,
-        severity: Severity::Medium,
-        tier: PatternTier::A,
-        category: PatternCategory::Secrets,
-        confidence: Confidence::High,
-    },
+    super::go_secrets::PATTERN,
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "go.deser.gob_decode",
