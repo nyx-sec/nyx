@@ -639,3 +639,259 @@ pub(in crate::cfg) fn literal_scalar_collection_rhs(ast: Node, lang: &str, code:
             .is_some_and(|v| collection_of_scalars(v, code))
     })
 }
+
+/// A C or C++ string literal folded to the lengths a buffer check needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CStringLiteral {
+    /// Spelled with the `L` prefix: the elements are `wchar_t`.
+    pub wide: bool,
+    /// Elements before the first NUL, what `strlen` or `wcslen` returns.
+    pub len: i64,
+    /// Whether the string before its first NUL contains a printf conversion marker.
+    pub has_percent: bool,
+    /// Elements of the array the literal fills, terminator included.
+    pub size: i64,
+}
+
+/// Element values of the body of a C string or character literal, escapes
+/// decoded.  `None` for anything not folded exactly: a non-ASCII character
+/// (its encoding depends on the execution character set), a universal
+/// character name, a line continuation or an unknown escape.
+fn c_literal_elements(body: &str) -> Option<Vec<u32>> {
+    let b = body.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 0x80 || c == b'"' || c == b'\n' {
+            return None;
+        }
+        i += 1;
+        if c != b'\\' {
+            out.push(u32::from(c));
+            continue;
+        }
+        let e = *b.get(i)?;
+        i += 1;
+        let v = match e {
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'e' => 27,
+            b'\\' | b'\'' | b'"' | b'?' => u32::from(e),
+            b'0'..=b'7' => {
+                let mut v = u32::from(e - b'0');
+                for _ in 0..2 {
+                    match b.get(i) {
+                        Some(d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                v
+            }
+            b'x' => {
+                let start = i;
+                let mut v: u32 = 0;
+                while let Some(d) = b.get(i).and_then(|d| (*d as char).to_digit(16)) {
+                    v = v.checked_mul(16)?.checked_add(d)?;
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                v
+            }
+            _ => return None,
+        };
+        out.push(v);
+    }
+    Some(out)
+}
+
+/// Prefix and quoted body of a literal token: `L` is wide, no prefix and
+/// `u8` are narrow.  `u`, `U` and raw strings are left alone.
+fn c_literal_parts(text: &str, quote: char) -> Option<(bool, &str)> {
+    let q = text.find(quote)?;
+    let wide = match &text[..q] {
+        "" | "u8" => false,
+        "L" => true,
+        _ => return None,
+    };
+    let body = text[q..].strip_prefix(quote)?.strip_suffix(quote)?;
+    Some((wide, body))
+}
+
+/// One C string literal token, such as `"abc"`, `L"x\0y"` or the value of
+/// an object-like `#define`.
+pub(crate) fn c_string_literal_token(text: &str) -> Option<CStringLiteral> {
+    let (wide, body) = c_literal_parts(text.trim(), '"')?;
+    let elems = c_literal_elements(body)?;
+    let count = i64::try_from(elems.len()).ok()?;
+    let len = elems
+        .iter()
+        .position(|v| *v == 0)
+        .map_or(count, |p| p as i64);
+    Some(CStringLiteral {
+        wide,
+        len,
+        has_percent: elems
+            .iter()
+            .take_while(|&&c| c != 0)
+            .any(|&c| c == u32::from(b'%')),
+        size: count + 1,
+    })
+}
+
+/// A string literal expression, adjacent literals concatenated.  All parts
+/// must have the same prefix; a macro between them is not expanded.
+pub(crate) fn c_string_literal(node: Node, code: &[u8]) -> Option<CStringLiteral> {
+    let node = unwrap_parens(node);
+    match node.kind() {
+        "string_literal" => c_string_literal_token(node.utf8_text(code).ok()?),
+        "concatenated_string" => {
+            let mut cursor = node.walk();
+            let mut acc: Option<CStringLiteral> = None;
+            for part in node.named_children(&mut cursor) {
+                if part.kind() != "string_literal" {
+                    return None;
+                }
+                let p = c_string_literal_token(part.utf8_text(code).ok()?)?;
+                acc = Some(match acc {
+                    None => p,
+                    Some(a) if a.wide == p.wide => {
+                        // The first NUL of the joined string is in the first
+                        // part that has one.
+                        let len = if a.len < a.size - 1 {
+                            a.len
+                        } else {
+                            a.len.checked_add(p.len)?
+                        };
+                        CStringLiteral {
+                            wide: a.wide,
+                            len,
+                            has_percent: a.has_percent || (a.len == a.size - 1 && p.has_percent),
+                            size: a.size.checked_add(p.size)? - 1,
+                        }
+                    }
+                    Some(_) => return None,
+                });
+            }
+            acc
+        }
+        _ => None,
+    }
+}
+
+/// Width and value of a C character literal holding one character.
+pub(crate) fn c_char_literal(node: Node, code: &[u8]) -> Option<(bool, u32)> {
+    if node.kind() != "char_literal" {
+        return None;
+    }
+    let (wide, body) = c_literal_parts(node.utf8_text(code).ok()?, '\'')?;
+    match c_literal_elements(body)?.as_slice() {
+        [v] => Some((wide, *v)),
+        _ => None,
+    }
+}
+
+/// The string literal an object-like macro `name` stands for, when the file
+/// defines it before byte `before`, every definition in the file spells the
+/// same literal, and the file never undefines it.  Definitions in included
+/// headers are not seen; one in the file itself is the one the compiler
+/// uses after it.
+pub(crate) fn c_define_string_literal(
+    root: Node,
+    name: &str,
+    before: usize,
+    code: &[u8],
+) -> Option<CStringLiteral> {
+    let named = |n: Node, field: &str| {
+        n.child_by_field_name(field)
+            .and_then(|f| f.utf8_text(code).ok())
+            .map(str::trim)
+    };
+    let mut found: Option<CStringLiteral> = None;
+    let mut visible = false;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "preproc_def" if named(n, "name") == Some(name) => {
+                let lit = c_string_literal_token(named(n, "value")?)?;
+                if found.is_some_and(|f| f != lit) {
+                    return None;
+                }
+                found = Some(lit);
+                // A definition in another preprocessor arm does not bind the
+                // identifier here. Outside that arm it may be absent entirely.
+                let mut active = n.end_byte() <= before;
+                let mut parent = n.parent();
+                while active && let Some(scope) = parent {
+                    if matches!(
+                        scope.kind(),
+                        "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_else"
+                    ) {
+                        active = scope.start_byte() <= before && before < scope.end_byte();
+                        if let Some(other) = scope.child_by_field_name("alternative") {
+                            active &= (n.start_byte() >= other.start_byte())
+                                == (before >= other.start_byte());
+                        }
+                    }
+                    parent = scope.parent();
+                }
+                visible |= active;
+            }
+            "preproc_function_def" if named(n, "name") == Some(name) => return None,
+            "preproc_call"
+                if named(n, "directive") == Some("#undef")
+                    && named(n, "argument") == Some(name) =>
+            {
+                return None;
+            }
+            _ => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+        }
+    }
+    found.filter(|_| visible)
+}
+
+#[cfg(test)]
+mod c_literal_tests {
+    use super::*;
+
+    fn lit(text: &str) -> Option<(bool, i64, i64)> {
+        c_string_literal_token(text).map(|l| (l.wide, l.len, l.size))
+    }
+
+    #[test]
+    fn c_string_literals_fold_escapes_and_embedded_nul() {
+        assert_eq!(lit(r#""AAAAAAAAAA""#), Some((false, 10, 11)));
+        assert_eq!(lit(r#"  L"AAAA" "#), Some((true, 4, 5)));
+        assert_eq!(lit(r#""""#), Some((false, 0, 1)));
+        // `\x41` is one element, `\0` ends the string.
+        assert_eq!(lit(r#""a\x41\0b""#), Some((false, 2, 5)));
+        assert_eq!(lit(r#""\101\0123""#), Some((false, 3, 4)));
+        assert_eq!(lit(r#""tab\there""#), Some((false, 8, 9)));
+        assert_eq!(lit(r#"u8"ok""#), Some((false, 2, 3)));
+    }
+
+    #[test]
+    fn c_string_literals_not_folded() {
+        assert_eq!(lit(r#""café""#), None);
+        assert_eq!(lit("\"café\""), None);
+        assert_eq!(lit(r#"u"wide16""#), None);
+        assert_eq!(lit(r#"R"(raw)""#), None);
+        assert_eq!(lit(r#""a" "b""#), None);
+        assert_eq!(lit(r#""bad\q""#), None);
+        assert_eq!(lit(r#""no end"#), None);
+        assert_eq!(lit("SRC_STRING"), None);
+    }
+}
