@@ -1,4 +1,5 @@
 use super::constant_values::{extract_const_macro_arg, extract_const_string_arg};
+use super::go_context::go_call_yields_context;
 use super::named_args::{
     call_has_arg_at, extract_const_keyword_arg, extract_object_arg_property, has_keyword_arg,
     has_object_arg_property,
@@ -497,6 +498,108 @@ pub(in crate::cfg) fn call_ident_of<'a>(n: Node<'a>, lang: &str, code: &'a [u8])
             .and_then(|f| text_of(f, code)),
         _ => first_call_ident(n, lang, code),
     }
+}
+
+/// Go: whether the gate of the chained sink call `inner` can judge the whole
+/// statement `stmt`, whose outermost call is `outer`.  The gate names payload
+/// positions of `inner` only, so nothing else in the statement may carry a
+/// payload.  Every argument of a chain level above `inner` must be a
+/// destination (`.Scan(&x)`, `.First(&u)`) or a constant: GORM levels such as
+/// `.Order(col)`, `.Select(col)`, `.Table(t)` or `.First(&u, cond)` take SQL
+/// text of their own.  Every other call in the statement must yield plain
+/// data, a `context.Context` or a source read: any other call may build SQL
+/// that a bind position splices in (`db.Table(t).Select("id")` as a subquery,
+/// `gorm.Expr(x)`) or be a second sink (`a, b := db.QueryRow(q1, v).Scan(&x),
+/// db.QueryRow(q2).Scan(&y)`).  Otherwise the statement keeps its full
+/// argument scan.
+pub(in crate::cfg) fn go_chain_gate_covers_statement(
+    stmt: Node,
+    outer: Node,
+    inner: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> bool {
+    let levels: SmallVec<[Node; 4]> = std::iter::once(outer)
+        .chain(chain_receiver_calls(outer, "go"))
+        .take_while(|c| c.id() != inner.id())
+        .collect();
+    let destinations_only = levels.iter().all(|level| {
+        level.child_by_field_name("arguments").is_none_or(|args| {
+            let mut cursor = args.walk();
+            args.named_children(&mut cursor)
+                .all(|arg| go_arg_is_destination_or_constant(arg, code))
+        })
+    });
+    if !destinations_only {
+        return false;
+    }
+    // Explicit stack: statements can nest expressions deeply.  Function
+    // literals and blocks are lowered as their own nodes.
+    let mut stack = vec![stmt];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "func_literal" | "block" => continue,
+            "call_expression"
+                if n.id() != inner.id() && !levels.iter().any(|l| l.id() == n.id()) =>
+            {
+                if !go_call_yields_plain_data(n, code, extra) {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    true
+}
+
+/// `&x` (an address the call writes through) or a literal constant.
+fn go_arg_is_destination_or_constant(arg: Node, code: &[u8]) -> bool {
+    let arg = unwrap_parens(arg);
+    match arg.fkind() {
+        "comment"
+        | "interpreted_string_literal"
+        | "raw_string_literal"
+        | "int_literal"
+        | "float_literal"
+        | "imaginary_literal"
+        | "rune_literal"
+        | "true"
+        | "false"
+        | "nil" => true,
+        "unary_expression" => arg
+            .child_by_field_name("operator")
+            .and_then(|op| text_of(op, code))
+            .is_some_and(|op| op == "&"),
+        _ => false,
+    }
+}
+
+/// A Go call that yields a `context.Context` (`r.Context()`) or reads a
+/// source (`r.FormValue("id")`) and is no sink.
+fn go_call_yields_plain_data(
+    call: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> bool {
+    use crate::labels::DataLabel;
+    if go_call_yields_context(call, code) {
+        return true;
+    }
+    let Some(callee) = call
+        .child_by_field_name("function")
+        .and_then(|f| text_of(f, code))
+    else {
+        return false;
+    };
+    let callee: String = callee.chars().filter(|c| !c.is_whitespace()).collect();
+    let labels = crate::labels::classify_all("go", &callee, extra);
+    labels.iter().any(|l| matches!(l, DataLabel::Source(_)))
+        && !labels.iter().any(|l| matches!(l, DataLabel::Sink(_)))
+        && crate::labels::classify_gated_sink("go", &callee, |_| None, |_| None, |_| false)
+            .is_empty()
 }
 
 /// The calls whose results a method chain passes through, innermost last:

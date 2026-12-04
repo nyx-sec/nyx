@@ -197,8 +197,15 @@ pub(in crate::cfg) fn try_lower_subscript_write(
     } else {
         Vec::new()
     };
+    // `buf[i] = v` writes through `buf`, like a store via `*p` or `p->f`.
+    let pointer_reads = if matches!(lang, "c" | "cpp") {
+        literals::extract_c_pointer_reads(ast, false, lang, code)
+    } else {
+        None
+    };
     let n = g.add_node(NodeInfo {
         map_stores,
+        pointer_reads,
         kind: StmtKind::Call,
         call: CallMeta {
             callee: Some("__index_set__".to_string()),

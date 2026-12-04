@@ -732,6 +732,77 @@ fn python_from_import_names_pick_up_gated_sinks() {
     });
 }
 
+/// Publishes the imports of the Go file `src` while `f` runs, after entering
+/// the file's first function when it has one.
+fn with_go_file<R>(src: &str, f: impl FnOnce() -> R) -> R {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+        .unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let root = tree.root_node();
+    let code = src.as_bytes();
+    crate::cfg::with_go_imports(crate::cfg::go_imports(root, code), || {
+        let mut cursor = root.walk();
+        if let Some(func) = root
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "function_declaration")
+        {
+            crate::cfg::enter_go_function(func, code);
+        }
+        f()
+    })
+}
+
+const GO_ALIASED_IMPORTS: &str = "package p\n\nimport (\n\ttext_template \"text/template\"\n\thtml_template \"html/template\"\n\tosexec \"os/exec\"\n\tnethttp \"net/http\"\n\t\"strings\"\n)\n";
+
+#[test]
+fn go_import_alias_classifies_as_the_default_package_name() {
+    let sink = |t: &str| sink_caps_of(&classify_all("go", t, None));
+    // Without the view an alias matches nothing.
+    assert!(!sink("text_template.New.Parse").contains(Cap::SSTI));
+    assert!(!sink("osexec.Command").contains(Cap::SHELL_ESCAPE));
+    with_go_file(GO_ALIASED_IMPORTS, || {
+        assert!(sink("text_template.New.Parse").contains(Cap::SSTI));
+        assert!(sink("html_template.New.Parse").contains(Cap::SSTI));
+        assert!(sink("osexec.Command").contains(Cap::SHELL_ESCAPE));
+        assert!(sink("html_template.HTML").contains(Cap::HTML_ESCAPE));
+        assert!(
+            classify_all("go", "text_template.HTMLEscapeString", None)
+                .contains(&DataLabel::Sanitizer(Cap::HTML_ESCAPE))
+        );
+        assert_eq!(
+            classify("go", "osexec.Command", None),
+            Some(DataLabel::Sink(Cap::SHELL_ESCAPE))
+        );
+        // The written default spelling is unchanged, and a root that is not
+        // an import, or an unaliased import, gets no second spelling.
+        assert!(sink("template.New.Parse").contains(Cap::SSTI));
+        assert!(!sink("tt.New.Parse").contains(Cap::SSTI));
+        assert!(crate::labels::receivers::go_import_qualified("strings.Join").is_empty());
+        // The view is Go's alone.
+        assert!(classify_all("python", "osexec.Command", None).is_empty());
+    });
+}
+
+#[test]
+fn go_import_alias_picks_up_gated_sinks() {
+    let gated = |text: &str| classify_gated_sink("go", text, |_| None, |_| None, |_| false);
+    assert!(!gated("http.Get").is_empty());
+    assert!(gated("nethttp.Get").is_empty());
+    with_go_file(GO_ALIASED_IMPORTS, || {
+        assert_eq!(gated("nethttp.Get"), gated("http.Get"));
+    });
+}
+
+#[test]
+fn go_import_alias_rebound_by_a_local_keeps_its_own_labels() {
+    let src = "package p\n\nimport osexec \"os/exec\"\n\nfunc run(c string) {\n\tosexec := newRunner()\n\tosexec.Command(c)\n}\n";
+    with_go_file(src, || {
+        assert!(classify_all("go", "osexec.Command", None).is_empty());
+    });
+}
+
 #[test]
 fn go_request_receiver_alias_scopes_classification() {
     clear_receiver_aliases();
