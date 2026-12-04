@@ -265,6 +265,9 @@ pub(crate) fn build_cfg<'a>(
     // the file's module-level string constants, now that every body exists.
     module_consts::resolve_prefix_idents(&mut bodies);
     module_consts::resolve_root_idents(&mut bodies, lang, code);
+    if lang == "rust" {
+        literals::mark_rust_path_shapes(&mut bodies, tree.root_node(), code);
+    }
 
     // Extract import alias bindings for JS/TS files.
     let import_bindings = if matches!(
