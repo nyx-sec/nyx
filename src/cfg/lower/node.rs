@@ -2085,6 +2085,16 @@ pub(in crate::cfg) fn push_node<'a>(
         uses.clear();
         php_output_value_uses(construct.operand, code, &mut uses);
     }
+    // `return p.has('debug') ? 'on' : 'off'` returns one of the literals.
+    // The condition only picks which, as in the split ternary assignment,
+    // so its reads are not the returned value.
+    if kind == StmtKind::Return
+        && crate::cfg::file::ternary_split_lang(lang)
+        && returns_literal_choice(ast, code)
+    {
+        uses.clear();
+        labels.retain(|l| !matches!(l, DataLabel::Source(_)));
+    }
     let rhs_object_literal = match defines.as_deref() {
         Some(name) if extra_defines.is_empty() => collect_rhs_object_literal(ast, lang, code, name),
         _ => None,
@@ -2216,6 +2226,17 @@ pub(in crate::cfg) fn push_node<'a>(
         && helpers::c_callee_is_local_pointer(cn, c, code)
     {
         callee = Some(format!("(*{c})"));
+    }
+    // A Go call the label rules know only through an import alias
+    // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
+    // default name as its callee, so checks that read the callee later (the
+    // same-request redirect, resource pairs) see it as the plain call.
+    if lang == "go"
+        && !labels.is_empty()
+        && let Some(c) = callee.as_deref()
+        && let [plain] = crate::labels::go_import_qualified(c).as_slice()
+    {
+        callee = Some(plain.clone());
     }
 
     // Call nesting for statement-level nodes that lower to an SSA `Call`.

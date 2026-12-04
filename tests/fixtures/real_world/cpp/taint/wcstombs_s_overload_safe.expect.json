@@ -1,0 +1,16 @@
+{
+  "description": "wcstombs_s of a literal leaves the destination clean while the line read stays in another buffer.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

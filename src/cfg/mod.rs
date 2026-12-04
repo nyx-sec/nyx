@@ -128,6 +128,10 @@ use imports::{
     collect_python_noreturn_imports, extract_import_bindings, extract_local_import_view,
     extract_promisify_aliases, extract_python_import_paths, rust_bare_join_crate_prefix,
 };
+pub(crate) use imports::{
+    enter_go_function, go_import_at, go_import_binding, go_imports, go_package_names,
+    with_go_imports,
+};
 #[cfg(not(feature = "dynamic"))]
 use literals::extract_php_arg_const_names;
 use literals::go_leading_arg_is_context;
@@ -148,8 +152,8 @@ use literals::{
     js_arg_is_prototype_object, js_arg_is_string_valued, js_arg_is_structured_condition,
     js_chain_arg0_kind_for_method, js_chain_outer_method_for_inner, js_orm_query_arg0_is_uid_ref,
     js_positional_arity, js_shell_option_argv_positions, js_sql_template_raw_splices,
-    parameterized_query_shape, python_positional_arity, ruby_statement_ar_queries_safe,
-    walk_chain_inner_call_args,
+    parameterized_query_shape, python_positional_arity, returns_literal_choice,
+    ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
 };
 
 use params::{
