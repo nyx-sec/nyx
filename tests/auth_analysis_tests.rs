@@ -1826,3 +1826,25 @@ fn rust_env_flag_branch_flags() {
         &[45],
     );
 }
+
+/// Rust: an `if .. else if ..` chain whose every branch tests a party field
+/// of the row against the caller, and whose final `else` leaves, authorises
+/// the fetch.
+#[test]
+fn rust_owner_guard_party_chain_is_clean() {
+    assert_absent(
+        "rs_owner_guard_party_chain_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: one branch of the chain that does not test the caller lets anyone
+/// through.
+#[test]
+fn rust_owner_guard_open_chain_flags() {
+    assert_lines(
+        "rs_owner_guard_open_chain_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}

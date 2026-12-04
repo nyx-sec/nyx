@@ -661,8 +661,9 @@ pub(super) fn rust_block_exits(block: Node<'_>, bytes: &[u8]) -> bool {
 
 /// Rust: `if row.owner_id != actor { return .. }` (one `!=` term of an `||`
 /// chain), or `if row.owner_id == actor { .. } else { return .. }` (one `==`
-/// term of an `&&` chain), where `actor` is the caller's id.  Past the guard
-/// the row belongs to the caller.
+/// term of an `&&` chain, also through `else if` branches that each test a
+/// party field of the same row), where `actor` is the caller's id.  Past the
+/// guard the row belongs to the caller.
 ///
 /// The check is recorded at the `if` line, so it covers operations after the
 /// guard and the fetch of the row (through the fetch-then-authorize
@@ -679,19 +680,16 @@ pub(super) fn detect_rust_owner_guard(if_node: Node<'_>, bytes: &[u8], state: &m
     let Some(consequence) = if_node.child_by_field_name("consequence") else {
         return;
     };
-    let alternative = if_node
-        .child_by_field_name("alternative")
-        .and_then(|alt| alt.named_child(0))
-        .filter(|block| block.kind() == "block");
+    // An `else if` is judged with the `if` that starts its chain.
+    if if_node.parent().is_some_and(|p| p.kind() == "else_clause") {
+        return;
+    }
     // A mismatch must reach the failing branch whatever the other terms say.
     let (owner_ref, fail_branch) =
         if let Some(owner) = owner_actor_term(condition, "||", "!=", bytes, state) {
             (owner, consequence)
-        } else if let (Some(owner), Some(alternative)) = (
-            owner_actor_term(condition, "&&", "==", bytes, state),
-            alternative,
-        ) {
-            (owner, alternative)
+        } else if let Some((owner, fail)) = matching_chain(if_node, bytes, state) {
+            (owner, fail)
         } else {
             return;
         };
@@ -740,6 +738,38 @@ pub(super) fn detect_rust_owner_guard(if_node: Node<'_>, bytes: &[u8], state: &m
         is_route_level: false,
         dominates_body: false,
     });
+}
+
+/// `if row.owner_id == me { .. } else if row.recipient_id == me { .. } else {
+/// return .. }`: every branch but the last is entered only when the caller
+/// is a party to the row, and the last leaves.  Returns the first owner side
+/// and the final `else` block, when all owner sides read the same row.
+fn matching_chain<'t>(
+    if_node: Node<'t>,
+    bytes: &[u8],
+    state: &UnitState,
+) -> Option<(ValueRef, Node<'t>)> {
+    let mut owners: Vec<ValueRef> = Vec::new();
+    let mut cur = if_node;
+    for _ in 0..16 {
+        let condition = cur.child_by_field_name("condition")?;
+        owners.push(owner_actor_term(condition, "&&", "==", bytes, state)?);
+        let next = cur.child_by_field_name("alternative")?.named_child(0)?;
+        match next.kind() {
+            "if_expression" => cur = next,
+            "block" => {
+                let root = |v: &ValueRef| {
+                    let chain = v.base.as_deref().unwrap_or(v.name.as_str());
+                    chain.split('.').next().unwrap_or(chain).to_string()
+                };
+                let first = owners.first()?.clone();
+                let same_row = owners.iter().all(|o| root(o) == root(&first));
+                return same_row.then_some((first, next));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The owner side of the first `op` term of a `joiner` chain whose other side
@@ -798,14 +828,18 @@ fn is_rust_actor_ref(v: &ValueRef, state: &UnitState) -> bool {
         })
 }
 
-/// A field naming the row's owner: `owner_id`, `user_id`, `created_by`, or a
-/// bare `owner` / `author` / `creator`.
+/// A field naming a party to the row: `owner_id`, `user_id`, `created_by`,
+/// `recipient_id`, or a bare `owner` / `author` / `creator`.
 fn is_rust_owner_ref(v: &ValueRef) -> bool {
     if is_owner_field_subject(v) {
         return true;
     }
     let raw = v.field.as_deref().unwrap_or(v.name.as_str());
-    matches!(canonical_name(raw).as_str(), "owner" | "author" | "creator")
+    // The addressee of a message is a party to it as much as its sender.
+    matches!(
+        canonical_name(raw).as_str(),
+        "owner" | "author" | "creator" | "recipientid" | "recipient"
+    )
 }
 
 /// The `if` guards every use of `row`: see [`detect_rust_owner_guard`].
@@ -821,8 +855,17 @@ fn guard_dominates_row(
     if state.rust_binding_counts.get(row) != Some(&1) {
         return false;
     }
+    // The `if` is a statement of its own, or the value of one
+    // (`let form = if .. else { return .. };`).
     let stmt = match if_node.parent() {
         Some(p) if p.kind() == "expression_statement" => p,
+        Some(p)
+            if p.kind() == "let_declaration"
+                && p.child_by_field_name("value")
+                    .is_some_and(|v| v.id() == if_node.id()) =>
+        {
+            p
+        }
         _ => if_node,
     };
     let Some(block) = stmt.parent().filter(|b| b.kind() == "block") else {
