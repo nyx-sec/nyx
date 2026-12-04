@@ -274,6 +274,11 @@ fn code_flag_covers_clusters_wrappers_and_interpreters() {
     assert!(is_wrapper_command("/usr/bin/sudo"));
     assert!(!is_command_runner_program("git"));
     assert!(!is_command_runner_program("ls"));
+    assert!(is_option_runner_program("/usr/bin/git"));
+    assert!(is_option_runner_program("ssh"));
+    assert!(is_option_runner_program("find"));
+    assert!(!is_option_runner_program("ping"));
+    assert!(!is_option_runner_program("ls"));
 }
 
 #[test]

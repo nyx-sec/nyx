@@ -355,6 +355,36 @@ pub fn is_wrapper_command(name: &str) -> bool {
     is_wrapper_program(&program_leaf(name))
 }
 
+/// True when `name` is a program that is not a shell or interpreter but can
+/// still be made to run another command or a script through one of its
+/// arguments: `git` (`--upload-pack=`, `-c core.sshCommand=`, `ext::` URLs),
+/// `ssh` (`-oProxyCommand=`), `scp` / `sftp` / `rsync` (`-S`, `-e`), `tar`
+/// (`--to-command=`), `find` (`-exec`), `zip` (`-TT`), `awk` and `sed`
+/// (the script is code), `make` (`--eval=`) and `tcpdump` (`-z`).  Passing
+/// caller data to such a program as argv is not enough to rule out command
+/// execution.
+pub fn is_option_runner_program(name: &str) -> bool {
+    matches!(
+        program_leaf(name).as_str(),
+        "git"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "rsync"
+            | "tar"
+            | "find"
+            | "zip"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "sed"
+            | "make"
+            | "gmake"
+            | "tcpdump"
+    )
+}
+
 /// True when `flag` makes the shell or interpreter `program` run the next
 /// argument as code: `-c` and clustered forms such as `-lc` for POSIX shells,
 /// `/c` and `/k` for cmd, `-Command` for PowerShell, and the eval switch of

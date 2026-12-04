@@ -1634,6 +1634,38 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
     }
 
+    // Go `exec.Command("ping", "-c", "1", host)` and the other process
+    // spawns exec their program directly, without a shell.  When the program
+    // is a literal that cannot run commands through its arguments, the only
+    // command position holds a constant, so the call is not a command sink
+    // (see `go_spawn_call_runs_fixed_program`).  The spawn may be the
+    // receiver of the node's call (`exec.Command(..).Output()`).
+    if lang == "go"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        && let Some(cn) = call_ast.or_else(|| scope.and_then(|s| find_call_node_deep(s, lang, 4)))
+        && std::iter::once(cn)
+            .chain(literals::chain_receiver_calls(cn, lang))
+            .any(|c| crate::labels::go_spawn_call_runs_fixed_program(c, code))
+    {
+        for label in labels.iter_mut() {
+            if let DataLabel::Sink(c) = label {
+                *c &= !Cap::SHELL_ESCAPE;
+            }
+        }
+        labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+        for f in gate_filters.iter_mut() {
+            f.label_caps &= !Cap::SHELL_ESCAPE;
+        }
+        gate_filters.retain(|f| !f.label_caps.is_empty());
+        if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            sink_payload_args = None;
+            destination_uses = None;
+            gate_filters.clear();
+        }
+    }
+
     if matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "reply.send"
         && labels

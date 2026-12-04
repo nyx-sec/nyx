@@ -204,7 +204,7 @@ pub static RULES: &[LabelRule] = &[
     },
     // ─────────── Sinks ─────────────
     LabelRule {
-        matchers: &["exec.Command"],
+        matchers: &["exec.Command", "execabs.Command"],
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
     },
@@ -955,6 +955,80 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    SinkGate {
+        callee_matcher: "execabs.CommandContext",
+        arg_index: 1,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[1, 2, 3, 4, 5, 6, 7, 8],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
+    // `os.StartProcess(name, argv, attr)` and the `syscall` spawns
+    // (`Exec(argv0, argv, envv)`, `ForkExec` / `StartProcess(argv0, argv,
+    // attr)`) run the program at arg 0 with the argv slice at arg 1.  The
+    // environment and the process attributes are not part of the command.
+    SinkGate {
+        callee_matcher: "os.StartProcess",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[0, 1],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
+    SinkGate {
+        callee_matcher: "syscall.Exec",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[0, 1],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
+    SinkGate {
+        callee_matcher: "syscall.ForkExec",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[0, 1],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
+    SinkGate {
+        callee_matcher: "syscall.StartProcess",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: true,
+        payload_args: &[0, 1],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    },
     // `http.ServeFile(w, r, name)` opens and streams the file at `name`.  The
     // `..` rejection it applies looks at `r.URL.Path`, not at `name`, so a name
     // built from a query value or form field can still leave the served root.
@@ -1672,6 +1746,86 @@ pub fn name_rule_sink_contradicts_declared_type(
     matches!(method, "HTML" | "HTMLBlob") && declared_prefix(root) == Some("GinContext")
 }
 
+/// Argument position of the program a Go process-spawn call runs, keyed by
+/// the callee as written.  `CommandContext` takes a `context.Context` first.
+fn spawn_program_position(callee: &str) -> Option<usize> {
+    match callee {
+        "exec.Command"
+        | "execabs.Command"
+        | "os.StartProcess"
+        | "syscall.Exec"
+        | "syscall.ForkExec"
+        | "syscall.StartProcess" => Some(0),
+        "exec.CommandContext" | "execabs.CommandContext" => Some(1),
+        _ => None,
+    }
+}
+
+/// True when the Go process-spawn `call` runs a fixed program that takes
+/// every later argument as a plain argv entry.  `os/exec` and the `os` /
+/// `syscall` spawns exec the program directly and never start a shell, so
+/// the program is the only command position: when it is a string literal
+/// naming a program that is not a shell, interpreter or wrapper
+/// ([`super::is_command_runner_program`]) and cannot run commands through
+/// its options ([`super::is_option_runner_program`]), caller data in the
+/// other arguments cannot become a command.
+///
+/// A program held in a variable, a constant or an escaped string literal is
+/// not proven, and neither is a callee spelled through an import alias.
+pub fn spawn_call_runs_fixed_program(call: tree_sitter::Node, code: &[u8]) -> bool {
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = call
+        .child_by_field_name("function")
+        .and_then(|f| f.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some(position) = spawn_program_position(callee) else {
+        return false;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let Some(program) = args
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() != "comment")
+        .nth(position)
+    else {
+        return false;
+    };
+    match plain_string_value(program, code) {
+        Some(name) => {
+            !name.trim().is_empty()
+                && !super::is_command_runner_program(&name)
+                && !super::is_option_runner_program(&name)
+        }
+        None => false,
+    }
+}
+
+/// Value of a Go string literal without escape sequences, `None` otherwise.
+fn plain_string_value(node: tree_sitter::Node, code: &[u8]) -> Option<String> {
+    match node.kind() {
+        "interpreted_string_literal" => {
+            let mut cursor = node.walk();
+            if node
+                .named_children(&mut cursor)
+                .any(|c| c.kind() != "interpreted_string_literal_content")
+            {
+                return None;
+            }
+        }
+        "raw_string_literal" => {}
+        _ => return None,
+    }
+    let raw = node.utf8_text(code).ok()?;
+    let body = raw.get(1..raw.len().checked_sub(1)?)?;
+    Some(body.to_string())
+}
+
 /// Request binders that decode the request into the pointer passed at the
 /// listed argument positions and return only an `error`
 /// (`c.ShouldBindJSON(&in)`, `c.Bind(&in)`).  Consulted only when the call
@@ -1779,6 +1933,52 @@ mod tests {
                 .param_node_kinds
                 .contains(&"variadic_parameter_declaration")
         );
+    }
+
+    fn first_call_runs_fixed_program(src: &str) -> bool {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call_expression" {
+                return super::spawn_call_runs_fixed_program(node, src.as_bytes());
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        panic!("no call in {src}");
+    }
+
+    #[test]
+    fn spawn_with_fixed_non_shell_program_is_argv_only() {
+        let wrap = |call: &str| format!("package p\nfunc f(x string) {{ {call} }}\n");
+        for call in [
+            r#"exec.Command("ping", "-c", "1", x)"#,
+            r#"exec.Command(`/usr/bin/nslookup`, x)"#,
+            r#"exec.CommandContext(ctx, "ls", x)"#,
+            r#"execabs.Command("convert", x)"#,
+            r#"os.StartProcess("/usr/bin/file", []string{"file", x}, nil)"#,
+            r#"syscall.Exec("/bin/date", []string{"date", x}, nil)"#,
+        ] {
+            assert!(first_call_runs_fixed_program(&wrap(call)), "{call}");
+        }
+        for call in [
+            r#"exec.Command(x, "--version")"#,
+            r#"exec.Command("sh", "-c", x)"#,
+            r#"exec.Command("python3", x)"#,
+            r#"exec.Command("env", "ls", x)"#,
+            r#"exec.Command("git", "clone", x)"#,
+            r#"exec.Command("\x73h", "-c", x)"#,
+            r#"exec.Command("", x)"#,
+            r#"exec.CommandContext("ls", x)"#,
+            r#"syscall.Exec("/bin/sh", []string{"sh", "-c", x}, nil)"#,
+            r#"cli.Command("ping", x)"#,
+        ] {
+            assert!(!first_call_runs_fixed_program(&wrap(call)), "{call}");
+        }
     }
 
     #[test]

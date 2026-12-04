@@ -38,8 +38,9 @@ mod tests;
 pub use call_models::{
     ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, is_any_promise_combinator,
     is_code_flag, is_command_runner_program, is_express_request_field_name,
-    is_handler_response_param_name, is_js_ts_handler_param_name, is_promise_callback_method,
-    is_promise_combinator, is_wrapper_command, output_param_source_positions,
+    is_handler_response_param_name, is_js_ts_handler_param_name, is_option_runner_program,
+    is_promise_callback_method, is_promise_combinator, is_wrapper_command,
+    output_param_source_positions,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use call_models::{is_status_return_output_source, output_param_source_returns_status};
@@ -52,6 +53,7 @@ pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
+pub(crate) use go::spawn_call_runs_fixed_program as go_spawn_call_runs_fixed_program;
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,
 };
