@@ -1485,3 +1485,99 @@ fn rust_if_value_with_literal_arms_replaces_tainted_binding() {
         "literal arms must not be reported, got {findings:?}"
     );
 }
+
+#[test]
+fn rust_match_value_arm_tail_carries_taint() {
+    // The binding takes its value from the arm tails, and a pattern binding
+    // takes it from the scrutinee, so the read reaches the sink through any
+    // of them.
+    let bindings = [
+        r#"let cmd = match verbose { true => input.clone(), false => "date".to_string() };"#,
+        r#"let cmd = match input.trim() { "x" => "id".to_string(), other => other.to_string() };"#,
+        r#"let cmd = match Some(input.clone()) { Some(v) => v, None => "date".to_string() };"#,
+        r#"let r: Result<String, String> = if quiet { Ok(input.clone()) } else { Err(input.clone()) };
+        let cmd = match r { Ok(v) | Err(v) => v };"#,
+        r#"let cmd = match input.clone() { c @ _ => c };"#,
+        r#"let cmd = match (verbose, input.clone()) { (true, c) => c, _ => "date".to_string() };"#,
+        r#"let w: Option<Result<String, ()>> = Some(Ok(input.clone()));
+        let cmd = match w { Some(Ok(ref v)) => v.clone(), _ => "date".to_string() };"#,
+        r#"let cmd = match verbose {
+            true => {
+                let t = input.trim().to_string();
+                println!("{}", t);
+                t
+            }
+            false => return,
+        };"#,
+        r#"let cmd = match verbose {
+            true => match quiet { true => "id".to_string(), false => input.clone() },
+            false => if quiet { input.clone() } else { "date".to_string() },
+        };"#,
+        r#"let alias = &input;
+        let cmd = match verbose { true => alias.clone(), false => panic!("no command") };"#,
+        r#"let mut cmd = String::new();
+        cmd = match verbose { true => "date".to_string(), false => input.clone() };"#,
+    ];
+    for binding in bindings {
+        let findings = rust_value_if_findings(binding);
+        assert!(!findings.is_empty(), "{binding}\nmust be reported");
+    }
+}
+
+#[test]
+fn rust_match_value_with_literal_arms_replaces_tainted_binding() {
+    // The second `cmd` is one of two literals picked by the tainted first
+    // binding, which does not reach the sink.
+    let findings = rust_value_if_findings(
+        r#"let cmd = input.clone();
+        let cmd = match cmd.trim() { "long" => "ls", _ => "date" };"#,
+    );
+    assert!(
+        findings.is_empty(),
+        "literal arms must not be reported, got {findings:?}"
+    );
+}
+
+/// Taint findings for a Rust function that joins an environment value under
+/// a base directory, binds `canonical` with the given statements, applies
+/// `check` and reads the file.
+fn rust_canonical_read_findings(binding: &str, check: &str) -> Vec<Finding> {
+    let src = format!(
+        "use std::path::Path;\n\
+         fn read() {{\n    \
+         let user = std::env::var(\"P\").unwrap();\n    \
+         let base = Path::new(\"/var/data\");\n    \
+         let full = base.join(&user);\n    \
+         {binding}\n    \
+         {check}\n    \
+         let _ = std::fs::read_to_string(&canonical);\n}}\n"
+    );
+    lang_taint_run(&src, "rust").1
+}
+
+#[test]
+fn rust_prefix_guard_on_a_copy_of_a_canonical_path_holds() {
+    // The guard tests the bound name that the sink reads, so the
+    // canonicalized and prefix-checked value is safe even though the arm
+    // value it was copied from was never checked.
+    let guard = "if !canonical.starts_with(base) { return; }";
+    let bindings = [
+        "let canonical = match full.canonicalize() { Ok(p) => p, Err(_) => return };",
+        "let canonical = match full.canonicalize() { Ok(p) => { log(&p); p } Err(e) => panic!(\"{e}\") };",
+    ];
+    for binding in bindings {
+        let findings = rust_canonical_read_findings(binding, guard);
+        assert!(
+            findings.is_empty(),
+            "{binding}\nmust not be reported, got {findings:?}"
+        );
+        // Without the guard, or with the guard on the joined path that was
+        // never canonicalized, the read stays reported.
+        for check in ["", "if !full.starts_with(base) { return; }"] {
+            assert!(
+                !rust_canonical_read_findings(binding, check).is_empty(),
+                "{binding}\n{check}\nmust be reported"
+            );
+        }
+    }
+}

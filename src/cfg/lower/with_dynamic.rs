@@ -2,7 +2,7 @@ use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
 use crate::cfg::language::rust_returns::mark_literal_tail_return;
-use crate::cfg::language::rust_value_if::{define_value_if_tails, value_if_binding};
+use crate::cfg::language::rust_value_branch::{define_value_arm_tails, value_branch_binding};
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
 use crate::cfg::lower::control_flow::{
@@ -1482,13 +1482,14 @@ pub(in crate::cfg) fn build_sub<'a>(
         Kind::CallWrapper => {
             let mut cursor = ast.walk();
 
-            // `let x = if c { a } else { b };`: lower the `if` as a branch
-            // and let each arm's tail define `x`.
+            // `let x = if c { a } else { b };` and `let x = match s { .. };`:
+            // lower the `if` or `match` as a branch and let each arm's tail
+            // define `x`.
             if lang == "rust"
-                && let Some(value) = value_if_binding(ast, code)
+                && let Some(value) = value_branch_binding(ast, code)
             {
                 let exits = build_sub(
-                    value.if_expr,
+                    value.expr,
                     preds,
                     g,
                     lang,
@@ -1505,7 +1506,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     next_body_id,
                     current_body_id,
                 );
-                define_value_if_tails(g, &exits, &value, code);
+                define_value_arm_tails(g, &exits, &value, code);
                 return exits;
             }
 
@@ -1522,9 +1523,9 @@ pub(in crate::cfg) fn build_sub<'a>(
             // `unsafe { .. }` block is wrapped the same way.  Collapsing it
             // into one node would hide every source, sink and definition in
             // its arms or body, so walk it instead.  Only the statement
-            // wrapper qualifies: `let x = match ..` and `let v = unsafe { .. }`
-            // keep their single-node lowering (the let binding and
-            // `detect_rust_let_match_guard` depend on it), and `async` /
+            // wrapper qualifies: a `let x = match ..` the value lowering above
+            // declines (a guarded arm, see `detect_rust_let_match_guard`) and
+            // `let v = unsafe { .. }` keep their single-node lowering, and `async` /
             // `const` blocks stay collapsed because their bodies do not run
             // in place.  Known limit, shared with `if` bodies: SSA is keyed
             // by name, so a `let x` inside the block that shadows an outer
