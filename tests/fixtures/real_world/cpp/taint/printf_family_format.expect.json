@@ -1,0 +1,60 @@
+{
+  "description": "A stdin line used as the format of std::snprintf, std::wprintf and the array overloads sprintf_s(dst, fmt) and _snprintf_s(dst, count, fmt) is a format-string flow.",
+  "tags": [
+    "taint",
+    "fmt",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the std::snprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        17,
+        17
+      ],
+      "evidence_contains": [],
+      "notes": "wide line is the std::wprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        25,
+        25
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the format of the sprintf_s array overload"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        34,
+        34
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the format of the _snprintf_s array overload"
+    }
+  ]
+}

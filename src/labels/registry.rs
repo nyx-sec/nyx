@@ -311,8 +311,14 @@ pub(super) static GATED_REGISTRY: Lazy<HashMap<&'static str, &'static GateSet>> 
     add(&["python", "py"], python_gates);
     add(&["go"], go::GATED_SINKS);
     add(&["php"], php::GATED_SINKS);
-    add(&["c"], c::GATED_SINKS);
-    add(&["cpp", "c++"], cpp::GATED_SINKS);
+    // C and C++ share the printf-family format gates, ahead of their own.
+    let c_family = |own: &'static [SinkGate]| -> &'static [SinkGate] {
+        let mut gates = c::PRINTF_FORMAT_GATES.to_vec();
+        gates.extend_from_slice(own);
+        Box::leak(gates.into_boxed_slice())
+    };
+    add(&["c"], c_family(c::GATED_SINKS));
+    add(&["cpp", "c++"], c_family(cpp::GATED_SINKS));
     add(&["ruby", "rb"], ruby::GATED_SINKS);
     add(&["java"], java::GATED_SINKS);
     add(&["rust", "rs"], rust::GATED_SINKS);

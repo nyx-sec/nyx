@@ -1173,6 +1173,25 @@ pub(in crate::cfg) fn push_node<'a>(
                 // applies on top of the flat sink.
                 let mut union_payload: Vec<usize> = Vec::new();
                 for gm in &matches {
+                    // A printf-family format gate describes the library call
+                    // only, its format moves with the call's layout, and a
+                    // literal format leaves the call without one.
+                    let printf_format = match gm.payload_args {
+                        [format]
+                            if matches!(lang, "c" | "cpp" | "c++")
+                                && gm.label == DataLabel::Sink(Cap::FMT_STRING) =>
+                        {
+                            match crate::cfg::language::c_printf::printf_format_arg(
+                                cn,
+                                &gate_callee_text,
+                                *format,
+                            ) {
+                                Some(format) => Some(format),
+                                None => continue,
+                            }
+                        }
+                        _ => None,
+                    };
                     // A string-evaluating timer (`setTimeout(code, ms)`) is a
                     // sink only when arg 0 is a string by construction.  Its
                     // usual argument is a callback (a function literal, a
@@ -1283,6 +1302,9 @@ pub(in crate::cfg) fn push_node<'a>(
                         && go_leading_arg_is_context(cn, code)
                     {
                         payload_vec = vec![1];
+                    }
+                    if let Some(format) = printf_format {
+                        payload_vec = vec![format];
                     }
 
                     // Destination-aware gates: when the gate declares

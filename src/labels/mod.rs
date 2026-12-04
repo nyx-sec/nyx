@@ -35,6 +35,7 @@ mod typescript;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use c::printf_format_arg;
 pub use call_models::{
     ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, arg_propagation_size_args,
     is_any_promise_combinator, is_code_flag, is_command_runner_program,
