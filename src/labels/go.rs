@@ -2381,13 +2381,13 @@ pub fn local_writes_visible(ident: tree_sitter::Node, code: &[u8]) -> bool {
                     return false;
                 }
             }
-            "inc_statement" | "dec_statement" if in_literal => {
-                if node
-                    .named_child(0)
-                    .is_some_and(|o| identifiers_bind(o, name, code))
-                {
-                    return false;
-                }
+            "inc_statement" | "dec_statement"
+                if in_literal
+                    && node
+                        .named_child(0)
+                        .is_some_and(|o| identifiers_bind(o, name, code)) =>
+            {
+                return false;
             }
             _ => {}
         }
