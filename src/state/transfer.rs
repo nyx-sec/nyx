@@ -583,6 +583,14 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             self.kill_redefined_err_companions(info, &mut state);
         }
 
+        // C / C++: reading through, passing on or returning a pointer whose
+        // block a plain release freed.  Checked against the state before
+        // this node writes anything.
+        if !state.dangling.is_empty() {
+            self.emit_dangling_uses(node_idx, info, &state, &mut events);
+        }
+        let plain_release = self.plain_release_operand(info, &state);
+
         // C++ smart pointer adopting a raw pointer (`std::unique_ptr<T>
         // p(raw)`): RAII now owns `raw`.  Runs before the assignment
         // transfer so `raw`'s OPEN state is not copied onto `p`.
@@ -724,6 +732,10 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
                 self.apply_assignment(node_idx, info, written_uses, &mut state);
             }
             _ => {}
+        }
+
+        if matches!(self.lang, Lang::C | Lang::Cpp) {
+            self.update_dangling(info, plain_release, &mut state);
         }
 
         (state, events)
@@ -1089,6 +1101,9 @@ impl DefaultTransfer<'_> {
                 {
                     continue;
                 }
+                if events.iter().any(|e| e.node == node_idx && e.var == sym) {
+                    continue;
+                }
                 reported.push(sym);
                 events.push(TransferEvent {
                     kind: TransferEventKind::UseAfterClose,
@@ -1282,7 +1297,6 @@ impl DefaultTransfer<'_> {
         out
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// A call whose result is stored into a name (`p = make()`) rebinds it:
     /// a handle the name released before is no longer what it holds, so a
     /// later release of the name is not a second release.  An OPEN handle
@@ -1316,6 +1330,127 @@ impl DefaultTransfer<'_> {
                 state.resource.set(sym, ResourceLifecycle::empty());
                 state.member_released.remove(&sym);
             }
+        }
+    }
+
+    /// The pointer a C / C++ `free(p)` or `delete p` node releases whole
+    /// while it still holds an allocation (OPEN on some path, or CLOSED only
+    /// because a member was freed through it), so that `p` dangles once the
+    /// call ran.  Only the library release itself counts, spelled exactly as
+    /// in the resource pair: a wrapper or macro whose name ends in `free`
+    /// (`Curl_safefree`, `TALLOC_FREE`) may also null the pointer, and a
+    /// summarised wrapper may free it on some paths only.
+    fn plain_release_operand(&self, info: &NodeInfo, state: &ProductState) -> Option<SymbolId> {
+        if !matches!(self.lang, Lang::C | Lang::Cpp)
+            || info.kind != StmtKind::Call
+            || info.call.callee_nesting != CalleeNesting::Own
+        {
+            return None;
+        }
+        let callee = info.call.callee.as_deref()?;
+        let plain = self
+            .resource_pairs
+            .iter()
+            .filter(|pair| matches!(pair.resource_name, "memory" | "heap object"))
+            .any(|pair| pair.release.contains(&callee));
+        if !plain {
+            return None;
+        }
+        let reads = info.pointer_reads.as_deref()?;
+        let mut whole = reads
+            .passed
+            .iter()
+            .filter(|(c, _, whole)| c == callee && *whole);
+        let (_, name, _) = whole.next()?;
+        if whole.next().is_some() {
+            return None;
+        }
+        let sym = self.get_sym(info, name)?;
+        let lc = state.resource.get(sym);
+        (lc.contains(ResourceLifecycle::OPEN) || state.member_released.contains_key(&sym))
+            .then_some(sym)
+    }
+
+    /// Whether `callee` acquires or releases a resource of some pair.  A
+    /// pointer handed to one of those is checked by the release and acquire
+    /// paths (`free(p)` twice is a double close, `p = realloc(p, n)` rebinds).
+    fn is_pair_call(&self, callee: &str) -> bool {
+        let lower = callee.to_ascii_lowercase();
+        self.resource_pairs.iter().any(|pair| {
+            pair.acquire
+                .iter()
+                .any(|a| acquire_callee_matches(self.lang, &lower, a))
+                || pair.release.iter().any(|r| callee_matches(&lower, r))
+        })
+    }
+
+    /// Report a use-after-close for each dangling pointer (see
+    /// [`ProductState::dangling`]) this node reads through, passes to a call
+    /// or returns.
+    fn emit_dangling_uses(
+        &self,
+        node_idx: NodeIndex,
+        info: &NodeInfo,
+        state: &ProductState,
+        events: &mut Vec<TransferEvent>,
+    ) {
+        let Some(reads) = info.pointer_reads.as_deref() else {
+            return;
+        };
+        let passed = reads
+            .passed
+            .iter()
+            .filter(|(callee, name, _)| {
+                !reads.addressed.contains(name) && !self.is_pair_call(callee)
+            })
+            .map(|(_, name, _)| name);
+        for name in reads
+            .deref
+            .iter()
+            .chain(passed)
+            .chain(reads.returned.iter())
+        {
+            let Some(sym) = self.get_sym(info, name) else {
+                continue;
+            };
+            if !state.dangling.contains(&sym)
+                || state.resource.get(sym) != ResourceLifecycle::CLOSED
+            {
+                continue;
+            }
+            if events.iter().any(|e| e.node == node_idx && e.var == sym) {
+                continue;
+            }
+            events.push(TransferEvent {
+                kind: TransferEventKind::UseAfterClose,
+                node: node_idx,
+                var: sym,
+            });
+        }
+    }
+
+    /// After the node ran: a pointer the node writes (`p = ..`, a call
+    /// receiving `&p`, `&p` stored elsewhere) no longer dangles, and the
+    /// pointer a plain release freed here starts to.
+    fn update_dangling(&self, info: &NodeInfo, freed: Option<SymbolId>, state: &mut ProductState) {
+        if !state.dangling.is_empty() {
+            let written = info
+                .taint
+                .defines
+                .iter()
+                .chain(info.taint.extra_defines.iter())
+                .chain(info.call.out_param_names.iter())
+                .chain(info.pointer_reads.iter().flat_map(|r| r.addressed.iter()));
+            for name in written {
+                if let Some(sym) = self.get_sym(info, name) {
+                    state.dangling.remove(&sym);
+                }
+            }
+        }
+        if let Some(sym) = freed
+            && state.resource.get(sym) == ResourceLifecycle::CLOSED
+        {
+            state.dangling.insert(sym);
         }
     }
 
@@ -2085,6 +2220,11 @@ impl DefaultTransfer<'_> {
         #[cfg(feature = "dynamic")]
         if self.is_use_callee(&callee) {
             self.emit_use_after_close(node_idx, info, state, events);
+        }
+
+        #[cfg(feature = "dynamic")]
+        if !direct_acquire && !direct_release {
+            self.forget_rebound_define(info, state);
         }
 
         #[cfg(not(feature = "dynamic"))]

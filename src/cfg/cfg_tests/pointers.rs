@@ -625,3 +625,47 @@ fn c_and_cpp_names_only_under_sizeof_are_unevaluated() {
         );
     }
 }
+
+#[test]
+fn c_and_cpp_pointer_reads_list_derefs_hand_offs_and_returns() {
+    let src = b"char *g(struct S *p, char *q, char *r, char *s, char *t, int i) { use(p->a, q[i], *r, &p->b, &q[1], s + 2, sizeof(*s)); load(&t); return s; }";
+    // A name whose address the function takes anywhere has no reads.
+    let taken = b"char *h(char *s) { use(*s); load(&s); return s; }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let reads_of = |cfg: &Cfg, callee: &str| {
+            cfg[call_named(cfg, callee)]
+                .pointer_reads
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let returned = |cfg: &Cfg| {
+            cfg.node_weights()
+                .find(|n| n.kind == StmtKind::Return)
+                .and_then(|n| n.pointer_reads.as_deref())
+                .and_then(|r| r.returned.clone())
+        };
+        let (cfg, _) = parse_and_build(src, lang, grammar.clone());
+        let reads = reads_of(&cfg, "use");
+        assert_eq!(reads.deref, ["p", "q", "r"], "{lang}");
+        let passed: Vec<(&str, bool)> = reads
+            .passed
+            .iter()
+            .map(|(callee, name, whole)| {
+                assert_eq!(callee, "use", "{lang}");
+                (name.as_str(), *whole)
+            })
+            .collect();
+        assert_eq!(passed, [("p", false), ("q", false), ("s", false)], "{lang}");
+        assert!(reads.addressed.is_empty(), "{lang}");
+        assert_eq!(reads_of(&cfg, "load").addressed, ["t"], "{lang}");
+        assert_eq!(returned(&cfg).as_deref(), Some("s"), "{lang}");
+
+        let (cfg, _) = parse_and_build(taken, lang, grammar);
+        assert!(reads_of(&cfg, "use").deref.is_empty(), "{lang}");
+        assert_eq!(returned(&cfg), None, "{lang}");
+    }
+}

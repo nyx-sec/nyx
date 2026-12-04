@@ -382,6 +382,10 @@ pub struct ProductState {
     /// them (`free(c->buf)`), with the member paths freed on every path
     /// here.  Same meaning as in the static-only build.
     pub member_released: BTreeMap<SymbolId, BTreeSet<String>>,
+    /// C / C++ pointers whose block a plain `free` or `delete` of the
+    /// pointer itself released, with no write to the pointer since.  Same
+    /// meaning as in the static-only build.
+    pub dangling: BTreeSet<SymbolId>,
 }
 #[cfg(not(feature = "dynamic"))]
 /// Composable product of resource and auth domains.
@@ -437,6 +441,13 @@ pub struct ProductState {
     /// using a listed member again reads freed memory.  Joins keep every
     /// owner and, for an owner both sides list, the paths both sides freed.
     pub member_released: BTreeMap<SymbolId, BTreeSet<String>>,
+    /// C / C++ pointers whose block a plain `free` or `delete` of the
+    /// pointer itself released, with no write to the pointer since.  Reading
+    /// through one, passing it on or returning it uses freed memory.  A
+    /// release through a wrapper or a free-and-null macro (`Curl_safefree`)
+    /// marks the pointer CLOSED without listing it, since the pointer may be
+    /// NULL afterwards.  See `join_dangling` for joins.
+    pub dangling: BTreeSet<SymbolId>,
 }
 
 impl ProductState {
@@ -453,6 +464,7 @@ impl ProductState {
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::empty(),
                 member_released: BTreeMap::new(),
+                dangling: BTreeSet::new(),
             }
         }
 
@@ -469,6 +481,7 @@ impl ProductState {
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::empty(),
                 member_released: BTreeMap::new(),
+                dangling: BTreeSet::new(),
             }
         }
     }
@@ -498,6 +511,26 @@ fn join_member_released(
     out
 }
 
+/// Join of [`ProductState::dangling`]: a pointer stays listed when each side
+/// lists it or does not track it at all (empty lifecycle, as on the path
+/// that never allocated it).  This matches the lifecycle join, where an
+/// untracked path does not weaken CLOSED.  A side where the pointer is
+/// tracked but not listed (released through a wrapper, rebound, still OPEN)
+/// drops it.
+fn join_dangling(a: &ProductState, b: &ProductState) -> BTreeSet<SymbolId> {
+    if a.dangling.is_empty() && b.dangling.is_empty() {
+        return BTreeSet::new();
+    }
+    let holds = |side: &ProductState, sym: &SymbolId| {
+        side.dangling.contains(sym) || side.resource.get(*sym).is_empty()
+    };
+    a.dangling
+        .union(&b.dangling)
+        .filter(|sym| holds(a, sym) && holds(b, sym))
+        .copied()
+        .collect()
+}
+
 impl Lattice for ProductState {
     fn bot() -> Self {
         #[cfg(feature = "dynamic")]
@@ -512,6 +545,7 @@ impl Lattice for ProductState {
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::bot(),
                 member_released: BTreeMap::new(),
+                dangling: BTreeSet::new(),
             }
         }
 
@@ -528,6 +562,7 @@ impl Lattice for ProductState {
                 chain_proxies: HashMap::new(),
                 err_companions: ErrCompanions::bot(),
                 member_released: BTreeMap::new(),
+                dangling: BTreeSet::new(),
             }
         }
     }
@@ -592,6 +627,7 @@ impl Lattice for ProductState {
                     &self.member_released,
                     &other.member_released,
                 ),
+                dangling: join_dangling(self, other),
             }
         }
 
@@ -611,6 +647,7 @@ impl Lattice for ProductState {
                     &self.member_released,
                     &other.member_released,
                 ),
+                dangling: join_dangling(self, other),
             }
         }
     }

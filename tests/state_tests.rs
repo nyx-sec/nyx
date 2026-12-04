@@ -2023,6 +2023,43 @@ fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
 }
 
 #[test]
+fn c_use_after_free_counts_reads_hand_offs_and_returns() {
+    // A read or write through a freed pointer (`*n`, `v[2]`, `it->id`), the
+    // pointer handed to a call whole or as an element address, and its
+    // return all use freed memory, in C and C++ and inside a function a
+    // feature guard wraps.
+    for (file, want) in [
+        ("c_use_after_free_read.c", vec![20, 29, 39]),
+        ("c_use_after_free_escape.c", vec![21, 30, 40]),
+        ("cpp_use_after_delete.cpp", vec![16, 23, 31]),
+    ] {
+        let mut lines: Vec<usize> = state_diags_for(file)
+            .iter()
+            .filter(|d| d.id == "state-use-after-close")
+            .map(|d| d.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, want, "use-after-close lines in {file}");
+    }
+}
+
+#[test]
+fn c_freed_pointer_rebound_nulled_or_unread_is_no_use_after_free() {
+    // A new value from a call or another pointer (also on a loop's back
+    // edge), `NULL`, a store through `&p`, a free-and-null macro, a release
+    // on another branch or inside a callee that frees on some paths only,
+    // and operands of `sizeof` / `alignof` / `offsetof` and `&p->f` leave no
+    // read of freed memory.
+    for file in [
+        "c_use_after_free_rebound_clean.c",
+        "cpp_use_after_delete_clean.cpp",
+    ] {
+        assert_absent(file, "state-use-after-close");
+        assert_absent(file, "state-double-close");
+    }
+}
+
+#[test]
 fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
     // A group inside the body chooses between closes, and alternative
     // definitions of one function share a name.
