@@ -109,6 +109,7 @@ impl TaintSuppressionCtx {
         !self.should_suppress(&diagnostic.id, diagnostic.line)
             && !self.is_redundant_ast_pattern(&diagnostic.id, diagnostic.line)
             && !go_payload_is_literal(parsed, diagnostic)
+            && !c_strcpy_fits(parsed, diagnostic)
     }
 
     /// Build suppression context from ALL per-body CFG graphs, tree (for
@@ -596,4 +597,53 @@ fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         code,
         &exprs,
     )
+}
+
+/// Whether a `strcpy` match is on a call whose source is a local array or a
+/// pointer to an object no larger than the smallest object the destination
+/// can point to (see `cfg_analysis::buffers::strcpy_source_fits`).  The
+/// string and its terminator then fit.
+fn c_strcpy_fits(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
+    let lang = match (parsed.source.lang_slug, diagnostic.id.as_str()) {
+        ("c", "c.memory.strcpy") => crate::symbol::Lang::C,
+        ("cpp", "cpp.memory.strcpy") => crate::symbol::Lang::Cpp,
+        _ => return false,
+    };
+    let tree = &parsed.source.tree;
+    let (Some(row), Some(column)) = (
+        diagnostic.line.checked_sub(1),
+        diagnostic.col.checked_sub(1),
+    ) else {
+        return false;
+    };
+    let point = tree_sitter::Point { row, column };
+    let Some(anchor) = tree.root_node().descendant_for_point_range(point, point) else {
+        return false;
+    };
+    let Some(call) = std::iter::successors(Some(anchor), |n| n.parent())
+        .find(|n| n.kind() == "call_expression")
+        .filter(|c| {
+            c.child_by_field_name("function").is_some_and(|f| {
+                f.start_byte() <= anchor.start_byte() && anchor.end_byte() <= f.end_byte()
+            })
+        })
+    else {
+        return false;
+    };
+    let (start, end) = (call.start_byte(), call.end_byte());
+    let body = parsed
+        .file_cfg
+        .bodies
+        .iter()
+        .filter(|b| b.meta.span.0 <= start && end <= b.meta.span.1)
+        .min_by_key(|b| b.meta.span.1 - b.meta.span.0);
+    body.is_some_and(|body| {
+        crate::cfg_analysis::buffers::strcpy_source_fits(
+            body,
+            tree.root_node(),
+            parsed.source.bytes,
+            lang,
+            call,
+        )
+    })
 }
