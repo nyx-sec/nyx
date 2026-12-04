@@ -2206,6 +2206,17 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         callee = Some(format!("(*{c})"));
     }
+    // A Go call the label rules know only through an import alias
+    // (`nethttp.Redirect` with `nethttp "net/http"`) takes the package's
+    // default name as its callee, so checks that read the callee later (the
+    // same-request redirect, resource pairs) see it as the plain call.
+    if lang == "go"
+        && !labels.is_empty()
+        && let Some(c) = callee.as_deref()
+        && let [plain] = crate::labels::go_import_qualified(c).as_slice()
+    {
+        callee = Some(plain.clone());
+    }
 
     // Call nesting for statement-level nodes that lower to an SSA `Call`.
     // The anchor is the call `text` was taken from: the classified inner

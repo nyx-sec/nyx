@@ -69,8 +69,8 @@ pub use matching::{bare_method_name, normalize_chained_call_for_classify};
 pub(crate) use python::imported_elementpath_selector;
 pub use receivers::go_request_receiver_prefix;
 pub(crate) use receivers::{
-    ReceiverAliasFrame, ReceiverAliasScope, clear_receiver_aliases, push_receiver_aliases,
-    python_import_qualified, receiver_alias_prefix,
+    ReceiverAliasFrame, ReceiverAliasScope, clear_receiver_aliases, go_import_qualified,
+    push_receiver_aliases, python_import_qualified, receiver_alias_prefix,
 };
 #[cfg(not(feature = "dynamic"))]
 pub(crate) use registry::builtin_sink_method_names;

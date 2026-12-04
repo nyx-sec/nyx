@@ -979,41 +979,80 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
 }
 
 /// Enter the Go function or function literal `func` while its CFG is built.
-/// For a function outside the one recorded, every selector operand in it
-/// (closures included) named like an import is checked with the scope rules
-/// of [`crate::labels::go_name_bound_locally`]; a name some use binds locally
-/// is shadowed for the whole function, so `tpl := load(); tpl.Parse(s)` never
-/// reads as the package.  A nested function is already covered.  No guard:
-/// functions are built one after the other, so the next one replaces the
-/// record, which keeps the recursive builder free of a new local.
+/// The record covers the outermost function around `func`, whose locals its
+/// closures see.  Every selector operand in it named like an import that the
+/// function also declares somewhere is checked with the scope rules of
+/// [`crate::labels::go_name_bound_locally`]; a name some use binds locally is
+/// shadowed for the whole function, so `tpl := load(); tpl.Parse(s)` never
+/// reads as the package.  A package name is never an operand of anything
+/// but a selector, so a name the function never spells outside one cannot
+/// be rebound in it and needs no scope walk.  A nested function is already
+/// covered.  No guard: functions are built one after the other, so the next
+/// one replaces the record, which keeps the recursive builder free of a new
+/// local.
 #[inline(never)]
 pub(crate) fn enter_go_function(func: Node, code: &[u8]) {
     GO_IMPORT_VIEW.with(|v| {
         let mut state = v.borrow_mut();
-        if state.imports.is_empty()
-            || state.function.as_ref().is_some_and(|(start, end, _)| {
-                *start <= func.start_byte() && func.end_byte() <= *end
-            })
+        if state.imports.is_empty() {
+            return;
+        }
+        let mut outer = func;
+        let mut up = func.parent();
+        while let Some(p) = up {
+            if matches!(
+                p.fkind(),
+                "function_declaration" | "method_declaration" | "func_literal"
+            ) {
+                outer = p;
+            }
+            up = p.parent();
+        }
+        if state
+            .function
+            .as_ref()
+            .is_some_and(|(start, end, _)| *start <= outer.start_byte() && outer.end_byte() <= *end)
         {
             return;
         }
-        let mut shadowed: Vec<String> = Vec::new();
-        let mut stack = vec![func];
+        let is_import = |name: &str| state.imports.iter().any(|i| i.name == name);
+        let mut operands: Vec<(Node, &str)> = Vec::new();
+        let mut declared: Vec<&str> = Vec::new();
+        let mut stack = vec![outer];
         while let Some(node) = stack.pop() {
-            if node.fkind() == "selector_expression"
-                && let Some(operand) = node.child_by_field_name("operand")
-                && operand.fkind() == "identifier"
-                && let Some(name) = text_of(operand, code)
-                && !shadowed.contains(&name)
-                && state.imports.iter().any(|i| i.name == name)
-                && crate::labels::go_name_bound_locally(operand, &name, code)
-            {
-                shadowed.push(name);
-            }
             let mut cursor = node.walk();
-            stack.extend(node.named_children(&mut cursor));
+            let operand = (node.fkind() == "selector_expression")
+                .then(|| node.child_by_field_name("operand"))
+                .flatten()
+                .filter(|o| o.fkind() == "identifier");
+            if let Some(op) = operand
+                && let Ok(name) = op.utf8_text(code)
+                && is_import(name)
+            {
+                operands.push((op, name));
+            }
+            if matches!(node.fkind(), "identifier" | "type_identifier")
+                && let Ok(name) = node.utf8_text(code)
+                && is_import(name)
+                && !declared.contains(&name)
+            {
+                declared.push(name);
+            }
+            stack.extend(
+                node.named_children(&mut cursor)
+                    .filter(|c| operand.is_none_or(|o| o.id() != c.id())),
+            );
         }
-        state.function = Some((func.start_byte(), func.end_byte(), shadowed));
+        let mut shadowed: Vec<String> = Vec::new();
+        for (op, name) in operands {
+            if declared.contains(&name)
+                && !shadowed.iter().any(|s| s == name)
+                && crate::labels::go_name_bound_locally(op, name, code)
+            {
+                shadowed.push(name.to_string());
+            }
+        }
+        state.function = Some((outer.start_byte(), outer.end_byte(), shadowed));
     })
 }
 
@@ -1126,6 +1165,29 @@ mod go_import_view_tests {
             assert!(go_import_binding("tpl").is_some());
         });
         assert_eq!(go_import_binding("tpl"), None);
+    }
+
+    #[test]
+    fn closure_entered_alone_sees_the_locals_of_its_function() {
+        let src = "package p\n\nimport osexec \"os/exec\"\n\nfunc a(c string) {\n\tosexec := runner{}\n\tgo func() { osexec.Command(c) }()\n}\n\nfunc b(c string) { osexec.Command(c) }\n";
+        let tree = parse(src);
+        let code = src.as_bytes();
+        let funcs = top_functions(&tree);
+        let mut closure = None;
+        let mut stack = vec![funcs[0]];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "func_literal" {
+                closure = Some(n);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        with_go_imports(go_imports(tree.root_node(), code), || {
+            enter_go_function(funcs[1], code);
+            assert!(go_import_binding("osexec").is_some());
+            enter_go_function(closure.unwrap(), code);
+            assert_eq!(go_import_binding("osexec"), None);
+        });
     }
 }
 
