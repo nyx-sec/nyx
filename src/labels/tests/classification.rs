@@ -910,7 +910,11 @@ fn fetched_response_body_is_remote_content() {
             "{callee}"
         );
     }
-    // Flask's raw query string is the one request read with the same cap.
+    assert_ne!(
+        infer_source_kind(Cap::HTML_ESCAPE, "custom"),
+        SourceKind::RemoteContent
+    );
+    // Flask's raw query string still carries its request origin.
     assert_eq!(
         infer_source_kind(Cap::HTML_ESCAPE, "request.query_string"),
         SourceKind::UserInput

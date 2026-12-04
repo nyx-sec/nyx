@@ -1094,7 +1094,7 @@ pub(crate) const HTTP_RESPONSE_SOURCE_MATCHERS: &[&str] = &[
 /// [`LabelGate::Always`]) so the builder treats the call exactly as an
 /// unlabelled URL sink.
 pub(crate) const GLOBAL_FETCH_RESPONSE_RULE: GatedLabelRule = GatedLabelRule {
-    matchers: &["=fetch", "window.fetch", "globalThis.fetch"],
+    matchers: &["=fetch", "=window.fetch", "=globalThis.fetch"],
     label: DataLabel::Source(Cap::REMOTE_CONTENT),
     case_sensitive: true,
     gate: LabelGate::Always,

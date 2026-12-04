@@ -26,9 +26,7 @@ use crate::taint::ssa_transfer::sinks::labels::{
 use crate::taint::ssa_transfer::sinks::operands::{
     sql_query_payload_positions, sql_query_text_field_names,
 };
-use crate::taint::ssa_transfer::sinks::safety::{
-    is_network_fetch_source, node_requests_own_origin,
-};
+use crate::taint::ssa_transfer::sinks::safety::is_network_fetch_source;
 use crate::taint::ssa_transfer::*;
 
 use std::ops::ControlFlow;
@@ -755,7 +753,20 @@ pub(super) fn transfer_call(
     // Only claims resolution when the inline result produces non-empty
     // return taint, otherwise falls through to summary for cases like
     // receiver-only method calls where summary propagation is needed.
-    if !local_java_map_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
+    // A verified browser primitive cannot dispatch to a same-named project function.
+    let global_fetch = info.call.raw_fetch_response && only_remote_content_source(info);
+    let fetch_body = receiver.filter(|value| {
+        let producer = &cfg[ssa.def_of(*value).cfg_node];
+        producer.call.raw_fetch_response
+            && only_remote_content_source(producer)
+            && matches!(crate::callgraph::callee_leaf_name(callee), "text" | "json")
+    });
+    let browser_call = global_fetch || fetch_body.is_some();
+    if !browser_call
+        && !local_java_map_call
+        && transfer.inline_cache.is_some()
+        && transfer.context_depth < 1
+    {
         if let Some(result) =
             inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
         {
@@ -838,35 +849,37 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary =
-        if local_java_map_call || info.call.callee_nesting == CalleeNesting::Hoisted {
-            None
-        } else {
-            #[cfg(feature = "dynamic")]
-            {
-                resolve_callee_typed(
-                    transfer,
-                    callee,
-                    caller_func,
-                    info.call.call_ordinal,
-                    arity_hint,
-                    *receiver,
-                )
-            }
+    let callee_summary = if browser_call
+        || local_java_map_call
+        || info.call.callee_nesting == CalleeNesting::Hoisted
+    {
+        None
+    } else {
+        #[cfg(feature = "dynamic")]
+        {
+            resolve_callee_typed(
+                transfer,
+                callee,
+                caller_func,
+                info.call.call_ordinal,
+                arity_hint,
+                *receiver,
+            )
+        }
 
-            #[cfg(not(feature = "dynamic"))]
-            {
-                resolve_callee_typed(
-                    transfer,
-                    callee,
-                    caller_func,
-                    info.call.call_ordinal,
-                    arity_hint,
-                    *receiver,
-                    info.call.receiver_decl_class.as_deref(),
-                )
-            }
-        };
+        #[cfg(not(feature = "dynamic"))]
+        {
+            resolve_callee_typed(
+                transfer,
+                callee,
+                caller_func,
+                info.call.call_ordinal,
+                arity_hint,
+                *receiver,
+                info.call.receiver_decl_class.as_deref(),
+            )
+        }
+    };
 
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
@@ -1299,7 +1312,7 @@ pub(super) fn transfer_call(
                     // A typed client's request for a path on the page's own
                     // origin returns the program's own data.
                     DataLabel::Source(bits)
-                        if *bits == Cap::REMOTE_CONTENT && node_requests_own_origin(info) => {}
+                        if *bits == Cap::REMOTE_CONTENT && info.call.same_origin_http_instance => {}
                     DataLabel::Source(bits) if !has_source_label && !plain_text_is_source => {
                         return_bits |= *bits;
                         let source_kind = crate::labels::infer_source_kind(*bits, callee);
@@ -1555,7 +1568,7 @@ pub(super) fn transfer_call(
                 // caller's URL serves.  The arguments' taint stays on the
                 // result, ahead of the response origin, so the flow is
                 // reported from the attacker source.
-                if use_caps.contains(return_bits) {
+                if use_caps.contains(return_bits.difference(Cap::RESPONSE_ORIGIN)) {
                     return_bits = use_caps;
                     return_origins = use_origins;
                     fresh_source_applied = false;
@@ -2444,6 +2457,26 @@ pub(super) fn transfer_call(
     }
 
     // Write result
+    if let Some(body) = fetch_body.and_then(|v| state.get(v)) {
+        return_bits |= body.caps;
+        for origin in &body.origins {
+            push_origin_bounded(&mut return_origins, *origin);
+        }
+    }
+    if global_fetch && !return_bits.intersects(Cap::HTML_ESCAPE) {
+        // Project summaries and generic method transfers cannot replace the
+        // result of the verified global primitive. Its response remains its
+        // own source even when an unrelated module defines a fetch helper.
+        return_bits |= Cap::REMOTE_CONTENT;
+        push_origin_bounded(
+            &mut return_origins,
+            TaintOrigin {
+                node: inst.cfg_node,
+                source_kind: SourceKind::RemoteContent,
+                source_span: None,
+            },
+        );
+    }
     if return_bits.is_empty() || binder_error_return {
         state.remove(inst.value);
     } else {

@@ -2292,9 +2292,11 @@ pub fn extract_ssa_func_summary_full(
                 s
             }
             None => match locator {
-                Some(loc) => {
-                    loc.site_for_span(cfg[event.sink_node].classification_span(), event.sink_caps)
-                }
+                Some(loc) => loc.site_for_span(
+                    cfg[event.sink_node].classification_span(),
+                    event.sink_caps,
+                    cfg[event.sink_node].call.page_markup,
+                ),
                 None => SinkSite::cap_only(event.sink_caps),
             },
         }
@@ -2626,13 +2628,17 @@ pub fn extract_ssa_func_summary_full(
                     s
                 }
                 None => match locator {
-                    Some(loc) => loc
-                        .site_for_span(cfg[event.sink_node].classification_span(), event.sink_caps),
+                    Some(loc) => loc.site_for_span(
+                        cfg[event.sink_node].classification_span(),
+                        event.sink_caps,
+                        cfg[event.sink_node].call.page_markup,
+                    ),
                     None => SinkSite::cap_only(event.sink_caps),
                 },
             };
             let key = site.dedup_key();
             if let Some(existing) = param_sites.iter_mut().find(|s| s.dedup_key() == key) {
+                existing.page_markup |= site.page_markup;
                 if site.from_chain && !existing.from_chain {
                     existing.from_chain = true;
                 }
@@ -2941,6 +2947,7 @@ pub fn extract_ssa_func_summary_full(
             let site = event_sink_site(event);
             let key = site.dedup_key();
             if let Some(existing) = param_sites.iter_mut().find(|s| s.dedup_key() == key) {
+                existing.page_markup |= site.page_markup;
                 if site.from_chain && !existing.from_chain {
                     existing.from_chain = true;
                 }

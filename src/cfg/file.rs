@@ -307,7 +307,7 @@ pub(crate) fn build_cfg<'a>(
         let local_imports = extract_local_import_view(tree, code);
         // The global `fetch` response source needs no import, so a file
         // without one still takes the pass when it calls `fetch`.
-        if !local_imports.is_empty() || code.windows(6).any(|w| w == b"fetch(") {
+        if !local_imports.is_empty() || code.windows(5).any(|w| w == b"fetch") {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);
             #[cfg(not(feature = "dynamic"))]
             if local_imports

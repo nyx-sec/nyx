@@ -180,10 +180,9 @@ impl Cap {
     /// renders markup whoever wrote the served data chose, so the body is
     /// a source for HTML output.  The program picked the request itself, so
     /// the same value used as a URL, query, path or command is not
-    /// attacker input.  No other label is a source for the HTML cap alone
-    /// except Flask's raw `request.query_string`, which
-    /// [`infer_source_kind`] tells apart by name.
-    pub const REMOTE_CONTENT: Cap = Cap::HTML_ESCAPE;
+    /// attacker input. The origin tag distinguishes the label from ordinary
+    /// HTML-only sources, including runtime labels.
+    pub const REMOTE_CONTENT: Cap = Cap::HTML_ESCAPE.union(Cap::RESPONSE_ORIGIN);
 }
 
 impl SourceKind {
@@ -217,10 +216,10 @@ impl SourceKind {
 pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
     let cl = callee.to_ascii_lowercase();
 
-    // Response bodies are labelled with exactly the HTML cap.  The check
+    // The response label carries its own origin tag. The check
     // comes first because client and helper names (`axios.request`,
     // `getQueryResults`) would otherwise read as request input.
-    if caps == Cap::REMOTE_CONTENT && !cl.contains("query_string") {
+    if caps == Cap::REMOTE_CONTENT {
         return SourceKind::RemoteContent;
     }
 

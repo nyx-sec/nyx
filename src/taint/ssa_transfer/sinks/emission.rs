@@ -16,9 +16,9 @@ use crate::taint::ssa_transfer::sinks::operands::{
 use crate::taint::ssa_transfer::sinks::operator_input::note_operator_only_sink;
 use crate::taint::ssa_transfer::sinks::safety::{
     all_args_const, is_abstract_safe_for_sink, is_call_abstract_safe,
-    is_call_data_exfil_destination_trusted, is_go_request_self_redirect, is_page_markup_sink,
-    is_page_markup_sink_text, is_path_type_safe_for_sink, name_has_single_definition,
-    sink_fully_type_suppressible, strip_remote_content_origins,
+    is_call_data_exfil_destination_trusted, is_go_request_self_redirect,
+    is_path_type_safe_for_sink, name_has_single_definition, sink_fully_type_suppressible,
+    strip_remote_content_origins,
 };
 use crate::taint::ssa_transfer::worklist::PredStates;
 use crate::taint::ssa_transfer::*;
@@ -1170,9 +1170,21 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 destination_override,
             );
             refine_exec_argv_array_shell_taint(inst, transfer.lang, &state, ssa, &mut tainted);
-            let page_markup_sink = is_page_markup_sink(info);
+            let page_markup_sink = info.call.page_markup;
+            let reaches_markup = |value: SsaValue| {
+                let SsaOp::Call { args, receiver, .. } = &inst.op else {
+                    return false;
+                };
+                sink_info.param_to_sink_sites.iter().any(|(param, sites)| {
+                    sites.iter().any(|site| site.page_markup)
+                        && (args
+                            .get(*param)
+                            .is_some_and(|values| values.contains(&value))
+                            || (*param == u32::MAX as usize && *receiver == Some(value)))
+                })
+            };
             if !page_markup_sink {
-                strip_remote_content_origins(&mut tainted);
+                strip_remote_content_origins(&mut tainted, reaches_markup);
             }
             if let Some(ops) = &nested_operands
                 && !(flask_body && filter_caps == Cap::HTML_ESCAPE)
@@ -1224,7 +1236,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         &mut inline_tainted,
                     );
                     if !page_markup_sink {
-                        strip_remote_content_origins(&mut inline_tainted);
+                        strip_remote_content_origins(&mut inline_tainted, reaches_markup);
                     }
                     if !inline_tainted.is_empty() {
                         emit_ssa_taint_events(
@@ -1454,12 +1466,11 @@ fn emit_callback_param_sinks(
     if !matching_sink_caps.is_empty() {
         let source_kind = crate::labels::infer_source_kind(src_caps, callee);
         // A fetched response body counts only at a sink that renders it as
-        // page markup (see `is_page_markup_sink_text`), read off the
-        // callback's recorded sink lines.
+        // page markup, as determined when lowering the callback.
         let mut cb_param_to_sink_sites = cb_param_to_sink_sites;
         if source_kind == crate::labels::SourceKind::RemoteContent {
             for (_, sites) in cb_param_to_sink_sites.iter_mut() {
-                sites.retain(|site| is_page_markup_sink_text(&site.snippet));
+                sites.retain(|site| site.page_markup);
             }
             if cb_param_to_sink_sites
                 .iter()

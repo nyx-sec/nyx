@@ -1087,6 +1087,19 @@ pub(in crate::cfg) fn push_node<'a>(
     // implicit "all args" would flag `process.env` flowing into the options
     // object's `env` field.  The gate's labels themselves are deduped so a
     // single capability never double-attributes.
+    let page_markup = matches!(lang, "javascript" | "typescript" | "tsx")
+        && js_remote_content::writes_page_markup(ast, code);
+    // A browser Document's write also appears behind an optional chain on
+    // an iframe's contentDocument. The structural recognizer checks both
+    // the operation and receiver before supplying the ordinary HTML sink.
+    if page_markup
+        && call_ast.is_some()
+        && !labels
+            .iter()
+            .any(|l| matches!(l,DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE)))
+    {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     let has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     {
         let gate_call = call_ast.or_else(|| scope.and_then(|s| find_call_node_deep(s, lang, 4)));
@@ -3086,6 +3099,10 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             resolved_value_callbacks,
+            same_origin_http_instance: false,
+            raw_fetch_response: false,
+            page_markup,
+            fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
@@ -3225,6 +3242,10 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             resolved_value_callbacks,
+            same_origin_http_instance: false,
+            raw_fetch_response: false,
+            page_markup,
+            fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },
@@ -3414,6 +3435,29 @@ fn promise_chain_callbacks(head: Node, outer: Node, lang: &str, code: &[u8]) -> 
                 .or_else(named)
             {
                 out.push(cb);
+            }
+            // A fulfillment callback returning a literal replaces the resolved
+            // value passed to the next link. It still receives the head value.
+            if call
+                .child_by_field_name("arguments")
+                .and_then(|args| args.named_child(0))
+                .and_then(|cb| cb.child_by_field_name("body"))
+                .is_some_and(|body| {
+                    let value = if body.kind() == "statement_block" {
+                        (body.named_child_count() == 1)
+                            .then(|| body.named_child(0))
+                            .flatten()
+                            .filter(|s| s.kind() == "return_statement")
+                            .and_then(|s| s.named_child(0))
+                    } else {
+                        Some(body)
+                    };
+                    value.is_some_and(|v| {
+                        matches!(v.kind(), "string" | "number" | "true" | "false" | "null")
+                    })
+                })
+            {
+                break;
             }
         }
         cur = call;

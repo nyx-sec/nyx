@@ -135,7 +135,8 @@ pub const IMPACT_LATTICE_COVERED: u32 = Cap::CODE_EXEC.bits()
 /// Caps that do not participate in any impact rule today.  Adding a
 /// rule that consumes one of these caps requires moving it into
 /// [`IMPACT_LATTICE_COVERED`] above.
-pub const IMPACT_LATTICE_UNCOVERED: u32 = Cap::ENV_VAR.bits()
+pub const IMPACT_LATTICE_UNCOVERED: u32 = Cap::RESPONSE_ORIGIN.bits()
+    | Cap::ENV_VAR.bits()
     | Cap::HTML_ESCAPE.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()

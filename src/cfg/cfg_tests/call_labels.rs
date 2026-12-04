@@ -1495,3 +1495,177 @@ fn js_fetch_in_file_without_imports_is_a_source() {
     let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
     assert_eq!(remote_source_nodes(&file_cfg).len(), 1);
 }
+
+#[test]
+fn js_response_sources_follow_bindings_and_base_urls() {
+    let src = br#"import axios from 'axios';
+      function local(fetch, axios) {
+        const a = fetch('https://example.invalid');
+        const b = axios.get('https://example.invalid');
+      }
+      function global() {
+        const c = fetch /* comment */ ('https://example.invalid');
+        const d = axios.get('/article', {baseURL: 'https://example.invalid'});
+        const e = axios({url: '/article', ...options});
+        const f = axios({url: '/article', url: 'https://example.invalid'});
+        const g = axios.get('/article', {baseURL: '/api'});
+      }"#;
+    let file = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let mut names: Vec<_> = remote_source_nodes(&file)
+        .iter()
+        .filter_map(|n| n.taint.defines.as_deref())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["c", "d", "e", "f"]);
+}
+
+#[test]
+fn js_receivers_replaced_before_the_render_callback() {
+    let src = br#"import DOMPurify from "dompurify";
+        function example() {
+            fetch("https://example.invalid").then(() => "local").then(markup => { document.write(markup); });
+            const resp = window.fetch("https://example.invalid");
+        }"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let nodes: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .collect();
+    assert!(nodes.iter().any(|n| {
+        n.call.raw_fetch_response
+            && n.call.callee.as_deref() == Some("window.fetch")
+            && n.taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+    }));
+    assert!(
+        nodes
+            .iter()
+            .filter(|n| n
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|c| c.ends_with("then")))
+            .all(|n| !n
+                .taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT)))
+    );
+}
+
+#[test]
+fn js_private_dom_writes_require_an_unescaped_node() {
+    let src = br#"function render(html, iframe) {
+        const detached = document.createElement("div");
+        const privateAlias = detached;
+        privateAlias.innerHTML = html;
+        const later = document.createElement("div");
+        later.innerHTML = html;
+        document.body.appendChild(later);
+        const early = document.createElement("div");
+        opaque(early);
+        early.innerHTML = html;
+        iframe.contentDocument?.write(html);
+    }"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let snippets: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter(|n| n.call.page_markup)
+        .map(|n| std::str::from_utf8(&src[n.ast.span.0..n.ast.span.1]).unwrap())
+        .collect();
+    assert!(snippets.iter().any(|s| s.starts_with("later.innerHTML")));
+    assert!(snippets.iter().any(|s| s.starts_with("early.innerHTML")));
+    assert!(
+        snippets
+            .iter()
+            .any(|s| s.starts_with("iframe.contentDocument"))
+    );
+    assert!(
+        snippets
+            .iter()
+            .all(|s| !s.starts_with("privateAlias.innerHTML"))
+    );
+}
+
+#[test]
+fn js_http_default_base_is_shared_by_client_aliases() {
+    let src = br#"import axios from "axios";
+        const proxy=axios;
+        const defaults=proxy.defaults;
+        defaults.baseURL="https://content.example.invalid";
+        async function render() {const received = await axios.get("/notice");}"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    assert!(
+        remote_source_nodes(&cfg)
+            .iter()
+            .any(|n| n.taint.defines.as_deref() == Some("received"))
+    );
+}
+
+#[test]
+fn js_detached_dom_names_repeat_in_disjoint_functions() {
+    let src=br#"function privatePane(html) {const target=document.createElement('div');target.innerHTML=html;return target.textContent;}
+    function visiblePane(html) {const target=document.createElement('article');target.innerHTML=html;document.body.append(target);}"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let writers: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|n| n.call.page_markup)
+        .filter_map(|n| n.ast.enclosing_func.as_deref())
+        .collect();
+    assert_eq!(writers, ["visiblePane"]);
+}
+
+#[test]
+fn js_mutations_resolve_to_the_declared_client() {
+    for (setup, external) in [
+        (
+            "let copy; {copy=axios;} copy.defaults.baseURL='https://docs.example.invalid';",
+            true,
+        ),
+        (
+            "function configure(axios){ axios.defaults.baseURL='https://docs.example.invalid'; }",
+            false,
+        ),
+    ] {
+        let src = format!(
+            "import axios from 'axios'; {setup} export async function read(){{const response=await axios.get('/article');}}"
+        );
+        let cfg = parse_to_file_cfg(
+            src.as_bytes(),
+            "javascript",
+            Language::from(tree_sitter_javascript::LANGUAGE),
+        );
+        assert_eq!(
+            remote_source_nodes(&cfg)
+                .into_iter()
+                .any(|n| n.taint.defines.as_deref() == Some("response")),
+            external,
+            "{setup}"
+        );
+    }
+}

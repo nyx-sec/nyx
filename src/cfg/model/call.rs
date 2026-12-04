@@ -347,6 +347,19 @@ pub struct CallMeta {
     /// Named the way `NodeInfo::arg_callees` names an inline function.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_value_callbacks: Vec<String>,
+    /// A typed HTTP client was created with a known same-origin base, and
+    /// this invocation's URL and request options preserve that base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_origin_http_instance: bool,
+    /// Direct standard Fetch response binding, before body extraction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_fetch_response: bool,
+    /// Writes page markup through an assignment, DOM call or JSX attribute.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub page_markup: bool,
+    /// Assignment reads only a standard numeric or boolean Fetch field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_metadata_read: bool,
     /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -306,6 +306,7 @@ fn sink_site_serde_round_trip_solo() {
         snippet: "Command::new(\"sh\").arg(cmd).status()".into(),
         cap: Cap::CODE_EXEC | Cap::SHELL_ESCAPE,
         from_chain: false,
+        page_markup: false,
     };
     let json = serde_json::to_string(&site).unwrap();
     let back: SinkSite = serde_json::from_str(&json).unwrap();
@@ -338,6 +339,7 @@ fn ssa_summary_serde_round_trip_with_sink_sites() {
         snippet: "cursor.execute(sql)".into(),
         cap: Cap::SQL_QUERY,
         from_chain: false,
+        page_markup: false,
     };
     let site_b = SinkSite {
         file_rel: "exec.py".into(),
@@ -346,6 +348,7 @@ fn ssa_summary_serde_round_trip_with_sink_sites() {
         snippet: "subprocess.call(cmd, shell=True)".into(),
         cap: Cap::CODE_EXEC | Cap::SHELL_ESCAPE,
         from_chain: false,
+        page_markup: false,
     };
     let summary = SsaFuncSummary {
         param_to_return: vec![(0, TaintTransform::Identity)],

@@ -867,6 +867,7 @@ mod primary_sink_location_tests {
             snippet: "Command::new(cmd).status()".into(),
             cap: Cap::SHELL_ESCAPE,
             from_chain: false,
+            page_markup: false,
         };
         let summary = SsaFuncSummary {
             param_to_sink: vec![(0usize, smallvec![site.clone()])],
@@ -2498,6 +2499,7 @@ mod fanout_merge_tests {
             snippet: "exec(q)".into(),
             cap: Cap::from_bits(0b0001).unwrap(),
             from_chain: false,
+            page_markup: false,
         };
         let unique_a = SinkSite {
             file_rel: "src/a.rs".into(),
@@ -2506,6 +2508,7 @@ mod fanout_merge_tests {
             snippet: "do_a(q)".into(),
             cap: Cap::from_bits(0b0001).unwrap(),
             from_chain: false,
+            page_markup: false,
         };
         let unique_b = SinkSite {
             file_rel: "src/b.rs".into(),
@@ -2514,6 +2517,7 @@ mod fanout_merge_tests {
             snippet: "do_b(q)".into(),
             cap: Cap::from_bits(0b0001).unwrap(),
             from_chain: false,
+            page_markup: false,
         };
         let mut a = empty();
         a.param_to_sink_sites = vec![(0, smallvec![shared.clone(), unique_a.clone()])];
@@ -5076,6 +5080,7 @@ mod distinct_summary_sink_caps_tests {
             snippet: String::new(),
             cap,
             from_chain: true,
+            page_markup: false,
         }
     }
 

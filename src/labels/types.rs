@@ -326,6 +326,8 @@ bitflags! {
         /// `Object.prototype` (`__proto__`, `constructor.prototype`, deep-merge
         /// helpers).
         const PROTOTYPE_POLLUTION  = 1 << 20;
+        /// Origin tag for HTTP response sources. No sink requires this bit.
+        const RESPONSE_ORIGIN      = 1 << 21;
     }
 }
 

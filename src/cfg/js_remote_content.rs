@@ -16,12 +16,13 @@ use super::BodyCfg;
 use super::conditions::unwrap_parens;
 use super::expressions::strings::arg_prefix_of_expression;
 use super::helpers::call_fn_callee_text;
-use super::literals::extract_const_string_arg;
+use super::helpers::node_str;
 use crate::abstract_interp::string_domain::{
     exact_is_host_preserving_reference, prefix_is_host_preserving_reference,
 };
 use crate::labels::{Cap, ClassificationContext, DataLabel, RuntimeLabelRule};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use tree_sitter::Node;
 
 /// Upper bound on the AST nodes inspected for one labelled CFG node.  A
@@ -41,10 +42,25 @@ pub(super) fn drop_same_origin_response_sources(
     extra: Option<&[RuntimeLabelRule]>,
     local_imports: &HashMap<String, String>,
 ) {
+    let private = super::js_detached_dom::private_writes(root, code);
+    if !private.is_empty() {
+        for body in bodies.iter_mut() {
+            for info in body.graph.node_weights_mut() {
+                if private.contains(&info.ast.span.0) {
+                    info.call.page_markup = false;
+                }
+            }
+        }
+    }
     let ctx = ClassificationContext {
         local_imports: Some(local_imports),
     };
+    if !local_imports.values().any(|m| http_package(m)) && !code.windows(5).any(|w| w == b"fetch") {
+        return;
+    }
+    let bindings = Bindings::collect(root, code, local_imports);
     let reads = Reads {
+        bindings: &bindings,
         lang,
         code,
         extra,
@@ -53,11 +69,57 @@ pub(super) fn drop_same_origin_response_sources(
     for body in bodies.iter_mut() {
         for info in body.graph.node_weights_mut() {
             reads.restore_response_call(info);
+            if info.taint.defines.is_some()
+                && let Some(stmt) = root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1)
+                && let Some((_, value)) = super::helpers::single_binding_name_value(stmt)
+            {
+                let value = unwrap_parens(value);
+                let value = if value.kind() == "await_expression" {
+                    value.named_child(0).map(unwrap_parens)
+                } else {
+                    Some(value)
+                };
+                if let Some(value) = value {
+                    info.call.raw_fetch_response = value.kind() == "call_expression"
+                        && value
+                            .child_by_field_name("function")
+                            .and_then(|f| node_str(f, code))
+                            .is_some_and(|f| {
+                                matches!(f, "fetch" | "window.fetch" | "globalThis.fetch")
+                            });
+                    info.call.fetch_metadata_read = value.kind() == "member_expression"
+                        && value
+                            .child_by_field_name("object")
+                            .is_some_and(|o| o.kind() == "identifier")
+                        && value
+                            .child_by_field_name("property")
+                            .and_then(|p| node_str(p, code))
+                            .is_some_and(|p| {
+                                matches!(p, "status" | "ok" | "redirected" | "bodyUsed")
+                            });
+                }
+            }
+            if let Some(name) = info.call.receiver.as_deref()
+                && bindings.local_instances.contains(name)
+                && let Some(node) = root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1)
+                && let Some(call) = super::literals::find_call_node(node, lang)
+            {
+                info.call.same_origin_http_instance = reads.requests_own_origin(call, true);
+            }
+            let replaced_head = info
+                .call
+                .callee
+                .as_deref()
+                .filter(|name| crate::callgraph::callee_leaf_name(name) == "then")
+                .and_then(|_| root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1))
+                .and_then(|node| super::literals::find_call_node(node, lang))
+                .and_then(|outer| reads.replaced_head(outer));
             if info.taint.labels.contains(&REMOTE_SOURCE) {
                 let (start, end) = info.ast.span;
-                if root
-                    .descendant_for_byte_range(start, end)
-                    .is_some_and(|n| reads.all_requests_stay_on_origin(n))
+                if replaced_head.is_some()
+                    || root
+                        .descendant_for_byte_range(start, end)
+                        .is_some_and(|n| reads.has_no_external_response(n))
                 {
                     info.taint.labels.retain(|l| *l != REMOTE_SOURCE);
                 }
@@ -65,9 +127,10 @@ pub(super) fn drop_same_origin_response_sources(
             if let Some(tree) = info.call.nested_calls.as_deref_mut() {
                 for call in tree.calls.iter_mut() {
                     if call.label_source == Cap::REMOTE_CONTENT
-                        && root
-                            .descendant_for_byte_range(call.span.0, call.span.1)
-                            .is_some_and(|n| reads.all_requests_stay_on_origin(n))
+                        && (replaced_head.is_some_and(|head| call.span.0 == head.start_byte())
+                            || root
+                                .descendant_for_byte_range(call.span.0, call.span.1)
+                                .is_some_and(|n| reads.has_no_external_response(n)))
                     {
                         call.label_source = Cap::empty();
                     }
@@ -82,9 +145,75 @@ struct Reads<'a> {
     code: &'a [u8],
     extra: Option<&'a [RuntimeLabelRule]>,
     ctx: &'a ClassificationContext<'a>,
+    bindings: &'a Bindings<'a>,
 }
 
 impl Reads<'_> {
+    /// The head of a chain whose resolved response was replaced before the
+    /// outer callback. Only walk through earlier expression-only callbacks:
+    /// an earlier callback containing statements can have its own sink.
+    fn replaced_head<'t>(&self, outer: Node<'t>) -> Option<Node<'t>> {
+        fn link(call: Node) -> Option<(Node, Node)> {
+            let func = call.child_by_field_name("function")?;
+            let recv = func.child_by_field_name("object")?;
+            let args = call.child_by_field_name("arguments")?;
+            (recv.kind() == "call_expression").then_some((recv, args))
+        }
+        let (mut cur, _) = link(outer)?;
+        let mut replaced = false;
+        let mut count = 0;
+        while let Some((recv, args)) = link(cur) {
+            count += 1;
+            if count > 64 {
+                return None;
+            }
+            let method = cur
+                .child_by_field_name("function")?
+                .child_by_field_name("property")?;
+            if node_str(method, self.code) != Some("then") {
+                return None;
+            }
+            let body = args.named_child(0)?.child_by_field_name("body")?;
+            let body = if body.kind() == "statement_block" {
+                if body.named_child_count() != 1 {
+                    return None;
+                }
+                let ret = body.named_child(0)?;
+                if ret.kind() != "return_statement" {
+                    return None;
+                }
+                ret.named_child(0)?
+            } else {
+                body
+            };
+            match body.kind() {
+                "string" | "number" | "null" | "true" | "false" => replaced = true,
+                "identifier" | "member_expression" => {}
+                "call_expression" => {
+                    let name = body
+                        .child_by_field_name("function")
+                        .and_then(|f| node_str(f, self.code))?;
+                    let (object, method) = name.split_once('.')?;
+                    if method == "sanitize"
+                        && self
+                            .ctx
+                            .local_imports
+                            .and_then(|m| m.get(object))
+                            .is_some_and(|m| m == "dompurify")
+                        && !self.bindings.shadowed(object, body.start_byte())
+                    {
+                        replaced = true
+                    } else if !matches!(method, "text" | "json") {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            cur = recv;
+        }
+        (replaced && self.is_response_call(cur)).then_some(cur)
+    }
+
     /// An HTTP client call whose URL holds a sanitizer call
     /// (`` ky.get(`/a/${encodeURIComponent(id)}`).json() ``) reached the
     /// CFG unlabelled, since the package gate needs the import view, so
@@ -125,11 +254,10 @@ impl Reads<'_> {
         info.taint.labels = smallvec::smallvec![REMOTE_SOURCE];
     }
 
-    /// True when `node` holds at least one response-source call and every
-    /// one of them requests a reference that keeps the page's origin.
+    /// True when every candidate call resolves locally or stays on origin.
     /// Function bodies under `node` are skipped: a callback's calls are
     /// nodes of their own body.
-    fn all_requests_stay_on_origin(&self, node: Node) -> bool {
+    fn has_no_external_response(&self, node: Node) -> bool {
         let mut stack = vec![node];
         let mut seen = 0usize;
         let mut found = false;
@@ -153,7 +281,21 @@ impl Reads<'_> {
                 continue;
             }
             if n.kind() == "call_expression" && self.is_response_call(n) {
-                if !self.requests_own_origin(n) {
+                let func = n.child_by_field_name("function").unwrap();
+                let root = node_str(func, self.code)
+                    .unwrap_or("")
+                    .split('.')
+                    .next()
+                    .unwrap_or("");
+                let hidden = self.bindings.shadowed(root, n.start_byte());
+                let imported = self.ctx.local_imports.and_then(|m| m.get(root));
+                let package = imported.is_some_and(|p| http_package(p));
+                let foreign = imported.is_some() && !package;
+                if !hidden
+                    && !foreign
+                    && (self.bindings.changed_defaults.contains(root)
+                        || !self.requests_own_origin(n, package))
+                {
                     return false;
                 }
                 found = true;
@@ -191,34 +333,40 @@ impl Reads<'_> {
     /// The request URL is a literal reference that resolves against the
     /// page without changing its scheme or host: argument 0, or the `url`
     /// field of a config object passed there (`axios({ url })`).
-    fn requests_own_origin(&self, call: Node) -> bool {
-        if let Some(url) = extract_const_string_arg(call, 0, self.code) {
-            return exact_is_host_preserving_reference(&url);
-        }
-        let Some(arg) = call
-            .child_by_field_name("arguments")
-            .and_then(|a| a.named_child(0))
-            .map(unwrap_parens)
-        else {
+    fn requests_own_origin(&self, call: Node, package: bool) -> bool {
+        let Some(args) = call.child_by_field_name("arguments") else {
             return false;
         };
-        let url = if arg.kind() == "object" {
-            let mut cursor = arg.walk();
-            let pairs: Vec<Node> = arg.named_children(&mut cursor).collect();
-            let Some(value) = pairs.into_iter().find_map(|p| {
-                (p.kind() == "pair"
-                    && p.child_by_field_name("key")
-                        .and_then(|k| k.utf8_text(self.code).ok())
-                        .is_some_and(|k| k.trim_matches(['\'', '"']) == "url"))
-                .then(|| p.child_by_field_name("value"))
-                .flatten()
-            }) else {
+        let mut cursor = args.walk();
+        let mut values = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment");
+        let Some(first) = values.next().map(unwrap_parens) else {
+            return false;
+        };
+        let url = if package && first.kind() == "object" {
+            let Some(Some(url)) = safe_config(first, self.code, true) else {
                 return false;
             };
-            value
+            url
         } else {
-            arg
+            first
         };
+        if package {
+            let func = call
+                .child_by_field_name("function")
+                .and_then(|n| node_str(n, self.code))
+                .unwrap_or("");
+            if matches!(
+                func.rsplit('.').next(),
+                Some("post" | "put" | "patch" | "postForm" | "patchForm" | "putForm")
+            ) {
+                values.next();
+            }
+            if values.any(|arg| safe_config(arg, self.code, false).is_none()) {
+                return false;
+            }
+        }
         let mut cursor = url.walk();
         let constant = match url.kind() {
             "string" => true,
@@ -236,5 +384,389 @@ impl Reads<'_> {
         }
         arg_prefix_of_expression(url, self.lang, self.code)
             .is_some_and(|p| prefix_is_host_preserving_reference(&p))
+    }
+}
+
+fn http_package(module: &str) -> bool {
+    matches!(module, "axios" | "ky" | "superagent" | "ofetch")
+}
+
+/// A static option object can establish a same-origin base only when its
+/// destination fields are known. An unknown spread or computed key may
+/// replace either the URL or the client's base.
+fn safe_config<'t>(object: Node<'t>, code: &[u8], allow_url: bool) -> Option<Option<Node<'t>>> {
+    if object.kind() != "object" {
+        return None;
+    }
+    let mut url = None;
+    let mut cursor = object.walk();
+    for pair in object
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+    {
+        if pair.kind() != "pair" {
+            return None;
+        }
+        let key = pair.child_by_field_name("key")?;
+        if !matches!(key.kind(), "property_identifier" | "string") {
+            return None;
+        }
+        let value = pair.child_by_field_name("value")?;
+        match node_str(key, code)?.trim_matches(['\'', '"']) {
+            "url" if allow_url && url.is_none() => url = Some(value),
+            "baseURL" | "baseUrl" | "prefixUrl" => {
+                let raw = node_str(value, code)?;
+                if value.kind() != "string"
+                    || raw.len() < 2
+                    || raw.contains('\\')
+                    || !exact_is_host_preserving_reference(&raw[1..raw.len() - 1])
+                {
+                    return None;
+                }
+            }
+            "headers" | "timeout" | "method" | "params" | "data" | "signal" | "responseType"
+            | "withCredentials" | "credentials" | "retry" => {}
+            _ => return None,
+        }
+    }
+    Some(url)
+}
+
+#[derive(Default)]
+struct Bindings<'a> {
+    shadows: HashMap<&'a str, Vec<Range<usize>>>,
+    changed_defaults: HashSet<&'a str>,
+    local_instances: HashSet<&'a str>,
+}
+
+impl<'a> Bindings<'a> {
+    fn shadowed(&self, name: &str, at: usize) -> bool {
+        self.shadows.get(name).is_some_and(|ranges| {
+            let end = ranges.partition_point(|range| range.start <= at);
+            end > 0 && ranges[end - 1].contains(&at)
+        })
+    }
+
+    fn collect(root: Node, code: &'a [u8], imports: &HashMap<String, String>) -> Self {
+        let mut out = Self::default();
+        let mut instances = HashMap::<&str, Option<&str>>::new();
+        // A configured client and its defaults retain identity across copies.
+        // Propagate a witnessed mutation backwards through every possible alias.
+        let mut aliases = HashMap::<(usize, &str), Vec<(&str, usize)>>::new();
+        let mut parents = HashMap::new();
+        let mut assignments = Vec::new();
+        let mut factory_bindings = HashSet::new();
+        let mut writes = Vec::new();
+        let alias_of = |value: Node<'_>| {
+            let value = super::helpers::unwrap_ts_expression_wrappers(value);
+            match value.kind() {
+                "identifier" => node_str(value, code),
+                "member_expression"
+                    if value
+                        .child_by_field_name("property")
+                        .and_then(|n| node_str(n, code))
+                        == Some("defaults") =>
+                {
+                    value
+                        .child_by_field_name("object")
+                        .filter(|n| n.kind() == "identifier")
+                        .and_then(|n| node_str(n, code))
+                }
+                _ => None,
+            }
+        };
+        let interesting =
+            |s: &str| matches!(s, "fetch" | "window" | "globalThis") || imports.contains_key(s);
+        let mut stack = vec![(root, root, root)];
+        while let Some((node, block, function)) = stack.pop() {
+            let mut scope = block;
+            let mut fn_scope = function;
+            match node.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "function_expression"
+                | "function"
+                | "arrow_function"
+                | "generator_function"
+                | "method_definition" => {
+                    if let Some(name) = node
+                        .child_by_field_name("name")
+                        .and_then(|n| node_str(n, code))
+                        .filter(|s| interesting(s))
+                    {
+                        let at = if node.kind().ends_with("declaration") {
+                            block
+                        } else {
+                            node
+                        };
+                        out.shadows.entry(name).or_default().push(at.byte_range());
+                    }
+                    if let Some(params) = node
+                        .child_by_field_name("parameters")
+                        .or_else(|| node.child_by_field_name("parameter"))
+                    {
+                        let mut pending = vec![params];
+                        while let Some(p) = pending.pop() {
+                            match p.kind() {
+                                "identifier" | "shorthand_property_identifier_pattern" => {
+                                    if let Some(name) = node_str(p, code) {
+                                        aliases.entry((node.id(), name)).or_default();
+                                    }
+                                    if let Some(name) = node_str(p, code).filter(|s| interesting(s))
+                                    {
+                                        out.shadows
+                                            .entry(name)
+                                            .or_default()
+                                            .push(node.byte_range());
+                                    }
+                                }
+                                "formal_parameters" | "required_parameter"
+                                | "optional_parameter" | "rest_pattern" | "array_pattern"
+                                | "object_pattern" => {
+                                    let mut cursor = p.walk();
+                                    pending.extend(p.named_children(&mut cursor));
+                                }
+                                "pair_pattern"
+                                | "assignment_pattern"
+                                | "object_assignment_pattern" => {
+                                    if let Some(p) = p
+                                        .child_by_field_name("value")
+                                        .or_else(|| p.child_by_field_name("left"))
+                                    {
+                                        pending.push(p);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    scope = node;
+                    fn_scope = node;
+                }
+                "statement_block" | "for_statement" | "for_in_statement" | "switch_body"
+                | "catch_clause" => scope = node,
+                "variable_declarator" => {
+                    if let Some(name) = node
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                        .and_then(|n| node_str(n, code))
+                    {
+                        let init = node.child_by_field_name("value");
+                        let scope = if node
+                            .parent()
+                            .is_some_and(|p| p.kind() == "variable_declaration")
+                        {
+                            function
+                        } else {
+                            block
+                        };
+                        let sources = aliases.entry((scope.id(), name)).or_default();
+                        if let Some(source) = init.and_then(alias_of) {
+                            sources.push((source, block.id()));
+                        }
+                        let called = init
+                            .and_then(|n| n.child_by_field_name("function"))
+                            .and_then(|n| node_str(n, code));
+                        // Top-level CommonJS bindings come from this very declaration.
+                        if interesting(name)
+                            && !(block == root
+                                && imports.contains_key(name)
+                                && called == Some("require"))
+                        {
+                            let at = if node
+                                .parent()
+                                .is_some_and(|n| n.kind() == "variable_declaration")
+                            {
+                                function
+                            } else {
+                                block
+                            };
+                            out.shadows.entry(name).or_default().push(at.byte_range());
+                        }
+                        let factory =
+                            called
+                                .and_then(|s| s.split_once('.'))
+                                .filter(|(p, method)| {
+                                    matches!(*method, "create" | "extend")
+                                        && imports.get(*p).is_some_and(|m| http_package(m))
+                                });
+                        let local_base = factory.and_then(|(p, _)| {
+                            let args = init?.child_by_field_name("arguments")?;
+                            (args.named_child_count() == 0
+                                || (args.named_child_count() == 1
+                                    && safe_config(args.named_child(0)?, code, false).is_some()))
+                            .then_some(p)
+                        });
+                        if local_base.is_some() {
+                            factory_bindings.insert((scope.id(), name));
+                        }
+                        instances
+                            .entry(name)
+                            .and_modify(|old| *old = None)
+                            .or_insert(local_base);
+                    }
+                }
+                "assignment_expression" | "augmented_assignment_expression" => {
+                    if let Some(target) = node.child_by_field_name("left") {
+                        if target.kind() == "identifier"
+                            && let Some(name) = node_str(target, code)
+                        {
+                            instances.insert(name, None);
+                            if let Some(source) =
+                                node.child_by_field_name("right").and_then(alias_of)
+                            {
+                                assignments.push((name, block.id(), source));
+                            }
+                        }
+                        let mut base = target;
+                        while matches!(base.kind(), "member_expression" | "subscript_expression") {
+                            let Some(object) = base.child_by_field_name("object") else {
+                                break;
+                            };
+                            if let Some(name) =
+                                node_str(object, code).filter(|_| object.kind() == "identifier")
+                            {
+                                // A write through a client can install defaults or interceptors.
+                                writes.push((name, block.id()));
+                            }
+                            base = object;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if scope.id() != block.id() {
+                parents.insert(scope.id(), block.id());
+            }
+            let mut cursor = node.walk();
+            stack.extend(
+                node.named_children(&mut cursor)
+                    .map(|n| (n, scope, fn_scope)),
+            );
+        }
+        // Resolve each distinct use along its own lexical parents. Repeated
+        // names in sibling functions never share mutation evidence.
+        let mut resolved = HashMap::new();
+        let mut visited = Vec::new();
+        let mut resolve = |name: &'a str, mut at: usize, bindings: &HashMap<_, _>| {
+            visited.clear();
+            let target = loop {
+                if let Some(&known) = resolved.get(&(at, name)) {
+                    break known;
+                }
+                if bindings.contains_key(&(at, name)) || at == root.id() {
+                    break at;
+                }
+                visited.push(at);
+                let Some(&parent) = parents.get(&at) else {
+                    break root.id();
+                };
+                at = parent;
+            };
+            for &scope in &visited {
+                resolved.insert((scope, name), target);
+            }
+            target
+        };
+        for (name, at, source) in assignments {
+            let scope = resolve(name, at, &aliases);
+            aliases.entry((scope, name)).or_default().push((source, at));
+        }
+        let mut seen = HashSet::new();
+        while let Some((name, at)) = writes.pop() {
+            let scope = resolve(name, at, &aliases);
+            if !seen.insert((scope, name)) {
+                continue;
+            }
+            if (scope == root.id() && imports.contains_key(name))
+                || factory_bindings.contains(&(scope, name))
+            {
+                out.changed_defaults.insert(name);
+            }
+            if let Some(sources) = aliases.get(&(scope, name)) {
+                writes.extend(sources.iter().copied());
+            }
+        }
+        out.local_instances
+            .extend(instances.into_iter().filter_map(|(name, module)| {
+                module
+                    .filter(|p| {
+                        !out.changed_defaults.contains(p) && !out.changed_defaults.contains(name)
+                    })
+                    .map(|_| name)
+            }));
+        for ranges in out.shadows.values_mut() {
+            ranges.sort_unstable_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+            let mut end = 0;
+            ranges.retain(|r| {
+                if r.end <= end {
+                    return false;
+                }
+                end = r.end;
+                true
+            });
+        }
+        out
+    }
+}
+
+/// Check the syntactic operation so a markup property read or mention in a
+/// string cannot turn a callback's forwarded data into a page write.
+pub(super) fn writes_page_markup(mut node: Node, code: &[u8]) -> bool {
+    loop {
+        match node.kind() {
+            "lexical_declaration"
+            | "variable_declaration"
+            | "expression_statement"
+            | "return_statement"
+            | "await_expression"
+            | "parenthesized_expression" => {
+                let Some(child) = node.named_child(0) else {
+                    return false;
+                };
+                node = child;
+            }
+            "variable_declarator" => {
+                let Some(child) = node.child_by_field_name("value") else {
+                    return false;
+                };
+                node = child;
+            }
+            "assignment_expression" | "augmented_assignment_expression" => {
+                return node
+                    .child_by_field_name("left")
+                    .filter(|l| l.kind() == "member_expression")
+                    .and_then(|l| l.child_by_field_name("property"))
+                    .and_then(|p| node_str(p, code))
+                    .is_some_and(|p| matches!(p, "innerHTML" | "outerHTML" | "srcdoc"));
+            }
+            "call_expression" => {
+                let Some(f) = node.child_by_field_name("function") else {
+                    return false;
+                };
+                let property = f
+                    .child_by_field_name("property")
+                    .and_then(|p| node_str(p, code));
+                return matches!(
+                    property,
+                    Some("insertAdjacentHTML" | "createContextualFragment")
+                ) || (matches!(property, Some("write" | "writeln"))
+                    && f.child_by_field_name("object")
+                        .and_then(|obj| {
+                            if obj.kind() == "identifier" {
+                                Some(obj)
+                            } else {
+                                obj.child_by_field_name("property")
+                            }
+                        })
+                        .and_then(|p| node_str(p, code))
+                        .is_some_and(|p| matches!(p, "document" | "contentDocument")));
+            }
+            "jsx_attribute" => {
+                return node.named_child(0).and_then(|p| node_str(p, code))
+                    == Some("dangerouslySetInnerHTML");
+            }
+            _ => return false,
+        }
     }
 }

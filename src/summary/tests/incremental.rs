@@ -115,6 +115,7 @@ fn summary_change_log_matches_snapshot_diff() {
         snippet: String::new(),
         cap: Cap::SQL_QUERY,
         from_chain: true,
+        page_markup: false,
     };
     let ordered = SsaFuncSummary {
         param_to_sink: vec![(0, smallvec![site(3), site(9)])],
@@ -139,6 +140,7 @@ fn site(line: u32, cap: Cap, from_chain: bool) -> SinkSite {
         snippet: format!("line {line}"),
         cap,
         from_chain,
+        page_markup: false,
     }
 }
 
