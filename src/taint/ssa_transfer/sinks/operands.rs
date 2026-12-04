@@ -540,7 +540,9 @@ fn trace_single_leaf(
                 leaves.push(v);
             }
         }
-        SsaOp::Call { callee, args, .. } if is_stringify_callee(callee) => {
+        SsaOp::Call { callee, args, .. }
+            if is_stringify_callee(callee) && !proves_path_traversal_safe(state, v) =>
+        {
             // String-producing conversion of already-bounded values.  Trace
             // through the arguments so the dual-gate check sees the upstream
             // Int/bounded leaves.  Examples: `x.to_string()`, `format!(...)`.
@@ -598,11 +600,7 @@ fn trace_single_leaf(
             // proves a non-Top fact, so source-labeled Calls (already
             // caught above) and unrelated calls fall back to the
             // existing trace-through-args behaviour.
-            let proves_path_safe = state.abstract_state.as_ref().is_some_and(|abs_state| {
-                let f = abs_state.get(v).path;
-                !f.is_top() && f.is_path_traversal_safe()
-            });
-            if is_source || proves_path_safe {
+            if is_source || proves_path_traversal_safe(state, v) {
                 leaves.push(v);
             } else {
                 let mut found = false;
@@ -638,6 +636,17 @@ fn trace_single_leaf(
             leaves.push(v);
         }
     }
+}
+
+/// The abstract state proves `v` a path that cannot leave its root, so a
+/// call producing it is the proof point and its inputs are not traced.  A
+/// string conversion qualifies too: `format!("/srv/files/{}", leaf)` builds
+/// the path whose fact the taint transfer proved.
+fn proves_path_traversal_safe(state: &SsaTaintState, v: SsaValue) -> bool {
+    state.abstract_state.as_ref().is_some_and(|abs_state| {
+        let f = abs_state.get(v).path;
+        !f.is_top() && f.is_path_traversal_safe()
+    })
 }
 
 /// Call verbs that convert a value to a String without introducing attacker-

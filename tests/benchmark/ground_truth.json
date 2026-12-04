@@ -41093,6 +41093,443 @@
       ],
       "disabled": false,
       "notes": "urlparse('////evil.com').path is '//evil.com', so the path alone can still leave the site."
+    },
+    {
+      "case_id": "rust-safe-path-file-name-leaf-001",
+      "file": "rust/safe/safe_path_file_name_leaf.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "file-name-leaf",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "Path::file_name yields one normal component, never `..` or a root, so joining it under a fixed directory stays inside it."
+    },
+    {
+      "case_id": "rust-safe-path-file-name-match-001",
+      "file": "rust/safe/safe_path_file_name_match.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "file-name-leaf",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "The leaf of a PathBuf, converted with to_string_lossy in a match whose None arm returns, is a single component."
+    },
+    {
+      "case_id": "rust-safe-reject-both-separators-001",
+      "file": "rust/safe/safe_reject_both_separators.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "separator-rejection",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "A name with no `..`, no '/' and no '\\' is relative on every platform, so the join stays under the base."
+    },
+    {
+      "case_id": "rust-safe-canonical-strip-prefix-is-err-001",
+      "file": "rust/safe/safe_canonical_strip_prefix_is_err.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "strip-prefix",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "Path::strip_prefix compares whole components; after canonicalize, an is_err early return keeps the path under the base."
+    },
+    {
+      "case_id": "rust-safe-canonical-strip-prefix-if-let-001",
+      "file": "rust/safe/safe_canonical_strip_prefix_if_let.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "strip-prefix",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "The read runs only inside `if let Ok(_) = resolved.strip_prefix(base)` on a canonical path."
+    },
+    {
+      "case_id": "rust-safe-rooted-format-dotdot-free-001",
+      "file": "rust/safe/safe_rooted_format_dotdot_free.rs",
+      "language": "rust",
+      "is_vulnerable": false,
+      "vuln_class": "safe",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "expected_severity": null,
+      "expected_category": "Security",
+      "expected_sink_lines": [],
+      "expected_source_lines": [],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "rooted-format",
+        "negative"
+      ],
+      "disabled": false,
+      "notes": "format! places a `..`-free value as whole components after the rooted directory /srv/files/, so the path stays under it."
+    },
+    {
+      "case_id": "rust-path_traversal-rooted-format-no-separator-001",
+      "file": "rust/path_traversal/rooted_format_no_separator.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          11,
+          11
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          6,
+          6
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "rooted-format",
+        "sibling-prefix",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "The root /srv/files has no trailing '/', so the name extends its last component: /srv/files-old is reachable. Safe twin: rust-safe-rooted-format-dotdot-free-001."
+    },
+    {
+      "case_id": "rust-path_traversal-dotdot-check-other-value-001",
+      "file": "rust/path_traversal/dotdot_check_other_value.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          11,
+          11
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          5,
+          5
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "rooted-format",
+        "wrong-variable",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "The `..` test reads a different header than the one placed in the path."
+    },
+    {
+      "case_id": "rust-path_traversal-dotdot-check-after-read-001",
+      "file": "rust/path_traversal/dotdot_check_after_read.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          7,
+          7
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          5,
+          5
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "rooted-format",
+        "check-after-use",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "The `..` test runs after the file was already read."
+    },
+    {
+      "case_id": "rust-path_traversal-reject-one-separator-001",
+      "file": "rust/path_traversal/reject_one_separator.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          12,
+          12
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          7,
+          7
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "separator-rejection",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "Only '\\' is rejected; a name starting with '/' replaces the base in Path::join. Safe twin: rust-safe-reject-both-separators-001."
+    },
+    {
+      "case_id": "rust-path_traversal-file-name-not-std-path-001",
+      "file": "rust/path_traversal/file_name_not_std_path.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          22,
+          22
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          18,
+          18
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "file-name-leaf",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "A file_name method on a user type returns the raw text, not a path leaf. Safe twin: rust-safe-path-file-name-leaf-001."
+    },
+    {
+      "case_id": "rust-path_traversal-file-name-raw-fallback-001",
+      "file": "rust/path_traversal/file_name_raw_fallback.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          10,
+          10
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          7,
+          7
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "file-name-leaf",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "When the path has no leaf the raw header is used, so `..` reaches the join."
+    },
+    {
+      "case_id": "rust-path_traversal-strip-prefix-not-canonical-001",
+      "file": "rust/path_traversal/strip_prefix_not_canonical.rs",
+      "language": "rust",
+      "is_vulnerable": true,
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "provenance": "synthetic",
+      "equivalence_tier": "exact",
+      "match_mode": "rule_match",
+      "expected_rule_ids": [
+        "taint-unsanitised-flow"
+      ],
+      "allowed_alternative_rule_ids": [],
+      "forbidden_rule_ids": [],
+      "expected_severity": "HIGH",
+      "expected_category": "Security",
+      "expected_sink_lines": [
+        [
+          14,
+          14
+        ]
+      ],
+      "expected_source_lines": [
+        [
+          8,
+          8
+        ]
+      ],
+      "tags": [
+        "pathfact",
+        "path-guard",
+        "strip-prefix",
+        "regression"
+      ],
+      "disabled": false,
+      "notes": "strip_prefix on a joined path that was never canonicalized: /srv/files/../x still starts with /srv/files. Safe twin: rust-safe-canonical-strip-prefix-is-err-001."
     }
   ]
 }

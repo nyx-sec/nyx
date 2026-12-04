@@ -193,7 +193,7 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                 // Rust positive-assertion `prefix_lock` recognition still
                 // fires regardless of language; for non-Rust languages the
                 // assertion classifier returns `None` for unfamiliar shapes.
-                let mut path_class = root_checked_path_class(
+                let root_checked = root_checked_path_class(
                     &class.path,
                     cond_info.root_unterminated,
                     transfer.lang,
@@ -214,6 +214,7 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                             })
                     },
                 );
+                let mut path_class = rust_gated_path_class(root_checked, transfer.lang);
                 if path_class.view.is_some()
                     && !path_class.view_root_untrusted
                     && path_view_root_from_source(

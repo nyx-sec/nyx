@@ -442,7 +442,10 @@ pub(in crate::taint::ssa_transfer) fn apply_path_fact_branch_narrowing_with_alia
     let rejection_axes = &class.rejection_axes;
     let assertion = &class.assertion;
 
-    if rejection_axes.is_empty() && matches!(assertion, PathAssertion::None) {
+    if rejection_axes.is_empty()
+        && matches!(assertion, PathAssertion::None)
+        && class.rejected_separators.is_empty()
+    {
         return;
     }
 
@@ -613,10 +616,19 @@ pub(in crate::taint::ssa_transfer) fn apply_path_fact_branch_narrowing_with_alia
     } else {
         &mut *false_state
     };
+    // A rejected separator is recorded as a character the string lacks; a
+    // value that holds neither `/` nor `\` has no root on any platform.
+    let rejected_separators = class.rejected_separators;
     for v in &targets {
         if let Some(ref mut abs) = rejection_state.abstract_state {
             let mut av = abs.get(*v);
             narrow_false(&mut av.path);
+            if !rejected_separators.is_empty() {
+                av.string.absent = av.string.absent.union(rejected_separators);
+                if av.string.absent.contains('/') && av.string.absent.contains('\\') {
+                    av.path.absolute = crate::abstract_interp::Tri::No;
+                }
+            }
             if !av.is_top() {
                 Arc::make_mut(abs).set(*v, av);
             }
