@@ -12,6 +12,7 @@ use crate::cfg::{CallSlot, Cfg, NestedCallTree, NodeInfo};
 use crate::labels::{Cap, DataLabel, bare_method_name, infer_source_kind};
 use crate::ssa::ir::{SsaBody, SsaInst, SsaOp, SsaValue};
 use crate::taint::domain::TaintOrigin;
+use crate::taint::ssa_transfer::calls::resolve::resolve_callee;
 use crate::taint::ssa_transfer::{
     SsaTaintState, SsaTaintTransfer, inst_use_values, push_origin_bounded,
 };
@@ -313,9 +314,17 @@ fn trace(
                 None => {
                     // An unlabelled call (`fmt.Sprintf`, `strings.ToLower`)
                     // passes its arguments into its result; an escaper may
-                    // still sit inside its expression.
+                    // still sit inside its expression.  A helper whose
+                    // summary escapes for LDAP itself, or returns none of its
+                    // input, ends the walk.
                     let labelled = node.is_some_and(|n| !n.taint.labels.is_empty());
-                    if labelled {
+                    let caller = node
+                        .and_then(|n| n.ast.enclosing_func.as_deref())
+                        .unwrap_or("");
+                    let opaque = resolve_callee(transfer, callee, caller, 0).is_some_and(|r| {
+                        !r.propagates_taint || r.sanitizer_caps.contains(Cap::LDAP_INJECTION)
+                    });
+                    if labelled || opaque {
                         return;
                     }
                     if let Some((tree, _)) = tree {
