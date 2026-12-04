@@ -1,21 +1,25 @@
-use crate::labels::{Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, SinkGate};
+use crate::labels::{
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, SinkGate,
+};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`getenv`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // ─────────── Sources ───────────
-    LabelRule {
+    }],
+    operator: &[LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
-    },
+    }],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &["fgets", "scanf", "fscanf", "sscanf", "gets", "read"],
         label: DataLabel::Source(Cap::all()),

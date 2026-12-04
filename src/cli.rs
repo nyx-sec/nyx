@@ -434,6 +434,12 @@ pub enum Commands {
         #[arg(long, overrides_with = "backwards_analysis", help_heading = "Engine")]
         no_backwards_analysis: bool,
 
+        /// Whether environment reads are attacker sources or operator input
+        /// (default: attacker in builds with dynamic verification, operator
+        /// otherwise)
+        #[arg(long, value_enum, value_name = "POLICY", help_heading = "Engine")]
+        env_sources: Option<crate::utils::analysis_options::EnvSourcePolicy>,
+
         /// Override per-file tree-sitter parse timeout (ms). 0 disables the cap.
         #[arg(long, help_heading = "Limits")]
         parse_timeout_ms: Option<u64>,

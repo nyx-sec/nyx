@@ -1,58 +1,44 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    // Note: PHP `$` prefix is stripped by collect_idents, so match without `$`.
-    LabelRule {
-        matchers: &[
-            "$_GET",
-            "_GET",
-            "$_POST",
-            "_POST",
-            "$_REQUEST",
-            "_REQUEST",
-            "$_COOKIE",
-            "_COOKIE",
-            "$_FILES",
-            "_FILES",
-            "$_SERVER",
-            "_SERVER",
-            "$_ENV",
-            "_ENV",
-        ],
+/// Environment reads (`$_ENV`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
+        matchers: &["$_ENV", "_ENV"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // ─────────── Sources ───────────
-    // Note: PHP `$` prefix is stripped by collect_idents, so match without `$`.
-    LabelRule {
-        matchers: &[
-            "$_GET",
-            "_GET",
-            "$_POST",
-            "_POST",
-            "$_REQUEST",
-            "_REQUEST",
-            "$_COOKIE",
-            "_COOKIE",
-            "$_FILES",
-            "_FILES",
-            "$_SERVER",
-            "_SERVER",
-        ],
-        label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    LabelRule {
+    }],
+    operator: &[LabelRule {
         matchers: &["$_ENV", "_ENV"],
         label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    }],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
+    // Note: PHP `$` prefix is stripped by collect_idents, so match without `$`.
+    LabelRule {
+        matchers: &[
+            "$_GET",
+            "_GET",
+            "$_POST",
+            "_POST",
+            "$_REQUEST",
+            "_REQUEST",
+            "$_COOKIE",
+            "_COOKIE",
+            "$_FILES",
+            "_FILES",
+            "$_SERVER",
+            "_SERVER",
+        ],
+        label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
     LabelRule {

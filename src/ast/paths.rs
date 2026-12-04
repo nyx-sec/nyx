@@ -344,7 +344,6 @@ pub(super) fn is_nonprod_path(path: &Path) -> bool {
     is_test_file(path) || is_spec_tree_path(path)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Whether a Rust file only runs under cargo on the developer's or CI's
 /// machine: a Cargo build script (`build.rs` next to the package's
 /// `Cargo.toml`) or a file whose inner attributes include `#![cfg(test)]`,

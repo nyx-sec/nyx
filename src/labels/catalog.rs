@@ -1,6 +1,6 @@
 //! Rule IDs and metadata exposed to the CLI, server, and reports.
 
-use super::registry::{GATED_REGISTRY, REGISTRY};
+use super::registry::{GATED_REGISTRY, registry};
 use super::{Cap, DataLabel};
 use serde::Serialize;
 
@@ -444,7 +444,7 @@ pub fn enumerate_builtin_rules() -> Vec<RuleInfo> {
     }
 
     for &lang in CANONICAL_LANGS {
-        if let Some(rules) = REGISTRY.get(lang) {
+        if let Some(rules) = registry().get(lang) {
             for rule in *rules {
                 let (kind_str, cap) = match rule.label {
                     DataLabel::Source(c) => ("source", c),

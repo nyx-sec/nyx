@@ -1,5 +1,6 @@
 //! Label, capability, and activation types shared by language registries.
 
+use crate::utils::analysis_options::EnvSourcePolicy;
 use bitflags::bitflags;
 
 /// A single rule: if the AST text equals (or ends with) one of the `matchers`,
@@ -9,6 +10,28 @@ pub struct LabelRule {
     pub matchers: &'static [&'static str],
     pub label: DataLabel,
     pub case_sensitive: bool,
+}
+
+/// A language's rules for reads of the process environment, one set per
+/// [`EnvSourcePolicy`].  The registry puts the set the active policy picks
+/// in front of the language's other rules.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvSourceRules {
+    /// Environment reads are attacker sources ([`EnvSourcePolicy::Attacker`]).
+    pub attacker: &'static [LabelRule],
+    /// Environment reads are operator config, `Source(Cap::OPERATOR_CONFIG)`,
+    /// which `cfg::env_reads` widens back to every cap for a read it cannot
+    /// prove names operator config ([`EnvSourcePolicy::Operator`]).
+    pub operator: &'static [LabelRule],
+}
+
+impl EnvSourceRules {
+    pub fn for_policy(&self, policy: EnvSourcePolicy) -> &'static [LabelRule] {
+        match policy {
+            EnvSourcePolicy::Attacker => self.attacker,
+            EnvSourcePolicy::Operator => self.operator,
+        }
+    }
 }
 
 /// Activation gate carried by a [`GatedLabelRule`]. Phase 05 introduces the
@@ -397,16 +420,22 @@ pub enum DataLabel {
     Sink(Cap),
 }
 
-#[cfg(not(feature = "dynamic"))]
 impl DataLabel {
     /// True for a source whose value an attacker can choose: one that can
     /// reach some sink other than a leak sink.  A [`Cap::OPERATOR_CONFIG`]
     /// source is an environment read the CFG builder proved names a
     /// variable whoever runs the program sets, so it is not evidence of
-    /// untrusted data for structural rules.
+    /// untrusted data for structural rules.  Under the attacker policy
+    /// every source is.
     #[inline]
     pub fn is_attacker_source(&self) -> bool {
-        matches!(self, DataLabel::Source(caps) if !caps.difference(Cap::OPERATOR_CONFIG).is_empty())
+        match self {
+            DataLabel::Source(caps) => {
+                !caps.difference(Cap::OPERATOR_CONFIG).is_empty()
+                    || !crate::utils::analysis_options::env_reads_are_operator_input()
+            }
+            _ => false,
+        }
     }
 }
 

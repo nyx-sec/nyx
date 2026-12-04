@@ -12,7 +12,6 @@ use crate::taint::ssa_transfer::sinks::labels::{
 use crate::taint::ssa_transfer::sinks::operands::{
     collect_tainted_sink_values, refine_exec_argv_array_shell_taint,
 };
-#[cfg(not(feature = "dynamic"))]
 use crate::taint::ssa_transfer::sinks::operator_input::note_operator_only_sink;
 use crate::taint::ssa_transfer::sinks::safety::{
     all_args_const, is_abstract_safe_for_sink, is_call_abstract_safe,
@@ -1269,19 +1268,20 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 }
             }
             if tainted.is_empty() {
-                #[cfg(not(feature = "dynamic"))]
-                note_operator_only_sink(
-                    inst,
-                    info,
-                    &state,
-                    filter_caps,
-                    ssa,
-                    cfg,
-                    transfer,
-                    &sink_info.param_to_sink,
-                    positions_override,
-                    destination_override,
-                );
+                if crate::utils::analysis_options::env_reads_are_operator_input() {
+                    note_operator_only_sink(
+                        inst,
+                        info,
+                        &state,
+                        filter_caps,
+                        ssa,
+                        cfg,
+                        transfer,
+                        &sink_info.param_to_sink,
+                        positions_override,
+                        destination_override,
+                    );
+                }
 
                 continue;
             }

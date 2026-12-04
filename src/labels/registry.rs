@@ -3,9 +3,10 @@
 use super::call_models::DEFAULT_PARAM_CONFIG;
 use super::matching::{match_suffix_cs, unpack_matcher};
 use super::{
-    DataLabel, GatedLabelRule, Kind, LabelRule, ParamConfig, SinkGate, c, cpp, go, java,
-    javascript, php, python, ruby, rust, typescript,
+    DataLabel, EnvSourceRules, GatedLabelRule, Kind, LabelRule, ParamConfig, SinkGate, c, cpp, go,
+    java, javascript, php, python, ruby, rust, typescript,
 };
+use crate::utils::analysis_options::{EnvSourcePolicy, env_source_policy};
 use once_cell::sync::Lazy;
 use phf::Map;
 use smallvec::SmallVec;
@@ -30,20 +31,58 @@ fn language_registry<T: Copy>(entries: [(&'static str, T); 10]) -> HashMap<&'sta
     registry
 }
 
-pub(super) static REGISTRY: Lazy<HashMap<&'static str, &'static [LabelRule]>> = Lazy::new(|| {
+/// Each language's rules under one environment source policy: the
+/// environment reads the policy picks ([`EnvSourceRules`]) first, then the
+/// language's `RULES`.  The reads lead their tables in both build flavours,
+/// and no other matcher of their language matches the same text, so the
+/// order only matters within the set.
+fn policy_registry(policy: EnvSourcePolicy) -> HashMap<&'static str, &'static [LabelRule]> {
+    let table = |env: &EnvSourceRules, rules: &'static [LabelRule]| -> &'static [LabelRule] {
+        let env = env.for_policy(policy);
+        let mut all = Vec::with_capacity(env.len() + rules.len());
+        all.extend_from_slice(env);
+        all.extend_from_slice(rules);
+        Box::leak(all.into_boxed_slice())
+    };
     language_registry([
-        ("rust", rust::RULES),
-        ("javascript", javascript::RULES),
-        ("typescript", typescript::RULES),
-        ("python", python::RULES),
-        ("go", go::RULES),
-        ("java", java::RULES),
-        ("c", c::RULES),
-        ("cpp", cpp::RULES),
-        ("php", php::RULES),
-        ("ruby", ruby::RULES),
+        ("rust", table(&rust::ENV_SOURCES, rust::RULES)),
+        (
+            "javascript",
+            table(&javascript::ENV_SOURCES, javascript::RULES),
+        ),
+        (
+            "typescript",
+            table(&typescript::ENV_SOURCES, typescript::RULES),
+        ),
+        ("python", table(&python::ENV_SOURCES, python::RULES)),
+        ("go", table(&go::ENV_SOURCES, go::RULES)),
+        ("java", table(&java::ENV_SOURCES, java::RULES)),
+        ("c", table(&c::ENV_SOURCES, c::RULES)),
+        ("cpp", table(&cpp::ENV_SOURCES, cpp::RULES)),
+        ("php", table(&php::ENV_SOURCES, php::RULES)),
+        ("ruby", table(&ruby::ENV_SOURCES, ruby::RULES)),
     ])
-});
+}
+
+static REGISTRY_ATTACKER: Lazy<HashMap<&'static str, &'static [LabelRule]>> =
+    Lazy::new(|| policy_registry(EnvSourcePolicy::Attacker));
+static REGISTRY_OPERATOR: Lazy<HashMap<&'static str, &'static [LabelRule]>> =
+    Lazy::new(|| policy_registry(EnvSourcePolicy::Operator));
+
+/// The built-in rule tables under `policy`.
+pub(super) fn registry_for(
+    policy: EnvSourcePolicy,
+) -> &'static HashMap<&'static str, &'static [LabelRule]> {
+    match policy {
+        EnvSourcePolicy::Attacker => &REGISTRY_ATTACKER,
+        EnvSourcePolicy::Operator => &REGISTRY_OPERATOR,
+    }
+}
+
+/// The built-in rule tables under the active environment source policy.
+pub(super) fn registry() -> &'static HashMap<&'static str, &'static [LabelRule]> {
+    registry_for(env_source_policy())
+}
 
 /// One flat matcher of a [`LabelRule`], flattened out of the per-rule
 /// `matchers` slice so the dispatch index can address it by a single index.
@@ -201,16 +240,23 @@ impl LabelIndex {
     }
 }
 
-/// Last-byte dispatch index over [`REGISTRY`], built once at first use. Keyed
-/// identically (every language alias) so `LABEL_INDEX.get(lang)` matches
-/// `REGISTRY.get(lang)`.
-static LABEL_INDEX: Lazy<HashMap<&'static str, LabelIndex>> = Lazy::new(|| {
+/// Last-byte dispatch index over one policy's [`registry`], built once at
+/// first use. Keyed identically (every language alias) so
+/// `LABEL_INDEX_*.get(lang)` matches `registry().get(lang)`.
+fn policy_label_index(
+    registry: &'static HashMap<&'static str, &'static [LabelRule]>,
+) -> HashMap<&'static str, LabelIndex> {
     let mut m = HashMap::new();
-    for (k, rules) in REGISTRY.iter() {
+    for (k, rules) in registry.iter() {
         m.insert(*k, LabelIndex::build(rules));
     }
     m
-});
+}
+
+static LABEL_INDEX_ATTACKER: Lazy<HashMap<&'static str, LabelIndex>> =
+    Lazy::new(|| policy_label_index(&REGISTRY_ATTACKER));
+static LABEL_INDEX_OPERATOR: Lazy<HashMap<&'static str, LabelIndex>> =
+    Lazy::new(|| policy_label_index(&REGISTRY_OPERATOR));
 
 /// A/B escape hatch: `NYX_DISABLE_LABEL_INDEX=1` forces the pre-index linear
 /// matcher scan (for single-binary before/after benchmarking and as a safety
@@ -224,9 +270,13 @@ pub(super) fn label_index_bucketed() -> bool {
 /// of the `REGISTRY.get(...).or_else(lowercase)` fallback the old path used).
 #[inline]
 pub(super) fn label_index_for(lang: &str) -> Option<&'static LabelIndex> {
-    LABEL_INDEX.get(lang).or_else(|| {
+    let index: &'static HashMap<&'static str, LabelIndex> = match env_source_policy() {
+        EnvSourcePolicy::Attacker => &LABEL_INDEX_ATTACKER,
+        EnvSourcePolicy::Operator => &LABEL_INDEX_OPERATOR,
+    };
+    index.get(lang).or_else(|| {
         let key = lang.to_ascii_lowercase();
-        LABEL_INDEX.get(key.as_str())
+        index.get(key.as_str())
     })
 }
 
@@ -342,7 +392,7 @@ pub(crate) fn builtin_sink_method_names(lang: &str) -> std::collections::HashSet
         m.rsplit('.').next().unwrap_or(m).to_ascii_lowercase()
     };
     let mut out = std::collections::HashSet::new();
-    if let Some(rules) = REGISTRY.get(lang) {
+    if let Some(rules) = registry().get(lang) {
         for r in rules.iter() {
             if matches!(r.label, DataLabel::Sink(_)) {
                 out.extend(r.matchers.iter().map(|m| leaf(m)));

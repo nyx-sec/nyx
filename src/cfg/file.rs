@@ -329,15 +329,18 @@ pub(crate) fn build_cfg<'a>(
     };
 
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
-    #[cfg(not(feature = "dynamic"))]
-    env_reads::decide_env_read_sources(
-        &mut bodies,
-        &mut summaries,
-        tree.root_node(),
-        lang,
-        code,
-        extra,
-    );
+    // Only the operator policy labels environment reads as operator config
+    // and needs each read's name checked.
+    if crate::utils::analysis_options::env_reads_are_operator_input() {
+        env_reads::decide_env_read_sources(
+            &mut bodies,
+            &mut summaries,
+            tree.root_node(),
+            lang,
+            code,
+            extra,
+        );
+    }
 
     if lang == "go" {
         mark_shared_map_lookups(&mut bodies);
