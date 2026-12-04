@@ -1410,3 +1410,84 @@ fn module_record_fields_require_direct_non_escaping_accesses() {
         );
     }
 }
+
+/// A literal-initialised C array is a buffer later calls may fill, so its
+/// initialiser is not a constant value.  A `const` array and a pointer to a
+/// literal keep it.
+#[test]
+fn c_array_literal_initialiser_is_not_constant() {
+    let const_text_of = |src: &str, lang: &str, ts_lang: Language, var: &str| {
+        rmw_all_nodes(src.as_bytes(), lang, ts_lang)
+            .into_iter()
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .unwrap_or_else(|| panic!("no definition of {var} in {src}"))
+            .taint
+            .const_text
+    };
+    let c = || Language::from(tree_sitter_c::LANGUAGE);
+    let cpp = || Language::from(tree_sitter_cpp::LANGUAGE);
+    assert_eq!(
+        const_text_of("void f(void) { char buf[64] = \"\"; }", "c", c(), "buf"),
+        None
+    );
+    assert_eq!(
+        const_text_of(
+            "void f() { char buf[64] = \"data/\"; }",
+            "cpp",
+            cpp(),
+            "buf"
+        ),
+        None
+    );
+    assert_eq!(
+        const_text_of("void f(void) { const char p[] = \"/etc\"; }", "c", c(), "p").as_deref(),
+        Some("\"/etc\"")
+    );
+    assert_eq!(
+        const_text_of("void f(void) { char *p = \"/etc\"; }", "c", c(), "p").as_deref(),
+        Some("\"/etc\"")
+    );
+}
+
+/// A file-scope array keeps its literal until a call in the file writes it
+/// through a modelled output argument.
+#[test]
+fn c_file_scope_array_literal_dropped_when_written() {
+    let top_const_text = |src: &str, var: &str| {
+        let fc = parse_to_file_cfg(src.as_bytes(), "c", Language::from(tree_sitter_c::LANGUAGE));
+        let top = fc
+            .bodies
+            .iter()
+            .find(|b| b.meta.kind == BodyKind::TopLevel)
+            .expect("top-level body");
+        top.graph
+            .node_weights()
+            .find(|n| n.taint.defines.as_deref() == Some(var))
+            .unwrap_or_else(|| panic!("no file-scope definition of {var} in {src}"))
+            .taint
+            .const_text
+            .clone()
+    };
+    assert_eq!(
+        top_const_text(
+            "static char cmd[] = \"ls\";\nint main(void) { return system(cmd); }",
+            "cmd"
+        )
+        .as_deref(),
+        Some("\"ls\"")
+    );
+    assert_eq!(
+        top_const_text(
+            "static char cmd[64] = \"ls \";\nvoid add(const char *a) { strcat(cmd, a); }",
+            "cmd"
+        ),
+        None
+    );
+    assert_eq!(
+        top_const_text(
+            "static char name[64] = \"\";\nvoid f(void) { if (fgets(name, 64, stdin)) {} }",
+            "name"
+        ),
+        None
+    );
+}
