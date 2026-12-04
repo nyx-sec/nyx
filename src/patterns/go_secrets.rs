@@ -180,7 +180,7 @@ fn fmt_receivers(mut root: Node<'_>, code: &[u8]) -> HashSet<usize> {
         let mut stack = vec![declaration];
         let mut uses = Vec::new();
         while let Some(node) = stack.pop() {
-            if node.kind() == "identifier"
+            if matches!(node.kind(), "identifier" | "type_identifier")
                 && node.utf8_text(code).ok() == Some(package.name.as_str())
             {
                 if !node.parent().is_some_and(|p| {

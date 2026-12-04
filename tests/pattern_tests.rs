@@ -446,11 +446,14 @@ fn go_hardcoded_connection_only_treats_std_fmt_format_slots_as_templates() {
     let src = r#"package transport
 import render "fmt"
 type archive struct{}
-func (archive) Sprintf(raw string, n int) string { return raw }
-func format(n int) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
-func method(v archive, n int) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
-func shadow(render archive, n int) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func (archive) Sprintf(raw string, n string) string { return raw }
+func format(n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func method(v archive, n string) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func shadow(render archive, n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
 func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
+type literal string
+func (s literal) Sprintf(n string) string { return string(s) }
+func methodExpression(n string) string { type render = literal; return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
 "#;
     let findings = nyx_scanner::ast::bench_run_ast_queries(
         src.as_bytes(),
@@ -463,7 +466,7 @@ func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
         .map(|d| d.line)
         .collect();
     lines.sort_unstable();
-    assert_eq!(lines, [6, 7, 8]);
+    assert_eq!(lines, [6, 7, 8, 11]);
 }
 
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
