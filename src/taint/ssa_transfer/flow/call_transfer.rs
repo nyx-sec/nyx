@@ -9,7 +9,7 @@ use crate::taint::ssa_transfer::calls::resolve::{
     python_call_ldap_type, python_imported_method_source,
 };
 use crate::taint::ssa_transfer::flow::abstract_values::{
-    bare_name_arg, forget_abstract_value, has_source_label_on_node,
+    bare_name_arg, forget_abstract_value, has_source_label_on_node, node_describes_call,
 };
 use crate::taint::ssa_transfer::flow::aliases::{
     find_inst_for_value, propagate_sanitization_to_aliases, propagate_taint_to_aliases,
@@ -658,7 +658,22 @@ pub(super) fn transfer_call(
                 return_origins.clear();
                 binder_error_return = true;
             } else {
+                // The by-value size after each `%s` buffer of
+                // `scanf_s("%s", buf, n)` receives no input.  The
+                // literals are the node's own call's.
+                let size_args = if node_describes_call(info, callee) {
+                    crate::labels::output_param_size_args(
+                        transfer.lang.as_str(),
+                        callee,
+                        &info.call.arg_string_literals,
+                    )
+                } else {
+                    SmallVec::new()
+                };
                 for &pos in positions {
+                    if size_args.contains(&pos) {
+                        continue;
+                    }
                     if let Some(arg_group) = args.get(pos) {
                         for &arg_v in arg_group {
                             state.set(
@@ -1454,7 +1469,11 @@ pub(super) fn transfer_call(
             if let Some(prop) = crate::labels::arg_propagation(transfer.lang.as_str(), callee) {
                 let mut input_caps = Cap::empty();
                 let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
+                let sizes = propagation_size_args(info, callee, prop);
                 for &from_pos in prop.from_args {
+                    if sizes.contains(&from_pos) {
+                        continue;
+                    }
                     if let Some(arg_group) = args.get(from_pos) {
                         for &v in arg_group {
                             if let Some(taint) = state.get(v) {
@@ -1659,7 +1678,11 @@ pub(super) fn transfer_call(
                 // (`curl_easy_escape(c, q, 0)`) applies its own
                 // sanitizer or summary to the operands it wraps.
                 let nested = operands::NestedOperands::new(info, transfer);
+                let sizes = propagation_size_args(info, callee, prop);
                 for &from_pos in prop.from_args {
+                    if sizes.contains(&from_pos) {
+                        continue;
+                    }
                     if let Some(arg_group) = args.get(from_pos) {
                         for &v in arg_group {
                             if let Some(taint) = state.get(v) {
@@ -2667,6 +2690,8 @@ fn strip_cap_from_call_args(
 /// forms (`strcat`, `strncpy`, `memcpy`).  A node that also reads a source
 /// (`sprintf(dst, "%s", read_header(h))`) is left alone.  C++ calls the same
 /// functions, so both languages read the argument layout from the C table.
+/// The size of the `_s` forms (`strcpy_s(dst, sizeof dst, src)`) is not an
+/// input: it names the destination without reading its bytes.
 fn clear_replaced_destination(
     lang: Lang,
     info: &NodeInfo,
@@ -2698,10 +2723,13 @@ fn clear_replaced_destination(
     let Some(&first_input) = prop.from_args.iter().min() else {
         return;
     };
+    let sizes = propagation_size_args(info, callee, prop);
     let input_tainted = args
         .iter()
+        .enumerate()
         .skip(first_input)
-        .flatten()
+        .filter(|(pos, _)| !sizes.contains(pos))
+        .flat_map(|(_, group)| group)
         .any(|v| state.get(*v).is_some_and(|t| !t.caps.is_empty()));
     if input_tainted {
         return;
@@ -2711,6 +2739,25 @@ fn clear_replaced_destination(
             state.remove(v);
         }
     }
+}
+
+/// Input positions of `prop` that hold a buffer size in this call
+/// (`strcpy_s(dst, sizeof dst, src)`).  The arity and literals are the
+/// node's own call's, so a builder nested in another call's argument gets
+/// none.
+fn propagation_size_args(
+    info: &NodeInfo,
+    callee: &str,
+    prop: &crate::labels::ArgPropagation,
+) -> SmallVec<[usize; 4]> {
+    if !node_describes_call(info, callee) {
+        return SmallVec::new();
+    }
+    crate::labels::arg_propagation_size_args(
+        prop,
+        info.call.arg_uses.len(),
+        &info.call.arg_string_literals,
+    )
 }
 
 /// Scoped libcurl special case: when `curl_easy_setopt(handle, CURLOPT_URL, value)`

@@ -72,6 +72,34 @@ pub fn output_param_source_positions(lang: &str, callee: &str) -> Option<&'stati
         .map(|(_, positions)| *positions)
 }
 
+/// Positions among [`output_param_source_positions`] that hold a by-value
+/// buffer size rather than a buffer, for a C or C++ call whose argument
+/// string literals are `literals`: the `n` of `scanf_s("%s", buf, n)`.
+/// Empty for every other call.
+pub fn output_param_size_args(
+    lang: &str,
+    callee: &str,
+    literals: &[Option<String>],
+) -> smallvec::SmallVec<[usize; 4]> {
+    if !matches!(lang, "c" | "cpp") {
+        return smallvec::SmallVec::new();
+    }
+    let normalized = callee.rsplit("::").next().unwrap_or(callee);
+    c::bounded_scanf_size_args(normalized, literals)
+}
+
+/// Input positions of `prop` that hold a buffer size or a character count in
+/// a call with `arity` arguments whose string literals are `literals`: the
+/// `size` of `strcpy_s(dst, size, src)`.  A size carries no text into the
+/// destination.  Empty when the layout of the call is unclear.
+pub fn arg_propagation_size_args(
+    prop: &ArgPropagation,
+    arity: usize,
+    literals: &[Option<String>],
+) -> smallvec::SmallVec<[usize; 4]> {
+    c::bounded_builder_size_args(prop.callee, arity, literals)
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// True when an output-parameter source returns only a status code, so its
 /// return value stays clean (`archive_read_next_header(a, &entry)`).

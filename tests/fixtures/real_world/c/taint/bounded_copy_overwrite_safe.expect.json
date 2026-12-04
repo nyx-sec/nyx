@@ -1,0 +1,16 @@
+{
+  "description": "strcpy_s(dst, sizeof(dst), literal) replaces the whole string, so the earlier input is gone even though the size argument names the destination.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}
