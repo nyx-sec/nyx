@@ -572,6 +572,7 @@ pub(in crate::cfg) fn apply_arg_source_bindings(
         }
     };
     resolve(&mut call.destination_uses, &mut Vec::new());
+    resolve(&mut call.sink_reaching_uses, &mut Vec::new());
     for f in call.gate_filters.iter_mut() {
         resolve(&mut f.destination_uses, &mut f.destination_fields);
     }

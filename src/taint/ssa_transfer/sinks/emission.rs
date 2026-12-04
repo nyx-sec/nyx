@@ -927,7 +927,11 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         .map(|ops| ops.with_values(inst, ssa, cfg));
 
         if nested_operands.is_none() {
-            sink_caps &= !arg_callee_strip;
+            let mut strip = arg_callee_strip;
+            if transfer.lang == Lang::Go {
+                strip |= template_file_ssti_strip(sink_caps, strip);
+            }
+            sink_caps &= !strip;
         }
         if sink_caps.is_empty() {
             continue;
@@ -1253,6 +1257,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         &tainted,
                         &mut inline_tainted,
                     );
+                    if transfer.lang == Lang::Go {
+                        confine_template_file_taint(filter_caps, &mut inline_tainted);
+                    }
                     if !inline_tainted.is_empty() {
                         emit_ssa_taint_events(
                             events,
@@ -1267,6 +1274,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         );
                     }
                 }
+            }
+            if transfer.lang == Lang::Go {
+                confine_template_file_taint(filter_caps, &mut tainted);
             }
             if tainted.is_empty() {
                 #[cfg(not(feature = "dynamic"))]
@@ -1393,6 +1403,30 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             );
         }
     }
+}
+
+/// A template file loader (`Sink(FILE_IO | SSTI)`, Go `template.ParseFiles`)
+/// runs the file it reads as a template, so its `SSTI` comes from the path.
+/// Once a path check cleared `FILE_IO` (`filepath.Base`, a confined helper)
+/// the loader reads a file the server chose, and the `SSTI` goes with it.
+/// Returns the `SSTI` bit to clear when `cleared` holds `FILE_IO`.
+fn template_file_ssti_strip(sink_caps: Cap, cleared: Cap) -> Cap {
+    if sink_caps.contains(Cap::FILE_IO | Cap::SSTI) && cleared.contains(Cap::FILE_IO) {
+        Cap::SSTI
+    } else {
+        Cap::empty()
+    }
+}
+
+/// [`template_file_ssti_strip`] for each tainted value at the sink.
+fn confine_template_file_taint(
+    sink_caps: Cap,
+    tainted: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+) {
+    for (_, caps, _) in tainted.iter_mut() {
+        *caps &= !template_file_ssti_strip(sink_caps, !*caps);
+    }
+    tainted.retain(|(_, caps, _)| caps.intersects(sink_caps));
 }
 
 /// Longest chain of Rust `if` or `match` arm copies followed when checking

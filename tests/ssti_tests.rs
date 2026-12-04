@@ -258,3 +258,58 @@ fn go_aliased_template_constant_source_does_not_fire() {
 fn go_local_shadowing_template_alias_does_not_fire() {
     assert_clean("go", "safe_template_alias_shadowed.go");
 }
+
+#[test]
+fn go_template_builder_chain_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_template_builder_chain.go");
+}
+
+#[test]
+fn go_template_builder_chain_tainted_name_constant_source_does_not_fire() {
+    assert_clean("go", "safe_template_builder_chain_constant.go");
+}
+
+#[test]
+fn go_template_second_chain_in_statement_fires() {
+    assert_unsafe("go", "unsafe_template_second_chain.go");
+}
+
+#[test]
+fn go_local_shadowing_template_chain_does_not_fire() {
+    assert_clean("go", "safe_template_local_shadow_chain.go");
+}
+
+#[test]
+fn go_template_parse_files_with_tainted_path_fires() {
+    assert_unsafe("go", "unsafe_template_parsefiles_path.go");
+}
+
+#[test]
+fn go_template_must_parse_glob_with_tainted_pattern_fires() {
+    assert_unsafe("go", "unsafe_template_parseglob_must.go");
+}
+
+#[test]
+fn go_template_parse_files_after_allowlist_does_not_fire() {
+    assert_clean("go", "safe_template_parsefiles_allowlist.go");
+}
+
+#[test]
+fn go_template_parse_files_after_filepath_base_does_not_fire() {
+    assert_clean("go", "safe_template_parsefiles_base.go");
+}
+
+#[test]
+fn go_pongo2_from_string_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_pongo2_from_string.go");
+}
+
+#[test]
+fn go_raymond_render_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_raymond_render.go");
+}
+
+#[test]
+fn go_raymond_render_with_tainted_context_does_not_fire() {
+    assert_clean("go", "safe_raymond_render_context.go");
+}

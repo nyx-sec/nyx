@@ -415,6 +415,24 @@ pub(in crate::cfg) fn push_node<'a>(
         text = inner_text;
         inner_callee_span = Some((inner_node.start_byte(), inner_node.end_byte()));
     }
+    // Go template chains (`template.New(n).Funcs(fm).Parse(src)`,
+    // `template.Must(template.ParseFiles(p))`): the callee text cannot say
+    // which package the chain starts at or which links take template text,
+    // so the chain is read from the AST and only those arguments reach the
+    // sink.  It replaces the flat `template.New.Parse` label, which sees one
+    // chain only, so a second chain in the statement is checked too.
+    let mut go_template_sink = false;
+    if lang == "go"
+        && !labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if *c != Cap::SSTI))
+        && let Some((caps, uses)) = scope.and_then(|s| language::go::go_template_sink_uses(s, code))
+    {
+        labels.retain(|l| !matches!(l, DataLabel::Sink(_)));
+        labels.push(DataLabel::Sink(caps));
+        sink_reaching_uses = Some(uses);
+        go_template_sink = true;
+    }
     let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     if !outer_has_sink_label
         && matches!(
@@ -2277,7 +2295,8 @@ pub(in crate::cfg) fn push_node<'a>(
         || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
         || xpath_gate_labelled
-        || pathlib_operand.is_some())
+        || pathlib_operand.is_some()
+        || go_template_sink)
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
@@ -2530,14 +2549,19 @@ pub(in crate::cfg) fn push_node<'a>(
     };
 
     // Check whether all arguments are syntactic literals (for taint sink suppression).
-    let all_args_literal =
-        if kind == StmtKind::Call && !rust_call_rebound && pathlib_operand.is_none() {
-            call_ast
-                .map(|cn| has_only_literal_args(cn, code))
-                .unwrap_or(false)
-        } else {
-            false
-        };
+    // A Go template sink has a non-literal input somewhere in the statement,
+    // not necessarily in the outer call.
+    let all_args_literal = if kind == StmtKind::Call
+        && !rust_call_rebound
+        && pathlib_operand.is_none()
+        && !go_template_sink
+    {
+        call_ast
+            .map(|cn| has_only_literal_args(cn, code))
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     // Extract per-argument inner call callees for interprocedural sanitizer resolution.
     // Also extracted for non-Call kinds (e.g. Assign whose RHS is a call like

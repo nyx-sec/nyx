@@ -487,15 +487,70 @@ pub static RULES: &[LabelRule] = &[
     // `template.New(name).Parse(src)`.  After paren-group stripping the chain
     // text becomes `template.New.Parse`, so the suffix matcher catches both
     // packages (`text/template`, `html/template`); an import alias reads as
-    // `template` through the file's import view.
-    // `template.ParseFiles` / `ParseGlob` take file paths (path-traversal,
-    // not SSTI) and are intentionally excluded.  `html/template`'s auto-
-    // escaping applies during `Execute`, not `Parse`, so a tainted source
-    // string still yields SSTI.
+    // `template` through the file's import view.  Chains with builder calls
+    // between `New` and `Parse`, `Must` wrappers and file loaders are read
+    // from the AST through `GO_TEMPLATE_APIS` below.  `html/template`'s
+    // auto-escaping applies during `Execute`, not `Parse`, so a tainted
+    // source string still yields SSTI.
     LabelRule {
         matchers: &["template.New.Parse"],
         label: DataLabel::Sink(Cap::SSTI),
         case_sensitive: false,
+    },
+];
+
+/// A Go template engine as the CFG reads it from a call chain.  The package
+/// is identified by its import path, so an alias resolves and a local named
+/// like the package does not.  A chain starts at a package function and
+/// passes only through calls that return a template; the calls that take
+/// template text or template files are the sink inputs.  A file loader reads
+/// the file at the path and runs it as a template, so it carries `FILE_IO`
+/// and `SSTI`.
+pub(crate) struct GoTemplateApi {
+    /// Import paths of the package; a `/vN` major version suffix also matches.
+    pub(crate) import_paths: &'static [&'static str],
+    /// Package functions that start a template without text (`New`).
+    pub(crate) constructors: &'static [&'static str],
+    /// Package functions whose first argument is a template (`Must`).
+    pub(crate) wrappers: &'static [&'static str],
+    /// Template methods that return a template and take no template text.
+    pub(crate) builders: &'static [&'static str],
+    /// Functions or methods whose first argument is template text.
+    pub(crate) text: &'static [&'static str],
+    /// Functions or methods whose arguments are template file paths or globs.
+    pub(crate) files: &'static [&'static str],
+}
+
+/// `ParseFS` is left out: its files come from an `fs.FS`, usually `embed`.
+pub(crate) static GO_TEMPLATE_APIS: &[GoTemplateApi] = &[
+    GoTemplateApi {
+        import_paths: &["text/template", "html/template"],
+        constructors: &["New"],
+        wrappers: &["Must"],
+        builders: &["Funcs", "Delims", "Option", "New", "Lookup", "Clone"],
+        text: &["Parse"],
+        files: &["ParseFiles", "ParseGlob"],
+    },
+    // github.com/flosch/pongo2: `FromString(tpl string)`, `FromFile(filename
+    // string)` and `Must(tpl *Template, err error)`.
+    GoTemplateApi {
+        import_paths: &["github.com/flosch/pongo2"],
+        constructors: &[],
+        wrappers: &["Must"],
+        builders: &[],
+        text: &["FromString"],
+        files: &["FromFile"],
+    },
+    // github.com/aymerick/raymond (Handlebars): `Render(source, ctx)`,
+    // `MustRender(source, ctx)`, `Parse(source)`, `MustParse(source)` and
+    // `ParseFile(filePath)`.
+    GoTemplateApi {
+        import_paths: &["github.com/aymerick/raymond"],
+        constructors: &[],
+        wrappers: &[],
+        builders: &[],
+        text: &["Render", "MustRender", "Parse", "MustParse"],
+        files: &["ParseFile"],
     },
 ];
 
