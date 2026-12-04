@@ -216,6 +216,14 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go cookie rules: the query finds a cookie construction or write;
+        // `go_cookie` resolves the packages and judges the sent attributes.
+        if crate::patterns::go_cookie::is_rule(meta.id)
+            && !vuln_node
+                .is_some_and(|n| crate::patterns::go_cookie::confirms(meta.id, n, self.bytes))
+        {
+            return None;
+        }
         // Layer A2: Python `execute(<constant SQL>, <bind values>)`.  Layer A
         // wants every argument literal, so the parameter tuple of a
         // parameterised query always defeated it.
