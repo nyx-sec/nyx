@@ -84,7 +84,7 @@ pub fn fused_stages(
     let suppression = TaintSuppressionCtx::build(&parsed, &taint_diags);
     let _filtered: Vec<_> = ast_findings
         .into_iter()
-        .filter(|d| suppression.keeps(d))
+        .filter(|d| suppression.keeps(&parsed, d))
         .collect();
     let t_suppr = s_suppr.elapsed();
 
