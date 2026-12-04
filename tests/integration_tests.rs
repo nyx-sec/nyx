@@ -1103,6 +1103,28 @@ fn cross_file_js_seed_named_helper() {
     );
 }
 
+/// JS: zero-argument helpers in query.js return a value read from
+/// `window.location.search` through `new URLSearchParams(..)`.  The captured
+/// `window` also flows to the return, and its transform once claimed to strip
+/// the bits the source carries, so callers cancelled the helper's own source.
+/// Both innerHTML sinks in page.js must be reported.  Helpers that return a
+/// constant, discard the read, overwrite it or sanitize it stay quiet.
+#[test]
+fn cross_file_js_zero_param_source() {
+    let dir = fixture_path("cross_file_js_zero_param_source");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+    let page_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with("page.js"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        page_lines.contains(&5) && page_lines.contains(&9),
+        "both innerHTML sinks in page.js must be reported, got lines {page_lines:?}"
+    );
+}
+
 /// Python: 3-file chain, os.environ in input_reader.py → passthrough in
 /// transform.py → subprocess.call in executor.py.  Taint must survive two
 /// inter-file hops with no sanitisation.

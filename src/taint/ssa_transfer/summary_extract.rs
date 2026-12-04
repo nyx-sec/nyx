@@ -2351,7 +2351,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
@@ -2663,7 +2670,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
