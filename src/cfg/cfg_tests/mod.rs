@@ -6,6 +6,7 @@ mod conditions;
 mod environment;
 mod exceptions;
 mod functions;
+mod go_decode;
 mod imports;
 mod java;
 mod loops_and_switches;

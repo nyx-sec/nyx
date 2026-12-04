@@ -112,7 +112,7 @@ pub const PATTERNS: &[Pattern] = &[
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "go.deser.gob_decode",
-        description: "gob.NewDecoder performs Go binary deserialization",
+        description: "gob decode into an interface-typed target lets the stream pick the type",
         query: r#"(call_expression
                      function: (selector_expression
                        operand: (identifier) @pkg (#eq? @pkg "gob")

@@ -971,6 +971,29 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sink(Cap::SQL_QUERY));
     }
 
+    // Go `json.Unmarshal(body, &v)` with `var v interface{}`, or a decode into
+    // `reflect.New(types[name]).Interface()`: the target type does not fix
+    // what the document may hold, so the decode is a deserialization sink.
+    let go_decode_sink = if lang == "go" {
+        call_ast.and_then(|call| crate::cfg::go_decode_target::node_decode_sink(call, code))
+    } else {
+        None
+    };
+    // A decode nested in a call that is a sink of its own would narrow that
+    // sink's operands to the decode's, so it is left out.
+    let go_decode_sink = go_decode_sink.and_then(|(sink, reaching)| {
+        if reaching.is_some() {
+            if labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+                return None;
+            }
+            sink_reaching_uses = reaching;
+        }
+        Some(sink)
+    });
+    if go_decode_sink.is_some() && !labels.contains(&DataLabel::Sink(Cap::DESERIALIZE)) {
+        labels.push(DataLabel::Sink(Cap::DESERIALIZE));
+    }
+
     // Gated sinks: argument-sensitive classification (e.g., setAttribute).
     // Runs for any node containing a classifiable call, regardless of StmtKind.
     //
@@ -987,6 +1010,7 @@ pub(in crate::cfg) fn push_node<'a>(
             || express_end_html_sink
             || sqlite_prepare_sink.is_some())
         .then(|| vec![0])
+        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
     });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
@@ -2923,6 +2947,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             receiver_decl_type,
+            go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
             labels,
@@ -3049,6 +3074,7 @@ pub(in crate::cfg) fn push_node<'a>(
             nested_calls,
             constant_call_uses: Vec::new(),
             receiver_decl_type,
+            go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },
         taint: TaintMeta {

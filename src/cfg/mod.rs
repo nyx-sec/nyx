@@ -45,6 +45,7 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+pub(crate) mod go_decode_target;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
@@ -212,8 +213,8 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, HoistedSink, PythonConfigAccess, PythonConfigInterpolation,
-    PythonConfigKey, PythonImportedMethod,
+    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;

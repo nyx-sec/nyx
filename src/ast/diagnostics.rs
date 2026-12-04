@@ -589,6 +589,13 @@ pub(super) fn build_taint_diag(
         // edit to `CAP_RULE_REGISTRY` cascades through SARIF, the dashboard,
         // and the integration suite without per-language source-kind nudges.
         meta.severity
+    } else if effective_caps == crate::labels::Cap::DESERIALIZE
+        && cfg_graph[finding.sink].call.go_decode_target
+            == Some(crate::cfg::GoDecodeTarget::Untyped)
+    {
+        // A Go decode into `interface{}` or a map of them builds generic
+        // values only; the input cannot pick a type to instantiate.
+        crate::patterns::Severity::Low
     } else {
         severity_for_source_kind(finding.source_kind)
     };
