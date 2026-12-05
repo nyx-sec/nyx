@@ -5324,7 +5324,9 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
-            let param_only = sink_arg_is_parameter_only(ctx, *sink);
+            // Building a command for the interpreter is a sink inside the wrapper.
+            let param_only =
+                !sink_info.call.dockerode_shell_command && sink_arg_is_parameter_only(ctx, *sink);
             let in_entrypoint = sink_in_entrypoint(ctx, *sink);
 
             #[cfg(feature = "dynamic")]

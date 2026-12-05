@@ -1500,6 +1500,134 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
 }
 
 #[test]
+fn rust_parsed_integer_address_requires_a_memory_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let samples = [
+        (
+            "numeric",
+            "let n: usize = text.parse().unwrap(); unsafe { *(n as *const u8) };",
+            true,
+        ),
+        (
+            "method",
+            "unsafe { (text.parse::<usize>().unwrap_or(0) as *const u8).read() };",
+            true,
+        ),
+        (
+            "ptr",
+            "let n = usize::from_str_radix(text, 10).unwrap(); unsafe { core::ptr::read(n as *const u8) };",
+            true,
+        ),
+        (
+            "roundtrip",
+            "let n = text.as_ptr() as usize; unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "unused",
+            "let n: usize = text.parse().unwrap(); let _ptr = n as *mut u8;",
+            false,
+        ),
+        (
+            "constant",
+            "let n: usize = \"4\".parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "shadow",
+            "let n: usize = text.parse().unwrap(); { let n = text.as_ptr() as usize; unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "local",
+            "mod ptr { pub fn read(_: *const u8) {} } let n:usize=text.parse().unwrap(); ptr::read(n as *const u8);",
+            false,
+        ),
+        (
+            "standard_import",
+            "use std::io::Read; let n:usize = text.trim().parse().unwrap(); unsafe { (n as *const u8).read() };",
+            true,
+        ),
+        (
+            "literal_write",
+            "let n:usize = text.parse().unwrap(); unsafe { (n as *mut u8).write(0) };",
+            true,
+        ),
+        (
+            "owned_trait",
+            "trait Parse { fn parse(self) -> Result<usize, ()>; } impl Parse for String { fn parse(self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } fn inspect_owned(text: String) { let n:usize = text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "stored",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; unsafe { p.read() };",
+            true,
+        ),
+        (
+            "shadowed_import",
+            "mod std { pub trait ptr { fn parse(self) -> Result<usize, ()>; } impl ptr for String { fn parse(self) -> Result<usize, ()> { static BYTE:u8 = 0; Ok(&BYTE as *const u8 as usize) } } } use std::ptr; fn inspect_owned(text:String) { let n:usize=text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "macro_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { macro_rules! bind { ($name:ident) => { let $name = text.as_ptr(); } } bind!(p); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "stored_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { let p = text.as_ptr(); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "constant_local",
+            "let value = \"42\"; let n:usize = value.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "constant_radix",
+            "const TEXT: &str = \"ff\"; let n = usize::from_str_radix(TEXT,16).unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "custom_parser",
+            "struct Token; impl Token { fn parse(&self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } let token = Token; let n:usize = token.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "borrow_place",
+            "let n:usize=text.parse().unwrap(); let _ = &raw const *(n as *const u8);",
+            false,
+        ),
+        (
+            "custom_method",
+            "trait Mark { fn write(self, _: u8); } impl Mark for *const u8 { fn write(self, _: u8) {} } let n:usize=text.parse().unwrap(); (n as *const u8).write(0);",
+            false,
+        ),
+    ];
+    for (label, body, _) in samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect(text: &str) {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let diags = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    for (label, _, expected) in samples {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.int_to_ptr"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    == Some(label)),
+            expected,
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn rust_copy_requires_two_sufficient_disjoint_arrays() {
     let cases = [
         ("parenthesized", "", "left.as_ptr()", "(3)", false),

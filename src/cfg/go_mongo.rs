@@ -15,6 +15,9 @@ use tree_sitter::Node;
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
+#[path = "go_decoder_helpers.rs"]
+mod decoder_helpers;
+
 #[path = "go_fixed_fields.rs"]
 mod fixed_fields;
 
@@ -23,6 +26,9 @@ mod session_keys;
 
 #[path = "go_vendor_imports.rs"]
 mod vendor_imports;
+
+#[path = "go_websocket.rs"]
+pub(super) mod websocket;
 
 const SESSIONS: &str = "github.com/gorilla/sessions";
 const DRIVER: &str = "go.mongodb.org/mongo-driver";
@@ -105,6 +111,8 @@ fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<(&'a str,
 struct PackageBindings {
     collections: BTreeSet<String>,
     sessions: BTreeMap<String, Kind>,
+    decoders: BTreeMap<String, decoder_helpers::Effect>,
+    custom_json: BTreeSet<String>,
 }
 
 #[doc(hidden)]
@@ -196,6 +204,7 @@ impl MongoPackages {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
+        let mut alias_candidates = Vec::new();
         let mut selected_vendored = BTreeMap::new();
         let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in files
@@ -217,24 +226,26 @@ impl MongoPackages {
                     }
                 }
             }
-            if !unconditional_go_filename(path) {
-                continue;
-            }
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let has_bindings =
-                src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS);
-            if (!has_bindings && vendored_source.is_none()) || has_build_constraint(src) {
-                continue;
+            if src.contains("type") && src.contains('=') {
+                alias_candidates.push(path);
             }
-            if let Some(source) = vendored_source {
+            let unconditional = unconditional_go_filename(path) && !has_build_constraint(src);
+            if unconditional && let Some(source) = vendored_source {
                 *source = Some(path.as_path());
             }
-            if !has_bindings {
+            let custom_json = src.contains("UnmarshalJSON") || src.contains("UnmarshalText");
+            if !custom_json
+                && !(unconditional
+                    && (src.contains(DRIVER) && src.contains("Collection")
+                        || src.contains(SESSIONS)
+                        || src.contains("encoding/json") && src.contains("NewDecoder")))
+            {
                 continue;
             }
             let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
@@ -244,6 +255,22 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
+            if custom_json && let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok()) {
+                let methods = decoder_helpers::custom_receivers(node, &bytes);
+                if !methods.is_empty() {
+                    found
+                        .bindings
+                        .entry(dir)
+                        .or_default()
+                        .entry(pkg.to_owned())
+                        .or_default()
+                        .custom_json
+                        .extend(methods);
+                }
+            }
+            if !unconditional {
+                continue;
+            }
             let declarations = go_imports(node, &bytes);
             if declarations.iter().any(|i| i.path == SESSIONS)
                 && let Some(module) = found.module_root(path)
@@ -253,8 +280,14 @@ impl MongoPackages {
                     .or_default()
                     .extend(declarations.iter().map(|i| i.path.clone()));
             }
-            let names = locals(node, &bytes, import_bindings(declarations, None));
-            if !names.is_empty() {
+            let im = import_bindings(declarations, None);
+            let decoders = if im.values().any(|p| p == "encoding/json") {
+                decoder_helpers::collect(node, &bytes, im.clone())
+            } else {
+                BTreeMap::new()
+            };
+            let names = locals(node, &bytes, im);
+            if !names.is_empty() || !decoders.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
                 };
@@ -264,6 +297,7 @@ impl MongoPackages {
                     .or_default()
                     .entry(pkg.to_owned())
                     .or_default();
+                bindings.decoders.extend(decoders);
                 for (name, kind) in names {
                     if kind == Kind::Collection {
                         bindings.collections.insert(name.to_owned());
@@ -271,6 +305,46 @@ impl MongoPackages {
                         bindings.sessions.insert(name.to_owned(), kind);
                     }
                 }
+            }
+        }
+        // Only packages that define both a helper and a custom receiver need
+        // alias resolution. The alias may be in a third sibling file.
+        let mut aliases = BTreeMap::new();
+        for path in alias_candidates {
+            let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok()) else {
+                continue;
+            };
+            let Some(packages) = found.bindings.get(&dir) else {
+                continue;
+            };
+            if !packages
+                .values()
+                .any(|p| !p.custom_json.is_empty() && !p.decoders.is_empty())
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
+                continue;
+            };
+            let node = tree.root_node();
+            if let Some(name) = pkg(node, &bytes)
+                && packages
+                    .get(name)
+                    .is_some_and(|p| !p.custom_json.is_empty() && !p.decoders.is_empty())
+            {
+                decoder_helpers::type_aliases(
+                    node,
+                    &bytes,
+                    aliases.entry((dir, name.to_owned())).or_default(),
+                );
+            }
+        }
+        for ((dir, name), types) in aliases {
+            if let Some(pkg) = found.bindings.get_mut(&dir).and_then(|p| p.get_mut(&name)) {
+                decoder_helpers::extend_receivers(&mut pkg.custom_json, &types);
             }
         }
         found.import_paths = import_paths
@@ -411,6 +485,10 @@ impl<'a, 't> Model<'a, 't> {
                 "function_declaration"
                 | "method_declaration"
                 | "func_literal"
+                | "function_type"
+                | "method_elem"
+                | "type_alias"
+                | "type_spec"
                 | "block"
                 | "if_statement"
                 | "for_statement"
@@ -447,6 +525,20 @@ impl<'a, 't> Model<'a, 't> {
                                         ..Default::default()
                                     });
                             }
+                        }
+                    }
+                }
+                "type_parameter_declaration" => {
+                    for name in n.children_by_field_name("name", &mut n.walk()) {
+                        if let Some(name) = node_str(name, code) {
+                            model
+                                .bindings
+                                .entry((scope, name))
+                                .or_default()
+                                .push(Binding {
+                                    type_name: true,
+                                    ..Default::default()
+                                });
                         }
                     }
                 }
@@ -546,10 +638,10 @@ impl<'a, 't> Model<'a, 't> {
                             (n.kind() == "type_alias" || t.kind() == "struct_type").then_some(t);
                         model
                             .bindings
-                            .entry((scope, name))
+                            .entry((outer, name))
                             .or_default()
                             .push(Binding {
-                                start: if scope == root.id() {
+                                start: if outer == root.id() {
                                     0
                                 } else {
                                     n.start_byte()
@@ -1287,15 +1379,24 @@ pub(super) fn annotate(
                 })
             })
     };
-    let json_locals = im.values().any(|p| p == "encoding/json")
-        && bodies.iter().any(|body| {
-            body.graph.node_weights().any(|info| {
-                info.call
-                    .callee
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(".Decode"))
+    let helper_calls = globals.is_some_and(|g| {
+        !g.decoders.is_empty()
+            && bodies.iter().any(|b| {
+                b.graph
+                    .node_weights()
+                    .any(|n| decoder_helpers::called_helper(&n.call, g))
             })
-        });
+    });
+    let json_locals = helper_calls
+        || im.values().any(|p| p == "encoding/json")
+            && bodies.iter().any(|body| {
+                body.graph.node_weights().any(|info| {
+                    info.call
+                        .callee
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(".Decode"))
+                })
+            });
     let method_names: std::collections::HashSet<String> = summaries
         .keys()
         .filter(|key| !key.container.is_empty())

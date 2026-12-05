@@ -160,9 +160,18 @@ pub(crate) fn build_cfg_with_mongo<'a>(
             .and_then(|p| p.import_path(std::path::Path::new(file_path)))
             .or_else(|| go_mongo::pkg(tree.root_node(), code))
             .unwrap_or_default();
+        let imports = go_imports(tree.root_node(), code);
+        let websocket_destinations = go_mongo::websocket::destinations(
+            tree.root_node(),
+            code,
+            &imports,
+            packages,
+            std::path::Path::new(file_path),
+        );
         super::imports::with_go_file_imports(
-            go_imports(tree.root_node(), code),
+            imports,
             package,
+            websocket_destinations,
             build_top_level,
         )
     } else if !js_imports.is_empty() {

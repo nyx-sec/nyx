@@ -62,8 +62,8 @@ pub(super) fn is_express_scalar_header(value: Node, code: &[u8]) -> bool {
         .child_by_field_name("pattern")
         .and_then(|pattern| node_str(pattern, code))
         != Some(name)
-        || !express_formal_type(req, "Request", root, code)
-        || !express_formal_type(res, "Response", root, code)
+        || !imported_formal_type(req, "express", "Request", root, code)
+        || !imported_formal_type(res, "express", "Response", root, code)
     {
         return false;
     }
@@ -96,7 +96,13 @@ fn header_access<'c, 't>(value: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &
     Some((headers.child_by_field_name("object")?, key))
 }
 
-fn express_formal_type(parameter: Node, export: &str, root: Node, code: &[u8]) -> bool {
+pub(super) fn imported_formal_type(
+    parameter: Node,
+    module: &str,
+    export: &str,
+    root: Node,
+    code: &[u8],
+) -> bool {
     let Some(annotation) = parameter
         .child_by_field_name("type")
         .and_then(|annotation| annotation.named_child(0))
@@ -114,12 +120,10 @@ fn express_formal_type(parameter: Node, export: &str, root: Node, code: &[u8]) -
     let local = node_str(identifier, code);
     root.named_children(&mut root.walk()).any(|statement| {
         if statement.fkind() != "import_statement"
-            || !matches!(
-                statement
-                    .child_by_field_name("source")
-                    .and_then(|node| node_str(node, code)),
-                Some("'express'" | "\"express\"")
-            )
+            || statement
+                .child_by_field_name("source")
+                .and_then(|node| crate::cfg::js_host_guard::string_literal(node, code))
+                != Some(module)
         {
             return false;
         }

@@ -26,4 +26,23 @@ function runSpread(req) {
     exec(opts.cmd);
 }
 
-module.exports = { runTainted, runConst, runNestedConst, runIdentConst, runSpread };
+function showCaption(target) {
+    const body = location.hash;
+    const record = { body, caption: "Release notes" };
+    target.innerHTML = record.caption;
+}
+
+function showBody(target) {
+    const body = location.hash;
+    const record = { body, caption: "Release notes" };
+    target.innerHTML = record.body;
+}
+
+function showChangedCaption(target) {
+    const body = location.hash;
+    const record = { body, caption: "Release notes" };
+    record.caption = body;
+    target.innerHTML = record.caption;
+}
+
+module.exports = { runTainted, runConst, runNestedConst, runIdentConst, runSpread, showCaption, showBody, showChangedCaption };

@@ -24,6 +24,7 @@ type FileContracts = BTreeMap<String, HttpContract>;
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct JsHttpContracts {
+    nest_files: BTreeMap<PathBuf, Arc<super::language::nest::NestControllers>>,
     files: BTreeMap<PathBuf, Arc<FileContracts>>,
     // Exports with object initializers whose identities never leave the
     // defining module through a selected import or re-export.
@@ -32,10 +33,12 @@ pub struct JsHttpContracts {
 
 impl JsHttpContracts {
     fn new(
+        nest_files: BTreeMap<PathBuf, Arc<super::language::nest::NestControllers>>,
         files: BTreeMap<PathBuf, FileContracts>,
         local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
     ) -> Self {
         Self {
+            nest_files,
             local_objects,
             files: files
                 .into_iter()
@@ -69,20 +72,42 @@ impl JsHttpContracts {
             .iter()
             .map(|(path, names)| (path.as_os_str().as_encoded_bytes(), names.as_ref()))
             .collect();
-        crate::summary::deps::fp_value(&(ordered, objects))
+        let controllers: Vec<_> = self
+            .nest_files
+            .iter()
+            .map(|(path, starts)| (path.as_os_str().as_encoded_bytes(), starts.as_ref()))
+            .collect();
+        crate::summary::deps::fp_value(&(ordered, objects, controllers))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.local_objects.is_empty()
+        self.files.is_empty() && self.local_objects.is_empty() && self.nest_files.is_empty()
     }
 }
 
 thread_local! {
+    static NEST_CONTROLLERS: RefCell<Option<Arc<super::language::nest::NestControllers>>> = const { RefCell::new(None) };
     static LOCAL_OBJECTS: RefCell<Option<Arc<BTreeSet<String>>>> = const { RefCell::new(None) };
     static FILE_CONTRACTS: RefCell<Option<Arc<FileContracts>>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct JsHttpRequestScope(Option<Arc<FileContracts>>, Option<Arc<BTreeSet<String>>>);
+pub(super) fn nest_common() -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| classes.as_ref().is_none_or(|items| !items.local_common))
+}
+
+pub(super) fn nest_express(class_start: usize) -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| {
+        classes
+            .as_ref()
+            .is_some_and(|items| items.express.contains(&class_start))
+    })
+}
+
+pub(crate) struct JsHttpRequestScope(
+    Option<Arc<FileContracts>>,
+    Option<Arc<BTreeSet<String>>>,
+    Option<Arc<super::language::nest::NestControllers>>,
+);
 
 impl JsHttpRequestScope {
     pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
@@ -95,6 +120,11 @@ impl JsHttpRequestScope {
         Self(
             FILE_CONTRACTS.replace(contracts),
             LOCAL_OBJECTS.replace(objects),
+            NEST_CONTROLLERS.replace(
+                canonical
+                    .and_then(|(p, file)| p.nest_files.get(file))
+                    .cloned(),
+            ),
         )
     }
 }
@@ -103,6 +133,7 @@ impl Drop for JsHttpRequestScope {
     fn drop(&mut self) {
         FILE_CONTRACTS.replace(self.0.take());
         LOCAL_OBJECTS.replace(self.1.take());
+        NEST_CONTROLLERS.replace(self.2.take());
     }
 }
 
@@ -440,6 +471,7 @@ pub(crate) fn collect_contracts(
 
     type Target = (PathBuf, String);
     struct FileEvidence {
+        nest: Option<super::language::nest::NestFile>,
         path: PathBuf,
         routes: Vec<(Target, HttpContract, JsHttpRouteProof)>,
         mounts: Vec<(PathBuf, JsKoaRouterMount)>,
@@ -627,7 +659,12 @@ pub(crate) fn collect_contracts(
                     unproved.insert((target, String::new()));
                 }
             }
+            let nest = text
+                .contains("@nestjs/")
+                .then(|| super::language::nest::project_file(root, &bytes, path, modules))
+                .flatten();
             Some(FileEvidence {
+                nest,
                 path: path.clone(),
                 routes,
                 mounts,
@@ -692,7 +729,12 @@ pub(crate) fn collect_contracts(
             }
         }
     }
-    JsHttpContracts::new(files, local_objects)
+    let nest_files = super::language::nest::express_controllers(
+        chunks
+            .iter()
+            .filter_map(|chunk| Some((&chunk.path, chunk.nest.as_ref()?))),
+    );
+    JsHttpContracts::new(nest_files, files, local_objects)
 }
 
 fn merge_contract<K: Ord>(

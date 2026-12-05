@@ -118,7 +118,7 @@ fn containing_block(node: Node) -> Option<Node> {
     containing_statement(node)?.parent()
 }
 
-fn const_binding<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>, bool)> {
+pub(super) fn const_binding<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>, bool)> {
     let name = node.utf8_text(code).ok()?;
     let statement = containing_statement(node)?;
     for earlier in std::iter::successors(statement.prev_named_sibling(), |node| {
@@ -319,7 +319,7 @@ fn array_intrinsic_name(name: &str) -> bool {
     )
 }
 
-fn method_call<'a, 't>(node: Node<'t>, code: &'a [u8]) -> Option<(Node<'t>, &'a str)> {
+pub(super) fn method_call<'a, 't>(node: Node<'t>, code: &'a [u8]) -> Option<(Node<'t>, &'a str)> {
     if node.fkind() != "call_expression" || node.child_by_field_name("optional_chain").is_some() {
         return None;
     }

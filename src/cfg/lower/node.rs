@@ -17,7 +17,7 @@ use crate::cfg::expressions::numeric_values::{
     collect_format_macro_method_idents, collect_numeric_confined_value_idents,
 };
 use crate::cfg::expressions::strings::{lead_ident_of, template_prefix_of, url_operand_nodes};
-use crate::cfg::language::go::go_writer_arg_is_non_response;
+use crate::cfg::language::go::{go_writer_arg_is_non_response, go_writes_to_fresh_digest};
 use crate::cfg::language::java_types::{
     html_escape_only_sink_or_non_sink, java_empty_generic_map_constructor,
     java_statement_add_batch, java_veto_non_reflective_lookup,
@@ -1195,51 +1195,7 @@ pub(in crate::cfg) fn push_node<'a>(
             } else {
                 function_field_text.unwrap_or_else(|| text.clone())
             };
-            let mut matches = classify_gated_sink_with_presence(
-                lang,
-                &gate_callee_text,
-                |idx| {
-                    extract_const_string_arg(cn, idx, code).or_else(|| {
-                        // C/C++ preprocessor macros and PHP `define`d constants
-                        // surface as identifier nodes, not string literals.
-                        // Ruby option constants (e.g.
-                        // `Nokogiri::XML::ParseOptions::NOENT`) surface as
-                        // `scope_resolution` / `constant` nodes.  Falling back
-                        // to the macro-arg extractor for those languages lets
-                        // gates like `curl_easy_setopt` / `curl_setopt` /
-                        // `Nokogiri::XML` activate on a bare-leaf identifier
-                        // match instead of firing conservatively on every
-                        // positional arg.
-                        if matches!(lang, "c" | "cpp" | "c++" | "php" | "ruby" | "rb") {
-                            extract_const_macro_arg(cn, idx, code)
-                        } else {
-                            None
-                        }
-                    })
-                },
-                |kw| {
-                    // For JS/TS, options-bearing args are passed as inline
-                    // object literals (`fn(x, { evaluate: false })`) rather
-                    // than language-level keyword arguments.  When the
-                    // standard `keyword_argument`-walking extractor returns
-                    // None, fall back to inspecting arg 1's object literal
-                    // for a property named `kw`.  This lets gates like
-                    // `_.template` consult `{ evaluate: false }` literally.
-                    extract_const_keyword_arg(cn, kw, code).or_else(|| {
-                        if matches!(lang, "javascript" | "typescript") {
-                            extract_object_arg_property(cn, 1, kw, code)
-                        } else {
-                            None
-                        }
-                    })
-                },
-                |kw| {
-                    has_keyword_arg(cn, kw, code)
-                        || (matches!(lang, "javascript" | "typescript")
-                            && has_object_arg_property(cn, 1, kw, code))
-                },
-                |idx| call_has_arg_at(cn, idx),
-            );
+            let mut matches = literals::classify_gates_at_call(lang, &gate_callee_text, cn, code);
             if rust_path_call == Some(cn) {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(Cap::FILE_IO),
@@ -1751,6 +1707,7 @@ pub(in crate::cfg) fn push_node<'a>(
         );
     }
 
+    let mut dockerode_shell_command = false;
     // ── Inline shell-array sink synthesis ────────────────────────────────
     //
     // Recognise `[<shell>, "-c", <payload>]` (and `cmd /c <payload>`)
@@ -1812,6 +1769,7 @@ pub(in crate::cfg) fn push_node<'a>(
 
                 let mut union_payload: Vec<usize> = sink_payload_args.clone().unwrap_or_default();
                 for sm in shell_matches {
+                    dockerode_shell_command |= sm.dockerode_command;
                     if !union_payload.contains(&sm.arg_position) {
                         union_payload.push(sm.arg_position);
                     }
@@ -1900,8 +1858,11 @@ pub(in crate::cfg) fn push_node<'a>(
         && labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE)))
-        && crate::ssa::type_facts::is_go_writer_sink_callee(&text)
-        && call_ast.is_some_and(|cn| go_writer_arg_is_non_response(cn, code))
+        && call_ast.is_some_and(|cn| {
+            crate::ssa::type_facts::is_go_writer_sink_callee(&text)
+                && go_writer_arg_is_non_response(cn, code)
+                || go_writes_to_fresh_digest(cn, code)
+        })
     {
         for label in labels.iter_mut() {
             if let DataLabel::Sink(c) = label {
@@ -1961,10 +1922,11 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     let argv_only_spawn = argv_use == Some(crate::cfg::rust_spawn::ArgvUse::CheckOptions);
-    // Direct echo only writes its operands. A POSIX shell is safe here only
+    // A fixed argv supplies no input words; direct echo only writes its operands.
+    // A POSIX shell is safe here only
     // when all interpolated words are proven at the consuming template.
     if rust_shell_sink
-        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::OutputOnly)
+        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::NoCommandInput)
             || scope.is_some_and(|n| crate::cfg::rust_shell_words::safe_shell_spawn(n, code)))
     {
         for label in labels.iter_mut() {
@@ -3327,6 +3289,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,
@@ -3488,6 +3451,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,
