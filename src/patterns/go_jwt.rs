@@ -440,6 +440,112 @@ pub(crate) fn unverified_claim_holders(at: Node, code: &[u8]) -> Vec<(String, us
     out
 }
 
+/// The raw input of a jwt-go parser whose first result supplies this map.
+/// The token and map must stay local, with no replacement or writes through
+/// an alias. A separate signature check leaves the trust decision unresolved.
+pub(crate) fn unverified_map_input(
+    holder: Node,
+    code: &[u8],
+    matches_input: impl FnOnce(Node) -> bool,
+) -> Option<()> {
+    let scope = outer_function(holder)?;
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES
+        || !scope.utf8_text(code).ok()?.contains("ParseUnverified")
+    {
+        return None;
+    }
+    let root = std::iter::successors(Some(scope), |n| n.parent()).last()?;
+    let imports = jwt_imports(root, code);
+    let ctx = Ctx {
+        code,
+        imports: &imports,
+        scope,
+    };
+    let claims = match ctx.sole_value(ctx.text(holder))? {
+        Binding::Value(v) | Binding::Result(v, 0) => unparen(v),
+        _ => return None,
+    };
+    let field = claims.child_by_field_name("operand")?;
+    let token = field.child_by_field_name("operand")?;
+    if claims.kind() != "type_assertion_expression"
+        || !ctx.is_jwt_type(claims.child_by_field_name("type")?, "MapClaims")
+        || field.kind() != "selector_expression"
+        || ctx.text(field.child_by_field_name("field")?) != "Claims"
+        || token.kind() != "identifier"
+    {
+        return None;
+    }
+    let Binding::Result(parse, 0) = ctx.sole_value(ctx.text(token))? else {
+        return None;
+    };
+    let (parser, method) = ctx.method(parse)?;
+    let args = call_args(parse);
+    let [raw, map] = args.as_slice() else {
+        return None;
+    };
+    // Whole-function binding lookup also sees declarations in sibling
+    // blocks. Each selected result must be in scope at the actual read.
+    let declares_before = |value: Node, read: Node| {
+        let Some(decl) = value.parent().and_then(|p| p.parent()) else {
+            return false;
+        };
+        let Some(scope) = decl.parent() else {
+            return false;
+        };
+        decl.kind() == "short_var_declaration"
+            && scope.kind() == "statement_list"
+            && decl.end_byte() <= read.start_byte()
+            && scope.start_byte() <= read.start_byte()
+            && read.end_byte() <= scope.end_byte()
+    };
+    if !declares_before(parse, token) || !declares_before(claims, holder) {
+        return None;
+    }
+    if method != "ParseUnverified"
+        || !matches!(ctx.parser_shape(parser), Some(ParserShape::Built { .. }))
+        || map.kind() != "composite_literal"
+        || !ctx.is_jwt_type(map.child_by_field_name("type")?, "MapClaims")
+        || map.child_by_field_name("body")?.named_child_count() != 0
+        || ctx.verifies_elsewhere(parse)
+    {
+        return None;
+    }
+    // Only nil checks and this specific projection may observe the parsed
+    // token. The projected map can be read by fixed key, never modified,
+    // passed to another function, or rebound before this write.
+    for usage in ctx.uses_after(ctx.text(token), parse.end_byte()) {
+        if usage != token
+            && !usage.parent().is_some_and(|p| {
+                p.kind() == "binary_expression"
+                    && p.named_children(&mut p.walk()).any(|n| n.kind() == "nil")
+            })
+        {
+            return None;
+        }
+    }
+    for usage in ctx.uses_after(ctx.text(holder), claims.end_byte()) {
+        let lookup = usage.parent()?;
+        if lookup.kind() != "index_expression"
+            || lookup.child_by_field_name("operand") != Some(usage)
+            || !lookup.child_by_field_name("index").is_some_and(|n| {
+                matches!(
+                    n.kind(),
+                    "raw_string_literal" | "interpreted_string_literal"
+                )
+            })
+        {
+            return None;
+        }
+        let values = lookup.parent()?;
+        if values.kind() != "expression_list"
+            || values.parent()?.child_by_field_name("right") != Some(values)
+        {
+            return None;
+        }
+    }
+    matches_input(*raw).then_some(())
+}
+
 /// Names holding an unverified token or its claims, with the byte after
 /// which they hold them.
 type Holders<'a> = SmallVec<[(&'a str, usize); 4]>;
