@@ -36,6 +36,9 @@ pub(super) const PATTERN: Pattern = Pattern {
     confidence: Confidence::High,
 };
 
+mod fixed_iv;
+pub(crate) use fixed_iv::{FixedIvs, STATIC_IV};
+
 /// The severity of a deprecated cipher constructor. The callee must be
 /// `pkg.F` with `pkg` a package qualifier no local declaration binds
 /// ([`crate::labels::go_package_call`]) and `pkg` names an import of one of
