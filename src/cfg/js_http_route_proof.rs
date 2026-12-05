@@ -1,5 +1,8 @@
 //! Identify request arguments passed by verified Express and Koa registrations.
 
+#[path = "js_session_fields.rs"]
+pub(super) mod session_fields;
+
 use std::collections::{HashMap, HashSet};
 
 use smallvec::SmallVec;
