@@ -1,7 +1,7 @@
 use super::anon_fn_name;
 use super::conditions::unwrap_parens;
 use crate::cfg::fast_kind::{FastKind, lookup_node};
-use crate::labels::{DataLabel, Kind, classify, lookup};
+use crate::labels::{Cap, DataLabel, Kind, classify, lookup};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use tree_sitter::Node;
@@ -244,15 +244,23 @@ pub(crate) fn root_member_receiver(n: Node, code: &[u8]) -> Option<String> {
     None
 }
 
-/// Callee text for a call's `function` node.  For JS/TS this applies
-/// [`js_canonical_callee`] first; every other case is the node's source
-/// text.
+/// Callee text for a call's `function` node. JS/TS applies [`js_canonical_callee`],
+/// and Java resolves standard `File` constructors to their qualified name.
 pub(crate) fn call_fn_callee_text(func: Node, lang: &str, code: &[u8]) -> Option<String> {
     if matches!(lang, "javascript" | "typescript" | "tsx") {
         let text = js_canonical_callee(func, code).or_else(|| text_of(func, code))?;
         return Some(js_json_call_as_send(func, text, code));
     }
-    text_of(func, code)
+    let text = text_of(func, code)?;
+    if lang == "java"
+        && func
+            .parent()
+            .is_some_and(|node| node.kind() == "object_creation_expression")
+        && super::java_type_refers_to(func, &text, "java.io.File", code)
+    {
+        return Some("java.io.File".to_string());
+    }
+    Some(text)
 }
 
 /// `res.json(x)` is not an XSS sink because it is sent as
@@ -275,22 +283,7 @@ fn js_json_call_as_send(func: Node, text: String, code: &[u8]) -> String {
 /// set in a different function (middleware) is not seen, so the JSON
 /// response there stays exempt.
 pub(crate) fn scope_sets_html_content_type(node: Node, code: &[u8]) -> bool {
-    let mut cur = node;
-    while let Some(parent) = cur.parent() {
-        cur = parent;
-        if matches!(
-            cur.fkind(),
-            "function_declaration"
-                | "function_expression"
-                | "function"
-                | "arrow_function"
-                | "method_definition"
-                | "generator_function_declaration"
-                | "generator_function"
-        ) {
-            break;
-        }
-    }
+    let cur = js_response_scope(node);
     let Some(src) = code.get(cur.start_byte()..cur.end_byte()) else {
         return false;
     };
@@ -312,6 +305,26 @@ pub(crate) fn scope_sets_html_content_type(node: Node, code: &[u8]) -> bool {
         }
     }
     false
+}
+
+pub(super) fn js_response_scope(node: Node) -> Node {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        cur = parent;
+        if matches!(
+            cur.fkind(),
+            "function_declaration"
+                | "function_expression"
+                | "function"
+                | "arrow_function"
+                | "method_definition"
+                | "generator_function_declaration"
+                | "generator_function"
+        ) {
+            break;
+        }
+    }
+    cur
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -362,6 +375,7 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
 
     let fluent = crate::labels::javascript::FLUENT_RESPONSE_METHODS;
     let mut link = object;
+    let mut fastify_serializer = false;
     // Bounded walk down the chain's receivers.
     for _ in 0..16 {
         let link_func = unwrap_parens(link.child_by_field_name("function")?);
@@ -371,7 +385,9 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
         let link_method = link_func
             .child_by_field_name("property")
             .and_then(|p| text_of(p, code))?;
-        if !fluent.contains(&link_method.as_str()) {
+        if link_method == "serializer" && method == "send" {
+            fastify_serializer = true;
+        } else if !fluent.contains(&link_method.as_str()) {
             return None;
         }
         let receiver = unwrap_parens(link_func.child_by_field_name("object")?);
@@ -382,6 +398,9 @@ pub(crate) fn js_canonical_callee(func: Node, code: &[u8]) -> Option<String> {
                     .chars()
                     .filter(|c| !c.is_whitespace())
                     .collect();
+                if fastify_serializer && root != "reply" {
+                    return None;
+                }
                 return Some(format!("{root}.{method}"));
             }
             _ => return None,
@@ -756,7 +775,14 @@ fn find_inner_call_impl<'a>(
                     _ => None,
                 };
                 if let Some(ref id) = ident
-                    && let Some(lbl) = classify(lang, id, extra)
+                    && let Some(lbl) = classify(lang, id, extra).or_else(|| {
+                        if lang == "python" {
+                            super::python_shapes::elementpath_selector_gate(c, code)
+                                .map(|g| g.label)
+                        } else {
+                            None
+                        }
+                    })
                     && accept(&lbl)
                 {
                     return Some((id.clone(), lbl, c));
@@ -1012,6 +1038,32 @@ pub(crate) fn member_expr_text_inner(n: Node, code: &[u8]) -> Option<String> {
     }
 }
 
+/// The object of a member access that names a read accessor of a map-like
+/// value (`headers.get`, `params.has`, `env.keys`), when that object is itself
+/// a plain member path.  `None` otherwise, including when the object is a call
+/// (`db.prepare(q).get`), whose callee may be the operation.
+fn read_accessor_object<'a>(member: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+    let prop = member
+        .child_by_field_name("property")
+        .or_else(|| member.child_by_field_name("attribute"))
+        .or_else(|| member.child_by_field_name("field"))?;
+    if !matches!(
+        text_of(prop, code)?.as_str(),
+        "get" | "getAll" | "has" | "keys" | "values" | "entries" | "items" | "forEach"
+    ) {
+        return None;
+    }
+    let obj = member
+        .child_by_field_name("object")
+        .or_else(|| member.child_by_field_name("value"))
+        .or_else(|| member.child_by_field_name("operand"))?;
+    matches!(
+        obj.fkind(),
+        "member_expression" | "attribute" | "selector_expression"
+    )
+    .then_some(obj)
+}
+
 /// Recursively search `n` for a member expression whose text classifies as a label.
 pub(crate) fn first_member_label(
     n: Node,
@@ -1019,6 +1071,16 @@ pub(crate) fn first_member_label(
     code: &[u8],
     extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> Option<DataLabel> {
+    first_member_label_with_node(n, lang, code, extra_labels).map(|(label, _)| label)
+}
+
+/// Like [`first_member_label`], with the AST node that supplied the label.
+pub(super) fn first_member_label_with_node<'a>(
+    n: Node<'a>,
+    lang: &str,
+    code: &[u8],
+    extra_labels: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<(DataLabel, Node<'a>)> {
     match n.fkind() {
         "member_expression" | "attribute" | "selector_expression" => {
             if let Some(full) = member_expr_text_full(n, code) {
@@ -1050,7 +1112,7 @@ pub(crate) fn first_member_label(
                             || (matches!(lbl, DataLabel::Source(_))
                                 && long_source_path_ok(candidate))
                         {
-                            return Some(lbl);
+                            return Some((lbl, n));
                         }
                     }
                     match candidate.rsplit_once('.') {
@@ -1058,6 +1120,14 @@ pub(crate) fn first_member_label(
                         None => break,
                     }
                 }
+            }
+            // `res.headers.get('content-type')` reads from the object.  A Sink
+            // the object names (`res.headers`, written as `res.headers[k] =
+            // v`) is not this operation, so as for a subscript read below only
+            // a Source on the object carries over.
+            if let Some(obj) = read_accessor_object(n, code) {
+                return first_member_label_with_node(obj, lang, code, extra_labels)
+                    .filter(|(label, _)| matches!(label, DataLabel::Source(_)));
             }
         }
         // PHP/Python/Ruby subscript access: `$_GET['cmd']`, `os.environ['KEY']`, `params[:cmd]`
@@ -1081,15 +1151,15 @@ pub(crate) fn first_member_label(
                 if let Some(txt) = text_of(obj, code)
                     && let Some(lbl @ DataLabel::Source(_)) = classify(lang, &txt, extra_labels)
                 {
-                    return Some(lbl);
+                    return Some((lbl, obj));
                 }
                 // Recurse into the object for nested member accesses, but
                 // keep the same Source-only restriction as above by passing
                 // through the dedicated source-only walker.
-                if let Some(lbl @ DataLabel::Source(_)) =
-                    first_member_label(obj, lang, code, extra_labels)
+                if let Some(source @ (DataLabel::Source(_), _)) =
+                    first_member_label_with_node(obj, lang, code, extra_labels)
                 {
-                    return Some(lbl);
+                    return Some(source);
                 }
             }
             // Suppress further descent into this subscript node, the outer
@@ -1112,29 +1182,32 @@ pub(crate) fn first_member_label(
     // page's own origin parts, which are not redirect input) must not hide a
     // full source later in the same expression, so keep scanning and union
     // the caps of every source seen.
-    let mut partial: Option<crate::labels::Cap> = None;
+    let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
-        let lbl = first_member_label(child, lang, code, extra_labels);
-        if assign_target == Some(child.id()) && !matches!(lbl, Some(DataLabel::Sink(_))) {
+        let label = first_member_label_with_node(child, lang, code, extra_labels);
+        if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
         }
-        match lbl {
-            Some(DataLabel::Source(c)) if c != crate::labels::Cap::all() => {
-                partial = Some(partial.map_or(c, |p| p | c));
+        match label {
+            Some((DataLabel::Source(c), member)) if c != Cap::all() => {
+                partial = Some(partial.map_or((c, member), |(caps, first)| (caps | c, first)));
             }
-            Some(DataLabel::Source(c)) => {
-                return Some(DataLabel::Source(partial.map_or(c, |p| p | c)));
+            Some((DataLabel::Source(c), member)) => {
+                return Some((
+                    DataLabel::Source(partial.map_or(c, |(caps, _)| caps | c)),
+                    member,
+                ));
             }
             Some(other) => {
                 return match partial {
-                    Some(p) => Some(DataLabel::Source(p)),
+                    Some((caps, member)) => Some((DataLabel::Source(caps), member)),
                     None => Some(other),
                 };
             }
             None => {}
         }
     }
-    partial.map(DataLabel::Source)
+    partial.map(|(caps, member)| (DataLabel::Source(caps), member))
 }
 
 /// Locate the inner sink CALL node whose `Sink` label [`first_member_label`]
@@ -2206,7 +2279,7 @@ pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
 #[cfg(feature = "dynamic")]
 /// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
 /// `x!`, `<T>x`) that do not change the runtime value.
-fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
+pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
     loop {
         let inner = match n.fkind() {
             "parenthesized_expression"

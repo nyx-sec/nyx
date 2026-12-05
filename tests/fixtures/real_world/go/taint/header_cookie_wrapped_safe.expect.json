@@ -1,0 +1,21 @@
+{
+  "description": "A typed cookie serialiser nested in a pass-through format call still cleans the Set-Cookie value, for the taint rule and for the structural unguarded-sink rule.",
+  "tags": ["taint", "go", "header", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [1, 13],
+      "notes": "the format call only appends a fixed attribute",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [1, 13],
+      "notes": "the structural rule sees the serialiser below the format call",
+      "must_not_match": true
+    }
+  ]
+}

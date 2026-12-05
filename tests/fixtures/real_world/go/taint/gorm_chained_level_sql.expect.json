@@ -1,0 +1,25 @@
+{
+  "description": "A GORM chain level after a gated head that takes SQL text of its own (Select) keeps the request value a payload",
+  "tags": [
+    "taint",
+    "sqli",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "Select splices col into the SELECT list"
+    }
+  ]
+}

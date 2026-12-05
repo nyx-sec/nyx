@@ -192,13 +192,65 @@ fn parse_group_call(node: Node<'_>, bytes: &[u8]) -> Option<(String, String, Vec
     }
     let arguments = node.child_by_field_name("arguments")?;
     let args = named_children(arguments);
-    let path = args
-        .first()
-        .and_then(|arg| string_literal_value(*arg, bytes))
-        .unwrap_or_default();
-    let middleware_calls = args[1..]
+    // A router group always takes a path prefix first. A zero-argument
+    // `Group()` is some other API (slog's `Value.Group()`), not a group.
+    let (prefix, middleware) = args.split_first()?;
+    let path = string_literal_value(*prefix, bytes).unwrap_or_default();
+    let middleware_calls = middleware
         .iter()
         .map(|arg| call_site_from_node(*arg, bytes))
         .collect();
     Some((base_name, path, middleware_calls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_analysis::config::build_auth_rules;
+    use crate::auth_analysis::extract::common::collect_top_level_units;
+    use crate::utils::config::Config;
+    use tree_sitter::Parser;
+
+    fn run(src: &str) -> AuthorizationModel {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let bytes = src.as_bytes();
+        let rules = build_auth_rules(&Config::default(), "go");
+        let mut model = AuthorizationModel {
+            lang: "go".into(),
+            ..Default::default()
+        };
+        collect_top_level_units(tree.root_node(), bytes, &rules, &mut model);
+        EchoExtractor.extract(&tree, bytes, Path::new("routes.go"), &rules, &mut model);
+        model
+    }
+
+    #[test]
+    fn zero_argument_group_is_not_a_router_group() {
+        let model = run(r#"package routes
+func attrs(v slog.Value, e *echo.Echo) {
+	g := v.Group()
+	g.GET("/items", listItems)
+	admin := e.Group("/admin", requireAdmin)
+	admin.GET("/reports", listReports)
+}
+func listItems(c echo.Context) error { return nil }
+func listReports(c echo.Context) error { return nil }
+"#);
+        let reports = model
+            .routes
+            .iter()
+            .find(|r| r.path == "/admin/reports")
+            .expect("group route registered under its prefix");
+        assert_eq!(reports.middleware, vec!["requireAdmin".to_string()]);
+        let items = model
+            .routes
+            .iter()
+            .find(|r| r.path == "/items")
+            .expect("route on a non-group receiver registered without a prefix");
+        assert!(items.middleware.is_empty());
+    }
 }

@@ -1,0 +1,24 @@
+{
+  "description": "A joined path checked against the root with a trailing separator is confined, so listing it with os.ReadDir is not path traversal.",
+  "tags": [
+    "taint",
+    "go",
+    "path-traversal",
+    "negative"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        1,
+        25
+      ],
+      "notes": "the prefix check confines the joined path",
+      "must_not_match": true
+    }
+  ]
+}

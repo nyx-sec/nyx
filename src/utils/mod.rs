@@ -15,6 +15,7 @@ pub mod analysis_options;
 pub mod config;
 pub mod detector_options;
 pub(crate) mod ext;
+pub(crate) mod java_resources;
 pub mod path;
 pub mod project;
 pub(crate) mod query_cache;

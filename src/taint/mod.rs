@@ -76,6 +76,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod backwards;
+pub mod charset_allowlist;
 pub mod domain;
 pub mod path_state;
 pub mod ssa_transfer;
@@ -632,11 +633,13 @@ fn analyse_file_with_lowered_inner(
     //    `--context-sensitive / --no-context-sensitive` CLI flag).
     let context_sensitive = crate::utils::analysis_options::current().context_sensitive;
     let inline_cache = std::cell::RefCell::new(std::collections::HashMap::new());
-    let callee_bodies_ref = if context_sensitive && !callee_bodies.is_empty() {
-        Some(callee_bodies)
-    } else {
-        None
-    };
+    // Python's returned-closure summaries also use each body's capture names.
+    let callee_bodies_ref =
+        if (context_sensitive || caller_lang == Lang::Python) && !callee_bodies.is_empty() {
+            Some(callee_bodies)
+        } else {
+            None
+        };
     let inline_cache_ref = if context_sensitive {
         Some(&inline_cache)
     } else {
@@ -1938,6 +1941,16 @@ fn analyse_multi_body(
                     }
                 }
             }
+            // A direct write also produces a coarse SSA value for its root.
+            // Only export the individual fields of records proven not to escape.
+            for (record, fields) in &file_cfg.isolated_module_record_fields {
+                keys.remove(&ssa_transfer::BindingKey::new(record, BodyId(0)));
+                keys.extend(
+                    fields
+                        .iter()
+                        .map(|field| ssa_transfer::BindingKey::new(field, BodyId(0))),
+                );
+            }
             keys
         };
 
@@ -2434,6 +2447,10 @@ pub(crate) fn extract_intra_file_ssa_summaries(
             || !summary.param_container_to_return.is_empty()
             || !summary.param_to_container_store.is_empty()
             || summary.return_abstract.is_some()
+            || summary
+                .return_type
+                .as_ref()
+                .is_some_and(|kind| kind.is_ldap_connection())
             || !summary.points_to.is_empty()
         {
             let key =
@@ -2654,6 +2671,10 @@ fn lower_all_functions_from_bodies_inner(
             // sees the entry classification through cross-file lookups.
             let mut summary = summary;
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
+            summary.java_constant_return_owner = file_cfg
+                .java_constant_return_owners
+                .get(&body.meta.id)
+                .cloned();
             #[cfg(feature = "dynamic")]
             // Always insert the summary, even when all fields are empty/default.
             // An empty summary tells resolve_callee "this function exists and has
@@ -2667,7 +2688,12 @@ fn lower_all_functions_from_bodies_inner(
             // for zero-param entry points so cross-file resolvers see it.
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
                 || summary.entry_kind.is_some()
+                || summary.java_constant_return_owner.is_some()
             {
                 summaries.insert(key.clone(), summary);
             }
@@ -2698,8 +2724,13 @@ fn lower_all_functions_from_bodies_inner(
             // for zero-param entry points so cross-file resolvers see it.
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
                 || summary.entry_kind.is_some()
                 || !summary.field_flow.is_empty()
+                || summary.java_constant_return_owner.is_some()
             {
                 summaries.insert(key.clone(), summary);
             }

@@ -1,0 +1,26 @@
+{
+  "description": "Past !(len_ok && name.chars().all(..)) the scan holds, so the name is one path component.",
+  "tags": [
+    "taint",
+    "negative",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true,
+      "notes": "The allow-list proves the value safe for this sink class."
+    }
+  ]
+}

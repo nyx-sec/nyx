@@ -1,13 +1,26 @@
 use crate::evidence::Confidence;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 
+pub(crate) const COOKIE_SECURE_RULE_ID: &str = "java.config.insecure_cookie_secure";
+
 /// Java AST patterns.
 ///
 /// Taint rules cover `Runtime.exec` (command injection) and
 /// `executeQuery`/`executeUpdate`/`prepareStatement` (SQL sinks).
 /// AST patterns here focus on **deserialization**, **reflection**,
-/// **SQL with concatenation** (Tier B heuristic), and **weak crypto**.
+/// **SQL with concatenation** (Tier B heuristic), **weak crypto**, and cookie settings.
 pub const PATTERNS: &[Pattern] = &[
+    Pattern {
+        id: COOKIE_SECURE_RULE_ID,
+        description: "Cookie has Secure explicitly disabled when passed to servlet addCookie",
+        query: r#"(method_invocation
+                     name: (identifier) @id (#eq? @id "addCookie"))
+                   @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::InsecureConfig,
+        confidence: Confidence::High,
+    },
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "java.deser.readobject",
@@ -160,6 +173,21 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
+    Pattern {
+        id: "java.crypto.math_random",
+        description: "java.lang.Math.random() is unsuitable for cryptographic use",
+        query: r#"(method_invocation
+                     object: [(identifier) (field_access)] @obj
+                       (#match? @obj "^(java[[:space:]]*[.][[:space:]]*lang[[:space:]]*[.][[:space:]]*)?Math$")
+                     name: (identifier) @id (#eq? @id "random")
+                     arguments: (argument_list) @args
+                       (#match? @args "^[(][[:space:]]*[)]$"))
+                   @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::Crypto,
+        confidence: Confidence::Medium,
+    },
     // Weak crypto algorithm passed to a `getInstance("…")` factory, keyed on
     // the algorithm string so the qualifier (`javax.crypto.Cipher` /
     // `java.security.MessageDigest` FQN or a bare class) does not matter — the
@@ -179,6 +207,9 @@ pub const PATTERNS: &[Pattern] = &[
     //     `"SHA1PRNG"` / `"HmacSHA1"` / `"SHA-256"` do NOT match).
     // `getInstance` with any of these is `Cipher`/`MessageDigest` by
     // construction; strong transforms (`AES/CBC`, `AES/GCM`, `SHA-256`) miss.
+    // The second match is for a local algorithm from a proven classpath
+    // resource. It omits @vuln so the diagnostic gate can distinguish it
+    // from the existing literal matches and resolve the algorithm first.
     Pattern {
         id: "java.crypto.weak_algorithm",
         description: "Cipher/MessageDigest.getInstance with a broken algorithm (DES/RC4/MD5/SHA-1)",
@@ -186,7 +217,11 @@ pub const PATTERNS: &[Pattern] = &[
                      name: (identifier) @id (#eq? @id "getInstance")
                      arguments: (argument_list
                        (string_literal) @alg (#match? @alg "(?i)(^.des/|^.(rc2|rc4|blowfish)|^.(md2|md4|md5|sha1|sha-1).$)")))
-                   @vuln"#,
+                   @vuln
+
+                   (method_invocation
+                     name: (identifier) @id (#eq? @id "getInstance")
+                     arguments: (argument_list . (identifier)))"#,
         severity: Severity::Medium,
         tier: PatternTier::A,
         category: PatternCategory::Crypto,

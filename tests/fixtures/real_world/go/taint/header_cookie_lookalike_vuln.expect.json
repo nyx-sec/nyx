@@ -1,0 +1,14 @@
+{
+  "description": "The cookie serialiser is recognised by the net/http import, not by the type name: a Cookie of another package keeps the header finding.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [13, 13],
+      "notes": "webhttp.Cookie is not a net/http cookie"
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "description": "A command variable initialised with a literal and assigned by a select receive, a range clause in a closure or a parenthesised target in a closure stays reported",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "the select case assigns the received request value to cmd"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        27,
+        27
+      ],
+      "evidence_contains": [],
+      "notes": "the range clause in the closure assigns cmd where its SSA definitions do not show it"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        34,
+        34
+      ],
+      "evidence_contains": [],
+      "notes": "the closure assigns cmd through a parenthesised target"
+    }
+  ]
+}

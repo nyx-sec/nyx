@@ -37,7 +37,7 @@ pub struct UnguardedSink;
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
 /// the finding to High via `sink_arg_is_source_derived`.
-fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
+pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
     info.taint
         .labels
         .iter()
@@ -59,7 +59,7 @@ fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
 /// while the structural rule still treats the fetch result as a source,
 /// which both defeats the constant-argument suppressions below and promotes
 /// the finding to High via `sink_arg_is_source_derived`.
-fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
+pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
     info.taint.labels.iter().any(DataLabel::is_attacker_source)
         && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
 }
@@ -103,6 +103,11 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         .unwrap_or_default();
     let sink_func = sink_info.ast.enclosing_func.as_deref();
 
+    // Rust path and method pseudo-uses (`rust_name_is_path_or_method`) are
+    // not skipped here: this trace matches names without reaching
+    // definitions, so a skipped `Stdio` would leave a shadowed or reassigned
+    // local judged by any constant definition of its name.  The SSA check
+    // below skips them with each operand resolved to its reaching definition.
     sink_info.taint.uses.iter().all(|u| {
         // Part of the callee name itself → not an argument, skip
         // Check both individual parts and the full dotted callee path
@@ -112,7 +117,10 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
         {
             return true;
         }
-        // One-hop trace: find the defining node in the same function
+        // One-hop trace: find the defining node in the same function.  A
+        // Rust `if` or `match` arm value is one of several values the name
+        // can take, so it proves nothing here; the SSA check below joins the
+        // arms.
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
             if info.ast.enclosing_func.as_deref() != sink_func {
@@ -121,7 +129,10 @@ pub(super) fn is_all_args_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bo
             if info.taint.defines.as_deref() == Some(u.as_str()) {
                 // If the defining node has no uses (pure constant) and is not
                 // a Source, the variable is constant.
-                if info.taint.uses.is_empty() && !node_introduces_untrusted_data(info) {
+                if info.taint.uses.is_empty()
+                    && !node_introduces_untrusted_data(info)
+                    && !info.value_arm
+                {
                     return true;
                 }
             }
@@ -168,7 +179,7 @@ fn ssa_all_sink_operands_constant(
     };
 
     let operand_const = |v: SsaValue| -> bool {
-        ssa_operand_constant(v, facts, ctx.cfg, callee_desc, callee_parts, outer_parts)
+        ssa_operand_constant(ctx, v, sink, facts, callee_desc, callee_parts, outer_parts)
     };
     let args_ok = args
         .iter()
@@ -206,12 +217,12 @@ fn ssa_all_sink_operands_const_or_param(ctx: &AnalysisContext, sink: NodeIndex) 
     };
 
     #[cfg(feature = "dynamic")]
-    if !func_body_has_named_const_assign(facts) {
+    if !func_body_has_named_const_assign(ctx, facts) {
         return false;
     }
 
     #[cfg(not(feature = "dynamic"))]
-    let gate = named_const_assigns(facts);
+    let gate = named_const_assigns(ctx, facts);
 
     #[cfg(not(feature = "dynamic"))]
     if gate == NamedConstAssigns::None {
@@ -606,10 +617,18 @@ fn sink_url_origin_locked(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap
 /// (`fn wrap(p) { sink(p) }` or `popen(buf, "r")` where `buf` is filled by
 /// `sprintf`), no such named const assignment exists and the suppression's
 /// rationale doesn't apply, so the bare-Param structural finding fires.
-fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
+fn func_body_has_named_const_assign(ctx: &AnalysisContext, facts: &BodyConstFacts) -> bool {
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| info.value_arm)
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
@@ -650,11 +669,19 @@ fn func_body_has_named_const_assign(facts: &BodyConstFacts) -> bool {
 /// if (c != null) c.close(); }`, where the copy runs when the acquire
 /// raises) does not count: the copy keeps a dead initialiser live, and that
 /// is no reassignment of a sink operand.
-fn named_const_assigns(facts: &BodyConstFacts) -> NamedConstAssigns {
+fn named_const_assigns(ctx: &AnalysisContext, facts: &BodyConstFacts) -> NamedConstAssigns {
     let mut nulls: Vec<SsaValue> = Vec::new();
     for block in &facts.ssa.blocks {
         for inst in &block.body {
-            if inst.var_name.is_none() {
+            // A Rust `if` or `match` arm literal (`let x = if c { "-a" } else
+            // { .. };`) picks one value among the arms and replaces none, so
+            // it is no evidence of the reassign-to-constant idiom.
+            if inst.var_name.is_none()
+                || ctx
+                    .cfg
+                    .node_weight(inst.cfg_node)
+                    .is_some_and(|info| info.value_arm)
+            {
                 continue;
             }
             let rhs_const = match &inst.op {
@@ -862,18 +889,37 @@ fn ssa_operand_const_or_param(
 /// fragment pseudo-use (not a real runtime value), or transitively composed
 /// of such operands.  Returns false for sources, parameters with non-callee
 /// names, `Varying` const-prop facts, and any unresolved definition.
+///
+/// Each value is walked with the CFG node whose uses produced it (the sink
+/// for its own operands, a defining call or assignment below it), so a
+/// pseudo-use is judged against the source text that recorded it.
 fn ssa_operand_constant(
+    ctx: &AnalysisContext,
     root: SsaValue,
+    sink: NodeIndex,
     facts: &BodyConstFacts,
-    cfg: &crate::cfg::Cfg,
     callee_desc: &str,
     callee_parts: &[&str],
     outer_parts: &[&str],
 ) -> bool {
-    let mut visited: HashSet<SsaValue> = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(v) = stack.pop() {
-        if !visited.insert(v) {
+    let cfg = ctx.cfg;
+    let mut visited: HashSet<(SsaValue, Option<NodeIndex>)> = HashSet::new();
+    let mut stack = vec![(root, Some(sink))];
+    while let Some((v, use_node)) = stack.pop() {
+        if !visited.insert((v, use_node)) {
+            continue;
+        }
+        // A name the node only passes to calls that return a literal on
+        // every path (`CallMeta::constant_call_uses`) does not reach the
+        // node's value, whatever it holds.
+        if let Some(n) = use_node
+            && let Some(name) = facts
+                .ssa
+                .value_defs
+                .get(v.0 as usize)
+                .and_then(|d| d.var_name.as_deref())
+            && passed_only_to_constant_calls(cfg, n, name)
+        {
             continue;
         }
         match facts.const_values.get(&v) {
@@ -906,28 +952,35 @@ fn ssa_operand_constant(
         {
             return false;
         }
+        // Operands of a call or assignment are judged against that node's
+        // text.  Phi inputs and receivers carry data, so they get no node.
         match &inst.op {
             SsaOp::Const(_) => {}
-            SsaOp::Assign(vals) => stack.extend(vals.iter().copied()),
-            SsaOp::Phi(ops) => stack.extend(ops.iter().map(|(_, v)| *v)),
+            SsaOp::Assign(vals) => stack.extend(vals.iter().map(|v| (*v, Some(cfg_node)))),
+            SsaOp::Phi(ops) => stack.extend(ops.iter().map(|(_, v)| (*v, None))),
             SsaOp::Call { args, receiver, .. } => {
                 for group in args {
-                    stack.extend(group.iter().copied());
+                    stack.extend(group.iter().map(|v| (*v, Some(cfg_node))));
                 }
                 if let Some(r) = receiver {
-                    stack.push(*r);
+                    stack.push((*r, None));
                 }
             }
             SsaOp::Param { .. } | SsaOp::SelfParam | SsaOp::CatchParam | SsaOp::Source => {
                 // Only acceptable when the param's `var_name` is a callee
                 // fragment, i.e. an identifier that only appears because
                 // the CFG recorded name components of the dotted/chained
-                // callee as uses.  Real parameters and sources are dynamic.
+                // callee as uses, or path / method syntax in the node that
+                // read it.  Real parameters and sources are dynamic.
                 let name = inst.var_name.as_deref().unwrap_or("");
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
                 }
-                if !is_callee_fragment(name, callee_desc, callee_parts, outer_parts) {
+                let syntax_only = use_node.is_some_and(|n| {
+                    rust_name_is_path_or_method(ctx.lang, name, node_text(cfg, ctx.source_bytes, n))
+                });
+                if !syntax_only && !is_callee_fragment(name, callee_desc, callee_parts, outer_parts)
+                {
                     return false;
                 }
             }
@@ -937,10 +990,60 @@ fn ssa_operand_constant(
             SsaOp::Undef => {}
             // FieldProj: structural field read; constness reduces to the
             // receiver's constness.
-            SsaOp::FieldProj { receiver, .. } => stack.push(*receiver),
+            SsaOp::FieldProj { receiver, .. } => stack.push((*receiver, None)),
         }
     }
     true
+}
+
+/// True when node `n` passes `name` only to calls that return a literal on
+/// every path (`CallMeta::constant_call_uses`) and reads no copy of it
+/// anywhere else.
+///
+/// Operands are matched to that list by the variable name of their SSA
+/// value, and copy propagation gives a copy the value of what it copied: in
+/// `let alias = &cmd; Command::new(alias).arg(fixed(&cmd))` the operand read
+/// through `alias` is the value named `cmd`.  So the name only qualifies
+/// when no other name the node reads may be such a copy: none is defined
+/// from `name` by another node, directly or through other names defined
+/// from it.  A field write (`o.f = cmd`) also rebinds every prefix of the
+/// path (`o`).  The node's own definition is left out: it is computed from
+/// the node's expression, where `name` only feeds the constant calls, so it
+/// is no copy of `name`.
+fn passed_only_to_constant_calls(cfg: &crate::cfg::Cfg, n: NodeIndex, name: &str) -> bool {
+    let info = &cfg[n];
+    let only_inside = &info.call.constant_call_uses;
+    if !only_inside.iter().any(|u| u == name) {
+        return false;
+    }
+    let mut derived: Vec<&str> = vec![name];
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for idx in cfg.node_indices() {
+            let d = &cfg[idx];
+            if idx == n || !d.taint.uses.iter().any(|u| derived.contains(&u.as_str())) {
+                continue;
+            }
+            for def in d.taint.defines.iter().chain(&d.taint.extra_defines) {
+                let mut path = def.as_str();
+                loop {
+                    if !derived.contains(&path) {
+                        derived.push(path);
+                        grew = true;
+                    }
+                    match path.rfind('.') {
+                        Some(dot) => path = &path[..dot],
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    info.taint
+        .uses
+        .iter()
+        .all(|u| only_inside.contains(u) || !derived.contains(&u.as_str()))
 }
 
 fn is_callee_fragment(
@@ -969,7 +1072,168 @@ fn is_callee_fragment(
     false
 }
 
-fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
+/// Source text of a CFG node, empty when the span is out of range.
+fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [u8] {
+    let (start, end) = cfg[node].ast.span;
+    src.get(start..end).unwrap_or(&[])
+}
+
+/// True when `name` is a use the CFG recorded only because of Rust syntax
+/// inside `text`, the source of the node that reads it, so it stands for no
+/// runtime value of its own.
+///
+/// The use collector keeps every identifier under a call, so the method in
+/// `"ls".to_string()` and the type in `.stdout(Stdio::piped())` become uses.
+/// Nothing assigns them, so SSA lowers them as free parameters and the
+/// constant-argument checks would count them as runtime inputs.  Three shapes
+/// qualify.  A method name called right after `.` (`x.trim()`,
+/// `n.parse::<u32>()`): the call's value comes from its receiver and its
+/// arguments, which are operands of their own.  The dotted path of a method
+/// called on a literal (`"ls".to_string`): its receiver is a constant.  A
+/// segment of a call to [`RUST_CONSTANT_STDIO_CTORS`]: those take no input and
+/// pick a fixed stream mode.  A dotted path on any other receiver stays, since
+/// it can be the only use that carries the receiver (`self` is not recorded
+/// on its own in `self.program()`).  Any other path call
+/// (`input::read_line()`, `Self::cmd()`) keeps its names, because they stand
+/// for a call whose result is unknown.
+///
+/// The name qualifies only when every occurrence in `text` has one of these
+/// shapes, so a local that also appears as a real operand is kept.  Nothing
+/// qualifies in a node that reads `self`: the use collector does not record
+/// Rust `self`, so in `Command::new(self.program()).stdout(Stdio::null())` a
+/// pseudo-use is the only operand that keeps the node from looking constant.
+fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
+    if lang != Lang::Rust || name.is_empty() || reads_rust_self(text) {
+        return false;
+    }
+    let needle = name.as_bytes();
+    let dotted = needle.contains(&b'.');
+    if dotted && !starts_with_rust_literal(needle) {
+        return false;
+    }
+    let mut seen = false;
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], needle) {
+        let start = from + off;
+        let end = start + needle.len();
+        from = start + 1;
+        let starts_mid_ident =
+            is_rust_ident_byte(needle[0]) && start > 0 && is_rust_ident_byte(text[start - 1]);
+        let ends_mid_ident = is_rust_ident_byte(needle[needle.len() - 1])
+            && text.get(end).is_some_and(|b| is_rust_ident_byte(*b));
+        if starts_mid_ident || ends_mid_ident {
+            continue;
+        }
+        seen = true;
+        let before = text[..start].trim_ascii_end();
+        let after = text[end..].trim_ascii_start();
+        // `.name(` or the turbofish `.name::<T>(`.
+        let called = after.starts_with(b"(")
+            || after
+                .strip_prefix(b"::")
+                .is_some_and(|r| r.trim_ascii_start().starts_with(b"<"));
+        let method_call =
+            called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
+        if !(method_call || (!dotted && in_constant_stdio_ctor_call(text, start, end))) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// `std::process::Stdio` constructors that take no input and return a fixed
+/// stream mode, so their result is a constant.
+const RUST_CONSTANT_STDIO_CTORS: &[&str] = &["piped", "null", "inherit"];
+
+fn is_rust_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// True when `text` holds the token `self` other than as a `self::` module
+/// path.  Erring towards true only keeps more uses.
+fn reads_rust_self(text: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(off) = find_subslice(&text[from..], b"self") {
+        let start = from + off;
+        let end = start + 4;
+        from = end;
+        let bounded = (start == 0 || !is_rust_ident_byte(text[start - 1]))
+            && text.get(end).is_none_or(|b| !is_rust_ident_byte(*b));
+        if bounded && !text[end..].trim_ascii_start().starts_with(b"::") {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `s` starts with a Rust string, byte string, raw string, char or
+/// number literal.  A raw identifier (`r#type`) is not a literal.
+fn starts_with_rust_literal(s: &[u8]) -> bool {
+    let s = s.strip_prefix(b"b").unwrap_or(s);
+    if let Some(raw) = s.strip_prefix(b"r") {
+        let hashes = raw.iter().take_while(|b| **b == b'#').count();
+        return raw.get(hashes) == Some(&b'"');
+    }
+    matches!(s.first(), Some(b'"' | b'\'' | b'0'..=b'9'))
+}
+
+/// True when the identifier at `text[start..end]` is a segment of a path call
+/// `[std::process::]Stdio::<ctor>()` with `<ctor>` one of
+/// [`RUST_CONSTANT_STDIO_CTORS`] and an empty argument list.
+fn in_constant_stdio_ctor_call(text: &[u8], start: usize, end: usize) -> bool {
+    // Segments to the left, nearest first.
+    let mut left: Vec<&[u8]> = Vec::new();
+    let mut at = start;
+    while let Some(rest) = text[..at].trim_ascii_end().strip_suffix(b"::") {
+        let rest = rest.trim_ascii_end();
+        let seg_start = rest
+            .iter()
+            .rposition(|b| !is_rust_ident_byte(*b))
+            .map_or(0, |i| i + 1);
+        if seg_start == rest.len() {
+            return false;
+        }
+        left.push(&rest[seg_start..]);
+        at = seg_start;
+    }
+    let mut path: Vec<&[u8]> = left.into_iter().rev().collect();
+    path.push(&text[start..end]);
+    // Segments to the right, then the argument list.
+    let mut after = &text[end..];
+    while let Some(rest) = after.trim_ascii_start().strip_prefix(b"::") {
+        let rest = rest.trim_ascii_start();
+        let seg_len = rest
+            .iter()
+            .position(|b| !is_rust_ident_byte(*b))
+            .unwrap_or(rest.len());
+        if seg_len == 0 {
+            return false;
+        }
+        path.push(&rest[..seg_len]);
+        after = &rest[seg_len..];
+    }
+    let empty_args = after
+        .trim_ascii_start()
+        .strip_prefix(b"(")
+        .is_some_and(|r| r.trim_ascii_start().starts_with(b")"));
+    let Some((ctor, ty)) = path.split_last() else {
+        return false;
+    };
+    const STDIO_PATHS: &[&[&str]] = &[
+        &["Stdio"],
+        &["process", "Stdio"],
+        &["std", "process", "Stdio"],
+    ];
+    empty_args
+        && RUST_CONSTANT_STDIO_CTORS
+            .iter()
+            .any(|c| c.as_bytes() == *ctor)
+        && STDIO_PATHS.iter().any(|p| {
+            p.len() == ty.len() && p.iter().zip(ty).all(|(seg, got)| seg.as_bytes() == *got)
+        })
+}
+
+pub(super) fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate::ssa::SsaInst> {
     let def = ssa.value_defs.get(v.0 as usize)?;
     let block = ssa.blocks.get(def.block.0 as usize)?;
     block
@@ -1024,6 +1288,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
                 .collect()
         })
         .unwrap_or_default();
+    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
     let is_real_arg = |v: SsaValue| -> bool {
         let Some(def) = find_inst(&facts.ssa, v) else {
@@ -1037,6 +1302,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             SsaOp::Param { .. } => {
                 let name = def.var_name.as_deref().unwrap_or("");
                 !is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
+                    && !rust_name_is_path_or_method(ctx.lang, name, sink_text)
             }
             // Constant string literals used as inline args (e.g. `"listener"`,
             // `"-c"`) are not user-controlled, treat as non-real for the
@@ -1329,6 +1595,7 @@ fn sink_args_numeric_confined(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .collect()
         })
         .unwrap_or_default();
+    let sink_text = node_text(ctx.cfg, ctx.source_bytes, sink);
 
     // A "real" arg is a non-constant, non-callee-fragment SSA value.  Its
     // var_name must be listed in `numeric_confined_uses`; otherwise the sink
@@ -1345,6 +1612,7 @@ fn sink_args_numeric_confined(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
         let name = def.var_name.as_deref().unwrap_or("");
         if matches!(def.op, SsaOp::Param { .. })
             && (is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
+                || rust_name_is_path_or_method(ctx.lang, name, sink_text)
                 || sink_info
                     .format_macro_method_idents
                     .iter()
@@ -2976,6 +3244,44 @@ fn cond_indirect_validator_callee(
     crate::ssa::type_facts::classify_input_validator_callee(callee).map(|_| callee.to_string())
 }
 
+/// Guard caps of the Rust per-character allow-list bound to the condition's lone
+/// variable (`let ok = name.chars().all(..); if !ok`), taken from the
+/// textually last same-function definition of that variable before the
+/// condition, which must be the binding itself, and whether the scan passes
+/// on the condition's TRUE edge.  The condition must be the flag itself
+/// (`ok`, `!ok`), not a call or comparison that merely reads it.
+fn cond_charset_binding_caps(
+    info: &crate::cfg::NodeInfo,
+    ctx: &AnalysisContext,
+) -> Option<(Cap, bool)> {
+    if ctx.lang != Lang::Rust {
+        return None;
+    }
+    let [var] = info.condition_vars.as_slice() else {
+        return None;
+    };
+    let flag_negated = crate::taint::charset_allowlist::bool_var_test_negated(
+        info.condition_text.as_deref()?,
+        var,
+    )?;
+    let func = info.ast.enclosing_func.as_deref();
+    let mut best: Option<&crate::cfg::NodeInfo> = None;
+    for nidx in ctx.cfg.node_indices() {
+        let n = &ctx.cfg[nidx];
+        if n.taint.defines.as_deref() != Some(var.as_str())
+            || n.ast.enclosing_func.as_deref() != func
+            || n.ast.span.0 >= info.ast.span.0
+        {
+            continue;
+        }
+        if best.is_none_or(|b| b.ast.span.0 < n.ast.span.0) {
+            best = Some(n);
+        }
+    }
+    let binding = best?.charset_binding.as_deref()?;
+    (binding.result_var == *var).then_some((binding.guard_caps, flag_negated == binding.negated))
+}
+
 /// Behaviour-based path-confinement guard recognition for
 /// `cfg-unguarded-sink`.
 ///
@@ -3514,6 +3820,25 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
                     result.push((idx, Cap::OPEN_REDIRECT));
                 } else if kind == PredicateKind::HostDenylistRejected {
                     result.push((idx, Cap::SSRF));
+                } else if kind == PredicateKind::CharsetAllowlist {
+                    // Rust per-character allow-list: guards only the sink
+                    // classes its admitted set is safe for, from the first
+                    // node on the edge where every character passed.  The
+                    // condition text counts every `!` and `== false`.  An
+                    // option prefix (`-`) does not void SHELL_ESCAPE here.
+                    if let Some(check) =
+                        crate::taint::charset_allowlist::rust_chars_all_check(cond_text)
+                        && let Some(succ) = sole_successor_on_edge(idx, !check.negated, ctx)
+                    {
+                        result.push((succ, check.guard_caps));
+                    }
+                } else if kind == PredicateKind::Unknown
+                    && let Some((caps, passes_on_true)) = cond_charset_binding_caps(info, ctx)
+                {
+                    // `let ok = name.chars().all(..); if !ok { return }`.
+                    if let Some(succ) = sole_successor_on_edge(idx, passes_on_true, ctx) {
+                        result.push((succ, caps));
+                    }
                 } else if cond_indirect_validator_callee(info, ctx).is_some() {
                     // Indirect-validator pattern:
                     //   const err = validate(x); if (err) throw …;
@@ -3645,7 +3970,14 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
 /// sanitizers such as `escapeHtml` or `DOMPurify.sanitize` count.
 fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Cap {
     let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
-    let mut caps = Cap::empty();
+    let info = &ctx.cfg[sink];
+    let mut caps = if info.call.nested_calls.as_ref().is_some_and(|t| {
+        t.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+    }) {
+        Cap::HEADER_INJECTION
+    } else {
+        Cap::empty()
+    };
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
@@ -3828,6 +4160,10 @@ fn sink_payload_uses(lang: Lang, info: &crate::cfg::NodeInfo) -> Option<SmallVec
 /// keeps the `.on` arguments while the SSRF gate is `http.get`'s), the two
 /// only line up if the outer call is itself the gated sink (`fetch(url, {body:
 /// JSON.stringify(..)})`).  A hoisted callback sink keeps its own positions.
+///
+/// Go `db.QueryRow(q, v).Scan(&x)` is rebound together with its arguments:
+/// when the callee is a call on the outer callee's receiver chain, the node
+/// records that call's arguments, so its positions line up.
 fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
     if info.call.hoisted_sink.is_some() {
         return false;
@@ -3837,6 +4173,13 @@ fn payload_positions_aligned(lang: Lang, info: &crate::cfg::NodeInfo) -> bool {
         Some(outer) => {
             !crate::labels::classify_gated_sink(lang.as_str(), outer, |_| None, |_| None, |_| true)
                 .is_empty()
+                || (lang == Lang::Go
+                    && info.call.callee.as_deref().is_some_and(|callee| {
+                        let outer: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+                        outer
+                            .strip_prefix(callee)
+                            .is_some_and(|rest| rest.starts_with('('))
+                    }))
         }
     }
 }
@@ -3849,10 +4192,37 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
     let sink_func = sink_info.ast.enclosing_func.as_deref();
 
     // Collect the variables the sink reads at its payload positions.
-    let payload_uses = sink_payload_uses(ctx.lang, sink_info);
+    let payload_uses = if sink_caps == Cap::HTML_ESCAPE
+        && let Some(body) = &sink_info.call.flask_html_body_uses
+    {
+        Some(body.iter().map(String::as_str).collect())
+    } else {
+        sink_payload_uses(ctx.lang, sink_info)
+    };
     let reaches_payload = |name: &str| match &payload_uses {
         Some(uses) => uses.contains(&name),
         None => sink_info.taint.uses.iter().any(|u| u == name),
+    };
+    // A Go template sink reads only its template text and file paths, the
+    // spans its nested call tree records.  A source elsewhere in the
+    // statement (the template name, the `Execute` data) is not its payload,
+    // mirroring the taint engine's nested-source scoping.
+    let template_inputs = sink_info
+        .call
+        .nested_calls
+        .as_deref()
+        .map(|tree| tree.sink_inputs.as_slice())
+        .filter(|spans| !spans.is_empty());
+    let feeds_template = |info: &crate::cfg::NodeInfo, spans: &[(usize, usize)]| {
+        let (start, end) = info.ast.span;
+        spans.iter().any(|&(s, e)| s <= start && end <= e)
+            || info.taint.defines.as_deref().is_some_and(|def| {
+                sink_info
+                    .call
+                    .sink_reaching_uses
+                    .as_deref()
+                    .is_some_and(|uses| uses.iter().any(|u| u == def))
+            })
     };
 
     // Walk all nodes in the same function looking for Source nodes that define
@@ -3874,6 +4244,26 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .labels
                 .iter()
                 .any(|l| matches!(l, DataLabel::Source(bits) if bits.intersects(sink_caps)))
+        {
+            continue;
+        }
+        if let Some(spans) = template_inputs {
+            if feeds_template(info, spans) {
+                return true;
+            }
+            continue;
+        }
+        // A Rust binding the compiler holds to a number or a boolean
+        // (`let id: u64 = ..`, a `Path<u32>` extractor) carries no payload
+        // into the sinks the taint engine clears for scalars.
+        if ctx.lang == Lang::Rust
+            && crate::ssa::type_facts::SCALAR_SAFE_SINK_CAPS.contains(sink_caps)
+            && matches!(
+                info.decl_type,
+                Some(
+                    crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool
+                )
+            )
         {
             continue;
         }
@@ -3949,6 +4339,17 @@ fn ident_bound_to_constant(ctx: &AnalysisContext, sink_func: Option<&str>, name:
 /// per-body SSA facts do not resolve, and the bind values sit outside the
 /// payload.
 fn sink_payload_uses_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
+    sink_payload_uses_constant_with(ctx, sink, &|_| false)
+}
+
+/// [`sink_payload_uses_constant`] with `constant_arg` deciding a payload
+/// argument that reads no name and is no string literal, such as a Go
+/// composite literal of literals, which takes the syntax tree to see.
+pub(super) fn sink_payload_uses_constant_with(
+    ctx: &AnalysisContext,
+    sink: NodeIndex,
+    constant_arg: &dyn Fn(usize) -> bool,
+) -> bool {
     let info = &ctx.cfg[sink];
     let positions = match info.call.sink_payload_args.as_deref() {
         Some(p) if !p.is_empty() && payload_positions_aligned(ctx.lang, info) => p,
@@ -3961,7 +4362,7 @@ fn sink_payload_uses_constant(ctx: &AnalysisContext, sink: NodeIndex) -> bool {
             Some(uses) if !uses.is_empty() => uses
                 .iter()
                 .all(|u| ident_bound_to_constant(ctx, sink_func, u)),
-            Some(_) => literal,
+            Some(_) => literal || constant_arg(pos),
             None => false,
         }
     })
@@ -4661,11 +5062,23 @@ impl CfgAnalysis for UnguardedSink {
             // LOW: wrapper function (param-only, non-entrypoint)
 
             let has_taint = taint_confirms_sink(ctx, *sink);
+            // MongoDB interprets query structure. An unguarded Find alone is a
+            // routine read, and the SSA flow carries the structural evidence.
+            if !has_taint && sink_caps == Cap::NOSQL_QUERY {
+                continue;
+            }
             let source_derived = sink_arg_is_source_derived(ctx, *sink, sink_caps);
 
             // If sink args are all constants (including one-hop constant bindings)
             // and taint didn't confirm, this is a false positive, skip it.
             if is_all_args_constant(ctx, *sink) && !has_taint {
+                continue;
+            }
+
+            // A Go decode into a dynamic target is a weakness only for an
+            // untrusted document; without a taint flow the bytes are the
+            // program's own (a config file, a cache entry).
+            if !has_taint && sink_info.call.go_decode_target.is_some() {
                 continue;
             }
 
@@ -5156,6 +5569,78 @@ mod guard_suffix_boundary_tests {
             "validate"
         ));
         assert!(!suffix_matches_at_leaf_boundary("os.system", "quote"));
+    }
+}
+
+#[cfg(test)]
+mod rust_syntax_name_tests {
+    use super::rust_name_is_path_or_method;
+    use crate::symbol::Lang;
+
+    fn syntax_only(name: &str, text: &str) -> bool {
+        rust_name_is_path_or_method(Lang::Rust, name, text.as_bytes())
+    }
+
+    #[test]
+    fn constant_stdio_ctors_and_method_names_are_syntax() {
+        let sink = "Command::new(\"df\")\n    .stdout(Stdio::piped())\n    .stderr(Stdio::null())";
+        assert!(syntax_only("Stdio", sink));
+        assert!(syntax_only("null", sink));
+        let full = "c.stdin(std::process::Stdio::inherit())";
+        assert!(syntax_only("std", full));
+        assert!(syntax_only("process", full));
+        assert!(syntax_only("Stdio", full));
+        assert!(syntax_only("parse", "n.parse::<u32>()"));
+        let def = "cmd = \"ls\".to_string()";
+        assert!(syntax_only("to_string", def));
+        assert!(syntax_only("\"ls\".to_string", def));
+    }
+
+    #[test]
+    fn value_occurrences_are_operands() {
+        assert!(!syntax_only(
+            "cmd",
+            "Command::new(&cmd).stdout(Stdio::piped())"
+        ));
+        // A local that also appears as a qualifier elsewhere stays an operand.
+        assert!(!syntax_only("io", "Command::new(io).stdin(io::stdin())"));
+        assert!(!syntax_only("user", "user.to_string()"));
+        // A dotted path keeps its receiver unless the receiver is a literal:
+        // `self` is not recorded as a use of its own.
+        assert!(!syntax_only("self.program", "Command::new(self.program())"));
+        assert!(!syntax_only("user.to_string", "user.to_string()"));
+        assert!(!syntax_only("r#type.trim", "r#type.trim()"));
+        assert!(syntax_only("b\"ls\".to_vec", "b\"ls\".to_vec()"));
+        // `self` is never a recorded use, so a node reading it keeps all.
+        let on_self = "Command::new(self.program()).stdout(Stdio::null())";
+        assert!(!syntax_only("Stdio", on_self));
+        assert!(!syntax_only("program", on_self));
+        assert!(syntax_only(
+            "Stdio",
+            "Command::new(self::PROG).stdout(Stdio::null())"
+        ));
+        assert!(!syntax_only("f", "0..f(x)"));
+        assert!(!syntax_only("run", "run(x)"));
+        // Absent names and other languages are never skipped.
+        assert!(!syntax_only("Stdio", "Command::new(x)"));
+        assert!(!rust_name_is_path_or_method(
+            Lang::Cpp,
+            "Stdio",
+            b"Stdio::piped()"
+        ));
+    }
+
+    #[test]
+    fn other_path_calls_stand_for_their_result() {
+        // The path names a call whose value is unknown.
+        assert!(!syntax_only("input", ".arg(input::read_line())"));
+        assert!(!syntax_only("Self", ".arg(Self::user_cmd())"));
+        assert!(!syntax_only("env", "std::env::args().nth(1)"));
+        assert!(!syntax_only("error", "super::Response::error(&e)"));
+        // `Stdio::from` carries its argument, so it is not a constant.
+        assert!(!syntax_only("Stdio", ".stdin(Stdio::from(file))"));
+        assert!(!syntax_only("Stdio", ".stdout(Stdio::piped(x))"));
+        assert!(!syntax_only("Stdio", ".stdout(MyStdio::Stdio::piped())"));
     }
 }
 
