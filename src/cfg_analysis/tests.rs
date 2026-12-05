@@ -4787,6 +4787,28 @@ fn go_error_fallthrough_lines(src: &[u8]) -> usize {
 }
 
 #[test]
+fn go_error_fallthrough_distinguishes_expected_recovery_from_unhandled_error() {
+    let source = br#"package sample
+import ("errors"; "os")
+func createMissing(path string, expected error) {
+    _, err := os.Stat(path)
+    if err != nil {
+        if !errors.Is(err, expected) { return }
+    } else { return }
+    os.Create(path)
+}
+func readUnchecked(path string, err error, disabled bool) {
+    if err != nil {
+        if disabled { return }
+    } else { return }
+    os.ReadFile(path)
+}
+"#;
+    let lines = error_fallthrough_file_lines(source, "go", go_lang());
+    assert_eq!(lines, vec![11]);
+}
+
+#[test]
 fn go_err_nil_success_check_without_else_does_not_fire() {
     let src = br#"
         package main

@@ -57,7 +57,7 @@ impl Indexer {
     /// Load every SSA function summary for this project.
     ///
     /// Returns rows with full metadata for `FuncKey` reconstruction:
-    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, SsaFuncSummary)`.
+    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, SsaFuncSummary)`.
     pub fn load_all_ssa_summaries(
         &self,
     ) -> NyxResult<
@@ -70,12 +70,13 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
+            Option<u32>,
             crate::summary::ssa_summary::SsaFuncSummary,
         )>,
     > {
         let mut stmt = self.c().prepare(
             "SELECT file_path, name, lang, arity, namespace,
-                    container, disambig, kind, summary
+                    container, disambig, kind, summary, NULLIF(variadic_min_arity, -1)
              FROM ssa_function_summaries WHERE project = ?1",
         )?;
 
@@ -89,6 +90,7 @@ impl Indexer {
             Option<i64>,
             String,
             String,
+            Option<u32>,
         )> = stmt
             .query_map([&self.project], |row| {
                 Ok((
@@ -101,6 +103,7 @@ impl Indexer {
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, Option<u32>>(9)?,
                 ))
             })?
             .filter_map(|r| match r {
@@ -117,7 +120,18 @@ impl Indexer {
             let results: Vec<_> = rows
                 .par_iter()
                 .filter_map(
-                    |(fp, name, lang, arity, ns, container, disambig, kind, json)| {
+                    |(
+                        fp,
+                        name,
+                        lang,
+                        arity,
+                        ns,
+                        container,
+                        disambig,
+                        kind,
+                        json,
+                        variadic_min_arity,
+                    )| {
                         serde_json::from_str::<crate::summary::ssa_summary::SsaFuncSummary>(json)
                             .map_err(|e| {
                                 tracing::warn!("failed to deserialize SSA summary JSON: {e}");
@@ -134,6 +148,7 @@ impl Indexer {
                                     container.clone(),
                                     disambig.map(|d| d as u32),
                                     crate::symbol::FuncKind::from_slug(kind),
+                                    *variadic_min_arity,
                                     s,
                                 )
                             })
@@ -143,7 +158,9 @@ impl Indexer {
             Ok(results)
         } else {
             let mut out = Vec::with_capacity(rows.len());
-            for (fp, name, lang, arity, ns, container, disambig, kind, json) in &rows {
+            for (fp, name, lang, arity, ns, container, disambig, kind, json, variadic_min_arity) in
+                &rows
+            {
                 match serde_json::from_str::<crate::summary::ssa_summary::SsaFuncSummary>(json) {
                     Ok(s) => {
                         out.push((
@@ -155,6 +172,7 @@ impl Indexer {
                             container.clone(),
                             disambig.map(|d| d as u32),
                             crate::symbol::FuncKind::from_slug(kind),
+                            *variadic_min_arity,
                             s,
                         ));
                     }
@@ -226,7 +244,7 @@ impl Indexer {
                      FROM function_summaries f
                      WHERE f.project = s.project AND f.file_path = s.file_path
                        AND f.name = s.name AND f.container = s.container AND f.arity = s.arity
-                       AND f.disambig IS s.disambig AND f.kind = s.kind AND f.lang = s.lang
+                       AND f.variadic_min_arity = s.variadic_min_arity AND f.disambig IS s.disambig AND f.kind = s.kind AND f.lang = s.lang
                        AND f.file_hash = s.file_hash)
                  FROM ssa_function_summaries s
                  WHERE s.id = ?1 AND s.project = ?2 AND s.file_path = ?3",
@@ -240,7 +258,7 @@ impl Indexer {
     /// Load every `AuthCheckSummary` for this project.
     ///
     /// Returns rows with full metadata for `FuncKey` reconstruction:
-    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, AuthCheckSummary)`.
+    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, AuthCheckSummary)`.
     pub fn load_all_auth_summaries(
         &self,
     ) -> NyxResult<
@@ -253,12 +271,13 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
+            Option<u32>,
             crate::auth_analysis::model::AuthCheckSummary,
         )>,
     > {
         let mut stmt = self.c().prepare(
             "SELECT file_path, name, lang, arity, namespace,
-                    container, disambig, kind, summary
+                    container, disambig, kind, summary, NULLIF(variadic_min_arity, -1)
              FROM auth_check_summaries WHERE project = ?1",
         )?;
 
@@ -272,6 +291,7 @@ impl Indexer {
             Option<i64>,
             String,
             String,
+            Option<u32>,
         )> = stmt
             .query_map([&self.project], |row| {
                 Ok((
@@ -284,6 +304,7 @@ impl Indexer {
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, Option<u32>>(9)?,
                 ))
             })?
             .filter_map(|r| match r {
@@ -296,7 +317,9 @@ impl Indexer {
             .collect();
 
         let mut out = Vec::with_capacity(rows.len());
-        for (fp, name, lang, arity, ns, container, disambig, kind, json) in &rows {
+        for (fp, name, lang, arity, ns, container, disambig, kind, json, variadic_min_arity) in
+            &rows
+        {
             match serde_json::from_str::<crate::auth_analysis::model::AuthCheckSummary>(json) {
                 Ok(s) => {
                     out.push((
@@ -308,6 +331,7 @@ impl Indexer {
                         container.clone(),
                         disambig.map(|d| d as u32),
                         crate::symbol::FuncKind::from_slug(kind),
+                        *variadic_min_arity,
                         s,
                     ));
                 }

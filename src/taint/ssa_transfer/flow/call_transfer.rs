@@ -1500,7 +1500,7 @@ pub(super) fn transfer_call(
             // Arg-to-arg propagation for known C/C++ functions (e.g.,
             // inet_pton). When an input arg is tainted, propagate to
             // all SSA values in the output arg positions.
-            if let Some(prop) = crate::labels::arg_propagation(transfer.lang.as_str(), callee) {
+            if let Some(prop) = info.arg_propagation(transfer.lang.as_str(), callee) {
                 let mut input_caps = Cap::empty();
                 let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
                 let sizes = propagation_size_args(info, callee, prop);
@@ -1722,7 +1722,7 @@ pub(super) fn transfer_call(
             // Arg-to-arg propagation for known C/C++ functions (e.g.,
             // inet_pton). When an input arg is tainted, propagate to
             // all SSA values in the output arg positions.
-            if let Some(prop) = crate::labels::arg_propagation(transfer.lang.as_str(), callee) {
+            if let Some(prop) = info.arg_propagation(transfer.lang.as_str(), callee) {
                 let mut input_caps = Cap::empty();
                 let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
                 // A call nested in an input argument

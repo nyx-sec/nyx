@@ -2236,44 +2236,33 @@ pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
     }
 }
 
-#[cfg(feature = "dynamic")]
-/// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
-/// `x!`, `<T>x`) that do not change the runtime value.
+/// Strip JavaScript parentheses and TypeScript type-only wrappers.
 pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
     loop {
-        let inner = match n.fkind() {
+        let last = match n.fkind() {
             "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
-            | "non_null_expression" => n.named_child(0),
-            // `<T>expr`: the type comes first, the expression last.
-            "type_assertion" => n.named_child(n.named_child_count().saturating_sub(1) as u32),
-            _ => None,
+            | "non_null_expression" => false,
+            // In `<T>expr` the type precedes the value.
+            "type_assertion" => true,
+            _ => return n,
         };
-        match inner {
-            Some(i) => n = i,
-            None => return n,
-        }
-    }
-}
-#[cfg(not(feature = "dynamic"))]
-/// Strip parentheses and TS type-only wrappers (`x as T`, `x satisfies T`,
-/// `x!`, `<T>x`) that do not change the runtime value.
-pub(super) fn unwrap_ts_expression_wrappers(mut n: Node) -> Node {
-    loop {
-        let inner = match n.fkind() {
-            "parenthesized_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "non_null_expression" => n.named_child(0),
-            // `<T>expr`: the type comes first, the expression last.
-            "type_assertion" => n.named_child(n.named_child_count().saturating_sub(1) as u32),
-            _ => None,
+        let index = if last {
+            n.named_child_count().saturating_sub(1) as u32
+        } else {
+            0
         };
-        match inner {
-            Some(i) => n = i,
-            None => return n,
+        let mut inner = n.named_child(index);
+        while let Some(extra) = inner.filter(|child| child.is_extra()) {
+            inner = if last {
+                extra.prev_named_sibling()
+            } else {
+                extra.next_named_sibling()
+            };
         }
+        let Some(value) = inner else { return n };
+        n = value;
     }
 }
 

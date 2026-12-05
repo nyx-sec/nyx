@@ -334,7 +334,12 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     let pointer_on = crate::pointer::is_enabled();
 
     for (pos, child) in children.iter().enumerate() {
-        let src_label = first_member_label(*child, lang, code, extra);
+        let session_source = matches!(lang, "javascript" | "typescript" | "tsx")
+            .then(|| js_http_route_proof::session_fields::source_for(*child))
+            .flatten();
+        let src_label = session_source
+            .map(|_| DataLabel::Source(Cap::all()))
+            .or_else(|| first_member_label(*child, lang, code, extra));
         #[cfg(not(feature = "dynamic"))]
         // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
         // source reaches the argument through a sanitizer call, which no
@@ -355,8 +360,14 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
-            let member_text = first_member_text(*child, code, true);
             let span = (child.start_byte(), child.end_byte());
+            let member_text = if let Some((start, end)) = session_source {
+                std::str::from_utf8(&code[start..end])
+                    .ok()
+                    .map(str::to_owned)
+            } else {
+                first_member_text(*child, code, true)
+            };
 
             let mut src_labels: SmallVec<[DataLabel; 2]> = SmallVec::new();
             src_labels.push(DataLabel::Source(caps));
@@ -372,6 +383,7 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
                     } else {
                         CalleeNesting::Own
                     },
+                    callee_span: session_source,
                     ..Default::default()
                 },
                 taint: TaintMeta {

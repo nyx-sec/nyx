@@ -1998,3 +1998,21 @@ fn go_client_role_requires_a_denial_response() {
         &[17],
     );
 }
+
+#[test]
+fn rust_local_row_fetch_uses_only_the_sql_filter_argument() {
+    assert_lines(
+        "rs_local_row_fetch.rs",
+        "rs.auth.missing_ownership_check",
+        &[23, 68, 79],
+    );
+}
+
+#[test]
+fn rust_raw_actix_privilege_requires_a_client_value_and_denial() {
+    assert_lines(
+        "rs_raw_actix_role.rs",
+        "rs.auth.client_controlled_authorization",
+        &[4, 13, 62, 98, 106, 114],
+    );
+}

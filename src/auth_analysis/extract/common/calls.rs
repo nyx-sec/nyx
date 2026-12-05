@@ -135,7 +135,13 @@ pub(super) fn collect_call(
     // SinkClass (what resource?).  The sink class drives the
     // ownership gate; OperationKind is kept for partial-batch / stale-
     // session checks that care about read-vs-mutation semantics.
-    let (op_kind, sink_class) = if let Some(sql) = &go_sql {
+    let row_selector = state.rust_row_selectors.get(&node.id()).copied();
+    let (op_kind, sink_class) = if row_selector.is_some() {
+        (
+            Some(OperationKind::Read),
+            Some(SinkClass::DbCrossTenantRead),
+        )
+    } else if let Some(sql) = &go_sql {
         // The statement's verb decides, whatever the method is called.  A
         // session lookup authenticates the caller, like a token lookup.  An
         // `INSERT` picks no existing row, and a write that reaches session
@@ -211,14 +217,16 @@ pub(super) fn collect_call(
         (None, None)
     };
 
-    let is_auth = rules.is_authorization_check(&callee);
+    let is_auth = row_selector.is_none() && rules.is_authorization_check(&callee);
 
     // `subjects` (call receiver ++ flattened argument value-refs) is consumed
     // ONLY by an auth check or a sensitive operation.  Build it lazily so
     // ordinary calls skip the receiver-chain walk and the per-ref clones
     // entirely.  Order is identical to the old eager form: receiver refs first,
     // then each argument's refs in argument order.
-    let (subjects, receiver_subjects): (Vec<ValueRef>, usize) = if is_auth || op_kind.is_some() {
+    let (subjects, receiver_subjects): (Vec<ValueRef>, usize) = if let Some(slot) = row_selector {
+        (args_value_refs.get(slot).cloned().unwrap_or_default(), 0)
+    } else if is_auth || op_kind.is_some() {
         let mut subjects = call_receiver_subjects(node, bytes, state.request_roots.as_ref());
         let receiver_subjects = subjects.len();
         subjects.reserve(args_value_refs.iter().map(Vec::len).sum());

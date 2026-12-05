@@ -31,7 +31,7 @@ pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_
 pub(super) use call_nodes::{
     call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
     find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
-    walk_chain_inner_call_args,
+    go_prepared_call_covers_statement, walk_chain_inner_call_args,
 };
 pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
@@ -68,7 +68,8 @@ pub(super) use query_shapes::{
 };
 pub(super) use replace_sanitizers::{
     detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
-    detect_rust_replace_chain_sanitizer, js_html_entity_encoding, rust_single_quote_shell_word,
+    detect_rust_replace_chain_sanitizer, js_html_entity_encoding, rust_literal_value,
+    rust_single_quote_shell_word,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
 pub(super) use rust_macros::{

@@ -336,8 +336,18 @@ fn load_global_summaries_from_pool(
     let ssa_rows = indexer.load_all_ssa_summaries().ok()?;
 
     let mut global = crate::summary::merge_summaries(func_summaries, Some(&root_str));
-    for (_file_path, name, lang_str, arity, namespace, container, disambig, kind, summary) in
-        ssa_rows
+    for (
+        _file_path,
+        name,
+        lang_str,
+        arity,
+        namespace,
+        container,
+        disambig,
+        kind,
+        variadic_min_arity,
+        summary,
+    ) in ssa_rows
     {
         let lang = crate::symbol::Lang::from_slug(&lang_str).unwrap_or(crate::symbol::Lang::Rust);
         let key = crate::symbol::FuncKey::from_parts(
@@ -356,7 +366,8 @@ fn load_global_summaries_from_pool(
             },
             disambig,
             kind,
-        );
+        )
+        .with_variadic_min_arity(variadic_min_arity);
         global.insert_ssa(key, summary);
     }
 
@@ -424,6 +435,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
                         returned_fetch_parameter: None,
                         param_to_return: vec![],
@@ -473,6 +485,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],
@@ -717,6 +730,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
                         returned_fetch_parameter: None,
                         param_to_return: vec![],
@@ -766,6 +780,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],
