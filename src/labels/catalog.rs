@@ -30,6 +30,7 @@ pub fn parse_cap(s: &str) -> Option<Cap> {
         "open_redirect" | "redirect" => Some(Cap::OPEN_REDIRECT),
         "ssti" | "template_injection" => Some(Cap::SSTI),
         "xxe" => Some(Cap::XXE),
+        "nosql_query" => Some(Cap::NOSQL_QUERY),
         "prototype_pollution" | "proto_pollution" => Some(Cap::PROTOTYPE_POLLUTION),
         "all" => Some(Cap::all()),
         _ => None,
@@ -95,6 +96,7 @@ pub fn cap_to_name(cap: Cap) -> &'static str {
         Cap::OPEN_REDIRECT => "open_redirect",
         Cap::SSTI => "ssti",
         Cap::XXE => "xxe",
+        Cap::NOSQL_QUERY => "nosql_query",
         Cap::PROTOTYPE_POLLUTION => "prototype_pollution",
         _ => "unknown",
     }
@@ -330,6 +332,17 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         description: "Attacker-controlled XML reaches a parser configured to resolve external \
              entities (or missing the secure-processing feature), enabling SSRF, file \
              read, and DoS.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
+        cap: Cap::NOSQL_QUERY,
+        rule_id: "taint-nosql-injection",
+        title: "NoSQL Query Injection",
+        severity: crate::patterns::Severity::High,
+        owasp_code: "A03",
+        owasp_label: "Injection",
+        description: "Request input controls the structure or an executable operand of a MongoDB query filter.",
         default_enabled: true,
         emission_active: true,
     },

@@ -5062,6 +5062,11 @@ impl CfgAnalysis for UnguardedSink {
             // LOW: wrapper function (param-only, non-entrypoint)
 
             let has_taint = taint_confirms_sink(ctx, *sink);
+            // MongoDB interprets query structure. An unguarded Find alone is a
+            // routine read, and the SSA flow carries the structural evidence.
+            if !has_taint && sink_caps == Cap::NOSQL_QUERY {
+                continue;
+            }
             let source_derived = sink_arg_is_source_derived(ctx, *sink, sink_caps);
 
             // If sink args are all constants (including one-hop constant bindings)

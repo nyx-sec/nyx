@@ -47,6 +47,8 @@ mod env_reads;
 mod fast_kind;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+mod go_mongo;
+pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
@@ -191,7 +193,9 @@ use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_neg
 pub(crate) use expressions::go_collections::go_base_def_count;
 use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
+#[cfg(test)]
 pub(crate) use file::build_cfg;
+pub(crate) use file::build_cfg_with_mongo;
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
