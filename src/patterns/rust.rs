@@ -507,9 +507,6 @@ pub(crate) fn assumes_fresh_uninit(
     bytes: &[u8],
     scope: CrateScope,
 ) -> bool {
-    if scope.is_some_and(|(scopes, file)| scopes.is_fragment(file)) {
-        return false;
-    }
     let Some(mut receiver) = call
         .child_by_field_name("function")
         .and_then(|f| f.child_by_field_name("value"))

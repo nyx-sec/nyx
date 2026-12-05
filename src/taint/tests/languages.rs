@@ -151,6 +151,7 @@ const isWithinBaseDir = (id) => normalizePath(id).startsWith(`${baseDir}/`)
 
 #[test]
 fn python_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = b"def main():\n    x = os.getenv(\"SECRET\")\n    os.system(x)\n";
 
@@ -178,6 +179,7 @@ fn python_source_to_sink() {
 
 #[test]
 fn go_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src =
         b"package main\n\nfunc main() {\n\tx := os.Getenv(\"SECRET\")\n\texec.Command(x)\n}\n";
@@ -288,6 +290,7 @@ func ProxyHandler(w http.ResponseWriter, r *http.Request) {
 
 #[test]
 fn java_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"class Main {\n  void main() {\n    String x = System.getenv(\"SECRET\");\n    Runtime.exec(x);\n  }\n}\n";
 
@@ -397,6 +400,7 @@ fn java_assert_does_not_contain_still_fires() {
 /// `apply_path_validator_confinement` consumer.
 #[test]
 fn rust_path_component_guard_confines_file_io() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"use std::env;
 use std::path::PathBuf;
 #[derive(Debug)]
@@ -443,6 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// confinement is applied only at an actual guarded call site.
 #[test]
 fn rust_path_validator_defined_unused_still_fires() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = br#"use std::env;
 use std::path::PathBuf;
@@ -515,6 +520,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// `apply_path_validator_confinement` requires the path-safety-validator name.
 #[test]
 fn rust_non_path_result_guard_does_not_confine() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = br#"use std::env;
 use std::path::PathBuf;
@@ -580,6 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn c_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = b"void main() {\n  char* x = getenv(\"SECRET\");\n  system(x);\n}\n";
 
@@ -752,6 +759,7 @@ int main(void) {
 
 #[test]
 fn cpp_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = b"void main() {\n  char* x = getenv(\"SECRET\");\n  system(x);\n}\n";
 
@@ -774,6 +782,7 @@ fn cpp_source_to_sink() {
 /// the receiver to the result so the downstream sink fires.
 #[test]
 fn cpp_c_str_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\n#include <string>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::system(s.c_str());\n  return 0;\n}\n";
 
@@ -795,6 +804,7 @@ let src = b"#include <cstdlib>\n#include <string>\nint main() {\n  char* input =
 /// Default propagation collects argument taint into the result.
 #[test]
 fn cpp_std_move_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\n#include <string>\n#include <utility>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::string s = input;\n  std::string moved = std::move(s);\n  std::system(moved.c_str());\n  return 0;\n}\n";
 
@@ -816,6 +826,7 @@ let src = b"#include <cstdlib>\n#include <string>\n#include <utility>\nint main(
 /// argument to the result.
 #[test]
 fn cpp_static_cast_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  const char* casted = static_cast<const char*>(input);\n  std::system(casted);\n  return 0;\n}\n";
 
@@ -839,6 +850,7 @@ let src = b"#include <cstdlib>\nint main() {\n  char* input = fgets(line, sizeof
 /// argument on the chain so it reaches the terminal sink.
 #[test]
 fn cpp_builder_chain_user_host_fires() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\n#include <string>\nclass Socket {\npublic:\n  static Socket builder() { return Socket(); }\n  Socket& host(const std::string& h) { host_ = h; return *this; }\n  Socket& port(int p) { port_ = p; return *this; }\n  void connect() {}\nprivate:\n  std::string host_;\n  int port_ = 0;\n};\nint main() {\n  char* h = std::getenv(\"X\");\n  Socket::builder().host(h).port(80).connect();\n  return 0;\n}\n";
 
@@ -879,6 +891,7 @@ fn cpp_builder_chain_const_host_silent() {
 /// into inline methods.
 #[test]
 fn cpp_inline_class_method_resolves() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\nclass Inner {\npublic:\n  void run(const char* arg) { std::system(arg); }\n};\nint main() {\n  char* input = std::getenv(\"X\");\n  Inner inner;\n  inner.run(input);\n  return 0;\n}\n";
 
@@ -903,6 +916,7 @@ let src = b"#include <cstdlib>\nclass Inner {\npublic:\n  void run(const char* a
 /// identity lambdas.
 #[test]
 fn cpp_identity_lambda_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\nint main() {\n  char* input = std::getenv(\"X\");\n  auto echo = [](const char* s) { return s; };\n  std::system(echo(input));\n  return 0;\n}\n";
 
@@ -924,6 +938,7 @@ let src = b"#include <cstdlib>\nint main() {\n  char* input = fgets(line, sizeof
 /// fire when `v` is tainted.
 #[test]
 fn cpp_vector_data_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"#include <cstdlib>\n#include <vector>\nint main() {\n  char* input = std::getenv(\"X\");\n  std::vector<char> v(input, input + 8);\n  std::system(v.data());\n  return 0;\n}\n";
 
@@ -1148,6 +1163,7 @@ fn ruby_pg_exec_params_is_not_sql_sink() {
 
 #[test]
 fn c_curl_handle_ssrf() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = b"#include <stdlib.h>\n#include <curl/curl.h>\n\
         void fetch() {\n  char *url = getenv(\"TARGET\");\n  \

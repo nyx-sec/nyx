@@ -131,8 +131,5 @@ fn default_policy_is_the_build_default() {
         AnalysisOptions::default().env_sources,
         EnvSourcePolicy::BUILD_DEFAULT
     );
-    #[cfg(feature = "dynamic")]
-    assert_eq!(EnvSourcePolicy::BUILD_DEFAULT, EnvSourcePolicy::Attacker);
-    #[cfg(not(feature = "dynamic"))]
     assert_eq!(EnvSourcePolicy::BUILD_DEFAULT, EnvSourcePolicy::Operator);
 }

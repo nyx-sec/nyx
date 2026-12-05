@@ -51,6 +51,7 @@ fn ssa_reassignment_kills_taint_ts() {
 
 #[test]
 fn ssa_reassignment_kills_taint_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"import os\ndef main():\n    cmd = os.getenv(\"CMD\")\n    cmd = \"safe\"\n    os.system(cmd)\n";
     let lang = tree_sitter::Language::from(tree_sitter_python::LANGUAGE);
     let file_cfg = parse_lang(src, "python", lang);
@@ -73,6 +74,7 @@ fn ssa_reassignment_kills_taint_python() {
 
 #[test]
 fn ssa_reassignment_kills_taint_go() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := os.Getenv(\"CMD\")\n\tcmd = \"safe\"\n\texec.Command(cmd)\n}\n";
     let lang = tree_sitter::Language::from(tree_sitter_go::LANGUAGE);
     let file_cfg = parse_lang(src, "go", lang);
@@ -87,6 +89,7 @@ fn ssa_reassignment_kills_taint_go() {
 
 #[test]
 fn ssa_reassignment_kills_taint_java() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    cmd = \"safe\";\n    Runtime.exec(cmd);\n  }\n}\n";
     let lang = tree_sitter::Language::from(tree_sitter_java::LANGUAGE);
     let file_cfg = parse_lang(src, "java", lang);
@@ -137,6 +140,7 @@ fn ssa_reassignment_kills_taint_ruby() {
 
 #[test]
 fn ssa_reassignment_kills_taint_c() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"#include <stdlib.h>\nvoid main() {\n  char* cmd = getenv(\"CMD\");\n  cmd = \"safe\";\n  system(cmd);\n}\n";
     let lang = tree_sitter::Language::from(tree_sitter_c::LANGUAGE);
     let file_cfg = parse_lang(src, "c", lang);
@@ -151,6 +155,7 @@ fn ssa_reassignment_kills_taint_c() {
 
 #[test]
 fn ssa_reassignment_kills_taint_cpp() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"#include <cstdlib>\nvoid main() {\n  char* cmd = std::getenv(\"CMD\");\n  cmd = \"safe\";\n  system(cmd);\n}\n";
     let lang = tree_sitter::Language::from(tree_sitter_cpp::LANGUAGE);
     let file_cfg = parse_lang(src, "cpp", lang);
@@ -188,6 +193,7 @@ fn ssa_compound_preserves_taint_js() {
 
 #[test]
 fn ssa_compound_preserves_taint_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"import os\ndef main():\n    cmd = os.getenv(\"CMD\")\n    cmd = cmd + \" safe\"\n    os.system(cmd)\n";
 
@@ -214,6 +220,7 @@ let src = b"import os\ndef main():\n    cmd = input()\n    cmd = cmd + \" safe\"
 
 #[test]
 fn ssa_compound_preserves_taint_go() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n\tcmd := os.Getenv(\"CMD\")\n\tcmd = cmd + \" suffix\"\n\texec.Command(cmd)\n}\n";
 
@@ -232,6 +239,7 @@ let src = b"package main\n\nimport \"os\"\nimport \"os/exec\"\n\nfunc main() {\n
 
 #[test]
 fn ssa_compound_preserves_taint_java() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 let src = b"class Main {\n  void main() {\n    String cmd = System.getenv(\"CMD\");\n    cmd = cmd + \" safe\";\n    Runtime.exec(cmd);\n  }\n}\n";
 
@@ -276,6 +284,7 @@ fn compound_assign_rhs_taints_target_typescript() {
 
 #[test]
 fn compound_assign_rhs_taints_target_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
@@ -299,6 +308,7 @@ fn compound_assign_rhs_taints_target_php() {
 
 #[test]
 fn compound_assign_rhs_taints_target_rust() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -314,6 +324,7 @@ fn compound_assign_rhs_taints_target_rust() {
 
 #[test]
 fn compound_assign_rhs_taints_target_go() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
@@ -331,6 +342,7 @@ fn compound_assign_rhs_taints_target_go() {
 
 #[test]
 fn compound_assign_keeps_target_taint_java() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "java",
@@ -346,6 +358,7 @@ fn compound_assign_keeps_target_taint_java() {
 
 #[test]
 fn compound_assign_keeps_target_taint_go() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
@@ -361,6 +374,7 @@ fn compound_assign_keeps_target_taint_go() {
 
 #[test]
 fn compound_assign_keeps_target_taint_ruby() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "ruby",
@@ -376,6 +390,7 @@ fn compound_assign_keeps_target_taint_ruby() {
 
 #[test]
 fn logical_assign_keeps_target_taint_ruby() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "ruby",
@@ -391,6 +406,7 @@ fn logical_assign_keeps_target_taint_ruby() {
 
 #[test]
 fn compound_assign_keeps_target_taint_c() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "c",
@@ -406,6 +422,7 @@ fn compound_assign_keeps_target_taint_c() {
 
 #[test]
 fn compound_assign_keeps_target_taint_cpp() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "cpp",
@@ -421,6 +438,7 @@ fn compound_assign_keeps_target_taint_cpp() {
 
 #[test]
 fn compound_assign_keeps_target_taint_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
@@ -465,6 +483,7 @@ fn compound_assign_sink_call_rhs_does_not_receive_target() {
 /// After a literal overwrite, appending another literal stays clean.
 #[test]
 fn compound_assign_literal_after_kill_is_clean() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_taint_clean(
         "javascript",
         "const cp = require('child_process');\nfunction h(req, res) {\n  let q = req.query.x;\n  q = 'ls';\n  q += ' -l';\n  cp.exec(q);\n}\n",
@@ -479,6 +498,7 @@ fn compound_assign_literal_after_kill_is_clean() {
 /// counter stays feasible.
 #[test]
 fn compound_assign_literal_does_not_fold_to_rhs_constant_java() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "java",
@@ -505,6 +525,7 @@ fn compound_assign_int_update_stays_numeric_java() {
 /// `n += 2` from `n = 0` must not keep the stale constant `0`.
 #[test]
 fn compound_assign_does_not_keep_stale_constant_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
@@ -532,6 +553,7 @@ fn increment_does_not_keep_initial_constant_javascript() {
 
 #[test]
 fn increment_does_not_keep_initial_constant_go() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "go",
@@ -566,6 +588,7 @@ fn counted_for_loop_accumulates_taint_javascript() {
 
 #[test]
 fn counted_while_loop_accumulates_taint_python() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "python",
@@ -581,6 +604,7 @@ fn counted_while_loop_accumulates_taint_python() {
 
 #[test]
 fn increment_keeps_pointer_taint_c() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "c",
@@ -692,6 +716,7 @@ fn pointer_write_through_still_taints_the_pointee_go() {
 
 #[test]
 fn mut_ref_write_through_still_taints_the_referent_rust() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::process::Command;
@@ -875,6 +900,7 @@ def h():
 
 #[test]
 fn opposite_null_check_polarity_is_not_a_contradiction_rust() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
@@ -924,6 +950,7 @@ def h():
 
 #[test]
 fn negated_null_check_after_guard_is_still_pruned_rust() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"
         use std::env; use std::process::Command;
         fn main() {

@@ -814,7 +814,6 @@ fn cpp_short_circuit_operands_name_their_call() {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 #[test]
 fn env_reads_are_operator_config_only_by_literal_operator_name() {
     use crate::labels::Cap;

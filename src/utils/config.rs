@@ -967,10 +967,14 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub cpp_variadic_defaults: Option<std::sync::Arc<crate::cfg::CppVariadicDefaults>>,
-    /// External crate bindings and textual includes visible to Rust AST rules.
+    /// External crate names visible to Rust AST rules.
     #[doc(hidden)]
     #[serde(skip)]
     pub rust_crate_scopes: Option<std::sync::Arc<crate::ast::RustCrateScopes>>,
+    /// Rust files textually included into another scope. None means include targets are unknown.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rust_include_paths: Option<std::sync::Arc<std::collections::BTreeSet<std::path::PathBuf>>>,
     /// Literal Java classpath resources discovered in the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1021,6 +1025,8 @@ impl Config {
             "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
             "rust_crate_scopes": self.rust_crate_scopes.as_deref().map(|s| s.fingerprint()),
+            "rust_include_paths": self.rust_include_paths.as_deref().map(|paths| paths.iter()
+                .map(|p| p.as_os_str().as_encoded_bytes()).collect::<Vec<_>>()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });
         blake3::hash(inputs.to_string().as_bytes())

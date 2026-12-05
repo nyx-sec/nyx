@@ -611,16 +611,32 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.get_unchecked"
+            && cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+            && let Some(call) = vuln_node
+            && self
+                .rust_bounds
+                .unchecked_index_is_bounded(call, self.bytes)
+        {
+            return None;
+        }
         if meta.id == "rs.memory.uninit"
-            && !vuln_node.is_some_and(|call| {
-                crate::patterns::rust::assumes_fresh_uninit(
-                    call,
-                    self.bytes,
-                    cfg.rust_crate_scopes
-                        .as_deref()
-                        .map(|scopes| (scopes, self.path)),
-                )
-            })
+            && (!cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+                || !vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::assumes_fresh_uninit(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                    )
+                }))
         {
             return None;
         }

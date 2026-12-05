@@ -92,6 +92,7 @@ fn catch_param_source_node_has_callee() {
 
 #[test]
 fn taint_origin_preserved_through_assignment() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Source origin should be preserved when taint flows through variable
     // assignments, not replaced or lost.
@@ -153,6 +154,7 @@ fn taint_origin_preserved_through_assignment() {
 
 #[test]
 fn taint_origin_preserved_through_branch_merge() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // When taint flows through both branches of an if-else and merges,
     // the origin should still point to the original source.

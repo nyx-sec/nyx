@@ -1,5 +1,4 @@
-//! Crate-root extern names and textually included Rust sources.
-use super::source::ParsedSource;
+//! Crate-root extern names and Cargo dependency aliases.
 use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -26,158 +25,106 @@ impl Prelude {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
-    fragments: BTreeSet<PathBuf>,
-    unknown_includes: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl RustCrateScopes {
-    pub(crate) fn collect(scan_root: &Path, files: &[PathBuf]) -> Option<Self> {
-        let mut scopes = Self::default();
-        let mut directories = BTreeSet::new();
-        let mut candidate = false;
-        for file in files
-            .iter()
-            .filter(|p| p.extension().is_some_and(|s| s == "rs"))
-        {
-            let Some(dir) = file.parent() else { continue };
-            for parent in dir.ancestors().take_while(|p| p.starts_with(scan_root)) {
-                if !directories.insert(parent) {
-                    break;
-                }
-                let manifest = parent.join("Cargo.toml");
-                if let Ok(meta) = manifest.symlink_metadata() {
-                    let blocked = if meta.is_file() {
-                        cargo_std_dependencies(&manifest)
-                    } else {
-                        None
-                    }
-                    .unwrap_or_else(|| ["core".to_owned(), "std".to_owned()].into());
-                    scopes.dependencies.insert(parent.to_path_buf(), blocked);
-                }
+    pub(crate) fn record(
+        &mut self,
+        scan_root: &Path,
+        file: &Path,
+        bytes: &[u8],
+        checked: &mut BTreeSet<PathBuf>,
+        parsed: Option<&tree_sitter::Tree>,
+    ) {
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        for parent in dir.ancestors().take_while(|p| p.starts_with(scan_root)) {
+            if !checked.insert(parent.to_owned()) {
+                break;
             }
-            let entrypoint = matches!(
-                file.file_name().and_then(|n| n.to_str()),
-                Some("main.rs" | "lib.rs")
-            );
-            let Some(bytes) = read_bounded(file, 16 * 1024 * 1024) else {
-                scopes.unknown_includes.insert(dir.to_owned());
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            candidate |= text.contains("assume_init");
-            let has_includes = text.contains("include");
-            let potential_root = entrypoint || (text.contains("extern") && text.contains("mod"));
-            if !potential_root && !has_includes {
-                continue;
-            }
-            let Ok(Some(source)) = ParsedSource::try_new(&bytes, file, None) else {
-                scopes.unknown_includes.insert(dir.to_owned());
-                continue;
-            };
-            let tree = source.tree.root_node();
-            if potential_root {
-                let mut prelude = Prelude {
-                    opaque: tree.has_error() || has_item_macro(tree),
-                    ..Default::default()
-                };
-                for item in tree.named_children(&mut tree.walk()) {
-                    if item.kind() == "extern_crate_declaration"
-                        && let Some(name) = name_field(item, "name", &bytes)
-                    {
-                        let alias = name_field(item, "alias", &bytes).unwrap_or(name);
-                        let standard = matches!(name, "std" | "core")
-                            && !scopes.dependency(file, name)
-                            && !conditional_item(item, &bytes);
-                        prelude
-                            .aliases
-                            .entry(alias.to_owned())
-                            .and_modify(|s| *s &= standard)
-                            .or_insert(standard);
-                    }
-                    if item.kind() == "mod_item"
-                        && item.child_by_field_name("body").is_none()
-                        && !std::iter::successors(item.prev_named_sibling(), |n| {
-                            n.prev_named_sibling()
-                        })
-                        .find(|n| !n.is_extra())
-                        .is_some_and(|n| n.kind() == "attribute_item")
-                        && let Some(name) = name_field(item, "name", &bytes)
-                    {
-                        prelude.children.insert(dir.join(format!("{name}.rs")));
-                        prelude.children.insert(dir.join(name).join("mod.rs"));
-                    }
+            let manifest = parent.join("Cargo.toml");
+            if let Ok(meta) = manifest.symlink_metadata() {
+                let blocked = if meta.is_file() {
+                    cargo_std_dependencies(&manifest)
+                } else {
+                    None
                 }
-                if entrypoint || (!prelude.aliases.is_empty() && !prelude.children.is_empty()) {
-                    scopes
-                        .roots
-                        .entry(dir.to_owned())
-                        .or_default()
-                        .insert(file.clone(), prelude);
-                }
-            }
-            if has_includes {
-                let mut nodes = vec![tree];
-                while let Some(node) = nodes.pop() {
-                    if node.kind() == "macro_invocation"
-                        && name_field(node, "macro", &bytes)
-                            .and_then(|name| name.rsplit("::").next())
-                            .is_some_and(|name| name.trim_start_matches("r#") == "include")
-                    {
-                        let argument = node
-                            .named_children(&mut node.walk())
-                            .find(|n| n.kind() == "token_tree")
-                            .and_then(|tokens| {
-                                tokens
-                                    .named_children(&mut tokens.walk())
-                                    .find(|n| !n.is_extra())
-                            })
-                            .filter(|n| matches!(n.kind(), "string_literal" | "raw_string_literal"))
-                            .and_then(|n| {
-                                let text = n.utf8_text(&bytes).ok()?;
-                                if n.kind() == "raw_string_literal" {
-                                    return text
-                                        .strip_prefix('r')?
-                                        .trim_matches('#')
-                                        .strip_prefix('"')?
-                                        .strip_suffix('"');
-                                }
-                                text.strip_prefix('"')?
-                                    .strip_suffix('"')
-                                    .filter(|s| !s.contains('\\'))
-                            });
-                        if let Some(path) = argument.and_then(|s| dir.join(s).canonicalize().ok()) {
-                            scopes.fragments.insert(path);
-                        } else {
-                            scopes.unknown_includes.insert(dir.to_owned());
-                        }
-                    } else {
-                        nodes.extend(node.named_children(&mut node.walk()));
-                    }
-                }
+                .unwrap_or_else(|| ["core".to_owned(), "std".to_owned()].into());
+                self.dependencies.insert(parent.to_path_buf(), blocked);
             }
         }
-        (candidate
-            && (!scopes.roots.is_empty()
-                || scopes.dependencies.values().any(|names| !names.is_empty())
-                || !scopes.fragments.is_empty()
-                || !scopes.unknown_includes.is_empty()))
-        .then_some(scopes)
+        let entrypoint = matches!(
+            file.file_name().and_then(|n| n.to_str()),
+            Some("main.rs" | "lib.rs")
+        );
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if !(entrypoint || text.contains("extern") && text.contains("mod")) {
+            return;
+        }
+        let owned;
+        let tree = if let Some(tree) = parsed {
+            Some(tree)
+        } else {
+            owned = crate::ast::rust_include_tree(bytes, file, scan_root);
+            owned.as_ref()
+        };
+        let Some(tree) = tree.map(|tree| tree.root_node()) else {
+            self.roots.entry(dir.to_owned()).or_default().insert(
+                file.to_owned(),
+                Prelude {
+                    opaque: true,
+                    ..Default::default()
+                },
+            );
+            return;
+        };
+        let mut prelude = Prelude {
+            opaque: tree.has_error() || has_item_macro(tree),
+            ..Default::default()
+        };
+        for item in tree.named_children(&mut tree.walk()) {
+            if item.kind() == "extern_crate_declaration"
+                && let Some(name) = name_field(item, "name", bytes)
+            {
+                let alias = name_field(item, "alias", bytes).unwrap_or(name);
+                let standard = matches!(name, "std" | "core")
+                    && !self.dependency(file, name)
+                    && !conditional_item(item, bytes);
+                prelude
+                    .aliases
+                    .entry(alias.to_owned())
+                    .and_modify(|s| *s &= standard)
+                    .or_insert(standard);
+            }
+            if item.kind() == "mod_item"
+                && item.child_by_field_name("body").is_none()
+                && !std::iter::successors(item.prev_named_sibling(), |n| n.prev_named_sibling())
+                    .find(|n| !n.is_extra())
+                    .is_some_and(|n| n.kind() == "attribute_item")
+                && let Some(name) = name_field(item, "name", bytes)
+            {
+                prelude.children.insert(dir.join(format!("{name}.rs")));
+                prelude.children.insert(dir.join(name).join("mod.rs"));
+            }
+        }
+        if entrypoint || (!prelude.aliases.is_empty() && !prelude.children.is_empty()) {
+            self.roots
+                .entry(dir.to_owned())
+                .or_default()
+                .insert(file.to_owned(), prelude);
+        }
+    }
+
+    pub(crate) fn has_bindings(&self) -> bool {
+        !self.roots.is_empty() || self.dependencies.values().any(|deps| !deps.is_empty())
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(self)
-    }
-
-    pub(crate) fn is_fragment(&self, file: &Path) -> bool {
-        file.ancestors()
-            .any(|dir| self.unknown_includes.contains(dir))
-            || (!self.fragments.is_empty()
-                && file
-                    .canonicalize()
-                    .is_ok_and(|p| self.fragments.contains(&p)))
     }
 
     pub(crate) fn dependency(&self, file: &Path, name: &str) -> bool {
