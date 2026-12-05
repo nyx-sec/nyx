@@ -100,40 +100,18 @@ fn return_carries_input(
     !found.is_empty() || budget == 0
 }
 
-/// Return blocks of a JS / TS / Python function that end by falling off the
-/// end of a statement body, which returns `undefined` / `None`.
-///
-/// SSA gives such a block the last value computed in it as its return value.
-/// That models an arrow or lambda expression body, but in a statement body
-/// it is whatever the last statement happened to compute (`console.warn(e)`
-/// in a `catch`).  Expression bodies have no `return` statement, so a body
-/// with one is a statement body and only its blocks holding a `return`
-/// return a value.  A body with no `return` at all is left alone.
-fn void_fall_off_blocks(
-    ssa: &SsaBody,
-    cfg: &Cfg,
-    lang: Lang,
-    return_blocks: &[usize],
-) -> SmallVec<[usize; 2]> {
+/// Explicit return blocks for languages where falling off a statement body
+/// returns no value. Without an explicit return, an expression-bodied
+/// function may return its final SSA value.
+pub(super) fn explicit_return_blocks(ssa: &SsaBody, cfg: &Cfg, lang: Lang) -> SmallVec<[usize; 4]> {
     if !matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Python) {
         return SmallVec::new();
     }
-    let mut with_return: SmallVec<[usize; 4]> = SmallVec::new();
-    for idx in cfg.node_indices() {
-        if cfg[idx].kind == StmtKind::Return
-            && let Some(&v) = ssa.cfg_node_map.get(&idx)
-            && let Some(def) = ssa.value_defs.get(v.0 as usize)
-        {
-            with_return.push(def.block.0 as usize);
-        }
-    }
-    if with_return.is_empty() {
-        return SmallVec::new();
-    }
-    return_blocks
-        .iter()
-        .copied()
-        .filter(|b| !with_return.contains(b))
+    cfg.node_indices()
+        .filter(|&idx| cfg[idx].kind == StmtKind::Return)
+        .filter_map(|idx| ssa.cfg_node_map.get(&idx))
+        .filter_map(|v| ssa.value_defs.get(v.0 as usize))
+        .map(|def| def.block.0 as usize)
         .collect()
 }
 
@@ -1564,7 +1542,7 @@ pub fn extract_ssa_func_summary_full(
         .filter(|(_, b)| matches!(b.terminator, Terminator::Return(_)))
         .map(|(i, _)| i)
         .collect();
-    let void_fall_off = void_fall_off_blocks(ssa, cfg, lang, &return_blocks);
+    let explicit_returns = explicit_return_blocks(ssa, cfg, lang);
 
     // Collect all param SSA values to exclude from return cap collection.
     // Param values persist with their seeded taint throughout the function ,
@@ -1847,7 +1825,7 @@ pub fn extract_ssa_func_summary_full(
                 }
                 // A statement body that falls off its end returns `undefined`
                 // / `None`, not the last value it computed.
-                if void_fall_off.contains(&bid) {
+                if !explicit_returns.is_empty() && !explicit_returns.contains(&bid) {
                     block_derived_caps = Cap::empty();
                     block_param_caps = Cap::empty();
                 }
@@ -2124,7 +2102,7 @@ pub fn extract_ssa_func_summary_full(
                 }
                 // A statement body that falls off its end returns `undefined`
                 // / `None`, not the last value it computed.
-                if void_fall_off.contains(&bid) {
+                if !explicit_returns.is_empty() && !explicit_returns.contains(&bid) {
                     block_derived_caps = Cap::empty();
                     block_param_caps = Cap::empty();
                 }

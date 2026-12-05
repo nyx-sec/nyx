@@ -971,11 +971,15 @@ fn extract_inline_return_taint(
         }
     };
 
+    let explicit_returns = summary_extract::explicit_return_blocks(ssa, cfg, transfer.lang);
     for (bid, block) in ssa.blocks.iter().enumerate() {
         let ret_val = match &block.terminator {
             Terminator::Return(rv) => rv.as_ref().copied(),
             _ => continue,
         };
+        if !explicit_returns.is_empty() && !explicit_returns.contains(&bid) {
+            continue;
+        }
         if let Some(entry_state) = &block_states[bid] {
             let exit = transfer_block(
                 block,
