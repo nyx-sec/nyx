@@ -900,6 +900,24 @@ const fn format_at(callee: &'static str, format: &'static [usize]) -> SinkGate {
     SinkGate::payload_positions(callee, DataLabel::Sink(Cap::FMT_STRING), false, format)
 }
 
+pub(super) static VA_FORMAT_GATES: &[SinkGate] = &[
+    // C and POSIX va_list forms take the same format position as their
+    // ordinary counterparts. The argument list itself is data.
+    format_at("vprintf", FORMAT_AT_0),
+    format_at("vwprintf", FORMAT_AT_0),
+    format_at("vfprintf", FORMAT_AT_1),
+    format_at("vfwprintf", FORMAT_AT_1),
+    format_at("vdprintf", FORMAT_AT_1),
+    format_at("vsprintf", FORMAT_AT_1),
+    format_at("vasprintf", FORMAT_AT_1),
+    format_at("syslog", FORMAT_AT_1),
+    format_at("vsyslog", FORMAT_AT_1),
+    format_at("vsnprintf", FORMAT_AT_2),
+    format_at("vswprintf", FORMAT_AT_2),
+    format_at("_vsnprintf", FORMAT_AT_2),
+    format_at("_vsnwprintf", FORMAT_AT_2),
+];
+
 /// The printf family as format-string sinks, shared by C and C++ (see
 /// `labels::registry`).  Only the format argument is the payload: a tainted
 /// value printed through a literal format, a constant array or a macro that
@@ -921,21 +939,6 @@ const fn format_at(callee: &'static str, format: &'static [usize]) -> SinkGate {
 /// [`printf_format_arg`].  The `va_list` forms slot in here with the same
 /// layouts.
 pub(super) static PRINTF_FORMAT_GATES: &[SinkGate] = &[
-    // C and POSIX va_list forms take the same format position as their
-    // ordinary counterparts. The argument list itself is data.
-    format_at("vprintf", FORMAT_AT_0),
-    format_at("vwprintf", FORMAT_AT_0),
-    format_at("vfprintf", FORMAT_AT_1),
-    format_at("vfwprintf", FORMAT_AT_1),
-    format_at("vdprintf", FORMAT_AT_1),
-    format_at("vsprintf", FORMAT_AT_1),
-    format_at("vasprintf", FORMAT_AT_1),
-    format_at("syslog", FORMAT_AT_1),
-    format_at("vsyslog", FORMAT_AT_1),
-    format_at("vsnprintf", FORMAT_AT_2),
-    format_at("vswprintf", FORMAT_AT_2),
-    format_at("_vsnprintf", FORMAT_AT_2),
-    format_at("_vsnwprintf", FORMAT_AT_2),
     // printf(fmt, ...), _printf_l(fmt, locale, ...)
     format_at("printf", FORMAT_AT_0),
     format_at("wprintf", FORMAT_AT_0),
@@ -1059,6 +1062,39 @@ const SIZE_OVERLOADED_PRINTF: &[&str] = &[
     "_sntprintf_s_l",
 ];
 
+pub(crate) fn va_format_gate(name: &str) -> Option<&'static SinkGate> {
+    VA_FORMAT_GATES
+        .iter()
+        .find(|gate| name.eq_ignore_ascii_case(gate.callee_matcher))
+}
+
+pub(crate) fn va_format_position(gate: &SinkGate, arity: usize) -> Option<usize> {
+    let format = gate.payload_args[0];
+    match gate.callee_matcher {
+        "syslog" => (arity > format).then_some(format),
+        // The historical Microsoft form omits the size.
+        "vswprintf" if arity == 3 => Some(1),
+        _ => (arity == format + 2).then_some(format),
+    }
+}
+
+/// Input roles of a va_list builder depend on the resolved call layout.
+pub(crate) fn format_builder_at(
+    prop: &'static super::ArgPropagation,
+    format: Option<u8>,
+) -> Option<&'static super::ArgPropagation> {
+    match prop.callee {
+        "vswprintf" if format == Some(1) => {
+            static LEGACY: super::ArgPropagation = into_dst("vswprintf", &[1, 2]);
+            Some(&LEGACY)
+        }
+        "vsprintf" | "vasprintf" | "vsnprintf" | "vswprintf" | "_vsnprintf" | "_vsnwprintf" => {
+            format.map(|_| prop)
+        }
+        _ => Some(prop),
+    }
+}
+
 /// The format argument of a call to `callee`, a function a gate in
 /// [`PRINTF_FORMAT_GATES`] matched with format position `format`, for a
 /// call with `arity` arguments where `string_literal_at(i)` tells whether
@@ -1087,10 +1123,8 @@ pub(crate) fn printf_format_arg(
     if name.contains(['.', ':']) {
         return None;
     }
-    // va_list calls have a fixed number of arguments. The historical
-    // Microsoft vswprintf omits the size; arity distinguishes both forms.
-    if name.eq_ignore_ascii_case("vswprintf") && arity == 3 {
-        return Some(1);
+    if let Some(gate) = va_format_gate(name) {
+        return va_format_position(gate, arity);
     }
     if let Some(earlier) = (0..format).find(|&pos| string_literal_at(pos)) {
         return Some(earlier);
@@ -1476,7 +1510,10 @@ mod tests {
     fn printf_family_builders_also_write_the_destination() {
         // A builder is a format sink at its format and writes the format and
         // the values into its destination.
-        for gate in super::PRINTF_FORMAT_GATES {
+        for gate in super::PRINTF_FORMAT_GATES
+            .iter()
+            .chain(super::VA_FORMAT_GATES)
+        {
             let format = gate.payload_args[0];
             if let Some(prop) = arg_propagation("c", gate.callee_matcher) {
                 assert_eq!(prop.to_args, &[0], "{}", gate.callee_matcher);

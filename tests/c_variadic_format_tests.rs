@@ -3,7 +3,6 @@ use std::{collections::BTreeSet, fs};
 
 #[test]
 fn only_the_format_parameter_reaches_va_list_format_sinks() {
-    let project = tempfile::tempdir().unwrap();
     let source = r#"#include <stdarg.h>
 #include <stdio.h>
 #include <syslog.h>
@@ -21,7 +20,12 @@ void render(FILE *stream, va_list args) {
     syslog(LOG_NOTICE, "%s", text);
 }
 "#;
-    fs::write(project.path().join("render.c"), source).unwrap();
+    check_format_lines("render.c", source);
+}
+
+fn check_format_lines(name: &str, source: &str) {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join(name), source).unwrap();
     let expected: BTreeSet<_> = source
         .lines()
         .enumerate()
@@ -39,5 +43,143 @@ void render(FILE *stream, va_list args) {
         })
         .map(|finding| finding.line)
         .collect();
-    assert_eq!(found, expected);
+    assert_eq!(found, expected, "{source}");
+}
+
+#[test]
+fn wide_builder_carries_the_format_for_both_layouts() {
+    for (call, from_format) in [
+        ("vswprintf(output, text, args);", true),
+        ("vswprintf(output, 128, text, args);", true),
+        (
+            r#"vswprintf(output, wcstoul(text, 0, 10), L"status", args);"#,
+            false,
+        ),
+    ] {
+        let marker = if from_format { " // format" } else { "" };
+        let source = format!(
+            r#"
+#include <wchar.h>
+#include <stdarg.h>
+#include <stdio.h>
+void render(FILE *stream, va_list args) {{
+    wchar_t text[128];
+    wchar_t output[128];
+    if (!fgetws(text, 128, stream)) return;
+    {call}{marker}
+    vwprintf(output, args);{marker}
+}}
+"#
+        );
+        check_format_lines("render.c", &source);
+    }
+}
+
+#[test]
+fn only_library_buffer_builders_feed_the_destination() {
+    for (declaration, call, library) in [
+        ("", "::std::vsnprintf(output, 128, text, args);", true),
+        (
+            "namespace audit { void vsnprintf(char*, size_t, const char*, va_list); }",
+            "audit::vsnprintf(output, 128, text, args);",
+            false,
+        ),
+        (
+            "struct Audit { void vsnprintf(char*, size_t, const char*, va_list); };",
+            "Audit receiver; receiver.vsnprintf(output, 128, text, args);",
+            false,
+        ),
+        (
+            "int vsnprintf(char*, size_t, const char*, va_list, int);",
+            "vsnprintf(output, 128, text, args, 1);",
+            false,
+        ),
+        (
+            "using Writer = void (*)(char*, size_t, const char*, va_list); extern Writer writer;",
+            "Writer vsnprintf = writer; vsnprintf(output, 128, text, args);",
+            false,
+        ),
+    ] {
+        let marker = if library { " // format" } else { "" };
+        let source = format!(
+            r#"
+#include <cstdio>
+#include <cstdarg>
+{declaration}
+void render(FILE *stream, va_list args) {{
+    char text[128];
+    char output[128];
+    if (!fgets(text, 128, stream)) return;
+    {call}{marker}
+    vprintf(output, args);{marker}
+}}
+"#
+        );
+        check_format_lines("render.cpp", &source);
+    }
+}
+
+#[test]
+fn local_declarations_shadow_unqualified_format_calls() {
+    check_format_lines(
+        "render.cpp",
+        r#"
+#include <cstdio>
+#include <cstdarg>
+namespace audit {
+void vprintf(const char*, va_list) {}
+void show(FILE *stream, va_list args) {
+    char text[128];
+    if (!fgets(text, 128, stream)) return;
+    vprintf(text, args);
+    std::vprintf(text, args); // format
+}
+}
+void imported(FILE *stream, va_list args) {
+    using audit::vprintf;
+    char text[128];
+    if (!fgets(text, 128, stream)) return;
+    vprintf(text, args);
+    std::vprintf(text, args); // format
+}
+void dispatch(FILE *stream, va_list args, void (*vprintf)(const char*, va_list)) {
+    char text[128];
+    if (!fgets(text, 128, stream)) return;
+    vprintf(text, args);
+    ::vprintf(text, args); // format
+}
+"#,
+    );
+}
+
+#[test]
+fn va_list_output_requires_written_data() {
+    check_format_lines(
+        "render.c",
+        r#"
+#include <stdio.h>
+#include <stdarg.h>
+va_list *lookup_args(const char *);
+void measure(FILE *stream, va_list args) {
+    char text[64];
+    char output[64] = "fixed";
+    if (!fgets(text, 64, stream)) return;
+    vsnprintf(output, 0, text, args); // format
+    vprintf(output, args);
+    vsnprintf(output, 1, text, args); // format
+    vprintf(output, args);
+}
+void render(FILE *stream, va_list args) {
+    char text[64];
+    char fixed[64];
+    char variable[64];
+    if (!fgets(text, 64, stream)) return;
+    va_list *chosen = lookup_args(text);
+    vsnprintf(fixed, 64, "100%% ready", *chosen);
+    vprintf(fixed, args);
+    vsnprintf(variable, 64, "%s", *chosen);
+    vprintf(variable, args); // format
+}
+"#,
+    );
 }

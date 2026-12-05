@@ -650,6 +650,22 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn arg_propagation(
+        &self,
+        lang: &str,
+        callee: &str,
+    ) -> Option<&'static crate::labels::ArgPropagation> {
+        let prop = crate::labels::arg_propagation(lang, callee)?;
+        let format = self.call.c_va_format.filter(|_| {
+            self.call
+                .callee
+                .as_deref()
+                .and_then(|name| name.rsplit("::").next())
+                .is_some_and(|name| name.eq_ignore_ascii_case(prop.callee))
+        });
+        crate::labels::format_builder_at(prop, format)
+    }
+
     pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
         self.taint
             .labels

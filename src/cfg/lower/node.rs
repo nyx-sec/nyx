@@ -1091,6 +1091,7 @@ pub(in crate::cfg) fn push_node<'a>(
         .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
     });
     let mut destination_uses: Option<Vec<String>> = None;
+    let mut c_va_format = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;
     let mut xpath_gate_labelled = false;
@@ -1278,7 +1279,15 @@ pub(in crate::cfg) fn push_node<'a>(
                                 *format,
                                 code,
                             ) {
-                                Some(format) => Some(format),
+                                Some(layout) => {
+                                    if layout.propagates_va_args && call_ast == Some(cn) {
+                                        c_va_format = Some(layout.position as u8);
+                                    }
+                                    if layout.constant {
+                                        continue;
+                                    }
+                                    Some(layout.position)
+                                }
                                 None => continue,
                             }
                         }
@@ -3163,6 +3172,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            c_va_format,
             outer_callee,
             callee_span,
             call_ordinal,
@@ -3314,6 +3324,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            c_va_format,
             outer_callee,
             callee_span,
             call_ordinal,
