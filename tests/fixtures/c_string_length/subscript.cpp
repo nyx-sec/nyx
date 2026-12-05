@@ -159,3 +159,13 @@ void element_overload() {
     values[0] = slot;
     cells[slot] = 1;
 }
+
+namespace custom_sizes {
+    struct size_t { void operator<<(int &value) { value = 0; } };
+    void reset_slot() {
+        int cells[4], slot = 6;
+        size_t reset;
+        reset << slot;
+        cells[slot] = 1;
+    }
+}

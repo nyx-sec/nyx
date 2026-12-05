@@ -510,20 +510,19 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                     return true;
                 }
                 d.decl.child_by_field_name("type").is_some_and(|ty| {
-                    matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
-                        || (matches!(
-                            self.text(ty),
-                            "size_t"
-                                | "ptrdiff_t"
-                                | "int8_t"
-                                | "int16_t"
-                                | "int32_t"
-                                | "int64_t"
-                                | "uint8_t"
-                                | "uint16_t"
-                                | "uint32_t"
-                                | "uint64_t"
-                        ) && !lengths.declares_type(root, self.text(ty)))
+                    let name = self.text(ty);
+                    match name {
+                        "wchar_t" | "char8_t" | "char16_t" | "char32_t" => true,
+                        "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t"
+                        | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t"
+                        | "uint32_t" | "uint64_t" => !lengths.declares_type(root, name),
+                        // The grammar also labels user-redefinable names such as
+                        // size_t and the possibly aggregate max_align_t as primitive.
+                        _ => {
+                            !name.ends_with("_t")
+                                && matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+                        }
+                    }
                 })
             }
             "binary_expression" => expr
