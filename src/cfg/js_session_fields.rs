@@ -349,6 +349,25 @@ impl<'c> Handler<'c> {
     }
 
     fn value(&self, node: Node) -> Option<Value<'c>> {
+        let unwrap = crate::cfg::helpers::unwrap_ts_expression_wrappers;
+        let node = unwrap(node);
+        if node.kind() == "binary_expression" {
+            let operator = node.child_by_field_name("operator")?;
+            if !matches!(operator.kind(), "||" | "??") {
+                return None;
+            }
+            // Either outcome can reach the call. Only the saved field can
+            // contribute external input when the other operand is a literal.
+            let fallback = unwrap(node.child_by_field_name("right")?);
+            if !literal_data(fallback, self.code, 2) {
+                return None;
+            }
+            let left = unwrap(node.child_by_field_name("left")?);
+            return match self.member_value(left, 2)? {
+                field @ Value::Field(_) => Some(field),
+                _ => None,
+            };
+        }
         self.member_value(node, 2)
     }
 

@@ -145,6 +145,42 @@ fn registration_aliases_and_prior_routes_preserve_only_the_matching_writer() {
             "site.set('view engine', 'pug');",
             true,
         ),
+        (
+            "logical fallback",
+            "redirect(stored)",
+            "redirect(stored || '/home')",
+            true,
+        ),
+        (
+            "nullish fallback",
+            "redirect(stored)",
+            "redirect((stored ?? '/home'))",
+            true,
+        ),
+        (
+            "bound fallback",
+            "req.session['note'];",
+            "(req.session['note'] || '/home');",
+            true,
+        ),
+        (
+            "string selected by truthiness",
+            "redirect(stored)",
+            "redirect(stored && '/home')",
+            false,
+        ),
+        (
+            "unreachable operand",
+            "redirect(stored)",
+            "redirect('/home' || stored)",
+            false,
+        ),
+        (
+            "fallback on sibling",
+            "req.session['note'];",
+            "req.session['other'] ?? '/home';",
+            false,
+        ),
         ("read-only session id", "['note']", "['id']", false),
         (
             "bound session middleware",
