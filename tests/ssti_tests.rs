@@ -622,6 +622,36 @@ fn dot_compiles_source_text_from_the_imported_namespace() {
             "((views) => views.compile(text))(local)",
             false,
         ),
+        (
+            r#"import views from "'dot'";"#,
+            "views.compile(text)",
+            false,
+        ),
+        (
+            r"import views from 'dot'; vi\u0065ws.compile = value => value;",
+            "views.compile(text)",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "true ? 'fixed' : views.compile(text)",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "req.body.option && views.compile(text)",
+            true,
+        ),
+        (
+            "import views from 'dot'; views.compile();",
+            "views.compile(text)",
+            true,
+        ),
+        (
+            "import {default as views} from 'dot';",
+            "views.compile(text)",
+            true,
+        ),
     ];
     for (binding, expression, expected) in cases {
         let dir = tempfile::tempdir().unwrap();

@@ -11,7 +11,14 @@ pub(super) struct FileScope(Option<Spans>);
 impl FileScope {
     pub(super) fn enter(tree: &Tree, code: &[u8]) -> Self {
         let calls = if code.windows(3).any(|part| part == b"dot") {
-            namespace_calls(tree, code, "dot", &["template", "compile"], false)
+            namespace_calls(tree, code, "dot", &["template", "compile"], false).map(|mut calls| {
+                calls.retain(|&(start, end)| {
+                    tree.root_node()
+                        .named_descendant_for_byte_range(start, end)
+                        .is_some_and(|call| can_evaluate(call, code))
+                });
+                calls
+            })
         } else {
             None
         };
@@ -64,4 +71,75 @@ pub(super) fn nested_calls<'t>(ast: Node<'t>, lang: &str) -> Vec<Node<'t>> {
         sinks.sort_unstable_by_key(|n| n.end_byte());
         sinks
     })
+}
+
+/// Nested sink nodes are emitted before their enclosing expression. Skip arms
+/// that a literal JavaScript condition prevents from evaluating.
+fn can_evaluate(mut node: Node, code: &[u8]) -> bool {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "function_expression"
+            | "function_declaration"
+            | "arrow_function"
+            | "method_definition" => break,
+            "if_statement" | "ternary_expression" => {
+                if let Some(condition) = parent.child_by_field_name("condition")
+                    && let Some(truthy) = literal_truth(condition, code)
+                    && parent.child_by_field_name(if truthy {
+                        "alternative"
+                    } else {
+                        "consequence"
+                    }) == Some(node)
+                {
+                    return false;
+                }
+            }
+            "binary_expression" if parent.child_by_field_name("right") == Some(node) => {
+                if let (Some(left), Some(op)) = (
+                    parent.child_by_field_name("left"),
+                    parent.child_by_field_name("operator"),
+                ) {
+                    let left = super::helpers::unwrap_ts_expression_wrappers(left);
+                    let skipped = match op.kind() {
+                        "&&" => literal_truth(left, code) == Some(false),
+                        "||" => literal_truth(left, code) == Some(true),
+                        "??" => matches!(
+                            left.kind(),
+                            "true"
+                                | "false"
+                                | "string"
+                                | "template_string"
+                                | "number"
+                                | "object"
+                                | "array"
+                        ),
+                        _ => false,
+                    };
+                    if skipped {
+                        return false;
+                    }
+                }
+            }
+            _ => (),
+        }
+        node = parent;
+    }
+    true
+}
+
+fn literal_truth(node: Node, code: &[u8]) -> Option<bool> {
+    let node = super::helpers::unwrap_ts_expression_wrappers(node);
+    match node.kind() {
+        "true" | "object" | "array" => Some(true),
+        "false" | "null" => Some(false),
+        "number" => super::node_str(node, code)?
+            .parse::<f64>()
+            .ok()
+            .map(|n| n != 0.0),
+        "string" => {
+            let raw = super::node_str(node, code)?;
+            (!raw.contains('\\')).then_some(raw.len() > 2)
+        }
+        _ => None,
+    }
 }
