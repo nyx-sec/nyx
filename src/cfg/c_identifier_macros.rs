@@ -39,6 +39,135 @@ fn identifier(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+// Comments become whitespace in a macro's replacement list. Never join the
+// surrounding tokens: "a/**/b" still contains two identifiers.
+fn replacement(mut text: &str) -> Option<&str> {
+    let mut found = None;
+    loop {
+        text = text.trim_start();
+        if text.is_empty() || text.starts_with("//") {
+            return found;
+        }
+        if let Some(comment) = text.strip_prefix("/*") {
+            text = comment.split_once("*/")?.1;
+            continue;
+        }
+        let end = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(text.len());
+        let name = &text[..end];
+        if found.is_some() || !identifier(name) {
+            return None;
+        }
+        found = Some(name);
+        text = &text[end..];
+    }
+}
+
+fn selected_branch(node: Node<'_>, code: &[u8]) -> Option<bool> {
+    let mut expr = node.child_by_field_name("condition")?;
+    let mut negate = false;
+    loop {
+        match expr.kind() {
+            "number_literal" => {
+                return crate::cfg_analysis::buffers::parse_c_int(expr.utf8_text(code).ok()?)
+                    .map(|n| (n != 0) != negate);
+            }
+            "parenthesized_expression" => {
+                expr = expr
+                    .named_children(&mut expr.walk())
+                    .find(|n| !n.is_extra())?;
+            }
+            "unary_expression" if field(expr, "operator", code) == Some("!") => {
+                negate = !negate;
+                expr = expr.child_by_field_name("argument")?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn dormant_branches(root: Node<'_>, code: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    walk(root, |cursor| {
+        let node = cursor.node();
+        if condition(node) {
+            let alt = node.child_by_field_name("alternative");
+            match selected_branch(node, code) {
+                Some(false) => {
+                    if let Some(cond) = node.child_by_field_name("condition") {
+                        spans.push((
+                            cond.end_byte(),
+                            alt.map_or(node.end_byte(), |a| a.start_byte()),
+                        ));
+                    }
+                }
+                Some(true) => {
+                    if let Some(alt) = alt {
+                        spans.push((alt.start_byte(), alt.end_byte()));
+                    }
+                }
+                None => {}
+            }
+        }
+        true
+    });
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && last.1 >= start
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn unsupported_translation(root: Node<'_>, code: &[u8], dormant: &[(usize, usize)]) -> bool {
+    let mut inactive = dormant.iter().peekable();
+    for (pos, pair) in code.windows(2).enumerate() {
+        // Line splicing and trigraphs can alter token boundaries even in comments.
+        if pair == b"\\\n"
+            || (pair == b"\\\r" && code.get(pos + 2) == Some(&b'\n'))
+            || pair == b"??"
+        {
+            return true;
+        }
+        if !matches!(pair, b"##" | b"%:")
+            && !(pair[0] == b'#' && {
+                let tail = code[pos + 1..].trim_ascii_start();
+                tail.starts_with(b"/*") || tail.starts_with(b"//")
+            })
+        {
+            continue;
+        }
+        while inactive.next_if(|(_, end)| *end <= pos).is_some() {}
+        if inactive
+            .peek()
+            .is_some_and(|(begin, end)| *begin <= pos && pos < *end)
+        {
+            continue;
+        }
+        if !root
+            .descendant_for_byte_range(pos, pos + 1)
+            .is_some_and(|node| {
+                std::iter::successors(Some(node), |n| n.parent()).any(|n| {
+                    matches!(
+                        n.kind(),
+                        "comment" | "string_literal" | "raw_string_literal" | "char_literal"
+                    )
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Visit descendants in source order. Returning false skips a subtree. Moving
 /// the cursor up reuses its path even for files with very wide declarations.
 fn walk(root: Node<'_>, mut visit: impl FnMut(&TreeCursor<'_>) -> bool) {
@@ -105,8 +234,9 @@ fn condition(n: Node<'_>) -> bool {
 
 #[derive(Default)]
 struct Alias<'a> {
-    target: Option<&'a str>,
-    ranges: Vec<(usize, usize)>,
+    changes: Vec<(usize, Option<&'a str>)>,
+    targets: HashMap<&'a str, Rc<str>>,
+    ranges: Vec<(usize, usize, &'a str)>,
     operands: Vec<(usize, usize)>,
 }
 
@@ -115,6 +245,7 @@ struct Directives<'a> {
     aliases: HashMap<&'a str, Alias<'a>>,
     function_macros: HashSet<&'a str>,
     barriers: Vec<usize>,
+    undefs: HashMap<&'a str, Vec<usize>>,
     next_barrier: usize,
 }
 
@@ -124,22 +255,27 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
         return operands;
     }
     // These spellings need translation phases which the grammar does not perform.
-    if code
-        .windows(2)
-        .any(|s| matches!(s, b"##" | b"??" | b"%:" | b"\\\n"))
-        || code.windows(3).any(|s| s == b"\\\r\n")
-        || code.split(|&b| b == b'#').skip(1).any(|tail| {
-            let tail = tail.trim_ascii_start();
-            tail.starts_with(b"/*") || tail.starts_with(b"//")
-        })
-    {
+    let dormant = dormant_branches(root, code);
+    if unsupported_translation(root, code, &dormant) {
         return operands;
     }
+    let mut inactive = dormant.iter().peekable();
+    let mut macro_sources: HashMap<&str, Vec<&str>> = HashMap::new();
 
     let mut info = Directives::default();
     let mut declared = HashSet::new();
     walk(root, |cursor| {
         let n = cursor.node();
+        while inactive
+            .next_if(|(_, end)| *end <= n.start_byte())
+            .is_some()
+        {}
+        if inactive
+            .peek()
+            .is_some_and(|(start, end)| *start <= n.start_byte() && n.end_byte() <= *end)
+        {
+            return false;
+        }
         match n.kind() {
             "preproc_def" | "preproc_function_def" => {
                 if let Some(name) = field(n, "name", code) {
@@ -147,14 +283,24 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
                         info.function_macros.insert(name);
                         None
                     } else {
-                        field(n, "value", code).filter(|s| identifier(s) && *s != name)
+                        let target = field(n, "value", code)
+                            .and_then(replacement)
+                            .filter(|s| *s != name);
+                        if let Some(t) = target {
+                            macro_sources.entry(t).or_default().push(name);
+                        }
+                        target
                     };
-                    let entry = info.aliases.entry(name).or_insert_with(|| Alias {
-                        target,
-                        ..Alias::default()
-                    });
-                    if entry.target != target {
-                        entry.target = None;
+                    let alias = info.aliases.entry(name).or_default();
+                    // Consecutive definitions with the same replacement cannot invalidate each other.
+                    if alias.changes.last().is_none_or(|(_, prev)| *prev != target) {
+                        alias.changes.push((n.start_byte(), target));
+                    }
+                    if let Some(target) = target {
+                        alias
+                            .targets
+                            .entry(target)
+                            .or_insert_with(|| Rc::from(target));
                     }
                 }
                 return false;
@@ -170,7 +316,19 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
                     declared_name(d, code, &mut declared);
                 }
             }
-            "ERROR" | "preproc_include" | "preproc_call" | "import_declaration" => {
+            "preproc_call" => {
+                let directive =
+                    field(n, "directive", code).map(|s| s.trim_start_matches('#').trim());
+                match (directive, field(n, "argument", code).and_then(replacement)) {
+                    (Some("undef"), Some(name)) => {
+                        info.undefs.entry(name).or_default().push(n.start_byte())
+                    }
+                    (Some("line"), _) => {}
+                    _ => info.barriers.push(n.start_byte()),
+                }
+                return false;
+            }
+            "ERROR" | "preproc_include" | "import_declaration" => {
                 info.barriers.push(n.start_byte());
                 return false;
             }
@@ -181,9 +339,20 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
         }
         true
     });
+    let mut pending: Vec<_> = info.function_macros.iter().copied().collect();
+    while let Some(target) = pending.pop() {
+        for &alias in macro_sources.get(target).into_iter().flatten() {
+            if info.function_macros.insert(alias) {
+                pending.push(alias);
+            }
+        }
+    }
     let macro_names: HashSet<_> = info.aliases.keys().copied().collect();
     info.aliases.retain(|name, alias| {
-        !declared.contains(name) && alias.target.is_some_and(|t| !macro_names.contains(t))
+        alias
+            .targets
+            .retain(|target, _| !macro_names.contains(target));
+        !declared.contains(name) && !alias.targets.is_empty()
     });
     if info.aliases.is_empty() {
         return operands;
@@ -192,26 +361,28 @@ fn collect(root: Node<'_>, code: &[u8]) -> Operands {
     for alias in info.aliases.into_values() {
         // Ranges are emitted in increasing start order. Sweep their union once
         // alongside the source-ordered operands, including overlapping branches.
-        let Some(target) = alias.target else { continue };
-        let target: Rc<str> = target.into();
         let mut ranges = alias.ranges.into_iter().peekable();
-        let mut end = 0;
+        let mut current = None;
         for (at, id) in alias.operands {
-            while let Some((_, next_end)) = ranges.next_if(|r| r.0 <= at) {
-                end = end.max(next_end);
+            while let Some((_, end, target)) = ranges.next_if(|r| r.0 <= at) {
+                if current.is_none_or(|(previous, _)| previous <= end) {
+                    current = Some((end, target));
+                }
             }
-            if at < end {
-                operands.insert(id, Rc::clone(&target));
+            if let Some((end, name)) = current
+                && at < end
+            {
+                operands.insert(id, Rc::clone(&alias.targets[name]));
             }
         }
     }
     operands
 }
 
-type Definitions<'a> = HashSet<&'a str>;
+type Definitions<'a> = HashMap<&'a str, &'a str>;
 
 impl<'a> Directives<'a> {
-    fn record(&mut self, name: &'a str, start: usize, end: usize) -> usize {
+    fn record(&mut self, name: &'a str, target: &'a str, start: usize, end: usize) -> usize {
         // Source-order traversal visits each barrier once. Headers and unmodelled
         // directives terminate a proof until an explicit definition re-establishes it.
         while self
@@ -225,10 +396,20 @@ impl<'a> Directives<'a> {
             .barriers
             .get(self.next_barrier)
             .map_or(end, |p| end.min(*p));
-        if start < end
-            && let Some(alias) = self.aliases.get_mut(name)
-        {
-            alias.ranges.push((start, end));
+        let end = self
+            .undefs
+            .get(name)
+            .and_then(|sites| sites.get(sites.partition_point(|p| *p < start)))
+            .map_or(end, |p| end.min(*p));
+        let Some(alias) = self.aliases.get_mut(name) else {
+            return start;
+        };
+        let mut next = alias.changes[alias.changes.partition_point(|(at, _)| *at < start)..].iter();
+        let end = next
+            .find(|(_, value)| *value != Some(target))
+            .map_or(end, |(at, _)| end.min(*at));
+        if start < end {
+            alias.ranges.push((start, end, target));
         }
         end
     }
@@ -253,17 +434,21 @@ impl<'a> Directives<'a> {
             match n.kind() {
                 "preproc_def" => {
                     if let Some(name) = field(n, "name", code)
-                        && self.aliases.contains_key(name)
+                        && let Some(target) = field(n, "value", code).and_then(replacement)
+                        && self
+                            .aliases
+                            .get(name)
+                            .is_some_and(|a| a.targets.contains_key(target))
                     {
-                        let until = self.record(name, n.end_byte(), end);
-                        established.insert(name, until);
+                        let until = self.record(name, target, n.end_byte(), end);
+                        established.insert(name, (until, target));
                     }
                 }
                 _ if condition(n) => {
                     let agreed = self.branch(n, code, depth + 1);
-                    for name in agreed {
-                        let until = self.record(name, n.end_byte(), end);
-                        established.insert(name, until);
+                    for (name, target) in agreed {
+                        let until = self.record(name, target, n.end_byte(), end);
+                        established.insert(name, (until, target));
                     }
                 }
                 k if k.starts_with("preproc_") => {}
@@ -271,7 +456,7 @@ impl<'a> Directives<'a> {
                 // arguments. Neither the callee nor a qualified name denotes a
                 // bare local operand.
                 "call_expression" => {
-                    if let Some(mut f) = n.child_by_field_name("function") {
+                    if let Some(f) = n.child_by_field_name("function") {
                         if f.kind() == "identifier"
                             && f.utf8_text(code)
                                 .ok()
@@ -279,22 +464,12 @@ impl<'a> Directives<'a> {
                         {
                             return false;
                         }
-                        while f.kind() == "parenthesized_expression" {
-                            let mut cursor = f.walk();
-                            let mut values =
-                                f.named_children(&mut cursor).filter(|n| !n.is_extra());
-                            let Some(inner) = values.next() else { break };
-                            if values.next().is_some() {
-                                break;
-                            }
-                            f = inner;
-                        }
-                        if f.kind() == "identifier"
-                            && f.utf8_text(code)
+                        if f.kind() != "identifier"
+                            || f.utf8_text(code)
                                 .ok()
                                 .is_some_and(|s| self.aliases.contains_key(s))
                         {
-                            callees.insert(f.id());
+                            mark_callee_values(f, &mut callees);
                         }
                     }
                     return true;
@@ -305,7 +480,8 @@ impl<'a> Directives<'a> {
                 | "sizeof_expression"
                 | "alignof_expression"
                 | "noexcept_expression"
-                | "decltype" => {}
+                | "decltype"
+                | "requires_expression" => {}
                 "identifier" => {
                     if let Ok(name) = n.utf8_text(code)
                         && let Some(alias) = self.aliases.get_mut(name)
@@ -320,7 +496,7 @@ impl<'a> Directives<'a> {
         });
         established
             .into_iter()
-            .filter_map(|(name, until)| (until == end).then_some(name))
+            .filter_map(|(name, (until, target))| (until == end).then_some((name, target)))
             .collect()
     }
 
@@ -329,11 +505,7 @@ impl<'a> Directives<'a> {
             return Definitions::new();
         }
         let alt = n.child_by_field_name("alternative");
-        let selected = match field(n, "condition", code) {
-            Some("0") => Some(false),
-            Some("1") => Some(true),
-            _ => None,
-        };
+        let selected = selected_branch(n, code);
         let mut lhs = if selected == Some(false) {
             Definitions::new()
         } else {
@@ -358,8 +530,36 @@ impl<'a> Directives<'a> {
         if selected == Some(false) {
             return rhs;
         }
-        lhs.retain(|name| rhs.contains(name));
+        lhs.retain(|name, target| rhs.get(name) == Some(target));
         lhs
+    }
+}
+
+// In a computed call target, exclude only the operands supplying the
+// callable itself. Arguments of an inner call, subscripts and the condition
+// of a selection are still ordinary values.
+fn mark_callee_values(node: Node<'_>, ids: &mut HashSet<usize>) {
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        match n.kind() {
+            "identifier" => {
+                ids.insert(n.id());
+            }
+            "parenthesized_expression" => {
+                pending.extend(n.named_children(&mut n.walk()).filter(|c| !c.is_extra()));
+            }
+            "pointer_expression" => {
+                pending.extend(n.child_by_field_name("argument"));
+            }
+            "conditional_expression" => {
+                pending.extend(n.child_by_field_name("consequence"));
+                pending.extend(n.child_by_field_name("alternative"));
+            }
+            "comma_expression" => {
+                pending.extend(n.child_by_field_name("right"));
+            }
+            _ => {}
+        }
     }
 }
 

@@ -751,6 +751,21 @@ fn c_object_macro_operands_follow_preprocessor_scope_and_value_context() {
             assert_c_macro_tokens(code, grammar.clone());
         }
     }
+    for grammar in [
+        Language::from(tree_sitter_c::LANGUAGE),
+        Language::from(tree_sitter_cpp::LANGUAGE),
+    ] {
+        for code in [
+            "#define CURRENT value\nint f(int value){return /*use*/CURRENT;}\n#undef CURRENT\n#define CURRENT stable\nint g(int stable){return CURRENT;}\n#undef CURRENT\n#define CURRENT value\nint h(int value){return /*use*/CURRENT;}",
+            "#if 0\n#define CURRENT other\n#include \"unread.h\"\n#endif\n#define CURRENT value // actual replacement\nint f(int value){return /*use*/CURRENT;}",
+            "#define CURRENT value\n#if (0)\n#undef CURRENT\n#endif\n#undef UNRELATED\nint f(int value){return /*use*/CURRENT;}",
+            "/* literal ## in documentation */\n#define CURRENT /* replacement */ value\nint f(int value){return /*use*/CURRENT;}",
+            "#define CURRENT value\nint f(int (*value)(), int (*other)(), int k){return (*/*raw*/CURRENT)() + (k ? /*raw*/CURRENT : other)();}",
+            "#define DROP(x) 0\n#define OTHER DROP\n#define CURRENT value\nint f(int value){return OTHER(/*raw*/CURRENT) + /*use*/CURRENT;}",
+        ] {
+            assert_c_macro_tokens(code, grammar.clone());
+        }
+    }
     let cpp = Language::from(tree_sitter_cpp::LANGUAGE);
     assert_c_macro_tokens(
         "namespace sample {\n#define CURRENT value\n}\nint f(int value) { return other::/*raw*/CURRENT + /*use*/CURRENT; }",
