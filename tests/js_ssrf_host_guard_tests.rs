@@ -297,3 +297,22 @@ export const handler = (req: Request, res: Response) => {
 "#,
     );
 }
+
+#[test]
+fn copied_request_arguments_keep_their_object_field() {
+    assert_requests(
+        r#"
+const axios = require('axios');
+const app = require('express')();
+app.get('/view', (req, res) => {
+    const source = String(req.query.page);
+    const destination = source;
+    axios.request({url: String(destination)}); // report
+    axios.request({url: '/news', data: destination}); // clean
+    const fixed = '/news';
+    axios.request({url: fixed, data: source}); // clean
+    axios.request({url: fixed, baseURL: destination}); // report
+});
+"#,
+    );
+}

@@ -184,3 +184,246 @@ func (*Store) Show(w http.ResponseWriter, value string) { w.Header().Set("X-Note
         .collect();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn vendored_receivers_follow_the_importing_module_and_its_manifest() {
+    use nyx_scanner::{commands::scan::scan_with_index_parallel, database::index::Indexer};
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    let caller = r#"package api
+import ("encoding/json"; "net/http"; remote "library.test/records/service")
+type Store struct { remote *remote.Store }
+func (*Store) Show(w http.ResponseWriter, s string) {}
+func (*Store) Quiet(w http.ResponseWriter, s string) {}
+func (s *Store) First(w http.ResponseWriter, r *http.Request) {
+    var form struct{ Name string }
+    json.NewDecoder(r.Body).Decode(&form)
+    s.remote.Show(w, form.Name)
+}
+func (s *Store) Second(w http.ResponseWriter, r *http.Request) {
+    var form struct{ Name string }
+    json.NewDecoder(r.Body).Decode(&form)
+    s.remote.Quiet(w, form.Name)
+}
+"#;
+    let manifest =
+        "# library.test/records v1.0.0\n## explicit; go 1.22\nlibrary.test/records/service\n";
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let module = |name| {
+        format!("module company.test/{name}\n\ngo 1.22\n\nrequire library.test/records v1.0.0\n")
+    };
+    for (name, sink, safe) in [("first", "Show", "Quiet"), ("second", "Quiet", "Show")] {
+        let dir = root.join(name);
+        let dep = dir.join("vendor/library.test/records/service");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dir.join("go.mod"), module(name)).unwrap();
+        fs::write(dir.join("vendor/modules.txt"), manifest).unwrap();
+        fs::write(dir.join("handlers.go"), caller).unwrap();
+        fs::write(dep.join("store.go"), format!(
+            "package service\nimport \"net/http\"\ntype Store struct{{}}\nfunc (*Store) {sink}(w http.ResponseWriter, value string) {{ w.Header().Set(\"X-Name\", value) }}\nfunc (*Store) {safe}(w http.ResponseWriter, value string) {{}}\n"
+        )).unwrap();
+    }
+    let pool = Indexer::init(&temp.path().join("issues.sqlite")).unwrap();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let verify = |expected: &[(&str, usize)]| {
+        let expected: BTreeSet<_> = expected
+            .iter()
+            .map(|(name, line)| {
+                (
+                    format!("{name}/handlers.go"),
+                    *line,
+                    format!("{name}/vendor/library.test/records/service/store.go"),
+                    4,
+                )
+            })
+            .collect();
+        for findings in [
+            scan_no_index(&root, &config).unwrap(),
+            scan_with_index_parallel("vendor", pool.clone(), &config, false, &root).unwrap(),
+        ] {
+            let actual: BTreeSet<_> = findings
+                .into_iter()
+                .filter(|f| f.id.starts_with("taint-header-injection"))
+                .map(|f| {
+                    let source = f.evidence.unwrap().source.unwrap();
+                    let relative = |p: &str| {
+                        Path::new(p)
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    };
+                    (
+                        relative(&source.path),
+                        source.line as usize,
+                        relative(&f.path),
+                        f.line,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    };
+    let both = [("first", 8), ("second", 13)];
+    verify(&both);
+    let first = root.join("first");
+    let first_manifest = first.join("vendor/modules.txt");
+    fs::write(
+        first.join("go.mod"),
+        module("first").replace("go 1.22", "go 1.13"),
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+    fs::write(
+        first.join("go.mod"),
+        module("first").replace("go 1.22", "go 1.14"),
+    )
+    .unwrap();
+    verify(&both);
+
+    // An explicitly bound qualifier can also be the basename of an unrelated
+    // import. Its package clause gives that import a different local name.
+    let decoy = first.join("vendor/library.test/records/remote");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("store.go"), "package records\nimport \"net/http\"\ntype Store struct{}\nfunc (*Store) Show(w http.ResponseWriter, s string) {}\nfunc (*Store) Quiet(w http.ResponseWriter, s string) { w.Header().Set(\"X-Name\", s) }\n").unwrap();
+    fs::write(
+        &first_manifest,
+        format!("{manifest}library.test/records/remote\n"),
+    )
+    .unwrap();
+    let imports = r#"remote "library.test/records/service"; "library.test/records/remote""#;
+    let both_imports = caller.replace(r#"remote "library.test/records/service""#, imports);
+    fs::write(
+        first.join("handlers.go"),
+        format!("{both_imports}var _ records.Store\n"),
+    )
+    .unwrap();
+    verify(&both);
+    fs::write(
+        first.join("handlers.go"),
+        caller
+            .replace(
+                r#"remote "library.test/records/service""#,
+                r#""library.test/records/service""#,
+            )
+            .replace("remote.Store", "ledger.Store"),
+    )
+    .unwrap();
+    let store = first.join("vendor/library.test/records/service/store.go");
+    let original = fs::read_to_string(&store).unwrap();
+    fs::write(
+        &store,
+        original.replace("package service", "package ledger"),
+    )
+    .unwrap();
+    verify(&both);
+    fs::write(&store, original).unwrap();
+    fs::write(first.join("handlers.go"), caller).unwrap();
+    fs::write(
+        &first_manifest,
+        "# library.test/other v1.0.0\nlibrary.test/records/service\n",
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+    fs::write(&first_manifest, manifest).unwrap();
+    verify(&both);
+    fs::write(
+        root.join("go.work"),
+        "go 1.22\nuse (\n ./first\n ./second\n)\n",
+    )
+    .unwrap();
+    verify(&[]);
+    fs::remove_file(root.join("go.work")).unwrap();
+    fs::write(root.join("second/go.mod"), module("first")).unwrap();
+    verify(&[]);
+    fs::write(root.join("second/go.mod"), module("second")).unwrap();
+    fs::write(
+        &first_manifest,
+        format!("{manifest}{}", "# comment\n".repeat(8192)),
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+
+    #[cfg(unix)]
+    {
+        let nested = first.join("addon");
+        let dep = nested.join("vendor/library.test/records/service");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(&first_manifest, manifest).unwrap();
+        fs::write(nested.join("vendor/modules.txt"), manifest).unwrap();
+        fs::copy(
+            root.join("second/vendor/library.test/records/service/store.go"),
+            dep.join("store.go"),
+        )
+        .unwrap();
+        fs::write(nested.join("handlers.go"), caller).unwrap();
+        let linked = nested.join("go.mod");
+        fs::write(root.join("addon.mod"), module("addon")).unwrap();
+        std::os::unix::fs::symlink("../../addon.mod", &linked).unwrap();
+        verify(&[("first", 8), ("first/addon", 13), ("second", 13)]);
+
+        fs::write(temp.path().join("outside.mod"), module("outside")).unwrap();
+        fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink("../../../outside.mod", linked).unwrap();
+        verify(&both);
+    }
+}
+
+#[test]
+fn decoded_fields_written_to_hashes_and_responses_keep_distinct_sinks() {
+    let code = r#"package notes
+import ("encoding/json"; digest "crypto/sha256"; "crypto/sha512"; streams "io"; "fmt"; "net/http")
+type producer struct { New func() streams.Writer }
+func output(w http.ResponseWriter, x string) string { streams.WriteString(w,x); return x }
+func chooseWriter(a,b streams.Writer) streams.Writer { return b }
+func store(w http.ResponseWriter, r *http.Request, choose bool) {
+    var form struct { Text string }
+    json.NewDecoder(r.Body).Decode(&form)
+    h := digest.New()
+    streams.WriteString(h, form.Text) // digest
+    fmt.Fprint(sha512.New384(), form.Text) // digest
+    streams.WriteString(w, form.Text) // response
+    var target streams.Writer = digest.New()
+    if choose { target = w }
+    streams.WriteString(target, form.Text) // response
+    digest := producer{New:func() streams.Writer { return w }}
+    h2 := digest.New()
+    streams.WriteString(h2, form.Text) // response
+    other := sha512.New()
+    streams.WriteString(chooseWriter(other,w), form.Text) // response
+    inside := sha512.New()
+    streams.WriteString(inside, output(w, form.Text)) // nested
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.go"), code).unwrap();
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let findings = scan_no_index(dir.path(), &cfg).unwrap();
+    let reported: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+        .map(|f| f.line)
+        .collect();
+    for (index, line) in code.lines().enumerate() {
+        if line.ends_with("// digest") || line.ends_with("// response") {
+            assert_eq!(
+                reported.contains(&(index + 1)),
+                line.ends_with("// response"),
+                "{line}: {reported:?}"
+            );
+        }
+    }
+    let nested = code.lines().position(|l| l.ends_with("// nested")).unwrap() + 1;
+    let output = code
+        .lines()
+        .position(|l| l.starts_with("func output"))
+        .unwrap()
+        + 1;
+    assert!(
+        reported.contains(&nested) || reported.contains(&output),
+        "nested response write: {reported:?}"
+    );
+}

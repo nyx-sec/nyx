@@ -165,3 +165,130 @@ function unrelated(req, socket) {
 "#;
     assert_marked_sinks(source, "socket.ts", Cap::SSRF);
 }
+
+#[test]
+fn copied_objects_keep_the_selected_payload_field() {
+    assert_marked_sinks(
+        r#"
+const settings = {local: {endpoint: process.env.CONTROL_ENDPOINT, tag: 'preview'}};
+export function preview() {
+    const {local} = settings;
+    fetch('/service', {headers: {label: local.tag}}); // clean
+    fetch('/service', {headers: {label: local.endpoint}}); // report
+}
+const credential = process.env.ACCESS_TOKEN;
+const record = {tag: 'preview', credential: credential};
+const first = record;
+const chosen = first;
+fetch('/service', {headers: {label: chosen.tag}}); // clean
+fetch('/service', {headers: {label: chosen.credential}}); // report
+"#,
+        "outbound.ts",
+        Cap::DATA_EXFIL,
+    );
+}
+
+#[test]
+fn escaped_and_modified_objects_keep_the_payload_flow() {
+    assert_marked_sinks(
+        r#"
+const credential = process.env.ACCESS_TOKEN;
+const record = {tag: 'preview', credential: credential};
+const chosen = record;
+chosen.tag = credential;
+fetch('/service', {headers: {label: chosen.tag}}); // report
+const external = {local: {tag: 'preview', credential: credential}};
+const {local} = external;
+setTag(local, credential);
+fetch('/service', {headers: {label: local.tag}}); // report
+"#,
+        "outbound.ts",
+        Cap::DATA_EXFIL,
+    );
+}
+
+#[test]
+fn member_keys_do_not_read_same_named_local_variables() {
+    assert_marked_sinks(
+        r#"
+const axios = require('axios');
+const app = require('express')();
+app.get('/preview', (req, res) => {
+    const raw = String(req.query.value);
+    const label = raw;
+    const settings = getSettings();
+    axios.request({url: settings.label, data: label}); // clean
+    axios.request({url: label, data: settings.label}); // report
+});
+"#,
+        "route.js",
+        Cap::SSRF,
+    );
+}
+
+#[test]
+fn imported_payload_fields_are_affected_by_external_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+export const settings = {local: {endpoint: process.env.HOST, token: 'none'}};
+export function send() {
+    const {local} = settings;
+    return fetch(local.endpoint, {headers: {Authorization: local.token}});
+}
+"#;
+    std::fs::write(dir.path().join("config.ts"), source).unwrap();
+    for (client, expected) in [
+        ("import {send} from './config'; send();", false),
+        (
+            "import {settings, send} from './config'; settings.local.token = process.env.CLIENT_SECRET; send();",
+            true,
+        ),
+        (
+            "const load = require; const access = load('./config'); access.settings.local.token = process.env.CLIENT_SECRET; access.send();",
+            true,
+        ),
+        (
+            "import {'settings' as record, send} from './config'; record.local.token = process.env.CLIENT_SECRET; send();",
+            true,
+        ),
+        (
+            "import record = require('./config'); record.settings.local.token = process.env.CLIENT_SECRET; record.send();",
+            true,
+        ),
+        (
+            "import * as tools from 'node:module'; const load = tools['createRequire'](import.meta.url); const record = load('./config'); record.settings.local.token = process.env.CLIENT_SECRET; record.send();",
+            true,
+        ),
+        (
+            "import {'getBuiltinModule' as api} from 'node:process'; const key = 'createRequire'; const load = api('node:module')[key](import.meta.url); const r = load('./config'); r.settings.local.token = process.env.CLIENT_SECRET; r.send();",
+            true,
+        ),
+        (
+            "const get = 'getBuiltinModule'; const key = 'createRequire'; const load = globalThis.process[get]('node:module')[key](import.meta.url); const r = load('./config'); r.settings.local.token = process.env.CLIENT_SECRET; r.send();",
+            true,
+        ),
+        (
+            "import {send} from './config'; const label = globalThis.process.env.USER; send();",
+            false,
+        ),
+        (
+            "import {isBuiltin} from 'node:module'; import {send} from './config'; isBuiltin('fs'); send();",
+            false,
+        ),
+        (
+            "import * as fs from 'node:fs'; import {send} from './config'; fs.statSync('.'); send();",
+            false,
+        ),
+    ] {
+        std::fs::write(dir.path().join("client.ts"), client).unwrap();
+        let results = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert_eq!(
+            results.iter().any(|d| d.path.ends_with("config.ts")
+                && d.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::DATA_EXFIL.bits() != 0)),
+            expected,
+            "{client}"
+        );
+    }
+}
