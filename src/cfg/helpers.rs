@@ -1928,7 +1928,7 @@ pub(crate) fn collect_idents_with_paths(
         | "shorthand_property_identifier"
         | "shorthand_property_identifier_pattern" => {
             if let Some(txt) = text_of(n, code) {
-                idents.push(txt);
+                idents.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         "variable_name" => {
@@ -2448,7 +2448,7 @@ pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
         // breaking cross-function summary lookup at the call site.
         | "name" => {
             if let Some(txt) = text_of(n, code) {
-                out.push(txt);
+                out.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         // PHP: $x is `variable_name` → `$` + `name`. Use the whole text minus `$`.
