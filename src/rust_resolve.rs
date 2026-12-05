@@ -53,24 +53,36 @@ impl RustUseMap {
 }
 
 // Textually included code shares the including scope's imports and item names.
-pub(crate) fn bounds_include_paths(
+pub(crate) fn rust_source_scopes(
     root: &Path,
     files: &[std::path::PathBuf],
-) -> Option<std::collections::BTreeSet<std::path::PathBuf>> {
+) -> Option<(
+    std::collections::BTreeSet<std::path::PathBuf>,
+    Option<crate::ast::RustCrateScopes>,
+)> {
     static INCLUDE: std::sync::LazyLock<regex::bytes::Regex> =
         std::sync::LazyLock::new(|| regex::bytes::Regex::new(r"(?-u:\binclude\b)").unwrap());
     let rust_files = files
         .iter()
         .filter(|p| crate::ast::lang_slug_for_path(p) == Some("rust"));
     let mut included = std::collections::BTreeSet::new();
+    let mut crate_scopes = crate::ast::RustCrateScopes::default();
+    let mut directories = std::collections::BTreeSet::new();
+    let mut has_fresh_read = false;
     let mut any_rust = false;
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        if !INCLUDE.is_match(&bytes) {
+        has_fresh_read |= std::str::from_utf8(&bytes).is_ok_and(|s| s.contains("assume_init"));
+        let tree = if INCLUDE.is_match(&bytes) {
+            Some(crate::ast::rust_include_tree(&bytes, path, root)?)
+        } else {
+            None
+        };
+        crate_scopes.record(root, path, &bytes, &mut directories, tree.as_ref());
+        let Some(tree) = tree else {
             continue;
-        }
-        let tree = crate::ast::rust_include_tree(&bytes, path, root)?;
+        };
         let mut nodes = vec![tree.root_node()];
         while let Some(node) = nodes.pop() {
             let mut cursor = node.walk();
@@ -121,8 +133,9 @@ pub(crate) fn bounds_include_paths(
     if !any_rust {
         return None;
     }
+    let crates = (has_fresh_read && crate_scopes.has_bindings()).then_some(crate_scopes);
     if included.is_empty() {
-        return Some(included);
+        return Some((included, crates));
     }
     let mut paths = std::collections::BTreeSet::new();
     for path in rust_files {
@@ -130,7 +143,7 @@ pub(crate) fn bounds_include_paths(
             paths.insert(path.clone());
         }
     }
-    Some(paths)
+    Some((paths, crates))
 }
 
 //  Module path derivation
