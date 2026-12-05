@@ -303,7 +303,7 @@ fn literal_arm_value(tail: Node, code: &[u8]) -> Option<LiteralArmValue> {
             .child_by_field_name("function")
             .and_then(|n| n.utf8_text(code).ok())
             == Some("String::from")
-        && crate::cfg::rust_request::unshadowed_string()
+        && crate::cfg::rust_std_names::match_methods_available()
         && let Some(args) = tail.child_by_field_name("arguments")
         && args.named_child_count() == 1
         && let Some(arg) = args.named_child(0)
@@ -316,11 +316,11 @@ fn literal_arm_value(tail: Node, code: &[u8]) -> Option<LiteralArmValue> {
     let strings = literal_pattern(pattern, code)?;
     let scrutinee = arm.parent()?.parent()?.child_by_field_name("value")?;
     let (subject, via_method) = matched_local(scrutinee, code, strings)?;
-    let (output, _) = matched_local(tail, code, strings)?;
+    let (output, projected_output) = matched_local(tail, code, strings)?;
     if subject != output {
         return None;
     }
-    if via_method && !crate::cfg::rust_request::unshadowed_string() {
+    if (via_method || projected_output) && !crate::cfg::rust_std_names::match_methods_available() {
         return None;
     }
     Some(if via_method {
@@ -387,9 +387,9 @@ fn matched_local<'a>(mut value: Node, code: &'a [u8], strings: bool) -> Option<(
                     .child_by_field_name("field")?
                     .utf8_text(code)
                     .ok()?;
-                if !(matches!(method, "clone" | "to_string")
-                    || strings && matches!(method, "as_str" | "as_ref"))
-                {
+                // AsRef's target comes from the use context. The scrutinee
+                // and an arm result can select different implementations.
+                if !(matches!(method, "clone" | "to_string") || strings && method == "as_str") {
                     return None;
                 }
                 via_method = true;

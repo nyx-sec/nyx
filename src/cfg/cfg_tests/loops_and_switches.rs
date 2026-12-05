@@ -1069,6 +1069,7 @@ fn rust_literal_match_arm_values() {
         ),
         ("make(raw).as_str()", r#""red""#, "raw.as_str()", None),
         ("raw", "7", "raw.as_ref()", None),
+        ("raw.as_str()", r#""red""#, "raw.as_ref()", None),
     ] {
         let source = format!(
             "fn f(raw: T) {{ let chosen = match {subject} {{ {pattern} => {result}, _ => return }}; use_value(chosen); }}"
@@ -1079,6 +1080,27 @@ fn rust_literal_match_arm_values() {
             .filter_map(|node| node.literal_arm_value)
             .collect();
         assert_eq!(proofs, expected.into_iter().collect::<Vec<_>>(), "{source}");
+    }
+}
+
+#[test]
+fn rust_match_projection_requires_resolved_methods_and_types() {
+    for scope in [
+        "struct r#String;",
+        "use crate::model::Label as r#String;",
+        "use crate::model::Label as String;",
+        "use crate::model::*;",
+        "use crate::model::Preview;",
+        "trait Preview { fn as_str(self) -> &'static str; }",
+    ] {
+        let source = format!(
+            "mod handler {{ {scope} fn view(raw: String) {{ let selected = match raw.clone().as_str() {{ \"red\" => raw.to_string(), _ => return }}; read(selected); }} }}"
+        );
+        let (cfg, _) = rust_cfg(source.as_bytes());
+        assert!(
+            cfg.node_weights().all(|n| n.literal_arm_value.is_none()),
+            "{source}"
+        );
     }
 }
 
