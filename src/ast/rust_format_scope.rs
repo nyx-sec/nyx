@@ -113,10 +113,15 @@ fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &
                     .and_then(|n| n.utf8_text(bytes).ok());
                 // A path override can also redirect the sibling holding the
                 // getter or constructor whose summary confirmed this finding.
-                if name == Some("path") {
+                let conditional = attribute.filter(|_| name == Some("cfg_attr"));
+                if name == Some("path")
+                    || conditional.is_some_and(|attr| has_attribute_token(attr, "path", bytes))
+                {
                     return true;
                 }
-                rebound |= name == Some("macro_use");
+                rebound |= name == Some("macro_use")
+                    || conditional
+                        .is_some_and(|attr| has_attribute_token(attr, "macro_use", bytes));
             }
             "macro_invocation" => rebound = true,
             "expression_statement"
@@ -139,6 +144,20 @@ fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &
                 return true;
             }
             _ => {}
+        }
+    }
+    false
+}
+
+/// cfg_attr can nest attributes. Only identifier tokens introduce an attribute.
+fn has_attribute_token(attribute: Node, name: &str, bytes: &[u8]) -> bool {
+    let mut stack = vec![attribute];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" && node.utf8_text(bytes) == Ok(name) {
+            return true;
+        }
+        if matches!(node.kind(), "attribute" | "token_tree") {
+            stack.extend(node.named_children(&mut node.walk()));
         }
     }
     false

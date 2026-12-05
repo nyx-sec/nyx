@@ -569,10 +569,22 @@ impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "lo
     )
     .unwrap();
     std::fs::write(root.join("inherited.rs"), &markup).unwrap();
+    std::fs::write(root.join("conditional.rs"), &markup).unwrap();
+    let local_macro = r#"macro_rules! format { ($($t:tt)*) => { String::new() } }"#;
+    std::fs::write(root.join("names.inc"), local_macro).unwrap();
+    std::fs::write(root.join("macros.rs"), local_macro).unwrap();
+    std::fs::write(
+        root.join("included.rs"),
+        format!("include!(\"names.inc\");\n{markup}"),
+    )
+    .unwrap();
     std::fs::write(
         root.join("lib.rs"),
         r#"mod web;
 mod markup;
+mod included;
+#[cfg_attr(all(), macro_use)] mod macros;
+mod conditional;
 macro_rules! format { ($($t:tt)*) => { String::new() } }
 mod inherited;"#,
     )

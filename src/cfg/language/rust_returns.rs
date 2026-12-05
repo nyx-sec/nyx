@@ -475,7 +475,7 @@ pub(in crate::cfg) fn standard_string_type(ty: &str) -> bool {
     }
 }
 
-fn standard_name(name: &str) -> bool {
+pub(in crate::cfg) fn standard_name(name: &str) -> bool {
     STANDARD_NAMES.with(|slot| {
         let facts = slot.borrow();
         !facts.unknown_imports && !facts.shadowed.contains(name)

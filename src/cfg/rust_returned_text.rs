@@ -295,6 +295,7 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
                 || ctor.receiver_type.contains("::"))
     }) && (binding.is_none() || identifier(value, code).is_some())
         && markup_text_position(left, right)
+        && super::language::rust_returns::standard_name("format")
     {
         TemplateKind::Markup
     } else {
