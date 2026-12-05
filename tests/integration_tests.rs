@@ -2469,6 +2469,8 @@ fn c_string_length_overflow_and_safe_twins() {
         "macro_bindings.c",
         "wide_calls.c",
         "wide_calls.cpp",
+        "subscript.c",
+        "subscript.cpp",
     ] {
         assert_eq!(
             reported(name, &["cfg-buffer-overflow"]),

@@ -39,7 +39,11 @@ fn integer_type<'t>(syn: &FnSyntax, counter: LocalDecl<'t>) -> Option<Node<'t>> 
 
 /// Nonnegative integer constant in its expression type. Keep arithmetic in
 /// the range shared by all promoted integer types.
-fn constant<'t>(facts: &BodyFacts<'_, 't, '_>, expr: Node<'t>, budget: &mut usize) -> Option<i64> {
+pub(super) fn constant<'t>(
+    facts: &BodyFacts<'_, 't, '_>,
+    expr: Node<'t>,
+    budget: &mut usize,
+) -> Option<i64> {
     let syn = &facts.syn;
     *budget = budget.checked_sub(1)?;
     let expr = strip_parens(expr);

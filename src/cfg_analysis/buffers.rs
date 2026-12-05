@@ -29,6 +29,7 @@
 //! by reference.  A pointer written in a loop that also writes through it
 //! is left to the domain's join, which never shrinks a capacity.
 
+mod constant_index;
 mod lengths;
 mod offsets;
 
@@ -1646,11 +1647,17 @@ fn lang_ok(lang: Lang) -> bool {
     matches!(lang, Lang::C | Lang::Cpp) && crate::abstract_interp::is_enabled()
 }
 
-/// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
-    let mut calls = Vec::new();
-    let mut loops = Vec::new();
-    let mut subtracts_literal = false;
+#[derive(Default)]
+struct BufferOperations<'t> {
+    calls: Vec<Node<'t>>,
+    loops: Vec<Node<'t>>,
+    stores: Vec<constant_index::IndexedWrite<'t>>,
+    subtracts_literal: bool,
+}
+
+/// Collect candidate operations in one body, without entering lambdas.
+fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> BufferOperations<'t> {
+    let mut ops = BufferOperations::default();
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -1660,12 +1667,17 @@ fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> (Vec<Node<'t>>, Vec<N
                     copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat")
                 }) && evaluated_copy(n, code, lang)
                 {
-                    calls.push(n);
+                    ops.calls.push(n);
                 }
             }
-            "for_statement" => loops.push(n),
-            "binary_expression" if !subtracts_literal => {
-                subtracts_literal = n
+            "for_statement" => ops.loops.push(n),
+            "expression_statement" => {
+                if let Some(store) = constant_index::indexed_assignment(n) {
+                    ops.stores.push(store);
+                }
+            }
+            "binary_expression" if !ops.subtracts_literal => {
+                ops.subtracts_literal = n
                     .child_by_field_name("operator")
                     .is_some_and(|op| op.kind() == "-")
                     && n.child_by_field_name("right")
@@ -1676,9 +1688,9 @@ fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> (Vec<Node<'t>>, Vec<N
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
     }
-    calls.sort_by_key(|n| n.start_byte());
-    loops.sort_by_key(|n| n.start_byte());
-    (calls, loops, subtracts_literal)
+    ops.calls.sort_by_key(|n| n.start_byte());
+    ops.loops.sort_by_key(|n| n.start_byte());
+    ops
 }
 
 /// Type inquiries do not call a copy appearing in their operand. A C
@@ -1761,7 +1773,12 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops, subtracts_literal) = collect(fn_body, code, lang);
+    let BufferOperations {
+        calls,
+        loops,
+        stores,
+        subtracts_literal,
+    } = collect(fn_body, code, lang);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {
@@ -1804,7 +1821,19 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
             .then_some((l, cl, capacity_bound))
         })
         .collect();
-    if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
+    let stores: Vec<_> = stores
+        .into_iter()
+        .filter_map(|store| {
+            let decl = syn.lookup(syn.text(store.array), store.array)?;
+            let LocalShape::Array { len, .. } = syn.shape(decl) else {
+                return None;
+            };
+            Some((store, len))
+        })
+        .collect();
+    if (calls.is_empty() && loops.is_empty() && stores.is_empty())
+        || !gotos_are_trivial(fn_body, code)
+    {
         return Vec::new();
     }
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
@@ -1812,6 +1841,14 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     };
     let mut facts = BodyFacts::new(body, &ssa, fn_body, file);
     let mut out = Vec::new();
+    if !stores.is_empty() {
+        let reachable = constant_index::reachable_blocks(&facts);
+        for (store, len) in stores {
+            if let Some(finding) = constant_index::check(&facts, store, len, &reachable) {
+                out.push(finding);
+            }
+        }
+    }
     for call in calls {
         if let Some(f) = check_call(&mut facts, call) {
             out.push(f);
