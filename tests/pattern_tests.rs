@@ -654,6 +654,166 @@ fn positive_java() {
 }
 
 #[test]
+fn rust_new_vector_requires_initialized_elements_before_length_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("positive", "", "Vec<u32>", "", "3", true),
+        ("capacity", "", "Vec<u32>", "", "items.capacity()", true),
+        ("beyond", "", "Vec<u32>", "", "items.capacity() + 2", true),
+        ("constant", "", "Vec<u32>", "", "(7usize - 2 * 3)", true),
+        ("constant_zero", "", "Vec<u32>", "", "6usize - 2 * 3", false),
+        (
+            "raw_capacity",
+            "",
+            "Vec<u32>",
+            "",
+            "r#items.capacity()",
+            true,
+        ),
+        (
+            "ordinary_import",
+            "use std::collections::HashMap;",
+            "Vec<u32>",
+            "",
+            "1",
+            true,
+        ),
+        (
+            "ordinary_trait",
+            "trait Measure { fn measure(&self); }",
+            "Vec<u32>",
+            "",
+            "1",
+            true,
+        ),
+        (
+            "comment",
+            "// no_implicit_prelude",
+            "Vec<u32>",
+            "",
+            "1",
+            true,
+        ),
+        (
+            "anonymous_extension",
+            "mod adjust { pub trait Adjust { fn set_len(self, n:usize); } impl Adjust for Vec<u32> {fn set_len(self,_:usize) {}} } use {adjust::Adjust as _, std::vec::Vec as _};",
+            "Vec<u32>",
+            "",
+            "1",
+            false,
+        ),
+        (
+            "anonymous_standard",
+            "use {std::string::String as _, std::vec::Vec as _};",
+            "Vec<u32>",
+            "",
+            "1",
+            true,
+        ),
+        (
+            "inert_binding",
+            "",
+            "Vec<u32>",
+            "let version = 3;",
+            "1",
+            true,
+        ),
+        (
+            "truncated_array_bound",
+            "#![allow(overflowing_literals)]",
+            "Vec<[u8; 0x10000000000000000usize]>",
+            "",
+            "1",
+            false,
+        ),
+        ("zero", "", "Vec<u32>", "", "0", false),
+        ("length", "", "Vec<u32>", "", "items.len()", false),
+        (
+            "prepared",
+            "",
+            "Vec<u32>",
+            "items.spare_capacity_mut()[0].write(10);",
+            "1",
+            false,
+        ),
+        (
+            "uninit_elements",
+            "",
+            "Vec<std::mem::MaybeUninit<u32>>",
+            "",
+            "3",
+            false,
+        ),
+        ("zero_sized", "", "Vec<[u32; 0]>", "", "3", false),
+        (
+            "extension",
+            "trait Adjust { fn set_len(self, n:usize); } impl Adjust for Vec<u32> {fn set_len(self,_:usize) {}}",
+            "Vec<u32>",
+            "",
+            "1",
+            false,
+        ),
+        ("custom", "struct Vec<T>(T);", "Vec<u32>", "", "1", false),
+    ];
+    for (name, prefix, ty, before, len, _) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), format!("{prefix}\nfn build() {{ let mut items: {ty} = Vec::with_capacity(4); {before} unsafe {{ items.set_len({len}); }} }}")).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, _, _, expected) in cases {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.uninit"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn rust_new_vector_resolves_crate_aliases_without_other_memory_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("lookalike");
+    let consumer = dir.path().join("consumer");
+    let standard = dir.path().join("standard");
+    for path in [&fake, &consumer, &standard] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(
+        fake.join("Cargo.toml"),
+        "[package]\nname='lookalike'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(fake.join("lib.rs"), "pub mod vec { pub struct Vec<T>(T); impl<T: Default> Vec<T> { pub fn with_capacity(_:usize) -> Self { Self(T::default()) } pub fn set_len(&mut self, _:usize) {} } }").unwrap();
+    std::fs::write(consumer.join("Cargo.toml"), "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='lib.rs'\n[dependencies]\nstd={package='lookalike',path='../lookalike'}\n").unwrap();
+    std::fs::write(consumer.join("lib.rs"), "mod piece;").unwrap();
+    std::fs::write(
+        standard.join("lib.rs"),
+        "extern crate std as runtime; mod piece;",
+    )
+    .unwrap();
+    for (path, name) in [(&consumer, "std"), (&standard, "runtime")] {
+        std::fs::write(path.join("piece.rs"), format!("fn inspect() {{ let mut data = ::{name}::vec::Vec::<u8>::with_capacity(4); unsafe {{ data.set_len(1); }} }}")).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (path, expected) in [(&consumer, false), (&standard, true)] {
+        let file = path.join("piece.rs");
+        assert_eq!(
+            diags
+                .iter()
+                .any(|d| d.id == "rs.memory.uninit" && std::path::Path::new(&d.path) == file),
+            expected,
+            "{}",
+            file.display()
+        );
+    }
+}
+
+#[test]
 fn go_exec_command_needs_the_exec_package_operand() {
     let hit = |src: &str| run_patterns("go", src.as_bytes()).contains("go.cmdi.exec_command");
     assert!(hit(

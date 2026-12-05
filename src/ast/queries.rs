@@ -198,8 +198,8 @@ impl ParsedSource<'_> {
                     | PatternCategory::InsecureConfig
                     | PatternCategory::InsecureTransport
             )
-            // The raw pointer receiver supplies the address even when a write's value is literal.
-            && meta.id != "rs.memory.int_to_ptr"
+            // Pointer writes and vector length changes depend on the receiver's storage.
+            && !matches!(meta.id, "rs.memory.int_to_ptr" | "rs.memory.uninit")
             && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug)
         {
             return None;

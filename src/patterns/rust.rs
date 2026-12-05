@@ -48,7 +48,10 @@ pub const PATTERNS: &[Pattern] = &[
                      function: (field_expression
                        value: [(call_expression) (parenthesized_expression)]
                        field: (field_identifier) @method)
-                     (#any-of? @method "assume_init" "r#assume_init")) @vuln"#,
+                     (#any-of? @method "assume_init" "r#assume_init")) @vuln
+                   (call_expression
+                     function: (field_expression value: (identifier) field: (field_identifier) @method)
+                     (#any-of? @method "set_len" "r#set_len")) @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
         category: PatternCategory::MemorySafety,
@@ -247,6 +250,7 @@ enum StandardPath {
     Pointer,
     Slice,
     Box,
+    Vector,
     Mem,
     MaybeUninit,
     Module,
@@ -265,6 +269,7 @@ impl StandardPath {
             Self::String => first == Some("string") && second == Some("String"),
             Self::Pointer => first == Some("ptr") && second.is_none(),
             Self::Slice => first == Some("slice") && second.is_none(),
+            Self::Vector => first == Some("vec") && second == Some("Vec"),
             Self::Box => first == Some("boxed") && second == Some("Box"),
             Self::Module => {
                 second.is_none()
@@ -422,9 +427,11 @@ fn resolves_to_std_path(
                     || (target == StandardPath::Str && tail.is_empty() && head == "str")
                     || (matches!(
                         (target, head),
-                        (StandardPath::Box, "Box") | (StandardPath::String, "String")
+                        (StandardPath::Box, "Box")
+                            | (StandardPath::String, "String")
+                            | (StandardPath::Vector, "Vec")
                     ) && tail.is_empty()
-                        && !bytes.windows(19).any(|s| s == b"no_implicit_prelude"))
+                        && !prelude_disabled(node, bytes))
                     || external_std_path(node, bytes, head, tail, target, scope);
             }
         }
@@ -433,6 +440,44 @@ fn resolves_to_std_path(
         };
         node = parent;
     }
+}
+
+// A mention in a comment or string does not change identifier lookup.
+fn prelude_disabled(site: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    const ATTR: &[u8] = b"no_implicit_prelude";
+    if !bytes.windows(ATTR.len()).any(|s| s == ATTR) {
+        return false;
+    }
+    let disables = |item: tree_sitter::Node<'_>| {
+        let attr = item.named_child(0)?;
+        let name = attr
+            .named_child(0)?
+            .utf8_text(bytes)
+            .ok()?
+            .trim_start_matches("r#");
+        Some(
+            name == "no_implicit_prelude"
+                || (name == "cfg_attr"
+                    && attr.utf8_text(bytes).ok()?.contains("no_implicit_prelude")),
+        )
+    };
+    for node in std::iter::successors(Some(site), |n| n.parent()) {
+        if module_scope(node)
+            && node
+                .named_children(&mut node.walk())
+                .any(|item| item.kind() == "inner_attribute_item" && disables(item) == Some(true))
+        {
+            return true;
+        }
+        if node.kind() == "mod_item"
+            && std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
+                .take_while(|n| n.is_extra() || n.kind() == "attribute_item")
+                .any(|item| !item.is_extra() && disables(item) == Some(true))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn namespace_item<'tree>(
@@ -531,6 +576,21 @@ fn type_path(ty: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[path = "rust_vector_init.rs"]
+mod vector_init;
+
+fn usize_literal(n: tree_sitter::Node, bytes: &[u8]) -> Option<u128> {
+    if n.kind() != "integer_literal" {
+        return None;
+    }
+    let text = n.utf8_text(bytes).ok()?;
+    let value = text.strip_suffix("usize").unwrap_or(text);
+    if value.contains(['i', 'u']) {
+        return None;
+    }
+    crate::patterns::rust_cast::parse_int_literal(value)
+}
+
 /// Only scalars and nonempty arrays of them require initialized bytes here.
 fn requires_initialized_bytes(
     mut ty: tree_sitter::Node<'_>,
@@ -541,19 +601,8 @@ fn requires_initialized_bytes(
         let Some(len) = ty.child_by_field_name("length") else {
             return false;
         };
-        if len.kind() != "integer_literal"
-            || !len
-                .utf8_text(bytes)
-                .ok()
-                .and_then(|literal| {
-                    let number = literal.strip_suffix("usize").unwrap_or(literal);
-                    if number.contains(['u', 'i']) {
-                        return None;
-                    }
-                    crate::patterns::rust_cast::parse_int_literal(number)
-                })
-                .is_some_and(|n| n > 0)
-        {
+        // With overflowing literals enabled a large array bound can truncate to zero.
+        if !usize_literal(len, bytes).is_some_and(|n| n as u16 != 0) {
             return false;
         }
         let Some(element) = ty.child_by_field_name("element") else {
@@ -571,6 +620,13 @@ pub(crate) fn assumes_fresh_uninit(
     bytes: &[u8],
     scope: CrateScope,
 ) -> bool {
+    if call
+        .child_by_field_name("function")
+        .and_then(|field| name_field(field, "field", bytes))
+        == Some("set_len")
+    {
+        return vector_init::exposes_fresh_storage(call, bytes, scope).is_some();
+    }
     let Some(mut receiver) = call
         .child_by_field_name("function")
         .and_then(|f| f.child_by_field_name("value"))
