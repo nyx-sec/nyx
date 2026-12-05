@@ -9,6 +9,7 @@ use tree_sitter::Node;
 struct Names {
     paths: StdPathNames,
     command_import: bool,
+    command_methods_ambiguous: bool,
     fs_import: bool,
     collection_method_ambiguous: bool,
     format_rebound: bool,
@@ -61,6 +62,17 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                     let name = name.strip_prefix("r#").unwrap_or(&name);
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
+                    // An imported trait can supply a by-value builder method before
+                    // the inherent method that borrows a standard Command.
+                    names.command_methods_ambiguous |=
+                        matches!(name, "std" | "tokio" | "async_process" | "*")
+                            || !(path.starts_with("std::")
+                                || path.starts_with("core::")
+                                || matches!(
+                                    path,
+                                    "tokio::process::Command" | "async_process::Command"
+                                )
+                                || super::rust_request::known_match_import(path));
                     names.match_glob_import |= name == "*";
                     names.match_methods_ambiguous |= !super::rust_request::known_match_import(path)
                         || matches!(name, "str" | "char" | "std" | "alloc")
@@ -105,7 +117,10 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 names.opaque_redirect_scope |= opaque;
                 names.opaque_mutation_scope |= opaque;
             }
-            "extern_crate_declaration" => names.match_methods_ambiguous = true,
+            "extern_crate_declaration" => {
+                names.match_methods_ambiguous = true;
+                names.command_methods_ambiguous = true;
+            }
             "struct_item" | "enum_item" | "type_item" | "mod_item" | "trait_item"
             | "union_item" | "type_parameter" | "associated_type" | "macro_definition" => {
                 names.collection_method_ambiguous |= n.fkind() == "trait_item";
@@ -119,6 +134,8 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                     names.match_methods_ambiguous |=
                         matches!(n.fkind(), "trait_item" | "macro_definition")
                             || matches!(name, "String" | "str" | "char" | "std" | "alloc");
+                    names.command_methods_ambiguous |= n.fkind() == "trait_item"
+                        || matches!(name, "std" | "tokio" | "async_process");
                     command_rebound |= name == "Command";
                     fs_rebound |= name == "fs";
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc");
@@ -217,6 +234,11 @@ pub(super) fn format_macro(name: &str) -> bool {
         "std::format" | "alloc::format" => true,
         _ => false,
     }
+}
+
+pub(super) fn fixed_command_methods_available() -> bool {
+    let names = NAMES.get();
+    !names.command_methods_ambiguous && !names.opaque_mutation_scope
 }
 
 pub(super) fn command_type(name: &str) -> bool {

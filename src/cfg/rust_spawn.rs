@@ -60,6 +60,7 @@ pub(in crate::cfg) fn spawn_argv_use(
     }
     let mut usage = ArgvUse::NoCommandInput;
     let mut chain_ids = rustc_hash::FxHashSet::default();
+    let mut has_fixed_choice = false;
     for &call in &calls {
         let Some(program) = command_new_program(call, code) else {
             if is_command_new(call, code) {
@@ -71,6 +72,7 @@ pub(in crate::cfg) fn spawn_argv_use(
             return None;
         }
         let (ids, fixed_choice) = started_chain(call, code)?;
+        has_fixed_choice |= fixed_choice;
         if !is_output_only_program(&program) && !fixed_choice {
             usage = ArgvUse::CheckOptions;
         }
@@ -80,15 +82,27 @@ pub(in crate::cfg) fn spawn_argv_use(
         return None;
     }
     let all_proven = calls.iter().all(|call| {
-        chain_ids.contains(&call.id())
-            || call
-                .child_by_field_name("function")
-                .and_then(|f| node_str(f, code))
-                .is_none_or(|callee| {
-                    !crate::labels::classify_all("rust", callee, extra)
-                        .iter()
-                        .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
-                })
+        if chain_ids.contains(&call.id()) {
+            return true;
+        }
+        let Some(function) = call.child_by_field_name("function") else {
+            return false;
+        };
+        // An aliased constructor may also start a process in the selector
+        // or a sibling stream argument. Its receiver is outside this chain.
+        if has_fixed_choice
+            && function
+                .child_by_field_name("field")
+                .and_then(|method| node_str(method, code))
+                .is_some_and(|method| START_METHODS.contains(&method))
+        {
+            return false;
+        }
+        node_str(function, code).is_none_or(|callee| {
+            !crate::labels::classify_all("rust", callee, extra)
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)))
+        })
     });
     all_proven.then_some(usage)
 }
@@ -197,7 +211,9 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
                 if matches!(method, "arg" | "args") {
                     let arg = only_child(call.child_by_field_name("arguments")?)?;
                     if matches!(arg.fkind(), "if_expression" | "match_expression") {
-                        if !fixed_choice_words(arg, method == "args") {
+                        if !crate::cfg::rust_std_names::fixed_command_methods_available()
+                            || !fixed_choice_words(arg, method == "args")
+                        {
                             return None;
                         }
                         has_choice = true;
@@ -233,7 +249,14 @@ fn fixed_choice_words(expr: Node, array: bool) -> bool {
     while let Some(node) = pending.pop() {
         if matches!(
             node.fkind(),
-            "macro_invocation" | "closure_expression" | "label"
+            "macro_invocation"
+                | "closure_expression"
+                | "label"
+                | "break_expression"
+                | "continue_expression"
+                | "return_expression"
+                | "try_expression"
+                | "yield_expression"
         ) {
             return false;
         }
@@ -257,6 +280,7 @@ fn literal_words(expr: Node, array: bool) -> bool {
     if array {
         let mut cursor = expr.walk();
         expr.fkind() == "array_expression"
+            && expr.child_by_field_name("length").is_none()
             && expr
                 .named_children(&mut cursor)
                 .filter(|c| !c.is_extra())
