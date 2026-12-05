@@ -29,6 +29,7 @@ fn fixture_dir(lang: &str) -> PathBuf {
 fn test_config() -> Config {
     let mut cfg = Config::default();
     cfg.scanner.mode = AnalysisMode::Full;
+    cfg.scanner.verify = false;
     cfg.scanner.read_vcsignore = false;
     cfg.scanner.require_git_to_read_vcsignore = false;
     cfg.scanner.enable_state_analysis = true;
@@ -257,4 +258,119 @@ fn go_aliased_template_constant_source_does_not_fire() {
 #[test]
 fn go_local_shadowing_template_alias_does_not_fire() {
     assert_clean("go", "safe_template_alias_shadowed.go");
+}
+
+#[test]
+fn go_template_builder_chain_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_template_builder_chain.go");
+}
+
+#[test]
+fn go_template_builder_chain_tainted_name_constant_source_does_not_fire() {
+    assert_clean("go", "safe_template_builder_chain_constant.go");
+}
+
+#[test]
+fn go_template_second_chain_in_statement_fires() {
+    assert_unsafe("go", "unsafe_template_second_chain.go");
+}
+
+#[test]
+fn go_local_shadowing_template_chain_does_not_fire() {
+    assert_clean("go", "safe_template_local_shadow_chain.go");
+}
+
+#[test]
+fn go_template_parse_files_with_tainted_path_fires() {
+    assert_unsafe("go", "unsafe_template_parsefiles_path.go");
+}
+
+#[test]
+fn go_template_must_parse_glob_with_tainted_pattern_fires() {
+    assert_unsafe("go", "unsafe_template_parseglob_must.go");
+}
+
+#[test]
+fn go_template_parse_files_after_allowlist_does_not_fire() {
+    assert_clean("go", "safe_template_parsefiles_allowlist.go");
+}
+
+#[test]
+fn go_template_parse_files_after_filepath_base_does_not_fire() {
+    assert_clean("go", "safe_template_parsefiles_base.go");
+}
+
+#[test]
+fn go_pongo2_from_string_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_pongo2_from_string.go");
+}
+
+#[test]
+fn go_raymond_render_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_raymond_render.go");
+}
+
+#[test]
+fn go_raymond_render_with_tainted_context_does_not_fire() {
+    assert_clean("go", "safe_raymond_render_context.go");
+}
+
+#[test]
+fn go_template_inline_source_on_execute_receiver_fires() {
+    assert_unsafe("go", "unsafe_template_must_execute_inline.go");
+}
+
+/// A request value elsewhere in a template statement is not the template's
+/// source, so neither the taint rule nor the structural sink rule reports it.
+fn assert_clean_with_structural(lang: &str, file_suffix: &str) {
+    assert_clean(lang, file_suffix);
+    let diags = diags_for_file(&fixture_dir(lang), file_suffix);
+    assert_eq!(
+        count_by_prefix(&diags, "cfg-unguarded-sink"),
+        0,
+        "{lang}/{file_suffix}: {:#?}",
+        diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn go_template_inline_source_as_execute_data_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_execute_inline_data.go");
+}
+
+#[test]
+fn go_template_inline_source_as_template_name_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_must_inline_name.go");
+}
+
+#[test]
+fn go_template_inline_source_as_delims_does_not_fire() {
+    assert_clean_with_structural("go", "safe_template_delims_inline_source.go");
+}
+
+#[test]
+fn go_raymond_render_in_request_body_keeps_ssrf() {
+    assert_clean("go", "safe_raymond_render_request_body.go");
+    let diags = diags_for_file(&fixture_dir("go"), "safe_raymond_render_request_body.go");
+    assert!(
+        count_by_prefix(&diags, "taint-unsanitised-flow") >= 1,
+        "the request URL must still be reported: {:#?}",
+        diags.iter().map(|d| &d.id).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn go_nested_template_and_file_sinks_keep_their_own_sources() {
+    let diags = diags_for_file(&fixture_dir("go"), "mixed_template_and_file_calls.go");
+    let lines = |id: &str| {
+        let mut found: Vec<_> = diags
+            .iter()
+            .filter(|d| d.id.starts_with(id))
+            .map(|d| d.line)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(lines("taint-template-injection"), vec![13, 17, 25, 25]);
+    assert_eq!(lines("taint-unsanitised-flow"), vec![13, 21]);
 }

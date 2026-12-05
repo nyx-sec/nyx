@@ -4203,6 +4203,27 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
         Some(uses) => uses.contains(&name),
         None => sink_info.taint.uses.iter().any(|u| u == name),
     };
+    // A Go template sink reads only its template text and file paths, the
+    // spans its nested call tree records.  A source elsewhere in the
+    // statement (the template name, the `Execute` data) is not its payload,
+    // mirroring the taint engine's nested-source scoping.
+    let template_inputs = sink_info
+        .call
+        .nested_calls
+        .as_deref()
+        .map(|tree| tree.sink_inputs.as_slice())
+        .filter(|spans| !spans.is_empty());
+    let feeds_template = |info: &crate::cfg::NodeInfo, spans: &[(usize, usize)]| {
+        let (start, end) = info.ast.span;
+        spans.iter().any(|&(s, e)| s <= start && end <= e)
+            || info.taint.defines.as_deref().is_some_and(|def| {
+                sink_info
+                    .call
+                    .sink_reaching_uses
+                    .as_deref()
+                    .is_some_and(|uses| uses.iter().any(|u| u == def))
+            })
+    };
 
     // Walk all nodes in the same function looking for Source nodes that define
     // one of the variables the sink uses.
@@ -4224,6 +4245,12 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .iter()
                 .any(|l| matches!(l, DataLabel::Source(bits) if bits.intersects(sink_caps)))
         {
+            continue;
+        }
+        if let Some(spans) = template_inputs {
+            if feeds_template(info, spans) {
+                return true;
+            }
             continue;
         }
         // A Rust binding the compiler holds to a number or a boolean
