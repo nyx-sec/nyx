@@ -261,6 +261,11 @@ fn returned_record_reads_selected_field() {
                 "record.color='final';",
                 false,
             ),
+            (
+                "{log: {}, get route(){return 'fixed';}, ...inspect({}, req.query.color)}",
+                "",
+                false,
+            ),
             ("adapt(req.query.color)", "observe(record);", true),
             (
                 "{log: {}, route: 'fixed'}",

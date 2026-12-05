@@ -122,13 +122,13 @@ fn field_path<'c>(mut target: Node, code: &'c [u8]) -> Option<(&'c str, Vec<&'c 
 
 // The initializer has one aggregate SSA value. Only use it for a field
 // when every other field is literal data and the field is its only input.
-fn initial_fields<'c>(
-    object: Node,
+fn initial_fields<'t, 'c>(
+    object: Node<'t>,
     code: &'c [u8],
     initial: NodeIndex,
     fields: &mut HashMap<String, Option<JsRecordInput>>,
     objects: &mut HashSet<&'c str>,
-    getters: &mut HashMap<&'c str, Option<&'c str>>,
+    getters: &mut HashMap<&'c str, Node<'t>>,
     params: &FactoryParameters<'c>,
 ) -> bool {
     if object.fkind() != "object" {
@@ -148,9 +148,6 @@ fn initial_fields<'c>(
             // values and reads from the aggregate have lost their identity.
             fields.clear();
             dynamic.clear();
-            for target in getters.values_mut() {
-                *target = None;
-            }
             // A nested write through an earlier own property still cannot
             // change a distinct top-level field of this newly created object.
             // Its value may be replaced by the spread. Calls which could
@@ -162,15 +159,7 @@ fn initial_fields<'c>(
             aggregate_has_other_inputs = true;
             fields.remove(name);
             objects.remove(name);
-            let record = object.parent().and_then(|p| p.child_by_field_name("name"));
-            let sibling = value.child_by_field_name("object").and_then(|owner| {
-                (value.fkind() == "member_expression"
-                    && (owner.fkind() == "this"
-                        || owner.fkind() == "identifier"
-                            && node_str(owner, code) == record.and_then(|n| node_str(n, code))))
-                .then(|| property_name(value.child_by_field_name("property")?, code))?
-            });
-            getters.insert(name, sibling);
+            getters.insert(name, value);
             if literal(value) {
                 fields.insert(name.into(), None);
             } else if value.fkind() == "identifier"
@@ -356,7 +345,10 @@ fn factory<'t, 'c>(
         written: HashMap::new(),
         callbacks: Vec::new(),
     };
-    let has_spread = children(object).any(|pair| pair.fkind() == "spread_element");
+    let last_spread = children(object)
+        .filter(|pair| pair.fkind() == "spread_element")
+        .map(|pair| pair.end_byte())
+        .last();
     let mut nested_through_spread = false;
     let mut aliases = HashSet::from([record]);
     for &statement in middle {
@@ -432,7 +424,7 @@ fn factory<'t, 'c>(
                 );
             }
             [field, _] if objects.contains(field) => {
-                nested_through_spread |= has_spread;
+                nested_through_spread |= last_spread.is_some();
                 known &= !nested_through_spread || possible.callbacks.is_empty();
             }
             _ => known = false,
@@ -440,8 +432,14 @@ fn factory<'t, 'c>(
     }
     if known {
         // Read the final value of an own data field at getter invocation.
-        for (&name, &sibling) in &getters {
-            if let Some(field) = sibling
+        for (&name, &value) in &getters {
+            if value.start_byte() >= last_spread.unwrap_or_default()
+                && value.fkind() == "member_expression"
+                && let Some(owner) = value.child_by_field_name("object")
+                && (owner.fkind() == "this" || node_str(owner, code) == Some(record))
+                && let Some(field) = value
+                    .child_by_field_name("property")
+                    .and_then(|key| property_name(key, code))
                 && !getters.contains_key(field)
                 && let Some(input) = fields.get(field).cloned()
             {
@@ -748,7 +746,11 @@ impl PossibleInputs<'_> {
             match property.fkind() {
                 "spread_element" => {
                     let value = children(property).next()?;
-                    if open && (spread_path.is_some() || source(value).is_none()) {
+                    if open
+                        && (spread_path.is_some()
+                            || field_path(value, code).is_none()
+                            || source(value).is_none())
+                    {
                         return None;
                     }
                     open = true;
