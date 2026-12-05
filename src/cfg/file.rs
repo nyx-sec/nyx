@@ -377,6 +377,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     }
 
     if lang == "go" {
+        go_text_template::mark(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
             &mut summaries,

@@ -374,3 +374,94 @@ fn go_nested_template_and_file_sinks_keep_their_own_sources() {
     assert_eq!(lines("taint-template-injection"), vec![13, 17, 25, 25]);
     assert_eq!(lines("taint-unsanitised-flow"), vec![13, 21]);
 }
+
+#[test]
+fn go_text_template_response_renders_only_the_selected_data() {
+    let cases = [
+        (
+            "direct",
+            "text/template",
+            "{{.Message}}",
+            "text/html",
+            "Message",
+            "view.Execute(out, model)",
+            true,
+        ),
+        (
+            "named",
+            "text/template",
+            "{{ .Message }}",
+            "text/html; charset=UTF-8",
+            "Message",
+            "view.ExecuteTemplate(out, \"card\", model)",
+            true,
+        ),
+        (
+            "html",
+            "html/template",
+            "{{.Message}}",
+            "text/html",
+            "Message",
+            "view.Execute(out, model)",
+            false,
+        ),
+        (
+            "plain",
+            "text/template",
+            "{{.Message}}",
+            "text/plain",
+            "Message",
+            "view.Execute(out, model)",
+            false,
+        ),
+        (
+            "fixed",
+            "text/template",
+            "Daily news",
+            "text/html",
+            "Message",
+            "view.Execute(out, model)",
+            false,
+        ),
+        (
+            "escaped",
+            "text/template",
+            "{{html .Message}}",
+            "text/html",
+            "Message",
+            "view.Execute(out, model)",
+            false,
+        ),
+        (
+            "other",
+            "text/template",
+            "{{.Title}}",
+            "text/html",
+            "Message",
+            "view.Execute(out, model)",
+            false,
+        ),
+        (
+            "different template",
+            "text/template",
+            "{{.Message}}",
+            "text/html",
+            "Message",
+            "view.ExecuteTemplate(out, \"other\", model)",
+            false,
+        ),
+    ];
+    for (label, pkg, template, mime, field, write, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let code = format!(
+            "package web\nimport (\n h \"net/http\"\n t \"{pkg}\"\n)\nfunc show(out h.ResponseWriter, request *h.Request) {{\n text := request.FormValue(\"message\")\n view, err := t.New(\"card\").Parse(`<p>{template}</p>`)\n if err != nil {{ h.Error(out,err.Error(),500); return }}\n model := struct{{ {field} string }}{{{field}:text}}\n out.Header().Set(\"Content-Type\", \"{mime}\")\n {write}\n}}\n"
+        );
+        std::fs::write(dir.path().join("page.go"), code).unwrap();
+        let findings = nyx_scanner::scan_no_index(dir.path(), &test_config()).unwrap();
+        let hits: Vec<_> = findings
+            .iter()
+            .filter(|d| d.line == 12 && d.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(!hits.is_empty(), expected, "{label}: {findings:?}");
+    }
+}
