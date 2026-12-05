@@ -4,6 +4,9 @@
   "version": "0.7.0",
   "license": "GPL-3.0-or-later",
   "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -39,7 +42,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.14.0",
-    "jsdom": "^29.1.1",
+    "jsdom": "^31.0.1",
     "license-checker-rseidelsohn": "4.4.2",
     "prettier": "^3.10.1",
     "typescript": "~6.0.3",
