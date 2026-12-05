@@ -157,9 +157,9 @@ fn collect_value_tails<'a>(
                         return false;
                     };
                     if arm.fkind() != "match_arm"
-                        || !arm
+                        || arm
                             .child_by_field_name("pattern")
-                            .is_some_and(|p| p.child_by_field_name("condition").is_none())
+                            .is_none_or(|p| p.child_by_field_name("condition").is_some())
                     {
                         return false;
                     }
