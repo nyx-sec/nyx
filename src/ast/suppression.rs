@@ -108,7 +108,7 @@ impl TaintSuppressionCtx {
         !self.should_suppress(&diagnostic.id, diagnostic.line)
             && !self.is_redundant_ast_pattern(&diagnostic.id, diagnostic.line)
             && !go_payload_is_literal(parsed, diagnostic)
-            && !c_strcpy_fits(parsed, diagnostic)
+            && !c_string_operation_is_proven(parsed, diagnostic)
     }
 
     /// Build suppression context from ALL per-body CFG graphs, tree (for
@@ -586,19 +586,20 @@ fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
     )
 }
 
-/// Whether a `strcpy` or `strcat` match is on a call proven to fit: the
-/// source string has a proven length on every path, and that length with
-/// the terminator (and for `strcat` the destination's own proven length)
-/// fits the smallest object the destination can point to (see
-/// `cfg_analysis::buffers::string_copy_fits`).
-fn c_strcpy_fits(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
-    let (lang, append) = match (parsed.source.lang_slug, diagnostic.id.as_str()) {
-        ("c", "c.memory.strcpy") => (crate::symbol::Lang::C, false),
-        ("c", "c.memory.strcat") => (crate::symbol::Lang::C, true),
-        ("cpp", "cpp.memory.strcpy") => (crate::symbol::Lang::Cpp, false),
-        ("cpp", "cpp.memory.strcat") => (crate::symbol::Lang::Cpp, true),
+/// Resolve the diagnostic to its enclosing call and function before applying
+/// the corresponding local C string proof.
+fn c_string_operation_is_proven(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
+    let (lang, operation) = match (parsed.source.lang_slug, diagnostic.id.split_once('.')) {
+        ("c", Some(("c", rule))) => (crate::symbol::Lang::C, rule),
+        ("cpp", Some(("cpp", rule))) => (crate::symbol::Lang::Cpp, rule),
         _ => return false,
     };
+    if !matches!(
+        operation,
+        "memory.strcpy" | "memory.strcat" | "memory.printf_no_fmt"
+    ) {
+        return false;
+    }
     let tree = &parsed.source.tree;
     let (Some(row), Some(column)) = (
         diagnostic.line.checked_sub(1),
@@ -628,13 +629,19 @@ fn c_strcpy_fits(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         .filter(|b| b.meta.span.0 <= start && end <= b.meta.span.1)
         .min_by_key(|b| b.meta.span.1 - b.meta.span.0);
     body.is_some_and(|body| {
-        crate::cfg_analysis::buffers::string_copy_fits(
-            body,
-            tree.root_node(),
-            parsed.source.bytes,
-            lang,
-            call,
-            append,
-        )
+        let root = tree.root_node();
+        let code = parsed.source.bytes;
+        if operation == "memory.printf_no_fmt" {
+            crate::cfg_analysis::buffers::fixed_local_format(body, root, code, lang, call)
+        } else {
+            crate::cfg_analysis::buffers::string_copy_fits(
+                body,
+                root,
+                code,
+                lang,
+                call,
+                operation == "memory.strcat",
+            )
+        }
     })
 }

@@ -246,6 +246,11 @@ fn reads_only(name: &str) -> bool {
     )
 }
 
+/// Calls whose pointer arguments the length solver can keep tracking.
+pub(super) fn models_pointer_arguments(name: &str) -> bool {
+    reads_only(name) || name == "free" || writes_arg(name).is_some()
+}
+
 /// Library functions writing through one pointer argument: its position,
 /// and whether the other pointer arguments are only read.
 fn writes_arg(name: &str) -> Option<usize> {
@@ -938,7 +943,7 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         };
         // An upper case spelling is a macro of unknown body.
         if name.bytes().any(|b| b.is_ascii_uppercase())
-            || !(reads_only(name) || name == "free" || writes_arg(name).is_some())
+            || !models_pointer_arguments(name)
             || !self.library_call(sc.root, call, name)
         {
             return escape;
