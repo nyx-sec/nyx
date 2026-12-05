@@ -345,9 +345,38 @@ pub fn max_pointsto() -> u32 {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_ENV_POLICY: std::cell::Cell<Option<EnvSourcePolicy>> = const { std::cell::Cell::new(None) };
+}
+
+/// Select attacker-controlled environment inputs for one source-analysis fixture.
+/// Each test thread restores its previous policy when the fixture ends.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn attacker_environment_fixture() -> impl Drop {
+    struct Restore(
+        Option<EnvSourcePolicy>,
+        std::marker::PhantomData<std::rc::Rc<()>>,
+    );
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_ENV_POLICY.set(self.0);
+        }
+    }
+    Restore(
+        FIXTURE_ENV_POLICY.replace(Some(EnvSourcePolicy::Attacker)),
+        std::marker::PhantomData,
+    )
+}
+
 /// Same value as `current().env_sources`, without the per-call env scan.
 /// Read by label classification on every node.
 pub fn env_source_policy() -> EnvSourcePolicy {
+    #[cfg(test)]
+    if let Some(policy) = FIXTURE_ENV_POLICY.get() {
+        return policy;
+    }
     hot_flags().map_or_else(
         || env_fallback().env_sources,
         |f| {
