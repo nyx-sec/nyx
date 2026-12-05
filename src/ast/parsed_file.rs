@@ -3,7 +3,7 @@
 use super::preparation::Preparation;
 use super::source::ParsedSource;
 use crate::auth_analysis;
-use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg, export_summaries};
+use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_mongo, export_summaries};
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
@@ -106,12 +106,13 @@ impl<'a> ParsedFile<'a> {
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
-        let mut file_cfg = build_cfg(
+        let mut file_cfg = build_cfg_with_mongo(
             &source.tree,
             source.bytes,
             source.lang_slug,
             &source.file_path_str,
             rules_ref,
+            cfg.go_mongo_packages.as_deref(),
         );
 
         // Phase 04: when the scan paths produced a project ModuleGraph,

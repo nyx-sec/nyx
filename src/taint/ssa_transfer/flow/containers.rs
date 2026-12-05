@@ -524,6 +524,26 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
     #[cfg(not(feature = "dynamic"))] inline_source: Option<(Cap, &SmallVec<[TaintOrigin; 2]>)>,
 ) -> bool {
     let lang = transfer.lang;
+    if info.bson_unmarshal
+        && let (Some(bytes), Some(dest)) = (args.first(), args.get(1))
+    {
+        for v in bytes {
+            if let Some(mut t) = state.get(*v).cloned()
+                && t.caps.contains(Cap::NOSQL_QUERY)
+            {
+                t.caps = Cap::NOSQL_QUERY;
+                taint_writeback_dest(state, transfer, dest, &t);
+                for &target in dest {
+                    state.heap.store(
+                        HeapObjectId(target),
+                        HeapSlot::BsonStructure,
+                        t.caps,
+                        &t.origins,
+                    );
+                }
+            }
+        }
+    }
     use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 
     // Rust `vec![a, b]` proven local: the elements are stored into the new
@@ -685,6 +705,41 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                             }
                         }
                     }
+                }
+            }
+            if let Some(roles) = info.bson_structure.as_deref() {
+                val_caps.remove(Cap::NOSQL_QUERY);
+                let mut structure = SmallVec::<[TaintOrigin; 2]>::new();
+                for &v in args.iter().flatten() {
+                    if ssa
+                        .def_of(v)
+                        .var_name
+                        .as_deref()
+                        .is_some_and(|n| roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+                        && let Some(t) = state.get(v)
+                        && t.caps.contains(Cap::NOSQL_QUERY)
+                    {
+                        for &origin in &t.origins {
+                            push_origin_bounded(&mut structure, origin);
+                        }
+                    }
+                }
+                if !structure.is_empty() {
+                    state.heap.store(
+                        HeapObjectId(container_val),
+                        HeapSlot::BsonStructure,
+                        Cap::NOSQL_QUERY,
+                        &structure,
+                    );
+                    if let Some(pts) = lookup_pts(transfer, container_val) {
+                        state.heap.store_set(
+                            &pts,
+                            HeapSlot::BsonStructure,
+                            Cap::NOSQL_QUERY,
+                            &structure,
+                        );
+                    }
+                    merge_taint_into(state, container_val, Cap::NOSQL_QUERY, &structure);
                 }
             }
             // A store such as items.push(req.query.item) can carry its

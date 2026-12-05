@@ -194,6 +194,7 @@ fn cap_rule_registry_emission_active_set_is_pinned() {
         Cap::SSTI,
         Cap::XXE,
         Cap::PROTOTYPE_POLLUTION,
+        Cap::NOSQL_QUERY,
     ];
     for c in expected {
         assert!(

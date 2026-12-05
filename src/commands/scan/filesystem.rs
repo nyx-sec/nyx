@@ -98,7 +98,7 @@ pub(crate) fn scan_filesystem_with_observer(
     // `Arc` on `Config::module_graph`.
     let owned_cfg_with_graph = ensure_module_graph(root, cfg);
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
-    let owned_cfg_with_routes = super::with_js_http_contracts(root, &all_paths, cfg);
+    let owned_cfg_with_routes = super::with_source_contracts(root, &all_paths, cfg);
     let cfg = owned_cfg_with_routes.as_ref().unwrap_or(cfg);
     let owned_cfg_with_resources = super::with_java_resources(&all_paths, cfg);
     let cfg = owned_cfg_with_resources.as_ref().unwrap_or(cfg);

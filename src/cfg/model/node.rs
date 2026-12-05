@@ -139,6 +139,12 @@ pub struct NodeInfo {
     /// Retains the expression shape after SSA lowering flattens operands.
     #[serde(default)]
     pub python_value: Option<PythonValue>,
+    /// Only these operands can control BSON document structure in this definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_structure: Option<Vec<String>>,
+    /// A resolved package decoder writes bytes from argument zero into a BSON document at one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) bson_unmarshal: bool,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).
@@ -603,6 +609,18 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
+        self.taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+            && self
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|n| roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+    }
+
     /// Byte span of the *labeled* sub-expression in this CFG node.
     ///
     /// When `find_classifiable_inner_call` found the source/sink/sanitizer
