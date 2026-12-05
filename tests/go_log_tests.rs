@@ -130,3 +130,47 @@ func init() {
 "#).unwrap();
     assert_eq!(count(), 1);
 }
+
+#[test]
+fn private_template_writer_must_resolve_at_every_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.go");
+    let template = r#"package records
+import ("bytes"; "errors"; "io"; "log"; "net/http"; "text/template")
+type echo struct{}
+func (echo) Write(b []byte) (int,error) { return 0,errors.New(string(b)) }
+func render(_ int, out io.Writer, r *http.Request) {
+    row := &struct{ Title string }{r.FormValue("title")}
+    tmpl := template.Must(template.New("label").Parse("{{.Title}}"))
+    BEFORE
+    if err := tmpl.Execute(out, row); err != nil { log.Print(err) }
+}
+func handle(r *http.Request) { render(0, new(bytes.Buffer), r) }
+"#;
+    for (setup, extra, exported, expected) in [
+        ("", "", false, 0),
+        (
+            "",
+            "func next(r *http.Request) { render(0, echo{}, r) }",
+            false,
+            1,
+        ),
+        ("", "var indirect = render", false, 1),
+        ("out = echo{}", "", false, 1),
+        ("p := &out; *p = echo{}", "", false, 1),
+        ("", "", true, 1),
+    ] {
+        let mut source = template.replace("BEFORE", setup);
+        source.push_str(extra);
+        if exported {
+            source = source.replace("render(", "Render(");
+        }
+        std::fs::write(&path, source).unwrap();
+        let count = nyx_scanner::scan_no_index(dir.path(), &config())
+            .unwrap()
+            .iter()
+            .filter(|d| d.id.starts_with("taint-log-injection"))
+            .count();
+        assert_eq!(count, expected, "{setup} {extra} exported={exported}");
+    }
+}

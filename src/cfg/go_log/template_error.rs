@@ -51,6 +51,82 @@ fn buffer(writer: Node<'_>, code: &[u8]) -> bool {
     })
 }
 
+/// A writer interface passed by value preserves its dynamic type while its
+/// binding is untouched. For a private function in a complete package, every
+/// use of the function must be a direct call with a concrete buffer.
+fn private_buffer_parameter(writer: Node<'_>, code: &[u8]) -> Option<()> {
+    if writer.kind() != "identifier" || !go_builtins::complete_single_file() {
+        return None;
+    }
+    let writer_name = node_str(writer, code)?;
+    let binding = crate::labels::go_local_binding(writer, writer_name, code)?;
+    let param = binding.parent()?;
+    let params = param.parent()?;
+    let func = params.parent()?;
+    if func.kind() != "function_declaration"
+        || func.child_by_field_name("parameters") != Some(params)
+    {
+        return None;
+    }
+    let func_id = func.child_by_field_name("name")?;
+    let name = node_str(func_id, code)?;
+    if !name.starts_with(char::is_lowercase) {
+        return None;
+    }
+    let slot = params
+        .named_children(&mut params.walk())
+        .flat_map(|p| {
+            p.children_by_field_name("name", &mut p.walk())
+                .collect::<Vec<_>>()
+        })
+        .position(|id| id == binding)?;
+    let root = func.parent()?;
+    let mut callers = 0;
+    visit_bounded(root, |n| {
+        if n.kind() != "identifier" {
+            return Some(());
+        }
+        let ident = node_str(n, code)?;
+        if ident == name && n != func_id {
+            let call = n.parent()?;
+            if call.kind() != "call_expression"
+                || call.child_by_field_name("function") != Some(n)
+                || crate::labels::go_file_function(n, code) != Some(func)
+                || !buffer(*args_of(call).get(slot)?, code)
+            {
+                return None;
+            }
+            callers += 1;
+        } else if ident == writer_name
+            && n != binding
+            && n != writer
+            && n.start_byte() >= func.start_byte()
+            && n.end_byte() <= func.end_byte()
+            && crate::labels::go_local_binding(n, writer_name, code) == Some(binding)
+        {
+            // An assignment, address escape, or closure can replace the
+            // interface value. Only the execution argument is proven here.
+            return None;
+        }
+        Some(())
+    })?;
+    (callers != 0).then_some(())
+}
+
+fn visit_bounded<'a>(root: Node<'a>, mut visit: impl FnMut(Node<'a>) -> Option<()>) -> Option<()> {
+    let mut nodes = vec![root];
+    let mut budget = 2048usize;
+    while let Some(n) = nodes.pop() {
+        budget = budget.checked_sub(1)?;
+        if n.named_child_count() > budget {
+            return None;
+        }
+        visit(n)?;
+        nodes.extend(n.named_children(&mut n.walk()));
+    }
+    Some(())
+}
+
 fn sole_argument(call: Node<'_>) -> Option<Node<'_>> {
     match args_of(call).as_slice() {
         [arg] => Some(*arg),
@@ -112,13 +188,7 @@ fn cached_builder<'a>(value: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
         root = parent;
     }
     let mut builder = None;
-    let mut nodes = vec![root];
-    let mut budget = 2048usize;
-    while let Some(n) = nodes.pop() {
-        budget = budget.checked_sub(1)?;
-        if n.named_child_count() > budget {
-            return None;
-        }
+    visit_bounded(root, |n| {
         if n.kind() == "identifier" {
             let text = node_str(n, code)?;
             if text == name && n != cache {
@@ -146,8 +216,8 @@ fn cached_builder<'a>(value: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
                 }
             }
         }
-        nodes.extend(n.named_children(&mut n.walk()));
-    }
+        Some(())
+    })?;
     builder
 }
 
@@ -222,18 +292,19 @@ pub(super) fn independent(call: Node<'_>, code: &[u8]) -> bool {
     {
         return false;
     }
-    let data = match (method, args.as_slice()) {
-        ("Execute", [writer, data]) if buffer(*writer, code) => *data,
-        ("ExecuteTemplate", [writer, name, data])
-            if literal(*name, code).is_some() && buffer(*writer, code) =>
-        {
-            *data
+    let (writer, data) = match (method, args.as_slice()) {
+        ("Execute", [writer, data]) => (*writer, *data),
+        ("ExecuteTemplate", [writer, name, data]) if literal(*name, code).is_some() => {
+            (*writer, *data)
         }
         _ => return false,
     };
     let Some(mut text) = fixed_template(template, code) else {
         return false;
     };
+    if !buffer(writer, code) && private_buffer_parameter(writer, code).is_none() {
+        return false;
+    }
     // Accept display actions only. A missing delimiter, an application call,
     // or a control action such as range requires a different error contract.
     if text.len() > 4096 {
