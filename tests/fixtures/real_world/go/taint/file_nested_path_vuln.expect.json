@@ -1,0 +1,14 @@
+{
+  "description": "A Go path sink nested in another call's arguments still reads its own path argument.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [13, 13],
+      "notes": "the form value reaches the path argument of os.Chmod"
+    }
+  ]
+}

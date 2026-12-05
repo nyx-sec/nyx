@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { HeaderBar } from './HeaderBar';
+import { HeaderSummaryTarget } from './PageHeaderSummary';
 import { NewScanModal } from '../../modals/NewScanModal';
 import { CommandPalette, type PaletteCommand } from '../ui/CommandPalette';
 import { ShortcutsHelp } from '../ui/ShortcutsHelp';
@@ -9,6 +10,7 @@ import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 import { useChordNavigation } from '../../hooks/useChordNavigation';
 import { OverviewPage } from '../../pages/OverviewPage';
 import { FindingsPage } from '../../pages/FindingsPage';
+import { scopedFindingRoute } from '../../api/queries/findings';
 import { FindingDetailPage } from '../../pages/FindingDetailPage';
 import { ScansPage } from '../../pages/ScansPage';
 import { ScanDetailPage } from '../../pages/ScanDetailPage';
@@ -23,6 +25,9 @@ import { CallGraphPage } from '../../pages/debug/CallGraphPage';
 import { SummaryExplorerPage } from '../../pages/debug/SummaryExplorerPage';
 
 export function AppLayout() {
+  const [summaryTarget, setSummaryTarget] = useState<HTMLDivElement | null>(
+    null,
+  );
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -54,7 +59,7 @@ export function AppLayout() {
       {
         id: 'go-surface',
         group: 'Navigate',
-        label: 'Attack surface',
+        label: 'Surface map',
         to: '/surface',
       },
       {
@@ -129,39 +134,48 @@ export function AppLayout() {
       <Sidebar />
       <div className="main-panel">
         <HeaderBar
+          summaryRef={setSummaryTarget}
           onStartScan={handleStartScan}
           onOpenPalette={() => setPaletteOpen(true)}
         />
         <main className="content">
-          <Routes>
-            <Route path="/" element={<OverviewPage />} />
-            <Route path="/findings" element={<FindingsPage />} />
-            <Route path="/findings/:id" element={<FindingDetailPage />} />
-            <Route path="/scans" element={<ScansPage />} />
-            <Route
-              path="/scans/compare/:left/:right"
-              element={<ScanComparePage />}
-            />
-            <Route path="/scans/:id" element={<ScanDetailPage />} />
-            <Route path="/rules" element={<RulesPage />} />
-            <Route path="/rules/:id" element={<RulesPage />} />
-            <Route path="/triage" element={<TriagePage />} />
-            <Route path="/config" element={<ConfigPage />} />
-            <Route path="/explorer" element={<ExplorerPage />} />
-            <Route path="/surface" element={<SurfacePage />} />
-            <Route path="/debug" element={<DebugLayout />}>
+          <HeaderSummaryTarget.Provider value={summaryTarget}>
+            <Routes>
               <Route
-                index
-                element={<Navigate to="/debug/call-graph" replace />}
+                path="/"
+                element={<OverviewPage onStartScan={handleStartScan} />}
               />
-              <Route path="call-graph" element={<CallGraphPage />} />
-              <Route path="summaries" element={<SummaryExplorerPage />} />
+              <Route path="/findings" element={<FindingsPage />} />
               <Route
-                path="auth"
-                element={<Navigate to="/explorer?view=auth" replace />}
+                path={scopedFindingRoute}
+                element={<FindingDetailPage />}
               />
-            </Route>
-          </Routes>
+              <Route path="/findings/:id" element={<FindingDetailPage />} />
+              <Route path="/scans" element={<ScansPage />} />
+              <Route
+                path="/scans/compare/:left/:right"
+                element={<ScanComparePage />}
+              />
+              <Route path="/scans/:id" element={<ScanDetailPage />} />
+              <Route path="/rules/:id?" element={<RulesPage />} />
+              <Route path="/triage" element={<TriagePage />} />
+              <Route path="/config" element={<ConfigPage />} />
+              <Route path="/explorer" element={<ExplorerPage />} />
+              <Route path="/surface" element={<SurfacePage />} />
+              <Route path="/debug" element={<DebugLayout />}>
+                <Route
+                  index
+                  element={<Navigate to="/debug/call-graph" replace />}
+                />
+                <Route path="call-graph" element={<CallGraphPage />} />
+                <Route path="summaries" element={<SummaryExplorerPage />} />
+                <Route
+                  path="auth"
+                  element={<Navigate to="/explorer?view=auth" replace />}
+                />
+              </Route>
+            </Routes>
+          </HeaderSummaryTarget.Provider>
         </main>
       </div>
       <NewScanModal

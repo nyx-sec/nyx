@@ -2,7 +2,7 @@
 
 All notable changes to Nyx are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). For where Nyx is going, see the [Roadmap](ROADMAP.md).
 
-## [0.9.0] - 2026-11-30
+## [0.9.0] - 2026-12-01
 
 Nyx now checks independent files in parallel. A full scan of Keycloak went from 11 minutes to about 30 seconds, Ghost from 304 seconds to about 19, and Strapi from 140 seconds to about 14. Gogs and Roundcube finished within the scan timeout. [Full-scan measurements](https://github.com/nyx-sec/nyx/pull/124) · [Follow-up measurements](https://github.com/nyx-sec/nyx/pull/127)
 
@@ -33,6 +33,8 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 - **Findings come out in a stable order.** Output order, which duplicate flow survives and `max_results` truncation no longer depend on the run's call-graph batch order.
 - **Existing default indexes rebuild their cached summaries on upgrade.** The default build uses schema 7. Indexed scans also drop cached summaries when analysis settings change. Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
 - **Finding chains now have distinct IDs for distinct sinks.** If two chains share the same findings but end at different sinks, both are reported. Saved chain IDs from 0.8.0 can change.
+- `nyx scan` leads with finding messages, shows paths relative to the scan root, and summarizes verification outcomes in the console.
+- **CLI output.** Scan summaries give counts for hidden findings, and baseline comparisons put file locations first. Surface reports identify their source and coverage, and rule listings include copyable IDs. Help, status, and error messages use clearer labels.
 
 ### Performance
 
@@ -40,6 +42,14 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 - **Indexed rescans.** Nyx builds the index during the first scan. On later scans it can reuse findings when a file and the cross-file information it used are unchanged. Appending a comment to a helper can leave all its callers reusable. If the helper’s behavior changes, Nyx rechecks the callers that depend on that change. Mutually recursive files share a cache entry. On Gitea, a rescan with no edits went from 9.7 seconds to 1.2 seconds. Scans after a one-file edit took 1.2 to 1.8 seconds.
 - **CPU time.** Nyx schedules larger files first, reuses cross-file lookups, and decodes cached function bodies only when a file needs them. Static scans also spend less time parsing syntax nodes and propagating constants.
 - **Index size.** In the measured repositories the extra cached data increased the index size by 10% to 45%. `NYX_INCREMENTAL_EXPLAIN=1` logs which cross-file lookups triggered a recheck. `NYX_INCREMENTAL_VERIFY=1` checks reused results against a fresh analysis.
+
+### Browser UI
+
+- The browser UI keeps findings tied to their original project and scan, opens cross-file trace steps at the recorded line, and preserves review notes when changing status.
+- Finding details lead with the recorded code or state transition. Notes can be saved without changing status, and returning to the queue restores the active filters. Scan history shows up to eight recent scans. Scan comparisons flag edited traces in Changed findings and link to the recorded steps.
+- Triage titles name the operation behind each finding. Explorer opens on code, groups analysis tools by file and function, and lists nested files in Hotspots before their folders are opened. Select an indexed function to see which inputs reach its return value.
+- Overview restores the grade banner with a visual score breakdown, aligned repository charts, and a compact table of open findings. The grade follows the evidence in the latest scan and stays stable as findings move through triage. Findings rows show the issue, repository-relative location, and verification result at desktop and mobile widths.
+- Browser-started full, CFG, and taint scans reuse the project index. Scan metrics show reused and reanalyzed groups, and Explorer loads the selected project's indexed symbols without running graph analysis in Code view.
 
 ### Fewer false positives
 
@@ -81,6 +91,8 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Fixes
 
+- The GitHub Action installs Nyx 0.9.0 by default.
+- `cargo install --no-default-features` builds the static-only CLI. Windows installs through `cargo binstall` use the executable at the root of the release archive.
 - Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 - Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
@@ -89,6 +101,8 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Dependencies
 
+- The frontend development lockfile updates `cross-spawn` to 7.1.2 for Windows command injection fixes.
+- Removed the affected `tar` dependency from the frontend development toolchain. [CVE-2026-140252](https://github.com/advisories/GHSA-25mm-r35j-6hgm)
 - `chrono` is replaced by `jiff` 1.0 (timestamps keep the `+00:00` RFC 3339 format). `rusqlite` 0.41 (with `r2d2_sqlite` 0.36), `tokio` 1.54, and `h2` 0.4.20 for RUSTSEC-2026-0258.
 
 ### Known limitations

@@ -1219,6 +1219,33 @@ fn nextjs_entrypoints() {
     }
 }
 
+#[test]
+fn hono_html_responses_use_only_the_html_payload() {
+    let findings = scan_fixture("hono_context_responses");
+    let html_flows = findings
+        .iter()
+        .filter(|finding| {
+            finding
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+        .count();
+    assert_eq!(html_flows, 2, "unexpected Hono findings: {findings:?}");
+    for sink_line in [5, 25] {
+        assert_finding_with_cap(
+            &findings,
+            ExpectedFinding {
+                rule_id: "taint-unsanitised-flow",
+                file_suffix: "response.ts",
+                sink_line,
+                source_line: None,
+            },
+            Cap::HTML_ESCAPE.bits(),
+        );
+    }
+}
+
 /// Phase 13 recall-gap (cross-language path traversal).  Five
 /// languages, one positive + one sanitized fixture each, exercising the
 /// new `Path.read_text` (Python), `Files.readAllBytes` (Java),

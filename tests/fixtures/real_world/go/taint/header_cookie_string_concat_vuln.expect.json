@@ -1,0 +1,14 @@
+{
+  "description": "Cookie.String cleans only its own result: a request value concatenated after it still reaches the Set-Cookie header raw.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [9, 9],
+      "notes": "the domain query value is appended unescaped"
+    }
+  ]
+}

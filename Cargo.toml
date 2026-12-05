@@ -48,6 +48,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/nyx-{ target }{ archive-suffi
 pkg-fmt = "zip"
 bin-dir = "target/{ target }/release/{ bin }{ binary-ext }"
 
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+
 # docs.rs builds the `serve` feature (default) so the server module renders.
 # `smt` is left off — bundled Z3 takes too long on docs.rs builders, and
 # `smt-system-z3` needs a system library that isn't available there.

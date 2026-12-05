@@ -72,6 +72,13 @@ pub struct NestedUse {
     pub slot: CallSlot,
 }
 
+/// Input flow that a standard cookie's Set-Cookie serialization confines.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GoCookieValue {
+    EntirePayload,
+    SummaryParameter(Box<str>),
+}
+
 /// Call nesting of one CFG node.  See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NestedCallTree {
@@ -80,9 +87,19 @@ pub struct NestedCallTree {
     /// The call the node's SSA op stands for (the one whose callee became
     /// `CallMeta::callee`), when it could be pinned to a call of the tree.
     pub anchor: Option<u16>,
+    /// The Go header anchor emits a fresh standard-library cookie whose
+    /// value input can be distinguished from cookie metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_go_cookie_value: Option<GoCookieValue>,
     /// Value-use occurrences in source order.  Assignment targets are left
     /// out (they are written, not read), except for compound assignments.
     pub uses: Vec<NestedUse>,
+    /// Byte spans of the expressions the node's sink reads when they are not
+    /// the arguments of one call: the template text and file arguments of a
+    /// Go template chain, at any link of it.  When set, a source call nested
+    /// in the node reaches the sink only from inside one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sink_inputs: Vec<(usize, usize)>,
 }
 
 impl NestedCallTree {
@@ -149,6 +166,7 @@ pub(super) fn build_nested_call_tree(
     lang: &str,
     code: &[u8],
     anchor: Option<((usize, usize), &str)>,
+    dedicated_arg: Option<(Node, usize)>,
     extra: Option<&[RuntimeLabelRule]>,
 ) -> Option<Box<NestedCallTree>> {
     if !needs_tree(ast, lang, code) {
@@ -161,6 +179,8 @@ pub(super) fn build_nested_call_tree(
         tree: NestedCallTree::default(),
         bail: false,
         exact_args: Vec::new(),
+        dedicated_arg: dedicated_arg
+            .and_then(|(node, pos)| Some((node.id(), u16::try_from(pos).ok()?))),
     };
     b.walk(ast, None, CallSlot::Other);
     if b.bail || b.tree.calls.is_empty() {
@@ -173,6 +193,16 @@ pub(super) fn build_nested_call_tree(
             .position(|c| c.span == span && c.callee == text)
             .map(|i| i as u16)
     });
+    if lang == "go"
+        && let Some(anchor) = b.tree.anchor
+    {
+        let call = &b.tree.calls[usize::from(anchor)];
+        if call.callee.ends_with(".Header().Set") || call.callee.ends_with(".Header().Add") {
+            b.tree.confined_go_cookie_value = ast
+                .descendant_for_byte_range(call.span.0, call.span.1)
+                .and_then(|n| super::go_cookie::serialized_value(n, code));
+        }
+    }
     Some(Box::new(b.tree))
 }
 
@@ -281,6 +311,8 @@ struct Builder<'c> {
     bail: bool,
     /// Spans of calls that make up a whole positional argument.
     exact_args: Vec<(usize, usize)>,
+    /// A keyword value for which lowering appends a dedicated argument group.
+    dedicated_arg: Option<(usize, u16)>,
 }
 
 /// The expression an argument node stands for: PHP wraps each argument in an
@@ -315,9 +347,21 @@ impl Builder<'_> {
         self.tree.uses.push(NestedUse { text, call, slot });
     }
 
-    fn walk(&mut self, n: Node, cur: Option<u16>, slot: CallSlot) {
+    fn walk(&mut self, n: Node, cur: Option<u16>, mut slot: CallSlot) {
         if self.bail {
             return;
+        }
+        if let Some((id, pos)) = self.dedicated_arg
+            && n.id() == id
+        {
+            slot = CallSlot::Arg(pos);
+            let expr = argument_expression(n);
+            if matches!(
+                lookup(self.lang, expr.fkind()),
+                Kind::CallFn | Kind::CallMethod
+            ) {
+                self.exact_args.push((expr.start_byte(), expr.end_byte()));
+            }
         }
         if let Some(callee) = ruby_arg_is_implicit_call(n, self.lang, self.code) {
             self.push_implicit_call(n, callee, cur, slot);
@@ -411,6 +455,15 @@ impl Builder<'_> {
         let mut label_strip = Cap::empty();
         let mut label_sink = false;
         let mut labelled = false;
+        if matches!(self.lang, "javascript" | "typescript" | "tsx")
+            && super::js_html_sanitizers::is_default_policy_call((
+                call.start_byte(),
+                call.end_byte(),
+            ))
+        {
+            label_strip |= Cap::HTML_ESCAPE;
+            labelled = true;
+        }
         if !callee.is_empty() {
             // A Java stream accessor on a child process or a local resource
             // carries no Source label (see `java_stream_source_is_local`).
@@ -496,19 +549,25 @@ impl Builder<'_> {
             _ => None,
         });
 
-        // Positional arguments, indexed exactly like `extract_arg_uses`: one
-        // slot per named child of the argument list, keyword arguments
-        // skipped, and no positions at all once a splat appears.
+        // Positional arguments, indexed like `extract_arg_uses`. Keywords
+        // and Python keyword splats do not affect positional numbering.
         let args_node = call.child_by_field_name("arguments");
         if let Some(args) = args_node {
             let children: Vec<Node> = {
                 let mut c = args.walk();
-                args.named_children(&mut c).collect()
+                args.named_children(&mut c)
+                    .filter(|child| !child.is_extra())
+                    .collect()
             };
-            let positional = !children.iter().any(|ch| is_splat(ch.fkind()));
+            let python = self.lang == "python";
+            let keyword_splat = |ch: Node| python && ch.fkind() == "dictionary_splat";
+            let positional = !children
+                .iter()
+                .any(|&ch| is_splat(ch.fkind()) && !keyword_splat(ch));
             let mut pos: u16 = 0;
             for ch in children {
-                if matches!(ch.fkind(), "keyword_argument" | "named_argument") {
+                if matches!(ch.fkind(), "keyword_argument" | "named_argument") || keyword_splat(ch)
+                {
                     self.walk(ch, Some(idx), CallSlot::Other);
                     continue;
                 }

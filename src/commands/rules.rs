@@ -11,7 +11,8 @@ use crate::cli::RulesAction;
 use crate::errors::NyxResult;
 use crate::labels::{self, RuleInfo};
 use crate::utils::config::{Config, RuleKind};
-use console::style;
+use console::{Term, measure_text_width, style};
+use std::collections::BTreeMap;
 
 pub fn handle(action: RulesAction, config: &Config) -> NyxResult<()> {
     match action {
@@ -44,9 +45,7 @@ fn list(
 
     // Apply disabled-rules overlay so the CLI matches the dashboard view.
     for rule in &mut rules {
-        if config.analysis.disabled_rules.contains(&rule.id) {
-            rule.enabled = false;
-        }
+        rule.apply_enabled_config(config);
     }
 
     // Append custom rules from config.  Mirrors the projection in
@@ -65,6 +64,7 @@ fn list(
             let cap = cr.cap.to_cap();
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
+                required_setting: None,
                 id,
                 title,
                 language: canonical.to_string(),
@@ -114,118 +114,122 @@ fn list(
         return Ok(());
     }
 
-    if rules.is_empty() {
-        println!("{}", style("(no rules match the supplied filters)").dim());
-        return Ok(());
-    }
-
-    // Header.
-    println!(
+    print!(
         "{}",
-        style("Rules (built-in registry, per-language labels, and custom rules from config)")
-            .bold()
+        render_text(&rules, usize::from(Term::stdout().size().1))
     );
-    println!();
-
-    // Cap-class section first, distinct from per-language entries.
-    let class_rules: Vec<&RuleInfo> = rules.iter().filter(|r| r.is_class).collect();
-    if !class_rules.is_empty() {
-        println!("  {}", style("Vulnerability classes").cyan().bold());
-        for r in &class_rules {
-            print_class_row(r);
-        }
-        println!();
-    }
-
-    let builtin_label_rules: Vec<&RuleInfo> = rules
-        .iter()
-        .filter(|r| !r.is_class && !r.is_custom)
-        .collect();
-    if !builtin_label_rules.is_empty() {
-        println!("  {}", style("Built-in label rules").cyan().bold());
-        for r in &builtin_label_rules {
-            print_label_row(r);
-        }
-        println!();
-    }
-
-    let custom_rules: Vec<&RuleInfo> = rules.iter().filter(|r| r.is_custom).collect();
-    if !custom_rules.is_empty() {
-        println!("  {}", style("Custom rules (from config)").cyan().bold());
-        for r in &custom_rules {
-            print_label_row(r);
-        }
-        println!();
-    }
-
-    println!(
-        "{}",
-        style(format!(
-            "{} class · {} built-in label · {} custom · {} total",
-            class_rules.len(),
-            builtin_label_rules.len(),
-            custom_rules.len(),
-            rules.len()
-        ))
-        .dim()
-    );
-
     Ok(())
 }
 
-fn print_class_row(r: &RuleInfo) {
-    let status = if r.enabled {
-        style("on ").green().to_string()
-    } else {
-        style("off").red().dim().to_string()
-    };
-    // Forward-declared classes (registered but not yet wired through
-    // `ast.rs::diag_for_finding`) carry a tag so users don't expect
-    // findings under the class id; live findings still surface under
-    // the legacy `taint-unsanitised-flow` rule id.
-    let tag = if r.emission_active {
-        String::new()
-    } else {
-        format!(" {}", style("(forward-declared)").yellow())
-    };
-    println!(
-        "    {} {:<32} {} {}{}",
-        status,
-        style(&r.id).white().bold(),
-        style(format!("[{}]", r.cap)).dim(),
-        style(&r.title).dim(),
-        tag,
-    );
+fn render_text(rules: &[RuleInfo], width: usize) -> String {
+    if rules.is_empty() {
+        return "No rules match the supplied filters.\n".into();
+    }
+
+    let rule_noun = if rules.len() == 1 { "rule" } else { "rules" };
+    let mut out = format!("{}  {} {rule_noun}\n", style("Rules").bold(), rules.len());
+    let mut classes = Vec::new();
+    let mut labels: BTreeMap<&str, Vec<&RuleInfo>> = BTreeMap::new();
+    let mut custom: BTreeMap<&str, Vec<&RuleInfo>> = BTreeMap::new();
+    for rule in rules {
+        if rule.is_class {
+            classes.push(rule);
+        } else if rule.is_custom {
+            custom.entry(&rule.language).or_default().push(rule);
+        } else {
+            labels.entry(&rule.language).or_default().push(rule);
+        }
+    }
+
+    if !classes.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            style("Vulnerability classes").cyan().bold()
+        ));
+        for rule in classes {
+            render_class_row(&mut out, rule);
+        }
+    }
+
+    for (title, groups) in [("Built-in label rules", labels), ("Custom rules", custom)] {
+        if groups.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{}\n", style(title).cyan().bold()));
+        for (language, rules) in groups {
+            out.push_str(&format!("  {}\n", style(language).bold()));
+            for rule in rules {
+                render_label_row(&mut out, rule, width);
+            }
+        }
+    }
+    out
 }
 
-fn print_label_row(r: &RuleInfo) {
-    let status = if r.enabled {
-        style("on ").green().to_string()
-    } else {
-        style("off").red().dim().to_string()
-    };
-    let tag = if r.is_custom {
-        style(" custom").yellow().to_string()
-    } else if r.is_gated {
-        style(" gated").magenta().to_string()
-    } else {
-        String::new()
-    };
-    let matchers = if r.matchers.is_empty() {
-        String::new()
-    } else {
-        let joined = r.matchers.join(", ");
-        format!("  {joined}")
-    };
-    println!(
-        "    {} {:<10} {:<10} {:<14}{}{}",
-        status,
-        style(&r.language).cyan(),
-        style(&r.kind).white(),
-        style(&r.cap).dim(),
-        tag,
-        style(matchers).dim(),
-    );
+fn render_class_row(out: &mut String, rule: &RuleInfo) {
+    out.push_str(&format!(
+        "  {}  {} · {}",
+        style(&rule.id).bold(),
+        rule.title,
+        rule.cap,
+    ));
+    if !rule.enabled {
+        out.push_str(" · disabled");
+    }
+    // Forward-declared classes still emit under taint-unsanitised-flow.
+    if !rule.emission_active {
+        out.push_str(&format!(" · {}", style("forward-declared").yellow()));
+    }
+    if let Some(setting) = rule.required_setting {
+        out.push_str(&format!(" · requires {setting}"));
+    }
+    out.push('\n');
+}
+
+fn render_label_row(out: &mut String, rule: &RuleInfo, width: usize) {
+    out.push_str(&format!(
+        "    {}  {} · {}",
+        style(&rule.id).bold(),
+        rule.kind,
+        rule.cap,
+    ));
+    if !rule.enabled {
+        out.push_str(" · disabled");
+    }
+    if rule.is_gated {
+        out.push_str(&format!(" · {}", style("gated").magenta()));
+    }
+    out.push('\n');
+    if rule.matchers.is_empty() {
+        return;
+    }
+
+    const PREFIX: &str = "      Matchers  ";
+    const CONTINUATION: &str = "                ";
+    out.push_str(PREFIX);
+    let mut columns_used = PREFIX.len();
+    for (idx, matcher) in rule.matchers.iter().enumerate() {
+        let comma = if idx + 1 == rule.matchers.len() {
+            ""
+        } else {
+            ","
+        };
+        let matcher_width = measure_text_width(matcher) + comma.len();
+        if idx > 0 {
+            if columns_used + 1 + matcher_width > width {
+                out.push('\n');
+                out.push_str(CONTINUATION);
+                columns_used = CONTINUATION.len();
+            } else {
+                out.push(' ');
+                columns_used += 1;
+            }
+        }
+        out.push_str(matcher);
+        out.push_str(comma);
+        columns_used += matcher_width;
+    }
+    out.push('\n');
 }
 
 #[cfg(test)]
@@ -244,5 +248,33 @@ mod tests {
         list(&cfg, None, None, false, false, true).unwrap();
         // Lang + kind filters.
         list(&cfg, Some("javascript"), Some("sink"), false, true, false).unwrap();
+    }
+
+    #[test]
+    fn text_keeps_rule_ids_copyable_in_every_group() {
+        let rules = labels::enumerate_builtin_rules();
+        let class = rules.iter().find(|rule| rule.is_class).unwrap().clone();
+        let label = rules.iter().find(|rule| rule.is_gated).unwrap().clone();
+        let mut custom = label.clone();
+        custom.matchers = vec!["first.longMatcher".into(), "second.longMatcher".into()];
+        custom.id = labels::custom_rule_id(&custom.language, &custom.kind, &custom.matchers);
+        custom.enabled = false;
+        custom.is_custom = true;
+        custom.is_gated = false;
+
+        let text = render_text(&[class.clone(), label.clone(), custom.clone()], 40);
+        let text = console::strip_ansi_codes(&text);
+        let (classes, remaining) = text.split_once("\nBuilt-in label rules\n").unwrap();
+        let (built_in, custom_text) = remaining.split_once("\nCustom rules\n").unwrap();
+        assert!(classes.contains(&class.id));
+        assert!(built_in.starts_with(&format!("  {}\n", label.language)));
+        assert!(built_in.contains(&label.id));
+        assert!(built_in.contains(" · gated"));
+        assert!(custom_text.contains(&custom.id));
+        assert!(custom_text.contains(" · disabled"));
+        assert!(
+            custom_text
+                .contains("Matchers  first.longMatcher,\n                second.longMatcher")
+        );
     }
 }

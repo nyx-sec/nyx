@@ -1,0 +1,25 @@
+{
+  "description": "A chars().all set that admits '-' lets the value start an option, so the curl argument is still reported.",
+  "tags": [
+    "taint",
+    "positive",
+    "cmdi",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        15,
+        16
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

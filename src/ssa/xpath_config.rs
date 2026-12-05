@@ -1,11 +1,8 @@
 //! Per-SSA-value XPath-receiver configuration tracking.
 //!
-//! Mirrors [`crate::ssa::xml_config`] but for `XPath` instances rather
-//! than JAXP parser instances.  Tracks "is this XPath receiver bound to
-//! an `XPathVariableResolver`" along the control-flow path: when a
-//! resolver has been bound, subsequent `xpath.evaluate(expr, ...)` calls
-//! are treated as parameterised and the `XPATH_INJECTION` bit is
-//! stripped from the sink's cap mask.
+//! Models whether an XPath receiver has an `XPathVariableResolver`. A
+//! resolver supplies values for variables referenced by the expression.
+//! It has no effect on taint in the expression text itself.
 //!
 //! Same engine shape as [`crate::ssa::xml_config::XmlParserConfigResult`]:
 //! a small forward dataflow run alongside type-fact analysis. Phi nodes
@@ -70,22 +67,6 @@ impl XPathConfigResult {
     pub fn is_parameterised(&self, v: SsaValue) -> bool {
         self.configs.get(&v).is_some_and(|c| c.is_parameterised())
     }
-}
-
-/// Suppress the `Cap::XPATH_INJECTION` bit when the receiver of an XPath
-/// `evaluate` / `compile` sink was provably bound to a variable
-/// resolver.  Returns `true` when XPATH_INJECTION should be stripped
-/// from the sink's cap mask.
-///
-/// Conservative defaults:
-/// * No receiver SSA value (free function) → returns `false` (cannot
-///   prove safety, fall through to existing classification).
-/// * Receiver carries no config fact → returns `false`.
-pub fn xpath_safe(receiver: Option<SsaValue>, xpath_config: &XPathConfigResult) -> bool {
-    let Some(rv) = receiver else {
-        return false;
-    };
-    xpath_config.is_parameterised(rv)
 }
 
 /// Run the XPath-receiver config analysis on an SSA body.
@@ -216,20 +197,5 @@ mod tests {
         let b = XPathReceiverConfig { has_resolver: true };
         let m = a.meet(&b);
         assert!(m.has_resolver);
-    }
-
-    #[test]
-    fn xpath_safe_returns_false_without_receiver() {
-        let result = XPathConfigResult::default();
-        assert!(!xpath_safe(None, &result));
-    }
-
-    #[test]
-    fn xpath_safe_uses_receiver_config() {
-        let mut configs = HashMap::new();
-        configs.insert(SsaValue(7), XPathReceiverConfig { has_resolver: true });
-        let result = XPathConfigResult { configs };
-        assert!(xpath_safe(Some(SsaValue(7)), &result));
-        assert!(!xpath_safe(Some(SsaValue(8)), &result));
     }
 }

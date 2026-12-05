@@ -1,19 +1,7 @@
 # Advanced Analysis
 
 Nyx layers several analysis passes on top of the core SSA taint engine.
-Most are switchable via config (`[analysis.engine]` in `nyx.conf` /
-`nyx.local`), a matching CLI flag pair, or, as a last-resort override for
-library users with no CLI entry point, a `NYX_*` environment variable. The
-five precision-tuning passes (abstract interpretation, context sensitivity,
-symbolic execution, constraint solving, field-sensitive points-to) are
-**on by default** because the benchmark numbers in
-[language-maturity.md](language-maturity.md) are measured with them on.
-The demand-driven backwards walk and hierarchy fan-out sit alongside but
-are not user-toggleable in the same way.
-
-See [`Configuration`](configuration.md#analysisengine) for the full config
-surface and CLI flag table. This page explains what each pass does, why it
-helps, how to disable it, and what it does not cover.
+The default configuration enables abstract interpretation, context sensitivity, symbolic execution, and constraint solving. Each has a configuration setting and CLI switches. Backwards analysis is opt-in. Field-sensitive points-to analysis defaults on and has its own environment switch. The hierarchy index is automatic. Library users who have not installed analysis options can use the legacy environment variables listed below. [Engine configuration](configuration.md#analysisengine)
 
 ---
 
@@ -34,17 +22,7 @@ locked-prefix paths into true negatives.
 **Path traversal.** The path domain accepts canonicalised-and-rooted
 shapes via `PathFact::is_path_traversal_safe`: a path that is
 dotdot-free and either non-absolute or carries a verified prefix-lock has
-its `Cap::FILE_IO` cleared. When the lock argument is a string literal
-the lock prefix is recorded directly; when it is a method call, field
-access, or configured root, an `OPAQUE_PREFIX_LOCK` marker captures the
-structural invariant ("rooted under SOME prefix") instead. This closes
-the Ruby `File.expand_path + start_with?(root)`, Python
-`os.path.realpath + .startswith(root)`, and JS
-`path.resolve + .startsWith(root)` shapes. `classify_path_assertion`
-recognises JS `.startsWith(...)`, Python `.startswith(...)` and
-`.is_relative_to(...)`, Ruby `.start_with?(...)` (paren and paren-less), Go
-`strings.HasPrefix(...)`, and PHP `str_starts_with(...)` and
-`strpos(...) === 0`. Lexical normalisers (`normpath`, `path.normalize`,
+its `Cap::FILE_IO` cleared. For a string prefix check against a known root, the root must end in a path separator. A component-aware check such as Java `Path.startsWith`, Rust `Path::starts_with`, or Python `is_relative_to` accepts a root with or without the separator. An unresolved root can be represented by an opaque lock, so review its value when assessing a finding. Lexical normalisers (`normpath`, `path.normalize`,
 `filepath.Clean`, `Path.normalize`, `cleanpath`) only mark a path
 normalized: a leading `..` of a relative path survives them, so they clear
 `..` only on a rooted input, or after a prefix lock or a `startswith("..")`
@@ -74,17 +52,11 @@ changing bounds rather than chasing fixpoints.
 
 ## Context-sensitive analysis
 
-**What it does.** Adds k=1 call-site-sensitive taint propagation for
-intra-file callees. When a function is invoked, Nyx reanalyzes the callee
+**What it does.** Adds one level of call-site-sensitive taint propagation. Nyx first looks for the callee body in the same file, then tries a uniquely resolved body in the cross-file index. When the body is available, Nyx reanalyzes the callee
 body with the actual per-argument taint signature of the call site,
-producing call-site-specific return taint. Results are cached by
-`(function_name, ArgTaintSig)` so repeated calls with the same signature
-are free.
+producing call-site-specific return taint. Nyx caches the return shape by function key and argument capability signature, then attributes the result to the current caller.
 
-**Why it helps.** A helper called once with a tainted argument and once
-with a sanitized argument produces two different findings; without k=1
-sensitivity, the conservative union of both call sites would be applied
-to the sanitized call, producing a spurious finding there.
+**Why it helps.** A helper called with tainted input at one site and sanitized input at another can return distinct taint states. This avoids reporting a flow at the sanitized site solely because the other caller supplied untrusted input.
 
 **How to turn it off.**
 
@@ -94,14 +66,7 @@ to the sanitized call, producing a spurious finding there.
 | CLI flag | `--no-context-sensitive` |
 | Env var (legacy) | `NYX_CONTEXT_SENSITIVE=0` |
 
-**Limitations.** Intra-file only. Cross-file callees are resolved via
-summaries (see `src/summary/`) rather than re-inlined. Depth is capped at
-k=1 to prevent cache blow-up and re-entrancy; higher k would require a
-different cache key design. Callee bodies larger than the internal
-`MAX_INLINE_BLOCKS` threshold fall back to the summary path. Cache keys
-hash per-argument `Cap` bits but not source-origin identity, so two
-callers with identical caps but different origins share cached
-origin-attribution.
+**Limitations.** Inlining stops after one call level. A missing, ambiguous, or oversized callee body falls back to summary-based analysis. The body-size limit is 500 SSA blocks.
 
 **Helper-validator propagation.** SSA summaries carry a
 `validated_params_to_return` field listing parameter indices whose
@@ -166,27 +131,9 @@ records the precision loss.
 
 ## Hierarchy fan-out for virtual dispatch
 
-**What it does.** Builds a per-language type-hierarchy index in pass 1
-(extends, implements, impl-for, includes; the exact construct depends on
-the language) and uses it in pass 2 to widen method-call resolution. When
-a call's receiver is statically typed as a super-class, trait, or
-interface, the resolver returns every concrete implementer it has seen
-in the codebase rather than just the first match.
+**What it does.** Nyx collects declared type relationships in pass 1. During pass 2, a call on a superclass, trait, or interface can resolve to several known implementations across files. The taint engine combines their summaries.
 
-**Why it helps.** Without it, a call like `repository.findById(id)` where
-`repository` is typed as the interface gets resolved against whatever the
-single-result resolver finds first; if the matching implementer is in
-another file the call effectively goes opaque. With the hierarchy, the
-taint engine sees the union of every implementer's transform and the
-flow shows up regardless of which file holds the concrete class.
-
-**Limitations.** Fan-out is capped at 8 implementers per call site; over
-that, the tail is silently dropped (a debug log records the cap hit) and
-the call is treated as a non-deterministic union of the kept
-implementers. Languages that use structural / implicit interface
-satisfaction (Go) are deliberately skipped because per-file extraction
-is intractable; those calls fall back to the single-result resolver. The
-extractor covers Java, Rust, TS/JS/TSX, Python, Ruby, PHP, and C++.
+**Limits.** Nyx considers up to eight implementers per call site. A flow through an omitted implementation can be missed. The extractor covers Java, Rust, TypeScript, JavaScript, Python, Ruby, PHP, and C++. Go’s implicitly satisfied interfaces use the ordinary call resolver.
 
 **Source**: [`src/cfg/hierarchy.rs`](https://github.com/nyx-sec/nyx/blob/master/src/cfg/hierarchy.rs)
 and [`src/summary/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/summary/mod.rs)
@@ -196,17 +143,7 @@ and [`src/summary/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/summar
 
 ## Symbolic execution
 
-**What it does.** Builds a symbolic expression tree per tainted SSA value,
-generates a witness string for each taint finding (the concrete-looking
-shape of the dangerous value at the sink), and detects sanitization
-patterns that the taint engine alone would miss. Supports string
-operations (`trim`, `replace`, `toLower`, `substring`, `strlen`, …),
-arithmetic, concatenation, phi nodes, and opaque calls.
-
-**Why it helps.** Raises finding quality. A taint finding with a rendered
-witness like `"SELECT * FROM t WHERE id=" + userInput` is substantially
-easier to triage than one without. Also powers some confidence-gating for
-downstream display.
+**What it does.** Tracks expressions and branch conditions at a taint finding so reviewers can see whether the modeled path is feasible. It models string operations, arithmetic, concatenation, SSA merges, and opaque calls. Builds with the default features can include a symbolic witness when enough of the expression is known. Static-only builds retain feasibility evidence and omit concrete witnesses.
 
 **How to turn it off.**
 
@@ -310,7 +247,7 @@ the regression guards.
 propagates them alongside taint. Prunes paths whose accumulated constraint
 set is unsatisfiable; a taint flow guarded by `if x < 0 && x > 10` is
 dropped rather than surfaced. Optionally delegates the satisfiability
-check to Z3 when Nyx is built with the `smt` Cargo feature.
+check to Z3 with either the `smt` Cargo feature (vendored Z3) or `smt-system-z3` (system Z3 4.13.3 or newer).
 
 **Why it helps.** Removes a class of FPs rooted in clearly-infeasible
 control-flow combinations. Without path constraints, a taint flow that
@@ -329,11 +266,11 @@ The SMT backend is a separate switch:
 
 | Setting | CLI | Env | Default | Effect |
 |---|---|---|---|---|
-| `symex.smt` | `--no-smt` | `NYX_SMT=0` | on when built with `smt` feature | Delegate satisfiability checks to Z3; ignored if Nyx was built without `smt` |
+| `symex.smt` | `--no-smt` | `NYX_SMT=0` | on in Z3-enabled builds | Use Z3 for satisfiability checks |
 
 **Limitations.** The default path-constraint domain is syntactic;
 trivially-inconsistent pairs are caught without an SMT solver, but richer
-algebraic unsatisfiability requires the `smt` feature (Z3). Without `smt`,
+algebraic unsatisfiability requires a Z3-enabled build. Without Z3,
 Nyx ships a lightweight satisfiability check that catches literal
 contradictions but not deeper reasoning.
 
@@ -343,9 +280,4 @@ contradictions but not deeper reasoning.
 
 ## Combining the switches
 
-The defaults (all on) are the configuration Nyx is benchmarked against.
-Turning any switch off trades precision for speed and may move findings
-relative to the published baseline; CI regression gates assume defaults.
-If you need a minimal-overhead scan (for very large repositories or a
-pre-commit fast path), the AST-only scan mode (`--mode ast`) skips CFG,
-taint, and all four advanced passes entirely and is the right tool.
+With no explicit profile, Nyx keeps the configured engine settings. `--engine-profile balanced` enables constraint solving, abstract interpretation, and context sensitivity. It disables symbolic execution, backwards analysis, and SMT. `fast` also disables those first three passes. `deep` enables them along with symbolic execution and backwards analysis. All explicit profiles turn SMT off unless you add `--smt` in a Z3-enabled build. Use `--mode ast` for pattern and standalone authorization checks. It skips forward taint, CFG structural findings, and the state analysis. [Detector modes](detectors.md#modes)

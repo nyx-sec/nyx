@@ -1,0 +1,25 @@
+{
+  "description": "A request value assigned over a literal command while a copy of the literal is read in the same statement stays reported",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "saved still holds the literal, cmd holds the request value"
+    }
+  ]
+}

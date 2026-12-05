@@ -14,6 +14,7 @@ use nyx_scanner::surface::{
 };
 use nyx_scanner::utils::config::Config;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const FLASK_FIXTURE: &str = "tests/dynamic_fixtures/surface/python_flask";
 const GOLDEN_PATH: &str = "tests/dynamic_fixtures/surface/cli_output.golden.txt";
@@ -67,19 +68,20 @@ fn text_output_matches_golden_for_flask_fixture() {
     // stays valid across machines.  Pass `None` so the renderer
     // produces the same fixed header.
     let actual = render_text(&map, None);
+    let actual = console::strip_ansi_codes(&actual);
 
     // Refresh the golden when running with UPDATE_GOLDEN=1.  Useful
     // when intentionally changing the formatter; mirrors the
     // convention used elsewhere in the test suite.
     if std::env::var("UPDATE_GOLDEN").ok().as_deref() == Some("1") {
-        std::fs::write(GOLDEN_PATH, &actual).unwrap();
+        std::fs::write(GOLDEN_PATH, actual.as_bytes()).unwrap();
     }
 
     let expected = std::fs::read_to_string(GOLDEN_PATH)
         .expect("read tests/dynamic_fixtures/surface/cli_output.golden.txt");
     assert_eq!(
-        actual,
-        expected,
+        actual.as_ref(),
+        expected.as_str(),
         "render_text output drifted from golden; re-run with UPDATE_GOLDEN=1 if intentional.\nfixture: {}",
         dir.display()
     );
@@ -121,6 +123,69 @@ fn load_or_build_falls_back_to_filesystem_when_no_db() {
         map.entry_points().next().is_some(),
         "expected at least one entry-point in fallback path"
     );
+}
+
+#[test]
+fn text_reports_provenance_and_coverage_on_stdout() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(FLASK_FIXTURE).join("app.py"),
+        project.path().join("app.py"),
+    )
+    .unwrap();
+    let run = |subcommand, args: &[&str]| -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_nyx"))
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("NO_COLOR", "1")
+            .arg(subcommand)
+            .arg(project.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    for (args, source, coverage) in [
+        (
+            &[][..],
+            "Current source (entry points only)",
+            "1 file scanned · 1 supported · 1 parsed · 1 with entry points",
+        ),
+        (
+            &["--build"][..],
+            "Current source (full build)",
+            "1 file scanned · 1 supported · 1 parsed · 1 with entry points",
+        ),
+    ] {
+        let output = run("surface", args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("Source     {source}")), "{stdout}");
+        assert!(
+            stdout.contains(&format!("Coverage   {coverage}")),
+            "{stdout}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Coverage:"));
+    }
+
+    run("scan", &["--index", "rebuild", "--format", "json"]);
+    let output = run("surface", &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Source     Last indexed scan"), "{stdout}");
+    assert!(
+        stdout.contains("Coverage   Unavailable for indexed maps"),
+        "{stdout}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("last indexed scan"));
+
+    let output = run("surface", &["--format", "json"]);
+    let mut map = SurfaceMap::from_json(&output.stdout).expect("stdout carries canonical JSON");
+    let mut expected = map.to_json().unwrap();
+    expected.push(b'\n');
+    assert_eq!(output.stdout, expected);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("last indexed scan"));
 }
 
 /// Phase 21 follow-up: the non-indexed scan path now returns the

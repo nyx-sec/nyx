@@ -1,0 +1,14 @@
+{
+  "description": "os.Symlink takes two paths.  A request value as the link target is path traversal even when the link name is a constant.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [12, 12],
+      "notes": "the query value is the target of os.Symlink"
+    }
+  ]
+}

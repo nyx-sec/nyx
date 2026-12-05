@@ -161,7 +161,7 @@ fn maybe_collect_route(
         .get(&object_name)
         .map(|group| group.middleware_calls.clone())
         .unwrap_or_default();
-    for middleware in &args[1..handler_idx] {
+    for middleware in args.get(1..handler_idx).unwrap_or_default() {
         middleware_calls.push(call_site_from_node(*middleware, bytes));
     }
     let path_prefix = groups
@@ -194,13 +194,83 @@ fn parse_group_call(node: Node<'_>, bytes: &[u8]) -> Option<(String, String, Vec
     }
     let arguments = node.child_by_field_name("arguments")?;
     let args = named_children(arguments);
-    let path = args
-        .first()
-        .and_then(|arg| string_literal_value(*arg, bytes))
-        .unwrap_or_default();
-    let middleware_calls = args[1..]
+    // A router group always takes a path prefix first. A zero-argument
+    // `Group()` is some other API (slog's `Value.Group()`), not a group.
+    let (prefix, middleware) = args.split_first()?;
+    let path = string_literal_value(*prefix, bytes).unwrap_or_default();
+    let middleware_calls = middleware
         .iter()
         .map(|arg| call_site_from_node(*arg, bytes))
         .collect();
     Some((base_name, path, middleware_calls))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_analysis::config::build_auth_rules;
+    use crate::auth_analysis::extract::common::collect_top_level_units;
+    use crate::auth_analysis::model::RouteRegistration;
+    use crate::utils::config::Config;
+    use tree_sitter::Parser;
+
+    fn run(src: &str) -> AuthorizationModel {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let bytes = src.as_bytes();
+        let rules = build_auth_rules(&Config::default(), "go");
+        let mut model = AuthorizationModel {
+            lang: "go".into(),
+            ..Default::default()
+        };
+        collect_top_level_units(tree.root_node(), bytes, &rules, &mut model);
+        GinExtractor.extract(&tree, bytes, Path::new("routes.go"), &rules, &mut model);
+        model
+    }
+
+    fn route<'a>(model: &'a AuthorizationModel, path: &str) -> &'a RouteRegistration {
+        model
+            .routes
+            .iter()
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("route {path} not registered"))
+    }
+
+    #[test]
+    fn zero_argument_group_is_not_a_router_group() {
+        let model = run(r#"package routes
+func attrs(v slog.Value, r *gin.Engine) {
+	g := v.Group()
+	g.GET("/items", listItems)
+	api := r.Group("/api", requireLogin)
+	api.GET("/users", listUsers)
+}
+func listItems(c *gin.Context) {}
+func listUsers(c *gin.Context) {}
+"#);
+        let users = route(&model, "/api/users");
+        assert_eq!(users.middleware, vec!["requireLogin".to_string()]);
+        let items = route(&model, "/items");
+        assert!(items.middleware.is_empty());
+    }
+
+    #[test]
+    fn route_middleware_sits_between_path_and_handler() {
+        let model = run(r#"package routes
+func register(r *gin.Engine) {
+	r.GET("/admin", requireAdmin, adminPage)
+	r.GET("/open", openPage)
+}
+func adminPage(c *gin.Context) {}
+func openPage(c *gin.Context) {}
+"#);
+        assert_eq!(
+            route(&model, "/admin").middleware,
+            vec!["requireAdmin".to_string()]
+        );
+        assert!(route(&model, "/open").middleware.is_empty());
+    }
 }

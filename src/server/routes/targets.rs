@@ -117,6 +117,14 @@ fn canonical_project_path(path: &str) -> ApiResult<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn resolve_target_root(state: &AppState, target_id: Option<&str>) -> ApiResult<PathBuf> {
+    let active = state.active_scan_root();
+    match target_id {
+        Some(id) if target_id_for_path(&active) != id => target_path_by_id(state, id),
+        _ => Ok(active),
+    }
+}
+
 fn target_path_by_id(state: &AppState, id: &str) -> ApiResult<PathBuf> {
     let targets = load_targets(&state.database_dir)
         .map_err(|e| ApiError::internal(format!("failed to load targets: {e}")))?;

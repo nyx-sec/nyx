@@ -525,6 +525,8 @@ pub struct SsaTaintState {
     /// `validated_must` / `validated_may` flags so validation flows
     /// through abstract field / element identity.
     pub field_taint: SmallVec<[(FieldTaintKey, FieldCell); 4]>,
+    /// Exact local ConfigParser options. Only allocated for modeled calls.
+    pub(super) config_options: Option<Arc<super::python_config::ConfigOptions>>,
 }
 
 impl SsaTaintState {
@@ -546,6 +548,7 @@ impl SsaTaintState {
                 None
             },
             field_taint: SmallVec::new(),
+            config_options: None,
         }
     }
 
@@ -653,6 +656,8 @@ impl Lattice for SsaTaintState {
             _ => None,
         };
         let field_taint = merge_join_field_taint(&self.field_taint, &other.field_taint);
+        let config_options =
+            super::python_config::join(self.config_options.as_ref(), other.config_options.as_ref());
         SsaTaintState {
             values,
             validated_must,
@@ -662,6 +667,7 @@ impl Lattice for SsaTaintState {
             path_env,
             abstract_state,
             field_taint,
+            config_options,
         }
     }
 
@@ -679,6 +685,12 @@ impl Lattice for SsaTaintState {
             return false;
         }
         if !field_taint_leq(&self.field_taint, &other.field_taint) {
+            return false;
+        }
+        if !super::python_config::leq(
+            self.config_options.as_deref(),
+            other.config_options.as_deref(),
+        ) {
             return false;
         }
         // path_env: None (Top) ≥ everything; Some(a) ≤ None only if a is Top-equivalent
@@ -1033,17 +1045,8 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                if a[i].1.caps & b[j].1.caps != a[i].1.caps {
+                if !var_taint_leq(&a[i].1, &b[j].1) {
                     return false;
-                }
-                // uses_summary is monotone: a.uses_summary ≤ b.uses_summary
-                if a[i].1.uses_summary && !b[j].1.uses_summary {
-                    return false;
-                }
-                for orig in &a[i].1.origins {
-                    if !b[j].1.origins.iter().any(|o| o.node == orig.node) {
-                        return false;
-                    }
                 }
                 i += 1;
                 j += 1;
@@ -1051,6 +1054,14 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
         }
     }
     true
+}
+
+pub(super) fn var_taint_leq(a: &VarTaint, b: &VarTaint) -> bool {
+    b.caps.contains(a.caps)
+        && (!a.uses_summary || b.uses_summary)
+        && a.origins
+            .iter()
+            .all(|origin| b.origins.iter().any(|other| other.node == origin.node))
 }
 
 /// Merge-join predicate summaries with intersection semantics.

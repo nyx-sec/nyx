@@ -1,0 +1,49 @@
+.finding-history {
+  margin: var(--space-4) 0;
+}
+.finding-history h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--text-secondary);
+  font: var(--weight-semibold) var(--text-sm) / 1.4 var(--font);
+}
+.finding-history ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+}
+.finding-history li > :is(a, span) {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 66px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  background: var(--surface);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  text-decoration: none;
+}
+.finding-history li[data-status='seen'] > * {
+  color: var(--accent);
+  background: var(--accent-light);
+}
+.finding-history li[data-status='unavailable'] > * {
+  border-style: dashed;
+}
+.finding-history li > [aria-current='step'] {
+  border-color: var(--accent);
+}
+.finding-history li > a:is(:hover, :focus-visible) .finding-history-status {
+  text-decoration: underline;
+}
+.finding-history-status {
+  font-weight: var(--weight-semibold);
+}
+.finding-history-date,
+.finding-history-message {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}

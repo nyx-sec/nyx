@@ -1,0 +1,49 @@
+{
+  "description": "A local variable named os only shadows the package inside its own scope; the real os.StartProcess and syscall.Exec still report the request-chosen program",
+  "tags": [
+    "taint",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "notes": "os is a local runner variable in this function"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "the runner named os is scoped to the if block; this is the os package"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        31,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "syscall.Exec replaces the process with the requested program"
+    }
+  ]
+}

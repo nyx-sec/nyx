@@ -1,0 +1,69 @@
+.header-bar:has(.finding-breadcrumbs) {
+  column-gap: var(--space-3);
+}
+
+.finding-breadcrumbs > span {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.finding-breadcrumbs > span:first-child {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1000px) {
+  .finding-breadcrumbs > span:not(:first-child, :last-child) {
+    display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .header-bar:has(.finding-breadcrumbs) .palette-trigger :is(span, kbd) {
+    display: none;
+  }
+
+  .finding-breadcrumbs .breadcrumb-sep {
+    margin-inline: var(--space-1);
+  }
+}
+
+@media (min-width: 1001px) {
+  .finding-breadcrumbs > span:nth-last-child(-n + 2) {
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 440px) {
+  .header-bar:has(.finding-breadcrumbs) {
+    height: auto;
+    min-height: var(--header-height);
+    padding-block: var(--space-1);
+  }
+
+  .breadcrumbs.finding-breadcrumbs {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  .finding-breadcrumbs .page-back-link {
+    min-height: 32px;
+  }
+
+  .finding-breadcrumbs > span:last-child {
+    padding-inline: var(--space-2);
+  }
+
+  .finding-breadcrumbs .breadcrumb-sep {
+    display: none;
+  }
+}
+
+/* The rule title is visible in the detail pane. Keep the back link on small screens. */
+@media (max-width: 900px) {
+  .rule-breadcrumbs > span:last-child,
+  .header-bar:has(.rule-breadcrumbs) .palette-trigger :is(span, kbd) {
+    display: none;
+  }
+}

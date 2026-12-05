@@ -1,39 +1,56 @@
 import { Modal } from '../components/ui/Modal';
 import { CodeViewer } from '../components/data-display/CodeViewer';
 import type { FindingView } from '../api/types';
+import {
+  highlightsForFile,
+  sourcePath,
+  type SourceLocation,
+} from '../utils/sourceLocation';
 
 interface CodeViewerModalProps {
-  open: boolean;
   onClose: () => void;
-  finding: FindingView | null;
+  finding: FindingView;
+  location: SourceLocation;
 }
 
 export function CodeViewerModal({
-  open,
   onClose,
   finding,
+  location,
 }: CodeViewerModalProps) {
-  if (!open || !finding) return null;
+  const path = sourcePath(location.path, finding.scan_root);
+  const sameFile = path === sourcePath(finding.path, finding.scan_root);
 
   return (
-    <Modal open={open} onClose={onClose} className="code-modal-overlay">
-      <div className="code-modal">
+    <Modal open onClose={onClose} className="code-modal-overlay">
+      <div
+        className="code-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="source-viewer-title"
+      >
         <div className="code-modal-header">
-          <span className="code-modal-title">{finding.path}</span>
-          <button className="btn btn-sm code-modal-close" onClick={onClose}>
+          <span className="code-modal-title" id="source-viewer-title">
+            <code>
+              {path}:{location.line}:{location.col}
+            </code>
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm code-modal-close"
+            onClick={onClose}
+          >
             Close
           </button>
         </div>
         <div className="code-modal-body">
           <CodeViewer
-            filePath={finding.path}
-            language={finding.language || ''}
-            highlights={{
-              sourceLine: finding.evidence?.source?.line,
-              sinkLine: finding.evidence?.sink?.line,
-              findingLine: finding.line,
-            }}
-            highlightLine={finding.line}
+            showSourceVersion
+            filePath={path}
+            targetId={finding.target_id}
+            language={sameFile ? finding.language : undefined}
+            highlights={highlightsForFile(finding, path)}
+            highlightLine={location.line}
           />
         </div>
       </div>

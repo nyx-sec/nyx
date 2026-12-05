@@ -1,47 +1,10 @@
-//! Health-score scoring engine, v3.5.
-//!
-//! Pure-function scoring over a `HealthInputs` struct.
-//!
-//! ## Conceptual model
-//!
-//! The score reflects two intersecting forces:
-//!
-//! 1. **Density of risk.** The *quantitative* axis: per-finding weight
-//!    that combines severity, confidence, symex verdict, and a test-
-//!    path discount, divided by a size proxy, mapped through a log
-//!    curve to a 0–100 base.
-//!
-//! 2. **HIGH-count guardrails.** The *qualitative* axis: HIGH counts
-//!    cap the maximum grade and floor "no HIGH" to at least C.  These
-//!    are non-negotiable promises, even a perfect-everywhere-else
-//!    repo with 6 confirmed HIGHs grades F.
-//!
-//! Modifiers (triage, trend, stale, regression, suppression hygiene)
-//! are nudges totalling at most ±15 within whatever band the
-//! guardrails carve out.
-//!
-//! ## What v3.5 changed vs v2/v3
-//!
-//! * Verdict-weighted credibility (`Confirmed > NotAttempted >
-//!   Inconclusive > Infeasible`).  This is the structural protection
-//!   against false-positive-driven F grades while the scanner is
-//!   still maturing, it auto-tightens as symex coverage grows.
-//! * Cross-file vs intra-file vs AST-only weighting via
-//!   `context_factor`.
-//! * Test-path downweight (0.3×), a HIGH in a test fixture is
-//!   genuinely less concerning than one in a request handler.
-//! * Effective HIGH count for ceilings, the HIGH-count caps key on
-//!   credibility-adjusted HIGHs, not raw HIGHs.  A repo with 5
-//!   low-confidence HIGHs that got `NotAttempted` from symex doesn't
-//!   pay the same ceiling cost as a repo with 5 `Confirmed` HIGHs.
-//! * Tighter modifier ranges so they can't flip a band.
-//! * No `parse_success_rate`. It is a cache-miss metric, not a parse
-//!   success metric.
+//! Health grade for the findings in one completed scan.
 
 use crate::commands::scan::Diag;
 use crate::evidence::{Confidence, Verdict};
-use crate::patterns::Severity;
+use crate::patterns::{FindingCategory, Severity};
 use crate::server::models::{BacklogStats, FindingSummary, HealthComponent, HealthScore};
+use std::path::Path;
 
 // ── Tunables ─────────────────────────────────────────────────────────────────
 //
@@ -61,20 +24,8 @@ const FILES_CEILING: f64 = 50_000.0;
 const QUALITY_DRAG_PER_FINDING: f64 = 0.05;
 const QUALITY_DRAG_CAP: f64 = 15.0;
 
-/// Below this finding count, the Triage component contributes
-/// weight 0, we don't punish fresh users for not having triaged
-/// what didn't need triaging.
-const TRIAGE_FLOOR: usize = 20;
-
-/// Stale-HIGH penalty parameters.
-const STALE_PENALTY_PER_FINDING: f64 = 2.0;
-const STALE_PENALTY_CAP: f64 = 10.0;
-
-// ── Public API ───────────────────────────────────────────────────────────────
-
-/// Pure inputs to the health-score calculation.  No app state, no DB
-/// handles, those upstream concerns are flattened into primitives the
-/// scorer actually consumes.
+/// Earlier callers supplied an overview alongside the scan. Only `findings` and
+/// `repo_files` determine the grade. New callers can use [`score_scan`] directly.
 #[derive(Debug, Clone, Copy)]
 pub struct HealthInputs<'a> {
     pub summary: &'a FindingSummary,
@@ -83,164 +34,131 @@ pub struct HealthInputs<'a> {
     pub new_since_last: usize,
     pub fixed_since_last: usize,
     pub reintroduced: usize,
-    /// Files scanned in the latest scan.  Used as a proxy for repo
-    /// size.  `None` disables size adjustment (matches v1 callers).
     pub repo_files: Option<u64>,
-    /// Backlog stats from the overview pipeline.  `None` is fine on
-    /// first scans (no aging data yet).
     pub backlog: Option<&'a BacklogStats>,
-    /// Whether we have ≥2 completed scans.  Without history Trend
-    /// is meaningless and contributes weight 0.
     pub has_history: bool,
-    /// Fraction of suppressions that use blanket (rule/file/
-    /// rule_in_file) rules instead of fingerprint-level.  `None` if
-    /// no suppressions.  Drives a small ±2 modifier; high blanket
-    /// rates suggest gaming the score.
     pub blanket_suppression_rate: Option<f64>,
 }
 
-/// Compute the health score from pure inputs.
-pub fn compute(inp: &HealthInputs<'_>) -> HealthScore {
-    // Step 1: Per-finding credibility-weighted weight, plus the
-    // bookkeeping we need for the breakdown components.
-    let weighted = aggregate_findings(inp.findings);
+pub fn compute(input: &HealthInputs<'_>) -> HealthScore {
+    score_scan(input.findings, input.repo_files, Path::new(""))
+}
 
-    // Step 2: Density adjustment.
-    let size_divisor = size_divisor(inp.repo_files);
-    let density_weight = weighted.raw_weight / size_divisor;
+/// Score the scan's recorded findings, using paths relative to its project root.
+pub fn score_scan(findings: &[Diag], repo_files: Option<u64>, root: &Path) -> HealthScore {
+    let w = aggregate_findings(findings, root);
+    let divisor = size_divisor(repo_files);
+    let density = density_to_base_score(w.raw_weight / divisor);
+    let after_quality = (density - quality_drag(w.quality_count)).max(0.0);
+    let final_score = after_quality.clamp(
+        high_total_floor(w.effective_high),
+        high_total_ceiling(w.effective_high),
+    );
 
-    // Step 3: Map density to base score via log curve.
-    let base_score = density_to_base_score(density_weight);
-
-    // Step 4: Apply quality-lint drag.
-    let quality_drag = quality_drag(weighted.quality_count);
-    let base_after_drag = (base_score - quality_drag).clamp(0.0, 100.0);
-
-    // Step 5: HIGH-count guardrails, keyed on *effective* HIGH count
-    // (credibility-weighted), not raw count.  This is what protects
-    // users from FP-driven F grades while the scanner is maturing.
-    let ceiling = high_total_ceiling(weighted.effective_high);
-    let floor = high_total_floor(weighted.effective_high);
-    let score_clamped = base_after_drag.clamp(floor, ceiling);
-
-    // Step 6: Build the breakdown components (also computes their
-    // sub-scores for transparency).
-    let components = build_components(inp, &weighted, base_after_drag, size_divisor);
-
-    // Step 7: Sum modifiers (already encoded in component weights;
-    // see `build_components`).
-    let modifier_sum = components
-        .iter()
-        .filter(|c| c.label != "Severity pressure")
-        .map(signed_modifier_contribution)
-        .sum::<f64>();
-
-    // Reapply ceiling AND floor after modifiers.  Ceiling: modifiers
-    // can't lift past a HIGH cap.  Floor: triage/regression
-    // modifiers can't break the no-HIGH ≥ C guarantee.
-    let final_uncapped = (score_clamped + modifier_sum).clamp(0.0, 100.0);
-    let score = final_uncapped.min(ceiling).max(floor).round() as u8;
-    let grade = grade_for(score).to_string();
-
+    // Round each subtotal before taking its difference so the displayed steps
+    // always add up to the published integer score.
+    let mut score = 100;
+    let mut components = Vec::new();
+    let mut add_step = |label: &str, subtotal: f64, detail: String| {
+        let next = subtotal.round() as u8;
+        components.push(HealthComponent {
+            label: label.into(),
+            adjustment: i16::from(next) - i16::from(score),
+            score: next,
+            weight: 1.0,
+            detail,
+        });
+        score = next;
+    };
+    let mut detail = if w.raw_high + w.raw_medium + w.raw_low == 0 {
+        "No security or reliability findings".to_owned()
+    } else {
+        format!(
+            "{} high, {} medium, {} low · {:.2} weighted points",
+            w.raw_high, w.raw_medium, w.raw_low, w.raw_weight
+        )
+    };
+    if divisor > 1.0 && w.raw_weight > 0.0 {
+        detail.push_str(&format!(
+            " ÷ {divisor:.2} for {} scanned files",
+            repo_files.unwrap_or_default()
+        ));
+    }
+    add_step("Finding density", density, detail);
+    if w.quality_count > 0 {
+        add_step(
+            "Quality advisories",
+            after_quality,
+            format!(
+                "{} quality advisor{} · 0.05 points each, up to 15 points",
+                w.quality_count,
+                if w.quality_count == 1 { "y" } else { "ies" }
+            ),
+        );
+    }
+    if final_score.round() != after_quality.round() {
+        let bound = if final_score > after_quality {
+            "minimum"
+        } else {
+            "maximum"
+        };
+        add_step(
+            "High-severity limit",
+            final_score,
+            format!(
+                "High severity · {} reported · {} after weighting · {bound} score {final_score:.0}",
+                w.raw_high, w.effective_high
+            ),
+        );
+    }
     HealthScore {
         score,
-        grade,
+        grade: grade_for(score).into(),
         components,
     }
 }
 
-// ── Aggregation ──────────────────────────────────────────────────────────────
-
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct WeightedAggregate {
-    /// Sum of `severity_base × confidence_factor × verdict_factor ×
-    /// context_factor` across security findings.  Quality lints are
-    /// handled separately via `quality_drag`.
     raw_weight: f64,
-    /// Number of `*.quality.*` findings, drives `quality_drag`.
     quality_count: usize,
-    /// Credibility-adjusted HIGH count (rounded), drives the HIGH
-    /// ceiling and floor.  A low-confidence + Inconclusive HIGH might
-    /// contribute 0.2; five of them would round to 1.
     effective_high: usize,
-    /// Raw counts (for the breakdown text).
     raw_high: usize,
     raw_medium: usize,
-    raw_low_security: usize,
-    /// Confidence rate (high+medium*0.5)/total, drives the
-    /// confidence component.  100 if no findings.
-    confidence_rate: f64,
-    /// Symex coverage, % of taint findings with any non-NotAttempted
-    /// verdict.  Surfaced in component detail; not currently in score.
-    symex_coverage: f64,
+    raw_low: usize,
 }
 
-fn aggregate_findings(findings: &[Diag]) -> WeightedAggregate {
+fn aggregate_findings(findings: &[Diag], root: &Path) -> WeightedAggregate {
     let mut agg = WeightedAggregate::default();
-    let mut effective_high_sum = 0.0f64;
-    let mut conf_score_sum = 0.0f64;
-    let mut taint_total = 0usize;
-    let mut taint_with_verdict = 0usize;
-
+    // All credibility factors have at most four decimal places in combination.
+    // Accumulate exact units so reordering findings cannot move a grade boundary.
+    const SCALE: f64 = 20_000.0;
+    let mut high_units = 0.0;
+    let mut weight_units = 0.0;
     for f in findings {
-        let is_quality = f.id.contains(".quality.") || f.id.starts_with("quality.");
-        if is_quality {
+        if f.category == FindingCategory::Quality
+            || f.id.contains(".quality.")
+            || f.id.starts_with("quality.")
+        {
             agg.quality_count += 1;
             continue;
         }
-
-        let severity = f.severity;
-        let conf_factor = confidence_factor(f.confidence);
-        let verdict_factor = verdict_factor(f);
-        let context_factor = context_factor(f);
-
-        let credibility = (conf_factor * verdict_factor * context_factor).clamp(0.0, 1.2);
-        let weight = severity_base(severity) * credibility;
-        agg.raw_weight += weight;
-
-        match severity {
+        let credibility =
+            (confidence_factor(f.confidence) * verdict_factor(f) * context_factor(f, root))
+                .min(1.2);
+        let units = (credibility * SCALE).round();
+        weight_units += severity_base(f.severity) * units;
+        match f.severity {
             Severity::High => {
                 agg.raw_high += 1;
-                effective_high_sum += credibility;
+                high_units += units;
             }
             Severity::Medium => agg.raw_medium += 1,
-            Severity::Low => agg.raw_low_security += 1,
-        }
-
-        // Confidence component contribution (independent of severity).
-        conf_score_sum += match f.confidence {
-            Some(Confidence::High) => 1.0,
-            Some(Confidence::Medium) => 0.5,
-            _ => 0.0,
-        };
-
-        // Symex coverage tracking, only meaningful for findings with
-        // taint-flow evidence (the ones symex even attempts).
-        if let Some(ev) = f.evidence.as_ref()
-            && ev.symbolic.is_some()
-        {
-            taint_total += 1;
-            if !matches!(
-                ev.symbolic.as_ref().map(|s| s.verdict),
-                Some(Verdict::NotAttempted) | None
-            ) {
-                taint_with_verdict += 1;
-            }
+            Severity::Low => agg.raw_low += 1,
         }
     }
-
-    agg.effective_high = effective_high_sum.round() as usize;
-    agg.confidence_rate = if findings.is_empty() {
-        100.0
-    } else {
-        let security_total = (findings.len() - agg.quality_count).max(1);
-        (conf_score_sum / security_total as f64) * 100.0
-    };
-    agg.symex_coverage = if taint_total == 0 {
-        0.0
-    } else {
-        taint_with_verdict as f64 / taint_total as f64
-    };
+    agg.raw_weight = weight_units / SCALE;
+    agg.effective_high = (high_units / SCALE).round() as usize;
     agg
 }
 
@@ -285,8 +203,10 @@ fn verdict_factor(f: &Diag) -> f64 {
 /// (no flow_steps) → 0.75.  Test path → 0.3 regardless of the others
 /// (returns the *minimum* factor so test paths always win over
 /// cross-file boosts).
-fn context_factor(f: &Diag) -> f64 {
-    if is_test_path(&f.path) {
+fn context_factor(f: &Diag, root: &Path) -> f64 {
+    let path = Path::new(&f.path);
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if is_test_path(&relative.to_string_lossy()) {
         return 0.3;
     }
     let Some(ev) = f.evidence.as_ref() else {
@@ -302,13 +222,8 @@ fn context_factor(f: &Diag) -> f64 {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    // Path-segment matches.
-    p.contains("/test/")
-        || p.contains("/tests/")
-        || p.contains("/spec/")
-        || p.contains("/__tests__/")
-        || p.contains("/testdata/")
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    p.split('/').any(|part| matches!(part, "test" | "tests" | "spec" | "__tests__" | "testdata"))
         // Filename suffix conventions.
         || p.ends_with("_test.go")
         || p.ends_with("_spec.rb")
@@ -369,210 +284,6 @@ fn high_total_floor(effective_high: usize) -> f64 {
     if effective_high == 0 { 70.0 } else { 0.0 }
 }
 
-// ── Stale-HIGH penalty ──────────────────────────────────────────────────────
-
-fn stale_high_penalty(effective_high: usize, backlog: Option<&BacklogStats>) -> f64 {
-    let Some(b) = backlog else { return 0.0 };
-    if effective_high == 0 || b.stale_count == 0 {
-        return 0.0;
-    }
-    (b.stale_count as f64 * STALE_PENALTY_PER_FINDING).min(STALE_PENALTY_CAP)
-}
-
-// ── Component breakdown ──────────────────────────────────────────────────────
-
-fn build_components(
-    inp: &HealthInputs<'_>,
-    weighted: &WeightedAggregate,
-    base_after_drag: f64,
-    size_divisor: f64,
-) -> Vec<HealthComponent> {
-    let total = inp.summary.total;
-
-    // Severity component is the primary score-bearing component;
-    // it absorbs the base+drag+ceiling+floor result.
-    let sev_score = base_after_drag.round().clamp(0.0, 100.0) as u8;
-    let sev_detail = severity_detail(weighted, size_divisor, inp.repo_files, inp.backlog);
-
-    // Confidence component, high-conf rate scaled into 0..=100.
-    let conf_score = weighted.confidence_rate.round().clamp(0.0, 100.0) as u8;
-    let conf_detail = format!(
-        "High-confidence rate {:.0}% across {} security finding{}",
-        weighted.confidence_rate,
-        total - weighted.quality_count,
-        plural_s(total - weighted.quality_count)
-    );
-
-    // Trend component, only contributes weight when has_history.
-    let net = inp.fixed_since_last as i64 - inp.new_since_last as i64;
-    let trend_score = (50 + net * 5).clamp(0, 100) as u8;
-    let trend_weight = if inp.has_history { 0.20 } else { 0.0 };
-    let trend_detail = if inp.has_history {
-        format!(
-            "Net {} since last scan ({} fixed, {} new)",
-            net, inp.fixed_since_last, inp.new_since_last
-        )
-    } else {
-        "Not applicable: no prior scan to compare against (re-scan to populate)".into()
-    };
-
-    // Triage, drops out when total < TRIAGE_FLOOR.
-    let triage_active = total >= TRIAGE_FLOOR;
-    let triage_score = (inp.triage_coverage * 100.0).round().clamp(0.0, 100.0) as u8;
-    let triage_weight = if triage_active { 0.20 } else { 0.0 };
-    let triage_detail = if triage_active {
-        format!(
-            "{:.0}% of findings have a triage state",
-            inp.triage_coverage * 100.0
-        )
-    } else {
-        format!(
-            "Not applicable: only {} finding{} (need ≥{} to evaluate)",
-            total,
-            plural_s(total),
-            TRIAGE_FLOOR
-        )
-    };
-
-    // Regression resistance.
-    let stale_penalty = stale_high_penalty(weighted.effective_high, inp.backlog);
-    let reintro_penalty = (inp.reintroduced as f64 * 5.0).min(10.0);
-    let regression_score = (100.0 - reintro_penalty - stale_penalty)
-        .clamp(0.0, 100.0)
-        .round() as u8;
-    let regression_detail = match (inp.reintroduced, stale_penalty) {
-        (0, 0.0) => "No reintroduced or stale-HIGH findings".into(),
-        (0, p) => format!(
-            "{} stale finding{} affecting HIGH severity (−{:.0})",
-            inp.backlog.map(|b| b.stale_count).unwrap_or(0),
-            plural_s(inp.backlog.map(|b| b.stale_count).unwrap_or(0)),
-            p
-        ),
-        (n, 0.0) => format!(
-            "{} previously-fixed finding{} reintroduced (−{:.0})",
-            n,
-            plural_s(n),
-            (n as f64 * 5.0).min(10.0)
-        ),
-        (n, p) => format!(
-            "{} reintroduced (−{:.0}) + stale-HIGH penalty (−{:.0})",
-            n,
-            (n as f64 * 5.0).min(10.0),
-            p
-        ),
-    };
-
-    vec![
-        HealthComponent {
-            label: "Severity pressure".into(),
-            score: sev_score,
-            weight: 1.0, // Severity is the *base*, not a modifier, full weight in the blend.
-            detail: sev_detail,
-        },
-        HealthComponent {
-            label: "Confidence quality".into(),
-            score: conf_score,
-            weight: 0.0, // Confidence influence is already baked into raw_weight via verdict_factor.
-            detail: conf_detail,
-        },
-        HealthComponent {
-            label: "Trend".into(),
-            score: trend_score,
-            weight: trend_weight,
-            detail: trend_detail,
-        },
-        HealthComponent {
-            label: "Triage coverage".into(),
-            score: triage_score,
-            weight: triage_weight,
-            detail: triage_detail,
-        },
-        HealthComponent {
-            label: "Regression resistance".into(),
-            score: regression_score,
-            weight: 0.15,
-            detail: regression_detail,
-        },
-    ]
-}
-
-/// How a non-severity component contributes to the modifier sum.
-/// Each component's score (0–100) is mapped to a signed point delta
-/// in roughly the [−5, +5] range, gated by the component's weight
-/// (which becomes 0 when the component drops out).
-fn signed_modifier_contribution(c: &HealthComponent) -> f64 {
-    if c.weight == 0.0 {
-        return 0.0;
-    }
-    match c.label.as_str() {
-        "Confidence quality" => {
-            // High-conf rate above 80% → +3, above 50% → +1, below → 0.
-            // (This component now also has weight 0 because its
-            // influence is baked into raw_weight via verdict_factor.
-            // Kept here for transparency in the breakdown only.)
-            0.0
-        }
-        "Trend" => {
-            // Net positive trend → +3 max; negative → −3 max.
-            // Linear in (score − 50)/50 × 3, clamped.
-            let centred = (c.score as f64 - 50.0) / 50.0;
-            (centred * 3.0).clamp(-3.0, 3.0)
-        }
-        "Triage coverage" => {
-            // ≥50% triaged → +5; 0% triaged → −3; in between → linear.
-            if c.score >= 50 {
-                ((c.score as f64 - 50.0) / 50.0 * 5.0).min(5.0)
-            } else {
-                -((50.0 - c.score as f64) / 50.0 * 3.0).min(3.0)
-            }
-        }
-        "Regression resistance" => {
-            // 100 → +0, lower scores subtract directly (already baked
-            // in the score; component weight pulls it into the blend).
-            // Map: at score 100 → 0; at score 70 → −5; at score 0 → −15.
-            ((c.score as f64 - 100.0) * 0.15).clamp(-15.0, 0.0)
-        }
-        _ => 0.0,
-    }
-}
-
-fn severity_detail(
-    w: &WeightedAggregate,
-    size_divisor: f64,
-    repo_files: Option<u64>,
-    backlog: Option<&BacklogStats>,
-) -> String {
-    let mut parts = Vec::new();
-    parts.push(format!("{:.0} weighted points", w.raw_weight));
-    parts.push(format!(
-        "{} High, {} Medium, {} Low",
-        w.raw_high, w.raw_medium, w.raw_low_security
-    ));
-    if w.quality_count > 0 {
-        parts.push(format!("{} quality lints", w.quality_count));
-    }
-    if w.effective_high != w.raw_high {
-        parts.push(format!(
-            "effective HIGH={} (credibility-adjusted)",
-            w.effective_high
-        ));
-    }
-    if let Some(f) = repo_files
-        && (size_divisor - 1.0).abs() > 0.01
-    {
-        parts.push(format!("size factor 1/{:.2}× ({} files)", size_divisor, f));
-    }
-    let stale = stale_high_penalty(w.effective_high, backlog);
-    if stale > 0.0
-        && let Some(b) = backlog
-    {
-        parts.push(format!("−{:.0} stale-HIGH ({} >30d)", stale, b.stale_count));
-    }
-    parts.join(" · ")
-}
-
-// ── Misc ─────────────────────────────────────────────────────────────────────
-
 fn grade_for(score: u8) -> &'static str {
     match score {
         90..=100 => "A",
@@ -581,10 +292,6 @@ fn grade_for(score: u8) -> &'static str {
         60..=69 => "D",
         _ => "F",
     }
-}
-
-fn plural_s(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -812,81 +519,40 @@ mod tests {
     }
 
     #[test]
-    fn triage_drops_when_total_under_floor() {
-        let findings: Vec<Diag> = (0..5)
-            .map(|_| diag(Severity::Low, "rs.x", Some(Confidence::High)))
-            .collect();
-        let s = summary_of(&findings);
-        let h = compute(&first_scan(&s, &findings, 0.0, 100));
-        let triage = h
-            .components
-            .iter()
-            .find(|c| c.label == "Triage coverage")
-            .unwrap();
-        assert_eq!(triage.weight, 0.0);
-        assert!(triage.detail.contains("Not applicable"));
+    fn displayed_steps_reconcile_to_the_grade() {
+        let high = diag(Severity::High, "rs.security.x", Some(Confidence::High));
+        let quality = Diag {
+            category: FindingCategory::Quality,
+            ..diag(Severity::High, "advisory", None)
+        };
+        let mut findings = vec![high; 3];
+        findings.extend(vec![quality; 40]);
+        let result = score_scan(&findings, None, Path::new(""));
+        assert_eq!(result.score, 78);
+        assert_eq!(result.components.len(), 3);
+        let mut subtotal = 100;
+        for step in &result.components {
+            subtotal += step.adjustment;
+            assert_eq!(subtotal, i16::from(step.score));
+        }
+        assert_eq!(subtotal, i16::from(result.score));
+        assert_eq!(result.components[1].adjustment, -2);
+        assert_eq!(result.components[2].label, "High-severity limit");
     }
 
     #[test]
-    fn trend_drops_on_first_scan() {
-        let findings: Vec<Diag> = (0..30)
-            .map(|_| diag(Severity::Medium, "rs.x", Some(Confidence::High)))
-            .collect();
-        let s = summary_of(&findings);
-        let h = compute(&first_scan(&s, &findings, 0.5, 100));
-        let trend = h.components.iter().find(|c| c.label == "Trend").unwrap();
-        assert_eq!(trend.weight, 0.0);
-        assert!(trend.detail.contains("Not applicable"));
-    }
-
-    #[test]
-    fn stale_high_penalty_lowers_regression_component() {
-        let findings = vec![diag(Severity::High, "rs.taint.x", Some(Confidence::High))];
-        let s = summary_of(&findings);
-
-        let backlog_clean = BacklogStats {
-            oldest_open_days: Some(2),
-            median_age_days: Some(1),
-            stale_count: 0,
-            age_buckets: vec![],
+    fn paths_are_scored_relative_to_the_scan_root() {
+        let grade = |path| {
+            score_scan(
+                &[diag_in(path, Severity::High, Some(Confidence::High))],
+                None,
+                Path::new("/tmp/tests/project"),
+            )
+            .score
         };
-        let backlog_stale = BacklogStats {
-            oldest_open_days: Some(120),
-            median_age_days: Some(60),
-            stale_count: 3,
-            age_buckets: vec![],
-        };
-
-        let fresh_inputs = HealthInputs {
-            backlog: Some(&backlog_clean),
-            has_history: true,
-            ..first_scan(&s, &findings, 0.0, 100)
-        };
-        let rotting_inputs = HealthInputs {
-            backlog: Some(&backlog_stale),
-            has_history: true,
-            ..first_scan(&s, &findings, 0.0, 100)
-        };
-        let fresh = compute(&fresh_inputs);
-        let rotting = compute(&rotting_inputs);
-        let fresh_reg = fresh
-            .components
-            .iter()
-            .find(|c| c.label == "Regression resistance")
-            .unwrap()
-            .score;
-        let rot_reg = rotting
-            .components
-            .iter()
-            .find(|c| c.label == "Regression resistance")
-            .unwrap()
-            .score;
-        assert!(
-            rot_reg < fresh_reg,
-            "stale should lower regression score: fresh {} vs rotting {}",
-            fresh_reg,
-            rot_reg
-        );
+        assert_eq!(grade("/tmp/tests/project/src/app.rs"), grade("src/app.rs"));
+        assert!(grade("tests/app.rs") > grade("src/app.rs"));
+        assert_eq!(grade(r"tests\app.rs"), grade("tests/app.rs"));
     }
 
     #[test]

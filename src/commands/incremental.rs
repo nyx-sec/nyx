@@ -209,10 +209,6 @@ pub(crate) fn cache_key(cfg: &Config, scan_root: &Path, topo_refine: bool) -> St
     h.update(cfg.analysis_cache_key().as_bytes());
     h.update(scan_root.to_string_lossy().as_bytes());
     h.update(&[topo_refine as u8]);
-    let graph_fp = cfg.module_graph.as_deref().map_or(deps::ABSENT, |g| {
-        deps::fp_value(&(g.packages(), g.tsconfigs()))
-    });
-    h.update(&graph_fp.to_le_bytes());
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| k.starts_with("NYX_") && !NEUTRAL_ENV.contains(&k.as_str()))
         .collect();

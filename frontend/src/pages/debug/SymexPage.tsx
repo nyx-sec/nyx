@@ -39,7 +39,7 @@ export function SymexAnalysisPanel({
           <h3>Tainted Roots</h3>
           <div className="symex-roots">
             {data.tainted_roots.map((r) => (
-              <span key={r} className="cap-badge cap-badge-source">
+              <span key={r} className="cap-badge cap-badge-source mono">
                 v{r}
               </span>
             ))}

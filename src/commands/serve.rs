@@ -18,7 +18,9 @@ pub fn handle(
     database_dir: &Path,
     config: &Config,
 ) -> NyxResult<()> {
-    let scan_root = Path::new(path).canonicalize()?;
+    let scan_root = Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve scan root {path:?} ({error})"))?;
 
     let requested_host = host
         .map(String::from)
@@ -34,17 +36,6 @@ pub fn handle(
 
     let addr = socket_addr(&host, port);
 
-    eprintln!(
-        "\n  {} Nyx web UI at {}\n",
-        style("Serving").green().bold(),
-        style(format!("http://{addr}")).cyan().underlined(),
-    );
-    eprintln!(
-        "  Scan root: {}\n  Press {} to stop\n",
-        style(scan_root.display()).dim(),
-        style("Ctrl+C").bold(),
-    );
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -58,8 +49,7 @@ pub fn handle(
         let local_addr = listener
             .local_addr()
             .map_err(|e| crate::errors::NyxError::Msg(format!("Failed to read local addr: {e}")))?;
-        let display_host = display_host(&host);
-        let url = format!("http://{}:{}", display_host, local_addr.port());
+        let url = format!("http://{}", socket_addr(&host, local_addr.port()));
         let security = LocalServerSecurity::new(local_addr.port());
 
         let state = AppState {
@@ -95,6 +85,13 @@ pub fn handle(
 
         let router = build_router(state);
 
+        eprintln!(
+            "{} {}\n  Scan root  {}\n  Press Ctrl+C to stop.",
+            style("Nyx web UI listening at").for_stderr().bold(),
+            style(&url).for_stderr().cyan().underlined(),
+            scan_root.display(),
+        );
+
         if open_browser {
             open_browser_url(&url);
         }
@@ -104,7 +101,7 @@ pub fn handle(
             .await
             .map_err(|e| crate::errors::NyxError::Msg(format!("Server error: {e}")))?;
 
-        eprintln!("\n  {} Server stopped.", style("Done.").green().bold());
+        eprintln!("Nyx web UI stopped.");
         Ok(())
     })
 }
@@ -114,7 +111,7 @@ fn normalize_loopback_host(host: &str) -> NyxResult<String> {
     match normalized.as_str() {
         "localhost" | "127.0.0.1" | "::1" => Ok(normalized),
         _ => Err(crate::errors::NyxError::Msg(format!(
-            "Nyx serve only binds to loopback addresses; refused host '{host}'"
+            "Nyx serve refused host {host:?}. Use localhost, 127.0.0.1, or ::1."
         ))),
     }
 }
@@ -127,19 +124,11 @@ fn socket_addr(host: &str, port: u16) -> String {
     }
 }
 
-fn display_host(host: &str) -> String {
-    if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    }
-}
-
 async fn shutdown_signal() {
     tokio::signal::ctrl_c()
         .await
         .expect("failed to listen for Ctrl+C");
-    eprintln!("\n  Shutting down...");
+    eprintln!("\nStopping Nyx web UI…");
     // SSE connections block graceful shutdown indefinitely.
     // Use a raw OS thread to force exit, tokio tasks may not
     // run reliably during shutdown.
