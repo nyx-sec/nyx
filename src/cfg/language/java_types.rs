@@ -67,38 +67,9 @@ pub(in crate::cfg) fn java_type_refers_to(
         return false;
     }
 
-    let declares_type = |node| java_type_declaration_named(node, simple, code);
-    let mut scope = site;
-    while let Some(parent) = scope.parent() {
-        if declares_type(parent) {
-            return false;
-        }
-        if let Some(params) = parent.child_by_field_name("type_parameters") {
-            let mut cursor = params.walk();
-            if params.named_children(&mut cursor).any(|param| {
-                let mut cursor = param.walk();
-                param.named_children(&mut cursor).any(|name| {
-                    name.fkind() == "type_identifier" && name.utf8_text(code).ok() == Some(simple)
-                })
-            }) {
-                return false;
-            }
-        }
-        if matches!(
-            parent.kind(),
-            "program" | "class_body" | "interface_body" | "block"
-        ) {
-            let mut cursor = parent.walk();
-            if parent.named_children(&mut cursor).any(|child| {
-                (parent.kind() != "block" || child.start_byte() < site.start_byte())
-                    && declares_type(child)
-            }) {
-                return false;
-            }
-        }
-        scope = parent;
-    }
-
+    let Some(scope) = java_unshadowed_type_scope(site, simple, code) else {
+        return false;
+    };
     let mut wildcard = package == "java.lang";
     let mut cursor = scope.walk();
     for import in scope
@@ -128,6 +99,43 @@ pub(in crate::cfg) fn java_type_refers_to(
     wildcard
 }
 
+/// Return the compilation unit when no visible declaration binds this type name.
+fn java_unshadowed_type_scope<'t>(site: Node<'t>, simple: &str, code: &[u8]) -> Option<Node<'t>> {
+    let declares_type = |node| java_type_declaration_named(node, simple, code);
+    let mut scope = site;
+    while let Some(parent) = scope.parent() {
+        if declares_type(parent) {
+            return None;
+        }
+        if let Some(params) = parent.child_by_field_name("type_parameters") {
+            let mut cursor = params.walk();
+            if params.named_children(&mut cursor).any(|param| {
+                let mut cursor = param.walk();
+                param.named_children(&mut cursor).any(|name| {
+                    name.fkind() == "type_identifier" && name.utf8_text(code).ok() == Some(simple)
+                })
+            }) {
+                return None;
+            }
+        }
+        if matches!(
+            parent.kind(),
+            "program" | "class_body" | "interface_body" | "block"
+        ) {
+            let mut cursor = parent.walk();
+            if parent.named_children(&mut cursor).any(|child| {
+                (parent.kind() != "block" || child.start_byte() < site.start_byte())
+                    && declares_type(child)
+            }) {
+                return None;
+            }
+        }
+        scope = parent;
+    }
+
+    Some(scope)
+}
+
 fn java_type_declaration_named(node: Node, name: &str, code: &[u8]) -> bool {
     matches!(
         node.fkind(),
@@ -145,10 +153,16 @@ fn java_type_declaration_named(node: Node, name: &str, code: &[u8]) -> bool {
 /// Check whether an enclosing class or interface could inherit a same-file
 /// member type that shadows an imported simple name. The hierarchy uses bare
 /// names, so this check can only veto a match.
-pub(crate) fn java_same_file_member_type_may_shadow(
+pub(crate) fn java_same_file_member_type_may_shadow(site: Node, simple: &str, code: &[u8]) -> bool {
+    java_inherited_member_may_shadow(site, code, |member| {
+        java_type_declaration_named(member, simple, code)
+    })
+}
+
+fn java_inherited_member_may_shadow(
     mut site: Node,
-    simple: &str,
     code: &[u8],
+    shadows: impl Fn(Node) -> bool,
 ) -> bool {
     let mut enclosing = Vec::new();
     while let Some(parent) = site.parent() {
@@ -195,9 +209,9 @@ pub(crate) fn java_same_file_member_type_may_shadow(
                 .and_then(|p| p.child_by_field_name("name"))
                 .and_then(|n| n.utf8_text(code).ok())
                 .is_some_and(|name| supers.contains(name))
-            && node.named_children(&mut cursor).any(|child| {
-                java_type_declaration_named(child, simple, code) && !java_is_private(child)
-            })
+            && node
+                .named_children(&mut cursor)
+                .any(|child| shadows(child) && !java_is_private(child))
         {
             return true;
         }
@@ -233,7 +247,20 @@ pub(crate) fn java_call_uses_static_type(call: Node, qualified: &str, code: &[u8
     };
     let leading_name = spelling.split('.').next().unwrap_or(spelling).trim();
     java_type_refers_to(call, spelling, qualified, code)
-        && resolve_java_var_declared_type(call, leading_name, code).is_none()
+        && (!spelling.contains('.')
+            || java_unshadowed_type_scope(call, leading_name, code).is_some())
+        && !java_inherited_member_may_shadow(call, code, |member| {
+            java_type_declaration_named(member, leading_name, code)
+                || (matches!(member.fkind(), "field_declaration" | "constant_declaration")
+                    && java_decl_defines_var(member, leading_name, code))
+        })
+        && resolve_java_var_type_node(call, leading_name, code).is_none()
+        && !java_pattern_may_shadow(call, leading_name, code)
+        && !std::iter::successors(Some(call), |node| node.parent()).any(|node| match node.fkind() {
+            "lambda_expression" => java_lambda_binds_untyped(node, leading_name, code),
+            "record_declaration" => java_param_type_node(node, leading_name, code).is_some(),
+            _ => false,
+        })
 }
 
 pub(in crate::cfg) fn java_is_exists_call(call: Node, code: &[u8]) -> bool {
