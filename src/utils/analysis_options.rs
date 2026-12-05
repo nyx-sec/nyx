@@ -101,13 +101,8 @@ pub enum EnvSourcePolicy {
 }
 
 impl EnvSourcePolicy {
-    /// The policy of this build when nothing selects one: attacker sources
-    /// in builds with the `dynamic` feature, operator inputs without it.
-    pub const BUILD_DEFAULT: EnvSourcePolicy = if cfg!(feature = "dynamic") {
-        EnvSourcePolicy::Attacker
-    } else {
-        EnvSourcePolicy::Operator
-    };
+    /// Treat ordinary environment reads as operator input unless explicitly overridden.
+    pub const BUILD_DEFAULT: EnvSourcePolicy = EnvSourcePolicy::Operator;
 
     /// Parse the config and `NYX_ENV_SOURCES` spelling, ignoring ASCII case.
     pub fn parse(s: &str) -> Option<EnvSourcePolicy> {
@@ -417,13 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn env_source_policy_default_follows_the_build() {
-        // A build with the dynamic verifier treats environment reads as
-        // attacker sources unless told otherwise; a static build treats
-        // them as operator input.
-        #[cfg(feature = "dynamic")]
-        assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Attacker);
-        #[cfg(not(feature = "dynamic"))]
+    fn environment_is_operator_input_by_default() {
         assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Operator);
     }
 

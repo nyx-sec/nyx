@@ -136,7 +136,7 @@ These flags override `[analysis.engine]` in `nyx.local` for a single scan. With 
 | `operator` | A read is input of whoever runs the program and reaches no injection sink. This holds only for a read that names its variable with a string literal that no web server or CI runner fills from a request. CGI request variables, `HTTP_*` headers, `SSH_ORIGINAL_COMMAND` and pull request metadata stay attacker sources, as do reads by a computed name and reads of a variable the program sets itself. A secret read that leaves the process is still reported. |
 | `attacker` | Every environment read is an attacker source. |
 
-Builds with dynamic verification (the default build) use `attacker` unless told otherwise. Builds without it (`--no-default-features`) use `operator`. Engine profiles do not change this setting.
+All builds default to `operator`. Set `--env-sources attacker` to treat every environment read as untrusted. Engine profiles preserve the selected policy.
 
 ### Lattice-width Caps
 
