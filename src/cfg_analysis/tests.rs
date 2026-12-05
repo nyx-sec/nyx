@@ -940,10 +940,10 @@ fn rust_fixed_argv_requires_the_original_command_methods() {
         ),
     ] {
         let src = format!(
-            r#"{imports}
-            fn route(req: &Request) {{
+            r#"fn route(req: &Request) {{
                 let _ = {constructor}::new("ls").arg(if req.param("view") == "wide" {{ "wide" }} else {{ "short" }}).output();
-            }}"#
+            }}
+            {imports}"#
         );
         assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{src}");
     }
