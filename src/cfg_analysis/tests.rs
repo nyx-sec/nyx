@@ -876,6 +876,80 @@ fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
 }
 
 #[test]
+fn rust_spawn_with_inline_argv_choices() {
+    let sources = [
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" })"#,
+            false,
+        ),
+        (
+            r#".args(match req.param("view") { "a" => ["-t", "."], _ => ["-r", "."] })"#,
+            false,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { req.param("word") } else { "-r" })"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" }).arg(req.param("word"))"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { return; } else { "fixed" })"#,
+            true,
+        ),
+        (
+            r#".args(if req.param("view") == "date" { ["a"; 2] } else { ["b"; 2] })"#,
+            true,
+        ),
+        (
+            r#".arg(if Alternate::new(req.param("entry")).status().is_ok() { "a" } else { "b" })"#,
+            true,
+        ),
+    ];
+    for (args, warn) in sources {
+        let src = format!(
+            r#"use std::process::Command; use std::process::Command as Alternate; fn handle(req: &Request) {{
+                let _ = Command::new("ls"){args}.output();
+            }}"#
+        );
+        assert_eq!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            warn,
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rust_fixed_argv_requires_the_original_command_methods() {
+    for (imports, constructor) in [
+        ("use adapter as std; use std::process::Command;", "Command"),
+        ("use adapter as tokio;", "tokio::process::Command"),
+        (
+            "mod std { pub use adapter::process; }",
+            "std::process::Command",
+        ),
+        (
+            "use std::process::Command; use adapter::SpawnExt;",
+            "Command",
+        ),
+        (
+            "use std::process::Command; trait Choose { fn arg(self, word: &str) -> Self; } impl Choose for Command { fn arg(self, _: &str) -> Self { self } }",
+            "Command",
+        ),
+    ] {
+        let src = format!(
+            r#"fn route(req: &Request) {{
+                let _ = {constructor}::new("ls").arg(if req.param("view") == "wide" {{ "wide" }} else {{ "short" }}).output();
+            }}
+            {imports}"#
+        );
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
     // `7 * 6 > 40` always holds, so the request arm is dead.
     let src = br#"
