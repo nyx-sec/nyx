@@ -486,9 +486,9 @@ fn extract_decl_type_go(ast: Node, code: &[u8]) -> Option<crate::ssa::type_facts
             if specs.len() != 1 {
                 return None;
             }
-            go_var_spec_type_text(specs[0], code)?
+            return go_var_spec_type(specs[0], code);
         }
-        "var_spec" => go_var_spec_type_text(ast, code)?,
+        "var_spec" => return go_var_spec_type(ast, code),
         _ => return None,
     };
     params::go_decl_type_to_kind(&ty_text)
@@ -496,11 +496,18 @@ fn extract_decl_type_go(ast: Node, code: &[u8]) -> Option<crate::ssa::type_facts
 
 /// Type text for one `var_spec`: the constructor type of its value when it
 /// has one, otherwise the declared type of a zero-value declaration.
-fn go_var_spec_type_text(spec: Node, code: &[u8]) -> Option<String> {
-    match spec.child_by_field_name("value") {
-        Some(value) => go_constructor_type_text(first_go_expr(value)?, code),
-        None => text_of(spec.child_by_field_name("type")?, code),
+fn go_var_spec_type(spec: Node, code: &[u8]) -> Option<crate::ssa::type_facts::TypeKind> {
+    if let Some(handle) = spec
+        .child_by_field_name("type")
+        .and_then(|ty| params::go_database_handle_type(ty, code))
+    {
+        return Some(handle);
     }
+    let type_text = match spec.child_by_field_name("value") {
+        Some(value) => go_constructor_type_text(first_go_expr(value)?, code)?,
+        None => text_of(spec.child_by_field_name("type")?, code)?,
+    };
+    params::go_decl_type_to_kind(&type_text)
 }
 
 pub(in crate::cfg) fn rhs_is_function_literal(ast: Node, lang: &str) -> bool {

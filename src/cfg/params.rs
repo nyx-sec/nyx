@@ -893,8 +893,74 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
         return None;
     }
     let type_node = param.child_by_field_name("type")?;
+    if param.fkind() == "parameter_declaration"
+        && let Some(handle) = go_database_handle_type(type_node, code)
+    {
+        return Some(handle);
+    }
     let type_text = text_of(type_node, code)?;
     go_decl_type_to_kind(&type_text)
+}
+
+/// Concrete Go database handles import their query and bind argument positions
+/// from the type-qualified SQL rules. Prepared statements take bind values.
+pub(in crate::cfg) fn go_database_handle_type(mut ty: Node, code: &[u8]) -> Option<TypeKind> {
+    if ty.fkind() == "pointer_type" {
+        ty = ty.named_child(0)?;
+    }
+    if ty.fkind() != "qualified_type" {
+        return None;
+    }
+    let name = ty.child_by_field_name("name")?.utf8_text(code).ok()?;
+    if !matches!(name, "DB" | "Tx" | "Conn") {
+        return None;
+    }
+    let package = super::go_import_at(ty.child_by_field_name("package")?, code)?;
+    database_handle_kind(&package.path, name)
+}
+
+pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<TypeKind> {
+    match (package, name) {
+        ("database/sql", "DB" | "Tx" | "Conn") => Some(TypeKind::DatabaseConnection),
+        ("gorm.io/gorm" | "github.com/jinzhu/gorm", "DB") => Some(TypeKind::GormDb),
+        ("github.com/jmoiron/sqlx", "DB" | "Tx") => Some(TypeKind::SqlxDb),
+        _ => None,
+    }
+}
+
+/// Qualified Go selectors can lower without a separate SSA receiver operand.
+/// For those calls, use the formal's type only while its binding is in scope.
+pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<TypeKind> {
+    if !super::imports::go_imports_database_driver() {
+        return None;
+    }
+    let selector = call.child_by_field_name("function")?;
+    let receiver = selector
+        .child_by_field_name("operand")
+        .filter(|n| n.fkind() == "identifier")?;
+    let name = node_str(receiver, code)?;
+    let function = std::iter::successors(call.parent(), |n| n.parent()).find(|n| {
+        matches!(
+            n.fkind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        )
+    })?;
+    let params = function.child_by_field_name("parameters")?;
+    for param in params.named_children(&mut params.walk()) {
+        if param.fkind() != "parameter_declaration"
+            || !param
+                .children_by_field_name("name", &mut param.walk())
+                .any(|n| node_str(n, code) == Some(name))
+        {
+            continue;
+        }
+        let ty = param.child_by_field_name("type")?;
+        let handle = go_database_handle_type(ty, code)?;
+        return matches!(crate::patterns::go_jwt::sole_local_binding(receiver, name, code),
+            Some(crate::patterns::go_jwt::Binding::Param(bound)) if bound == ty)
+        .then_some(handle);
+    }
+    None
 }
 
 /// Formal names bound by one Go `parameter_declaration` or

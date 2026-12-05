@@ -946,12 +946,17 @@ pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
 #[derive(Default)]
 struct GoImportState {
     imports: Vec<GoImport>,
+    has_database_driver: bool,
     function: Option<(usize, usize, Vec<String>)>,
 }
 
 thread_local! {
     static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
         std::cell::RefCell::new(GoImportState::default());
+}
+
+pub(super) fn go_imports_database_driver() -> bool {
+    GO_IMPORT_VIEW.with_borrow(|view| view.has_database_driver)
 }
 
 /// Run `f` with the Go file's imports published to label classification.
@@ -969,6 +974,9 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
         std::mem::replace(
             &mut *v.borrow_mut(),
             GoImportState {
+                has_database_driver: imports
+                    .iter()
+                    .any(|i| super::params::database_handle_kind(&i.path, "DB").is_some()),
                 imports,
                 function: None,
             },
