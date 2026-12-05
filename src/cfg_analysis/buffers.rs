@@ -2657,6 +2657,67 @@ fn check_loop<'t>(
     out
 }
 
+/// A standalone printf immediately after a fitting strcpy sees the bytes copied
+/// into that local object. Unknown encodings and format directives stay visible.
+pub fn fixed_local_format(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, call: Node) -> bool {
+    let args = call_args(call);
+    let [format] = args.as_slice() else {
+        return false;
+    };
+    let Some(statement) = call.parent().filter(|node| {
+        node.kind() == "expression_statement"
+            && node
+                .parent()
+                .is_some_and(|block| block.kind() == "compound_statement")
+    }) else {
+        return false;
+    };
+    // Labels, switches and other statements can enter or alter the flow.
+    // Comments between two ordinary sibling statements have no effect.
+    let Some(previous) =
+        std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
+            .find(|n| n.kind() != "comment")
+            .filter(|n| n.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    let Some(copy) = previous
+        .named_child(0)
+        .filter(|n| n.kind() == "call_expression")
+    else {
+        return false;
+    };
+    let copied = call_args(copy);
+    let [target, source] = copied.as_slice() else {
+        return false;
+    };
+    if format.kind() != "identifier"
+        || target.kind() != "identifier"
+        || format.utf8_text(code).ok() != target.utf8_text(code).ok()
+        || source.kind() != "string_literal"
+    {
+        return false;
+    }
+    let bytes = &code[source.byte_range()];
+    let Some(plain) = bytes
+        .strip_prefix(b"\"")
+        .and_then(|s| s.strip_suffix(b"\""))
+    else {
+        return false;
+    };
+    if !plain.iter().all(|c| c.is_ascii_graphic() || *c == b' ')
+        || plain
+            .iter()
+            .any(|c| matches!(c, b'%' | b'\\' | b'?' | b'"'))
+        || callee_name(copy, code) != Some("strcpy")
+        || !crate::cfg::c_library_callee(copy, "strcpy", code)
+        || !crate::cfg::c_library_callee(call, "printf", code)
+    {
+        return false;
+    }
+    string_copy_fits(body, root, code, lang, copy, false)
+}
+
 /// Whether `strcpy(dst, src)` (or `strcat` when `append`) at `call`
 /// provably fits: on every path reaching the call the string in `src` has a
 /// proven terminator, and its length plus the terminator, plus for `strcat`

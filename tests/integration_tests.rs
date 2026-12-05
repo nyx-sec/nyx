@@ -2448,6 +2448,48 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
     assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
 }
 
+#[test]
+fn c_printf_after_fixed_local_copy() {
+    let source = r#"
+#include <stdio.h>
+#include <string.h>
+void check(const char *input) {
+    char local[32], other[32];
+    char *p = local;
+    strcpy(p, "log ready");
+    printf(p); /* quiet */
+    strcpy(local, "%s");
+    printf(local); /* report */
+    strcpy(local, "ready");
+    strcpy(local, input);
+    printf(local); /* report */
+    strcpy(other, "ready");
+    printf(local); /* report */
+    strcpy(local, "\x25s");
+    printf(local); /* report */
+    if (input) strcpy(local, "ready");
+    printf(local); /* report */
+}
+"#;
+    for ext in ["c", "cpp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("format.{ext}"));
+        std::fs::write(&file, source).unwrap();
+        let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+            .into_iter()
+            .filter(|d| d.id.ends_with(".memory.printf_no_fmt"))
+            .map(|d| d.line)
+            .collect();
+        let expected = source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("/* report */"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(found, expected, "{ext}");
+    }
+}
+
 /// String lengths drive copy bounds.  A copy sized from `strlen` of a
 /// buffer whose contents are known (a literal, a fill and terminator, a
 /// `snprintf`) is checked against the destination.  Lengths the analysis
