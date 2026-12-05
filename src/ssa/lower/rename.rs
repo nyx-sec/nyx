@@ -256,18 +256,27 @@ pub(super) fn rename_variables(
                 // so downstream consumers can read the receiver structure
                 // without re-parsing the callee text.  Bails to None on any
                 // non-chain receiver (current behaviour preserved).
-                let (final_callee, callee_text) = match try_lower_field_proj_chain(
-                    &callee,
-                    var_stacks,
-                    field_interner,
-                    block_idx,
-                    block_id,
-                    next_value,
-                    ssa_blocks,
-                    value_defs,
-                    node,
-                    info.ast.span,
-                ) {
+                // A member read hoisted from an argument is a source label. The
+                // enclosing call keeps its own receiver and positional arguments.
+                let projection = if info.call.callee_nesting == crate::cfg::CalleeNesting::Hoisted
+                    && !info.call.arg_uses.is_empty()
+                {
+                    None
+                } else {
+                    try_lower_field_proj_chain(
+                        &callee,
+                        var_stacks,
+                        field_interner,
+                        block_idx,
+                        block_id,
+                        next_value,
+                        ssa_blocks,
+                        value_defs,
+                        node,
+                        info.ast.span,
+                    )
+                };
+                let (final_callee, callee_text) = match projection {
                     Some((recv_v, bare_method)) => {
                         receiver = Some(recv_v);
                         // Strip the *implicit* chain-root arg group that
@@ -428,53 +437,6 @@ pub(super) fn rename_variables(
                     SsaOp::Nop
                 } else {
                     SsaOp::Assign(uses)
-                }
-            } else if matches!(
-                info.kind,
-                StmtKind::Entry
-                    | StmtKind::Exit
-                    | StmtKind::If
-                    | StmtKind::Loop
-                    | StmtKind::Break
-                    | StmtKind::Continue
-                    | StmtKind::Return
-                    | StmtKind::Throw
-            ) {
-                SsaOp::Nop
-            } else if info.call.callee.is_some() {
-                let callee = info.call.callee.as_deref().unwrap_or("").to_string();
-                let (mut args, mut receiver) = build_call_args(info, var_stacks);
-                // same FieldProj-chain decomposition as the primary
-                // Call branch above, kept in sync because this fallback
-                // path also constructs SSA Call ops (used for control-flow
-                // wrapper calls that landed past the earlier match arms).
-                let (final_callee, callee_text) = match try_lower_field_proj_chain(
-                    &callee,
-                    var_stacks,
-                    field_interner,
-                    block_idx,
-                    block_id,
-                    next_value,
-                    ssa_blocks,
-                    value_defs,
-                    node,
-                    info.ast.span,
-                ) {
-                    Some((recv_v, bare_method)) => {
-                        receiver = Some(recv_v);
-                        // Same implicit-chain-root strip as the primary Call
-                        // branch above; keep a genuine positional arg equal to
-                        // the chain root. See `strip_implicit_chain_root`.
-                        strip_implicit_chain_root(&callee, info, var_stacks, &mut args);
-                        (bare_method, Some(callee.clone()))
-                    }
-                    None => (callee, None),
-                };
-                SsaOp::Call {
-                    callee: final_callee,
-                    callee_text,
-                    args,
-                    receiver,
                 }
             } else {
                 SsaOp::Nop

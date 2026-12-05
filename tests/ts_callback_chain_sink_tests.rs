@@ -68,3 +68,49 @@ export function fromConstant(req: Request) {
         "{findings:#?}"
     );
 }
+
+#[test]
+fn callback_registration_and_immediate_invocation_keep_distinct_flows() {
+    let template = r#"const app = require('express')();
+let client;
+function adapt(value) { return {color: value}; }
+function build(req) {
+    const result = adapt(req.query.palette);
+    result.note = 'fixed';
+    return result;
+}
+function prepare(req, res) { client = build(req); }
+app.get('/init', prepare);
+function dispatch(req, res) {
+    register('suite', () => {
+        register('case', function () {
+            observe(client);
+            res.redirect(DESTINATION);
+        });
+    });
+}
+function immediate(req, res) {
+    const value = (() => req.query.color)();
+    res.redirect(value);
+}
+app.get('/display', dispatch);
+app.get('/direct', immediate);
+"#;
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        for (destination, expected) in [("'/fixed'", vec![21]), ("client.color", vec![15, 21])] {
+            let dir = tempfile::tempdir().unwrap();
+            let code = template.replace("DESTINATION", destination);
+            std::fs::write(dir.path().join(format!("routes.{ext}")), code).unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            let mut lines: Vec<_> = findings
+                .iter()
+                .filter(|finding| finding.id.starts_with("taint-open-redirect"))
+                .map(|finding| finding.line)
+                .collect();
+            lines.sort_unstable();
+            assert_eq!(lines, expected, "{ext}: {destination}");
+        }
+    }
+}

@@ -1184,6 +1184,14 @@ pub(super) fn first_member_label_with_node<'a>(
     // the caps of every source seen.
     let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
+        // A function literal passed as an argument has a separate CFG. Its
+        // body does not supply the registration call's source or sink.
+        if n.fkind() == "arguments"
+            && crate::cfg::lower::stores::is_js_ts_lang(lang)
+            && lookup_node(lang, unwrap_ts_expression_wrappers(child)) == Kind::Function
+        {
+            continue;
+        }
         let label = first_member_label_with_node(child, lang, code, extra_labels);
         if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
@@ -2438,7 +2446,6 @@ pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Collect the identifiers a branch condition tests as values: operands of
 /// comparisons, `&&` / `||` / `!`, or the whole condition (truthiness).
 ///
@@ -2527,7 +2534,6 @@ pub(crate) fn collect_tested_idents(n: Node, lang: &str, code: &[u8], out: &mut 
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// [`collect_tested_idents`] for a call node: the callee's own name, the
 /// arguments of an occurrence wrapper, and the receiver of an occurrence
 /// method or of an optional call (`error&.message`, `err?.foo()`).
@@ -2606,7 +2612,6 @@ fn collect_tested_call(n: Node, lang: &str, code: &[u8], out: &mut Vec<String>) 
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// The object of a member access (`a` in `a.b`, `a->b`, `$a->b`).
 fn member_object(n: Node) -> Option<Node> {
     ["object", "operand", "value", "argument"]
@@ -2615,13 +2620,11 @@ fn member_object(n: Node) -> Option<Node> {
         .or_else(|| n.named_child(0))
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Field or method names that read the length of their object.
 fn is_length_name(name: &str) -> bool {
     matches!(name, "len" | "length" | "size" | "count" | "Len" | "Length")
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Well-known calls whose value is the occurrence, presence or truth of
 /// their argument, so `if (wrapper(err))` tests `err` itself: C / C++
 /// branch-prediction hints and kernel error-pointer tests, PHP presence
@@ -2657,7 +2660,6 @@ pub(crate) fn is_occurrence_wrapper_call(name: &str) -> bool {
     )
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Well-known methods that, called without arguments, test the presence
 /// or emptiness of their receiver: Rust `Option` / `Result`, Ruby / Rails
 /// presence predicates, Java / JS / C++ emptiness and length accessors.
