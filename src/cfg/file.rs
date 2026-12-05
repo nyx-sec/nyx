@@ -502,7 +502,7 @@ fn drop_written_file_scope_literals(bodies: &mut [BodyCfg], lang: &str) {
         let Some(callee) = info.call.callee.as_deref() else {
             continue;
         };
-        let to_args = crate::labels::arg_propagation(lang, callee).map(|p| p.to_args);
+        let to_args = info.arg_propagation(lang, callee).map(|p| p.to_args);
         let filled = crate::labels::output_param_source_positions(lang, callee);
         for pos in to_args.into_iter().chain(filled).flatten() {
             for name in info.call.arg_uses.get(*pos).into_iter().flatten() {
