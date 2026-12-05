@@ -30,6 +30,60 @@ pub struct RustCrateScopes {
 }
 
 impl RustCrateScopes {
+    pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) -> Option<()> {
+        // Scanning only a package's subtree can omit its macro imports and
+        // declaring modules. This also applies to loose Rust module trees.
+        if root.ancestors().skip(1).any(|dir| {
+            ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
+                .iter()
+                .any(|name| dir.join(name).is_file())
+        }) {
+            self.uncertain_vector_modules.insert(root.to_owned());
+        }
+        for file in files {
+            if self.uncertain_vector_modules.contains(root) {
+                break;
+            }
+            self.record_vector_modules(root, file, &std::fs::read(file).ok()?)?;
+        }
+        Some(())
+    }
+
+    fn record_vector_modules(&mut self, root: &Path, file: &Path, bytes: &[u8]) -> Option<()> {
+        let dir = file.parent()?;
+        let tree = crate::ast::rust_include_tree(bytes, file, root)?;
+        let tree = tree.root_node();
+        let mut external_module = false;
+        let mut opaque = tree.has_error();
+        let mut redirect = false;
+        let mut pending = vec![tree];
+        while let Some(node) = pending.pop() {
+            match node.kind() {
+                "mod_item" => external_module |= node.child_by_field_name("body").is_none(),
+                "macro_definition" | "macro_invocation" => opaque = true,
+                "source_file" | "declaration_list" if has_item_macro(node) => {
+                    // An item macro can emit a module declaration with a path
+                    // attribute. Its target may lie outside this directory.
+                    self.uncertain_vector_modules.insert(root.to_owned());
+                    return Some(());
+                }
+                "attribute_item" | "inner_attribute_item" => {
+                    opaque = true;
+                    redirect |= node
+                        .utf8_text(bytes)
+                        .is_ok_and(|attr| attr.contains("path"));
+                }
+                _ => {}
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        if external_module && opaque {
+            self.uncertain_vector_modules
+                .insert(if redirect { root } else { dir }.to_owned());
+        }
+        Some(())
+    }
+
     pub(crate) fn record(
         &mut self,
         scan_root: &Path,
@@ -63,10 +117,7 @@ impl RustCrateScopes {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
-        // Textual macro definitions can reach an out-of-line module in any
-        // declaring source, including a custom Cargo crate root.
-        let macro_parent = text.contains("mod") && (text.contains('#') || text.contains('!'));
-        if !(entrypoint || macro_parent || text.contains("extern") && text.contains("mod")) {
+        if !(entrypoint || text.contains("extern") && text.contains("mod")) {
             return;
         }
         let owned;
@@ -77,9 +128,6 @@ impl RustCrateScopes {
             owned.as_ref()
         };
         let Some(tree) = tree.map(|tree| tree.root_node()) else {
-            if macro_parent {
-                self.uncertain_vector_modules.insert(scan_root.to_owned());
-            }
             self.roots.entry(dir.to_owned()).or_default().insert(
                 file.to_owned(),
                 Prelude {
@@ -89,30 +137,6 @@ impl RustCrateScopes {
             );
             return;
         };
-        if macro_parent {
-            let mut external_module = false;
-            let mut opaque = tree.has_error();
-            let mut redirect = false;
-            let mut pending = vec![tree];
-            while let Some(node) = pending.pop() {
-                match node.kind() {
-                    "mod_item" => external_module |= node.child_by_field_name("body").is_none(),
-                    "macro_definition" | "macro_invocation" => opaque = true,
-                    "attribute_item" | "inner_attribute_item" => {
-                        opaque = true;
-                        redirect |= node
-                            .utf8_text(bytes)
-                            .is_ok_and(|attr| attr.contains("path"));
-                    }
-                    _ => {}
-                }
-                pending.extend(node.named_children(&mut node.walk()));
-            }
-            if external_module && opaque {
-                self.uncertain_vector_modules
-                    .insert(if redirect { scan_root } else { dir }.to_owned());
-            }
-        }
         let mut prelude = Prelude {
             opaque: tree.has_error() || has_item_macro(tree),
             ..Default::default()

@@ -66,13 +66,21 @@ pub(in crate::cfg) fn spawn_argv_use(
     let mut has_fixed_choice = false;
     let mut has_vector = false;
     for &call in &calls {
-        let Some(program) = command_new_program(call, code) else {
+        let Some((constructor, program)) = command_new_program(call, code) else {
             if is_command_new(call, code) {
                 return None;
             }
             continue;
         };
         let (ids, fixed_choice, vector) = started_chain(call, code)?;
+        if vector
+            && !matches!(
+                constructor,
+                "Command" | "std::process::Command" | "::std::process::Command"
+            )
+        {
+            return None;
+        }
         has_vector |= vector;
         // uptime also accepts a file operand on some platforms. Only its
         // entirely fixed argument lists qualify here.
@@ -112,7 +120,13 @@ pub(in crate::cfg) fn spawn_argv_use(
                     .parent()
                     .filter(|n| n.fkind() == "arguments")
                     .and_then(|a| a.parent())
-                    .is_some_and(|c| chain_ids.contains(&c.id()))
+                    .is_some_and(|c| {
+                        chain_ids.contains(&c.id())
+                            && c.child_by_field_name("function")
+                                .and_then(|f| f.child_by_field_name("field"))
+                                .and_then(|m| node_str(m, code))
+                                == Some("args")
+                    })
         })
     {
         return None;
@@ -179,14 +193,15 @@ fn is_command_new(call: Node, code: &[u8]) -> bool {
 
 /// The program of a `Command::new("<program>")` call whose only argument is
 /// a string literal without escapes (`"\x73h"` is `sh`).
-fn command_new_program(call: Node, code: &[u8]) -> Option<String> {
+fn command_new_program<'a>(call: Node, code: &'a [u8]) -> Option<(&'a str, String)> {
     if !is_command_new(call, code) {
         return None;
     }
     let ty = call
         .child_by_field_name("function")?
         .child_by_field_name("path")?;
-    if !crate::cfg::rust_std_names::command_type(node_str(ty, code)?) {
+    let ty = node_str(ty, code)?;
+    if !crate::cfg::rust_std_names::command_type(ty) {
         return None;
     }
     let args = call.child_by_field_name("arguments")?;
@@ -198,7 +213,7 @@ fn command_new_program(call: Node, code: &[u8]) -> Option<String> {
     let [lit] = named.as_slice() else {
         return None;
     };
-    plain_string_literal(*lit, code)
+    Some((ty, plain_string_literal(*lit, code)?))
 }
 
 /// Value of a Rust string literal that holds no escape sequence.

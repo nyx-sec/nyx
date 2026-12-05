@@ -67,7 +67,8 @@ pub(super) fn with_file_scope<R>(
                     names.collection_method_ambiguous |=
                         !path.starts_with("std::") && !path.starts_with("core::");
                     let name = name.strip_prefix("r#").unwrap_or(&name);
-                    names.vector_scope &= !matches!(name, "vec" | "std" | "*");
+                    names.vector_scope &= !matches!(name, "vec" | "std" | "*")
+                        && (name != "Command" || path == "std::process::Command");
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
                     // An imported trait can supply a by-value builder method before

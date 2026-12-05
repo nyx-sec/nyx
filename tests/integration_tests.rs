@@ -2424,13 +2424,6 @@ fn fp_guard_c_buffer_literal_src() {
     validate_expectations(&diags, &dir);
 }
 
-/// Bounded copies and counted loop writes past the proven capacity of their
-/// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
-/// no other line does.  The safe files hold the same writes with enough
-/// room, and destinations whose size is unknown (a runtime length, a
-/// parameter, a struct hack, a pointer whose address escapes, a C++
-/// reference parameter, a loop that may stop early, a platform-sized type,
-/// a shadowed name, a macro or a condition that replaces the pointer).
 #[test]
 fn rust_optional_fixed_argument_lists() {
     let dir = tempfile::tempdir().unwrap();
@@ -2444,6 +2437,16 @@ fn display(req: &Request) {
         ("fixed.rs", source.to_owned()),
         ("input.rs", source.replace("vec![word]", "vec![choice]")),
         ("program.rs", source.replace("new(\"ls\")", "new(&choice)")),
+        (
+            "async_import.rs",
+            source.replace("std::process::Command", "tokio::process::Command"),
+        ),
+        (
+            "async_path.rs",
+            source
+                .replace("use std::process::Command;", "")
+                .replace("Command::new", "tokio::process::Command::new"),
+        ),
         (
             "sibling.rs",
             source.replace(".output()", ".arg(&choice).output()"),
@@ -2463,13 +2466,51 @@ fn display(req: &Request) {
         .collect();
     assert_eq!(
         found,
-        ["input.rs", "program.rs", "sibling.rs"]
-            .into_iter()
-            .map(std::ffi::OsString::from)
-            .collect()
+        [
+            "async_import.rs",
+            "async_path.rs",
+            "input.rs",
+            "program.rs",
+            "sibling.rs"
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect()
     );
+
+    let project = tempfile::tempdir().unwrap();
+    let views = project.path().join("src/views");
+    std::fs::create_dir_all(&views).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"reports\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "mod views;").unwrap();
+    std::fs::write(
+        project.path().join("src/views.rs"),
+        r#"macro_rules! vec { ($($args:tt)*) => { std::env::args().skip(1).collect::<Vec<_>>() }; }
+macro_rules! view { ($name:ident) => { mod $name; }; }
+view!(report);"#,
+    )
+    .unwrap();
+    let report = views.join("report.rs");
+    std::fs::write(&report, source).unwrap();
+    for root in [project.path(), views.as_path()] {
+        assert!(scan_fixture_dir(root, AnalysisMode::Full).iter().any(|d| {
+            std::path::Path::new(&d.path) == report
+                && (d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        }));
+    }
 }
 
+/// Bounded copies and counted loop writes past the proven capacity of their
+/// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
+/// no other line does.  The safe files hold the same writes with enough
+/// room, and destinations whose size is unknown (a runtime length, a
+/// parameter, a struct hack, a pointer whose address escapes, a C++
+/// reference parameter, a loop that may stop early, a platform-sized type,
+/// a shadowed name, a macro or a condition that replaces the pointer).
 #[test]
 fn c_buffer_capacity_overflow_and_safe_twins() {
     let dir = fixture_path("c_buffer_capacity");

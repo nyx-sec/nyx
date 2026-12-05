@@ -69,16 +69,21 @@ pub(crate) fn rust_source_scopes(
     let mut crate_scopes = crate::ast::RustCrateScopes::default();
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
+    let mut uses_vector_arguments = false;
+    let mut macro_files = Vec::new();
     let mut any_rust = false;
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        uses_crate_scopes |= std::str::from_utf8(&bytes).is_ok_and(|s| {
-            (s.contains("args") && s.contains("vec"))
-                || s.contains("assume_init")
-                || s.contains("set_len")
-                || (s.contains("as") && s.contains('*'))
-        });
+        if bytes.contains(&b'!') || bytes.contains(&b'#') {
+            macro_files.push(path);
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            uses_vector_arguments |= text.contains("args") && text.contains("vec");
+            uses_crate_scopes |= text.contains("assume_init")
+                || text.contains("set_len")
+                || (text.contains("as") && text.contains('*'));
+        }
         let tree = if INCLUDE.is_match(&bytes) {
             Some(crate::ast::rust_include_tree(&bytes, path, root)?)
         } else {
@@ -138,7 +143,11 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
-    let crates = (uses_crate_scopes && crate_scopes.has_bindings()).then_some(crate_scopes);
+    if uses_vector_arguments {
+        crate_scopes.collect_vector_modules(root, &macro_files)?;
+    }
+    let crates = ((uses_crate_scopes || uses_vector_arguments) && crate_scopes.has_bindings())
+        .then_some(crate_scopes);
     if included.is_empty() {
         return Some((included, crates));
     }
