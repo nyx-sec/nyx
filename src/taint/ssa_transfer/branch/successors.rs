@@ -112,6 +112,23 @@ pub(in crate::taint::ssa_transfer) fn compute_succ_states(
                     transfer.base_aliases,
                 );
 
+                if let Some(guard) = &cond_info.rust_redirect_origin
+                    && let Some(value) =
+                        super::validation::reaching_def_at_block_end(&guard.subject, ssa, block.id)
+                {
+                    let passing = if guard.negated {
+                        &mut false_state
+                    } else {
+                        &mut true_state
+                    };
+                    clear_value_and_arm_copies(
+                        passing,
+                        value,
+                        Cap::OPEN_REDIRECT,
+                        transfer.base_aliases,
+                    );
+                }
+
                 // Rust per-character allow-list: on the edge where every
                 // character passed, clear the caps the admitted set makes
                 // safe from the value the condition tested.  The value, not

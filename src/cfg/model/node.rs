@@ -407,6 +407,9 @@ pub struct NodeInfo {
     /// transfer reads it.
     #[serde(default)]
     pub format_path_root: Option<String>,
+    /// Exact string value and branch polarity for a Rust origin prefix check.
+    #[serde(default)]
+    pub rust_redirect_origin: Option<Box<crate::cfg::rust_redirect_origin::OriginGuard>>,
     /// Rust format of a trusted directory followed by one checked string operand.
     #[serde(default)]
     pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,

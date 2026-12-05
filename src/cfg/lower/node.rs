@@ -3263,6 +3263,11 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        rust_redirect_origin: if lang == "rust" && kind == StmtKind::If {
+            crate::cfg::rust_redirect_origin::origin_guard(ast, code)
+        } else {
+            None
+        },
         directory_format: if rust_composes_uses {
             call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
         } else {
@@ -3421,6 +3426,11 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        rust_redirect_origin: if lang == "rust" && kind == StmtKind::If {
+            crate::cfg::rust_redirect_origin::origin_guard(ast, code)
+        } else {
+            None
+        },
         directory_format: if rust_composes_uses {
             call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
         } else {
