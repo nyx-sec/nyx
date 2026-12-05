@@ -487,6 +487,11 @@ fn rust_unchecked_index_requires_a_matching_slice_bound() {
             false,
         ),
         (
+            "lint_attribute",
+            "#[allow(unused)] let table = [2, 4, 6]; if offset >= table.len() {return;} unsafe {table.get_unchecked(offset);}",
+            false,
+        ),
+        (
             "weak",
             "if offset > catalog.len() {return;} unsafe {catalog.get_unchecked(offset);}",
             true,
@@ -600,6 +605,33 @@ fn rust_unchecked_index_requires_a_matching_slice_bound() {
         })
         .collect();
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn rust_unchecked_index_keeps_included_trait_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let guarded = "fn read(data: [u8;2], i: usize) { if i < data.len() { unsafe { data.get_unchecked(i); } } }";
+    std::fs::write(dir.path().join("ordinary.rs"), guarded).unwrap();
+    std::fs::write(dir.path().join("shared.rs"), guarded).unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        r#"
+        mod ext { pub trait Size { fn len(&self) -> usize; }
+            impl Size for [u8;2] { fn len(&self) -> usize {0} } }
+        use ext::Size;
+        include!("shared.rs");
+    "#,
+    )
+    .unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let hits: Vec<_> = nyx_scanner::scan_no_index(dir.path(), &cfg)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.get_unchecked")
+        .map(|d| Path::new(&d.path).file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(hits, [std::ffi::OsStr::new("shared.rs")]);
 }
 
 #[test]

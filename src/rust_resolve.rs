@@ -52,6 +52,87 @@ impl RustUseMap {
     }
 }
 
+// Textually included code shares the including scope's imports and item names.
+pub(crate) fn bounds_include_paths(
+    root: &Path,
+    files: &[std::path::PathBuf],
+) -> Option<std::collections::BTreeSet<std::path::PathBuf>> {
+    static INCLUDE: std::sync::LazyLock<regex::bytes::Regex> =
+        std::sync::LazyLock::new(|| regex::bytes::Regex::new(r"(?-u:\binclude\b)").unwrap());
+    let rust_files = files
+        .iter()
+        .filter(|p| crate::ast::lang_slug_for_path(p) == Some("rust"));
+    let mut included = std::collections::BTreeSet::new();
+    let mut any_rust = false;
+    for path in rust_files.clone() {
+        any_rust = true;
+        let bytes = std::fs::read(path).ok()?;
+        if !INCLUDE.is_match(&bytes) {
+            continue;
+        }
+        let tree = crate::ast::rust_include_tree(&bytes, path, root)?;
+        let mut nodes = vec![tree.root_node()];
+        while let Some(node) = nodes.pop() {
+            let mut cursor = node.walk();
+            if node.kind() == "macro_invocation"
+                && node
+                    .child_by_field_name("macro")
+                    .and_then(|n| n.utf8_text(&bytes).ok())
+                    .and_then(|p| p.rsplit("::").next())
+                    .is_some_and(|p| p.trim_start_matches("r#") == "include")
+            {
+                let args = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "token_tree")?;
+                let mut walk = args.walk();
+                let mut args = args.named_children(&mut walk).filter(|n| !n.is_extra());
+                let literal = args.next()?;
+                if args.next().is_some()
+                    || !matches!(literal.kind(), "string_literal" | "raw_string_literal")
+                    || literal.named_child_count() != 1
+                {
+                    return None;
+                }
+                let content = literal
+                    .named_child(0)
+                    .filter(|n| n.kind() == "string_content")?;
+                let target = path.parent()?.join(content.utf8_text(&bytes).ok()?);
+                included.insert(target.canonicalize().ok()?);
+                continue;
+            }
+            // An alias or macro body can hide which file will be included.
+            if node.kind() == "identifier"
+                && node
+                    .utf8_text(&bytes)
+                    .ok()
+                    .is_some_and(|s| s.trim_start_matches("r#") == "include")
+                && std::iter::successors(node.parent(), |n| n.parent()).any(|p| {
+                    matches!(
+                        p.kind(),
+                        "use_declaration" | "token_tree" | "macro_definition" | "ERROR"
+                    )
+                })
+            {
+                return None;
+            }
+            nodes.extend(node.named_children(&mut cursor));
+        }
+    }
+    if !any_rust {
+        return None;
+    }
+    if included.is_empty() {
+        return Some(included);
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for path in rust_files {
+        if included.contains(&path.canonicalize().ok()?) {
+            paths.insert(path.clone());
+        }
+    }
+    Some(paths)
+}
+
 //  Module path derivation
 
 /// Find the crate root by walking up from `file_path` looking for `Cargo.toml`.

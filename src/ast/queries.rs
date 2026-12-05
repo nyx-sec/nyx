@@ -612,6 +612,10 @@ impl ParsedSource<'_> {
             return None;
         }
         if meta.id == "rs.memory.get_unchecked"
+            && cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
             && let Some(call) = vuln_node
             && self
                 .rust_bounds

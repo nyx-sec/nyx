@@ -125,30 +125,6 @@ fn has_guard(mut node: Node<'_>, index: &str, buffer: &str, src: &[u8]) -> bool 
     false
 }
 
-fn binding_proves(decl: Node<'_>, slice: bool, src: &[u8]) -> bool {
-    if decl
-        .child_by_field_name("value")
-        .is_some_and(|v| slice && v.kind() == "array_expression")
-        && decl.child_by_field_name("type").is_none()
-    {
-        return true;
-    }
-    let Some(mut ty) = decl.child_by_field_name("type") else {
-        return false;
-    };
-    if slice && ty.kind() == "reference_type" {
-        let Some(inner) = ty.child_by_field_name("type") else {
-            return false;
-        };
-        ty = inner;
-    }
-    if slice {
-        ty.kind() == "array_type"
-    } else {
-        ty.kind() == "primitive_type" && text(ty, src) == Some("usize")
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Binding {
     Index,
@@ -157,13 +133,36 @@ enum Binding {
 }
 
 fn binding(decl: Node<'_>, src: &[u8]) -> Binding {
-    if binding_proves(decl, true, src) {
-        Binding::Buffer
-    } else if binding_proves(decl, false, src) {
-        Binding::Index
-    } else {
-        Binding::Other
+    let Some(ty) = decl.child_by_field_name("type") else {
+        return if decl
+            .child_by_field_name("value")
+            .is_some_and(|v| v.kind() == "array_expression")
+        {
+            Binding::Buffer
+        } else {
+            Binding::Other
+        };
+    };
+    match ty.kind() {
+        "primitive_type" if text(ty, src) == Some("usize") => Binding::Index,
+        "array_type" => Binding::Buffer,
+        "reference_type"
+            if ty
+                .child_by_field_name("type")
+                .is_some_and(|n| n.kind() == "array_type") =>
+        {
+            Binding::Buffer
+        }
+        _ => Binding::Other,
     }
+}
+
+fn attribute_name<'s>(node: Node<'_>, src: &'s [u8]) -> Option<&'s str> {
+    text(node.named_child(0)?.named_child(0)?, src)
+}
+
+fn lint_or_doc(attr: Option<&str>) -> bool {
+    matches!(attr, Some("allow" | "warn" | "deny" | "forbid" | "doc"))
 }
 
 #[derive(Default)]
@@ -177,21 +176,19 @@ struct Scope<'s> {
 impl<'s> Scope<'s> {
     fn collect(scope: Node<'_>, src: &'s [u8]) -> Self {
         let mut facts = Self::default();
-        let mut attributed = false;
+        let mut conditional = false;
         let mut cursor = scope.walk();
         for stmt in scope.named_children(&mut cursor).filter(|n| !n.is_extra()) {
             match stmt.kind() {
                 "attribute_item" | "inner_attribute_item" => {
                     // Other attributes may expand to traits, imports or bindings.
-                    let attr = stmt.named_child(0).and_then(|n| n.named_child(0));
-                    if !matches!(
-                        attr.and_then(|n| text(n, src)),
-                        Some("cfg" | "allow" | "warn" | "deny" | "forbid" | "doc")
-                    ) {
+                    let attr = attribute_name(stmt, src);
+                    if attr == Some("cfg") {
+                        conditional |= stmt.kind() == "attribute_item";
+                    } else if !lint_or_doc(attr) {
                         facts.ambiguous = true;
                         break;
                     }
-                    attributed = true;
                     continue;
                 }
                 "trait_item" | "use_declaration" | "macro_invocation" | "foreign_mod_item"
@@ -211,7 +208,7 @@ impl<'s> Scope<'s> {
                         .and_then(|n| identifier(n, src))
                         .filter(|s| s.is_ascii())
                     {
-                        let ty = if attributed {
+                        let ty = if conditional {
                             Binding::Other
                         } else {
                             binding(stmt, src)
@@ -239,7 +236,7 @@ impl<'s> Scope<'s> {
                     }
                 }
             }
-            attributed = false;
+            conditional = false;
         }
         facts
     }
@@ -259,7 +256,7 @@ impl<'s> RustBounds<'s> {
     fn bindings_match(&self, mut node: Node<'_>, index: &str, buffer: &str, src: &'s [u8]) -> bool {
         let targets = [(index, Binding::Index), (buffer, Binding::Buffer)];
         let mut seen = [false; 2];
-        let mut inside = true;
+        let mut inside_function = true;
         let mut scopes = self.0.borrow_mut();
         while let Some(parent) = node.parent() {
             if parent.child_by_field_name("type_parameters").is_some() {
@@ -272,7 +269,7 @@ impl<'s> RustBounds<'s> {
                 if scope.ambiguous || targets.iter().any(|(name, _)| scope.items.contains(name)) {
                     return false;
                 }
-                if inside {
+                if inside_function {
                     let before = node.start_byte();
                     if scope.first_unknown_pattern.is_some_and(|end| end <= before) {
                         return false;
@@ -289,14 +286,16 @@ impl<'s> RustBounds<'s> {
                     }
                 }
             }
-            if inside {
+            if inside_function {
                 match parent.kind() {
                     "function_item" => {
                         let Some(params) = parent.child_by_field_name("parameters") else {
                             return false;
                         };
                         for param in children(params) {
-                            if param.kind() == "attribute_item" {
+                            if param.kind() == "attribute_item"
+                                && !lint_or_doc(attribute_name(param, src))
+                            {
                                 return false;
                             }
                             let Some(pat) = param.child_by_field_name("pattern") else {
@@ -314,7 +313,7 @@ impl<'s> RustBounds<'s> {
                         if seen != [true, true] || parent.has_error() {
                             return false;
                         }
-                        inside = false;
+                        inside_function = false;
                     }
                     "if_expression"
                         if parent
@@ -336,8 +335,9 @@ impl<'s> RustBounds<'s> {
             }
             node = parent;
         }
-        !inside
+        !inside_function
     }
+
     pub(crate) fn unchecked_index_is_bounded(&self, call: Node<'_>, src: &'s [u8]) -> bool {
         let Some((receiver, method, args)) = call_parts(call, src) else {
             return false;
