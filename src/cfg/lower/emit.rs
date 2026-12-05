@@ -79,6 +79,16 @@ pub(in crate::cfg) fn split_rmw_call(
     code: &[u8],
 ) -> NodeIndex {
     let Some(rmw) = rmw_statement(ast, lang) else {
+        if lang == "rust"
+            && let Some(write) = rust_string_mutation::writeback(ast, code)
+        {
+            let next = g.add_node(NodeInfo {
+                ast: g[call_node].ast.clone(),
+                ..write
+            });
+            connect_all(g, &[call_node], next, EdgeKind::Seq);
+            return next;
+        }
         return call_node;
     };
     if rmw.is_logical()
