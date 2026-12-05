@@ -9,6 +9,7 @@
 //! fact over to another value.
 
 mod local_rows;
+mod role;
 
 use super::ownership::{
     binary_operands, binary_operator_text, chain_terms, is_owner_field_name,
@@ -24,6 +25,7 @@ use tree_sitter::Node;
 /// once, including ambiguous and conditional declarations.
 #[derive(Debug, Default, Clone)]
 pub(super) struct FileFacts {
+    role_types: Option<role::Types>,
     bools: HashMap<String, bool>,
     resolvers: HashSet<String>,
     always_none: HashSet<String>,
@@ -33,7 +35,10 @@ pub(super) struct FileFacts {
 
 impl FileFacts {
     pub(super) fn scan(root: Node<'_>, bytes: &[u8]) -> Self {
-        let mut facts = Self::default();
+        let mut facts = Self {
+            role_types: role::Types::from_root(root, bytes),
+            ..Self::default()
+        };
         let items = named_children(root);
         let declared: HashSet<_> = items
             .iter()
@@ -480,6 +485,13 @@ pub(super) fn scan_rust_unit<'a>(
         }
     }
     for if_node in ifs {
+        if !has_item_scope
+            && !opaque_calls
+            && let Some(types) = file.and_then(|f| f.role_types.as_ref())
+            && let Some(decision) = role::decision(unit, if_node, &counts, types, bytes)
+        {
+            state.client_role_decisions.push(decision);
+        }
         let Some(condition) = if_node.child_by_field_name("condition") else {
             continue;
         };

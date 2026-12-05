@@ -560,10 +560,17 @@ fn deduplicate_units_by_span(model: &mut AuthorizationModel) {
         }
     }
 
-    model.units = surviving;
+    // Repeated registrations can point at different copies of one handler.
+    // Remap every registration through its surviving unit before dropping the copies.
     for route in &mut model.routes {
-        if let Some(&new_idx) = new_idx_for_old.get(&route.unit_idx) {
+        if let Some(winner) = model
+            .units
+            .get(route.unit_idx)
+            .and_then(|unit| winner_by_span.get(&unit.span))
+            && let Some(&new_idx) = new_idx_for_old.get(winner)
+        {
             route.unit_idx = new_idx;
         }
     }
+    model.units = surviving;
 }

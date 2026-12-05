@@ -29,7 +29,26 @@ pub(super) fn check_client_controlled_authorization(
     rules: &AuthAnalysisRules,
 ) -> Vec<AuthFinding> {
     let mut findings = Vec::new();
-    for unit in &model.units {
+    for (index, unit) in model.units.iter().enumerate() {
+        if unit.client_role_decisions.is_empty() {
+            continue;
+        }
+        if model.lang == "rust" {
+            let mut routes = model
+                .routes
+                .iter()
+                .filter(|r| r.unit_idx == index)
+                .peekable();
+            if routes.peek().is_some()
+                && routes.all(|r| {
+                    r.middleware_calls
+                        .iter()
+                        .any(|mw| rules.is_admin_guard(&mw.name, &mw.args))
+                })
+            {
+                continue;
+            }
+        }
         for decision in &unit.client_role_decisions {
             let inside =
                 |span: (usize, usize)| decision.granted.0 <= span.0 && span.1 <= decision.granted.1;
