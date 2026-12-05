@@ -3253,7 +3253,7 @@
     ]
   },
   "benchmark/ground_truth.json": {
-    "before": "635239993dfd9411",
+    "before": "70da029c4151ba16",
     "after": "786423e2636165d4",
     "hunks": [
       {
@@ -14551,6 +14551,13 @@
           "      ],\n",
           "      \"disabled\": false,\n",
           "      \"notes\": \"The stdin line reaches system() across a backward goto. The flow passes the `skip:` label join; the reported source is the fgets read, not the label.\"\n"
+        ]
+      },
+      {
+        "start": 41875,
+        "removed": 185,
+        "insert": [
+          "  ]\n"
         ]
       }
     ]

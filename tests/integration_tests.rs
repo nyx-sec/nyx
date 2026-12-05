@@ -12,13 +12,39 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The original fixture corpus models untrusted environment inputs in these
+/// cases. The static corpus supplies its own operator-input sources and expectations.
+/// Run the original cases in a separate libtest process because the scanner's
+/// policy is process-wide and other tests can scan concurrently.
+fn validate_environment_fixture(name: &str) {
+    use nyx_scanner::utils::analysis_options::{self, EnvSourcePolicy};
+
+    if cfg!(feature = "dynamic")
+        && analysis_options::env_source_policy() != EnvSourcePolicy::Attacker
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", name, "--nocapture"])
+            .env("NYX_ENV_SOURCES", "attacker")
+            .output()
+            .expect("run environment fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let dir = fixture_path(name);
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 // ── Per-fixture tests ──────────────────────────────────────────────────────
 
 #[test]
 fn rust_web_app() {
-    let dir = fixture_path("rust_web_app");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("rust_web_app");
 }
 
 #[test]
@@ -316,16 +342,12 @@ fn auth_analysis_ownership_multilang_integration() {
 
 #[test]
 fn flask_app() {
-    let dir = fixture_path("flask_app");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("flask_app");
 }
 
 #[test]
 fn go_server() {
-    let dir = fixture_path("go_server");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("go_server");
 }
 
 // A zero-argument `Group()` (slog's `Value.Group()`) once panicked the gin and
@@ -349,23 +371,17 @@ fn go_grouped_params() {
 
 #[test]
 fn c_utils() {
-    let dir = fixture_path("c_utils");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("c_utils");
 }
 
 #[test]
 fn java_service() {
-    let dir = fixture_path("java_service");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("java_service");
 }
 
 #[test]
 fn mixed_project() {
-    let dir = fixture_path("mixed_project");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("mixed_project");
 }
 
 #[test]
@@ -407,9 +423,7 @@ fn cross_file_param_sink_precision() {
 
 #[test]
 fn cross_file_mixed_cap_sink() {
-    let dir = fixture_path("cross_file_mixed_cap_sink");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("cross_file_mixed_cap_sink");
 }
 
 /// Two different sinks on the same line (SQL + SHELL) must produce two
@@ -558,9 +572,9 @@ class BatchQueries {
 
     void queue(java.sql.Statement qualified, Statement imported, PreparedStatement prepared,
                Connection connection, WorkQueue workQueue, OtherConnection other) throws SQLException {
-        String value = System.getenv("STATIC_ANALYSIS_INPUT");
+        String value = System.getenv("HTTP_X_NYX_TEST_INPUT");
         qualified.addBatch(value); // SQL sink
-        imported.addBatch(/* SQL text */ System.getenv("STATIC_ANALYSIS_INPUT")); // SQL sink
+        imported.addBatch(/* SQL text */ System.getenv("HTTP_X_NYX_TEST_INPUT")); // SQL sink
         imported.addBatch("SELECT 1");
         prepared.setString(1, value);
         prepared.addBatch();
@@ -600,7 +614,7 @@ class BatchQueries {
         }
 
         void queue(Statement statement) {
-            statement.addBatch(System.getenv("STATIC_ANALYSIS_INPUT"));
+            statement.addBatch(System.getenv("HTTP_X_NYX_TEST_INPUT"));
         }
     }
 }
@@ -1557,9 +1571,7 @@ fn dynamic_dispatch_ssrf() {
 /// taint), caller passes to res.send() sink.
 #[test]
 fn cross_file_info_leak() {
-    let dir = fixture_path("cross_file_info_leak");
-    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    validate_expectations(&diags, &dir);
+    validate_environment_fixture("cross_file_info_leak");
 }
 
 /// Python `subprocess.run(cmd, shell=True)` where `cmd` is user-controlled ,

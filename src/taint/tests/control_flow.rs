@@ -6,6 +6,7 @@ use super::*;
 
 #[test]
 fn validate_and_early_return() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -42,6 +43,7 @@ fn validate_and_early_return() {
 
 #[test]
 fn validate_in_if_else_path_validated() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -75,6 +77,7 @@ fn validate_in_if_else_path_validated() {
 
 #[test]
 fn sink_on_failed_validation_branch() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -119,6 +122,7 @@ fn sink_on_failed_validation_branch() {
 
 #[test]
 fn contradictory_null_check_pruned() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -157,6 +161,7 @@ fn contradictory_null_check_pruned() {
 
 #[test]
 fn sanitize_one_branch_no_regression() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -214,6 +219,7 @@ fn sanitize_one_branch_no_regression() {
 
 #[test]
 fn path_state_budget_graceful() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -293,6 +299,7 @@ fn path_state_budget_graceful() {
 
 #[test]
 fn unknown_predicate_not_pruned() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -342,6 +349,7 @@ fn unknown_predicate_not_pruned() {
 
 #[test]
 fn duplicate_null_guard_prunes_unreachable_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -392,6 +400,7 @@ fn duplicate_null_guard_prunes_unreachable_sink() {
 
 #[test]
 fn ssa_induction_var_no_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Counter in loop with tainted source elsewhere: counter should not gain taint.
     // The loop counter `i` is a simple induction variable (i = i + 1).
@@ -431,6 +440,7 @@ fn ssa_induction_var_no_taint() {
 
 #[test]
 fn ssa_loop_tainted_var_not_induction() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // `x` is tainted and transformed in a loop, NOT an induction variable
     let src = br#"
@@ -465,6 +475,7 @@ fn ssa_loop_tainted_var_not_induction() {
 
 #[test]
 fn ssa_taint_through_loop_still_works() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Existing test ported: taint through a loop body should work
     let src = br#"
@@ -501,6 +512,7 @@ fn ssa_taint_through_loop_still_works() {
 
 #[test]
 fn ssa_validation_targets_specific_var() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -561,6 +573,7 @@ fn ssa_method_validation_target() {
 
 #[test]
 fn ssa_phi_path_sensitive_both_branches_validated() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -591,6 +604,7 @@ fn ssa_phi_path_sensitive_both_branches_validated() {
 
 #[test]
 fn ssa_phi_path_sensitive_one_branch_not_validated() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -658,6 +672,7 @@ fn ssa_phi_preserves_taint_on_non_reassigned_path_js() {
 
 #[test]
 fn ssa_phi_preserves_taint_on_non_reassigned_path_rust() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
@@ -771,6 +786,7 @@ fn ruby_type_check_guard_suppresses_taint() {
 
 #[test]
 fn phi_validated_must_requires_all_paths() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -831,6 +847,7 @@ fn phi_validated_must_requires_all_paths() {
 
 #[test]
 fn rust_match_arm_sink_fires() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -846,6 +863,7 @@ fn rust_match_arm_sink_fires() {
 
 #[test]
 fn rust_match_return_arm_keeps_other_arm_reachable() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -861,6 +879,7 @@ fn rust_match_return_arm_keeps_other_arm_reachable() {
 
 #[test]
 fn rust_match_binding_from_call_scrutinee_fires() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -876,6 +895,7 @@ fn rust_match_binding_from_call_scrutinee_fires() {
 
 #[test]
 fn rust_match_sibling_arm_def_does_not_reach_other_arm() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_taint_clean(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn dispatch(mode: i32) {\n    let mut x = String::from(\"ls\");\n    match mode {\n        1 => { x = env::var(\"CMD\").unwrap_or_default(); }\n        _ => { Command::new(&x).spawn(); }\n    }\n}\n",
@@ -884,6 +904,7 @@ fn rust_match_sibling_arm_def_does_not_reach_other_arm() {
 
 #[test]
 fn rust_bare_block_overwrite_kills_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_taint_clean(
         "rust",
         "use std::env;\nuse std::process::Command;\npub fn run() {\n    let mut x = env::var(\"CMD\").unwrap();\n    {\n        x = String::from(\"ls\");\n    }\n    Command::new(&x).spawn().unwrap();\n}\n",
@@ -892,6 +913,7 @@ fn rust_bare_block_overwrite_kills_taint() {
 
 #[test]
 fn rust_unsafe_block_flow_fires() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -907,6 +929,7 @@ fn rust_unsafe_block_flow_fires() {
 
 #[test]
 fn rust_match_break_arm_leaves_loop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     assert_taint_fires(
         "rust",
@@ -1130,6 +1153,7 @@ def constant_sink():
 
 #[test]
 fn header_body_gated_sink_with_constant_args_is_clean() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let cases: &[(&str, &str)] = &[
         (
             "javascript",
@@ -1540,6 +1564,7 @@ fn rust_match_value_with_literal_arms_replaces_tainted_binding() {
 
 #[test]
 fn rust_guard_on_an_arm_value_covers_the_bound_copy() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // The arm copies `s` into `cmd`, so a guard on `s` covers the value the
     // sink reads through `cmd`, before or after the binding.  `{v}` is the
     // guarded name.

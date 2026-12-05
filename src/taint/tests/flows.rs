@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn ssa_linear_source_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
@@ -30,6 +31,7 @@ fn ssa_linear_source_to_sink() {
 
 #[test]
 fn ssa_linear_sanitized_no_finding() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"
         use std::{env, process::Command};
         fn main() {
@@ -46,6 +48,7 @@ fn ssa_linear_sanitized_no_finding() {
 
 #[test]
 fn ssa_reassignment_kills_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"
         use std::{env, process::Command};
         fn main() {
@@ -62,6 +65,7 @@ fn ssa_reassignment_kills_taint() {
 
 #[test]
 fn ssa_taint_through_branch_merge() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;
@@ -97,6 +101,7 @@ fn ssa_taint_through_branch_merge() {
 
 #[test]
 fn ssa_taint_through_loop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
@@ -129,6 +134,7 @@ fn ssa_taint_through_loop() {
 
 #[test]
 fn ssa_multi_variable_independence() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Independent variables should not interfere
     let src = br#"
         use std::{env, process::Command};
@@ -147,6 +153,7 @@ fn ssa_multi_variable_independence() {
 #[cfg(feature = "dynamic")]
 #[test]
 fn env_to_arg_is_flagged() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
     let src = br#"
@@ -226,6 +233,7 @@ fn env_to_arg_is_not_flagged() {
 
 #[test]
 fn taint_through_if_else() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
     #[cfg(feature = "dynamic")]
@@ -274,6 +282,7 @@ fn taint_through_if_else() {
 
 #[test]
 fn taint_through_while_loop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
     #[cfg(feature = "dynamic")]
@@ -312,6 +321,7 @@ fn taint_through_while_loop() {
 
 #[test]
 fn taint_killed_by_matching_sanitizer() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -342,6 +352,7 @@ fn taint_killed_by_matching_sanitizer() {
 
 #[test]
 fn wrong_sanitizer_preserves_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -385,6 +396,7 @@ fn wrong_sanitizer_preserves_taint() {
 
 #[test]
 fn taint_breaks_out_of_loop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
     #[cfg(feature = "dynamic")]
@@ -423,6 +435,7 @@ fn taint_breaks_out_of_loop() {
 
 #[test]
 fn test_two_sources_one_sanitised() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -472,6 +485,7 @@ fn test_two_sources_one_sanitised() {
 
 #[test]
 fn test_two_sources_wrong_sanitiser_both_flagged() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::build_cfg;
     use tree_sitter::Language;
 
@@ -548,6 +562,7 @@ fn test_should_not_panic_on_empty_function() {
 
 #[test]
 fn sanitizer_strips_only_matching_bits() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Source(ALL) → shell_escape → sink_html (HTML sink).
     // shell_escape strips SHELL_ESCAPE but not HTML_ESCAPE.
@@ -589,6 +604,7 @@ fn sanitizer_strips_only_matching_bits() {
 
 #[test]
 fn multiple_sanitizers_strip_all_bits() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Source → shell_escape → html_escape → Command (shell sink).
     // shell_escape strips SHELL_ESCAPE; html_escape strips HTML_ESCAPE.
     // After both, the remaining taint bits relevant to SHELL_ESCAPE are gone.
@@ -614,6 +630,7 @@ fn multiple_sanitizers_strip_all_bits() {
 
 #[test]
 fn taint_through_variable_reassignment() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::{env, process::Command};
@@ -690,6 +707,7 @@ fn taint_not_introduced_by_non_source_function() {
 
 #[test]
 fn source_and_sink_on_same_function() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // Cross-file function that is both source AND sink.
