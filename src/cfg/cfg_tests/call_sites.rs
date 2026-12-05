@@ -678,3 +678,106 @@ fn c_variadic_cpp_template_pack_is_not_a_c_ellipsis() {
             .any(|(k, s)| k.variadic_min_arity == Some(1) && s.param_names == ["choice"])
     );
 }
+
+#[test]
+fn c_object_macro_operands_reach_the_correct_call_argument() {
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        for (directives, expected) in [
+            ("#define CURRENT value", "value"),
+            ("# define CURRENT value", "value"),
+            ("#if 1\n#define CURRENT value\n#endif", "value"),
+            ("#if 0\n#define CURRENT value\n#endif", "CURRENT"),
+            ("#if 0\n#else\n#define CURRENT value\n#endif", "value"),
+            ("#define ACTUAL value\n#define CURRENT ACTUAL", "CURRENT"),
+            ("#define CURRENT value\n#define F(X) X ## Y", "CURRENT"),
+            (
+                "#if STYLE\n#define CURRENT value\n#else\n#define CURRENT value\n#endif",
+                "value",
+            ),
+            ("#if STYLE\n#define CURRENT value\n#endif", "CURRENT"),
+            (
+                "#if STYLE\n#define CURRENT value\n#else\n#define CURRENT other\n#endif",
+                "CURRENT",
+            ),
+            ("#define CURRENT value\n#undef CURRENT", "CURRENT"),
+            ("#define CURRENT value\n#include \"override.h\"", "CURRENT"),
+            ("#define CURRENT read()", "CURRENT"),
+        ] {
+            let code = format!(
+                "{directives}\nvoid receive(char *, char *);\nvoid demo(char *value, char *other) {{ receive(other, CURRENT); }}"
+            );
+            let file = parse_to_file_cfg(code.as_bytes(), lang, grammar.clone());
+            let item = file
+                .bodies
+                .iter()
+                .flat_map(|b| b.graph.node_weights())
+                .find(|n| n.call.callee.as_deref() == Some("receive"))
+                .unwrap();
+            assert_eq!(
+                item.call.arg_uses,
+                vec![vec!["other".to_owned()], vec![expected.to_owned()]],
+                "{lang} {directives}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c_object_macro_operands_follow_preprocessor_scope_and_value_context() {
+    // The markers select exact identifier tokens in the parsed source. Each
+    // selected token either resolves to 'value' or retains its original name.
+    let cases = [
+        "int flag(void) { return /*raw*/CURRENT; }\n#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }",
+        "void first(void) {\n#define CURRENT value\n}\nint f(int value) { int a[] = {/*use*/CURRENT}; return a[0]; }",
+        "#if MODE\n#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#else\nint f(int value) { return /*raw*/CURRENT; }\n#endif\nint g(int value) { return /*raw*/CURRENT; }",
+        "#if MODE\n#define CURRENT value\n#elif NEXT\n#define CURRENT value\n#else\n#include \"names.h\"\n#define CURRENT value\n#endif\nint f(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\n#if 0\nint f(int value) { return /*raw*/CURRENT; }\n#endif\nint g(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#undef CURRENT\nint g(int value) { return /*raw*/CURRENT; }\n#define CURRENT value\nint h(int value) { return /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }\n# /* gap */ undef CURRENT\nint g(int value) { return /*raw*/CURRENT; }",
+        "int other, CURRENT;\n#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }",
+        "#define DISCARD(x) 0\n#define CURRENT value\nint f(int value) { return DISCARD(/*raw*/CURRENT) + /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return (/*raw*/CURRENT)() + sizeof(/*raw*/CURRENT) + /*use*/CURRENT; }",
+        "#define CURRENT value\nint f(int value) { return g(/*use*/CURRENT)(/*use*/CURRENT); }",
+        "#define CURRENT value\nint f(int value) { return /*use*/CURRENT; }\n#pragma pop_macro(\"CURRENT\")\nint g(int value) { return /*raw*/CURRENT; }",
+    ];
+    for grammar in [
+        Language::from(tree_sitter_c::LANGUAGE),
+        Language::from(tree_sitter_cpp::LANGUAGE),
+    ] {
+        for code in cases {
+            assert_c_macro_tokens(code, grammar.clone());
+        }
+    }
+    let cpp = Language::from(tree_sitter_cpp::LANGUAGE);
+    assert_c_macro_tokens(
+        "namespace sample {\n#define CURRENT value\n}\nint f(int value) { return other::/*raw*/CURRENT + /*use*/CURRENT; }",
+        cpp.clone(),
+    );
+    assert_c_macro_tokens(
+        "void g() { auto [other, CURRENT] = pair(); }\n#define CURRENT value\nint f(int value) { return /*raw*/CURRENT; }",
+        cpp,
+    );
+}
+
+fn assert_c_macro_tokens(code: &str, grammar: Language) {
+    let tree = parse_tree(code.as_bytes(), grammar);
+    let root = tree.root_node();
+    let _scope = super::super::c_identifier_macros::FileScope::enter(root, code.as_bytes());
+    for (marker, expected) in [("/*use*/", Some("value")), ("/*raw*/", None)] {
+        for (offset, _) in code.match_indices(marker) {
+            let start = offset + marker.len();
+            let node = root
+                .descendant_for_byte_range(start, start + "CURRENT".len())
+                .unwrap();
+            assert_eq!(node.utf8_text(code.as_bytes()).unwrap(), "CURRENT");
+            assert_eq!(
+                super::super::c_identifier_macros::operand(node).as_deref(),
+                expected,
+                "at {start} in {code}"
+            );
+        }
+    }
+}
