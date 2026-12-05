@@ -2001,6 +2001,258 @@ fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option
     cfg.node_weight(inst.cfg_node)?.decl_type.clone()
 }
 
+/// Whether `inst` binds a Rust `let x: T = ...` whose annotation `T`, or a
+/// `let x = y as T` whose cast target `T`, is a primitive integer, float or
+/// `bool` (`let n: u32 = raw.parse().unwrap_or(5)`).  The compiler checks
+/// the annotation and the cast, so the bound value has that type
+/// whatever its initialiser is, and its `Display` text is digits, a sign, a
+/// decimal point, `inf`, `NaN`, `true` or `false`.  Phis are left out: one
+/// anchored at the declaration's node merges the earlier bindings of the
+/// name, not the declared value.
+pub(crate) fn rust_declared_scalar_binding(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    if inst.var_name.is_none() || matches!(inst.op, SsaOp::Phi(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    match node.decl_type {
+        Some(TypeKind::Int) | Some(TypeKind::Bool) if node.taint.defines == inst.var_name => {
+            node.decl_type.clone()
+        }
+        _ => None,
+    }
+}
+
+/// Sink classes a Rust value of a declared primitive number or `bool` type
+/// cannot drive.  SSRF stays out: a decimal number is a valid IPv4 host
+/// (`http://2130706433/`).
+pub(crate) const RUST_DECLARED_SCALAR_SAFE_CAPS: crate::labels::Cap = crate::labels::Cap::SQL_QUERY
+    .union(crate::labels::Cap::SHELL_ESCAPE)
+    .union(crate::labels::Cap::FILE_IO)
+    .union(crate::labels::Cap::HTML_ESCAPE);
+
+/// Whether `v` holds only the printed form of Rust values with a declared
+/// primitive number or `bool` type ([`rust_declared_scalar_binding`]): such
+/// a binding, or a value composed of operands that all qualify and literals
+/// ([`crate::cfg::CallMeta::rust_composes_uses`]: `format!("LIMIT {}", n)`,
+/// `(page - 1) * size`).
+pub(crate) fn rust_value_prints_declared_scalars(v: SsaValue, ssa: &SsaBody, cfg: &Cfg) -> bool {
+    prints_declared_scalars(v, ssa, cfg, 0, &mut 64)
+}
+
+fn prints_declared_scalars(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if let SsaOp::Phi(ops) = &inst.op {
+        // The value an `if` or `match` arm picks: every arm must qualify.
+        return depth < 4
+            && !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops
+                .iter()
+                .all(|(_, a)| prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining));
+    }
+    if rust_declared_scalar_binding(inst, cfg).is_some() {
+        return true;
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if depth >= 4 || !node.call.rust_composes_uses || node.taint.defines != inst.var_name {
+        return false;
+    }
+    let operands: Vec<SsaValue> = match &inst.op {
+        SsaOp::Assign(uses) => uses.iter().copied().collect(),
+        SsaOp::Call {
+            args,
+            receiver: None,
+            ..
+        } => args.iter().flatten().copied().collect(),
+        _ => return false,
+    };
+    // The macro's own name is recorded as a use of the node; it is the
+    // callee, not an operand.
+    let callee = node.call.callee.as_deref();
+    !operands.is_empty()
+        && operands.iter().all(|a| {
+            inst_defining(*a, ssa).is_some_and(|d| match &d.op {
+                SsaOp::Const(_) => true,
+                SsaOp::Param { .. } => callee.is_some() && d.var_name.as_deref() == callee,
+                _ => prints_declared_scalars(*a, ssa, cfg, depth + 1, remaining),
+            })
+        })
+}
+
+/// Most operands a phi may join for the Rust value facts to look through
+/// it: one per arm of the largest value `match` the lowering splits.
+const MAX_JOINED_ARMS: usize = 64;
+
+/// Whether the Rust value `v` cannot begin with `-`: it is bound by an
+/// immutable `let` whose value is a literal, a `format!` with a literal head
+/// or a canonicalised path ([`crate::cfg::CallMeta::rust_dash_free_binding`]),
+/// by an immutable copy of such a value
+/// ([`crate::cfg::CallMeta::rust_copy_binding`]), or by a phi whose every
+/// operand qualifies (the arms of such a `let x = match ..`).  A slice, a
+/// mutable binding or any other definition is not proven.
+fn rust_value_cannot_start_with_dash(
+    v: SsaValue,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let Some(inst) = inst_defining(v, ssa) else {
+        return false;
+    };
+    if let SsaOp::Phi(ops) = &inst.op {
+        return !ops.is_empty()
+            && ops.len() <= MAX_JOINED_ARMS
+            && ops.iter().all(|(_, a)| {
+                rust_value_cannot_start_with_dash(*a, ssa, cfg, depth + 1, remaining)
+            });
+    }
+    let Some(node) = cfg.node_weight(inst.cfg_node) else {
+        return false;
+    };
+    if inst.var_name.is_none() || node.taint.defines != inst.var_name {
+        return false;
+    }
+    if node.call.rust_dash_free_binding {
+        return true;
+    }
+    match &inst.op {
+        SsaOp::Assign(uses) if node.call.rust_copy_binding && uses.len() == 1 => {
+            rust_value_cannot_start_with_dash(uses[0], ssa, cfg, depth + 1, remaining)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the operand `v` of the Rust spawn `sink`, which takes caller
+/// data only as argv words ([`crate::cfg::CallMeta::argv_only_spawn`]),
+/// cannot begin with `-`.  The value must be bound to such text
+/// ([`rust_value_cannot_start_with_dash`]), and so must each name the spawn
+/// reads in its place.  Copy propagation folds a statement that reads one
+/// name and carries no label (`let q = &p[5..];`) into that name, so the
+/// operand `p` can stand for a slice of it: every name derived from `v`'s
+/// name that way and read by the spawn must be bound only to dash-free
+/// values or to copies of them.
+pub(crate) fn rust_argv_word_cannot_start_with_dash(
+    v: SsaValue,
+    sink: &crate::cfg::NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+) -> bool {
+    // This conservative alias proof walks the CFG. Keep a fixed bound on
+    // work per sink and retain the finding in larger bodies.
+    if cfg.node_count() > 256 || !rust_value_cannot_start_with_dash(v, ssa, cfg, 0, &mut 64) {
+        return false;
+    }
+    let Some(root) = inst_defining(v, ssa).and_then(|i| i.var_name.as_deref()) else {
+        return false;
+    };
+    let mut derived: Vec<&str> = vec![root];
+    let mut i = 0;
+    while i < derived.len() {
+        if derived.len() > 16 {
+            return false;
+        }
+        let src = derived[i];
+        for n in cfg.node_weights() {
+            if let (Some(d), [u]) = (n.taint.defines.as_deref(), n.taint.uses.as_slice())
+                && u == src
+                && n.taint.labels.is_empty()
+                && !std::ptr::eq(n, sink)
+                && !derived.contains(&d)
+            {
+                derived.push(d);
+            }
+        }
+        i += 1;
+    }
+    let mut read = sink
+        .taint
+        .uses
+        .iter()
+        .filter(|u| derived.contains(&u.as_str()))
+        .peekable();
+    let mut remaining = 64;
+    read.peek().is_some() && read.all(|u| name_bound_dash_free(u, sink, cfg, 0, &mut remaining))
+}
+
+/// Whether each statement of the body other than `sink` that binds `name`
+/// binds it to a value that cannot begin with `-` or to a copy of a name
+/// that qualifies, and at least one does.
+fn name_bound_dash_free(
+    name: &str,
+    sink: &crate::cfg::NodeInfo,
+    cfg: &Cfg,
+    depth: u32,
+    remaining: &mut usize,
+) -> bool {
+    if depth > 4 || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    let mut defs = cfg
+        .node_weights()
+        .filter(|n| {
+            !std::ptr::eq(*n, sink)
+                && (n.taint.defines.as_deref() == Some(name)
+                    || n.taint.extra_defines.iter().any(|d| d == name))
+        })
+        .peekable();
+    defs.peek().is_some()
+        && defs.all(|n| {
+            n.taint.defines.as_deref() == Some(name)
+                && (n.call.rust_dash_free_binding
+                    || (n.call.rust_copy_binding
+                        && matches!(n.taint.uses.as_slice(), [src]
+                            if name_bound_dash_free(src, sink, cfg, depth + 1, remaining))))
+        })
+}
+
+/// The instruction that defines `v`.
+fn inst_defining(v: SsaValue, ssa: &SsaBody) -> Option<&SsaInst> {
+    let block = ssa.block(ssa.def_of(v).block);
+    if block.phis.len() + block.body.len() > 256 {
+        return None;
+    }
+    block
+        .phis
+        .iter()
+        .chain(block.body.iter())
+        .find(|inst| inst.value == v)
+}
+
+/// Declared type of a Rust `let` that lowers to an `Assign`: an annotation
+/// (`let s: String = t;`) or a cast (`let c = n as u8 as char`).  The
+/// operands say nothing about that type, so it is not copied from them.
+fn rust_assign_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option<TypeKind> {
+    if lang != Some(Lang::Rust) || inst.var_name.is_none() || !matches!(inst.op, SsaOp::Assign(_)) {
+        return None;
+    }
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.taint.defines != inst.var_name {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
 fn is_pathlib_binding(inst: &SsaInst, cfg: &Cfg) -> bool {
     inst.var_name.is_some()
         && cfg.node_weight(inst.cfg_node).is_some_and(|node| {
@@ -2047,6 +2299,18 @@ pub fn analyze_types_with_param_types(
                 continue;
             }
             if let Some(dt) = go_binding_decl_type(inst, cfg, lang) {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            // Rust `let active: bool = flag == "1";` lowers to an `Assign`,
+            // which the call arm below never types from the annotation.
+            if lang == Some(Lang::Rust)
+                && let Some(dt) = rust_declared_scalar_binding(inst, cfg)
+            {
+                facts.insert(inst.value, TypeFact::from_kind(dt));
+                continue;
+            }
+            if let Some(dt) = rust_assign_decl_type(inst, cfg, lang) {
                 facts.insert(inst.value, TypeFact::from_kind(dt));
                 continue;
             }
@@ -2417,13 +2681,16 @@ pub fn analyze_types_with_param_types(
                 // Preserve the Int fact pinned by the numeric-length-access
                 // detector in the first pass, copy propagation would replace
                 // it with the receiver's (usually Unknown) type and defeat the
-                // whole point of the accessor rule.  A Go declared binding
-                // type is kept for the same reason.
+                // whole point of the accessor rule.  A Go or Rust declared
+                // binding type is kept for the same reason.
                 if cfg
                     .node_weight(inst.cfg_node)
                     .is_some_and(|ni| ni.is_numeric_length_access)
                     || is_pathlib_binding(inst, cfg)
                     || go_binding_decl_type(inst, cfg, lang).is_some()
+                    || (lang == Some(Lang::Rust)
+                        && rust_declared_scalar_binding(inst, cfg).is_some())
+                    || rust_assign_decl_type(inst, cfg, lang).is_some()
                 {
                     continue;
                 }

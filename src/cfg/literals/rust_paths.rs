@@ -121,12 +121,12 @@ fn pattern_has_mut(pattern: Node) -> bool {
 /// `std::path::*` glob is the only glob) and no item of the file is itself
 /// called `Path`.
 #[derive(Clone, Copy, Default)]
-struct StdPathNames {
+pub(in crate::cfg) struct StdPathNames {
     path: bool,
     path_buf: bool,
 }
 
-fn std_path_names(root: Node, code: &[u8]) -> StdPathNames {
+pub(in crate::cfg) fn std_path_names(root: Node, code: &[u8]) -> StdPathNames {
     #[derive(Default)]
     struct Seen {
         std_binding: bool,
@@ -191,7 +191,12 @@ fn std_path_names(root: Node, code: &[u8]) -> StdPathNames {
 
 /// The `(bound name, full path)` pairs a `use` tree brings into scope; a
 /// glob binds `*`.  `use a::{b, c as d}` gives `(b, a::b)` and `(d, a::c)`.
-pub(super) fn use_bindings(n: Node, prefix: &str, code: &[u8], out: &mut Vec<(String, String)>) {
+pub(in crate::cfg) fn use_bindings(
+    n: Node,
+    prefix: &str,
+    code: &[u8],
+    out: &mut Vec<(String, String)>,
+) {
     let join = |p: &str, rest: &str| {
         if p.is_empty() {
             rest.to_string()
@@ -413,7 +418,7 @@ fn is_conversion_of(n: Node, name: &str, code: &[u8], depth: u32) -> bool {
 /// A `Path` built from a value: `std::path::Path::new(x)` or
 /// `std::path::PathBuf::from(x)`, or the unqualified form when the file's
 /// `Path` / `PathBuf` is the std type, optionally viewed through `as_path()`.
-fn is_std_path(n: Node, code: &[u8], names: StdPathNames, depth: u32) -> bool {
+pub(in crate::cfg) fn is_std_path(n: Node, code: &[u8], names: StdPathNames, depth: u32) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }

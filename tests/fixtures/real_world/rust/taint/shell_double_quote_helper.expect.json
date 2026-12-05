@@ -1,0 +1,24 @@
+{
+  "description": "A quoting helper that escapes single quotes but wraps the value in double quotes leaves command substitution open",
+  "tags": [
+    "taint",
+    "cmdi",
+    "rust"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "inside double quotes the shell still expands $(...) and backticks"
+    }
+  ]
+}

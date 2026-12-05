@@ -1,0 +1,36 @@
+{
+  "description": "An argv word sliced past its literal root reaches a fixed program; a reference to the whole rooted path does not",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "rust"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        8,
+        8
+      ],
+      "evidence_contains": [],
+      "notes": "the slice drops the /srv/files/ root, so the word is the caller's name"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        14,
+        14
+      ],
+      "evidence_contains": [],
+      "notes": "the word is the whole path, which begins with /",
+      "must_not_match": true
+    }
+  ]
+}

@@ -164,6 +164,15 @@ fn macro_cannot_return(m: Node, code: &[u8], rebound: &[&[u8]]) -> bool {
 /// module.  Any other mention (a `use`, a path, a local or parameter of the
 /// same name, a macro token) leaves the function out.
 fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
+    resolved_functions(root, code, returns_only_literals)
+}
+
+/// Functions accepted by `qualifies` whose plain calls resolve uniquely in the file.
+pub(in crate::cfg) fn resolved_functions(
+    root: Node,
+    code: &[u8],
+    qualifies: impl Fn(Node, &[u8], &[&[u8]]) -> bool,
+) -> HashSet<String> {
     let mut functions: Vec<Node> = Vec::new();
     // Every name a `macro_rules!` defines or a `use` mentions: a standard
     // macro name among them may stand for another macro in this file.
@@ -194,16 +203,46 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
     }
     let mut candidates: HashMap<&[u8], Node> = HashMap::new();
     for &f in &functions {
+        // cfg can remove a declaration, and an attribute macro can replace
+        // it. An outer binding may then be the one reached by a plain call.
+        let uncertain_item =
+            std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
+                .filter(|n| !n.is_extra())
+                .take_while(|n| n.kind() == "attribute_item")
+                .any(|item| {
+                    !matches!(
+                        item.named_child(0)
+                            .and_then(|a| a.named_child(0))
+                            .and_then(|n| n.utf8_text(code).ok()),
+                        Some(
+                            "inline"
+                                | "cold"
+                                | "must_use"
+                                | "doc"
+                                | "allow"
+                                | "warn"
+                                | "deny"
+                                | "forbid"
+                                | "expect"
+                                | "deprecated"
+                                | "track_caller"
+                        )
+                    )
+                });
+        if uncertain_item {
+            continue;
+        }
         let scope_ok = f.parent().is_some_and(|p| match p.kind() {
             "source_file" | "block" => true,
             "declaration_list" => p.parent().is_some_and(|m| m.kind() == "mod_item"),
             _ => false,
         });
-        if scope_ok && returns_only_literals(f, code, &rebound) {
+        if scope_ok && qualifies(f, code, &rebound) {
             let Some(name) = f.child_by_field_name("name") else {
                 continue;
             };
-            candidates.insert(&code[name.byte_range()], f);
+            let spelling = &code[name.byte_range()];
+            candidates.insert(spelling.strip_prefix(b"r#").unwrap_or(spelling), f);
         }
     }
     if candidates.is_empty() {
@@ -215,13 +254,14 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
     while let Some(n) = stack.pop() {
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
-        // Value names are identifiers wherever they occur, macro token
-        // trees included.  A type or a field of the same name is another
-        // namespace.
-        if n.kind() != "identifier" {
+        // A shorthand struct pattern binds the field name in the value
+        // namespace, just like an ordinary identifier pattern.
+        if !matches!(n.kind(), "identifier" | "shorthand_field_identifier") {
             continue;
         }
-        let text = &code[n.byte_range()];
+        // A raw identifier and its plain spelling name the same value.
+        let spelling = &code[n.byte_range()];
+        let text = spelling.strip_prefix(b"r#").unwrap_or(spelling);
         let Some(&func) = candidates.get(text) else {
             continue;
         };
@@ -230,9 +270,9 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
         }
     }
     candidates
-        .into_keys()
-        .filter(|name| !rejected.contains(name))
-        .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_string))
+        .into_iter()
+        .filter(|(name, _)| !rejected.contains(name))
+        .filter_map(|(_, f)| text_of(f.child_by_field_name("name")?, code))
         .collect()
 }
 
