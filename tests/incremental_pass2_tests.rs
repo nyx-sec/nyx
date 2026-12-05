@@ -621,6 +621,50 @@ func (c *Catalog) issue(input string) (Choice,error) {
         ),
         1,
     );
+    // A recovered panic returns the zero record without an explicit return.
+    let recovered = r#"package provider
+type Choice struct { Label string; Note string }
+type Catalog struct{}
+func (c *Catalog) Lookup(input string) (Choice,error) {
+    defer func() { recover() }()
+    if input == "" { panic("empty") }
+    return Choice{Label:"available", Note:input}, nil
+}
+"#;
+    check(recovered, 1);
+    check(&recovered.replace("Label:\"available\"", "Label:\"\""), 0);
+
+    // Go discards carriage returns in raw string literals.
+    let raw = branches.replace("Label:\"standard\", Note", "Label:`ready\rset`, Note");
+    check(
+        &raw.replace("Label:\"standard\"", "Label:\"ready\\rset\""),
+        1,
+    );
+    check(&raw.replace("Label:\"standard\"", "Label:\"readyset\""), 0);
+
+    let record = "type Choice struct {Label string; Note string}";
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{}\n",
+    );
+    let sibling = branches
+        .replace(record, "")
+        .replace("type Catalog struct{}", "");
+    check(&sibling, 0);
+    check(
+        &sibling.replace("output.Note = input", "output.Label = input"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{ delegate interface{ issue(string) (Choice,error) } }\n",
+    );
+    check(
+        &sibling.replace("return c.issue(input)", "return c.delegate.issue(input)"),
+        1,
+    );
+    project.write("provider/types.go", "package provider\n");
+
     let mutable = r#"package provider
 type Catalog struct{}
 type Choice struct{ Label string; Note string }
@@ -761,4 +805,82 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
         1,
     );
     check(&format!("\u{feff}//go:build cgo\n\n{provider}"), 1);
+}
+
+#[test]
+fn go_vendored_return_fields_follow_the_selected_provider() {
+    let _guard = lock();
+    let project = Project::empty();
+    let dep = "vendor/depot.test/catalog/provider";
+    std::fs::create_dir_all(project.root.join(dep)).unwrap();
+    std::fs::create_dir(project.root.join("registry")).unwrap();
+    std::fs::create_dir_all(project.root.join("vendor/github.com/gorilla/sessions")).unwrap();
+    project.write(
+        "vendor/github.com/gorilla/sessions/store.go",
+        "package sessions\ntype Session struct { Values map[interface{}]interface{} }\n",
+    );
+    project.write("go.mod", "module depot.test/desk\n\ngo 1.22\n\nrequire (\n depot.test/catalog v1.0.0\n github.com/gorilla/sessions v1.2.2\n)\n");
+    let manifest = "# depot.test/catalog v1.0.0\n## explicit\ndepot.test/catalog/provider\n# github.com/gorilla/sessions v1.2.2\n## explicit\ngithub.com/gorilla/sessions\n";
+    project.write("vendor/modules.txt", manifest);
+    project.write(
+        "registry/note.go",
+        r#"package registry
+import "github.com/gorilla/sessions"
+func Note(s *sessions.Session, value string) { s.Values[value] = "held" }
+"#,
+    );
+    project.write("desk.go", r#"package desk
+import ("net/http"; "github.com/gorilla/sessions"; "depot.test/catalog/provider"; "depot.test/desk/registry")
+type Site struct { Desk *inventory.Desk }
+func (h *Site) Bucket(r *http.Request, s *sessions.Session) {
+    input := r.FormValue("bucket")
+    record, err := h.Desk.Reserve(input)
+    if err != nil { return }
+    registry.Note(s, record.Bucket)
+}
+func (h *Site) Memo(r *http.Request, s *sessions.Session) {
+    input := r.FormValue("memo")
+    record, err := h.Desk.Reserve(input)
+    if err != nil { return }
+    registry.Note(s, record.Memo)
+}
+"#);
+    let provider = r#"package inventory
+type Desk struct{}
+type Slot struct { Bucket string; Memo string }
+func (*Desk) Reserve(input string) (Slot,error) { return Slot{Bucket:"common", Memo:input},nil }
+"#;
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let pool = Indexer::init(&project.db).unwrap();
+    let check = |code: &str, lines: &[u32]| {
+        project.write(&format!("{dep}/desk.go"), code);
+        let indexed =
+            scan_with_index_parallel("go-vendor-fields", pool.clone(), &cfg, false, &project.root)
+                .unwrap();
+        let full = nyx_scanner::scan_no_index(&project.root, &cfg).unwrap();
+        assert_same(&full, &indexed, &project.root, "vendored returned fields");
+        let mut actual: Vec<_> = full
+            .iter()
+            .filter(|f| f.id.starts_with("taint-trust-boundary"))
+            .map(|f| f.evidence.as_ref().unwrap().source.as_ref().unwrap().line)
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, lines);
+    };
+    check(provider, &[11]);
+    check(
+        &provider.replace(
+            "Bucket:\"common\", Memo:input",
+            "Bucket:input, Memo:\"common\"",
+        ),
+        &[5],
+    );
+    project.write(
+        "vendor/modules.txt",
+        &manifest.replace("depot.test/catalog/provider\n", ""),
+    );
+    check(provider, &[5, 11]);
+    project.write("vendor/modules.txt", manifest);
+    check(provider, &[11]);
 }

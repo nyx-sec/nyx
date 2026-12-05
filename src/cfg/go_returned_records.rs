@@ -43,12 +43,14 @@ impl<'a, 't> Functions<'a, 't> {
             return None;
         }
         let mut fixed: Option<Literals> = None;
+        let mut may_recover = false;
         let mut pending = vec![body];
         while let Some(n) = pending.pop() {
             *budget = budget.checked_sub(1)?;
             if n.kind() == "func_literal" {
                 continue;
             }
+            may_recover |= n.kind() == "defer_statement";
             if n.kind() == "return_statement" {
                 let values = self.items(n.named_child(0)?);
                 let value = *values.first()?;
@@ -81,7 +83,17 @@ impl<'a, 't> Functions<'a, 't> {
                 pending.extend(n.named_children(&mut n.walk()).filter(|c| !c.is_extra()));
             }
         }
-        Some((fixed?, results.len()))
+        let mut fixed = fixed?;
+        if may_recover {
+            // A deferred call can recover a panic before a return sets the
+            // unnamed results. Only an empty string agrees with the zero record.
+            for literal in fixed.values_mut() {
+                if literal.as_deref() != Some("") {
+                    *literal = None;
+                }
+            }
+        }
+        Some((fixed, results.len()))
     }
 
     fn local_method(&self, caller: Node<'t>, call: Node<'t>) -> Option<Node<'t>> {
@@ -89,7 +101,7 @@ impl<'a, 't> Functions<'a, 't> {
         let name = node_str(fun.child_by_field_name("field")?, self.model.code)?;
         let receiver = self
             .model
-            .concrete_method_receiver(call, self.package, true)
+            .concrete_method_receiver(call, self.package, true, None)
             .or_else(|| {
                 // The receiver's concrete type may be declared in a sibling source.
                 // Only use the declared receiver of this very method for that case.

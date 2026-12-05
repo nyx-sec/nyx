@@ -246,12 +246,12 @@ impl<'de> Deserialize<'de> for AsciiSet {
 
 /// The value of a Go string literal given as the text the CFG records for it:
 /// the source text between the quotes, with `is_raw` set for a backtick
-/// literal (whose text is already its value).  An interpreted literal's
+/// literal (which discards carriage returns). An interpreted literal's
 /// escapes are read for the single-character forms and for byte escapes below
 /// 0x80; any other escape returns `None` rather than guess.
 pub fn go_literal_value(text: &str, is_raw: bool) -> Option<String> {
     if is_raw {
-        return Some(text.to_string());
+        return Some(text.replace('\r', ""));
     }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -1733,6 +1733,7 @@ mod tests {
         assert_eq!(go_literal_value("\\x41", false).as_deref(), Some("A"));
         assert_eq!(go_literal_value("\\xff", false), None);
         assert_eq!(go_literal_value("\\\\", true).as_deref(), Some("\\\\"));
+        assert_eq!(go_literal_value("a\rb", true).as_deref(), Some("ab"));
         assert_eq!(go_literal_value("a\\", false), None);
     }
 }
