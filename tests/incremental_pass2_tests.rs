@@ -490,6 +490,7 @@ fn go_session_tracks_key_or_claim_and_sibling_store_type() {
         for (i, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
             if line.ends_with("// request-selected key")
                 || line.ends_with("// unverified session claim")
+                || line.ends_with("// untrusted session value")
             {
                 expected.push((name.to_string(), i + 1));
             }
