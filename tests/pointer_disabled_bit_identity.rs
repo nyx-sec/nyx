@@ -23,7 +23,7 @@ mod common;
 use common::scan_fixture_dir;
 use nyx_scanner::utils::config::AnalysisMode;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Process-wide guard: env-var writes from one test thread would race
@@ -69,15 +69,17 @@ type FindingId = (String, usize, usize, String);
 fn collect_finding_ids(fixture: &str) -> BTreeSet<FindingId> {
     let dir = fixture_path(fixture);
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let fixture_root = Path::new(env!("NYX_TEST_DATA_ROOT"));
     diags
         .into_iter()
         .map(|d| {
-            let rel = d
-                .path
-                .strip_prefix(manifest_dir)
-                .map(|s| s.trim_start_matches('/').to_string())
-                .unwrap_or(d.path);
+            let rel = Path::new(&d.path)
+                .strip_prefix(fixture_root)
+                .expect("finding outside the test fixture root")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             (rel, d.line, d.col, d.id)
         })
         .collect()
