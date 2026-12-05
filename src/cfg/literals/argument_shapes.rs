@@ -380,7 +380,7 @@ pub(in crate::cfg) fn extract_c_arg_shapes(call_node: Node, code: &[u8]) -> (u64
 /// Whether `node` is a C / C++ operator whose operand is never evaluated:
 /// `sizeof`, `alignof`, `offsetof`, `decltype` and GNU `typeof`, including
 /// the spellings the grammar parses as calls (`__alignof__(*p)`).
-pub(in crate::cfg) fn is_c_unevaluated_operand(node: Node, code: &[u8]) -> bool {
+pub(crate) fn is_c_unevaluated_operand(node: Node, code: &[u8]) -> bool {
     match node.fkind() {
         "sizeof_expression" | "alignof_expression" | "offsetof_expression" | "decltype" => true,
         "call_expression" | "macro_type_specifier" => node
