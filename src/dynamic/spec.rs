@@ -471,6 +471,10 @@ impl HarnessSpec {
         diag: &Diag,
         ctx: &SpecDerivationCtx,
     ) -> Vec<(SpecCandidate, SpecScore)> {
+        // SQL construction carries no database operation to verify.
+        if diag.id == crate::cfg::rust_sql_text::RULE {
+            return Vec::new();
+        }
         let Some(evidence) = diag.evidence.as_ref() else {
             return Vec::new();
         };

@@ -81,6 +81,7 @@ pub use registry::{lookup, param_config};
 pub use runtime_rules::{
     LangAnalysisRules, build_lang_rules, framework_rules_for_lang_pub, lookup_receiver_validator,
 };
+pub(crate) use rust::request_text_source as rust_request_text_source;
 pub use sources::{Sensitivity, SourceKind, infer_source_kind, severity_for_source_kind};
 pub use sources::{env_var_holds_remote_input, unproven_source_caps};
 pub use types::{

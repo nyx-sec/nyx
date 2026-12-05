@@ -123,6 +123,7 @@ struct FileScope {
     uses: RustUseMap,
     inline_uses: BTreeMap<usize, RustUseMap>,
     may_shadow_format: bool,
+    text_fields: BTreeSet<(String, String)>,
     /// Names of the types and modules the file defines itself, in any of its
     /// inline modules.  Such a name shadows a glob import of the same name,
     /// and a path that starts at one of the file's modules is the project's
@@ -155,7 +156,8 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
     let mut own_items = BTreeSet::new();
     let mut inline_uses = BTreeMap::new();
     collect_own_items(tree.root_node(), code, &mut own_items, &mut inline_uses);
-    let scope = FileScope {
+    let mut scope = FileScope {
+        text_fields: BTreeSet::new(),
         may_shadow_format: !uses.wildcards.is_empty()
             || uses.aliases.contains_key("format")
             || code.windows(11).any(|w| w == b"macro_rules")
@@ -166,7 +168,98 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
         own_items,
         inline_uses,
     };
+    scope.text_fields = request_string_fields(tree.root_node(), code, &scope);
     FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
+}
+
+/// Fields of locally declared request wrappers that contain standard string
+/// values. A project collection can implement a same-named getter that returns
+/// a fixed value independently of its receiver.
+fn request_string_fields(root: Node, code: &[u8], scope: &FileScope) -> BTreeSet<(String, String)> {
+    let mut fields = BTreeSet::new();
+    let mut cursor = root.walk();
+    for item in root
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "struct_item")
+    {
+        let Some(owner) = item
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(code).ok())
+            .filter(|n| n.ends_with("Request"))
+        else {
+            continue;
+        };
+        let Some(body) = item.child_by_field_name("body") else {
+            continue;
+        };
+        let mut cursor = body.walk();
+        for field in body.named_children(&mut cursor) {
+            let Some(ty) = field.child_by_field_name("type") else {
+                continue;
+            };
+            let Some(name) = field
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(code).ok())
+            else {
+                continue;
+            };
+            if string_field_type(ty, code, scope) {
+                fields.insert((owner.to_owned(), name.to_owned()));
+            }
+        }
+    }
+    fields
+}
+
+fn string_field_type(ty: Node, code: &[u8], scope: &FileScope) -> bool {
+    let string = |n: Node| {
+        n.utf8_text(code)
+            .ok()
+            .is_some_and(super::language::rust_returns::standard_string_type)
+    };
+    if string(ty) {
+        return true;
+    }
+    let Some(head) = ty
+        .child_by_field_name("type")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some(args) = ty.child_by_field_name("type_arguments") else {
+        return false;
+    };
+    match args.named_child_count() {
+        1 => {
+            args.named_child(0).is_some_and(string)
+                && (resolves_to(
+                    scope,
+                    &scope.uses,
+                    head,
+                    &["std::option::Option", "core::option::Option"],
+                ) || head == "Option"
+                    && !scope.own_items.contains(head)
+                    && !scope.uses.aliases.contains_key(head))
+        }
+        2 => {
+            args.named_child(1).is_some_and(string)
+                && resolves_to(
+                    scope,
+                    &scope.uses,
+                    head,
+                    &["std::collections::HashMap", "std::collections::BTreeMap"],
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn has_string_field(owner: &str, field: &str) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        scope
+            .text_fields
+            .contains(&(owner.to_owned(), field.to_owned()))
+    })
 }
 
 /// Imports of known concrete request types cannot introduce an extension
@@ -190,17 +283,20 @@ pub(super) fn known_match_import(path: &str) -> bool {
     })
 }
 
+pub(super) fn unshadowed_format(node: Node<'_>, code: &[u8]) -> bool {
+    node.kind() == "macro_invocation"
+        && !FILE_SCOPE.with(|c| c.borrow().may_shadow_format)
+        && super::rust_std_names::match_format_available()
+        && node
+            .child_by_field_name("macro")
+            .and_then(|n| n.utf8_text(code).ok())
+            == Some("format")
+}
+
 /// A single `format!("...{}...", value)`. The macro identifier occupies
 /// no operand position and the format string reads no implicit variable.
 pub(super) fn plain_format_macro(node: Node<'_>, code: &[u8]) -> bool {
-    if node.kind() != "macro_invocation"
-        || FILE_SCOPE.with(|c| c.borrow().may_shadow_format)
-        || !super::rust_std_names::match_format_available()
-        || node
-            .child_by_field_name("macro")
-            .and_then(|n| n.utf8_text(code).ok())
-            != Some("format")
-    {
+    if !unshadowed_format(node, code) {
         return false;
     }
     let Some(tokens) = node.named_child(1).filter(|n| n.kind() == "token_tree") else {

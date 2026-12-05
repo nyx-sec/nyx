@@ -3269,6 +3269,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         declares_string_return: false,
+        rust_forwards_text: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3427,6 +3428,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         declares_string_return: false,
+        rust_forwards_text: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,

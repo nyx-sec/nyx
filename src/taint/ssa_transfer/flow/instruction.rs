@@ -1186,10 +1186,13 @@ fn rust_rooted_format_path(
             return;
         };
         if abs.get(leaf).path.dotdot == crate::abstract_interp::Tri::No
-            && format
-                .accessors
-                .iter()
-                .all(|a| accessor_returns_string(a, transfer))
+            && format.accessors.iter().all(|a| {
+                crate::cfg::rust_format_dirs::accessor_returns_string(
+                    a,
+                    transfer.global_summaries,
+                    transfer.namespace,
+                )
+            })
         {
             let abs = Arc::make_mut(abs);
             let mut value = abs.get(inst.value);
@@ -1235,49 +1238,6 @@ fn rust_rooted_format_path(
         value.path = fact;
         abs.set(inst.value, value);
     }
-}
-
-/// Resolve inherent methods on a type from this file or an explicitly named
-/// sibling module. A same-name method in another module cannot vouch for the
-/// bytes an unknown `Display` implementation will write.
-fn accessor_returns_string(
-    accessor: &crate::cfg::rust_format_dirs::StringAccessor,
-    transfer: &SsaTaintTransfer,
-) -> bool {
-    use crate::ssa::type_facts::TypeKind;
-    use std::path::Path;
-    let Some(global) = transfer.global_summaries else {
-        return false;
-    };
-    let current = Path::new(transfer.namespace);
-    let mut components = accessor.receiver_type.rsplit("::");
-    let Some(owner) = components.next() else {
-        return false;
-    };
-    let qualified = format!("{owner}::{}", accessor.method);
-    let [key] = global.keys_qualified(Lang::Rust, &qualified) else {
-        return false;
-    };
-    let method_file = Path::new(&key.namespace);
-    let expected_module = match (components.next(), components.next(), components.next()) {
-        (None, None, None) => method_file == current,
-        (Some(module), Some("super"), None)
-            if !matches!(
-                current.file_stem().and_then(|n| n.to_str()),
-                Some("lib" | "main" | "mod")
-            ) =>
-        {
-            current.parent().is_some_and(|dir| {
-                method_file == dir.join(module).with_extension("rs")
-                    || method_file == dir.join(module).join("mod.rs")
-            })
-        }
-        _ => false,
-    };
-    expected_module
-        && global
-            .get_ssa(key)
-            .is_some_and(|s| s.return_type == Some(TypeKind::String))
 }
 
 /// Get all SSA values used by an instruction.
