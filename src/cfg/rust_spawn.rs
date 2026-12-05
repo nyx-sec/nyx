@@ -30,8 +30,8 @@ const START_METHODS: &[&str] = &["output", "status", "spawn"];
 pub(super) enum ArgvUse {
     /// Option-like words may change the operation.
     CheckOptions,
-    /// Even option-like words only affect the utility's output.
-    OutputOnly,
+    /// The program only prints its operands, or the complete argv is fixed by the code.
+    NoCommandInput,
 }
 
 /// Return the argv semantics when `root` starts at least one process through a builder chain
@@ -58,7 +58,7 @@ pub(in crate::cfg) fn spawn_argv_use(
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
     }
-    let mut usage = ArgvUse::OutputOnly;
+    let mut usage = ArgvUse::NoCommandInput;
     let mut chain_ids = rustc_hash::FxHashSet::default();
     for &call in &calls {
         let Some(program) = command_new_program(call, code) else {
@@ -70,10 +70,11 @@ pub(in crate::cfg) fn spawn_argv_use(
         if !is_argv_only_program(&program) {
             return None;
         }
-        if !is_output_only_program(&program) {
+        let (ids, fixed_choice) = started_chain(call, code)?;
+        if !is_output_only_program(&program) && !fixed_choice {
             usage = ArgvUse::CheckOptions;
         }
-        chain_ids.extend(started_chain(call, code)?);
+        chain_ids.extend(ids);
     }
     if chain_ids.is_empty() {
         return None;
@@ -167,7 +168,9 @@ fn plain_string_literal(lit: Node, code: &[u8]) -> Option<String> {
 /// starts the process, or `None` when the chain calls anything else before
 /// the start or does not start the process in this expression (it is bound
 /// to a variable or passed on).
-fn started_chain(new_call: Node, code: &[u8]) -> Option<Vec<usize>> {
+fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
+    let mut has_choice = false;
+    let mut all_fixed = true;
     let mut ids = vec![new_call.id()];
     let mut cur = new_call;
     loop {
@@ -186,13 +189,24 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<Vec<usize>> {
                 })?;
                 ids.push(call.id());
                 if START_METHODS.contains(&method) {
-                    return Some(ids);
+                    return (!has_choice || all_fixed).then_some((ids, has_choice));
                 }
                 if !ARGV_METHODS.contains(&method) {
                     return None;
                 }
-                if matches!(method, "arg" | "args") && !takes_plain_words(call) {
-                    return None;
+                if matches!(method, "arg" | "args") {
+                    let arg = only_child(call.child_by_field_name("arguments")?)?;
+                    if matches!(arg.fkind(), "if_expression" | "match_expression") {
+                        if !fixed_choice_words(arg, method == "args") {
+                            return None;
+                        }
+                        has_choice = true;
+                    } else {
+                        if !is_plain_word(arg, true, 0) {
+                            return None;
+                        }
+                        all_fixed &= literal_words(arg, method == "args");
+                    }
                 }
                 cur = call;
             }
@@ -201,24 +215,55 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<Vec<usize>> {
     }
 }
 
-/// Whether the single argument of an `.arg(..)` / `.args(..)` call is a
-/// name, a literal, a reference to one, or an array of those, so each word
-/// the child receives is the value of a name or a literal.  A word computed
-/// in place (`.arg(path.file_name().unwrap())`) is a different value from
-/// the name it reads, which the proofs about that name do not cover.
-fn takes_plain_words(call: Node) -> bool {
-    let Some(args) = call.child_by_field_name("arguments") else {
+fn only_child(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    let mut children = node.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let first = children.next()?;
+    children.next().is_none().then_some(first)
+}
+
+/// A selector can depend on a request while every possible argv value is
+/// fixed by the program. Keep calls inside the selector visible to the
+/// enclosing sink check; macros and closures hide their contents from it.
+fn fixed_choice_words(expr: Node, array: bool) -> bool {
+    if expr.has_error() {
         return false;
+    }
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        if matches!(
+            node.fkind(),
+            "macro_invocation" | "closure_expression" | "label"
+        ) {
+            return false;
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    crate::cfg::language::rust_value_branch::value_tails(expr).is_some_and(|tails| {
+        !tails.is_empty() && tails.into_iter().all(|tail| literal_words(tail, array))
+    })
+}
+
+fn literal_words(expr: Node, array: bool) -> bool {
+    let expr = if expr.fkind() == "reference_expression" {
+        let Some(value) = expr.child_by_field_name("value") else {
+            return false;
+        };
+        value
+    } else {
+        expr
     };
-    let mut cursor = args.walk();
-    let named: Vec<Node> = args
-        .named_children(&mut cursor)
-        .filter(|n| !matches!(n.fkind(), "line_comment" | "block_comment"))
-        .collect();
-    let [arg] = named.as_slice() else {
-        return false;
-    };
-    is_plain_word(*arg, true, 0)
+    if array {
+        let mut cursor = expr.walk();
+        expr.fkind() == "array_expression"
+            && expr
+                .named_children(&mut cursor)
+                .filter(|c| !c.is_extra())
+                .all(|c| matches!(c.fkind(), "string_literal" | "raw_string_literal"))
+    } else {
+        matches!(expr.fkind(), "string_literal" | "raw_string_literal")
+    }
 }
 
 fn is_plain_word(e: Node, array_ok: bool, depth: u32) -> bool {

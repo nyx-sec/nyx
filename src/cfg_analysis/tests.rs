@@ -876,6 +876,40 @@ fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
 }
 
 #[test]
+fn rust_spawn_with_inline_argv_choices() {
+    let sources = [
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" })"#,
+            false,
+        ),
+        (
+            r#".args(match req.param("view") { "a" => ["-t", "."], _ => ["-r", "."] })"#,
+            false,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { req.param("word") } else { "-r" })"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" }).arg(req.param("word"))"#,
+            true,
+        ),
+    ];
+    for (args, warn) in sources {
+        let src = format!(
+            r#"use std::process::Command; fn handle(req: &Request) {{
+                let _ = Command::new("ls"){args}.output();
+            }}"#
+        );
+        assert_eq!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            warn,
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
     // `7 * 6 > 40` always holds, so the request arm is dead.
     let src = br#"
