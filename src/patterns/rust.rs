@@ -544,7 +544,7 @@ fn type_path(ty: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
 #[path = "rust_vector_init.rs"]
 mod vector_init;
 
-fn usize_literal(n: Node, bytes: &[u8]) -> Option<u128> {
+fn usize_literal(n: tree_sitter::Node, bytes: &[u8]) -> Option<u128> {
     if n.kind() != "integer_literal" {
         return None;
     }
