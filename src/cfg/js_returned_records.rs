@@ -12,7 +12,7 @@ fn span(n: Node) -> Span {
     (n.start_byte(), n.end_byte())
 }
 
-fn children(n: Node) -> impl Iterator<Item = Node> {
+fn children(n: Node) -> impl DoubleEndedIterator<Item = Node> {
     n.named_children(&mut n.walk())
         .filter(|n| !n.is_extra())
         .collect::<Vec<_>>()
@@ -348,7 +348,7 @@ fn factory<'t, 'c>(
     let last_spread = children(object)
         .filter(|pair| pair.fkind() == "spread_element")
         .map(|pair| pair.end_byte())
-        .last();
+        .next_back();
     let mut nested_through_spread = false;
     let mut aliases = HashSet::from([record]);
     for &statement in middle {
@@ -806,6 +806,173 @@ impl PossibleInputs<'_> {
     }
 }
 
+struct FreshRead<'c> {
+    statement: Span,
+    base: &'c str,
+    field: String,
+    receiver: Option<&'c str>,
+}
+
+/// If the very next expression reads a fresh object's own literal field, no
+/// call or alias could have replaced it with the value of a different field.
+fn fresh_literal_read<'c>(init: Node, code: &'c [u8]) -> Option<FreshRead<'c>> {
+    let (record, object) = const_binding(init)?;
+    let base = node_str(record, code)?;
+    let next = std::iter::successors(init.next_named_sibling(), |n| n.next_named_sibling())
+        .find(|n| !n.is_extra())?;
+    let (read, receiver) = match next.fkind() {
+        "lexical_declaration" => (const_binding(next)?.1, None),
+        "expression_statement" => {
+            let expr = children(next).next()?;
+            if expr.fkind() != "assignment_expression" {
+                return None;
+            }
+            let left = expr.child_by_field_name("left")?;
+            let owner = match left.fkind() {
+                "identifier" => left,
+                "member_expression" => left.child_by_field_name("object")?,
+                _ => return None,
+            };
+            let owner_name = node_str(owner, code)?;
+            if owner.fkind() != "identifier" || owner_name == base {
+                return None;
+            }
+            (expr.child_by_field_name("right")?, Some(owner_name))
+        }
+        _ => return None,
+    };
+    let (object_name, path) = field_path(read, code)?;
+    let [field] = path.as_slice() else {
+        return None;
+    };
+    if object_name != base || *field == "__proto__" || object.fkind() != "object" {
+        return None;
+    }
+    let mut fixed = false;
+    for property in children(object) {
+        let key = match property.fkind() {
+            "pair" => property
+                .child_by_field_name("key")
+                .filter(|k| k.fkind() == "property_identifier")?,
+            "shorthand_property_identifier" => property,
+            _ => return None,
+        };
+        let name = node_str(key, code)?;
+        if name.contains('\\') {
+            return None;
+        }
+        if name == *field {
+            fixed = property.child_by_field_name("value").is_some_and(literal);
+        }
+    }
+    fixed.then(|| FreshRead {
+        statement: span(next),
+        base,
+        field: format!("{base}.{field}"),
+        receiver,
+    })
+}
+
+fn clear_fresh_literal_reads(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    let mut reads: HashMap<_, _> = bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|info| {
+            info.taint
+                .rhs_object_literal
+                .as_ref()
+                .is_some_and(|obj| !obj.open)
+        })
+        .filter_map(|info| {
+            let (start, end) = info.ast.span;
+            let init = root.descendant_for_byte_range(start, end)?;
+            Some((init.id(), fresh_literal_read(init, code)?))
+        })
+        .collect();
+    if reads.is_empty() {
+        return;
+    }
+
+    // In source order, a binding can prove a receiver local until the end of
+    // its scope. Shadowing by another local cannot turn it into a global getter.
+    let mut local_until: HashMap<_, _> = reads
+        .values()
+        .filter_map(|read| Some((read.receiver?, 0)))
+        .collect();
+    let mut clean = HashMap::new();
+    let mut pending = vec![root];
+    let mut function_end = 0;
+    while let Some(node) = pending.pop() {
+        if node.fkind() == "with_statement" {
+            continue;
+        }
+        let mut bind = |name: Node, scope: Node| {
+            if name.fkind() == "identifier"
+                && let Some(end) = node_str(name, code).and_then(|name| local_until.get_mut(name))
+            {
+                *end = (*end).max(scope.end_byte());
+            }
+        };
+        if node.fkind() == "statement_block"
+            && let Some(func) = node.parent()
+            && super::lookup_node("typescript", func) == super::Kind::Function
+            && func.child_by_field_name("body") == Some(node)
+            && let Some(params) = func
+                .child_by_field_name("parameters")
+                .or_else(|| func.child_by_field_name("parameter"))
+        {
+            function_end = function_end.max(node.end_byte());
+            if params.fkind() == "identifier" {
+                bind(params, node);
+            } else {
+                for param in children(params) {
+                    let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+                    bind(pattern.child_by_field_name("left").unwrap_or(pattern), node);
+                }
+            }
+        }
+        if matches!(node.fkind(), "lexical_declaration" | "variable_declaration")
+            && let Some(scope) = node.parent()
+            && matches!(scope.fkind(), "statement_block" | "program")
+            && (node.fkind() == "lexical_declaration" || function_end >= node.end_byte())
+        {
+            for declaration in children(node) {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    bind(name, scope);
+                }
+            }
+        }
+        if let Some(read) = reads.remove(&node.id())
+            && read.receiver.is_none_or(|name| {
+                local_until
+                    .get(name)
+                    .is_some_and(|&end| end >= read.statement.1)
+            })
+        {
+            clean.insert(read.statement, (read.base, read.field));
+        }
+        if reads.is_empty() {
+            break;
+        }
+        pending.extend(children(node).rev());
+    }
+    if clean.is_empty() {
+        return;
+    }
+    for body in bodies {
+        for info in body.graph.node_weights_mut() {
+            if let Some((base, field)) = clean.get(&info.ast.span) {
+                info.taint
+                    .uses
+                    .retain(|name| name.as_str() != *base && name != field);
+                for arg in &mut info.call.arg_uses {
+                    arg.retain(|name| name.as_str() != *base && name != field);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn mark(
     bodies: &mut [BodyCfg],
     root: Node,
@@ -815,6 +982,7 @@ pub(super) fn mark(
     if root.has_error() {
         return;
     }
+    clear_fresh_literal_reads(bodies, root, code);
     let candidates: HashMap<_, _> = bodies
         .iter()
         .enumerate()
