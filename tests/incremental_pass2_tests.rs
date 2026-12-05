@@ -555,6 +555,116 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     );
     check(provider, 0);
 
+    let record = "type Choice struct{ Label string; Note string }";
+    project.write(
+        "provider/types.go",
+        &format!("package provider\n{record}\n"),
+    );
+    let separate = provider.replace(record, "");
+    check(&separate, 0);
+    check(
+        &separate.replace("return in,\"standard\"", "return \"standard\",in"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        &format!("//go:build special\n\npackage provider\n{record}\n"),
+    );
+    check(&separate, 1);
+    project.write("provider/types.go", "package provider\n");
+
+    check(
+        &provider
+            .replace("type Catalog struct{}", "type Catalog int")
+            .replace("type Choice struct", "type Choice = struct"),
+        0,
+    );
+
+    let branches = r#"package provider
+type Choice struct {Label string; Note string}
+type Catalog struct{}
+func (c *Catalog) Lookup(input string) (Choice,error) {
+    if len(input) > 3 { return Choice{Label:"standard"},nil }
+    return c.issue(input)
+}
+func (c *Catalog) issue(input string) (Choice,error) {
+    note := func() string { return input }
+    output := Choice{Label:"standard", Note:note()}
+    if input != "" { output.Note = input }
+    return output,nil
+}
+"#;
+    check(branches, 0);
+    check(
+        &branches.replace("output.Note = input", "output.Label = input"),
+        1,
+    );
+    check(
+        &branches.replace(
+            "return Choice{Label:\"standard\"},nil",
+            "return Choice{Label:input},nil",
+        ),
+        1,
+    );
+    check(
+        &branches.replace(
+            "return output,nil",
+            "edit := &output; edit.Label = input; return output,nil",
+        ),
+        1,
+    );
+
+    check(
+        &branches.replace(
+            "return Choice{Label:\"standard\"},nil",
+            "return Choice{Label:\"privileged\"},nil",
+        ),
+        1,
+    );
+    // A recovered panic returns the zero record without an explicit return.
+    let recovered = r#"package provider
+type Choice struct { Label string; Note string }
+type Catalog struct{}
+func (c *Catalog) Lookup(input string) (Choice,error) {
+    defer func() { recover() }()
+    if input == "" { panic("empty") }
+    return Choice{Label:"available", Note:input}, nil
+}
+"#;
+    check(recovered, 1);
+    check(&recovered.replace("Label:\"available\"", "Label:\"\""), 0);
+
+    // Go discards carriage returns in raw string literals.
+    let raw = branches.replace("Label:\"standard\", Note", "Label:`ready\rset`, Note");
+    check(
+        &raw.replace("Label:\"standard\"", "Label:\"ready\\rset\""),
+        1,
+    );
+    check(&raw.replace("Label:\"standard\"", "Label:\"readyset\""), 0);
+
+    let record = "type Choice struct {Label string; Note string}";
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{}\n",
+    );
+    let sibling = branches
+        .replace(record, "")
+        .replace("type Catalog struct{}", "");
+    check(&sibling, 0);
+    check(
+        &sibling.replace("output.Note = input", "output.Label = input"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{ delegate interface{ issue(string) (Choice,error) } }\n",
+    );
+    check(
+        &sibling.replace("return c.issue(input)", "return c.delegate.issue(input)"),
+        1,
+    );
+    project.write("provider/types.go", "package provider\n");
+
     let mutable = r#"package provider
 type Catalog struct{}
 type Choice struct{ Label string; Note string }
