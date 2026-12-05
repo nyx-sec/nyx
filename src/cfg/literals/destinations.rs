@@ -55,7 +55,7 @@ pub(in crate::cfg) fn extract_destination_field_pairs(
 
 /// A static member key names a property, while a computed key reads its
 /// expression. Only value references can select an SSA operand of the call.
-fn collect_js_payload_names(
+pub(in crate::cfg) fn collect_js_payload_names(
     node: Node,
     code: &[u8],
     names: &mut Vec<String>,

@@ -652,6 +652,36 @@ fn dot_compiles_source_text_from_the_imported_namespace() {
             "views.compile(text)",
             true,
         ),
+        (
+            "import views from 'dot';",
+            "views.template('fixed')({name:req.body.message})",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template(configured())({name:req.body.message})",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template(({get text(){return 'fixed'}}).text)",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template(({get text(){return text}}).text)",
+            true,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template({name:'fixed', ignored:req.body.message}.name)",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template({name:'fixed', name:text}.name)",
+            true,
+        ),
     ];
     for (binding, expression, expected) in cases {
         let dir = tempfile::tempdir().unwrap();

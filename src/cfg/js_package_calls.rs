@@ -21,19 +21,7 @@ pub(super) fn namespace_calls(
         }
         binding.local.as_str()
     } else {
-        // TypeScript import-assignment syntax keeps the specifier on the require clause.
-        let mut cursor = root.walk();
-        root.named_children(&mut cursor)
-            .filter(|n| n.kind() == "import_statement")
-            .filter_map(|n| n.named_child(0))
-            .find(|n| {
-                n.kind() == "import_require_clause"
-                    && n.child_by_field_name("source")
-                        .is_some_and(|s| denotes_package(s, code, package))
-            })
-            .and_then(|n| n.named_child(0))
-            .filter(|n| n.kind() == "identifier")
-            .and_then(|n| node_str(n, code))?
+        node_str(import_assignment(root, code, package)?, code)?
     };
     let local = js_spelling(local)?;
     let mut require_is_bound = false;
@@ -100,6 +88,26 @@ pub(super) fn namespace_calls(
                 || !require_is_bound
         })
         .then_some(spans)
+}
+
+/// The TypeScript import-assignment grammar stores the specifier on its require clause.
+pub(super) fn import_assignment<'t>(
+    root: Node<'t>,
+    code: &[u8],
+    package: &str,
+) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|n| n.kind() == "import_statement")
+        .filter_map(|n| n.named_child(0))
+        .find(|clause| {
+            clause.kind() == "import_require_clause"
+                && clause
+                    .child_by_field_name("source")
+                    .is_some_and(|source| denotes_package(source, code, package))
+        })
+        .and_then(|clause| clause.named_child(0))
+        .filter(|name| name.kind() == "identifier")
 }
 
 fn namespace_method_call<'tree>(

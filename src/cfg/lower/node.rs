@@ -1196,6 +1196,14 @@ pub(in crate::cfg) fn push_node<'a>(
                 function_field_text.unwrap_or_else(|| text.clone())
             };
             let mut matches = literals::classify_gates_at_call(lang, &gate_callee_text, cn, code);
+            // Nested compilers have their own CFG node. Renderer arguments
+            // belong to the outer invocation, even when both calls start at the same byte.
+            if matches!(lang, "javascript" | "typescript" | "tsx")
+                && let Some(compiler) = js_template_compilers::gate(cn)
+                && scope.and_then(|s| find_call_node(s, lang)) == Some(cn)
+            {
+                matches.push(compiler);
+            }
             if rust_path_call == Some(cn) {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(Cap::FILE_IO),
@@ -2709,6 +2717,26 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         Vec::new()
     };
+    // Only the first compiler argument is template source. A later spread
+    // leaves that position intact. Static member names are not variable reads.
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && let Some(call) = call_ast
+        && js_template_compilers::gate(call).is_some()
+        && let Some(args) = call.child_by_field_name("arguments")
+        && let Some(source) = args
+            .named_children(&mut args.walk())
+            .find(|n| !n.is_extra())
+    {
+        let mut names = Vec::new();
+        let mut paths = Vec::new();
+        literals::collect_js_payload_names(source, code, &mut names, &mut paths);
+        paths.extend(names);
+        if let Some(first) = arg_uses.first_mut() {
+            *first = paths;
+        } else {
+            arg_uses.push(paths);
+        }
+    }
     if arg_uses.is_empty()
         && let Some(value) = django_html_write_payload
     {

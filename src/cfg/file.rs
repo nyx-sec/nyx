@@ -144,6 +144,9 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     } else {
         HashMap::new()
     };
+    let ts_purifier = matches!(lang, "typescript" | "tsx")
+        && js_package_calls::import_assignment(tree.root_node(), code, "isomorphic-dompurify")
+            .is_some();
     let exits = if lang == "python" {
         python_bindings::with_bindings(tree.root_node(), code, || {
             if python_imports.is_empty() {
@@ -176,11 +179,12 @@ pub(crate) fn build_cfg_with_mongo<'a>(
             websocket_destinations,
             build_top_level,
         )
-    } else if !js_imports.is_empty() {
+    } else if !js_imports.is_empty() || ts_purifier {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
-            if js_imports
-                .values()
-                .any(|module| module == "isomorphic-dompurify")
+            if ts_purifier
+                || js_imports
+                    .values()
+                    .any(|module| module == "isomorphic-dompurify")
             {
                 js_html_sanitizers::with_default_policy_calls(tree, code, build_top_level)
             } else {

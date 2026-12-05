@@ -15,7 +15,9 @@ impl FileScope {
                 calls.retain(|&(start, end)| {
                     tree.root_node()
                         .named_descendant_for_byte_range(start, end)
-                        .is_some_and(|call| can_evaluate(call, code))
+                        .is_some_and(|call| {
+                            can_evaluate(call, code) && !has_fixed_source(call, code)
+                        })
                 });
                 calls
             })
@@ -71,6 +73,65 @@ pub(super) fn nested_calls<'t>(ast: Node<'t>, lang: &str) -> Vec<Node<'t>> {
         sinks.sort_unstable_by_key(|n| n.end_byte());
         sinks
     })
+}
+
+/// An inline request read can belong to a different field in the same object.
+fn has_fixed_source(call: Node, code: &[u8]) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let Some(source) = args
+        .named_children(&mut args.walk())
+        .find(|n| !n.is_extra())
+    else {
+        return false;
+    };
+    let source = super::helpers::unwrap_ts_expression_wrappers(source);
+    if source.kind() == "string" {
+        return true;
+    }
+    if source.kind() != "member_expression" {
+        return false;
+    }
+    if super::js_object_projection::reads_literal(source, code) {
+        return true;
+    }
+    let Some(wanted) = source
+        .child_by_field_name("property")
+        .and_then(|property| super::js_returned_records::property_name(property, code))
+        .filter(|name| *name != "__proto__")
+    else {
+        return false;
+    };
+    let Some(object) = source
+        .child_by_field_name("object")
+        .map(super::helpers::unwrap_ts_expression_wrappers)
+        .filter(|n| n.kind() == "object")
+    else {
+        return false;
+    };
+    // A later spread, unknown key, or replacement invalidates the previous value.
+    let mut fixed = false;
+    for field in object
+        .named_children(&mut object.walk())
+        .filter(|n| !n.is_extra())
+    {
+        let key = field
+            .child_by_field_name("key")
+            .or_else(|| field.child_by_field_name("name"))
+            .and_then(|key| super::js_returned_records::property_name(key, code));
+        if key.is_none() {
+            fixed = false;
+        } else if key == Some(wanted) {
+            fixed = field
+                .child_by_field_name("value")
+                .or_else(|| {
+                    super::js_returned_records::simple_getter(field, code).map(|(_, value)| value)
+                })
+                .is_some_and(|value| value.kind() == "string");
+        }
+    }
+    fixed
 }
 
 /// Nested sink nodes are emitted before their enclosing expression. Skip arms
