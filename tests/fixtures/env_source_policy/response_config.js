@@ -1,3 +1,5 @@
+import {configuredTitle} from './response_helpers.js';
+
 export async function configuredEndpoint(el) {
   const endpoint = process.env.PAGE_URL;
   const response = await fetch(endpoint);
@@ -24,4 +26,11 @@ export async function requestEndpoint(req, el) {
   const response = await fetch(endpoint);
   const text = await response.text();
   el.innerHTML = text;
+}
+
+export async function importedConfig(el) {
+  const prefix = configuredTitle();
+  const response = await fetch('https://content.example.invalid/list');
+  const text = await response.text();
+  el.innerHTML = prefix + text;
 }

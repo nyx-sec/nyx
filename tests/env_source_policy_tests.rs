@@ -63,7 +63,7 @@ fn flows_by_extension(diags: &[Diag], stem: &str, ext: &str) -> usize {
         .count()
 }
 
-/// Source attribution at the four DOM writes in response_config.js.
+/// Source attribution at the DOM writes in response_config.js.
 fn response_origins(diags: &[Diag], line: usize) -> Vec<SourceKind> {
     taint_flows(diags, "response_config")
         .into_iter()
@@ -75,10 +75,13 @@ fn response_origins(diags: &[Diag], line: usize) -> Vec<SourceKind> {
 #[test]
 fn attacker_policy_reports_every_environment_read() {
     let diags = scan_under(EnvSourcePolicy::Attacker);
-    assert!(response_origins(&diags, 5).contains(&SourceKind::EnvironmentConfig));
-    let mixed = response_origins(&diags, 12);
+    assert!(response_origins(&diags, 7).contains(&SourceKind::EnvironmentConfig));
+    let mixed = response_origins(&diags, 14);
     assert!(mixed.contains(&SourceKind::EnvironmentConfig));
     assert!(mixed.contains(&SourceKind::RemoteContent));
+    let imported = response_origins(&diags, 35);
+    assert!(imported.contains(&SourceKind::EnvironmentConfig));
+    assert!(imported.contains(&SourceKind::RemoteContent));
     for ext in EXTENSIONS {
         assert!(
             flows_by_extension(&diags, "operator_read", ext) > 0,
@@ -95,17 +98,17 @@ fn attacker_policy_reports_every_environment_read() {
 #[test]
 fn operator_policy_reports_only_request_filled_reads() {
     let diags = scan_under(EnvSourcePolicy::Operator);
-    for line in [5, 12, 19] {
+    for line in [7, 14, 21, 35] {
         assert_eq!(
             response_origins(&diags, line),
             [SourceKind::RemoteContent],
             "line {line}"
         );
     }
-    assert_eq!(response_origins(&diags, 26), [SourceKind::UserInput]);
+    assert_eq!(response_origins(&diags, 28), [SourceKind::UserInput]);
     let body_only = taint_flows(&diags, "response_config")
         .into_iter()
-        .find(|diag| diag.line == 19)
+        .find(|diag| diag.line == 21)
         .unwrap();
     assert_eq!(
         body_only
@@ -116,7 +119,7 @@ fn operator_policy_reports_only_request_filled_reads() {
             .as_ref()
             .unwrap()
             .line,
-        17
+        19
     );
     for ext in EXTENSIONS {
         assert_eq!(

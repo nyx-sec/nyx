@@ -1270,6 +1270,30 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             if !page_markup_sink {
                 strip_remote_content_origins(&mut tainted, reaches_markup);
             }
+            // A call's source can live in an imported helper. Its result in
+            // the caller retains the exact caps even when its CFG node has no
+            // source label. Joining it with a fetched response must not widen
+            // an operator-only origin to an HTML source.
+            if matches!(transfer.lang, Lang::JavaScript | Lang::TypeScript)
+                && filter_caps == Cap::HTML_ESCAPE
+                && crate::utils::analysis_options::env_reads_are_operator_input()
+            {
+                tainted.retain_mut(|(_, _, origins)| {
+                    if origins.is_empty() {
+                        return true;
+                    }
+                    origins.retain(|origin| {
+                        !ssa.cfg_node_map
+                            .get(&origin.node)
+                            .and_then(|v| state.get(*v))
+                            .is_some_and(|source| {
+                                source.caps == Cap::OPERATOR_CONFIG
+                                    && source.origins.contains(origin)
+                            })
+                    });
+                    !origins.is_empty()
+                });
+            }
             if let Some(ops) = &nested_operands
                 && !(flask_body && filter_caps == Cap::HTML_ESCAPE)
             {
