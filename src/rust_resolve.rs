@@ -73,12 +73,13 @@ pub(crate) fn rust_source_scopes(
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        uses_crate_scopes |= std::str::from_utf8(&bytes).is_ok_and(|s| {
-            s.contains("HashMap")
-                || s.contains("BTreeMap")
-                || s.contains("assume_init")
-                || (s.contains("as") && s.contains('*'))
-        });
+        uses_crate_scopes = uses_crate_scopes
+            || std::str::from_utf8(&bytes).is_ok_and(|s| {
+                s.contains("HashMap")
+                    || s.contains("BTreeMap")
+                    || s.contains("assume_init")
+                    || (s.contains("as") && s.contains('*'))
+            });
         let tree = if INCLUDE.is_match(&bytes) {
             Some(crate::ast::rust_include_tree(&bytes, path, root)?)
         } else {
@@ -323,6 +324,24 @@ pub(crate) fn is_cfg_attribute(attribute: Node<'_>, src: &[u8]) -> bool {
         .named_child(0)
         .and_then(|attr| attr.named_child(0))
         .is_some_and(|name| matches!(name.utf8_text(src), Ok("cfg" | "cfg_attr")))
+}
+
+/// Only the bound names matter for a crate-root shadow. Limit each use tree
+/// before expanding paths, including nested groups that repeat a long prefix.
+pub(crate) fn use_may_bind_standard_crate(item: Node<'_>, src: &[u8]) -> bool {
+    let Some(arg) = item.child_by_field_name("argument") else {
+        return true;
+    };
+    if arg.descendant_count() > 128 {
+        return true;
+    }
+    let mut imports = RustUseMap::default();
+    collect_use_paths(arg, src, &[], &mut imports, false);
+    !imports.wildcards.is_empty()
+        || imports
+            .aliases
+            .keys()
+            .any(|name| matches!(name.trim_start_matches("r#"), "std" | "core"))
 }
 
 /// Recursively flatten a use clause into `(local_alias, fully_qualified)`
@@ -592,6 +611,23 @@ mod tests {
     }
 
     // ── derive_module_path ─────────────────────────────────────────────
+
+    #[test]
+    fn rust_fixed_map_root_imports_have_a_bounded_proof() {
+        let may_shadow = |src: &str| {
+            let tree = parse(src);
+            use_may_bind_standard_crate(tree.root_node().named_child(0).unwrap(), src.as_bytes())
+        };
+        assert!(!may_shadow("use std::collections::{BTreeMap, HashMap};"));
+        assert!(may_shadow("use adapter::{runtime as r#std};"));
+        assert!(may_shadow("use adapter::core::{self};"));
+        assert!(may_shadow("use adapter::*;"));
+        let many = (0..128)
+            .map(|n| format!("T{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(may_shadow(&format!("use adapter::{{{many}}};")));
+    }
 
     #[test]
     fn module_path_lib_root() {

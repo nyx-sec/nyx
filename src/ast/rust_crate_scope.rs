@@ -90,23 +90,19 @@ impl RustCrateScopes {
         };
         // In Rust 2015, a child's use declaration starts in its crate root.
         // Record possible root-level rebinding once, outside the per-file CFG.
-        let imports = crate::rust_resolve::parse_scope_uses(bytes, tree);
-        let mut map_shadow = !imports.wildcards.is_empty()
-            || imports
-                .aliases
-                .keys()
-                .any(|name| matches!(name.trim_start_matches("r#"), "std" | "core"))
-            || text.contains("prelude_import");
+        let mut map_shadow = text.contains("prelude_import");
         for item in tree.named_children(&mut tree.walk()) {
-            map_shadow |= matches!(
-                item.kind(),
-                "mod_item"
-                    | "struct_item"
-                    | "enum_item"
-                    | "trait_item"
-                    | "type_item"
-                    | "union_item"
-            ) && matches!(name_field(item, "name", bytes), Some("std" | "core"));
+            map_shadow = map_shadow
+                || match item.kind() {
+                    "use_declaration" => {
+                        crate::rust_resolve::use_may_bind_standard_crate(item, bytes)
+                    }
+                    "mod_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
+                    | "union_item" => {
+                        matches!(name_field(item, "name", bytes), Some("std" | "core"))
+                    }
+                    _ => false,
+                };
             if item.kind() == "extern_crate_declaration"
                 && let Some(name) = name_field(item, "name", bytes)
             {
