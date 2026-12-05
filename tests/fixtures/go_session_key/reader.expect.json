@@ -1,0 +1,22 @@
+{
+  "description": "A mutable package signing key may be reassigned by another file before verification.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "must_match": true
+    }
+  ]
+}

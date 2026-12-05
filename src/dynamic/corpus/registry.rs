@@ -75,7 +75,7 @@ pub fn sound_oracle_unavailable_hint(cap: Cap) -> &'static str {
     } else if cap == Cap::URL_ENCODE {
         "URL_ENCODE is a sanitizer cap whose effect is observed at the wrapping sink"
     } else if cap == Cap::TRUST_BOUNDARY {
-        "A session write can affect a later request that reads the selected key"
+        "A session write can affect a later request that trusts its key or value"
     } else {
         "no sound oracle is currently available for this cap"
     }

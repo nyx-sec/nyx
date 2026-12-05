@@ -34,9 +34,9 @@ Nyx emits a dedicated ID for the capability classes listed below. Other taint fl
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |
 | `taint-nosql-injection` | `nosql_query` | High |
-| `taint-trust-boundary` | `trust_boundary` | Low |
 | `taint-prototype-pollution` | `prototype_pollution` | High |
 | `taint-data-exfiltration` | `data_exfil` | High / Medium |
+| `taint-trust-boundary` | `trust_boundary` | Low |
 | `rs.auth.missing_ownership_check.taint` | `unauthorized_id` | High |
 
 Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`). Browse the registry from the CLI with `nyx rules list --class-only`, or via the dashboard's Rules page. The matcher sets (sources, sanitizers, sinks, gated sinks) live per-language in `src/labels/<lang>.rs`. [Language maturity](language-maturity.md) gives per-language counts and what's covered.

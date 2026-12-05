@@ -1,0 +1,81 @@
+{
+  "description": "Request data stored in a server-side session (CWE-501): gorilla Values map writes on sessions typed by import, store signature and echo-contrib, gin-contrib Set and scs Put",
+  "tags": [
+    "taint",
+    "trust_boundary"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-trust-boundary"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        18,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "form value stored in a gorilla session from a NewCookieStore store"
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        28,
+        28
+      ],
+      "evidence_contains": [],
+      "notes": "query value stored in a session from a store in another file, typed by the Get(r, name) signature"
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        35,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "request-chosen session key"
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        41,
+        41
+      ],
+      "evidence_contains": [],
+      "notes": "gin-contrib sessions.Default session Set"
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        46,
+        46
+      ],
+      "evidence_contains": [],
+      "notes": "scs SessionManager Put; the context argument is not a payload"
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": "LOW",
+      "must_match": true,
+      "line_range": [
+        54,
+        54
+      ],
+      "evidence_contains": [],
+      "notes": "echo-contrib session.Get returns a gorilla session"
+    }
+  ]
+}

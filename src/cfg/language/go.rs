@@ -79,6 +79,169 @@ pub(in crate::cfg) fn go_constructor_type_text(expr: Node, code: &[u8]) -> Optio
     }
 }
 
+fn go_local_call_result<'t>(value: Node<'t>, code: &'t [u8]) -> bool {
+    if value.fkind() != "identifier" {
+        return false;
+    }
+    node_str(value, code).is_some_and(|name| matches!(crate::patterns::go_jwt::sole_local_binding(value, name, code),
+        Some(crate::patterns::go_jwt::Binding::Result(call, 0)) if call.fkind()=="call_expression"
+        && call.child_by_field_name("function").and_then(|f| f.child_by_field_name("operand")).is_some_and(|receiver|
+            crate::labels::receiver_alias_prefix(node_str(receiver,code).unwrap_or_default()) != Some("Request"))))
+}
+
+/// A selector on a parsed token's claim map uses the dedicated claim checks.
+/// Other indexed data can come directly from an inbound request or from the
+/// result of a signature-validating parser whose error was never checked.
+fn go_session_index_input<'t>(index: Node<'t>, code: &'t [u8]) -> bool {
+    use crate::patterns::go_jwt::{Binding, sole_local_binding};
+    let Some(holder) = index.child_by_field_name("operand") else {
+        return false;
+    };
+    if holder.fkind() == "call_expression" {
+        return true;
+    }
+    let value = if holder.fkind() == "type_assertion_expression" {
+        holder
+    } else {
+        let Some(name) = node_str(holder, code) else {
+            return false;
+        };
+        match sole_local_binding(holder, name, code) {
+            Some(Binding::Value(v) | Binding::Result(v, 0)) => {
+                if !crate::patterns::go_jwt::declared_before(v, holder) {
+                    return false;
+                }
+                v
+            }
+            Some(Binding::Param(_)) => return true,
+            _ => return false,
+        }
+    };
+    if value.fkind() != "type_assertion_expression" {
+        return true;
+    }
+    !crate::patterns::go_jwt::unverified_session_map(holder, code)
+}
+
+/// Gorilla `sessions.Session.Values[key] = value`: appends a synthetic
+/// `__go_session_store__` sink after the assignment node `n`.  The store
+/// stays an ordinary map write. The sink reads the stored operand.
+/// Request-selected keys and unverified claim-map reads have separate checks.
+///
+/// The receiver must be bound to the `GorillaSession` prefix by the Go
+/// receiver-alias frame ([`crate::cfg::go_peer_values`]), which only binds
+/// values proven to be a session by a declared type or a session-store
+/// call, so a `Values` field on any other type never matches.
+#[inline(never)]
+pub(in crate::cfg) fn append_go_session_store_sink(
+    g: &mut Cfg,
+    n: NodeIndex,
+    ast: Node,
+    lang: &str,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+) -> NodeIndex {
+    if lang != "go" || ast.fkind() != "assignment_statement" {
+        return n;
+    }
+    let is_plain_assign = ast
+        .child_by_field_name("operator")
+        .and_then(|op| text_of(op, code))
+        .is_some_and(|op| op == "=");
+    if !is_plain_assign {
+        return n;
+    }
+    let Some(index_expr) = ast
+        .child_by_field_name("left")
+        .and_then(|lhs| subscript_lhs_node(lhs, lang))
+    else {
+        return n;
+    };
+    let Some(map) = index_expr.child_by_field_name("operand") else {
+        return n;
+    };
+    if map.fkind() != "selector_expression" {
+        return n;
+    }
+    let (Some(receiver), Some(field)) = (
+        map.child_by_field_name("operand"),
+        map.child_by_field_name("field"),
+    ) else {
+        return n;
+    };
+    if receiver.fkind() != "identifier" || text_of(field, code).as_deref() != Some("Values") {
+        return n;
+    }
+    let Some(receiver_text) = text_of(receiver, code) else {
+        return n;
+    };
+    if crate::labels::receiver_alias_prefix(&receiver_text) != Some("GorillaSession") {
+        return n;
+    }
+    let Some(map_text) = text_of(map, code) else {
+        return n;
+    };
+    if g[n].taint.defines.as_deref() != Some(map_text.as_str()) {
+        return n;
+    }
+
+    let Some(value) = ast.child_by_field_name("right").and_then(first_go_expr) else {
+        return n;
+    };
+    // The stored value and its map key are independent operands. The
+    // session-key pass checks the latter against its binding and guards.
+    // Reading the whole map here also picks up taint from earlier writes.
+    let input = match value.fkind() {
+        "identifier" => text_of(value, code),
+        "selector_expression" => {
+            let recv = value.child_by_field_name("operand");
+            // A field of a checked call result is tracked by its field path,
+            // independently of the inputs that selected the result. For a
+            // request object populated by a decoder, retain the assignment's
+            // field-sensitive transfer.
+            if recv.is_some_and(|id| go_local_call_result(id, code)) {
+                text_of(value, code)
+            } else {
+                Some(map_text)
+            }
+        }
+        "index_expression" if go_session_index_input(value, code) => Some(map_text),
+        "call_expression" | "binary_expression" | "type_conversion_expression" => Some(map_text),
+        _ => None,
+    };
+    let Some(input) = input else {
+        return n;
+    };
+    let ord = *call_ordinal;
+    *call_ordinal += 1;
+    let mut labels: smallvec::SmallVec<[DataLabel; 2]> = smallvec::SmallVec::new();
+    labels.push(DataLabel::Sink(Cap::TRUST_BOUNDARY));
+
+    let sink = g.add_node(NodeInfo {
+        kind: StmtKind::Call,
+        call: CallMeta {
+            callee: Some("__go_session_store__".to_string()),
+            arg_uses: vec![vec![input.clone()]],
+            call_ordinal: ord,
+            sink_payload_args: Some(vec![0]),
+            ..Default::default()
+        },
+        taint: TaintMeta {
+            labels,
+            uses: vec![input],
+            ..Default::default()
+        },
+        ast: AstMeta {
+            span: (ast.start_byte(), ast.end_byte()),
+            enclosing_func: enclosing_func.map(|s| s.to_string()),
+        },
+        ..Default::default()
+    });
+    connect_all(g, &[n], sink, EdgeKind::Seq);
+    sink
+}
+
 /// The template sink of a Go statement (see [`go_template_sink_uses`]).
 pub(in crate::cfg) struct GoTemplateSink {
     /// Multiple parser calls are emitted independently to preserve each source.

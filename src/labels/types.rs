@@ -343,8 +343,10 @@ bitflags! {
         /// `Object.prototype` (`__proto__`, `constructor.prototype`, deep-merge
         /// helpers).
         const PROTOTYPE_POLLUTION  = 1 << 20;
-        /// Request input selects which entry in a web session the program writes (CWE-501).
-        const TRUST_BOUNDARY = 1 << 21;
+        /// Sink: trust boundary violation (CWE-501). Fires when request data
+        /// is stored in server-side state that later code reads as trusted,
+        /// such as a web session's values.
+        const TRUST_BOUNDARY       = 1 << 21;
         /// Request input controls MongoDB query structure.
         const NOSQL_QUERY = 1 << 23;
     }

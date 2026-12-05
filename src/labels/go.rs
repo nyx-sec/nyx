@@ -1876,6 +1876,26 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    // ── Session stores (TRUST_BOUNDARY, CWE-501) ─────────────────────────
+    //
+    // Request data written into a server-side session is later read back as
+    // state the server wrote.  The receiver prefixes are bound by
+    // `cfg::go_peer_values` only to values proven to be a session: a
+    // gin-contrib `sessions.Session` (`sessions.Default(c)` or a declared
+    // type) and an alexedwards/scs `*scs.SessionManager`.  The key and the
+    // value are the payload; the context argument of `Put` is not.
+    SinkGate::payload_positions(
+        "=@go/GinSession.Set",
+        DataLabel::Sink(Cap::TRUST_BOUNDARY),
+        true,
+        &[0, 1],
+    ),
+    SinkGate::payload_positions(
+        "=@go/ScsSessionManager.Put",
+        DataLabel::Sink(Cap::TRUST_BOUNDARY),
+        true,
+        &[1, 2],
+    ),
 ];
 
 pub static KINDS: Map<&'static str, Kind> = phf_map! {

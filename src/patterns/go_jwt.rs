@@ -34,6 +34,9 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 use smallvec::SmallVec;
 use tree_sitter::Node;
 
+mod session;
+pub(crate) use session::checked_session_token;
+
 pub(crate) const UNVERIFIED_PARSE: &str = "go.auth.jwt_unverified_parse";
 pub(crate) const NONE_ALGORITHM: &str = "go.auth.jwt_none_algorithm";
 pub(crate) const PARSE_ERROR_IGNORED: &str = "go.auth.jwt_parse_error_ignored";
@@ -499,7 +502,7 @@ impl<'t> ClaimInput<'t> {
 }
 
 /// A short declaration or local var declaration that is in scope at a read.
-fn declared_before(value: Node, read: Node) -> bool {
+pub(crate) fn declared_before(value: Node, read: Node) -> bool {
     let Some(decl) = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
         matches!(
             p.kind(),
@@ -515,6 +518,66 @@ fn declared_before(value: Node, read: Node) -> bool {
             && scope.start_byte() <= read.start_byte()
             && read.end_byte() <= scope.end_byte()
     })
+}
+
+/// Project a concrete JWT SDK claim map from the first result of a parser call.
+fn token_map_projection<'t>(
+    holder: Node<'t>,
+    ctx: &Ctx<'t, 't>,
+) -> Option<(Node<'t>, Node<'t>, Node<'t>)> {
+    let claims = if holder.kind() == "type_assertion_expression" {
+        holder
+    } else {
+        match ctx.sole_value(ctx.text(holder))? {
+            Binding::Value(v) | Binding::Result(v, 0) => unparen(v),
+            _ => return None,
+        }
+    };
+    let field = claims.child_by_field_name("operand")?;
+    let token = field.child_by_field_name("operand")?;
+    if claims.kind() != "type_assertion_expression"
+        || !ctx.is_jwt_type(claims.child_by_field_name("type")?, "MapClaims")
+        || field.kind() != "selector_expression"
+        || ctx.text(field.child_by_field_name("field")?) != "Claims"
+        || token.kind() != "identifier"
+    {
+        return None;
+    }
+    let Binding::Result(parse, 0) = ctx.sole_value(ctx.text(token))? else {
+        return None;
+    };
+    Some((claims, token, parse))
+}
+
+/// The separate claim rule follows the raw token and its verification guards.
+/// A project method with the same name or a different asserted map type still
+/// has ordinary value flow.
+pub(crate) fn unverified_session_map(holder: Node, code: &[u8]) -> bool {
+    fn resolved(holder: Node, code: &[u8]) -> Option<()> {
+        let scope = outer_function(holder)?;
+        if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES
+            || !scope.utf8_text(code).ok()?.contains("ParseUnverified")
+        {
+            return None;
+        }
+        let root = std::iter::successors(Some(scope), |n| n.parent()).last()?;
+        let imports = jwt_imports(root, code);
+        let ctx = Ctx {
+            code,
+            imports: &imports,
+            scope,
+        };
+        let (claims, token, parse) = token_map_projection(holder, &ctx)?;
+        if !declared_before(parse, token) || (claims != holder && !declared_before(claims, holder))
+        {
+            return None;
+        }
+        let (recv, name) = ctx.method(parse)?;
+        (name == "ParseUnverified"
+            && matches!(ctx.parser_shape(recv), Some(ParserShape::Built { .. })))
+        .then_some(())
+    }
+    resolved(holder, code).is_some()
 }
 
 pub(crate) fn unverified_map_input(
@@ -536,23 +599,7 @@ pub(crate) fn unverified_map_input(
         imports: &imports,
         scope,
     };
-    let claims = match ctx.sole_value(ctx.text(holder))? {
-        Binding::Value(v) | Binding::Result(v, 0) => unparen(v),
-        _ => return None,
-    };
-    let field = claims.child_by_field_name("operand")?;
-    let token = field.child_by_field_name("operand")?;
-    if claims.kind() != "type_assertion_expression"
-        || !ctx.is_jwt_type(claims.child_by_field_name("type")?, "MapClaims")
-        || field.kind() != "selector_expression"
-        || ctx.text(field.child_by_field_name("field")?) != "Claims"
-        || token.kind() != "identifier"
-    {
-        return None;
-    }
-    let Binding::Result(parse, 0) = ctx.sole_value(ctx.text(token))? else {
-        return None;
-    };
+    let (claims, token, parse) = token_map_projection(holder, &ctx)?;
     let (parser, method) = ctx.method(parse)?;
     let args = call_args(parse);
     let [raw, map] = args.as_slice() else {

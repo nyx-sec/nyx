@@ -591,6 +591,19 @@ pub(crate) fn with_source_contracts(
     Some(cfg)
 }
 
+/// Snapshot package-private Go keys after the walker supplies its selected sources.
+pub(crate) fn with_go_private_keys(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
+    let keys = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::GoPrivateKeys::collect(paths))
+        .flatten();
+    if keys.is_none() && cfg.go_private_keys.is_none() {
+        return None;
+    }
+    let mut cfg = cfg.clone();
+    cfg.go_private_keys = keys.map(std::sync::Arc::new);
+    Some(cfg)
+}
+
 /// Snapshot classpath resources admitted by the same walk as the Java sources.
 pub(crate) fn with_java_resources(paths: &[PathBuf], cfg: &Config) -> Option<Config> {
     let resources = crate::utils::java_resources::JavaResources::from_paths(paths);

@@ -104,6 +104,9 @@ impl<'a> ParsedFile<'a> {
                 .as_ref()
                 .is_some_and(|graph| graph.emits_decorator_metadata(source.path));
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
+        let _go_key_scope = (source.lang_slug == "go").then(|| {
+            crate::cfg::go_private_keys::Scope::enter(cfg.go_private_keys.as_deref(), source.path)
+        });
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
         let mut file_cfg = build_cfg_with_mongo(
