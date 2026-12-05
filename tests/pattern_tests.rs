@@ -454,6 +454,14 @@ func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
 type literal string
 func (s literal) Sprintf(n string) string { return string(s) }
 func methodExpression(n string) string { type render = literal; return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func nested(n string) {
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    {
+        render := archive{}
+        _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    }
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+}
 "#;
     let findings = nyx_scanner::ast::bench_run_ast_queries(
         src.as_bytes(),
@@ -466,7 +474,7 @@ func methodExpression(n string) string { type render = literal; return render.Sp
         .map(|d| d.line)
         .collect();
     lines.sort_unstable();
-    assert_eq!(lines, [6, 7, 8, 11]);
+    assert_eq!(lines, [6, 7, 8, 11, 16]);
 }
 
 /// Each binding form of a hardcoded Go credential, next to its safe twin.

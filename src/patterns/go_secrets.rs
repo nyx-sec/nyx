@@ -161,9 +161,8 @@ fn is_printf_argument(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers) -> bool {
             .contains(&receiver.id())
 }
 
-/// A Go package name can occur only as the operand of a selector. When its
-/// name also occurs as a local in a declaration, leave that declaration's URI
-/// passwords to the ordinary literal check. Visit each declaration once.
+/// Collect package selectors in one pass. Only declarations that might also
+/// bind the import name need a lexical lookup for their selector operands.
 fn fmt_receivers(mut root: Node<'_>, code: &[u8]) -> HashSet<usize> {
     while let Some(parent) = root.parent() {
         root = parent;
@@ -179,22 +178,27 @@ fn fmt_receivers(mut root: Node<'_>, code: &[u8]) -> HashSet<usize> {
     for declaration in root.named_children(&mut cursor) {
         let mut stack = vec![declaration];
         let mut uses = Vec::new();
+        let mut may_shadow = false;
         while let Some(node) = stack.pop() {
             if matches!(node.kind(), "identifier" | "type_identifier")
                 && node.utf8_text(code).ok() == Some(package.name.as_str())
             {
-                if !node.parent().is_some_and(|p| {
+                if node.parent().is_some_and(|p| {
                     p.kind() == "selector_expression"
                         && p.child_by_field_name("operand") == Some(node)
                 }) {
-                    uses.clear();
-                    break;
+                    uses.push(node);
+                } else {
+                    may_shadow = true;
                 }
-                uses.push(node.id());
             }
             stack.extend(node.named_children(&mut node.walk()));
         }
-        result.extend(uses);
+        result.extend(uses.into_iter().filter_map(|receiver| {
+            let shadowed =
+                may_shadow && crate::labels::go_name_bound_locally(receiver, &package.name, code);
+            (!shadowed).then_some(receiver.id())
+        }));
     }
     result
 }
