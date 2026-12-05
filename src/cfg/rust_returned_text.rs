@@ -8,12 +8,15 @@ use tree_sitter::Node;
 
 pub(crate) const SQL_RULE: &str = "rs.sql.request_text";
 
+pub(crate) const REFRESH_RULE: &str = "rs.redirect.meta_refresh";
+
 pub(crate) const MARKUP_RULE: &str = "rs.html.request_markup";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemplateKind {
     Sql,
     Markup,
+    Refresh,
 }
 
 impl TemplateKind {
@@ -21,17 +24,22 @@ impl TemplateKind {
         match self {
             Self::Sql => SQL_RULE,
             Self::Markup => MARKUP_RULE,
+            Self::Refresh => REFRESH_RULE,
         }
     }
     pub(crate) fn capability(self) -> crate::labels::Cap {
         match self {
             Self::Sql => crate::labels::Cap::SQL_QUERY,
             Self::Markup => crate::labels::Cap::HTML_ESCAPE,
+            Self::Refresh => crate::labels::Cap::OPEN_REDIRECT,
         }
     }
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::Sql => "Request data is formatted into a SQL value in the returned text.",
+            Self::Refresh => {
+                "Request data determines the destination of a refresh in an HTML response."
+            }
             Self::Markup => {
                 "Request data is formatted into unescaped HTML text in the response body."
             }
@@ -256,14 +264,41 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
     let method = read.child_by_field_name("function")?;
     let receiver = identifier(method.child_by_field_name("value")?, code)?;
     let args = read.child_by_field_name("arguments")?;
-    if crate::labels::receiver_alias_prefix(receiver) != Some("Request")
-        || !crate::labels::rust_request_text_source(&accessor.method)
+    if !crate::labels::rust_request_text_source(&accessor.method)
         || !args
             .named_children(&mut args.walk())
             .filter(|n| !n.is_extra())
             .all(|n| literal(n, code).is_some())
-        || !super::rust_request::has_handler_shape(function, code)
     {
+        return None;
+    }
+    let request_receiver = crate::labels::receiver_alias_prefix(receiver) == Some("Request");
+    if let Some(body) = framework_html_body(tail, function, code)
+        && (request_receiver
+            || super::rust_request::is_handler_request_type(function, &accessor.receiver_type))
+    {
+        let mac = match binding {
+            Some(binding) => binding
+                .child_by_field_name("pattern")
+                .and_then(|p| identifier(p, code))
+                .filter(|&bound| identifier(body, code) == Some(bound))
+                .and_then(|_| binding.child_by_field_name("value")),
+            None => Some(body),
+        };
+        if let Some(mac) = mac
+            && refresh_format(mac, code, source_name)
+        {
+            return Some(Box::new(ReturnedRequestText {
+                kind: TemplateKind::Refresh,
+                source: read.start_byte(),
+                construction: mac.start_byte(),
+                accessor,
+                framework_string: false,
+                constructor: None,
+            }));
+        }
+    }
+    if !request_receiver || !super::rust_request::has_handler_shape(function, code) {
         return None;
     }
     let framework_string =
@@ -319,6 +354,70 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
         framework_string,
         constructor,
     }))
+}
+
+/// The returned value itself is a framework responder that sets text/html.
+fn framework_html_body<'a>(mut tail: Node<'a>, function: Node, code: &[u8]) -> Option<Node<'a>> {
+    if tail.kind() == "expression_statement" {
+        tail = tail.named_child(0)?;
+        if tail.kind() != "return_expression" {
+            return None;
+        }
+    }
+    if tail.kind() == "return_expression" {
+        tail = tail.named_child(0)?;
+    }
+    let callee = tail.child_by_field_name("function")?;
+    if tail.kind() != "call_expression"
+        || !matches!(callee.kind(), "identifier" | "scoped_identifier")
+        || !super::rust_request::html_responder(function, node_str(callee, code)?, code)
+    {
+        return None;
+    }
+    let args = tail.child_by_field_name("arguments")?;
+    (args.named_child_count() == 1)
+        .then(|| args.named_child(0))
+        .flatten()
+}
+
+fn refresh_format(mac: Node, code: &[u8], source: &str) -> bool {
+    let matches = || {
+        if !super::rust_request::unshadowed_format(mac, code)
+            || !super::language::rust_returns::standard_name("format")
+        {
+            return None;
+        }
+        let parts =
+            super::expressions::numeric_values::split_format_macro_segments(mac.named_child(1)?);
+        let [lit] = parts.first()?.as_slice() else {
+            return None;
+        };
+        if !matches!(lit.kind(), "string_literal" | "raw_string_literal") {
+            return None;
+        }
+        let text = super::literals::rust_literal_value(*lit, code)?;
+        let (left, capture) = text.split_once('{')?;
+        let (name, right) = capture.split_once('}')?;
+        if left.contains('}') || right.contains(['{', '}']) {
+            return None;
+        }
+        match parts.as_slice() {
+            [_] if name == source => {}
+            [_, arg] => match arg.as_slice() {
+                [value] if matches!(name, "" | "0") && identifier(*value, code) == Some(source) => {
+                }
+                [alias, equals, value]
+                    if identifier(*alias, code) == Some(name)
+                        && equals.kind() == "="
+                        && identifier(*value, code) == Some(source) => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+        let hole = &text[left.len()..text.len() - right.len()];
+        Some(super::rust_meta_refresh::destination(&text, hole))
+    };
+    matches() == Some(true)
 }
 
 fn identifier<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {

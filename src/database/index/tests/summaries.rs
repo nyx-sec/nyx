@@ -33,6 +33,7 @@ fn ssa_summaries_round_trip() {
             String::new(),
             None,
             crate::symbol::FuncKind::Function,
+            None,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 ..Default::default()
@@ -46,6 +47,7 @@ fn ssa_summaries_round_trip() {
             String::new(),
             None,
             crate::symbol::FuncKind::Function,
+            None,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![(
@@ -65,9 +67,9 @@ fn ssa_summaries_round_trip() {
     assert_eq!(loaded.len(), 2);
 
     // Check first summary
-    let (_, name1, lang1, arity1, ns1, _, _, _, sum1) = loaded
+    let (_, name1, lang1, arity1, ns1, _, _, _, _, sum1) = loaded
         .iter()
-        .find(|(_, n, _, _, _, _, _, _, _)| n == "process")
+        .find(|(_, n, _, _, _, _, _, _, _, _)| n == "process")
         .unwrap();
     assert_eq!(name1, "process");
     assert_eq!(lang1, "python");
@@ -77,9 +79,9 @@ fn ssa_summaries_round_trip() {
     assert!(sum1.param_to_sink.is_empty());
 
     // Check second summary
-    let (_, name2, _, _, _, _, _, _, sum2) = loaded
+    let (_, name2, _, _, _, _, _, _, _, sum2) = loaded
         .iter()
-        .find(|(_, n, _, _, _, _, _, _, _)| n == "sanitize")
+        .find(|(_, n, _, _, _, _, _, _, _, _)| n == "sanitize")
         .unwrap();
     assert_eq!(name2, "sanitize");
     assert_eq!(
@@ -145,6 +147,7 @@ fn ssa_summaries_round_trip_preserves_return_path_facts() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         summary,
     );
 
@@ -153,7 +156,7 @@ fn ssa_summaries_round_trip_preserves_return_path_facts() {
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
     assert_eq!(loaded.len(), 1);
-    let (_, name, _, _, _, _, _, _, sum) = &loaded[0];
+    let (_, name, _, _, _, _, _, _, _, sum) = &loaded[0];
     assert_eq!(name, "sanitize_path");
     assert_eq!(
         sum.return_path_facts.len(),
@@ -205,6 +208,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -224,6 +228,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::StripBits(Cap::SHELL_ESCAPE))],
             ..Default::default()
@@ -268,6 +273,7 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -357,6 +363,7 @@ fn clear_drops_ssa_summaries_table() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -433,6 +440,7 @@ fn partial_failure_does_not_drop_valid_rows() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         make_test_ssa_summary(),
     )];
     idx.replace_ssa_summaries_for_file(&f, &hash, &sums)
@@ -499,6 +507,7 @@ fn ssa_summaries_round_trip_preserves_field_points_to() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         summary,
     );
     idx.replace_ssa_summaries_for_file(&f, &hash, &[row])
@@ -506,7 +515,7 @@ fn ssa_summaries_round_trip_preserves_field_points_to() {
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
     assert_eq!(loaded.len(), 1, "single summary stored, single returned");
-    let (_, name, _, _, _, _, _, _, sum) = &loaded[0];
+    let (_, name, _, _, _, _, _, _, _, sum) = &loaded[0];
     assert_eq!(name, "store");
     assert_eq!(
         sum.field_points_to, fpt,
@@ -621,4 +630,75 @@ fn ssa_summaries_param_to_gate_filters_round_trip() {
         vec![(0, Cap::SSRF), (1, Cap::DATA_EXFIL)],
         "per-position cap masks must round-trip exactly",
     );
+}
+
+#[test]
+fn c_variadic_index_retains_fixed_and_variadic_overloads() {
+    use crate::{summary::FuncSummary, symbol::FuncKind};
+    let td = tempfile::tempdir().unwrap();
+    let source = td.path().join("report.cpp");
+    let db = td.path().join("cache.sqlite");
+    let path = source.to_string_lossy().into_owned();
+    let pool = index::Indexer::init(&db).unwrap();
+    let mut idx = index::Indexer::from_pool("example", &pool).unwrap();
+    let summaries = [None, Some(1)].map(|variadic_min_arity| FuncSummary {
+        name: "report".into(),
+        file_path: path.clone(),
+        lang: "cpp".into(),
+        param_count: 1,
+        disambig: Some(4),
+        variadic_min_arity,
+        ..Default::default()
+    });
+    let ssa = [None, Some(1)].map(|variadic_min_arity| {
+        (
+            "report".into(),
+            1,
+            "cpp".into(),
+            path.clone(),
+            String::new(),
+            Some(4),
+            FuncKind::Function,
+            variadic_min_arity,
+            make_test_ssa_summary(),
+        )
+    });
+    idx.replace_summaries_for_file(&source, b"hash", &summaries)
+        .unwrap();
+    idx.replace_ssa_summaries_for_file(&source, b"hash", &ssa)
+        .unwrap();
+    drop(idx);
+    drop(pool);
+    let pool = index::Indexer::init(&db).unwrap();
+    let idx = index::Indexer::from_pool("example", &pool).unwrap();
+    let mut summaries = idx.load_all_summaries().unwrap();
+    for _ in 0..2 {
+        let gs = crate::summary::merge_summaries(summaries.clone(), None);
+        let lang = crate::symbol::Lang::Cpp;
+        let crate::summary::CalleeResolution::Ambiguous(keys) =
+            gs.resolve_callee_key("report", lang, "", Some(1))
+        else {
+            panic!("both signatures take one argument");
+        };
+        assert_eq!(keys.len(), 2);
+        let key = gs
+            .resolve_callee_key_unique("report", lang, "", Some(3))
+            .unwrap();
+        assert_eq!(key.variadic_min_arity, Some(1));
+        summaries.reverse();
+    }
+    let mut coarse: Vec<_> = summaries
+        .iter()
+        .map(|s| s.func_key(None).variadic_min_arity)
+        .collect();
+    let mut ssa: Vec<_> = idx
+        .load_all_ssa_summaries()
+        .unwrap()
+        .iter()
+        .map(|row| row.8)
+        .collect();
+    coarse.sort();
+    ssa.sort();
+    assert_eq!(coarse, [None, Some(1)]);
+    assert_eq!(ssa, [None, Some(1)]);
 }

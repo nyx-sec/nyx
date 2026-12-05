@@ -1,5 +1,6 @@
 //! Request values carried by straight-line, same-app Express middleware.
 use super::*;
+use crate::cfg::helpers::unwrap_ts_expression_wrappers;
 use std::cell::RefCell;
 
 type Span = (usize, usize);
@@ -37,7 +38,7 @@ struct Pipeline<'t, 'c> {
     cookie_path: Option<&'c str>,
     blocked: bool,
     stable: bool,
-    fields: HashMap<&'c str, Span>,
+    fields: HashMap<&'c str, FieldWrite<'c>>,
     reads: Reads,
 }
 
@@ -125,13 +126,7 @@ fn collect(root: Node, code: &[u8]) -> Reads {
                 let store =
                     local_handler(&scope, *middleware).and_then(|handler| writer(handler, code));
                 if let Some(writes) = store {
-                    for (key, source) in writes {
-                        if let Some(source) = source {
-                            app.fields.insert(key, source);
-                        } else {
-                            app.fields.remove(key);
-                        }
-                    }
+                    app.fields.extend(writes);
                 } else if !passive(&scope, *middleware) {
                     app.blocked = true;
                 }
@@ -146,13 +141,13 @@ fn collect(root: Node, code: &[u8]) -> Reads {
                     .is_some_and(|prefix| path.starts_with(prefix))
                     && let Some(handler) = local_handler(&scope, *handler)
                     && let Some((key, read)) = reader(handler, code)
-                    && let Some(source) = app.fields.get(key)
+                    && let Some(source) = app.fields.get(key).and_then(|write| write.source(method))
                     && app
                         .routes
                         .iter()
                         .all(|&prior| routes_disjoint((method, path), prior))
                 {
-                    app.reads.insert(span(read), *source);
+                    app.reads.insert(span(read), source);
                 }
                 app.routes.push((method, path));
             }
@@ -349,14 +344,36 @@ impl<'c> Handler<'c> {
     }
 
     fn value(&self, node: Node) -> Option<Value<'c>> {
-        self.member_value(node, 2)
+        let mut left = unwrap_ts_expression_wrappers(node);
+        if left.kind() != "binary_expression" {
+            return self.member_value(left, 2);
+        }
+        // A chain of literal defaults has one possible external source.
+        while left.kind() == "binary_expression" {
+            let op = left.child_by_field_name("operator")?;
+            if !matches!(op.kind(), "||" | "??")
+                || !matches!(
+                    self.member_value(left.child_by_field_name("right")?, 2),
+                    Some(Value::Literal)
+                )
+            {
+                return None;
+            }
+            left = unwrap_ts_expression_wrappers(left.child_by_field_name("left")?);
+        }
+        let field = self.member_value(left, 2)?;
+        matches!(field, Value::Field(_)).then_some(field)
     }
 
     fn member_value(&self, node: Node, depth: usize) -> Option<Value<'c>> {
+        let node = unwrap_ts_expression_wrappers(node);
         if let Some(name) = identifier(node, self.code) {
             return self.locals.get(name).copied();
         }
-        if literal_data(node, self.code, 2) {
+        if literal_data(node, self.code, 2)
+            || (matches!(node.kind(), "string" | "template_string")
+                && crate::cfg::literals::is_syntactic_literal(node, self.code))
+        {
             return Some(Value::Literal);
         }
         if depth == 0 {
@@ -408,7 +425,107 @@ fn terminal(node: Node) -> Option<Node> {
     }
 }
 
-type Writes<'c> = SmallVec<[(&'c str, Option<Span>); 2]>;
+enum FieldWrite<'c> {
+    Unconditional(Option<Span>),
+    ByMethod {
+        method: &'c str,
+        equal: Option<Span>,
+        other: Option<Span>,
+    },
+}
+
+impl FieldWrite<'_> {
+    fn source(&self, route: &str) -> Option<Span> {
+        match *self {
+            Self::Unconditional(source) => source,
+            Self::ByMethod {
+                method,
+                equal,
+                other,
+            } => {
+                // Each finding carries one reachable source. For a GET route,
+                // prefer its GET request before falling back to HEAD.
+                if route == "all" || (route == "get" && method == "GET") {
+                    equal.or(other)
+                } else if route == "get" && method == "HEAD" {
+                    other.or(equal)
+                } else if method.eq_ignore_ascii_case(route) {
+                    equal
+                } else {
+                    other
+                }
+            }
+        }
+    }
+}
+
+type Writes<'c> = SmallVec<[(&'c str, FieldWrite<'c>); 2]>;
+
+fn assignment<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, Option<Span>)> {
+    let assign = unwrap_ts_expression_wrappers(expression_from_body(statement)?);
+    if assign.kind() != "assignment_expression" || !has_token(assign, "=") {
+        return None;
+    }
+    let target = unwrap_ts_expression_wrappers(assign.child_by_field_name("left")?);
+    // Assigning an alias variable does not write through to the field.
+    if !matches!(target.kind(), "member_expression" | "subscript_expression") {
+        return None;
+    }
+    let Value::Field(key) = handler.value(target)? else {
+        return None;
+    };
+    let source = match handler.value(assign.child_by_field_name("right")?)? {
+        Value::Input(location) => Some(location),
+        Value::Literal => None,
+        _ => return None,
+    };
+    Some((key, source))
+}
+
+fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, FieldWrite<'c>)> {
+    let condition = unwrap_ts_expression_wrappers(statement.child_by_field_name("condition")?);
+    if condition.kind() != "binary_expression" {
+        return None;
+    }
+    let op = condition.child_by_field_name("operator")?.kind();
+    let left = unwrap_ts_expression_wrappers(condition.child_by_field_name("left")?);
+    let right = unwrap_ts_expression_wrappers(condition.child_by_field_name("right")?);
+    let (read, method) = string_literal(right, handler.code)
+        .map(|s| (left, s))
+        .or_else(|| string_literal(left, handler.code).map(|s| (right, s)))?;
+    let (receiver, key) = member(read, handler.code)?;
+    if key != "method"
+        || !matches!(handler.value(receiver)?, Value::Request)
+        || !matches!(
+            method,
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        )
+    {
+        return None;
+    }
+    let (key, yes) = assignment(statement.child_by_field_name("consequence")?, handler)?;
+    let alternative = children(statement.child_by_field_name("alternative")?);
+    let [other] = alternative.as_slice() else {
+        return None;
+    };
+    let (other_key, no) = assignment(*other, handler)?;
+    if key != other_key {
+        return None;
+    }
+    let (equal, other) = match op {
+        "===" => (yes, no),
+        "!==" => (no, yes),
+        _ => return None,
+    };
+    Some((
+        key,
+        FieldWrite::ByMethod {
+            method,
+            equal,
+            other,
+        },
+    ))
+}
 
 fn writer<'c>(function: Node, code: &'c [u8]) -> Option<Writes<'c>> {
     let mut handler = Handler::new(
@@ -424,24 +541,12 @@ fn writer<'c>(function: Node, code: &'c [u8]) -> Option<Writes<'c>> {
             handler.bind(statement)?;
             continue;
         }
-        let assign = expression(statement)?;
-        if assign.kind() != "assignment_expression" || !has_token(assign, "=") {
-            return None;
+        if statement.kind() == "if_statement" {
+            writes.push(method_write(statement, &handler)?);
+        } else {
+            let (key, source) = assignment(statement, &handler)?;
+            writes.push((key, FieldWrite::Unconditional(source)));
         }
-        let target = assign.child_by_field_name("left")?;
-        // Assigning an alias variable does not write through to the field.
-        if !matches!(target.kind(), "member_expression" | "subscript_expression") {
-            return None;
-        }
-        let Value::Field(key) = handler.value(target)? else {
-            return None;
-        };
-        let source = match handler.value(assign.child_by_field_name("right")?)? {
-            Value::Input(location) => Some(location),
-            Value::Literal => None,
-            _ => return None,
-        };
-        writes.push((key, source));
     }
     let call = terminal(*advance)?;
     (arguments(call)?.is_empty()

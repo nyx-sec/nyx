@@ -115,6 +115,12 @@ impl<'a> ParsedFile<'a> {
             cfg.go_mongo_packages.as_deref(),
         );
 
+        if source.lang_slug == "cpp"
+            && let Some(defaults) = &cfg.cpp_variadic_defaults
+        {
+            defaults.apply(source.path, source.bytes, &mut file_cfg);
+        }
+
         // Phase 04: when the scan paths produced a project ModuleGraph,
         // resolve this file's imports against it and stash both on the
         // FileCfg (for local consumers) and on the global per-file

@@ -506,3 +506,16 @@ fn funckey_distinct_identities_differ() {
     );
     assert_ne!(a, c);
 }
+
+#[test]
+fn c_variadic_identity_round_trip_preserves_fixed_keys() {
+    let fixed = FuncKey::new_function(Lang::Cpp, "log.cpp", "log", Some(1));
+    let variadic = fixed.clone().with_variadic_min_arity(Some(1));
+    let old = serde_json::to_value(&fixed).unwrap();
+    assert!(old.get("variadic_min_arity").is_none());
+    assert_eq!(serde_json::from_value::<FuncKey>(old).unwrap(), fixed);
+    let restored =
+        serde_json::from_value::<FuncKey>(serde_json::to_value(&variadic).unwrap()).unwrap();
+    assert_eq!(restored, variadic);
+    assert_eq!(std::collections::HashSet::from([fixed, restored]).len(), 2);
+}

@@ -257,7 +257,7 @@ impl Indexer {
             // incompatible way, independently of the engine version.
             // Runs before `check_engine_version` so the engine-version
             // branch below does not race with a stale schema.
-            Self::check_schema_version(&conn)?;
+            Self::check_schema_version(&mut conn)?;
 
             // Engine version check: invalidate all caches when the scanner
             // version changes so stale serialized data cannot be loaded.
@@ -334,7 +334,9 @@ impl Indexer {
     /// rehydrated against the current engine.  Intentionally does
     /// not drop `files`, `scans`, or triage data: those are not
     /// layout-sensitive across this bump.
-    fn check_schema_version(conn: &Connection) -> NyxResult<()> {
+    fn check_schema_version(connection: &mut Connection) -> NyxResult<()> {
+        let conn =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM nyx_metadata WHERE key = 'schema_version'",
@@ -354,14 +356,12 @@ impl Indexer {
                 tracing::info!(
                     "db schema version changed ({old} → {current}), clearing summary caches"
                 );
-                // Drop ssa_function_bodies entirely: column type changed
-                // to BLOB in v3 and `CREATE TABLE IF NOT EXISTS` will
-                // not migrate the column on an existing table.
+                // Recreate the summary tables to refresh their identity constraints.
                 conn.execute_batch(
                     "DROP TABLE IF EXISTS ssa_function_bodies;
-                     DELETE FROM function_summaries;
-                     DELETE FROM ssa_function_summaries;
-                     DELETE FROM auth_check_summaries;
+                     DROP TABLE IF EXISTS function_summaries;
+                     DROP TABLE IF EXISTS ssa_function_summaries;
+                     DROP TABLE IF EXISTS auth_check_summaries;
                      DELETE FROM files;
                      DROP TABLE IF EXISTS cross_package_imports;
                      DROP TABLE IF EXISTS caller_scope_edges;
@@ -375,6 +375,7 @@ impl Indexer {
                 )?;
             }
         }
+        conn.commit()?;
         Ok(())
     }
 

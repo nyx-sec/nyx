@@ -742,6 +742,7 @@ fn resolve_callee_steps(
                                 && k.container == key.container
                                 && k.name == key.name
                                 && k.arity == key.arity
+                                && k.variadic_min_arity == key.variadic_min_arity
                                 && k.disambig == key.disambig
                                 && k.kind == key.kind
                         })
@@ -788,6 +789,7 @@ fn resolve_callee_steps(
                     && k.container == key.container
                     && k.name == key.name
                     && k.arity == key.arity
+                    && k.variadic_min_arity == key.variadic_min_arity
                     && k.disambig == key.disambig
                     && k.kind == key.kind
             }) {
@@ -1284,6 +1286,7 @@ fn resolve_callee_steps(
                                 && k.container == key.container
                                 && k.name == key.name
                                 && k.arity == key.arity
+                                && k.variadic_min_arity == key.variadic_min_arity
                                 && k.disambig == key.disambig
                                 && k.kind == key.kind
                         })
@@ -1334,6 +1337,7 @@ fn resolve_callee_steps(
                     && k.container == key.container
                     && k.name == key.name
                     && k.arity == key.arity
+                    && k.variadic_min_arity == key.variadic_min_arity
                     && k.disambig == key.disambig
                     && k.kind == key.kind
             }) {

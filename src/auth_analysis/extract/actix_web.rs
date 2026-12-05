@@ -13,6 +13,7 @@ use crate::auth_analysis::model::{
     AuthorizationModel, CallSite, Framework, HttpMethod, RouteRegistration,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Node, Tree};
 
@@ -33,9 +34,69 @@ impl AuthExtractor for ActixWebExtractor {
         model: &mut AuthorizationModel,
     ) {
         let root = tree.root_node();
-        collect_routes(root, root, bytes, path, rules, model);
+        let mut role_handlers = role_handler_uses(root, bytes, model);
+        collect_routes(root, root, bytes, path, rules, model, &mut role_handlers);
+        // One mention is the private function's declaration. Other references
+        // can expose it through a resource, an alias, or an ordinary call.
+        let guarded: HashSet<_> = role_handlers
+            .into_values()
+            .filter(|uses| uses.guarded > 0 && uses.mentions == uses.guarded + 1)
+            .map(|uses| uses.span)
+            .collect();
+        if !guarded.is_empty() {
+            for unit in &mut model.units {
+                if guarded.contains(&unit.span) {
+                    unit.client_role_decisions.clear();
+                }
+            }
+        }
         apply_typed_extractor_guards_to_units(root, bytes, rules, model, GuardFramework::ActixWeb);
     }
+}
+
+struct HandlerUses {
+    span: (usize, usize),
+    mentions: usize,
+    guarded: usize,
+}
+
+fn role_handler_uses<'a>(
+    root: Node,
+    bytes: &'a [u8],
+    model: &AuthorizationModel,
+) -> HashMap<&'a str, HandlerUses> {
+    let spans: HashSet<_> = model
+        .units
+        .iter()
+        .filter(|unit| !unit.client_role_decisions.is_empty())
+        .map(|unit| unit.span)
+        .collect();
+    let mut handlers = HashMap::new();
+    if spans.is_empty() {
+        return handlers;
+    }
+    for decl in root.named_children(&mut root.walk()) {
+        let span = (decl.start_byte(), decl.end_byte());
+        if decl.kind() == "function_item"
+            && spans.contains(&span)
+            && !decl
+                .named_children(&mut decl.walk())
+                .any(|n| n.kind() == "visibility_modifier")
+            && let Some(name) = decl
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(bytes).ok())
+        {
+            handlers.insert(
+                name.trim_start_matches("r#"),
+                HandlerUses {
+                    span,
+                    mentions: 0,
+                    guarded: 0,
+                },
+            );
+        }
+    }
+    handlers
 }
 
 fn collect_routes(
@@ -45,13 +106,21 @@ fn collect_routes(
     path: &Path,
     rules: &AuthAnalysisRules,
     model: &mut AuthorizationModel,
+    role_handlers: &mut HashMap<&str, HandlerUses>,
 ) {
+    if !role_handlers.is_empty()
+        && node.kind() == "identifier"
+        && let Ok(name) = node.utf8_text(bytes)
+        && let Some(handler) = role_handlers.get_mut(name.trim_start_matches("r#"))
+    {
+        handler.mentions += 1;
+    }
     if node.kind() == "call_expression" {
-        maybe_collect_route(root, node, bytes, path, rules, model);
+        maybe_collect_route(root, node, bytes, path, rules, model, role_handlers);
     }
 
     for child in named_children(node) {
-        collect_routes(root, child, bytes, path, rules, model);
+        collect_routes(root, child, bytes, path, rules, model, role_handlers);
     }
 }
 
@@ -62,6 +131,7 @@ fn maybe_collect_route(
     path: &Path,
     rules: &AuthAnalysisRules,
     model: &mut AuthorizationModel,
+    role_handlers: &mut HashMap<&str, HandlerUses>,
 ) {
     if call_name(node, bytes).rsplit('.').next() != Some("route") {
         return;
@@ -125,6 +195,19 @@ fn maybe_collect_route(
 
     let mut middleware_calls = receiver_spec.middleware_calls;
     middleware_calls.extend(spec.middleware_calls);
+    // Typed extractors are added below. A valid role decision already proves
+    // the sole formal is HttpRequest, even if the import aliases it as AdminGuard.
+    if !role_handlers.is_empty()
+        && spec.handler_expr.kind() == "identifier"
+        && let Ok(name) = spec.handler_expr.utf8_text(bytes)
+        && let Some(uses) = role_handlers.get_mut(name.trim_start_matches("r#"))
+        && uses.span == handler.span
+        && middleware_calls
+            .iter()
+            .any(|mw| rules.is_admin_guard(&mw.name, &mw.args))
+    {
+        uses.guarded += 1;
+    }
     let guard_calls =
         guard_calls_for_handler(handler_node, &route_suffix, bytes, GuardFramework::ActixWeb);
     middleware_calls.extend(guard_calls.clone());

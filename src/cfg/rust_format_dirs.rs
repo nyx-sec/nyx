@@ -197,7 +197,7 @@ fn excludes_other_roots(guard: Node, code: &[u8], base: &str, base_value: Node) 
             .all(|item| literal(item, code).is_some_and(rooted))
 }
 
-pub(super) fn method<'a, 'c>(
+pub(crate) fn method<'a, 'c>(
     node: Node<'a>,
     code: &'c [u8],
 ) -> Option<(Node<'a>, &'c str, Node<'a>)> {

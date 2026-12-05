@@ -288,7 +288,7 @@ impl ParsedFile<'_> {
             let consumed = std::cell::LazyCell::new(|| {
                 let mut sites = std::collections::HashSet::new();
                 for finding in &taint_results {
-                    for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE] {
+                    for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
                         if finding.effective_sink_caps.contains(cap) {
                             let source = finding.source_span.unwrap_or_else(|| {
                                 self.file_cfg.body(finding.body_id).graph[finding.source]
@@ -314,7 +314,7 @@ impl ParsedFile<'_> {
                     candidate.source,
                     candidate.kind.capability().bits(),
                 )) || !candidate.confirmed(global_summaries, &namespace)
-                    || (candidate.kind == crate::cfg::rust_returned_text::TemplateKind::Markup
+                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
                         && *inherited_format)
                 {
                     continue;
