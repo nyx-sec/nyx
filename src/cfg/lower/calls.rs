@@ -360,9 +360,9 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
-            let span = session_source.unwrap_or((child.start_byte(), child.end_byte()));
-            let member_text = if session_source.is_some() {
-                std::str::from_utf8(&code[span.0..span.1])
+            let span = (child.start_byte(), child.end_byte());
+            let member_text = if let Some((start, end)) = session_source {
+                std::str::from_utf8(&code[start..end])
                     .ok()
                     .map(str::to_owned)
             } else {
@@ -376,6 +376,7 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
+                    callee_span: session_source,
                     ..Default::default()
                 },
                 taint: TaintMeta {
