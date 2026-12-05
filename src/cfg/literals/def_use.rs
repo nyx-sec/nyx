@@ -268,7 +268,7 @@ pub(in crate::cfg) fn def_use(
                         if let Some(val_node) = child_value {
                             let mut idents = Vec::new();
                             let mut paths = Vec::new();
-                            collect_idents_with_paths(val_node, code, &mut idents, &mut paths);
+                            assignment_value_uses(val_node, lang, code, &mut idents, &mut paths);
                             uses.extend(paths);
                             uses.extend(idents);
                             uses.extend(extract_rust_format_macro_named_idents_in(val_node, code));
