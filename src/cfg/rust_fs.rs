@@ -1,15 +1,16 @@
 //! Resolve single-path std::fs inspection and directory creation calls.
 use super::fast_kind::FastKind;
 use super::helpers::node_str;
-use crate::rust_resolve::{RustUseMap, parse_scope_uses_tracking_conditions};
+use crate::rust_resolve::parse_scope_uses_tracking_conditions;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
 #[derive(Default)]
 struct Names {
     parent: Option<usize>,
-    uses: RustUseMap,
+    aliases: BTreeMap<String, String>,
+    has_wildcard: bool,
     blocked: HashSet<String>,
     values: HashMap<String, usize>,
 }
@@ -49,15 +50,14 @@ pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<Node<'t>>
 impl Names {
     fn new(node: Node, code: &[u8], parent: Option<usize>) -> Self {
         let mut conditional = BTreeSet::new();
-        let mut uses = parse_scope_uses_tracking_conditions(code, node, Some(&mut conditional));
+        let mut aliases =
+            parse_scope_uses_tracking_conditions(code, node, Some(&mut conditional)).aliases;
         // A raw identifier binds the ordinary spelling as well.
-        if uses
-            .aliases
+        if aliases
             .iter()
             .any(|(alias, path)| alias.contains("r#") || path.contains("r#"))
         {
-            uses.aliases = uses
-                .aliases
+            aliases = aliases
                 .into_iter()
                 .map(|(alias, path)| {
                     (
@@ -73,7 +73,8 @@ impl Names {
             .collect();
         Self {
             parent,
-            uses,
+            aliases,
+            has_wildcard: false,
             blocked,
             values: HashMap::new(),
         }
@@ -148,7 +149,9 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
                 scope = names.len() - 1;
             }
             "call_expression" => calls.push((n, scope)),
-            "use_declaration" => continue,
+            // Any glob, including the star in a grouped import, can hide a
+            // module or function. No imported name can be inferred from it.
+            "use_wildcard" => names[scope].has_wildcard = true,
             _ => {}
         }
         let pattern = match n.fkind() {
@@ -204,10 +207,10 @@ fn binding<'a>(
         {
             return None;
         }
-        if let Some(path) = here.uses.aliases.get(name) {
+        if let Some(path) = here.aliases.get(name) {
             return Some((scope, Some(path)));
         }
-        if !here.uses.wildcards.is_empty() {
+        if here.has_wildcard {
             return None;
         }
         if let Some(parent) = here.parent {

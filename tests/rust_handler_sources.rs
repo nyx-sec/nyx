@@ -956,6 +956,18 @@ fn filesystem_path_calls_use_the_visible_import_and_its_path() {
             false,
         ),
         (
+            "nested_grouped_glob",
+            "use local::{catalog::{*}};",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "unrelated_module_glob",
+            "mod other { use local::{*}; }",
+            "std::fs::metadata(path);",
+            true,
+        ),
+        (
             "chained_use",
             "use std::fs as storage; use storage::read_dir as inspect;",
             "inspect(path);",
@@ -1075,4 +1087,29 @@ fn inline_filesystem_path_keeps_the_accessor_and_filesystem_locations() {
     assert_eq!((sink.line, sink.col), (2, 12));
     assert_eq!((step.line, step.col), (sink.line, sink.col));
     assert_eq!(step.callee.as_deref(), Some("std::fs::metadata"));
+}
+
+#[test]
+fn filesystem_resolution_keeps_unrelated_request_flows_in_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"use actix_web::web::{Data, *};
+async fn browse(Query(params): Query<Catalog>, context: Data<Settings>) -> Reply {
+    let next = fixed_location();
+    let options = context.settings().catalog()?;
+    let result = if params.kind {
+        "index".to_owned()
+    } else {
+        let mut next = format!("{}{}", options.url, params.item);
+        if params.kind { next = format!("{next}x"); }
+        next
+    };
+    display(result);
+    Redirect::to(next.to_string())
+}"#;
+    std::fs::write(dir.path().join("browse.rs"), code).unwrap();
+    assert!(
+        !scan_fixture_dir(dir.path(), AnalysisMode::Full)
+            .iter()
+            .any(|d| d.id.starts_with("taint-open-redirect"))
+    );
 }

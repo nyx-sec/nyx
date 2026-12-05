@@ -303,13 +303,13 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
         // `crate::auth::token::*`, record the prefix as a wildcard import.
         "use_wildcard" => {
             // The wildcard's child is the path being wildcarded.
-            let path = node
-                .named_child(0)
-                .map(|p| scoped_segments_or_ident(p, src))
-                .unwrap_or_default();
-            let full = join_segments(prefix, &path);
-            if !full.is_empty() {
-                map.wildcards.push(full);
+            let path_node = node.named_child(0);
+            if let Some(p) = path_node {
+                let segs = scoped_segments_or_ident(p, src);
+                let full = join_segments(prefix, &segs);
+                if !full.is_empty() {
+                    map.wildcards.push(full);
+                }
             }
         }
         _ => {
