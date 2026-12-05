@@ -4176,6 +4176,7 @@ fn synthesize_ssa_disambig(summary: &SsaFuncSummary) -> u32 {
     summary.param_to_return.len().hash(&mut h);
     summary.param_to_sink.len().hash(&mut h);
     summary.source_caps.bits().hash(&mut h);
+    summary.returned_fetch_parameter.hash(&mut h);
     summary.param_to_sink_param.len().hash(&mut h);
     summary.param_container_to_return.len().hash(&mut h);
     summary.param_to_container_store.len().hash(&mut h);

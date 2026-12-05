@@ -769,6 +769,7 @@ pub(super) fn transfer_call(
     });
     let browser_call = global_fetch || fetch_body.is_some();
     if !browser_call
+        && info.call.callee_nesting != CalleeNesting::Hoisted
         && !local_java_map_call
         && transfer.inline_cache.is_some()
         && transfer.context_depth < 1
@@ -2422,6 +2423,23 @@ pub(super) fn transfer_call(
         }
     }
 
+    // A wrapper may otherwise introduce a response source unconditionally
+    // through inlining or its summary. Its proven return depends exclusively
+    // on this URL. Other operands of the caller's expression are merged below.
+    if return_bits == Cap::REMOTE_CONTENT
+        && return_origins.iter().all(|o| {
+            matches!(
+                o.source_kind,
+                SourceKind::RemoteContent | SourceKind::Unknown
+            )
+        })
+        && let Some(call) = &info.call.js_response_call
+        && own_origin_wrapper_return(transfer, call)
+    {
+        return_bits = Cap::empty();
+        return_origins.clear();
+    }
+
     // Sibling operands flow into the expression value directly; none
     // of the callee handling above applies to them.  Validation
     // follows the operands: siblings alone keep the unresolved-call
@@ -3065,6 +3083,54 @@ fn apply_call_field_flow(
             push_origin_bounded(return_origins, *o);
         }
     }
+}
+
+/// Resolve the actual named export before applying a return proof. An
+/// unrelated same-name function cannot discharge a remote response.
+fn own_origin_wrapper_return(
+    transfer: &SsaTaintTransfer,
+    call: &crate::cfg::JsResponseCall,
+) -> bool {
+    let crate::cfg::JsResponseCall::Imported {
+        module: spec,
+        export,
+        own_args,
+    } = call
+    else {
+        return true;
+    };
+    use std::path::Path;
+    let Some(global) = transfer.global_summaries else {
+        return false;
+    };
+    let Some(parent) = Path::new(transfer.namespace).parent() else {
+        return false;
+    };
+    let mut module = parent.to_path_buf();
+    for part in Path::new(spec).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => module.push(name),
+            std::path::Component::ParentDir if module.pop() => {}
+            _ => return false,
+        }
+    }
+    let Some(path) = module.to_str() else {
+        return false;
+    };
+    let lang = match module.extension().and_then(|e| e.to_str()) {
+        Some("js" | "mjs" | "cjs" | "jsx") => Lang::JavaScript,
+        Some("ts" | "tsx" | "mts" | "cts") => Lang::TypeScript,
+        _ => return false,
+    };
+    let [key] = global.ssa_keys_by_qualified(lang, path, export) else {
+        return false;
+    };
+    key.container.is_empty()
+        && global
+            .get_ssa(key)
+            .and_then(|s| s.returned_fetch_parameter)
+            .is_some_and(|p| p < 32 && *own_args & (1u32 << p) != 0)
 }
 
 /// True when the node's only Source labels mark a fetched response

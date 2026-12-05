@@ -1563,6 +1563,7 @@ mod tests {
             "passthrough",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1601,6 +1602,7 @@ mod tests {
             "passthrough",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1683,6 +1685,7 @@ mod tests {
             "ambig",
             2,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity), (1, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1721,6 +1724,7 @@ mod tests {
             "ambig",
             2,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity), (1, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1803,6 +1807,7 @@ mod tests {
             "sanitize",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::SQL_QUERY))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1841,6 +1846,7 @@ mod tests {
             "sanitize",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::SQL_QUERY))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1918,6 +1924,7 @@ mod tests {
             "enrich",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::AddBits(Cap::ENV_VAR))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -1956,6 +1963,7 @@ mod tests {
             "enrich",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::AddBits(Cap::ENV_VAR))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2033,6 +2041,7 @@ mod tests {
             "readEnv",
             0,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
@@ -2071,6 +2080,7 @@ mod tests {
             "readEnv",
             0,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
@@ -2284,6 +2294,7 @@ mod tests {
             "HttpClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2323,6 +2334,7 @@ mod tests {
             "HttpClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2414,6 +2426,7 @@ mod tests {
             "helper.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2453,6 +2466,7 @@ mod tests {
             "helper.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2545,6 +2559,7 @@ mod tests {
             "SocketClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2585,6 +2600,7 @@ mod tests {
             "SocketClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2628,6 +2644,7 @@ mod tests {
             "WebSocketClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2668,6 +2685,7 @@ mod tests {
             "WebSocketClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -2711,6 +2729,7 @@ mod tests {
             "HttpClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR, // Source, distinct signal
@@ -2751,6 +2770,7 @@ mod tests {
             "HttpClient.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR, // Source, distinct signal
@@ -2842,6 +2862,7 @@ mod tests {
             "DatabaseConnection.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
@@ -2882,6 +2903,7 @@ mod tests {
             "DatabaseConnection.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![],
                 param_to_sink: vec![],
                 source_caps: Cap::ENV_VAR,
@@ -2975,6 +2997,7 @@ mod tests {
             "ModuleA.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -3015,6 +3038,7 @@ mod tests {
             "ModuleA.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -3057,6 +3081,7 @@ mod tests {
             "ModuleB.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),
@@ -3096,6 +3121,7 @@ mod tests {
             "ModuleB.java",
             1,
             SsaFuncSummary {
+                returned_fetch_parameter: None,
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![],
                 source_caps: Cap::empty(),

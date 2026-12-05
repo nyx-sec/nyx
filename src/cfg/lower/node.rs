@@ -3024,12 +3024,20 @@ pub(in crate::cfg) fn push_node<'a>(
     // actually narrows against `ast.span`, storing a redundant copy would
     // just bloat every labeled Call node.
     let callee_span = inner_callee_span.or(inner_text_span).filter(|s| *s != span);
-    let callee_nesting =
-        if text_from_member_label && inner_callee_span.is_none() && outer_callee.is_some() {
-            CalleeNesting::Hoisted
-        } else {
-            callee_span.map_or(CalleeNesting::Own, |cs| call_arg_nesting(ast, cs))
-        };
+    let callee_nesting = if inner_callee_span.is_none()
+        && (text_from_member_label
+            && (outer_callee.is_some() || matches!(lang, "javascript" | "typescript" | "tsx"))
+            || matches!(lang, "javascript" | "typescript" | "tsx")
+                && super::super::helpers::single_binding_name_value(ast).is_some_and(
+                    |(_, value)| {
+                        value.kind() == "member_expression"
+                            && value.utf8_text(code).ok() == Some(text.as_str())
+                    },
+                )) {
+        CalleeNesting::Hoisted
+    } else {
+        callee_span.map_or(CalleeNesting::Own, |cs| call_arg_nesting(ast, cs))
+    };
 
     // Constructor detection: a `new X(...)` call carries different cap
     // semantics than a plain function call. The SSA Call transfer uses
@@ -3220,6 +3228,8 @@ pub(in crate::cfg) fn push_node<'a>(
             resolved_value_callbacks,
             same_origin_http_instance: false,
             raw_fetch_response: false,
+            returned_fetch_parameter: None,
+            js_response_call: None,
             page_markup,
             fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),
@@ -3373,6 +3383,8 @@ pub(in crate::cfg) fn push_node<'a>(
             resolved_value_callbacks,
             same_origin_http_instance: false,
             raw_fetch_response: false,
+            returned_fetch_parameter: None,
+            js_response_call: None,
             page_markup,
             fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),

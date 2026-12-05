@@ -25,6 +25,17 @@ pub enum CalleeNesting {
     Hoisted,
 }
 
+/// A resolved local wrapper or named import called with page-relative URL arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum JsResponseCall {
+    Local,
+    Imported {
+        module: String,
+        export: String,
+        own_args: u32,
+    },
+}
+
 /// Exact-key operations on a parser from Python's standard library.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PythonConfigAccess {
@@ -387,6 +398,11 @@ pub struct CallMeta {
     /// Direct standard Fetch response binding, before body extraction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_fetch_response: bool,
+    /// Set on the entry of a verified single-source fetch wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_fetch_parameter: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_response_call: Option<Box<JsResponseCall>>,
     /// Writes page markup through an assignment, DOM call or JSX attribute.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_markup: bool,

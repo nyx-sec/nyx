@@ -72,9 +72,32 @@ fn response_origins(diags: &[Diag], line: usize) -> Vec<SourceKind> {
         .collect()
 }
 
+fn assert_response_urls(diags: &[Diag]) {
+    let calls = taint_flows(diags, "response_url_calls");
+    let sources = |line| {
+        calls
+            .iter()
+            .filter(|d| d.line == line)
+            .filter_map(|d| d.evidence.as_ref()?.source_kind)
+            .collect::<Vec<_>>()
+    };
+    for site in [8, 13, 18, 40] {
+        assert!(
+            sources(site).is_empty(),
+            "unexpected source at line {site}: {:?}",
+            sources(site)
+        );
+    }
+    assert_eq!(sources(45), [SourceKind::UserInput]);
+    for site in [23, 30] {
+        assert_eq!(sources(site), [SourceKind::RemoteContent], "line {site}");
+    }
+}
+
 #[test]
 fn attacker_policy_reports_every_environment_read() {
     let diags = scan_under(EnvSourcePolicy::Attacker);
+    assert_response_urls(&diags);
     assert!(response_origins(&diags, 7).contains(&SourceKind::EnvironmentConfig));
     let mixed = response_origins(&diags, 14);
     assert!(mixed.contains(&SourceKind::EnvironmentConfig));
@@ -98,6 +121,7 @@ fn attacker_policy_reports_every_environment_read() {
 #[test]
 fn operator_policy_reports_only_request_filled_reads() {
     let diags = scan_under(EnvSourcePolicy::Operator);
+    assert_response_urls(&diags);
     for line in [7, 14, 21, 35] {
         assert_eq!(
             response_origins(&diags, line),

@@ -495,6 +495,7 @@ fn global_summaries_resolve_body_requires_body_present() {
     gs.insert_ssa(
         key.clone(),
         SsaFuncSummary {
+            returned_fetch_parameter: None,
             param_to_return: vec![],
             param_to_sink: vec![],
             source_caps: crate::labels::Cap::empty(),
@@ -531,6 +532,7 @@ fn global_summaries_resolve_body_requires_body_present() {
     gs.insert_ssa(
         key.clone(),
         SsaFuncSummary {
+            returned_fetch_parameter: None,
             param_to_return: vec![],
             param_to_sink: vec![],
             source_caps: crate::labels::Cap::empty(),

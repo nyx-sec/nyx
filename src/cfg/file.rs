@@ -348,7 +348,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         }
         js_remote_content::drop_same_origin_response_sources(
             &mut bodies,
-            tree.root_node(),
+            tree,
             lang,
             code,
             extra,

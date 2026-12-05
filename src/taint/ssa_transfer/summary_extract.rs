@@ -3214,9 +3214,16 @@ pub fn extract_ssa_func_summary_full(
         source_caps
     };
 
+    let returned_fetch_parameter = if matches!(lang, Lang::JavaScript | Lang::TypeScript) {
+        cfg.node_weights()
+            .find_map(|info| info.call.returned_fetch_parameter)
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     {
         SsaFuncSummary {
+            returned_fetch_parameter,
             param_to_return,
             param_to_sink,
             source_caps,
@@ -3261,6 +3268,7 @@ pub fn extract_ssa_func_summary_full(
     #[cfg(not(feature = "dynamic"))]
     {
         SsaFuncSummary {
+            returned_fetch_parameter,
             param_to_return,
             param_to_sink,
             source_caps,

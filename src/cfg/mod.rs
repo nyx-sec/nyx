@@ -65,6 +65,7 @@ mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
+mod js_current_url;
 mod js_destination_sinks;
 mod js_detached_dom;
 mod js_host_guard;
@@ -231,7 +232,7 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
+    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, JsResponseCall, PythonConfigAccess,
     PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
@@ -243,9 +244,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore, MatchGuardBindings,
-    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore,
+    MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
+    PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

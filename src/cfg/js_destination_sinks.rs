@@ -385,7 +385,8 @@ fn sqlite_builtins_stable(site: Node, code: &[u8]) -> bool {
         .last()
         .is_some_and(|root| {
             super::js_host_guard::stable_builtins_except(root, code, |node| {
-                is_global_cache_initialization(node, code)
+                node_str(node, code) == Some("globalThis")
+                    && is_global_cache_initialization(node, code)
             })
         })
 }

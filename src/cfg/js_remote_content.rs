@@ -12,6 +12,8 @@
 //! the builder named a sanitizer in its URL as the node's callee (see
 //! `Reads::restore_response_call`).
 
+mod wrappers;
+
 use super::BodyCfg;
 use super::conditions::unwrap_parens;
 use super::expressions::strings::arg_prefix_of_expression;
@@ -36,12 +38,13 @@ const REMOTE_SOURCE: DataLabel = DataLabel::Source(Cap::REMOTE_CONTENT);
 /// page's own origin.
 pub(super) fn drop_same_origin_response_sources(
     bodies: &mut [BodyCfg],
-    root: Node,
+    tree: &tree_sitter::Tree,
     lang: &str,
     code: &[u8],
     extra: Option<&[RuntimeLabelRule]>,
     local_imports: &HashMap<String, String>,
 ) {
+    let root = tree.root_node();
     let private = super::js_detached_dom::private_writes(root, code);
     if !private.is_empty() {
         for body in bodies.iter_mut() {
@@ -55,20 +58,106 @@ pub(super) fn drop_same_origin_response_sources(
     let ctx = ClassificationContext {
         local_imports: Some(local_imports),
     };
-    if !local_imports.values().any(|m| http_package(m)) && !code.windows(5).any(|w| w == b"fetch") {
+    let has_fetch = code.windows(5).any(|w| w == b"fetch");
+    if !has_fetch
+        && !local_imports
+            .values()
+            .any(|s| http_package(s) || s.starts_with('.'))
+    {
         return;
     }
+    let current_urls = super::js_current_url::CurrentUrls::collect(root, code);
+    let named_imports: Vec<_> = if local_imports.values().any(|s| s.starts_with('.')) {
+        crate::resolve::walk_js_top_level_imports(tree, code)
+            .into_iter()
+            .filter(|r| {
+                (r.source_spec.starts_with("./") || r.source_spec.starts_with("../"))
+                    && !matches!(r.exported.as_str(), "" | "default" | "*")
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let stable_fetch = has_fetch
+        && !root.has_error()
+        && !local_imports.contains_key("fetch")
+        && super::js_host_guard::intrinsic_uses(root, "fetch", "call_expression", "function", code)
+        && super::js_host_guard::stable_builtins_except(root, code, |global| {
+            super::js_current_url::browser_read(global, code)
+        });
     let bindings = Bindings::collect(root, code, local_imports);
     let reads = Reads {
+        current_urls: &current_urls,
         bindings: &bindings,
         lang,
         code,
         extra,
         ctx: &ctx,
     };
+    let returns = if stable_fetch {
+        wrappers::collect(root, code, &bindings)
+    } else {
+        wrappers::WrapperReturns::default()
+    };
     for body in bodies.iter_mut() {
+        body.graph[body.entry].call.returned_fetch_parameter =
+            returns.exported.get(&body.meta.span).copied();
         for info in body.graph.node_weights_mut() {
             reads.restore_response_call(info);
+            if info.call.callee.as_deref() == Some("window.location.origin")
+                && current_urls.is_fallback_source(info.ast.span, root)
+            {
+                info.taint
+                    .labels
+                    .retain(|label| !matches!(label, DataLabel::Source(_)));
+                info.call.callee = None;
+            }
+            if info.call.callee_nesting == super::CalleeNesting::Own
+                && let Some(name) = info.call.callee.as_deref()
+                && (returns.local.contains_key(name)
+                    || named_imports.iter().any(|import| import.local == name))
+                && !bindings.shadowed(name, info.ast.span.0)
+                && let Some(call) = root
+                    .descendant_for_byte_range(info.ast.span.0, info.ast.span.1)
+                    .and_then(bound_call)
+                && call
+                    .child_by_field_name("function")
+                    .and_then(|f| node_str(f, code))
+                    == Some(name)
+                && let Some(args) = call.child_by_field_name("arguments")
+            {
+                let mut own_args = 0u32;
+                for (i, arg) in args
+                    .named_children(&mut args.walk())
+                    .filter(|n| n.kind() != "comment")
+                    .take(32)
+                    .enumerate()
+                {
+                    if arg.kind() == "spread_element" {
+                        break;
+                    }
+                    if reads.own_url_expression(unwrap_parens(arg)) {
+                        own_args |= 1 << i;
+                    }
+                }
+                if own_args != 0 {
+                    let proof = if let Some(&idx) = returns.local.get(name) {
+                        (idx < 32 && own_args & (1u32 << idx) != 0)
+                            .then_some(super::JsResponseCall::Local)
+                    } else {
+                        super::js_host_guard::module_function(call, &named_imports, code).and_then(
+                            |(module, export, member)| {
+                                member.is_none().then(|| super::JsResponseCall::Imported {
+                                    module: module.to_owned(),
+                                    export: export.to_owned(),
+                                    own_args,
+                                })
+                            },
+                        )
+                    };
+                    info.call.js_response_call = proof.map(Box::new);
+                }
+            }
             if info.taint.defines.is_some()
                 && let Some(stmt) = root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1)
                 && let Some((_, value)) = super::helpers::single_binding_name_value(stmt)
@@ -141,6 +230,7 @@ pub(super) fn drop_same_origin_response_sources(
 }
 
 struct Reads<'a> {
+    current_urls: &'a super::js_current_url::CurrentUrls,
     lang: &'a str,
     code: &'a [u8],
     extra: Option<&'a [RuntimeLabelRule]>,
@@ -367,6 +457,13 @@ impl Reads<'_> {
                 return false;
             }
         }
+        self.own_url_expression(url)
+    }
+
+    fn own_url_expression(&self, url: Node) -> bool {
+        if self.current_urls.contains(url) {
+            return true;
+        }
         let mut cursor = url.walk();
         let constant = match url.kind() {
             "string" => true,
@@ -385,6 +482,17 @@ impl Reads<'_> {
         arg_prefix_of_expression(url, self.lang, self.code)
             .is_some_and(|p| prefix_is_host_preserving_reference(&p))
     }
+}
+
+fn bound_call(node: Node) -> Option<Node> {
+    let (_, value) = super::helpers::single_binding_name_value(node)?;
+    let value = super::helpers::unwrap_ts_expression_wrappers(value);
+    let value = if value.kind() == "await_expression" {
+        super::helpers::unwrap_ts_expression_wrappers(value.named_child(0)?)
+    } else {
+        value
+    };
+    (value.kind() == "call_expression").then_some(value)
 }
 
 fn http_package(module: &str) -> bool {
