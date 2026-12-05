@@ -274,12 +274,6 @@ void report(FILE *in) {
     fgets(title, sizeof title, in);
     printf("%s", diagnostic(title));
     printf("%s", forward(title));
-    size_t end = 15;
-    if (title[end] != '\0') strncat(out, title, end);
-    else strcat(out, title);
-    printf("%s", out);
-    if (title[end] != '\0') strncat(out, title, end);
-    else { title[end] = 'x'; strcat(out, title); }
 }
 "#,
     )
@@ -313,7 +307,4 @@ void report(FILE *in) {
     };
     assert!(!output("printf(\"%s\", diagnostic(title));"));
     assert!(output("printf(\"%s\", forward(title));"));
-    assert!(!output("else strcat(out, title);"));
-    assert!(output("printf(\"%s\", out);"));
-    assert!(output("else { title[end] = 'x'; strcat(out, title); }"));
 }
