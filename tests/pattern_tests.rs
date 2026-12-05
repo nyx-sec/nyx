@@ -1140,3 +1140,95 @@ fn ruby_system_interp_argv_form() {
         );
     }
 }
+
+#[test]
+fn uninit_checks_the_constructor_and_inner_representation() {
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "primitive",
+            "use core::mem::MaybeUninit as Slot;",
+            "Slot::<u32>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "nested",
+            "",
+            "std::mem::MaybeUninit::<[[u16; 3]; 2]>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "initialized",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::new(23u16).assume_init()",
+            false,
+        ),
+        (
+            "empty",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<[u64; 0]>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "wrapper",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<MaybeUninit<u32>>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "unit",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<()>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "custom",
+            "use crate::app::MaybeUninit;",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "shadow",
+            "use std::mem::MaybeUninit; type u16 = ();",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "macro_type",
+            "use core::mem::MaybeUninit; macro_rules! alias {() => {type u16 = ();}} alias!();",
+            "MaybeUninit::<u16>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "raw",
+            "use core::mem::MaybeUninit as r#slot;",
+            "r#slot::<u8>::uninit().r#assume_init()",
+            true,
+        ),
+        (
+            "nonempty",
+            "use core::mem::MaybeUninit;",
+            "MaybeUninit::<[u8; 2]>::uninit().assume_init()",
+            true,
+        ),
+    ];
+    for (name, decl, call, _) in cases {
+        std::fs::write(
+            root.path().join(format!("{name}.rs")),
+            format!("{decl}\nfn inspect() {{ unsafe {{ {call}; }} }}"),
+        )
+        .unwrap();
+    }
+    let ds = common::scan_fixture_dir(root.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, expected) in cases {
+        assert_eq!(
+            ds.iter().any(|d| d.id == "rs.memory.uninit"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}
