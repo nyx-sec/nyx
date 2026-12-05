@@ -4,7 +4,6 @@ import Sigma from 'sigma';
 import { GraphToolbar } from '../../components/GraphToolbar';
 import { readGraphPalette } from '../../styles';
 import type {
-  GraphThemePalette,
   GraphViewKind,
   SigmaEdgeAttributes,
   SigmaNodeAttributes,
@@ -25,7 +24,6 @@ interface SigmaGraphProps {
 
 const EMPTY_MATCHES = new Set<string>();
 const MIN_CAMERA_RATIO = 0.001;
-const NOOP_NODE_HOVER = () => {};
 
 function zoomPercentage(
   renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null,
@@ -95,7 +93,7 @@ function getReadableFocusRatio(
 function createNodeReducer(
   interactionRef: MutableRefObject<ReturnType<typeof buildInteractionState>>,
 ) {
-  return (nodeKey: string, data: SigmaNodeAttributes) => {
+  return (nodeKey: string) => {
     const interaction = interactionRef.current;
     const isFocused =
       interaction.selectedNodeKey === nodeKey ||
@@ -104,11 +102,6 @@ function createNodeReducer(
       interaction.searchMatchKeys.has(nodeKey);
 
     return {
-      ...data,
-      color: 'rgba(0, 0, 0, 0)',
-      size: data.size,
-      highlighted: false,
-      forceLabel: false,
       zIndex: isFocused ? 2 : 1,
     };
   };
@@ -164,25 +157,26 @@ export function SigmaGraph({
       renderGraph,
       container,
       {
-        allowInvalidContainer: true,
-        autoCenter: true,
-        autoRescale: true,
-        defaultEdgeType: 'arrow',
-        defaultDrawNodeHover: NOOP_NODE_HOVER,
-        enableEdgeEvents: false,
-        renderEdgeLabels: false,
-        renderLabels: false,
-        hideLabelsOnMove: true,
-        labelDensity: viewKind === 'callgraph' ? 0.85 : 0.95,
-        labelRenderedSizeThreshold: viewKind === 'callgraph' ? 10 : 8,
-        minCameraRatio: MIN_CAMERA_RATIO,
-        maxCameraRatio: 4,
+        settings: {
+          allowInvalidContainer: true,
+          autoRescale: true,
+          enableEdgeEvents: false,
+          renderEdgeLabels: false,
+          renderLabels: false,
+          minCameraRatio: MIN_CAMERA_RATIO,
+          maxCameraRatio: 4,
+          stagePadding: 24,
+        },
+        styles: {
+          nodes: {
+            size: { attribute: 'size' },
+            color: 'rgba(0, 0, 0, 0)',
+            backdropVisibility: 'hidden',
+            labelVisibility: 'hidden',
+          },
+          edges: { visibility: 'hidden' },
+        },
         nodeReducer: createNodeReducer(interactionRef),
-        edgeReducer: () => ({
-          hidden: true,
-        }),
-        stagePadding: 24,
-        zIndex: true,
       },
     );
 
@@ -190,7 +184,7 @@ export function SigmaGraph({
     setZoom(zoomPercentage(renderer));
 
     const overlayCanvas = renderer.createCanvas('graphOverlay', {
-      afterLayer: 'edges',
+      afterLayer: 'stage',
       style: {
         pointerEvents: 'none',
       },
@@ -277,15 +271,15 @@ export function SigmaGraph({
   }, [hoveredNodeKey, overlayGraph, searchMatchKeys, selectedNodeKey]);
 
   const handleZoomIn = () => {
-    void rendererRef.current?.getCamera().animatedZoom();
+    void rendererRef.current?.getCamera().zoomIn();
   };
 
   const handleZoomOut = () => {
-    void rendererRef.current?.getCamera().animatedUnzoom();
+    void rendererRef.current?.getCamera().zoomOut();
   };
 
   const handleFitGraph = () => {
-    void rendererRef.current?.getCamera().animatedReset();
+    void rendererRef.current?.getCamera().reset();
   };
 
   const handleFocusSelection = () => {
