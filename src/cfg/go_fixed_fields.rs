@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "go_returned_records.rs"]
+mod returned_records;
+
 #[derive(Default, Clone)]
 enum Value {
     #[default]
@@ -18,11 +21,17 @@ struct Functions<'a, 't> {
     model: Model<'a, 't>,
     functions: HashMap<(String, String), Option<Node<'t>>>,
     package: &'a str,
+    records: &'a BTreeMap<String, Shape>,
     active: std::cell::RefCell<Vec<usize>>,
 }
 
 impl<'a, 't> Functions<'a, 't> {
-    fn new(root: Node<'t>, code: &'a [u8], package: &'a str) -> Self {
+    fn new(
+        root: Node<'t>,
+        code: &'a [u8],
+        package: &'a str,
+        records: &'a BTreeMap<String, Shape>,
+    ) -> Self {
         let mut functions = HashMap::new();
         for function in root
             .named_children(&mut root.walk())
@@ -61,6 +70,7 @@ impl<'a, 't> Functions<'a, 't> {
             model: Model::new(root, code, imports(root, code), None),
             functions,
             package,
+            records,
             active: Default::default(),
         }
     }
@@ -71,6 +81,20 @@ impl<'a, 't> Functions<'a, 't> {
             .collect()
     }
 
+    fn shape(&self, ty: Node<'t>) -> Option<Shape> {
+        if ty.kind() != "type_identifier" {
+            return None;
+        }
+        if self.model.binding(ty).is_some() {
+            return record_shape(self.model.resolved_type(ty), self.model.code);
+        }
+        let name = node_str(ty, self.model.code)?;
+        if crate::labels::go_local_binding(ty, name, self.model.code).is_some() {
+            return None;
+        }
+        self.records.get(name).cloned()
+    }
+
     fn returns(&self, f: Node<'t>, budget: &mut usize) -> Option<Vec<Value>> {
         {
             let mut active = self.active.borrow_mut();
@@ -79,7 +103,9 @@ impl<'a, 't> Functions<'a, 't> {
             }
             active.push(f.id());
         }
-        let result = self.return_values(f, budget);
+        let result = self
+            .return_values(f, budget)
+            .or_else(|| self.returned_records(f, budget));
         self.active.borrow_mut().pop();
         result
     }
@@ -298,28 +324,10 @@ impl<'a, 't> Functions<'a, 't> {
                 if ty.kind() != "type_identifier" {
                     return Some(Value::Unknown);
                 }
-                let ty = self.model.resolved_type(ty);
-                if ty.kind() != "struct_type" {
+                let Some(shape) = self.shape(ty) else {
                     return Some(Value::Unknown);
-                }
-                let mut names = Vec::new();
-                let mut fields = BTreeMap::new();
-                for decl in self.items(ty.named_child(0)?) {
-                    let named = decl
-                        .children_by_field_name("name", &mut decl.walk())
-                        .collect::<Vec<_>>();
-                    if named.is_empty() {
-                        return None;
-                    }
-                    let ty = decl.child_by_field_name("type")?;
-                    for name in named {
-                        let name = node_str(name, self.model.code)?;
-                        let zero_string = node_str(ty, self.model.code) == Some("string")
-                            && self.model.binding(ty).is_none();
-                        fields.insert(name.to_owned(), zero_string);
-                        names.push(name);
-                    }
-                }
+                };
+                let mut fields: RecordFields = shape.iter().cloned().collect();
                 for (index, el) in self
                     .items(n.child_by_field_name("body")?)
                     .into_iter()
@@ -331,7 +339,7 @@ impl<'a, 't> Functions<'a, 't> {
                             el.child_by_field_name("value")?,
                         )
                     } else {
-                        (*names.get(index)?, el)
+                        (shape.get(index)?.0.as_str(), el)
                     };
                     if !matches!(self.value(v, vars, budget)?, Value::String) {
                         *fields.get_mut(key)? = false;
@@ -350,6 +358,34 @@ impl<'a, 't> Functions<'a, 't> {
             _ => None,
         }
     }
+}
+
+// Field order matters for positional composite literals. Package-level
+// shadowing of the predeclared string type is excluded in package_results.
+type Shape = Vec<(String, bool)>;
+
+fn record_shape(ty: Node, code: &[u8]) -> Option<Shape> {
+    if ty.kind() != "struct_type" {
+        return None;
+    }
+    let mut shape = Vec::new();
+    let list = ty.named_child(0)?;
+    for field in list
+        .named_children(&mut list.walk())
+        .filter(|c| !c.is_extra())
+    {
+        let fields = field
+            .children_by_field_name("name", &mut field.walk())
+            .collect::<Vec<_>>();
+        if fields.is_empty() {
+            return None;
+        }
+        let plain_string = node_str(field.child_by_field_name("type")?, code) == Some("string");
+        for name in fields {
+            shape.push((node_str(name, code)?.to_owned(), plain_string));
+        }
+    }
+    Some(shape)
 }
 
 type Method = (String, String);
@@ -425,7 +461,8 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
             return None;
         }
     }
-    let mut results = Results::new();
+    let mut sources = Vec::new();
+    let mut records = BTreeMap::new();
     let mut size = 0;
     for &path in paths {
         if path.file_name()?.to_str()?.ends_with("_test.go") {
@@ -480,19 +517,51 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
             && pkg(node, &bytes) == Some(names[0].as_str())
             && unconditional_go_filename(path)
             && !has_build_constraint(std::str::from_utf8(&bytes).ok()?)
-            && bytes.windows(6).any(|s| s == b"struct")
         {
-            collect(node, &bytes, package, &mut results);
+            for decl in node
+                .named_children(&mut node.walk())
+                .filter(|d| d.kind() == "type_declaration")
+            {
+                for spec in decl
+                    .named_children(&mut decl.walk())
+                    .filter(|s| s.kind() == "type_spec")
+                {
+                    if spec.child_by_field_name("type_parameters").is_some() {
+                        continue;
+                    }
+                    let name = node_str(spec.child_by_field_name("name")?, &bytes)?;
+                    if let Some(shape) = record_shape(spec.child_by_field_name("type")?, &bytes)
+                        && records.insert(name.to_owned(), shape).is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            if node
+                .named_children(&mut node.walk())
+                .any(|n| n.kind() == "method_declaration")
+            {
+                sources.push((bytes, tree));
+            }
+        }
+    }
+    let mut results = Results::new();
+    for (bytes, tree) in &sources {
+        if !records.is_empty() || bytes.windows(6).any(|w| w == b"struct") {
+            collect(tree.root_node(), bytes, package, &records, &mut results);
         }
     }
     Some(results)
 }
 
-pub(super) fn collect(root: Node, code: &[u8], package: &str, results: &mut Results) {
-    if root.has_error() || !code.windows(6).any(|w| w == b"struct") {
-        return;
-    }
-    let funcs = Functions::new(root, code, package);
+fn collect(
+    root: Node,
+    code: &[u8],
+    package: &str,
+    records: &BTreeMap<String, Shape>,
+    results: &mut Results,
+) {
+    let funcs = Functions::new(root, code, package, records);
     for (key, f) in &funcs.functions {
         let Some(f) = f else { continue };
         if key.0.is_empty() || !key.1.starts_with(char::is_uppercase) {
@@ -507,13 +576,11 @@ pub(super) fn collect(root: Node, code: &[u8], package: &str, results: &mut Resu
         } else {
             Some(res)
         };
-        if !first.is_some_and(|t| {
-            t.kind() == "type_identifier" && funcs.model.resolved_type(t).kind() == "struct_type"
-        }) {
+        if first.and_then(|ty| funcs.shape(ty)).is_none() {
             continue;
         }
         let Some(Value::Record(fields)) = funcs
-            .returns(*f, &mut 4096)
+            .returns(*f, &mut 12288)
             .and_then(|v| v.into_iter().next())
         else {
             continue;
