@@ -5548,6 +5548,28 @@ void run(char *p) {
     );
 }
 
+#[test]
+fn javascript_error_fallthrough_distinguishes_classification_from_occurrence() {
+    let source = "const fs = require('fs');
+function load(err, name) {
+    if (CHECK) {
+        err.note = 'updated';
+    }
+    return fs.readFileSync(name);
+}";
+    for (check, expected) in [
+        ("err.code === 2 && err.detail !== 'known'", vec![]),
+        ("err", vec![3]),
+    ] {
+        let code = source.replace("CHECK", check);
+        assert_eq!(
+            error_fallthrough_file_lines(code.as_bytes(), "javascript", js()),
+            expected,
+            "{check}"
+        );
+    }
+}
+
 #[cfg(not(feature = "dynamic"))]
 #[test]
 fn error_fallthrough_requires_the_condition_to_test_the_error() {

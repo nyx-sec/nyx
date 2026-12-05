@@ -413,7 +413,6 @@ pub(super) fn push_condition_node<'a>(
         Vec::new()
     };
     vars.extend(elem_reads.iter().map(|e| e.to_string()));
-    #[cfg(not(feature = "dynamic"))]
     let tested = super::tested_condition_vars(inner, lang, code);
 
     let text = text_of(cond_ast, code)
@@ -464,6 +463,7 @@ pub(super) fn push_condition_node<'a>(
         info.ast.enclosing_func = enclosing_func.map(|s| s.to_string());
         info.condition_text = text;
         info.condition_vars = vars;
+        info.condition_tested_vars = tested;
         info.elem_reads = elem_reads;
         info.condition_negated = negated;
         info.null_check = extract_null_check(cond_ast, lang, code);
@@ -523,7 +523,7 @@ pub(super) fn push_condition_node<'a>(
         info.ast.enclosing_func = enclosing_func.map(|s| s.to_string());
         info.condition_text = text;
         info.condition_vars = vars;
-        info.condition_tested_vars = Some(tested);
+        info.condition_tested_vars = tested;
         info.elem_reads = elem_reads;
         info.condition_negated = negated;
         info.null_check = extract_null_check(cond_ast, lang, code);
@@ -573,6 +573,7 @@ pub(super) fn push_condition_node<'a>(
             },
             condition_text: text,
             condition_vars: vars,
+            condition_tested_vars: tested,
             elem_reads,
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
@@ -596,7 +597,7 @@ pub(super) fn push_condition_node<'a>(
             },
             condition_text: text,
             condition_vars: vars,
-            condition_tested_vars: Some(tested),
+            condition_tested_vars: tested,
             elem_reads,
             condition_negated: negated,
             null_check: extract_null_check(cond_ast, lang, code),
@@ -790,7 +791,7 @@ pub(super) fn emit_rust_match_guard_if<'a>(
             },
             condition_text: text,
             condition_vars: vars,
-            condition_tested_vars: Some(tested),
+            condition_tested_vars: tested,
             condition_negated: false,
             match_guard_alias: rust_match_guard_alias(guard, let_name, code),
             ..Default::default()

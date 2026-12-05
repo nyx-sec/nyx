@@ -9,7 +9,6 @@ pub(in crate::cfg) struct ConditionFacts {
     pub(in crate::cfg) html_token_guard: Option<Box<str>>,
     pub(in crate::cfg) arithmetic: Option<CondArith>,
     pub(in crate::cfg) null_check: Option<NullCheck>,
-    #[cfg(not(feature = "dynamic"))]
     pub(in crate::cfg) tested_vars: Option<Vec<String>>,
     #[cfg(not(feature = "dynamic"))]
     pub(in crate::cfg) ptr_equality: Option<Box<PtrEquality>>,
@@ -55,8 +54,7 @@ pub(in crate::cfg) fn condition_facts(ast: Node, lang: &str, code: &[u8]) -> Con
         null_check: branch_matches_condition
             .then(|| extract_null_check(cond, lang, code))
             .flatten(),
-        #[cfg(not(feature = "dynamic"))]
-        tested_vars: Some(tested_condition_vars(inner, lang, code)),
+        tested_vars: tested_condition_vars(inner, lang, code),
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     }
@@ -130,16 +128,22 @@ fn sole_js_argument(call: Node) -> Option<Node> {
     args.next().is_none().then_some(argument)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Sorted, deduped [`collect_tested_idents`] of a condition, capped like
 /// `condition_vars`.
-pub(in crate::cfg) fn tested_condition_vars(cond: Node, lang: &str, code: &[u8]) -> Vec<String> {
+pub(in crate::cfg) fn tested_condition_vars(
+    cond: Node,
+    lang: &str,
+    code: &[u8],
+) -> Option<Vec<String>> {
+    if cfg!(feature = "dynamic") && !crate::cfg::lower::stores::is_js_ts_lang(lang) {
+        return None;
+    }
     let mut tested = Vec::new();
     collect_tested_idents(cond, lang, code, &mut tested);
     tested.sort();
     tested.dedup();
     tested.truncate(MAX_COND_VARS);
-    tested
+    Some(tested)
 }
 
 /// Detect leading negation and return the inner expression.

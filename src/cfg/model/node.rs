@@ -178,7 +178,6 @@ pub struct NodeInfo {
     /// Primitive string constrained to literal HTML-safe tokens by this condition.
     #[serde(default)]
     pub html_token_guard: Option<Box<str>>,
-    #[cfg(not(feature = "dynamic"))]
     /// For If nodes: the subset of `condition_vars` the condition tests as a
     /// value (see `helpers::collect_tested_idents`).  `err != nil` and
     /// `c->err` test `err`; `IsNotExist(err)` and `err.code == 404` do not.

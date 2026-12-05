@@ -125,7 +125,6 @@ use helpers::{
 pub use nested_calls::{CallSlot, GoCookieValue, NestedCall, NestedCallTree, NestedUse};
 
 use decorators::{extract_auth_decorators, extract_route_path_captures};
-#[cfg(not(feature = "dynamic"))]
 pub(crate) use helpers::collect_tested_idents;
 pub(crate) use helpers::{
     HeaderExpr, RmwAssign, ValidSourceGuard, collect_idents, collect_idents_with_paths,
@@ -191,7 +190,6 @@ pub(crate) use context::{
 pub(crate) use context::{anon_fn_name, is_anon_fn_name, local_receiver_type_prefix};
 pub(crate) use expressions::assignments::is_numeric_length_property;
 use expressions::conditions::parse_int_literal;
-#[cfg(not(feature = "dynamic"))]
 use expressions::conditions::tested_condition_vars;
 use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_negation};
 pub(crate) use expressions::go_collections::go_base_def_count;
