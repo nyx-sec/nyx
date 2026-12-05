@@ -231,6 +231,36 @@ fn returned_record_reads_selected_field() {
                 "",
                 false,
             ),
+            (
+                "{log: {}, get route(){ return req.query.color; }, route: 'first'}",
+                "const ref = record; ref.route = 'last';",
+                false,
+            ),
+            (
+                "{log: {}, ...req.query, ['route']: 'fixed'}",
+                "record.color = req.query.color;",
+                false,
+            ),
+            (
+                "{log: {}, ...req.query, get route() {return req.query.color;}}",
+                "",
+                true,
+            ),
+            (
+                "{log: {}, get ['route']() {return 'fixed';}}",
+                "record.color = req.query.color;",
+                false,
+            ),
+            (
+                "{log: {}, color: 'fixed', get route(){return this.color;}}",
+                "const alias=record; alias.color=req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, color: req.query.color, get route(){return record.color;}}",
+                "record.color='final';",
+                false,
+            ),
             ("adapt(req.query.color)", "observe(record);", true),
             (
                 "{log: {}, route: 'fixed'}",
@@ -320,6 +350,38 @@ fn record_redirect_lines(extension: &str, src: &str) -> Vec<u64> {
     lines.sort_unstable();
     lines.dedup();
     lines
+}
+
+#[test]
+fn returned_record_resolves_captured_parameters_and_constant_keys() {
+    for ext in ["js", "ts"] {
+        for (field, input, key, expected) in [
+            ("get route() {return val;}", "source", "'other'", true),
+            ("get route() {return val;}", "'constant'", "'other'", false),
+            ("route:'constant', [key]:val", "source", "'route'", true),
+            ("route:'constant', [key]:val", "source", "'other'", false),
+        ] {
+            let src = format!(
+                "const app=require('express')();
+function build(val, key) {{
+ const r={{log:{{}}, {field}}};
+ r.log.level='info';
+ return r;
+}}
+function view(req,res) {{
+ const source=req.query.next;
+ const row=build({input}, {key});
+ res.redirect(row.route);
+}}
+app.get('/sample',view);"
+            );
+            assert_eq!(
+                record_redirect_lines(ext, &src).contains(&10),
+                expected,
+                "{ext}: {src}"
+            );
+        }
+    }
 }
 
 #[test]
