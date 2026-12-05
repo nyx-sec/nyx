@@ -1129,6 +1129,20 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
 /// Rust `self`, so in `Command::new(self.program()).stdout(Stdio::null())` a
 /// pseudo-use is the only operand that keeps the node from looking constant.
 fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, false)
+}
+
+/// [`rust_name_is_path_or_method`], or the name of a std formatting macro
+/// invoked with `!` (`format!("{}", n)`), whose value is built from its
+/// arguments, operands of their own.  Only a sink's operand list uses this.
+/// The constant proofs do not: a `let mut` string a `format!` of constants
+/// builds can still grow through `push_str`, which the SSA form does not
+/// see as a definition.
+fn rust_name_is_syntax_or_format(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, true)
+}
+
+fn rust_name_is_syntax(lang: Lang, name: &str, text: &[u8], format_macros: bool) -> bool {
     if lang != Lang::Rust || name.is_empty() || reads_rust_self(text) {
         return false;
     }
@@ -1160,7 +1174,19 @@ fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
                 .is_some_and(|r| r.trim_ascii_start().starts_with(b"<"));
         let method_call =
             called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
-        if !(method_call || (!dotted && in_constant_stdio_ctor_call(text, start, end))) {
+        // `format!(..)`: the std formatting macros build their value from
+        // their own arguments, which are operands of their own.
+        let format_macro = format_macros
+            && matches!(name, "format" | "format_args")
+            && !before.ends_with(b".")
+            && !before.ends_with(b":")
+            && after
+                .strip_prefix(b"!")
+                .is_some_and(|r| matches!(r.trim_ascii_start().first(), Some(b'(' | b'[' | b'{')));
+        if !(method_call
+            || format_macro
+            || (!dotted && in_constant_stdio_ctor_call(text, start, end)))
+        {
             return false;
         }
     }
@@ -1277,20 +1303,25 @@ pub(super) fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate
 /// Returns `false` when any required fact is missing so the structural finding
 /// is preserved whenever typing is ambiguous.
 fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) -> bool {
-    let Some(facts) = ctx.body_const_facts else {
-        return false;
-    };
     let Some(type_facts) = ctx.type_facts else {
         return false;
     };
-    let Some(&sink_val) = facts.ssa.cfg_node_map.get(&sink) else {
+    let Some(values) = sink_real_operands(ctx, sink) else {
         return false;
     };
-    let Some(inst) = find_inst(&facts.ssa, sink_val) else {
-        return false;
-    };
+    type_facts_suppress(&values, sink_caps, type_facts)
+}
+
+/// The SSA operands of the sink's Call instruction that stand for runtime
+/// values: the receiver and arguments, without the pseudo-uses a chained
+/// call records for its callee segments and without constants.  `None`
+/// when the sink has no Call instruction.
+pub(super) fn sink_real_operands(ctx: &AnalysisContext, sink: NodeIndex) -> Option<Vec<SsaValue>> {
+    let facts = ctx.body_const_facts?;
+    let &sink_val = facts.ssa.cfg_node_map.get(&sink)?;
+    let inst = find_inst(&facts.ssa, sink_val)?;
     let SsaOp::Call { args, receiver, .. } = &inst.op else {
-        return false;
+        return None;
     };
 
     // Chained Rust/JS calls record the whole dotted path as a single Call node.
@@ -1328,7 +1359,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             SsaOp::Param { .. } => {
                 let name = def.var_name.as_deref().unwrap_or("");
                 !is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
-                    && !rust_name_is_path_or_method(ctx.lang, name, sink_text)
+                    && !rust_name_is_syntax_or_format(ctx.lang, name, sink_text)
             }
             // Constant string literals used as inline args (e.g. `"listener"`,
             // `"-c"`) are not user-controlled, treat as non-real for the
@@ -1351,7 +1382,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             }
         }
     }
-    type_facts_suppress(&values, sink_caps, type_facts)
+    Some(values)
 }
 
 /// True when every real operand of the sink call is a number the language
@@ -3996,7 +4027,14 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
 /// sanitizers such as `escapeHtml` or `DOMPurify.sanitize` count.
 fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Cap {
     let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
-    let mut caps = Cap::empty();
+    let info = &ctx.cfg[sink];
+    let mut caps = if info.call.nested_calls.as_ref().is_some_and(|t| {
+        t.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+    }) {
+        Cap::HEADER_INJECTION
+    } else {
+        Cap::empty()
+    };
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {
@@ -4222,6 +4260,27 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
         Some(uses) => uses.contains(&name),
         None => sink_info.taint.uses.iter().any(|u| u == name),
     };
+    // A Go template sink reads only its template text and file paths, the
+    // spans its nested call tree records.  A source elsewhere in the
+    // statement (the template name, the `Execute` data) is not its payload,
+    // mirroring the taint engine's nested-source scoping.
+    let template_inputs = sink_info
+        .call
+        .nested_calls
+        .as_deref()
+        .map(|tree| tree.sink_inputs.as_slice())
+        .filter(|spans| !spans.is_empty());
+    let feeds_template = |info: &crate::cfg::NodeInfo, spans: &[(usize, usize)]| {
+        let (start, end) = info.ast.span;
+        spans.iter().any(|&(s, e)| s <= start && end <= e)
+            || info.taint.defines.as_deref().is_some_and(|def| {
+                sink_info
+                    .call
+                    .sink_reaching_uses
+                    .as_deref()
+                    .is_some_and(|uses| uses.iter().any(|u| u == def))
+            })
+    };
 
     // Walk all nodes in the same function looking for Source nodes that define
     // one of the variables the sink uses.
@@ -4243,6 +4302,12 @@ fn sink_arg_is_source_derived(ctx: &AnalysisContext, sink: NodeIndex, sink_caps:
                 .iter()
                 .any(|l| matches!(l, DataLabel::Source(bits) if bits.intersects(sink_caps)))
         {
+            continue;
+        }
+        if let Some(spans) = template_inputs {
+            if feeds_template(info, spans) {
+                return true;
+            }
             continue;
         }
         // A Rust binding the compiler holds to a number or a boolean
@@ -5054,6 +5119,11 @@ impl CfgAnalysis for UnguardedSink {
             // LOW: wrapper function (param-only, non-entrypoint)
 
             let has_taint = taint_confirms_sink(ctx, *sink);
+            // MongoDB interprets query structure. An unguarded Find alone is a
+            // routine read, and the SSA flow carries the structural evidence.
+            if !has_taint && sink_caps == Cap::NOSQL_QUERY {
+                continue;
+            }
             let source_derived = sink_arg_is_source_derived(ctx, *sink, sink_caps);
 
             // If sink args are all constants (including one-hop constant bindings)
@@ -5561,11 +5631,15 @@ mod guard_suffix_boundary_tests {
 
 #[cfg(test)]
 mod rust_syntax_name_tests {
-    use super::rust_name_is_path_or_method;
+    use super::{rust_name_is_path_or_method, rust_name_is_syntax_or_format};
     use crate::symbol::Lang;
 
     fn syntax_only(name: &str, text: &str) -> bool {
         rust_name_is_path_or_method(Lang::Rust, name, text.as_bytes())
+    }
+
+    fn syntax_or_format(name: &str, text: &str) -> bool {
+        rust_name_is_syntax_or_format(Lang::Rust, name, text.as_bytes())
     }
 
     #[test]
@@ -5581,6 +5655,24 @@ mod rust_syntax_name_tests {
         let def = "cmd = \"ls\".to_string()";
         assert!(syntax_only("to_string", def));
         assert!(syntax_only("\"ls\".to_string", def));
+    }
+
+    #[test]
+    fn format_macro_name_is_syntax_only_in_operand_lists() {
+        let sink = "diesel::sql_query(format!(\"LIMIT {}\", n))";
+        assert!(syntax_or_format("format", sink));
+        assert!(syntax_or_format("parse", "n.parse::<u32>()"));
+        // A constant proof keeps the name: the string the macro builds can
+        // grow later (`s.push_str(&raw)`) without a definition SSA sees.
+        assert!(!syntax_only("format", sink));
+        // Other macros may expand to anything; a `format` value stays.
+        assert!(!syntax_or_format("query", ".arg(query!(x))"));
+        assert!(!syntax_or_format("format", ".arg(format)"));
+        assert!(!syntax_or_format(
+            "format",
+            ".arg(format!(\"{}\", x)).arg(format)"
+        ));
+        assert!(!syntax_or_format("format", "format!(\"out.{format}\")"));
     }
 
     #[test]

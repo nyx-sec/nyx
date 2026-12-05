@@ -349,4 +349,10 @@ pub(super) const SCHEMA: &str = r#"
 ///   and `reads_input`.  Like `5`, the fields only fill on a full
 ///   re-extract: unchanged files skip pass 1, so
 ///   without the bump their summaries would keep them empty.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "7" } else { "8" };
+/// * `9` (`8` in builds with the `dynamic` feature), `FuncSummary` gained
+///   `param_lifetimes`, the per-parameter release and read effects of C and
+///   C++ functions.  Rows written before it lack the field, which reads as
+///   "not summarised", so the bump makes unchanged files fill it.
+/// * `10` (`9` in dynamic builds), C and C++ parameter summaries identify
+///   exact aggregate elements and definite heap releases.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "9" } else { "10" };

@@ -420,7 +420,33 @@ pub(in crate::cfg) fn push_node<'a>(
         text = inner_text;
         inner_callee_span = Some((inner_node.start_byte(), inner_node.end_byte()));
     }
-    let outer_has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
+    // Go template chains (`template.New(n).Funcs(fm).Parse(src)`,
+    // `template.Must(template.ParseFiles(p))`): the callee text cannot say
+    // which package the chain starts at or which links take template text,
+    // so the chain is read from the AST and only those arguments reach the
+    // sink.  It replaces the flat `template.New.Parse` label, which sees one
+    // chain only, so a second chain in the statement is checked too.  The
+    // spans of the inputs go on the call nesting record below, so a source
+    // call counts only inside them.
+    let mut separate_go_templates = false;
+    let mut go_template_inputs: Option<Vec<(usize, usize)>> = None;
+    if lang == "go"
+        && !labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if *c != Cap::SSTI))
+        && let Some(sink) = scope.and_then(|s| language::go::go_template_sink_uses(s, code, extra))
+    {
+        labels.retain(|l| !matches!(l, DataLabel::Sink(_)));
+        if sink.separate_calls {
+            separate_go_templates = true;
+        } else {
+            labels.push(DataLabel::Sink(sink.caps));
+            sink_reaching_uses = Some(sink.uses);
+            go_template_inputs = Some(sink.input_spans);
+        }
+    }
+    let outer_has_sink_label =
+        separate_go_templates || labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     if !outer_has_sink_label
         && matches!(
             lookup_node(lang, ast),
@@ -1238,6 +1264,26 @@ pub(in crate::cfg) fn push_node<'a>(
                 // applies on top of the flat sink.
                 let mut union_payload: Vec<usize> = Vec::new();
                 for gm in &matches {
+                    // A printf-family format gate describes the library call
+                    // only, its format moves with the call's layout, and a
+                    // constant format leaves the call without one.
+                    let printf_format = match gm.payload_args {
+                        [format]
+                            if matches!(lang, "c" | "cpp" | "c++")
+                                && gm.label == DataLabel::Sink(Cap::FMT_STRING) =>
+                        {
+                            match crate::cfg::language::c_printf::printf_format_arg(
+                                cn,
+                                &gate_callee_text,
+                                *format,
+                                code,
+                            ) {
+                                Some(format) => Some(format),
+                                None => continue,
+                            }
+                        }
+                        _ => None,
+                    };
                     // A string-evaluating timer (`setTimeout(code, ms)`) is a
                     // sink only when arg 0 is a string by construction.  Its
                     // usual argument is a callback (a function literal, a
@@ -1348,6 +1394,9 @@ pub(in crate::cfg) fn push_node<'a>(
                         && go_leading_arg_is_context(cn, code)
                     {
                         payload_vec = vec![1];
+                    }
+                    if let Some(format) = printf_format {
+                        payload_vec = vec![format];
                     }
 
                     // Destination-aware gates: when the gate declares
@@ -1804,6 +1853,51 @@ pub(in crate::cfg) fn push_node<'a>(
             gate_filters.clear();
         }
     }
+
+    let rust_shell_sink = lang == "rust"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
+    let argv_use = if rust_shell_sink {
+        scope.and_then(|n| crate::cfg::rust_spawn::spawn_argv_use(n, code, extra))
+    } else {
+        None
+    };
+    let argv_only_spawn = argv_use == Some(crate::cfg::rust_spawn::ArgvUse::CheckOptions);
+    // Direct echo only writes its operands. A POSIX shell is safe here only
+    // when all interpolated words are proven at the consuming template.
+    if rust_shell_sink
+        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::OutputOnly)
+            || scope.is_some_and(|n| crate::cfg::rust_shell_words::safe_shell_spawn(n, code)))
+    {
+        for label in labels.iter_mut() {
+            if let DataLabel::Sink(c) = label {
+                *c &= !Cap::SHELL_ESCAPE;
+            }
+        }
+        labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+        for filter in gate_filters.iter_mut() {
+            filter.label_caps &= !Cap::SHELL_ESCAPE;
+        }
+        gate_filters.retain(|f| !f.label_caps.is_empty());
+        if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            sink_payload_args = None;
+            destination_uses = None;
+        }
+    }
+
+    // `let sql = format!("LIMIT {}", n)`, `let offset = (page - 1) * size`:
+    // the node's value is composed of its uses and literals only.
+    let rust_composes_uses =
+        lang == "rust" && literals::rust_binding_composes_uses(ast, call_ast, code);
+    // `.arg((n as u8 as char).to_string())`: a sink whose own expression
+    // turns a declared number into other text.
+    let rust_reshapes_scalars = lang == "rust"
+        && labels.iter().any(|l| {
+            matches!(l, DataLabel::Sink(c)
+                if c.intersects(crate::ssa::type_facts::RUST_DECLARED_SCALAR_SAFE_CAPS))
+        })
+        && scope.is_some_and(|root| literals::rust_reshapes_scalars(root, code));
 
     if matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "reply.send"
@@ -2396,13 +2490,19 @@ pub(in crate::cfg) fn push_node<'a>(
         || django_html_write_payload.is_some()
         || java_xpath_call.is_some()
         || xpath_gate_labelled
-        || pathlib_operand.is_some())
+        || pathlib_operand.is_some()
+        || go_template_inputs.is_some())
         && let Some(tree) = nested_calls.as_mut()
         && let Some(anchor) = tree.anchor
     {
         let call = &mut tree.calls[usize::from(anchor)];
         call.label_sink = true;
         call.labelled = true;
+    }
+    if let Some(spans) = go_template_inputs.as_deref()
+        && let Some(tree) = nested_calls.as_mut()
+    {
+        tree.sink_inputs = spans.to_vec();
     }
 
     let ConditionFacts {
@@ -2649,14 +2749,19 @@ pub(in crate::cfg) fn push_node<'a>(
     };
 
     // Check whether all arguments are syntactic literals (for taint sink suppression).
-    let all_args_literal =
-        if kind == StmtKind::Call && !rust_call_rebound && pathlib_operand.is_none() {
-            call_ast
-                .map(|cn| has_only_literal_args(cn, code))
-                .unwrap_or(false)
-        } else {
-            false
-        };
+    // A Go template sink has a non-literal input somewhere in the statement,
+    // not necessarily in the outer call.
+    let all_args_literal = if kind == StmtKind::Call
+        && !rust_call_rebound
+        && pathlib_operand.is_none()
+        && go_template_inputs.is_none()
+    {
+        call_ast
+            .map(|cn| has_only_literal_args(cn, code))
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     // Extract per-argument inner call callees for interprocedural sanitizer resolution.
     // Also extracted for non-Call kinds (e.g. Assign whose RHS is a call like
@@ -2993,6 +3098,13 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     let decl_type = path_binding_type.or_else(|| extract_decl_type(ast, lang, code));
+    // `let p = format!("/srv/{}", name);`, `let q = &p;`: the argv-word
+    // facts of an immutable Rust binding (see `rust_spawn`).
+    let (rust_dash_free_binding, rust_copy_binding) = if lang == "rust" {
+        crate::cfg::rust_spawn::let_binding_facts(ast, code, defines.as_deref())
+    } else {
+        (false, false)
+    };
 
     let return_escapes = if kind == StmtKind::Return {
         helpers::collect_return_escapes(ast, lang, code)
@@ -3078,6 +3190,11 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
+            rust_dash_free_binding,
+            rust_copy_binding,
+            rust_reshapes_scalars,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
@@ -3100,6 +3217,8 @@ pub(in crate::cfg) fn push_node<'a>(
             span,
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        bson_structure: None,
+        bson_decode_destination: None,
         python_value,
         condition_text,
         condition_vars,
@@ -3129,6 +3248,7 @@ pub(in crate::cfg) fn push_node<'a>(
         bin_op_const,
         rmw_assign: rmw.is_some(),
         rmw_rhs_from_pred: false,
+        rust_unknown_tail_return: false,
         finally_return: false,
         finally_tail: false,
         managed_resource: is_raii_managed || is_ruby_block_managed || new_into_smart_pointer,
@@ -3218,6 +3338,11 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
+            rust_dash_free_binding,
+            rust_copy_binding,
+            rust_reshapes_scalars,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
@@ -3241,6 +3366,8 @@ pub(in crate::cfg) fn push_node<'a>(
             span,
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        bson_structure: None,
+        bson_decode_destination: None,
         python_value,
         condition_text,
         condition_vars,
@@ -3272,6 +3399,7 @@ pub(in crate::cfg) fn push_node<'a>(
         bin_op_const,
         rmw_assign: rmw.is_some(),
         rmw_rhs_from_pred: false,
+        rust_unknown_tail_return: false,
         finally_return: false,
         finally_tail: false,
         finally_exc_entry: false,

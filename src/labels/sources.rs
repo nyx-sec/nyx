@@ -164,6 +164,7 @@ impl Cap {
     /// exception object, and are masked out.
     pub const CAUGHT_EXCEPTION: Cap = Cap::all()
         .difference(Cap::PROTOTYPE_POLLUTION)
+        .difference(Cap::NOSQL_QUERY)
         .difference(Cap::OPEN_REDIRECT)
         .difference(Cap::SSRF)
         .difference(Cap::FILE_IO)

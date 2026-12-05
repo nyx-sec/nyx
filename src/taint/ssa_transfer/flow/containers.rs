@@ -687,11 +687,51 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
                     }
                 }
             }
+            if let Some(roles) = info.bson_structure.as_deref() {
+                val_caps.remove(Cap::NOSQL_QUERY);
+                let mut structure = SmallVec::<[TaintOrigin; 2]>::new();
+                for &v in args.iter().flatten() {
+                    if ssa
+                        .def_of(v)
+                        .var_name
+                        .as_deref()
+                        .is_some_and(|n| roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+                        && let Some(t) = state.get(v)
+                        && t.caps.contains(Cap::NOSQL_QUERY)
+                    {
+                        for &origin in &t.origins {
+                            push_origin_bounded(&mut structure, origin);
+                        }
+                    }
+                }
+                if !structure.is_empty() {
+                    state.heap.store(
+                        HeapObjectId(container_val),
+                        HeapSlot::BsonStructure,
+                        Cap::NOSQL_QUERY,
+                        &structure,
+                    );
+                    if let Some(pts) = lookup_pts(transfer, container_val) {
+                        state.heap.store_set(
+                            &pts,
+                            HeapSlot::BsonStructure,
+                            Cap::NOSQL_QUERY,
+                            &structure,
+                        );
+                    }
+                    merge_taint_into(state, container_val, Cap::NOSQL_QUERY, &structure);
+                }
+            }
             // A store such as items.push(req.query.item) can carry its
             // argument's Source label on the outer call. Loads carry the
             // source on their result and never write it back to the receiver.
             #[cfg(not(feature = "dynamic"))]
-            if let Some((caps, origins)) = inline_source {
+            if let Some((mut caps, origins)) = inline_source {
+                // The BSON store above writes this capability to the structural
+                // slot. A scalar inline source still taints the element value.
+                if info.bson_structure.is_some() {
+                    caps.remove(Cap::NOSQL_QUERY);
+                }
                 if let Some(pts) = lookup_pts(transfer, container_val) {
                     // A proven Rust element slot comes from a literal key or
                     // position, so the source is in the stored value.

@@ -320,6 +320,8 @@ bitflags! {
         /// `Object.prototype` (`__proto__`, `constructor.prototype`, deep-merge
         /// helpers).
         const PROTOTYPE_POLLUTION  = 1 << 20;
+        /// Request input controls MongoDB query structure.
+        const NOSQL_QUERY = 1 << 23;
     }
 }
 

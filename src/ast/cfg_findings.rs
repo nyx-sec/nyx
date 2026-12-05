@@ -419,6 +419,12 @@ impl ParsedFile<'_> {
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
         let java_raw_lexing = std::cell::OnceCell::new();
+        let noreturn_functions = cfg_analysis::error_handling::noreturn_function_names(
+            &self.file_cfg.bodies,
+            caller_lang,
+            &self.source.tree,
+            self.source.bytes,
+        );
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
             let body_taint: Vec<_> = taint_results
@@ -463,6 +469,7 @@ impl ParsedFile<'_> {
                 captured_params: &captured_params,
                 module_constants: Some(&module_constants),
                 module_constant_collections: Some(&module_constant_collections),
+                noreturn_functions: Some(&noreturn_functions),
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
@@ -482,6 +489,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }
@@ -590,9 +598,6 @@ impl ParsedFile<'_> {
                 });
             }
         }
-        #[cfg(not(feature = "dynamic"))]
-        let noreturn_functions =
-            cfg_analysis::error_handling::noreturn_function_names(&self.file_cfg.bodies);
 
         #[cfg(not(feature = "dynamic"))]
         // Sinks the taint engine proved read nothing but constants and
@@ -682,6 +687,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }
@@ -804,6 +810,17 @@ impl ParsedFile<'_> {
         if cfg.scanner.enable_state_analysis {
             let resource_method_summaries =
                 state::build_resource_method_summaries(&self.file_cfg.bodies, caller_lang);
+            let local_lifetimes = state::lifetime::summarise_file(
+                &self.file_cfg.bodies,
+                caller_lang,
+                self.source.tree.root_node(),
+            );
+            let lifetimes = state::lifetime::LifetimeResolver::new(
+                caller_lang,
+                &namespace,
+                &local_lifetimes,
+                global_summaries,
+            );
             let mut all_state_findings = Vec::new();
             for body in &self.file_cfg.bodies {
                 // When `NYX_POINTER_ANALYSIS=1` is set, derive a
@@ -833,6 +850,14 @@ impl ParsedFile<'_> {
                             .get(&body.meta.id)
                             .unwrap_or(&empty_set),
                     ),
+                    Some(state::lifetime::CallerScope {
+                        resolver: &lifetimes,
+                        container: body
+                            .meta
+                            .func_key
+                            .as_ref()
+                            .map_or("", |k| k.container.as_str()),
+                    }),
                 );
 
                 for sf in &state_findings {
@@ -848,7 +873,10 @@ impl ParsedFile<'_> {
                         guard_kind: None,
                         message: Some(sf.message.clone()),
                         labels: vec![],
-                        confidence: None,
+                        // A double close through a callee that releases on
+                        // some paths only.
+                        confidence: (sf.from_state == "possibly_closed")
+                            .then_some(crate::evidence::Confidence::Medium),
                         evidence: Some(Evidence {
                             source: None,
                             sink: Some(SpanEvidence {

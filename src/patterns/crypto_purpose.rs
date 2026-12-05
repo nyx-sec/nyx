@@ -2164,7 +2164,7 @@ const SECURITY_SUBSTRINGS: &[&str] = &[
 /// Segments naming what a one-time code is for.  Together with a following
 /// credential noun (`resetCode`, `activation_key`, `inviteCode`,
 /// `magicLink`) they name a code that grants access.
-const PURPOSE_SEGMENTS: &[&str] = &[
+pub(crate) const PURPOSE_SEGMENTS: &[&str] = &[
     "reset",
     "recover",
     "recovery",

@@ -77,6 +77,16 @@ pub struct PointerReads {
     /// `p->f`, `*(p + i)`.  `&p->f` and `&p[i]` only compute an address and
     /// are not listed.
     pub deref: Vec<String>,
+    /// Exact source and destination of a simple C assignment, when present.
+    #[serde(default)]
+    pub copied: Option<String>,
+    #[serde(default)]
+    pub loaded: Option<AggregateSlot>,
+    #[serde(default)]
+    pub stored: Option<AggregateSlot>,
+    /// Projected arguments of a call, keyed by callee and position.
+    #[serde(default)]
+    pub projected_args: Vec<(String, usize, AggregateSlot)>,
     /// Each call of the node that receives a pointer into a named block;
     /// see [`PassedPointer`].
     pub passed: Vec<PassedPointer>,
@@ -85,6 +95,13 @@ pub struct PointerReads {
     pub addressed: Vec<String>,
     /// For a Return node: the name returned whole (`return p;`).
     pub returned: Option<String>,
+}
+
+/// A single projection of a named C value. A variable index has no exact key.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AggregateSlot {
+    pub owner: String,
+    pub key: Option<String>,
 }
 
 /// A call argument that points into the block `name` points to: `f(p)`
@@ -146,6 +163,12 @@ pub struct NodeInfo {
     /// Retains the expression shape after SSA lowering flattens operands.
     #[serde(default)]
     pub python_value: Option<PythonValue>,
+    /// Only these operands can control BSON document structure in this definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_structure: Option<Vec<String>>,
+    /// Position written by a resolved JSON or BSON document decoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_decode_destination: Option<usize>,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).
@@ -296,6 +319,11 @@ pub struct NodeInfo {
     /// node's single CFG predecessor (the call node).
     #[serde(default)]
     pub rmw_rhs_from_pred: bool,
+    /// On a Rust function exit, fall-through can return an unmodeled value
+    /// from an opaque macro, error propagation, or a shadowed tail binding.
+    /// Keep this exit in its own SSA block so its implicit return is unknown.
+    #[serde(default)]
+    pub rust_unknown_tail_return: bool,
     /// Return node that leaves its function through the `finally` / `ensure`
     /// clause of an enclosing try.  It keeps one Seq edge into the clause's
     /// early-exit copy instead of the usual edge to the function exit, and
@@ -616,6 +644,18 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
+        self.taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+            && self
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|n| roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+    }
+
     /// Byte span of the *labeled* sub-expression in this CFG node.
     ///
     /// When `find_classifiable_inner_call` found the source/sink/sanitizer

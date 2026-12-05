@@ -149,7 +149,10 @@ pub(super) fn form_blocks(
 
     for &node in reachable {
         let in_deg = in_degree.get(&node).copied().unwrap_or(0);
-        if in_deg > 1 || has_branching_in.get(&node).copied().unwrap_or(false) {
+        if in_deg > 1
+            || has_branching_in.get(&node).copied().unwrap_or(false)
+            || cfg[node].rust_unknown_tail_return
+        {
             is_leader.insert(node);
         }
         // Orphan nodes (reachable via exception edges but no filtered predecessors)
