@@ -294,13 +294,21 @@ fn returned_sql_text_uses_the_request_operand() {
     std::fs::write(
         root.join("wire.rs"),
         r#"
-        pub struct NoteRequest { pub term: String }
+        pub struct Presets;
+        impl Presets { fn get(&self, _: &str) -> Option<&String> { None } }
+        pub struct NoteRequest { pub term: String, tags: std::collections::HashMap<String, String>, presets: Presets }
         impl NoteRequest {
             pub fn param(&self, _: &str) -> String { self.term.clone() }
+            pub fn cookie(&self, key: &str) -> String { self.tags.get(key).cloned().unwrap_or_default() }
+            pub fn body_string(&self) -> String { self.term.len().to_string() }
+            pub fn uri(&self, key: &str) -> String { self.presets.get(key).cloned().unwrap_or_default() }
+            pub fn header(&self, _: &str) -> String { "sample".to_owned() }
             pub fn Param(&self, _: &str) -> String { String::new() }
         }
         pub struct NoteReply(String);
         impl NoteReply {
+            pub fn new(body: &str) -> Self { Self(body.len().to_string()) }
+            pub fn from(_: &str) -> Self { Self(String::new()) }
             pub fn ok(body: &str) -> Self { Self(body.to_owned()) }
         }
     "#,
@@ -311,6 +319,48 @@ fn returned_sql_text_uses_the_request_operand() {
     let text = r#"let preview = format!("select title from notes where tag = '{}'", needle);"#;
     let reply = "super::wire::NoteReply::ok(&preview)";
     let cases = [
+        (
+            "project_getter",
+            format!("let needle = req.uri(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_lookup",
+            format!("let needle = req.cookie(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_length",
+            format!("let needle = req.body_string();\n{text}\n{reply}"),
+        ),
+        (
+            "response_length",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::new(&preview)"),
+        ),
+        (
+            "discarded",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::from(&preview)"),
+        ),
+        (
+            "constant_accessor",
+            format!("let needle: String = req.header(\"q\");\n{text}\n{reply}"),
+        ),
+        (
+            "nested_alias",
+            format!(
+                "{read}\nlet preview = format!(\"INSERT INTO archive (num) VALUES ((SELECT 1 AS {{}}))\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "capture",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE owner = ? AND tag = '{{needle}}';\");\n{reply}"
+            ),
+        ),
+        (
+            "inline",
+            format!(
+                "{read}\nreturn super::wire::NoteReply::ok(&format!(\"SELECT title FROM notes WHERE tag = '{{}}' /* selected */\", needle));"
+            ),
+        ),
         ("plain", format!("{read}\n{text}\n{reply}")),
         (
             "wrapped",
@@ -400,7 +450,10 @@ fn returned_sql_text_uses_the_request_operand() {
         );
     }
     found.sort_unstable();
-    assert_eq!(found, ["plain", "wrapped"]);
+    assert_eq!(
+        found,
+        ["capture", "field_lookup", "inline", "plain", "wrapped"]
+    );
     assert!(diagnostics.iter().any(|d| {
         d.path.ends_with("executed.rs")
             && d.id.starts_with("taint-unsanitised-flow")

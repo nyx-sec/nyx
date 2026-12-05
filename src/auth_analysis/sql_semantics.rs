@@ -401,6 +401,44 @@ fn is_session_credential_column(column: &str) -> bool {
 /// start with a recognised verb (`WITH` queries, DDL, anything not SQL).
 pub fn parse_sql_statement(sql: &str) -> Option<SqlStatement> {
     let tokens = tokenize_sql(sql);
+    parse_sql_tokens(sql, &tokens, None)
+}
+
+/// Check the exact synthetic bind inserted at a Rust format hole. Other binds
+/// in the statement carry their own values. SQL comments and quoted identifiers
+/// cannot produce a bind token at the candidate byte.
+pub(crate) fn is_sql_value_at(sql: &str, byte: usize) -> bool {
+    // The tokenizer does not interpret dollar-quoted strings or MySQL # comments.
+    if sql.contains('#')
+        || sql
+            .match_indices('$')
+            .any(|(i, _)| !sql.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let tokens = tokenize_sql(sql);
+    let [body @ .., last] = tokens.as_slice() else {
+        return false;
+    };
+    if body.iter().any(|t| t.kind == SqlTok::Punct(';')) {
+        return false;
+    }
+    let tokens = if last.kind == SqlTok::Punct(';') {
+        body
+    } else {
+        &tokens
+    };
+    parse_sql_tokens(sql, tokens, Some(byte)).is_some_and(|stmt| {
+        matches!(stmt.placeholders.as_slice(), [p] if p.column.is_some()
+            && matches!(p.clause, SqlClause::Where | SqlClause::On | SqlClause::Set | SqlClause::Values))
+    })
+}
+
+fn parse_sql_tokens(
+    sql: &str,
+    tokens: &[SqlToken],
+    value_at: Option<usize>,
+) -> Option<SqlStatement> {
     let first_word = tokens.iter().position(|t| t.kind != SqlTok::Punct('('))?;
     let verb = match tokens[first_word].text.as_str() {
         "select" => SqlVerb::Select,
@@ -492,6 +530,26 @@ pub fn parse_sql_statement(sql: &str) -> Option<SqlStatement> {
                         0
                     }
                 };
+                if let Some(byte) = value_at {
+                    if tok.start != byte || tok.end != byte + 1 {
+                        continue;
+                    }
+                    if clause == SqlClause::Values
+                        && !(depth == 1
+                            && matches!(
+                                idx.checked_sub(1)
+                                    .and_then(|i| tokens.get(i))
+                                    .map(|t| &t.kind),
+                                Some(SqlTok::Punct('(' | ','))
+                            )
+                            && matches!(
+                                tokens.get(idx + 1).map(|t| &t.kind),
+                                Some(SqlTok::Punct(')' | ','))
+                            ))
+                    {
+                        continue;
+                    }
+                }
                 let column = match clause {
                     SqlClause::Values => insert_columns.get(value_pos).cloned(),
                     _ => compared_column(&tokens[..idx]),
@@ -597,7 +655,7 @@ pub fn parse_sql_statement(sql: &str) -> Option<SqlStatement> {
     if stmt.tables.is_empty() || (verb == SqlVerb::Update && !saw_set) {
         return None;
     }
-    if unordered || (seq_style && num_style) {
+    if value_at.is_none() && (unordered || (seq_style && num_style)) {
         stmt.placeholders.clear();
     }
     if let Some(start) = where_start {

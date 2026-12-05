@@ -197,7 +197,10 @@ fn excludes_other_roots(guard: Node, code: &[u8], base: &str, base_value: Node) 
             .all(|item| literal(item, code).is_some_and(rooted))
 }
 
-fn method<'a, 'c>(node: Node<'a>, code: &'c [u8]) -> Option<(Node<'a>, &'c str, Node<'a>)> {
+pub(super) fn method<'a, 'c>(
+    node: Node<'a>,
+    code: &'c [u8],
+) -> Option<(Node<'a>, &'c str, Node<'a>)> {
     if node.kind() != "call_expression" {
         return None;
     }
@@ -275,19 +278,23 @@ pub(crate) fn accessor_returns_string(
     globals: Option<&crate::summary::GlobalSummaries>,
     namespace: &str,
 ) -> bool {
-    use crate::ssa::type_facts::TypeKind;
+    globals
+        .and_then(|global| method_key(accessor, global, namespace).and_then(|k| global.get_ssa(k)))
+        .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
+}
+
+pub(super) fn method_key<'a>(
+    accessor: &StringAccessor,
+    global: &'a crate::summary::GlobalSummaries,
+    namespace: &str,
+) -> Option<&'a crate::symbol::FuncKey> {
     use std::path::Path;
-    let Some(global) = globals else {
-        return false;
-    };
     let current = Path::new(namespace);
     let mut components = accessor.receiver_type.rsplit("::");
-    let Some(owner) = components.next() else {
-        return false;
-    };
+    let owner = components.next()?;
     let qualified = format!("{owner}::{}", accessor.method);
     let [key] = global.keys_qualified(crate::symbol::Lang::Rust, &qualified) else {
-        return false;
+        return None;
     };
     let method_file = Path::new(&key.namespace);
     let expected_module = match (components.next(), components.next(), components.next()) {
@@ -305,8 +312,5 @@ pub(crate) fn accessor_returns_string(
         }
         _ => false,
     };
-    expected_module
-        && global
-            .get_ssa(key)
-            .is_some_and(|s| s.return_type == Some(TypeKind::String))
+    expected_module.then_some(key)
 }

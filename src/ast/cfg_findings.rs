@@ -278,6 +278,22 @@ impl ParsedFile<'_> {
             cross_package_imports_ref,
         );
         if caller_lang == Lang::Rust {
+            let executed = std::cell::LazyCell::new(|| {
+                taint_results
+                    .iter()
+                    .filter(|f| f.effective_sink_caps.contains(Cap::SQL_QUERY))
+                    .map(|f| {
+                        (
+                            f.body_id,
+                            f.source_span.unwrap_or_else(|| {
+                                self.file_cfg.body(f.body_id).graph[f.source]
+                                    .classification_span()
+                                    .0
+                            }),
+                        )
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+            });
             for (body, candidate) in self
                 .file_cfg
                 .bodies
@@ -286,15 +302,9 @@ impl ParsedFile<'_> {
             {
                 // The candidate body has a single request read and one use of
                 // that value. If a modeled query consumes it, prefer that site.
-                if taint_results.iter().any(|f| {
-                    f.body_id == body.meta.id && f.effective_sink_caps.contains(Cap::SQL_QUERY)
-                }) || candidate.accessor.as_ref().is_some_and(|a| {
-                    !crate::cfg::rust_format_dirs::accessor_returns_string(
-                        a,
-                        global_summaries,
-                        &namespace,
-                    )
-                }) {
+                if executed.contains(&(body.meta.id, candidate.source))
+                    || !candidate.confirmed(global_summaries, &namespace)
+                {
                     continue;
                 }
                 let location = |offset, kind: &str| {

@@ -106,13 +106,14 @@ pub(in crate::cfg) fn mark_tail_returns(
                 && p.parent()
                     .is_some_and(|outer| outer.kind() == "source_file")
         })
-        && func
-            .child_by_field_name("return_type")
-            .and_then(|t| t.utf8_text(code).ok())
-            .is_some_and(standard_string_type)
         && let Some(entry) = g.node_weights_mut().next()
     {
-        entry.declares_string_return = true;
+        entry.declares_string_return = func
+            .child_by_field_name("return_type")
+            .and_then(|t| t.utf8_text(code).ok())
+            .is_some_and(standard_string_type);
+        entry.rust_forwards_text =
+            super::super::rust_sql_text::forwards_text(func, code, entry.declares_string_return);
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {
