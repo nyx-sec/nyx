@@ -30,6 +30,7 @@
 //! is left to the domain's join, which never shrinks a capacity.
 
 mod lengths;
+mod offsets;
 
 use super::{CfgFinding, Confidence};
 use crate::abstract_interp::IntervalFact;
@@ -2111,6 +2112,7 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         return out;
     };
     let (body, var) = (cl.body, cl.var);
+    let start = cl.start;
     // A counter whose address is taken may be written through a pointer.
     let count = max.add(&IntervalFact::exact(1));
     if count.hi.is_none() || facts.hidden.aliased.contains(&var) {
@@ -2169,6 +2171,25 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         let Some(node) = facts.node_covering(assign) else {
             continue;
         };
+        // An offset is measured in the destination element type. Prove that
+        // the first indexed store is before the object even on the path
+        // with the largest pointer offset.
+        if start >= 0
+            && let Some(first) = offsets::upper_offset(facts, node, base)
+                .and_then(|offset| offset.checked_add(start))
+            && first < 0
+        {
+            out.push(CfgFinding {
+                rule_id: "cfg-buffer-underwrite".into(),
+                ..finding(
+                    (assign.start_byte(), assign.end_byte()),
+                    node,
+                    Confidence::High,
+                    format!("The first indexed write through `{dest}` is at least {} elements before its array", first.unsigned_abs()),
+                )
+            });
+            continue;
+        }
         let cap = facts.extent_at(node, base);
         if !cap.some_definition_too_small(&need) {
             continue;
