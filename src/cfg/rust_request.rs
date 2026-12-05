@@ -299,22 +299,7 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
                     .named_child(0)
                     .and_then(|a| a.named_child(0))
                     .and_then(|path| path.utf8_text(code).ok());
-                if name.is_some_and(|path| {
-                    matches!(
-                        path.rsplit("::").next(),
-                        Some(
-                            "route"
-                                | "handler"
-                                | "get"
-                                | "post"
-                                | "put"
-                                | "delete"
-                                | "patch"
-                                | "head"
-                                | "options"
-                        )
-                    )
-                }) {
+                if name.is_some_and(is_server_route_attribute) {
                     return true;
                 }
             }
@@ -323,6 +308,68 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
         sibling = node.prev_named_sibling();
     }
     false
+}
+
+/// Expand a module alias even when a second import passed through it.
+/// An alias cycle or an unusually long chain supplies no type evidence.
+fn expand_import(uses: &RustUseMap, path: &str) -> Option<String> {
+    let mut current = path.to_owned();
+    for _ in 0..8 {
+        let (root, rest) = current
+            .split_once("::")
+            .map_or((current.as_str(), ""), |(root, rest)| (root, rest));
+        let Some(origin) = uses.aliases.get(root) else {
+            return Some(current);
+        };
+        if origin == root {
+            return Some(current);
+        }
+        current = if rest.is_empty() {
+            origin.clone()
+        } else {
+            format!("{origin}::{rest}")
+        };
+    }
+    None
+}
+
+fn is_server_route_attribute(path: &str) -> bool {
+    fn server_macro(path: &str) -> bool {
+        let Some((module, name)) = path.rsplit_once("::") else {
+            return false;
+        };
+        match module {
+            "actix_web" | "actix_web_codegen" | "rocket" | "rocket_codegen" => matches!(
+                name,
+                "route" | "get" | "post" | "put" | "delete" | "patch" | "head" | "options"
+            ),
+            "poem" | "salvo" | "salvo::prelude" | "salvo_core" | "salvo_core::prelude" => {
+                name == "handler"
+            }
+            _ => false,
+        }
+    }
+    FILE_SCOPE.with(|cell| {
+        let scope = cell.borrow();
+        let Some(resolved) = expand_import(&scope.uses, path) else {
+            return false;
+        };
+        let root = resolved.split("::").next().unwrap_or_default();
+        if scope.own_items.contains(root) {
+            return false;
+        }
+        server_macro(&resolved)
+            || (!resolved.contains("::")
+                && !scope.uses.aliases.contains_key(path)
+                && ((scope.manifest_actix && server_macro(&format!("actix_web::{resolved}")))
+                    || (scope.rocket && server_macro(&format!("rocket::{resolved}")))))
+            || (!resolved.contains("::")
+                && scope
+                    .uses
+                    .wildcards
+                    .iter()
+                    .any(|w| server_macro(&format!("{w}::{resolved}"))))
+    })
 }
 
 /// Resolve the name first so a client type imported under a local alias stays outbound.
@@ -345,26 +392,18 @@ fn has_http_type_name(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
     }
     FILE_SCOPE.with(|cell| {
         let scope = cell.borrow();
-        let (first, rest) = head
-            .split_once("::")
-            .map_or((head, None), |(f, r)| (f, Some(r)));
-        if let Some(import) = scope.uses.aliases.get(first) {
-            return !client_path(import)
-                && accepts(
-                    rest.unwrap_or(import)
-                        .rsplit("::")
-                        .next()
-                        .unwrap_or_default(),
-                );
-        }
-        if client_path(head)
-            || (rest.is_none()
-                && !scope.own_items.contains(first)
+        let Some(resolved) = expand_import(&scope.uses, head) else {
+            return false;
+        };
+        if client_path(&resolved)
+            || (!head.contains("::")
+                && !scope.uses.aliases.contains_key(head)
+                && !scope.own_items.contains(head)
                 && scope.uses.wildcards.iter().any(|path| client_path(path)))
         {
             return false;
         }
-        accepts(head.rsplit("::").next().unwrap_or_default())
+        accepts(resolved.rsplit("::").next().unwrap_or_default())
     })
 }
 

@@ -397,6 +397,12 @@ pub struct NodeInfo {
     /// transfer reads it.
     #[serde(default)]
     pub format_path_root: Option<String>,
+    /// Rust format of a trusted directory followed by one checked string operand.
+    #[serde(default)]
+    pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    /// On a Rust entry, an explicitly declared standard string return.
+    #[serde(default)]
+    pub declares_string_return: bool,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by

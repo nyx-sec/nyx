@@ -3260,6 +3260,12 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        directory_format: if rust_composes_uses {
+            call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
+        } else {
+            None
+        },
+        declares_string_return: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3410,6 +3416,12 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        directory_format: if rust_composes_uses {
+            call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
+        } else {
+            None
+        },
+        declares_string_return: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,

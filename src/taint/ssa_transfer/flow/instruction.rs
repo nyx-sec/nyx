@@ -1118,7 +1118,7 @@ pub(in crate::taint) fn transfer_inst(
     }
 
     if transfer.lang == Lang::Rust {
-        rust_rooted_format_path(inst, info, state);
+        rust_rooted_format_path(inst, info, state, ssa, transfer);
     }
 }
 
@@ -1132,11 +1132,44 @@ pub(in crate::taint) fn transfer_inst(
 /// by the program itself and are not read.  The root is the template's
 /// literal head, which ends in a separator, so a sibling directory sharing
 /// its name (`/srv/files-old`) is not inside it.
-fn rust_rooted_format_path(inst: &SsaInst, info: &NodeInfo, state: &mut SsaTaintState) {
+fn rust_rooted_format_path(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    state: &mut SsaTaintState,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+) {
     let SsaOp::Call { callee, .. } = &inst.op else {
         return;
     };
     if callee != "format" {
+        return;
+    }
+    if let Some(format) = info.directory_format.as_deref() {
+        let Some(abs) = state.abstract_state.as_mut() else {
+            return;
+        };
+        let Some(leaf) = inst
+            .uses_iter()
+            .into_iter()
+            .find(|v| ssa.def_of(*v).var_name.as_deref() == Some(&format.leaf))
+        else {
+            return;
+        };
+        if abs.get(leaf).path.dotdot == crate::abstract_interp::Tri::No
+            && format
+                .accessors
+                .iter()
+                .all(|a| accessor_returns_string(a, transfer))
+        {
+            let abs = Arc::make_mut(abs);
+            let mut value = abs.get(inst.value);
+            value.path = crate::abstract_interp::PathFact::top()
+                .with_dotdot_cleared()
+                .with_prefix_lock(crate::abstract_interp::path_domain::OPAQUE_PREFIX_LOCK);
+            value.path.absolute = crate::abstract_interp::Tri::Yes;
+            abs.set(inst.value, value);
+        }
         return;
     }
     let Some(root) = info.format_path_root.as_deref() else {
@@ -1173,6 +1206,49 @@ fn rust_rooted_format_path(inst: &SsaInst, info: &NodeInfo, state: &mut SsaTaint
         value.path = fact;
         abs.set(inst.value, value);
     }
+}
+
+/// Resolve inherent methods on a type from this file or an explicitly named
+/// sibling module. A same-name method in another module cannot vouch for the
+/// bytes an unknown `Display` implementation will write.
+fn accessor_returns_string(
+    accessor: &crate::cfg::rust_format_dirs::StringAccessor,
+    transfer: &SsaTaintTransfer,
+) -> bool {
+    use crate::ssa::type_facts::TypeKind;
+    use std::path::Path;
+    let Some(global) = transfer.global_summaries else {
+        return false;
+    };
+    let current = Path::new(transfer.namespace);
+    let mut components = accessor.receiver_type.rsplit("::");
+    let Some(owner) = components.next() else {
+        return false;
+    };
+    let qualified = format!("{owner}::{}", accessor.method);
+    let [key] = global.keys_qualified(Lang::Rust, &qualified) else {
+        return false;
+    };
+    let method_file = Path::new(&key.namespace);
+    let expected_module = match (components.next(), components.next(), components.next()) {
+        (None, None, None) => method_file == current,
+        (Some(module), Some("super"), None)
+            if !matches!(
+                current.file_stem().and_then(|n| n.to_str()),
+                Some("lib" | "main" | "mod")
+            ) =>
+        {
+            current.parent().is_some_and(|dir| {
+                method_file == dir.join(module).with_extension("rs")
+                    || method_file == dir.join(module).join("mod.rs")
+            })
+        }
+        _ => false,
+    };
+    expected_module
+        && global
+            .get_ssa(key)
+            .is_some_and(|s| s.return_type == Some(TypeKind::String))
 }
 
 /// Get all SSA values used by an instruction.

@@ -32,6 +32,24 @@ fn handler_signatures_classify_request_accessors() {
             true,
         ),
         (
+            "client_annotation",
+            "#[reqwest_compat::get(\"/notes\")]\nfn fetch(r: &local::WebRequest)",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "aliased_client_module",
+            "use reqwest as client; use client::blocking::Request as ApiRequest;\nfn handle(r: &ApiRequest) -> local::Reply",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "imported_route",
+            "use actix_web::get as read_page;\n#[read_page(\"/notes\")]\nfn handle(r: &local::WebRequest)",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
             "outbound",
             "use reqwest::Request as WebRequest;\nfn handle(r: &WebRequest) -> local::Reply",
             "r.param(\"note\")",
@@ -74,6 +92,166 @@ fn handler_signatures_classify_request_accessors() {
         }
     }
     let actual = scan_fixture_dir(directory.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn formatted_paths_require_a_fixed_directory_and_a_checked_string() {
+    // The charset permits a parent component. Checking its lexical value
+    // exercises the path interpretation without performing a filesystem read.
+    assert_eq!(
+        std::path::Path::new("/srv/notes/..")
+            .components()
+            .next_back(),
+        Some(std::path::Component::ParentDir)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("wire.rs"),
+        r#"
+        pub struct PageRequest;
+        pub struct PageResponse;
+        impl PageRequest {
+            pub fn param(&self, name: &str) -> String { name.to_owned() }
+        }
+        pub struct TokenRequest;
+        pub struct Token(String);
+        impl Token {
+            pub fn as_str(&self) -> &str { "/srv/guide" }
+            pub fn contains(&self, _: impl ToString) -> bool { false }
+        }
+        impl std::fmt::Display for Token {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+        }
+        impl TokenRequest {
+            pub fn param(&self, _: &str) -> Token { unimplemented!() }
+        }"#,
+    )
+    .unwrap();
+    let code = r#"
+        pub fn handle(r: &super::wire::PageRequest) -> super::wire::PageResponse {
+            let location = r.param("shelf");
+            let page = r.param("page");
+            let shelves = ["/srv/guide", "/opt/notes"];
+            if !shelves.contains(&location.as_str()) { return unimplemented!(); }
+            if page.contains("..") || page.contains('/') || page.contains('\\') { return unimplemented!(); }
+            let path = format!("{}/{}", location, page);
+            std::fs::read_to_string(&path);
+            unimplemented!()
+        }"#;
+    let directory_guard =
+        r#"if !shelves.contains(&location.as_str()) { return unimplemented!(); }"#;
+    let cases = [
+        ("checked", code.to_owned(), false),
+        (
+            "wrong_leaf",
+            code.replace("page.contains(\"..\")", "location.contains(\"..\")"),
+            true,
+        ),
+        (
+            "transformed_leaf",
+            code.replace(
+                "page.contains(\"..\")",
+                "page.trim_matches('.').contains(\"..\")",
+            ),
+            true,
+        ),
+        (
+            "custom_contains",
+            format!("use support::DirectoryFilter;\n{code}"),
+            true,
+        ),
+        (
+            "conditional_return",
+            code.replace(
+                "return unimplemented!(); }",
+                "if enabled() { return unimplemented!(); } }",
+            ),
+            true,
+        ),
+        (
+            "dotted_leaf",
+            r#"
+            pub fn handle(r: &super::wire::PageRequest) -> super::wire::PageResponse {
+                let page = r.param("page");
+                let root = "/srv/notes";
+                let valid = page.chars().all(|c| c.is_alphanumeric() || c == '.');
+                if !valid || page.is_empty() { return unimplemented!(); }
+                let path = format!("{}/{}", root, page);
+                std::fs::read_to_string(path);
+                unimplemented!()
+            }"#
+            .to_owned(),
+            true,
+        ),
+        (
+            "unknown_display",
+            code.replace("PageRequest", "TokenRequest"),
+            true,
+        ),
+        ("missing_guard", code.replace(directory_guard, ""), true),
+        (
+            "wrong_root",
+            code.replace("location.as_str()", "page.as_str()"),
+            true,
+        ),
+        (
+            "rebound_root",
+            code.replace(
+                directory_guard,
+                &format!("{directory_guard} let location = r.param(\"alternative\");"),
+            ),
+            true,
+        ),
+        (
+            "conditional_guard",
+            code.replace(
+                directory_guard,
+                &format!("if enabled() {{ {directory_guard} }}"),
+            ),
+            true,
+        ),
+        (
+            "unchecked_leaf",
+            code.replace(r#"page.contains("..") || "#, ""),
+            true,
+        ),
+        (
+            "traversing_root",
+            code.replace("/srv/guide", "/srv/../guide"),
+            true,
+        ),
+        (
+            "directory_operation",
+            code.replace(
+                "let location = r.param(\"shelf\");",
+                "let location = \"/srv/guide\";",
+            )
+            .replace("page.contains(\"..\") || ", "")
+            .replace("std::fs::read_to_string", "std::fs::remove_dir_all"),
+            true,
+        ),
+    ];
+    let mut expected = BTreeSet::new();
+    for (name, body, reports) in cases {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), body).unwrap();
+        if reports {
+            expected.insert(file);
+        }
+    }
+    let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
         .into_iter()
         .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
         .map(|d| {

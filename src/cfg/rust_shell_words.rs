@@ -64,7 +64,7 @@ fn returns_quoted_word(func: Node, code: &[u8]) -> bool {
 
 /// Find the nearest binding in the same statement block. A binding with a
 /// pattern other than a single name ends the search conservatively.
-fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
+pub(super) fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>> {
     let mut stmt = at;
     for _ in 0..16 {
         let parent = stmt.parent()?;
@@ -117,7 +117,7 @@ fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>
     None
 }
 
-fn literal<'a>(n: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn literal<'a>(n: Node, code: &'a [u8]) -> Option<&'a str> {
     if n.fkind() != "string_literal" {
         return None;
     }
