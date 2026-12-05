@@ -230,6 +230,8 @@ pub struct FileCfg {
     /// identifier and would otherwise treat the binding as runtime-dynamic).
     /// Empty for non-Java files.
     pub class_constant_scalars: HashMap<String, String>,
+    /// C functions whose explicit return statements all select string literals.
+    pub(crate) c_literal_returns: std::collections::HashSet<BodyId>,
     /// Qualified owners of Java methods proven to return fixed string text.
     pub(crate) java_constant_return_owners: HashMap<BodyId, String>,
 }

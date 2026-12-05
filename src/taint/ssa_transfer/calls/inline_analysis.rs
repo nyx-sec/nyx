@@ -278,6 +278,15 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         })
         .filter(|k| method_target_ok(k));
 
+    let c_call = matches!(transfer.lang, Lang::C | Lang::Cpp);
+    let positional = || {
+        cfg.node_weight(call_inst.cfg_node).and_then(|info| {
+            (!info.call.arg_uses.is_empty() || args.is_empty()).then_some(info.call.arg_uses.len())
+        })
+    };
+    let intra_key = intra_key
+        .filter(|k| !c_call || k.variadic_min_arity.is_none() || k.accepts_arity(positional()));
+
     let intra_body = intra_key
         .as_ref()
         .and_then(|k| transfer.callee_bodies.and_then(|cb| cb.get(k)));
@@ -307,7 +316,11 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         let caller_container: Option<&str> = caller_container_opt.as_deref();
         let receiver_type = receiver_type_prefix(transfer, *receiver);
         #[cfg(feature = "dynamic")]
-        let arity_hint = Some(args.len());
+        let arity_hint = if c_call {
+            positional()
+        } else {
+            Some(args.len())
+        };
 
         #[cfg(feature = "dynamic")]
         let query = CalleeQuery {
@@ -329,7 +342,9 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         // operands), so a Rust method call counts its positional arguments
         // from the CFG call, as the summary resolver does, before adding
         // the receiver formal.
-        let positional = if rust_method_call {
+        let positional = if c_call {
+            positional()
+        } else if rust_method_call {
             cfg.node_weight(call_inst.cfg_node).and_then(|info| {
                 let uses = &info.call.arg_uses;
                 (!uses.is_empty() || args.is_empty()).then_some(uses.len())
@@ -411,6 +426,14 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         );
         return None;
     }
+
+    // SSA can append synthetic Param instructions for globals. A variadic
+    // argument cannot seed one of those or participate in callback binding.
+    let args = if callee_key.variadic_min_arity.is_some() {
+        &args[..args.len().min(callee_body.param_count)]
+    } else {
+        args
+    };
 
     // Build cache key from actual argument taint, folding any extra
     // promise-callback seeds into the signature.

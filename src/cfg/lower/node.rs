@@ -2545,6 +2545,26 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    // A C declaration can bury sibling calls below the shallow call lookup.
+    // Use the exact call already chosen for the SSA op so its fixed slots
+    // cannot absorb identifiers from another operand of the expression.
+    if call_ast.is_none()
+        && kind == StmtKind::Call
+        && matches!(lang, "c" | "cpp")
+        && let Some(tree) = nested_calls.as_deref()
+        && let Some(anchor) = tree.anchor
+        && tree
+            .calls
+            .iter()
+            .filter(|c| c.parent.is_none())
+            .nth(1)
+            .is_some()
+    {
+        let (start, end) = tree.calls[usize::from(anchor)].span;
+        call_ast = ast
+            .descendant_for_byte_range(start, end)
+            .filter(|c| c.byte_range() == (start..end) && c.fkind() == "call_expression");
+    }
     // Carry verified sink labels onto the anchor for per-argument analysis.
     if (express_end_html_sink
         || java_response_format_sink

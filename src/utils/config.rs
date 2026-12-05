@@ -963,6 +963,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
+    /// C++ default arguments from declarations visible to each caller.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cpp_variadic_defaults: Option<std::sync::Arc<crate::cfg::CppVariadicDefaults>>,
     /// Literal Java classpath resources discovered in the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1009,6 +1013,7 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "cpp_variadic_defaults": self.cpp_variadic_defaults.as_deref().map(|p| p.fingerprint()),
             "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),

@@ -91,6 +91,7 @@ pub(super) fn encoded_body_rows(rows: &[DecodedBodyRow]) -> Vec<index::SsaBodyRo
                 c.clone(),
                 *d,
                 *k,
+                None,
                 crate::summary::EncodedBody::encode(body).unwrap(),
             )
         })
@@ -126,7 +127,7 @@ fn ssa_bodies_round_trip() {
     let loaded = idx.load_all_ssa_bodies().unwrap();
     assert_eq!(loaded.len(), 1);
 
-    let (fp, name, lang, arity, ns, _, _, _, loaded_body) = &loaded[0];
+    let (fp, name, lang, arity, ns, _, _, _, _, loaded_body) = &loaded[0];
     assert_eq!(fp, &f.to_string_lossy().to_string());
     assert_eq!(name, "transform");
     assert_eq!(lang, "python");
@@ -166,7 +167,7 @@ fn encoded_ssa_bodies_keep_their_stored_facts() {
 
     let loaded = idx.load_all_encoded_ssa_bodies().unwrap();
     assert_eq!(loaded.len(), 1);
-    let (_, name, _, arity, _, _, disambig, _, enc) = &loaded[0];
+    let (_, name, _, arity, _, _, disambig, _, _, enc) = &loaded[0];
     assert_eq!(
         (name.as_str(), *arity, *disambig),
         ("transform", 2, Some(7))
@@ -205,7 +206,7 @@ fn ssa_bodies_replace_on_rescan() {
     idx.replace_ssa_bodies_for_file(&f, &hash1, &encoded_body_rows(&bodies1))
         .unwrap();
     assert_eq!(idx.load_all_ssa_bodies().unwrap().len(), 1);
-    assert_eq!(idx.load_all_ssa_bodies().unwrap()[0].8.ssa.blocks.len(), 2);
+    assert_eq!(idx.load_all_ssa_bodies().unwrap()[0].9.ssa.blocks.len(), 2);
 
     // Store v2 with 5 blocks, should replace, not accumulate
     let hash2 = index::Indexer::digest_bytes(b"v2");
@@ -224,7 +225,7 @@ fn ssa_bodies_replace_on_rescan() {
 
     let loaded = idx.load_all_ssa_bodies().unwrap();
     assert_eq!(loaded.len(), 1, "should replace, not accumulate");
-    assert_eq!(loaded[0].8.ssa.blocks.len(), 5);
+    assert_eq!(loaded[0].9.ssa.blocks.len(), 5);
 }
 
 #[test]
@@ -273,7 +274,7 @@ fn ssa_bodies_with_node_meta_round_trip() {
     let loaded = idx.load_all_ssa_bodies().unwrap();
     assert_eq!(loaded.len(), 1);
 
-    let meta = &loaded[0].8.node_meta;
+    let meta = &loaded[0].9.node_meta;
     assert_eq!(meta.len(), 1);
     assert_eq!(meta[&0].info.bin_op, Some(crate::cfg::BinOp::Add));
     assert!(matches!(meta[&0].info.taint.labels[0], DataLabel::Sink(cap) if cap == Cap::SQL_QUERY));
