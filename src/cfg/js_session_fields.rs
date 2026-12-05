@@ -349,14 +349,37 @@ impl<'c> Handler<'c> {
     }
 
     fn value(&self, node: Node) -> Option<Value<'c>> {
-        self.member_value(node, 2)
+        let unwrap = crate::cfg::helpers::unwrap_ts_expression_wrappers;
+        let mut left = unwrap(node);
+        if left.kind() != "binary_expression" {
+            return self.member_value(left, 2);
+        }
+        // A chain of literal defaults has one possible external source.
+        while left.kind() == "binary_expression" {
+            let op = left.child_by_field_name("operator")?;
+            if !matches!(op.kind(), "||" | "??")
+                || !matches!(
+                    self.member_value(left.child_by_field_name("right")?, 2),
+                    Some(Value::Literal)
+                )
+            {
+                return None;
+            }
+            left = unwrap(left.child_by_field_name("left")?);
+        }
+        let field = self.member_value(left, 2)?;
+        matches!(field, Value::Field(_)).then_some(field)
     }
 
     fn member_value(&self, node: Node, depth: usize) -> Option<Value<'c>> {
+        let node = crate::cfg::helpers::unwrap_ts_expression_wrappers(node);
         if let Some(name) = identifier(node, self.code) {
             return self.locals.get(name).copied();
         }
-        if literal_data(node, self.code, 2) {
+        if literal_data(node, self.code, 2)
+            || (matches!(node.kind(), "string" | "template_string")
+                && crate::cfg::literals::is_syntactic_literal(node, self.code))
+        {
             return Some(Value::Literal);
         }
         if depth == 0 {
