@@ -1230,6 +1230,11 @@ pub(in crate::cfg) fn push_node<'a>(
                 // A proven header map alias has the same value argument as
                 // w.Header().Set and w.Header().Add.
                 for cap in [Cap::HEADER_INJECTION, Cap::OPEN_REDIRECT] {
+                    if cap == Cap::OPEN_REDIRECT
+                        && go_redirect_origin::request_url_copy(cn, code).is_some()
+                    {
+                        continue;
+                    }
                     let gate = crate::labels::GateMatch {
                         label: DataLabel::Sink(cap),
                         payload_args: &[1],

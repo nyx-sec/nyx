@@ -239,7 +239,7 @@ fn outer_function(n: Node) -> Option<Node> {
 
 /// Named nodes under `root` (itself included) in document order, walked with
 /// one cursor: the rules walk a function once per question asked.
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+pub(crate) fn descendants(root: Node) -> impl Iterator<Item = Node> {
     let mut cursor = root.walk();
     let mut done = false;
     std::iter::from_fn(move || {

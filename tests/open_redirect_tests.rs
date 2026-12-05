@@ -721,3 +721,60 @@ func route_{name}(w web.ResponseWriter, r *web.Request, other web.ResponseWriter
         }
     }
 }
+
+#[test]
+fn go_location_request_url_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("clean", "copied.Path = path.Clean(p)", false),
+        ("clean_helper", "copied.Path = tidy(p)", false),
+        ("raw_path", "copied.Path = p", true),
+        (
+            "host",
+            r#"copied.Path = tidy(p); copied.Host = r.FormValue("site")"#,
+            true,
+        ),
+        (
+            "scheme",
+            r#"copied.Path = tidy(p); copied.Scheme = r.FormValue("scheme")"#,
+            true,
+        ),
+        ("unchecked_return", "copied.Path = partlyClean(p)", true),
+    ];
+    for (name, body, _) in cases {
+        let source = format!(
+            r#"package routes
+import ("net/http"; "path")
+func tidy(p string) string {{
+    if p == "" {{ return "/" }}
+    out := path.Clean(p)
+    if p[len(p)-1] == '/' && out != "/" {{ out += "/" }}
+    return out
+}}
+func partlyClean(p string) string {{
+    if len(p) < 12 {{ return p }}
+    return path.Clean(p)
+}}
+func route_{name}(w http.ResponseWriter, r *http.Request) {{
+    p := r.URL.Path
+    copied := *r.URL
+    {body}
+    location := copied.String()
+    w.Header().Set("Location", location)
+    w.WriteHeader(302)
+}}
+"#
+        );
+        std::fs::write(dir.path().join(format!("{name}.go")), source).unwrap();
+    }
+    let findings = scan_dir(dir.path());
+    for (name, _, redirect) in cases {
+        let file = format!("{name}.go");
+        for (prefix, expected) in [(RULE_PREFIX, redirect), ("taint-header-injection", true)] {
+            let reported = findings
+                .iter()
+                .any(|d| Path::new(&d.path).ends_with(&file) && d.id.starts_with(prefix));
+            assert_eq!(reported, expected, "{file} {prefix}");
+        }
+    }
+}
