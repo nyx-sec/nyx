@@ -897,6 +897,92 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
     go_decl_type_to_kind(&type_text)
 }
 
+pub(super) enum GoDatabaseHandle {
+    Queries(TypeKind),
+    Prepared,
+}
+
+/// A concrete SQL handle bound at the receiver, including a local copy whose
+/// initializer has that same concrete type.
+pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<GoDatabaseHandle> {
+    if !super::imports::go_imports_database_driver() {
+        return None;
+    }
+    let selector = call.child_by_field_name("function")?;
+    let method = node_str(selector.child_by_field_name("field")?, code)?;
+    if !crate::labels::go_database_method(method) {
+        return None;
+    }
+    let mut receiver = selector.child_by_field_name("operand")?;
+    for _ in 0..16 {
+        if receiver.fkind() != "identifier" {
+            return None;
+        }
+        let name = node_str(receiver, code)?;
+        let ident = super::imports::go_database_local_binding(receiver, name, code)?;
+        let mut decl = ident.parent()?;
+        if decl.fkind() == "expression_list" {
+            decl = decl.parent()?;
+            if decl.fkind() == "short_var_declaration"
+                && let Some(formal) = crate::labels::go_redeclared_parameter(decl, name, code)
+            {
+                decl = formal.parent()?;
+            }
+        }
+        match decl.fkind() {
+            "parameter_declaration" | "var_spec" => {
+                if let Some(mut ty) = decl.child_by_field_name("type") {
+                    if ty.fkind() == "pointer_type" {
+                        ty = ty.named_child(0)?;
+                    }
+                    if ty.fkind() != "qualified_type" {
+                        return None;
+                    }
+                    let qualifier = ty.child_by_field_name("package")?;
+                    let package = node_str(qualifier, code)?;
+                    let name = node_str(ty.child_by_field_name("name")?, code)?;
+                    let handle = super::imports::go_database_type(package, name)?;
+                    if matches!(handle, GoDatabaseHandle::Prepared)
+                        && !matches!(
+                            method,
+                            "Exec"
+                                | "ExecContext"
+                                | "Query"
+                                | "QueryContext"
+                                | "QueryRow"
+                                | "QueryRowContext"
+                        )
+                    {
+                        return None;
+                    }
+                    return super::imports::go_database_local_binding(qualifier, package, code)
+                        .is_none()
+                        .then_some(handle);
+                }
+            }
+            "short_var_declaration" => {}
+            _ => return None,
+        }
+        let (value, result) = crate::labels::go_bound_expression(decl, name, code)?;
+        if result.is_some() {
+            return None;
+        }
+        receiver = value;
+    }
+    None
+}
+
+pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<GoDatabaseHandle> {
+    use GoDatabaseHandle::{Prepared, Queries};
+    match (package, name) {
+        ("database/sql", "DB" | "Tx" | "Conn") => Some(Queries(TypeKind::DatabaseConnection)),
+        ("gorm.io/gorm" | "github.com/jinzhu/gorm", "DB") => Some(Queries(TypeKind::GormDb)),
+        ("github.com/jmoiron/sqlx", "DB" | "Tx") => Some(Queries(TypeKind::SqlxDb)),
+        ("database/sql" | "github.com/jmoiron/sqlx", "Stmt") => Some(Prepared),
+        _ => None,
+    }
+}
+
 /// Formal names bound by one Go `parameter_declaration` or
 /// `variadic_parameter_declaration`, in order.  `a, b string` binds two
 /// formals of the same type, so the call `f(x, y)` lines up with both.  An

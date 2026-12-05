@@ -1667,6 +1667,35 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    let go_database_receiver = if lang == "go" {
+        call_ast.and_then(|call| params::go_database_receiver(call, code))
+    } else {
+        None
+    };
+    if matches!(
+        go_database_receiver,
+        Some(params::GoDatabaseHandle::Prepared)
+    ) && labels
+        .iter()
+        .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SQL_QUERY)))
+        && let (Some(stmt), Some(call)) = (scope, call_ast)
+        && literals::go_prepared_call_covers_statement(stmt, call, code, extra)
+    {
+        // A name such as db.Query also matches when db is a prepared statement.
+        SinkSlots {
+            labels: &mut labels,
+            payload_args: &mut sink_payload_args,
+            destination_uses: &mut destination_uses,
+            gate_filters: &mut gate_filters,
+            reaching_uses: &mut sink_reaching_uses,
+        }
+        .strip_sink_cap(Cap::SQL_QUERY);
+    }
+    let go_query_receiver = match go_database_receiver {
+        Some(params::GoDatabaseHandle::Queries(kind)) => Some(kind),
+        _ => None,
+    };
+
     // Tagged SQL templates bind their substitutions as parameters; see
     // `apply_js_sql_template_params`.
     if matches!(lang, "javascript" | "typescript" | "tsx")
@@ -3092,6 +3121,7 @@ pub(in crate::cfg) fn push_node<'a>(
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => go_query_receiver,
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
@@ -3120,6 +3150,7 @@ pub(in crate::cfg) fn push_node<'a>(
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => go_query_receiver,
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
