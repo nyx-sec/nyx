@@ -215,6 +215,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: "1.89"
+          # Cargo 1.89 predates the build.warnings setting.
+          rustflags: "-D warnings"
           cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Compile check at MSRV
