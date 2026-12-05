@@ -15237,33 +15237,6 @@
       }
     ]
   },
-  "fixtures/inline_cache_origin_attribution/app.js": {
-    "before": "894e1e780f990588",
-    "after": "fcd2e44bef53dc2a",
-    "hunks": [
-      {
-        "start": 2,
-        "removed": 1,
-        "insert": [
-          "// the same arg-cap signature (Cap::all() from req.query), so the\n"
-        ]
-      },
-      {
-        "start": 15,
-        "removed": 1,
-        "insert": [
-          "const sourceA = req.query.USER_INPUT;\n"
-        ]
-      },
-      {
-        "start": 20,
-        "removed": 1,
-        "insert": [
-          "const sourceB = req.query.OTHER_INPUT;\n"
-        ]
-      }
-    ]
-  },
   "fixtures/java_service/Service.java": {
     "before": "bda7cc5d4bd72557",
     "after": "e5b53f5a9680945d",
