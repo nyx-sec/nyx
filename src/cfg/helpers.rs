@@ -1184,6 +1184,14 @@ pub(super) fn first_member_label_with_node<'a>(
     // the caps of every source seen.
     let mut partial: Option<(Cap, Node)> = None;
     for child in n.children(&mut cursor) {
+        // A function literal passed as an argument has a separate CFG. Its
+        // body does not supply the registration call's source or sink.
+        if n.fkind() == "arguments"
+            && crate::cfg::lower::stores::is_js_ts_lang(lang)
+            && lookup_node(lang, unwrap_ts_expression_wrappers(child)) == Kind::Function
+        {
+            continue;
+        }
         let label = first_member_label_with_node(child, lang, code, extra_labels);
         if assign_target == Some(child.id()) && !matches!(label, Some((DataLabel::Sink(_), _))) {
             continue;
