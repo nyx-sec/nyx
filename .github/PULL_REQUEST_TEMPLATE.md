@@ -8,10 +8,10 @@
 
 ## Checklist
 
-- [ ] `cargo test --bin nyx` passes
-- [ ] `cargo clippy --all -- -D warnings` is clean
+- [ ] `cargo test --all-features` passes
+- [ ] `cargo clippy --all-targets --all-features -- -D warnings` is clean
 - [ ] `cargo fmt -- --check` passes
-- [ ] User-visible changes are noted in `CHANGELOG.md` under `## [Unreleased]`
+- [ ] User-visible changes are noted in `CHANGELOG.md` under the upcoming release
 - [ ] Docs updated if behavior, flags, or config changed (`docs/`, `README.md`, `CONTRIBUTING.md`)
 - [ ] New rules / language support include fixtures and integration tests
 

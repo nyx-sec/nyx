@@ -1,0 +1,14 @@
+{
+  "description": "The cookie serialiser is recognised by the receiver's net/http type, not by a field spelled HttpCookie: a project type's String method under that name keeps the header finding.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [16, 16],
+      "notes": "h.HttpCookie is a Pref, not an http.Cookie"
+    }
+  ]
+}

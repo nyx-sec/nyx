@@ -2,7 +2,7 @@ use crate::commands::config as config_cmd;
 use crate::labels::{self, RuleInfo};
 use crate::server::app::{AppState, ServerEvent};
 use crate::server::models::{RelatedFindingView, RuleDetailView, RuleListItem};
-use crate::utils::config::RuleKind;
+use crate::utils::config::{Config, RuleKind};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -17,15 +17,12 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// Build the full list of rules: built-in + custom, with disabled state applied.
-fn build_rule_list(state: &AppState) -> Vec<RuleInfo> {
-    let config = state.config.read();
+fn build_rule_list(config: &Config) -> Vec<RuleInfo> {
     let mut rules = labels::enumerate_builtin_rules();
 
     // Mark disabled rules
     for rule in &mut rules {
-        if config.analysis.disabled_rules.contains(&rule.id) {
-            rule.enabled = false;
-        }
+        rule.apply_enabled_config(config);
     }
 
     // Add custom rules from config
@@ -43,6 +40,7 @@ fn build_rule_list(state: &AppState) -> Vec<RuleInfo> {
             let cap = cr.cap.to_cap();
             let enabled = !config.analysis.disabled_rules.contains(&id);
             rules.push(RuleInfo {
+                required_setting: None,
                 id,
                 title,
                 language: canonical.to_string(),
@@ -65,7 +63,7 @@ fn build_rule_list(state: &AppState) -> Vec<RuleInfo> {
 
 /// GET /api/rules, list all rules with finding counts.
 async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
-    let rules = build_rule_list(&state);
+    let rules = build_rule_list(&state.config.read());
 
     // Best-effort finding count: read latest findings from job manager
     let findings = state.job_manager.latest_findings();
@@ -82,6 +80,7 @@ async fn list_rules(State(state): State<AppState>) -> Json<Vec<RuleListItem>> {
                 0.0
             };
             RuleListItem {
+                required_setting: r.required_setting,
                 id: r.id,
                 title: r.title,
                 language: r.language,
@@ -107,7 +106,7 @@ async fn get_rule(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<RuleDetailView>, StatusCode> {
-    let rules = build_rule_list(&state);
+    let rules = build_rule_list(&state.config.read());
     let rule = rules
         .iter()
         .find(|r| r.id == id)
@@ -175,11 +174,12 @@ async fn clone_rule(
         .as_str()
         .ok_or_else(|| bad_request("missing rule_id"))?;
 
-    // Find the built-in rule
+    // Some matchers share an ID across capabilities. Older clients send only the ID.
+    let cap = body["cap"].as_str();
     let builtins = labels::enumerate_builtin_rules();
     let source = builtins
         .iter()
-        .find(|r| r.id == rule_id_str)
+        .find(|r| r.id == rule_id_str && cap.is_none_or(|cap| r.cap == cap))
         .ok_or_else(|| bad_request("rule not found or not built-in"))?;
 
     // Convert to ConfigLabelRule and add to config
@@ -300,6 +300,7 @@ fn match_findings_for_rule(
             .any(|m| sink_snippet.contains(m.as_str()) || source_snippet.contains(m.as_str()));
         if matched {
             out.push(RelatedFindingView {
+                message: d.message.clone(),
                 index: i,
                 rule_id: d.id.clone(),
                 path: d.path.clone(),

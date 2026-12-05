@@ -9,6 +9,8 @@ use std::path::Path;
 /// Compact related-finding reference for the detail panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct RelatedFindingView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub index: usize,
     pub rule_id: String,
     pub path: String,
@@ -40,9 +42,31 @@ pub fn is_valid_triage_state(s: &str) -> bool {
     VALID_TRIAGE_STATES.contains(&s)
 }
 
+/// Identifies the immutable diagnostic array that contains a finding index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FindingScope {
+    pub target_id: String,
+    pub scan_id: String,
+}
+
+impl FindingScope {
+    pub fn new(root: &Path, scan_id: &str) -> Self {
+        Self {
+            target_id: crate::utils::targets::target_id_for_path(root),
+            scan_id: scan_id.to_owned(),
+        }
+    }
+}
+
 /// Serializable API representation of a Diag finding.
 #[derive(Debug, Clone, Serialize)]
 pub struct FindingView {
+    #[serde(flatten)]
+    pub scope: Option<FindingScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_started_at: Option<String>,
     pub index: usize,
     pub fingerprint: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -94,6 +118,8 @@ pub struct CodeContextView {
     pub start_line: usize,
     pub lines: Vec<String>,
     pub highlight_line: usize,
+    pub content_hash: String,
+    pub modified_at: Option<String>,
 }
 
 /// Aggregate statistics for a set of findings.
@@ -148,6 +174,8 @@ pub struct TerminatorView {
 /// Rule list item for GET /api/rules (built-in + custom, with metadata).
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleListItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_setting: Option<&'static str>,
     pub id: String,
     pub title: String,
     pub language: String,
@@ -237,7 +265,7 @@ pub fn collect_filter_values(findings: &[Diag]) -> FilterValues {
             languages.insert(lang);
         }
         rules.insert(d.id.clone());
-        statuses.insert(status_for_diag(d));
+        statuses.insert(status_for_diag(d).to_owned());
         verification_statuses.insert(
             dynamic_status_for_diag(d)
                 .unwrap_or("Unverified")
@@ -282,16 +310,22 @@ pub fn lang_for_finding_path(path: &str) -> Option<String> {
     }
 }
 
-/// Compute the status string for a diagnostic.
-fn status_for_diag(d: &Diag) -> String {
-    if !crate::commands::scan::is_default_triage_state(&d.triage_state) {
-        d.triage_state.clone()
-    } else if d.suppressed {
-        "suppressed".to_string()
-    } else if d.path_validated {
-        "validated".to_string()
+/// Triage inherited from this scan before a database decision or rule applies.
+pub(crate) fn triage_state_for_diag(d: &Diag) -> &str {
+    if d.suppressed && crate::commands::scan::is_default_triage_state(&d.triage_state) {
+        "suppressed"
     } else {
-        "open".to_string()
+        &d.triage_state
+    }
+}
+
+/// The findings list also exposes validator status for untriaged paths.
+pub(crate) fn status_for_diag(d: &Diag) -> &str {
+    let triage = triage_state_for_diag(d);
+    if triage == "open" && d.path_validated {
+        "validated"
+    } else {
+        triage
     }
 }
 
@@ -321,6 +355,9 @@ pub(crate) fn is_zero_u64(v: &u64) -> bool {
 /// Convert a Diag to a FindingView at a given index.
 pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
     FindingView {
+        scope: None,
+        scan_root: None,
+        scan_started_at: None,
         index,
         fingerprint: compute_fingerprint(d),
         portable_fingerprint: String::new(), // set by caller with scan_root
@@ -338,8 +375,8 @@ pub fn finding_from_diag(index: usize, d: &Diag) -> FindingView {
         path_validated: d.path_validated,
         suppressed: d.suppressed,
         language: lang_for_finding_path(&d.path),
-        status: status_for_diag(d),
-        triage_state: d.triage_state.clone(),
+        status: status_for_diag(d).into(),
+        triage_state: triage_state_for_diag(d).to_owned(),
         triage_note: d.triage_note.clone(),
         code_context: None,
         evidence: None,
@@ -371,6 +408,8 @@ pub fn finding_from_diag_with_detail(
 ) -> FindingView {
     let mut view = finding_from_diag_with_context(index, d, scan_root);
 
+    view.scan_root = Some(scan_root.to_string_lossy().into_owned());
+
     // Evidence (pass through the core type directly)
     view.evidence = d.evidence.clone();
     view.guard_kind = d.guard_kind.clone();
@@ -387,6 +426,7 @@ pub fn finding_from_diag_with_detail(
         }
         if other.id == d.id || other.path == d.path {
             related.push(RelatedFindingView {
+                message: other.message.clone(),
                 index: i,
                 rule_id: other.id.clone(),
                 path: other.path.clone(),
@@ -440,6 +480,8 @@ fn load_code_context(path: &str, line: usize, scan_root: &Path) -> Option<CodeCo
         start_line: start,
         lines,
         highlight_line: line,
+        content_hash: blake3::hash(content.as_bytes()).to_hex().to_string(),
+        modified_at: opened.modified_at.map(crate::utils::time::rfc3339),
     })
 }
 
@@ -448,6 +490,7 @@ fn load_code_context(path: &str, line: usize, scan_root: &Path) -> Option<CodeCo
 /// Full response from the scan comparison endpoint.
 #[derive(Debug, Clone, Serialize)]
 pub struct CompareResponse {
+    pub scan_root: String,
     pub left_scan: CompareScanInfo,
     pub right_scan: CompareScanInfo,
     pub summary: CompareSummary,
@@ -458,13 +501,23 @@ pub struct CompareResponse {
     /// Verdict-level diff entries (M6.5). Populated when findings in both
     /// scans carry `stable_hash` values.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub verdict_diff: Vec<crate::baseline::VerdictDiffEntry>,
+    pub verdict_diff: Vec<ComparedVerdict>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComparedVerdict {
+    #[serde(flatten)]
+    pub entry: crate::baseline::VerdictDiffEntry,
+    #[serde(flatten)]
+    pub scope: FindingScope,
+    pub index: usize,
 }
 
 /// Minimal scan metadata for comparison headers.
 #[derive(Debug, Clone, Serialize)]
 pub struct CompareScanInfo {
     pub id: String,
+    pub status: String,
     pub started_at: Option<String>,
     pub finding_count: usize,
 }
@@ -483,6 +536,9 @@ pub struct CompareSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComparedFinding {
     pub fingerprint: String,
+    /// Baseline index for a unique pair of completed, recorded traces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_baseline_index: Option<usize>,
     #[serde(flatten)]
     pub finding: FindingView,
 }
@@ -491,6 +547,11 @@ pub struct ComparedFinding {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangedFinding {
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_baseline_index: Option<usize>,
+    /// The two uniquely matched, saved traces have different ordered step content.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trace_changed: bool,
     #[serde(flatten)]
     pub finding: FindingView,
     pub changes: Vec<FieldChange>,
@@ -543,32 +604,46 @@ pub fn overlay_triage_states(
     triage_map: &std::collections::HashMap<String, (String, String, String)>,
     suppression_rules: &[crate::database::index::SuppressionRule],
 ) {
-    for view in views.iter_mut() {
-        if let Some((state, note, _)) = triage_map.get(&view.fingerprint) {
-            view.triage_state = state.clone();
-            view.triage_note = note.clone();
-            view.status = state.clone();
-        } else {
-            for rule in suppression_rules {
-                let matches = match rule.suppress_by.as_str() {
-                    "fingerprint" => view.fingerprint == rule.match_value,
-                    "rule" => view.rule_id == rule.match_value,
-                    "rule_in_file" => {
-                        let key = format!("{}:{}", view.rule_id, view.path);
-                        key == rule.match_value
-                    }
-                    "file" => view.path == rule.match_value,
-                    _ => false,
-                };
-                if matches {
-                    view.triage_state = rule.state.clone();
-                    view.triage_note = rule.note.clone();
-                    view.status = rule.state.clone();
-                    break;
-                }
-            }
+    for view in views {
+        if let Some((status, note)) = triage_override(
+            &view.fingerprint,
+            &view.rule_id,
+            &view.path,
+            triage_map,
+            suppression_rules,
+        ) {
+            view.triage_state = status.to_owned();
+            view.triage_note = note.to_owned();
+            view.status = status.to_owned();
         }
     }
+}
+
+pub(crate) fn triage_override<'a>(
+    fingerprint: &str,
+    rule_id: &str,
+    path: &str,
+    triage_map: &'a std::collections::HashMap<String, (String, String, String)>,
+    rules: &'a [crate::database::index::SuppressionRule],
+) -> Option<(&'a str, &'a str)> {
+    if let Some((state, note, _)) = triage_map.get(fingerprint) {
+        return Some((state, note));
+    }
+    rules
+        .iter()
+        .find(|rule| match rule.suppress_by.as_str() {
+            "fingerprint" => fingerprint == rule.match_value,
+            "rule" => rule_id == rule.match_value,
+            "rule_in_file" => {
+                rule.match_value
+                    .strip_prefix(rule_id)
+                    .and_then(|s| s.strip_prefix(':'))
+                    == Some(path)
+            }
+            "file" => path == rule.match_value,
+            _ => false,
+        })
+        .map(|rule| (rule.state.as_str(), rule.note.as_str()))
 }
 
 /// Compute a portable fingerprint using a path relative to scan_root.
@@ -631,6 +706,8 @@ pub fn summarize_findings(findings: &[Diag]) -> FindingSummary {
 /// Full response for GET /api/overview.
 #[derive(Debug, Clone, Serialize)]
 pub struct OverviewResponse {
+    pub open_by_severity: HashMap<String, usize>,
+    pub previous_scan_id: Option<String>,
     pub state: String,
     pub total_findings: usize,
     pub new_since_last: usize,
@@ -697,11 +774,13 @@ pub struct HealthScore {
 /// Single line item in the health-score breakdown.
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthComponent {
-    /// Human label (e.g. "Severity pressure", "Trend", "Triage").
+    /// Name of the calculation step.
     pub label: String,
-    /// 0–100, already inverted so higher = healthier.
+    /// Score remaining after this step, starting from 100.
     pub score: u8,
-    /// Weight applied when blending into the final score (0.0–1.0).
+    /// Signed point change from the previous step.
+    pub adjustment: i16,
+    /// Retained for clients that display component weights. Each step applies in full.
     pub weight: f64,
     /// Short rationale shown in tooltip.
     pub detail: String,
@@ -857,6 +936,10 @@ pub struct ScanSummary {
     pub started_at: Option<String>,
     pub duration_secs: Option<f64>,
     pub finding_count: Option<i64>,
+    #[serde(skip)]
+    pub files_scanned: u64,
+    #[serde(skip)]
+    pub files_with_cached_summaries: u64,
 }
 
 /// An actionable insight for the overview page.

@@ -1,0 +1,16 @@
+{
+  "description": "A literal format in the array overloads of sprintf_s and _snprintf_s and in the pre-standard swprintf(dst, fmt) layout keeps the input a value, and a static member that shares the asprintf name takes its format first.",
+  "tags": [
+    "taint",
+    "fmt",
+    "negative",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

@@ -1,0 +1,170 @@
+{
+  "description": "Go MongoDB driver encodes scalar values and interprets document keys",
+  "tags": [
+    "taint",
+    "nosql",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        22,
+        22
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        34,
+        34
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        40,
+        40
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        48,
+        48
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        54,
+        54
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        60,
+        60
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        66,
+        66
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        71,
+        71
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        76,
+        76
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        82,
+        82
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        91,
+        91
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        98,
+        98
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        102,
+        102
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        110,
+        110
+      ],
+      "evidence_contains": [],
+      "severity": null
+    }
+  ]
+}

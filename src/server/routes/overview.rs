@@ -1,7 +1,9 @@
+use super::scans::{FingerprintIndex, fingerprint_index, visit_finding_groups};
 use crate::commands::scan::Diag;
 use crate::database::index::{Indexer, ScanRecord};
 use crate::evidence::{Confidence, Verdict};
 use crate::server::app::AppState;
+use crate::server::jobs::{JobStatus, ScanJob};
 use crate::server::models::{
     BacklogStats, BaselineInfo, ConfidenceDistribution, HotSink, Insight, LanguageHealth,
     NoisyRule, OverviewCount, OverviewResponse, PostureSummary, ScanSummary, ScannerQuality,
@@ -15,6 +17,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 const BASELINE_KEY: &str = "baseline_scan_id";
 
@@ -29,26 +33,21 @@ pub fn routes() -> Router<AppState> {
 
 /// GET /api/overview, aggregated dashboard data.
 async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
-    // 1. Load latest findings (in-memory → DB fallback)
-    let findings = crate::server::routes::findings::load_latest_findings(&state);
-
-    // 2. Collect recent scans (in-memory + DB, deduped)
-    let recent_scans = collect_recent_scans(&state, 20);
-
-    // 3. Basic summary
-    let summary = summarize_findings(&findings);
-    let by_language = by_language_from_findings(&findings);
-
-    // 4. Find latest completed scan info
-    let latest_completed = recent_scans.iter().find(|s| s.status == "completed");
+    let root = state.active_scan_root();
+    let idx = state
+        .db_pool_for(&root)
+        .and_then(|pool| Indexer::from_pool("_scans", &pool).ok());
+    let idx = idx.as_ref();
+    let history = ScanHistory::load(completed_snapshots(&state, &root, idx, 20), idx);
+    let findings = &history.latest_findings;
+    let recent_scans = collect_recent_scans(&state, &root, idx, 10);
+    let summary = summarize_findings(findings);
+    let by_language = by_language_from_findings(findings);
+    let latest_completed = history.scans.last().map(|s| &s.summary);
     let latest_scan_id = latest_completed.map(|s| s.id.clone());
     let latest_scan_at = latest_completed.and_then(|s| s.started_at.clone());
     let latest_scan_duration = latest_completed.and_then(|s| s.duration_secs);
-
-    // 5. Walk historical scans once for delta + posture + backlog + drift.
-    let history = ScanHistory::load(&state, 20);
-    let (new_since_last, fixed_since_last, reintroduced_count) =
-        history.compare_to_current(&findings);
+    let (new_since_last, fixed_since_last, reintroduced_count) = history.delta();
 
     // 6. High confidence rate
     let high_confidence_rate = if findings.is_empty() {
@@ -62,19 +61,26 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     };
 
     // 7. Triage coverage
-    let triage_coverage = compute_triage_coverage(&state, &findings);
+    let (open_by_severity, triage_coverage) = review_counts(idx, findings);
+    let previous_scan_id = history
+        .scans
+        .iter()
+        .rev()
+        .nth(1)
+        .map(|scan| scan.summary.id.clone());
 
     // 8. Top files, dirs, rules
     let top_files = top_n_from_map(&summary.by_file, 10);
-    let top_directories = top_directories_from_findings(&findings, 10);
+    let top_directories = top_directories_from_findings(findings, 10);
     let top_rules = top_n_from_map(&summary.by_rule, 10);
 
     // 9. Noisy rules
-    let noisy_rules = compute_noisy_rules(&state, &findings, &summary.by_rule);
+    let noisy_rules = compute_noisy_rules(idx, findings, &summary.by_rule);
 
     // 10. Insights
     let insights = generate_insights(
         &summary,
+        open_by_severity.get("HIGH").copied().unwrap_or_default(),
         new_since_last,
         fixed_since_last,
         reintroduced_count,
@@ -83,7 +89,7 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     );
 
     // 11. State
-    let state_str = if recent_scans.iter().all(|s| s.status != "completed") {
+    let state_str = if latest_completed.is_none() {
         "empty".to_string()
     } else if is_fresh_scan(latest_completed) {
         "fresh".to_string()
@@ -92,50 +98,32 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
     };
 
     // ── New (Tier 1/2/3) ──
-    let confidence_distribution = Some(compute_confidence_distribution(&findings));
-    let weighted_top_files = compute_weighted_top_files(&findings, 10);
-    let cross_file_ratio = Some(compute_cross_file_ratio(&findings));
-    let hot_sinks = compute_hot_sinks(&findings, 5);
+    let confidence_distribution = Some(compute_confidence_distribution(findings));
+    let weighted_top_files = compute_weighted_top_files(findings, 10);
+    let cross_file_ratio = Some(compute_cross_file_ratio(findings));
+    let hot_sinks = compute_hot_sinks(findings, 5);
     let owasp_buckets = owasp::bucket_findings(&summary.by_rule);
     let issue_categories = owasp::issue_categories(&summary.by_rule);
-    let scanner_quality =
-        compute_scanner_quality(&state, &findings, latest_completed.map(|s| s.id.as_str()));
-    let language_health = compute_language_health(&findings);
-    let suppression_hygiene = Some(compute_suppression_hygiene(&state, &findings));
-    let backlog = Some(compute_backlog(&state, &findings, &history));
-    let baseline = compute_baseline_info(&state, &findings);
-    let posture = Some(build_posture(
-        new_since_last,
-        fixed_since_last,
-        reintroduced_count,
-        &history,
-        summary.total,
-    ));
-    let health = Some(crate::server::health::compute(
-        &crate::server::health::HealthInputs {
-            summary: &summary,
-            findings: &findings,
-            triage_coverage,
+    let scanner_quality = compute_scanner_quality(idx, findings, latest_completed);
+    let language_health = compute_language_health(findings);
+    let suppression_hygiene = Some(compute_suppression_hygiene(idx, findings));
+    let backlog = Some(compute_backlog(idx, findings, &history));
+    let baseline = compute_baseline_info(idx, &root, findings);
+    let posture = previous_scan_id.as_ref().map(|_| {
+        build_posture(
             new_since_last,
             fixed_since_last,
-            reintroduced: reintroduced_count,
-            // Files-scanned proxy for repo size, used for size-aware
-            // severity dampening in `health::compute`.
-            repo_files: scanner_quality
-                .as_ref()
-                .map(|q| q.files_scanned)
-                .filter(|&f| f > 0),
-            backlog: backlog.as_ref(),
-            // Trend is meaningless without ≥2 completed scans ,
-            // matches the first-scan check `compare_to_current` uses.
-            has_history: history.scans.len() >= 2,
-            // Suppression-hygiene modifier, populated when the
-            // suppression panel was computable for this scan.
-            blanket_suppression_rate: suppression_hygiene.as_ref().map(|s| s.blanket_rate),
-        },
-    ));
+            reintroduced_count,
+            &history,
+        )
+    });
+    let health = latest_completed
+        .filter(|scan| scan.files_scanned > 0 || !findings.is_empty())
+        .map(|scan| crate::server::health::score_scan(findings, Some(scan.files_scanned), &root));
 
     Json(OverviewResponse {
+        open_by_severity,
+        previous_scan_id,
         state: state_str,
         total_findings: summary.total,
         new_since_last,
@@ -152,7 +140,7 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
         top_directories,
         top_rules,
         noisy_rules,
-        recent_scans: recent_scans.into_iter().take(10).collect(),
+        recent_scans,
         insights,
         health,
         posture,
@@ -172,41 +160,27 @@ async fn overview(State(state): State<AppState>) -> Json<OverviewResponse> {
 
 /// GET /api/overview/trends, scan-over-scan finding counts.
 async fn overview_trends(State(state): State<AppState>) -> Json<Vec<TrendPoint>> {
-    let mut points = Vec::new();
-
-    if let Some(pool) = state.active_db_pool() {
-        if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(scans) = idx.list_scans(20) {
-                let completed: Vec<&ScanRecord> =
-                    scans.iter().filter(|s| s.status == "completed").collect();
-
-                // Cap at 10 for performance
-                for scan in completed.iter().rev().take(10) {
-                    let total = scan.finding_count.unwrap_or(0) as usize;
-                    let by_severity = scan
-                        .findings_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<Vec<Diag>>(json).ok())
-                        .map(|diags| {
-                            let mut sev: HashMap<String, usize> = HashMap::new();
-                            for d in &diags {
-                                *sev.entry(d.severity.as_db_str().to_string()).or_insert(0) += 1;
-                            }
-                            sev
-                        })
-                        .unwrap_or_default();
-
-                    points.push(TrendPoint {
-                        scan_id: scan.id.clone(),
-                        timestamp: scan.started_at.clone().unwrap_or_default(),
-                        total,
-                        by_severity,
-                    });
-                }
+    let root = state.active_scan_root();
+    let idx = state
+        .db_pool_for(&root)
+        .and_then(|pool| Indexer::from_pool("_scans", &pool).ok());
+    let mut points: Vec<_> = completed_snapshots(&state, &root, idx.as_ref(), 10)
+        .map(|(scan, findings)| {
+            let mut by_severity = HashMap::new();
+            for diag in findings.iter() {
+                *by_severity
+                    .entry(diag.severity.as_db_str().to_owned())
+                    .or_insert(0) += 1;
             }
-        }
-    }
-
+            TrendPoint {
+                scan_id: scan.id,
+                timestamp: scan.started_at.unwrap_or_default(),
+                total: findings.len(),
+                by_severity,
+            }
+        })
+        .collect();
+    points.reverse();
     Json(points)
 }
 
@@ -257,123 +231,163 @@ async fn clear_baseline(State(state): State<AppState>) -> Result<StatusCode, Sta
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Cached view of recent completed scans' fingerprints + timestamps. Built once
-/// per overview request and reused by delta / posture / backlog / drift.
+impl From<&ScanJob> for ScanSummary {
+    fn from(job: &ScanJob) -> Self {
+        Self {
+            id: job.id.clone(),
+            status: format!("{:?}", job.status).to_ascii_lowercase(),
+            started_at: job.started_at.map(crate::utils::time::rfc3339),
+            duration_secs: job.duration_secs,
+            finding_count: job.findings.as_ref().map(|f| f.len() as i64),
+            files_scanned: job.files_scanned.unwrap_or(0),
+            files_with_cached_summaries: job.metrics.as_ref().map_or(0, |m| {
+                m.summaries_reused
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }),
+        }
+    }
+}
+
+impl From<&ScanRecord> for ScanSummary {
+    fn from(record: &ScanRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            status: record.status.clone(),
+            started_at: record.started_at.clone(),
+            duration_secs: record.duration_secs,
+            finding_count: record.finding_count,
+            files_scanned: record.files_scanned.unwrap_or(0).max(0) as u64,
+            files_with_cached_summaries: record.files_skipped.unwrap_or(0).max(0) as u64,
+        }
+    }
+}
+
+/// Merge the live job history and persisted records before applying the cap.
+/// An in-memory completed job already has evidence while its DB row may
+/// still say "running". Parse persisted payloads one snapshot at a time.
+fn completed_snapshots(
+    state: &AppState,
+    root: &Path,
+    idx: Option<&Indexer>,
+    limit: usize,
+) -> impl Iterator<Item = (ScanSummary, Arc<Vec<Diag>>)> + use<> {
+    enum Payload {
+        Memory(Arc<Vec<Diag>>),
+        Stored(String),
+    }
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for job in state.job_manager.list_jobs() {
+        if job.scan_root == root
+            && job.status == JobStatus::Completed
+            && let Some(ref findings) = job.findings
+        {
+            seen.insert(job.id.clone());
+            candidates.push((
+                ScanSummary::from(&job),
+                Payload::Memory(Arc::clone(findings)),
+            ));
+        }
+    }
+    if let Some(idx) = idx
+        && let Ok(records) = idx.list_completed_scans_for_root(root, limit as i64)
+    {
+        for mut record in records {
+            if !seen.contains(&record.id)
+                && let Some(json) = record.findings_json.take()
+            {
+                candidates.push((ScanSummary::from(&record), Payload::Stored(json)));
+            }
+        }
+    }
+    candidates.sort_by(|(a, _), (b, _)| b.started_at.cmp(&a.started_at));
+    candidates
+        .into_iter()
+        .filter_map(|(scan, payload)| {
+            let findings = match payload {
+                Payload::Memory(findings) => findings,
+                Payload::Stored(json) => Arc::new(serde_json::from_str(&json).ok()?),
+            };
+            Some((scan, findings))
+        })
+        .take(limit)
+}
+
+#[derive(Default)]
 struct ScanHistory {
-    /// Completed scans, oldest → newest.
+    /// Completed snapshots, oldest to newest.
     scans: Vec<HistoricScan>,
-    /// fingerprint → earliest started_at (RFC-3339) seen across history.
     first_seen: HashMap<String, String>,
+    latest_findings: Arc<Vec<Diag>>,
 }
 
 struct HistoricScan {
-    #[allow(dead_code)]
-    id: String,
-    #[allow(dead_code)]
-    started_at: Option<String>,
-    fingerprints: HashSet<String>,
+    summary: ScanSummary,
+    fingerprints: FingerprintIndex,
     total: usize,
 }
 
 impl ScanHistory {
-    fn load(state: &AppState, limit: usize) -> Self {
-        let mut scans = Vec::new();
-        let mut first_seen: HashMap<String, String> = HashMap::new();
-
-        let Some(pool) = state.active_db_pool() else {
-            return Self { scans, first_seen };
-        };
-        let Ok(idx) = Indexer::from_pool("_scans", &pool) else {
-            return Self { scans, first_seen };
-        };
-
-        let mut records = idx.list_scans(limit as i64).unwrap_or_default();
-        // Filter to completed and reverse to oldest-first.
-        records.retain(|r| r.status == "completed");
-        records.reverse();
-
-        let mut bulk_inserts: Vec<(String, String)> = Vec::new();
-
-        for r in records {
-            let fps: HashSet<String> = r
-                .findings_json
-                .as_deref()
-                .and_then(|j| serde_json::from_str::<Vec<Diag>>(j).ok())
-                .map(|diags| diags.iter().map(compute_fingerprint).collect())
-                .unwrap_or_default();
-            let total = fps.len();
-            let started_at = r.started_at.clone();
-            // Seed first_seen for new fingerprints.
-            if let Some(ref ts) = started_at {
-                for fp in &fps {
-                    first_seen.entry(fp.clone()).or_insert_with(|| {
-                        bulk_inserts.push((fp.clone(), ts.clone()));
-                        ts.clone()
-                    });
-                }
+    fn load(
+        snapshots: impl Iterator<Item = (ScanSummary, Arc<Vec<Diag>>)>,
+        idx: Option<&Indexer>,
+    ) -> Self {
+        let mut history = Self::default();
+        for (summary, findings) in snapshots {
+            if history.scans.is_empty() {
+                history.latest_findings = Arc::clone(&findings);
             }
-            scans.push(HistoricScan {
-                id: r.id,
-                started_at,
-                fingerprints: fps,
-                total,
+            history.scans.push(HistoricScan {
+                summary,
+                fingerprints: fingerprint_index(&findings),
+                total: findings.len(),
             });
         }
-
-        // Persist newly observed first-seen entries (best-effort; ignore errors).
-        if !bulk_inserts.is_empty() {
-            let _ = idx.record_finding_first_seen_bulk(&bulk_inserts);
-        }
-
-        Self { scans, first_seen }
-    }
-
-    /// Compare current findings against the most-recent historical scan and
-    /// against all earlier scans for regression detection.
-    /// Returns (new_count, fixed_count, reintroduced_count).
-    fn compare_to_current(&self, current: &[Diag]) -> (usize, usize, usize) {
-        if self.scans.is_empty() {
-            return (0, 0, 0);
-        }
-        let current_fps: HashSet<String> = current.iter().map(compute_fingerprint).collect();
-
-        // For new/fixed delta, compare against the *previous* completed scan
-        // (i.e. the one before the latest, since the latest is "current" in DB
-        // most of the time). If only one scan exists, treat all as new.
-        let (new_count, fixed_count) = if self.scans.len() >= 2 {
-            let prev = &self.scans[self.scans.len() - 2];
-            let new_count = current_fps.difference(&prev.fingerprints).count();
-            let fixed_count = prev.fingerprints.difference(&current_fps).count();
-            (new_count, fixed_count)
-        } else {
-            (0, 0)
-        };
-
-        // Regression: fingerprints that were present in some past scan, were
-        // absent in the immediately-preceding scan, and are present now.
-        let reintroduced = if self.scans.len() >= 2 {
-            let prev_fps = &self.scans[self.scans.len() - 2].fingerprints;
-            let mut count = 0usize;
-            for fp in current_fps.iter() {
-                if prev_fps.contains(fp) {
-                    continue;
-                }
-                // Was present in any earlier scan?
-                let earlier = self
-                    .scans
-                    .iter()
-                    .take(self.scans.len() - 2)
-                    .any(|s| s.fingerprints.contains(fp));
-                if earlier {
-                    count += 1;
+        history.scans.reverse();
+        for scan in &history.scans {
+            if let Some(ts) = &scan.summary.started_at {
+                for fp in scan.fingerprints.keys() {
+                    history
+                        .first_seen
+                        .entry(fp.clone())
+                        .or_insert_with(|| ts.clone());
                 }
             }
-            count
-        } else {
-            0
-        };
+        }
+        if let Some(idx) = idx
+            && !history.first_seen.is_empty()
+        {
+            let inserts = history
+                .first_seen
+                .iter()
+                .map(|(fp, ts)| (fp.clone(), ts.clone()))
+                .collect::<Vec<_>>();
+            let _ = idx.record_finding_first_seen_bulk(&inserts);
+        }
+        history
+    }
 
-        (new_count, fixed_count, reintroduced)
+    fn delta(&self) -> (usize, usize, usize) {
+        let [earlier @ .., previous, current] = self.scans.as_slice() else {
+            return (0, 0, 0);
+        };
+        let (mut added, mut fixed, mut reintroduced) = (0, 0, 0);
+        visit_finding_groups(
+            &previous.fingerprints,
+            &current.fingerprints,
+            |fp, left, right, matched| {
+                added += right.len() - matched;
+                fixed += left.len() - matched;
+                if left.is_empty()
+                    && earlier
+                        .iter()
+                        .any(|scan| scan.fingerprints.contains_key(fp))
+                {
+                    reintroduced += 1;
+                }
+            },
+        );
+        (added, fixed, reintroduced)
     }
 
     /// Trend slope across the last N totals, 1.0 means strictly improving,
@@ -401,39 +415,29 @@ impl ScanHistory {
 }
 
 /// Collect recent scans from in-memory jobs + DB, deduped by ID.
-fn collect_recent_scans(state: &AppState, limit: usize) -> Vec<ScanSummary> {
+fn collect_recent_scans(
+    state: &AppState,
+    scan_root: &Path,
+    idx: Option<&Indexer>,
+    limit: usize,
+) -> Vec<ScanSummary> {
     let mut seen = HashSet::new();
     let mut scans = Vec::new();
-    let scan_root = state.active_scan_root();
 
     // In-memory first
     for job in state.job_manager.list_jobs() {
         if job.scan_root == scan_root && seen.insert(job.id.clone()) {
-            scans.push(ScanSummary {
-                id: job.id.clone(),
-                status: format!("{:?}", job.status).to_ascii_lowercase(),
-                started_at: job.started_at.map(crate::utils::time::rfc3339),
-                duration_secs: job.duration_secs,
-                finding_count: job.findings.as_ref().map(|f| f.len() as i64),
-            });
+            scans.push(ScanSummary::from(&job));
         }
     }
 
     // DB fallback
-    if let Some(pool) = state.active_db_pool() {
-        if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(records) = idx.list_scans(limit as i64) {
-                for r in records {
-                    if seen.insert(r.id.clone()) {
-                        scans.push(ScanSummary {
-                            id: r.id,
-                            status: r.status,
-                            started_at: r.started_at,
-                            duration_secs: r.duration_secs,
-                            finding_count: r.finding_count,
-                        });
-                    }
-                }
+    if let Some(idx) = idx
+        && let Ok(records) = idx.list_scan_metadata_for_root(scan_root, limit as i64)
+    {
+        for r in records {
+            if seen.insert(r.id.clone()) {
+                scans.push(ScanSummary::from(&r));
             }
         }
     }
@@ -443,61 +447,50 @@ fn collect_recent_scans(state: &AppState, limit: usize) -> Vec<ScanSummary> {
     scans
 }
 
-/// Compute triage coverage: fraction of findings with non-"open" triage state.
-fn compute_triage_coverage(state: &AppState, findings: &[Diag]) -> f64 {
-    if findings.is_empty() {
-        return 0.0;
-    }
-
-    let Some(pool) = state.active_db_pool() else {
-        return 0.0;
-    };
-    let Ok(idx) = Indexer::from_pool("_scans", &pool) else {
-        return 0.0;
-    };
-
-    let triage_map = idx.get_all_triage_states().unwrap_or_default();
-    let suppression_rules = idx.get_suppression_rules().unwrap_or_default();
-
-    let mut non_open = 0usize;
-    for d in findings {
-        let fp = compute_fingerprint(d);
-        if let Some((triage_state, _, _)) = triage_map.get(&fp) {
-            if triage_state != "open" {
-                non_open += 1;
-                continue;
-            }
+/// Count the same effective statuses used by the findings filters, including suppressions.
+fn review_counts(idx: Option<&Indexer>, findings: &[Diag]) -> (HashMap<String, usize>, f64) {
+    let triage = idx
+        .and_then(|idx| idx.get_all_triage_states().ok())
+        .unwrap_or_default();
+    let rules = idx
+        .and_then(|idx| idx.get_suppression_rules().ok())
+        .unwrap_or_default();
+    let mut open = HashMap::new();
+    let mut reviewed = 0;
+    for finding in findings {
+        let decision = crate::server::models::triage_override(
+            &compute_fingerprint(finding),
+            &finding.id,
+            &finding.path,
+            &triage,
+            &rules,
+        );
+        let status = decision
+            .map(|(state, _)| state)
+            .unwrap_or_else(|| crate::server::models::status_for_diag(finding));
+        if status == "open" {
+            *open
+                .entry(finding.severity.as_db_str().to_owned())
+                .or_default() += 1;
         }
-        let path = &d.path;
-        let rule_id = &d.id;
-        for rule in &suppression_rules {
-            let matches = match rule.suppress_by.as_str() {
-                "fingerprint" => fp == rule.match_value,
-                "rule" => *rule_id == rule.match_value,
-                "rule_in_file" => format!("{rule_id}:{path}") == rule.match_value,
-                "file" => *path == rule.match_value,
-                _ => false,
-            };
-            if matches {
-                non_open += 1;
-                break;
-            }
+        let review_state = decision
+            .map(|(state, _)| state)
+            .unwrap_or_else(|| crate::server::models::triage_state_for_diag(finding));
+        if !crate::commands::scan::is_default_triage_state(review_state) {
+            reviewed += 1;
         }
     }
-
-    non_open as f64 / findings.len() as f64
+    let coverage = reviewed as f64 / findings.len().max(1) as f64;
+    (open, coverage)
 }
 
 /// Compute noisy rules: high finding count + high suppression rate.
 fn compute_noisy_rules(
-    state: &AppState,
+    idx: Option<&Indexer>,
     findings: &[Diag],
     by_rule: &HashMap<String, usize>,
 ) -> Vec<NoisyRule> {
-    let Some(pool) = state.active_db_pool() else {
-        return vec![];
-    };
-    let Ok(idx) = Indexer::from_pool("_scans", &pool) else {
+    let Some(idx) = idx else {
         return vec![];
     };
 
@@ -552,6 +545,7 @@ fn compute_noisy_rules(
 /// Generate actionable insights from overview data.
 fn generate_insights(
     summary: &crate::server::models::FindingSummary,
+    high_count: usize,
     new_since_last: usize,
     fixed_since_last: usize,
     reintroduced: usize,
@@ -560,7 +554,6 @@ fn generate_insights(
 ) -> Vec<Insight> {
     let mut insights = Vec::new();
 
-    let high_count = summary.by_severity.get("HIGH").copied().unwrap_or(0);
     if high_count > 0 {
         insights.push(Insight {
             kind: "untriaged_high".into(),
@@ -759,22 +752,13 @@ fn extract_callee_from_snippet(s: &str) -> String {
 }
 
 fn compute_scanner_quality(
-    state: &AppState,
+    idx: Option<&Indexer>,
     findings: &[Diag],
-    latest_scan_id: Option<&str>,
+    latest: Option<&ScanSummary>,
 ) -> Option<ScannerQuality> {
-    let pool = state.active_db_pool()?;
-    let idx = Indexer::from_pool("_scans", &pool).ok()?;
-
-    let mut files_scanned = 0u64;
-    let mut files_skipped = 0u64;
-    if let Some(scan_id) = latest_scan_id {
-        let scans = idx.list_scans(20).unwrap_or_default();
-        if let Some(rec) = scans.into_iter().find(|s| s.id == scan_id) {
-            files_scanned = rec.files_scanned.unwrap_or(0).max(0) as u64;
-            files_skipped = rec.files_skipped.unwrap_or(0).max(0) as u64;
-        }
-    }
+    let idx = idx?;
+    let files_scanned = latest.map_or(0, |s| s.files_scanned);
+    let files_skipped = latest.map_or(0, |s| s.files_with_cached_summaries);
 
     let parse_success_rate = if files_scanned + files_skipped > 0 {
         files_scanned as f64 / (files_scanned + files_skipped) as f64
@@ -783,8 +767,8 @@ fn compute_scanner_quality(
     };
 
     // Engine metrics from scan_metrics table (if available via Indexer).
-    let (functions_analyzed, call_edges, unresolved_calls) = latest_scan_id
-        .and_then(|id| idx.get_scan_metrics(id).ok().flatten())
+    let (functions_analyzed, call_edges, unresolved_calls) = latest
+        .and_then(|s| idx.get_scan_metrics(&s.id).ok().flatten())
         .map(|m| (m.functions_analyzed, m.call_edges, m.unresolved_calls))
         .unwrap_or((0, 0, 0));
 
@@ -873,7 +857,7 @@ fn compute_language_health(findings: &[Diag]) -> Vec<LanguageHealth> {
     rows
 }
 
-fn compute_suppression_hygiene(state: &AppState, findings: &[Diag]) -> SuppressionHygiene {
+fn compute_suppression_hygiene(idx: Option<&Indexer>, findings: &[Diag]) -> SuppressionHygiene {
     let mut hygiene = SuppressionHygiene {
         fingerprint_level: 0,
         rule_level: 0,
@@ -884,10 +868,7 @@ fn compute_suppression_hygiene(state: &AppState, findings: &[Diag]) -> Suppressi
     if findings.is_empty() {
         return hygiene;
     }
-    let Some(pool) = state.active_db_pool() else {
-        return hygiene;
-    };
-    let Ok(idx) = Indexer::from_pool("_scans", &pool) else {
+    let Some(idx) = idx else {
         return hygiene;
     };
     let triage_map = idx.get_all_triage_states().unwrap_or_default();
@@ -930,7 +911,11 @@ fn compute_suppression_hygiene(state: &AppState, findings: &[Diag]) -> Suppressi
     hygiene
 }
 
-fn compute_backlog(state: &AppState, findings: &[Diag], history: &ScanHistory) -> BacklogStats {
+fn compute_backlog(
+    idx: Option<&Indexer>,
+    findings: &[Diag],
+    history: &ScanHistory,
+) -> BacklogStats {
     // No useful aging data on the first scan, every fingerprint was first-seen
     // today by definition. Avoid the misleading "0d / 0d / 0" display.
     if history.scans.len() <= 1 {
@@ -946,12 +931,9 @@ fn compute_backlog(state: &AppState, findings: &[Diag], history: &ScanHistory) -
 
     // Pull DB-cached first_seen first; fall back to in-memory history map.
     let fingerprints: Vec<String> = findings.iter().map(compute_fingerprint).collect();
-    let mut cached: HashMap<String, String> = HashMap::new();
-    if let Some(pool) = state.active_db_pool() {
-        if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            cached = idx.get_first_seen_map(&fingerprints).unwrap_or_default();
-        }
-    }
+    let mut cached = idx
+        .and_then(|idx| idx.get_first_seen_map(&fingerprints).ok())
+        .unwrap_or_default();
     // Merge history's view (already persisted as we walked).
     for (fp, ts) in &history.first_seen {
         cached.entry(fp.clone()).or_insert_with(|| ts.clone());
@@ -1009,16 +991,21 @@ fn compute_backlog(state: &AppState, findings: &[Diag], history: &ScanHistory) -
     }
 }
 
-fn compute_baseline_info(state: &AppState, findings: &[Diag]) -> Option<BaselineInfo> {
-    let pool = state.active_db_pool()?;
-    let idx = Indexer::from_pool("_scans", &pool).ok()?;
+fn compute_baseline_info(
+    idx: Option<&Indexer>,
+    root: &Path,
+    findings: &[Diag],
+) -> Option<BaselineInfo> {
+    let idx = idx?;
     let scan_id = idx.get_metadata(BASELINE_KEY).ok().flatten()?;
     if scan_id.is_empty() {
         return None;
     }
     // Look up baseline scan record (separate from history, since history is capped at 20).
-    let scans = idx.list_scans(200).ok()?;
-    let baseline = scans.into_iter().find(|s| s.id == scan_id)?;
+    let baseline = idx.get_scan(&scan_id).ok()??;
+    if Path::new(&baseline.scan_root) != root {
+        return None;
+    }
     let baseline_fps: HashSet<String> = baseline
         .findings_json
         .as_deref()
@@ -1042,22 +1029,7 @@ fn build_posture(
     fixed_since_last: usize,
     reintroduced: usize,
     history: &ScanHistory,
-    current_total: usize,
 ) -> PostureSummary {
-    // First-scan case: no prior data to diff against. Saying "stable / no change"
-    // is misleading, we genuinely don't know yet.
-    if history.scans.len() <= 1 {
-        return PostureSummary {
-            trend: "unknown".into(),
-            severity: "info".into(),
-            message: format!(
-                "First scan: {current_total} finding{} detected. Re-scan to compare.",
-                plural(current_total)
-            ),
-            reintroduced_count: 0,
-        };
-    }
-
     let net = fixed_since_last as i64 - new_since_last as i64;
     let trend_slope = history.trend_slope();
 

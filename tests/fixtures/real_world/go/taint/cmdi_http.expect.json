@@ -1,5 +1,5 @@
 {
-  "description": "HTTP query parameter flows into exec.Command — both direct args and shell concatenation variants",
+  "description": "HTTP query parameter reaches exec.Command: argv to a fixed non-shell program is not command injection, shell concatenation is",
   "tags": [
     "taint",
     "cmdi"
@@ -14,13 +14,14 @@
     {
       "rule_id": "go.cmdi.exec_command",
       "severity": null,
-      "must_match": true,
+      "must_match": false,
       "line_range": [
         9,
         13
       ],
       "evidence_contains": [],
-      "notes": "AST pattern detects exec.Command call in pingHandler"
+      "notes": "pingHandler passes host as an argv entry to the literal program ping; os/exec starts no shell, so there is no command to inject",
+      "must_not_match": true
     },
     {
       "rule_id": "go.cmdi.exec_command",
@@ -36,13 +37,14 @@
     {
       "rule_id": "taint-unsanitised-flow",
       "severity": "HIGH",
-      "must_match": true,
+      "must_match": false,
       "line_range": [
         11,
         11
       ],
       "evidence_contains": [],
-      "notes": "TP: r.URL.Query().Get(\"host\") (source line 10) flows to exec.Command as argument in pingHandler"
+      "notes": "host is an argv entry of the fixed non-shell program ping, not a command position",
+      "must_not_match": true
     },
     {
       "rule_id": "taint-unsanitised-flow",

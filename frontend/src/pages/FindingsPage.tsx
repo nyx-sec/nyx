@@ -1,3 +1,5 @@
+import { useFindingOrigin } from '../hooks/useFindingOrigin';
+import { FindingLink } from '../components/ui/FindingLink';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
@@ -10,6 +12,7 @@ import {
   useFindings,
   useFindingFilters,
   fetchFindingDetail,
+  findingPath,
 } from '../api/queries/findings';
 import { useBulkTriage, useAddSuppression } from '../api/mutations/triage';
 import { Pagination } from '../components/ui/Pagination';
@@ -18,10 +21,11 @@ import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { CopyMarkdownButton } from '../components/CopyMarkdownButton';
 import { VerdictBadge } from '../components/VerdictBadge';
+import { sourcePath } from '../utils/sourceLocation';
 import { truncPath } from '../utils/truncPath';
 import { findingsToMarkdown } from '../utils/findingMarkdown';
 import { ApiError } from '../api/client';
-import type { FindingView, FilterValues } from '../api/types';
+import type { FindingView } from '../api/types';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -56,7 +60,12 @@ function FilterSelect({
 }: FilterSelectProps) {
   if (!values || values.length === 0) return null;
   return (
-    <select id={id} value={current} onChange={(e) => onChange(e.target.value)}>
+    <select
+      id={id}
+      aria-label={label}
+      value={current}
+      onChange={(e) => onChange(e.target.value)}
+    >
       <option value="">All {label}</option>
       {values.map((v) => (
         <option key={v} value={v}>
@@ -102,8 +111,9 @@ function BulkActionBar({
       <div className="bulk-actions">
         <Dropdown
           align="right"
-          trigger={({ open }) => (
+          trigger={({ open, buttonProps }) => (
             <button
+              {...buttonProps}
               type="button"
               className="btn btn-sm bulk-menu-btn"
               disabled={disabled}
@@ -133,8 +143,9 @@ function BulkActionBar({
 
         <Dropdown
           align="right"
-          trigger={({ open }) => (
+          trigger={({ open, buttonProps }) => (
             <button
+              {...buttonProps}
               type="button"
               className="btn btn-sm bulk-menu-btn bulk-menu-btn--warning"
               disabled={disabled}
@@ -254,68 +265,40 @@ function SuppressModal({
   );
 }
 
-// ── Sortable Header ─────────────────────────────────────────────────────────
-
-interface SortableThProps {
-  column: string;
-  label: string;
-  currentSort: string;
-  currentDir: string;
-  onSort: (col: string, dir: string) => void;
-}
-
-function SortableTh({
-  column,
-  label,
-  currentSort,
-  currentDir,
-  onSort,
-}: SortableThProps) {
-  const isActive = currentSort === column;
-  const arrow = isActive ? (currentDir === 'desc' ? '\u2193' : '\u2191') : '';
-
-  const handleClick = () => {
-    const newDir =
-      currentSort === column && currentDir === 'asc' ? 'desc' : 'asc';
-    onSort(column, newDir);
-  };
-
-  return (
-    <th
-      className={`sortable${isActive ? ' active' : ''}`}
-      onClick={handleClick}
-    >
-      {label}
-      {arrow && <span className="sort-arrow">{arrow}</span>}
-    </th>
-  );
-}
+const SORT_FIELDS = {
+  severity: 'Severity',
+  confidence: 'Confidence',
+  rule_id: 'Rule',
+  category: 'Category',
+  file: 'File',
+  line: 'Line',
+  language: 'Language',
+  status: 'Status',
+};
 
 // ── Main Component ──────────────────────────────────────────────────────────
 
 export function FindingsPage() {
   usePageTitle('Findings');
   const navigate = useNavigate();
+  const { path: findingOrigin } = useFindingOrigin();
   const queryClient = useQueryClient();
   const toast = useToast();
   const { state, updateState, resetFilters, hasActiveFilters } =
     useFindingsURLState();
 
-  // Local search input state (debounced before pushing to URL)
-  const [searchInput, setSearchInput] = useState(state.search);
-  const debouncedSearch = useDebounce(searchInput, 300);
+  const activeFilters = [
+    state.severity,
+    state.confidence,
+    state.category,
+    state.language,
+    state.rule_id,
+    state.status,
+    state.verification,
+  ].filter(Boolean);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
-  // Sync debounced search to URL state
-  useEffect(() => {
-    if (debouncedSearch !== state.search) {
-      updateState({ search: debouncedSearch });
-    }
-  }, [debouncedSearch]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Sync URL search back to local input when navigating
-  useEffect(() => {
-    setSearchInput(state.search);
-  }, [state.search]);
+  const debouncedSearch = useDebounce(state.search, 300);
 
   // Build query params for the API
   const queryParams = useMemo(
@@ -331,9 +314,9 @@ export function FindingsPage() {
       rule_id: state.rule_id || undefined,
       status: state.status || undefined,
       verification: state.verification || undefined,
-      search: state.search || undefined,
+      search: debouncedSearch || undefined,
     }),
-    [state],
+    [state, debouncedSearch],
   );
 
   const { data, isLoading, isError, error } = useFindings(queryParams);
@@ -405,7 +388,12 @@ export function FindingsPage() {
       const fingerprints = getSelectedFingerprints();
       if (fingerprints.length === 0) return;
       bulkTriage.mutate(
-        { fingerprints, state: triageState, note: '' },
+        {
+          fingerprints,
+          state: triageState,
+          scan_id: data?.findings[0]?.scan_id,
+          target_id: data?.findings[0]?.target_id,
+        },
         {
           onSuccess: () => {
             setSelected(new Set());
@@ -421,7 +409,7 @@ export function FindingsPage() {
         },
       );
     },
-    [getSelectedFingerprints, bulkTriage, toast],
+    [getSelectedFingerprints, data, bulkTriage, toast],
   );
 
   const handleSuppressByPattern = useCallback(() => {
@@ -430,11 +418,9 @@ export function FindingsPage() {
   }, [selected.size, data]);
 
   const handleBulkCopy = useCallback(async (): Promise<string> => {
-    const indices =
-      data?.findings.filter((f) => selected.has(f.index)).map((f) => f.index) ??
-      [];
+    const rows = data?.findings.filter((f) => selected.has(f.index)) ?? [];
     const results = await Promise.allSettled(
-      indices.map((i) => fetchFindingDetail(queryClient, i)),
+      rows.map((f) => fetchFindingDetail(queryClient, f.index, undefined, f)),
     );
     const views = results
       .filter(
@@ -460,7 +446,12 @@ export function FindingsPage() {
   const handleSuppress = useCallback(
     (by: string, value: string, note: string) => {
       addSuppression.mutate(
-        { by, value, note },
+        {
+          by,
+          value,
+          note: note.trim() || undefined,
+          target_id: data?.findings[0]?.target_id,
+        },
         {
           onSuccess: () => {
             setSuppressModalOpen(false);
@@ -475,16 +466,7 @@ export function FindingsPage() {
         },
       );
     },
-    [addSuppression, toast],
-  );
-
-  // ── Sort handler ──
-
-  const handleSort = useCallback(
-    (col: string, dir: string) => {
-      updateState({ sort_by: col, sort_dir: dir });
-    },
-    [updateState],
+    [addSuppression, data, toast],
   );
 
   // ── Filter handler ──
@@ -500,10 +482,12 @@ export function FindingsPage() {
 
   const handleRowClick = useCallback(
     (e: React.MouseEvent, finding: FindingView) => {
-      if ((e.target as HTMLElement).tagName === 'INPUT') return;
-      navigate(`/findings/${finding.index}`);
+      if ((e.target as HTMLElement).closest('input, a, button')) return;
+      navigate(findingPath(finding.index, finding), {
+        state: { findingOrigin },
+      });
     },
-    [navigate],
+    [navigate, findingOrigin],
   );
 
   // ── Keyboard navigation: j/k row cursor + / search + Enter to open ──
@@ -544,20 +528,17 @@ export function FindingsPage() {
         description: 'Open highlighted finding',
         handler: () => {
           const f = data?.findings[cursor];
-          if (f) navigate(`/findings/${f.index}`);
+          if (f)
+            navigate(findingPath(f.index, f), { state: { findingOrigin } });
         },
       },
     ],
-    [data, cursor, navigate],
+    [data, cursor, navigate, findingOrigin],
   );
 
   useKeyboardShortcuts(shortcuts);
 
   // ── Render ──
-
-  if (isLoading) {
-    return <LoadingState message="Loading findings..." />;
-  }
 
   if (isError) {
     if (error instanceof ApiError && error.status === 404) {
@@ -571,83 +552,136 @@ export function FindingsPage() {
     return <ErrorState title="Error" error={error} />;
   }
 
-  if (!data) return null;
-
-  const page = data.page;
-  const totalPages = Math.ceil(data.total / data.per_page) || 1;
-
   return (
     <div className="findings-page page-shell">
       {/* Filter bar */}
       <div className="filter-bar">
         <input
-          type="text"
+          type="search"
+          aria-label="Search findings"
           ref={searchInputRef}
-          placeholder="Search findings... (/)"
+          placeholder="Search findings…"
           className="search-input"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
+          value={state.search}
+          onChange={(e) =>
+            updateState({ search: e.target.value }, { replace: true })
+          }
         />
-        <FilterSelect
-          id="filter-severity"
-          label="Severities"
-          values={filters?.severities}
-          current={state.severity}
-          onChange={(v) => handleFilterChange('severity', v)}
-        />
-        <FilterSelect
-          id="filter-confidence"
-          label="Confidences"
-          values={filters?.confidences}
-          current={state.confidence}
-          onChange={(v) => handleFilterChange('confidence', v)}
-        />
-        <FilterSelect
-          id="filter-category"
-          label="Categories"
-          values={filters?.categories}
-          current={state.category}
-          onChange={(v) => handleFilterChange('category', v)}
-        />
-        <FilterSelect
-          id="filter-language"
-          label="Languages"
-          values={filters?.languages}
-          current={state.language}
-          onChange={(v) => handleFilterChange('language', v)}
-        />
-        <FilterSelect
-          id="filter-rule"
-          label="Rules"
-          values={filters?.rules}
-          current={state.rule_id}
-          onChange={(v) => handleFilterChange('rule_id', v)}
-        />
-        <FilterSelect
-          id="filter-status"
-          label="Statuses"
-          values={filters?.statuses}
-          current={state.status}
-          onChange={(v) => handleFilterChange('status', v)}
-        />
-        <FilterSelect
-          id="filter-verification"
-          label="Verification"
-          values={filters?.verification_statuses}
-          current={state.verification}
-          onChange={(v) => handleFilterChange('verification', v)}
-          formatValue={formatVerificationStatus}
-        />
-        {hasActiveFilters && (
-          <button className="btn btn-sm btn-clear" onClick={resetFilters}>
-            Clear All
+        <button
+          type="button"
+          className="btn btn-sm"
+          aria-expanded={filtersOpen}
+          aria-controls="finding-filters"
+          onClick={() => setFiltersOpen(!filtersOpen)}
+        >
+          Filters
+          {activeFilters.length > 0 &&
+            (activeFilters.length <= 2
+              ? ` · ${activeFilters.join(' · ')}`
+              : ` (${activeFilters.length})`)}
+        </button>
+        <select
+          aria-label="Sort findings"
+          value={state.sort_by}
+          onChange={(e) =>
+            updateState({ sort_by: e.target.value, sort_dir: 'asc', page: '1' })
+          }
+        >
+          <option value="">Scan order</option>
+          {Object.entries(SORT_FIELDS).map(([field, label]) => (
+            <option key={field} value={field}>
+              {label}
+            </option>
+          ))}
+        </select>
+        {state.sort_by && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label={
+              state.sort_dir === 'asc' ? 'Sort descending' : 'Sort ascending'
+            }
+            onClick={() =>
+              updateState({
+                sort_by: state.sort_by,
+                sort_dir: state.sort_dir === 'asc' ? 'desc' : 'asc',
+                page: '1',
+              })
+            }
+          >
+            {state.sort_dir === 'asc' ? '↑' : '↓'}
           </button>
         )}
+        {hasActiveFilters && (
+          <button
+            type="button"
+            className="btn btn-sm btn-clear"
+            onClick={resetFilters}
+          >
+            Clear
+          </button>
+        )}
+        <div
+          id="finding-filters"
+          className="finding-filter-options"
+          hidden={!filtersOpen}
+        >
+          <FilterSelect
+            id="filter-severity"
+            label="Severities"
+            values={filters?.severities}
+            current={state.severity}
+            onChange={(v) => handleFilterChange('severity', v)}
+          />
+          <FilterSelect
+            id="filter-confidence"
+            label="Confidences"
+            values={filters?.confidences}
+            current={state.confidence}
+            onChange={(v) => handleFilterChange('confidence', v)}
+          />
+          <FilterSelect
+            id="filter-category"
+            label="Categories"
+            values={filters?.categories}
+            current={state.category}
+            onChange={(v) => handleFilterChange('category', v)}
+          />
+          <FilterSelect
+            id="filter-language"
+            label="Languages"
+            values={filters?.languages}
+            current={state.language}
+            onChange={(v) => handleFilterChange('language', v)}
+          />
+          <FilterSelect
+            id="filter-rule"
+            label="Rules"
+            values={filters?.rules}
+            current={state.rule_id}
+            onChange={(v) => handleFilterChange('rule_id', v)}
+          />
+          <FilterSelect
+            id="filter-status"
+            label="Statuses"
+            values={filters?.statuses}
+            current={state.status}
+            onChange={(v) => handleFilterChange('status', v)}
+          />
+          <FilterSelect
+            id="filter-verification"
+            label="Verification"
+            values={filters?.verification_statuses}
+            current={state.verification}
+            onChange={(v) => handleFilterChange('verification', v)}
+            formatValue={formatVerificationStatus}
+          />
+        </div>
       </div>
 
       {/* Bulk action bar */}
       <BulkActionBar
-        selectedCount={selected.size}
+        selectedCount={data ? selected.size : 0}
         sharedStatus={sharedStatus}
         onBulkTriage={handleBulkTriage}
         onSuppressByPattern={handleSuppressByPattern}
@@ -655,7 +689,9 @@ export function FindingsPage() {
       />
 
       {/* Findings table */}
-      {data.findings.length === 0 ? (
+      {isLoading || !data ? (
+        <LoadingState message="Loading findings..." />
+      ) : data.findings.length === 0 ? (
         <div className="empty-state">
           <h3>No findings</h3>
           <p>Run a scan to see results, or adjust your filters.</p>
@@ -663,138 +699,97 @@ export function FindingsPage() {
       ) : (
         <>
           <div className="table-wrap">
-            <table>
+            <table className="findings-results">
               <thead>
                 <tr>
                   <th className="col-checkbox">
                     <input
                       type="checkbox"
+                      aria-label="Select all findings on this page"
                       checked={allSelected}
                       onChange={(e) => toggleSelectAll(e.target.checked)}
                     />
                   </th>
-                  <SortableTh
-                    column="severity"
-                    label="Severity"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="confidence"
-                    label="Confidence"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="rule_id"
-                    label="Rule"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="category"
-                    label="Category"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="file"
-                    label="File"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="line"
-                    label="Line"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="language"
-                    label="Language"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <SortableTh
-                    column="status"
-                    label="Status"
-                    currentSort={state.sort_by}
-                    currentDir={state.sort_dir}
-                    onSort={handleSort}
-                  />
-                  <th>Verified</th>
+                  <th>Finding</th>
+                  <th>Severity</th>
+                  <th>Confidence</th>
+                  <th>Status</th>
+                  <th>Verification</th>
                 </tr>
               </thead>
               <tbody>
-                {data.findings.map((f, i) => (
-                  <tr
-                    key={f.index}
-                    className={`clickable${selected.has(f.index) ? ' selected' : ''}${i === cursor ? ' cursor' : ''}`}
-                    aria-current={i === cursor ? 'true' : undefined}
-                    onClick={(e) => handleRowClick(e, f)}
-                  >
-                    <td className="col-checkbox">
-                      <input
-                        type="checkbox"
-                        checked={selected.has(f.index)}
-                        onChange={() => toggleRow(f.index)}
-                      />
-                    </td>
-                    <td>
-                      <span
-                        className={`badge badge-${f.severity.toLowerCase()}`}
-                      >
-                        {f.severity}
-                      </span>
-                    </td>
-                    <td>
-                      {f.confidence ? (
-                        <span
-                          className={`badge badge-conf-${f.confidence.toLowerCase()}`}
+                {data.findings.map((f, i) => {
+                  const title = f.message?.trim() || f.rule_id;
+                  const location = `${sourcePath(f.path, data.scan_root)}:${f.line}`;
+                  const status = f.status || f.triage_state;
+                  const verdict =
+                    f.dynamic_verdict ?? f.evidence?.dynamic_verdict;
+                  return (
+                    <tr
+                      key={f.index}
+                      className={`clickable${selected.has(f.index) ? ' selected' : ''}${i === cursor ? ' cursor' : ''}`}
+                      aria-current={i === cursor ? 'true' : undefined}
+                      onClick={(e) => handleRowClick(e, f)}
+                    >
+                      <td className="col-checkbox">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${title} at ${location}`}
+                          checked={selected.has(f.index)}
+                          onChange={() => toggleRow(f.index)}
+                        />
+                      </td>
+                      <td className="finding-subject">
+                        <FindingLink
+                          className="finding-title"
+                          to={findingPath(f.index, f)}
+                          title={f.rule_id}
                         >
-                          {f.confidence}
+                          {title}
+                        </FindingLink>
+                        <code className="finding-location" title={f.path}>
+                          {location}
+                        </code>
+                      </td>
+                      <td className="finding-attribute">
+                        <span
+                          className={`badge badge-${f.severity.toLowerCase()}`}
+                        >
+                          {f.severity}
+                          <span className="compact-field"> severity</span>
                         </span>
-                      ) : (
-                        '-'
-                      )}
-                    </td>
-                    <td title={f.message || ''}>{f.rule_id}</td>
-                    <td>{f.category}</td>
-                    <td className="cell-path" title={f.path}>
-                      {truncPath(f.path)}
-                    </td>
-                    <td>{f.line}</td>
-                    <td>{f.language || '-'}</td>
-                    <td>
-                      <span
-                        className={`badge badge-triage-${f.triage_state || f.status}`}
-                      >
-                        {formatTriageState(f.triage_state || f.status)}
-                      </span>
-                    </td>
-                    <td>
-                      <VerdictBadge
-                        verdict={
-                          f.dynamic_verdict ?? f.evidence?.dynamic_verdict
-                        }
-                        compact
-                      />
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="finding-attribute">
+                        {f.confidence ? (
+                          <span className="finding-confidence">
+                            {f.confidence}
+                            <span className="compact-field"> confidence</span>
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="finding-attribute">
+                        <span className={`badge badge-triage-${status}`}>
+                          {formatTriageState(status)}
+                        </span>
+                      </td>
+                      <td className="finding-attribute">
+                        {verdict ? (
+                          <VerdictBadge verdict={verdict} />
+                        ) : (
+                          <span className="finding-no-verdict">Unverified</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
 
           <Pagination
-            page={page}
+            page={data.page}
             perPage={data.per_page}
             total={data.total}
             onPageChange={(p) => updateState({ page: String(p) })}

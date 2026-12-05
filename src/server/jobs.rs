@@ -231,22 +231,31 @@ impl JobManager {
             // `reinstall` is race-free here.
             crate::utils::analysis_options::reinstall(config.analysis.engine);
             let start = Instant::now();
-            log_collector.info("Indexed scan started (rebuild enabled)", None);
+            log_collector.info("Indexed scan started", None);
 
             let result = manager
                 .scan_pool
                 .install(|| -> crate::errors::NyxResult<Vec<Diag>> {
                     let (project_name, db_path) = get_project_info(&scan_root, &database_dir)?;
-                    crate::commands::index::build_index_with_observer(
-                        &project_name,
-                        &scan_root,
-                        &db_path,
-                        &config,
-                        false,
-                        Some(&progress),
-                        Some(&metrics),
-                        Some(&log_collector),
-                    )?;
+                    // AST-only scans need the builder for coarse debug summaries.
+                    // A caller-supplied resolver has no tracked source inventory.
+                    if config.scanner.mode == crate::utils::config::AnalysisMode::Ast
+                        || config.module_graph.is_some()
+                    {
+                        crate::commands::index::build_index_with_observer(
+                            &project_name,
+                            &scan_root,
+                            &db_path,
+                            &config,
+                            false,
+                            Some(&progress),
+                            Some(&metrics),
+                            Some(&log_collector),
+                        )?;
+                    } else {
+                        config.module_graph =
+                            Some(Arc::new(crate::resolve::build_ui_module_graph(&scan_root)));
+                    }
                     let pool = Indexer::init(&db_path)?;
                     let mut diags = scan::scan_with_index_parallel_observer(
                         &project_name,
@@ -358,7 +367,7 @@ impl JobManager {
                     job.files_scanned = Some(files_scanned);
                     job.timing = Some(timing);
                     job.status = status.clone();
-                    job.findings = diags;
+                    job.findings = diags.clone();
                     job.error = error_str.clone();
                 }
             }
@@ -394,8 +403,18 @@ impl JobManager {
             if let Some(ref pool) = db_pool
                 && let Ok(idx) = Indexer::from_pool("_scans", pool)
             {
+                let fingerprints =
+                    diags
+                        .as_ref()
+                        .filter(|_| findings_json.is_some())
+                        .map(|diags| {
+                            diags
+                                .iter()
+                                .map(crate::server::models::compute_fingerprint)
+                                .collect::<Vec<_>>()
+                        });
                 let finished_str = crate::utils::time::rfc3339(finished_at);
-                let _ = idx.update_scan(
+                let _ = idx.update_scan_with_fingerprints(
                     &jid,
                     if finding_count.is_some() {
                         "completed"
@@ -406,6 +425,7 @@ impl JobManager {
                     Some(elapsed),
                     finding_count.map(|c| c as i64),
                     findings_json.as_deref(),
+                    fingerprints.as_deref(),
                     timing_json.as_deref(),
                     error_str.as_deref(),
                     Some(files_scanned as i64),
@@ -635,12 +655,14 @@ mod tests {
     }
 
     #[test]
-    fn start_scan_uses_indexed_rebuild_and_persists_scan_artifacts() {
+    fn start_scan_reuses_unchanged_files_and_refreshes_edited_symbols() {
         let manager = Arc::new(JobManager::new(4, 8 * 1024 * 1024));
         let (tx, _rx) = broadcast::channel(16);
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("proj");
         fs::create_dir(&project_dir).unwrap();
+        let manifest = project_dir.join("package.json");
+        fs::write(&manifest, r#"{"name":"first-package"}"#).unwrap();
         fs::write(
             project_dir.join("app.js"),
             r#"function cleanHtml(input) {
@@ -656,25 +678,45 @@ handleRequest({ query: { name: '<b>x</b>' } }, { send() {} });
 "#,
         )
         .unwrap();
+        let helper = project_dir.join("helper.js");
+        fs::write(
+            &helper,
+            "export function double(value) { return 2 * value; }",
+        )
+        .unwrap();
 
         let (_, db_path) =
             crate::utils::project::get_project_info(&project_dir, dir.path()).unwrap();
         let pool = Indexer::init(&db_path).unwrap();
 
-        let id = manager
-            .start_scan(
-                project_dir,
-                test_config(),
-                tx,
-                Some(Arc::clone(&pool)),
-                dir.path().to_path_buf(),
-            )
-            .unwrap();
-
-        let job = wait_for_job(&manager, &id);
-        assert_eq!(job.status, JobStatus::Completed);
-
         let idx = Indexer::from_pool("proj", &pool).unwrap();
+        let scans_idx = Indexer::from_pool("_scans", &pool).unwrap();
+        let run = || {
+            let mut config = test_config();
+            config.scanner.verify = false;
+            let id = manager
+                .start_scan(
+                    project_dir.clone(),
+                    config,
+                    tx.clone(),
+                    Some(Arc::clone(&pool)),
+                    dir.path().to_path_buf(),
+                )
+                .unwrap();
+            let job = wait_for_job(&manager, &id);
+            assert_eq!(job.status, JobStatus::Completed, "{:?}", job.error);
+            let metrics = wait_for_scan_metrics(&scans_idx, &id);
+            let record = wait_for_scan_record(&scans_idx, &id);
+            assert_eq!(record.files_skipped, Some(metrics.summaries_reused as i64));
+            (job, metrics)
+        };
+
+        let (cold, metrics) = run();
+        assert_eq!(metrics.summaries_reused, 0);
+        assert!(metrics.cfg_nodes > 0);
+        assert_eq!(metrics.pass2_units_reused, Some(0));
+        assert!(metrics.pass2_units_analyzed.unwrap() > 0);
+        assert_eq!(cold.files_scanned, Some(3));
         assert!(
             !idx.load_all_summaries().unwrap().is_empty(),
             "server scan should persist coarse summaries"
@@ -684,16 +726,9 @@ handleRequest({ query: { name: '<b>x</b>' } }, { send() {} });
             "server scan should persist SSA summaries"
         );
 
-        let scans_idx = Indexer::from_pool("_scans", &pool).unwrap();
-        let metrics = wait_for_scan_metrics(&scans_idx, &id);
-        assert!(
-            metrics.summaries_reused >= 1,
-            "rebuild-index server scan should reuse persisted summaries in indexed pass 1"
-        );
-
         let mut logs = Vec::new();
         for _ in 0..100 {
-            logs = scans_idx.get_scan_logs(&id, None).unwrap();
+            logs = scans_idx.get_scan_logs(&cold.id, None).unwrap();
             if !logs.is_empty() {
                 break;
             }
@@ -705,11 +740,60 @@ handleRequest({ query: { name: '<b>x</b>' } }, { send() {} });
             "server scan should persist indexed-path logs"
         );
 
-        let record = wait_for_scan_record(&scans_idx, &id);
-        assert_eq!(record.files_scanned, Some(1));
+        let (warm, metrics) = run();
+        assert_eq!(metrics.summaries_reused, 3);
+        assert_eq!(metrics.cfg_nodes, 0);
+        assert!(metrics.pass2_units_reused.unwrap() > 0);
+        assert_eq!(metrics.pass2_units_analyzed, Some(0));
+        assert_eq!(
+            warm.progress.as_ref().unwrap().snapshot().languages["javascript"],
+            2
+        );
+        assert_eq!(
+            serde_json::to_value(cold.findings.as_deref()).unwrap(),
+            serde_json::to_value(warm.findings.as_deref()).unwrap()
+        );
+
+        fs::write(
+            &helper,
+            "export function triple(value) { return 3 * value; }",
+        )
+        .unwrap();
+        let (_, metrics) = run();
+        assert_eq!(metrics.summaries_reused, 2);
+        assert!(metrics.cfg_nodes > 0);
+        let symbols = idx
+            .load_ssa_summaries_for_file(helper.to_str().unwrap())
+            .unwrap();
+        assert!(symbols.iter().any(|row| row.0 == "triple"));
+        assert!(symbols.iter().all(|row| row.0 != "double"));
+
+        fs::write(&manifest, r#"{"name":"renamed-package"}"#).unwrap();
+        let (_, metrics) = run();
+        assert_eq!(
+            metrics.summaries_reused, 0,
+            "a package rename changes persisted symbol namespaces"
+        );
+        let symbols = idx
+            .load_ssa_summaries_for_file(helper.to_str().unwrap())
+            .unwrap();
         assert!(
-            record.files_skipped.unwrap_or_default() >= 1,
-            "scan record should capture indexed summary reuse"
+            symbols
+                .iter()
+                .any(|row| row.0 == "triple" && row.3.starts_with("renamed-package::"))
+        );
+
+        fs::remove_file(&helper).unwrap();
+        let (after_delete, metrics) = run();
+        assert_eq!(after_delete.files_scanned, Some(2));
+        assert_eq!(
+            metrics.summaries_reused, 0,
+            "removing a JS resolution candidate invalidates cached imports"
+        );
+        assert!(
+            idx.load_ssa_summaries_for_file(helper.to_str().unwrap())
+                .unwrap()
+                .is_empty()
         );
     }
 }

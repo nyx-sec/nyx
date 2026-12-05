@@ -2,7 +2,7 @@
 
 ## Corpus philosophy
 
-The benchmark corpus is a curated set of ~430 minimal synthetic files (8-20 lines each) across 10 languages: JavaScript, TypeScript, Python, Java, Go, PHP, Ruby, Rust, C, and C++. Each file contains exactly one vulnerability (positive case) or demonstrates a specific safe pattern (negative case). The corpus additionally carries a small set of real-CVE replay cases (see `cve_corpus/` and the "Real CVE coverage" section in `RESULTS.md`).
+The [case manifest](ground_truth.json) lists the corpus, expected findings and safe controls across ten languages. Published advisory cases are catalogued in [RESULTS.md](RESULTS.md).
 
 Design principles:
 - **One vuln per file**: isolates the detection signal from noise.
@@ -31,11 +31,11 @@ Checks whether the *correct* rule fired:
 Rule matching: exact match first, then substring fallback.
 
 ### Mode 4: Location-Aware Scoring
-When `expected_sink_lines` is present, checks that a matching finding falls within ±2 lines of the expected sink location. Falls back to Mode 3 when no line info is specified.
+When `expected_sink_lines` is present, checks that a matching finding falls within ±2 lines of the expected sink location. Cases without expected sink lines are excluded from the location metric. Some cases also require a recorded step in the expected call-site range.
 
 ## What metrics mean and don't mean
 
-- **Precision** measures false positive rate: how often a flagged file truly has a vulnerability.
+- **Precision** is the fraction of positive predictions that are correct, TP / (TP + FP).
 - **Recall** measures detection rate: how many real vulnerabilities the scanner catches.
 - **F1** is the harmonic mean, balancing precision and recall.
 
@@ -96,27 +96,10 @@ cargo test benchmark_evaluation -- --ignored --nocapture
 ## Regression gate (CI)
 
 The accuracy regression floor is enforced in CI by the `benchmark-gate` job in
-`.github/workflows/ci.yml`. Each pull request runs:
+`.github/workflows/ci.yml`. For a local run of the same corpus test:
 
 ```bash
 cargo test --release --all-features --test benchmark_test -- --ignored --nocapture benchmark_evaluation
 ```
 
-and fails if the corpus rule-level metrics fall below the thresholds encoded
-at the bottom of `tests/benchmark_test.rs`:
-
-| Metric | Floor | Current baseline (491 cases run) |
-|---|---|---|
-| Precision | ≥ 0.861 | 1.000 |
-| Recall | ≥ 0.944 | 1.000 |
-| F1 | ≥ 0.901 | 1.000 |
-
-The floors sit roughly 8 pp below the current baseline. A single-case flip
-is about 0.2 pp on this corpus, so the headroom absorbs honest FP/TN
-trades while still tripping on a real regression in a whole vulnerability
-class. The `results/latest.json` artifact is uploaded from the CI job for
-comparison across runs. The Rust job cache is warm, so the gate typically
-adds only a few seconds on top of the build.
-
-Updating the thresholds is a deliberate change. Raise them when you land a
-measurable, durable improvement; never relax them to paper over a regression.
+The test requires rule-level precision, recall and F1 of at least 0.980 overall and 0.85 for the `data_exfil` class. The [benchmark assertions](../benchmark_test.rs) define the thresholds. CI uploads `tests/benchmark/results/latest.json` with the measured results.

@@ -2,10 +2,11 @@
 
 use crate::commands::scan::Diag;
 use crate::database::index::{Indexer, ScanRecord};
+use crate::evidence::FlowStep;
 use crate::server::app::AppState;
 use crate::server::models::{
     self, ChangedFinding, CompareResponse, CompareScanInfo, CompareSummary, ComparedFinding,
-    FieldChange, FindingView, ScanView,
+    FieldChange, FindingScope, FindingView, ScanView,
 };
 use crate::server::progress::ScanMetricsSnapshot;
 use crate::server::scan_log::ScanLogEntry;
@@ -16,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -280,9 +282,9 @@ async fn list_scans(State(state): State<AppState>) -> Json<Vec<ScanView>> {
         .collect();
 
     // Merge historical scans from DB (deduplicate by ID)
-    if let Some(pool) = state.active_db_pool() {
+    if let Some(pool) = state.db_pool_for(&scan_root) {
         if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(records) = idx.list_scans(100) {
+            if let Ok(records) = idx.list_scan_metadata_for_root(&scan_root, 100) {
                 let in_memory_ids: HashSet<String> = views.iter().map(|v| v.id.clone()).collect();
                 for record in records {
                     if !in_memory_ids.contains(&record.id) {
@@ -322,9 +324,11 @@ async fn get_scan(
     }
 
     // Fall back to DB
-    if let Some(pool) = state.active_db_pool() {
+    if let Some(pool) = state.db_pool_for(&scan_root) {
         if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(Some(record)) = idx.get_scan(&id) {
+            if let Ok(Some(record)) = idx.get_scan(&id)
+                && Path::new(&record.scan_root) == scan_root
+            {
                 let mut view = scan_record_to_view(&record);
                 // Load metrics from DB
                 if let Ok(Some(metrics)) = idx.get_scan_metrics(&id) {
@@ -372,52 +376,58 @@ struct FindingsQuery {
     search: Option<String>,
 }
 
-/// Load findings for a scan by ID (in-memory first, then DB fallback).
-fn load_scan_findings(state: &AppState, id: &str) -> Result<Vec<Diag>, StatusCode> {
-    let scan_root = state.active_scan_root();
-    if let Some(job) = state.job_manager.get_job(id) {
-        if job.scan_root == scan_root {
-            return Ok(job.findings.map(|f| (*f).clone()).unwrap_or_default());
-        }
+/// Return a single scan's diagnostics and header from the same project.
+pub(super) fn load_scan_snapshot(
+    state: &AppState,
+    root: &Path,
+    id: &str,
+) -> Result<(CompareScanInfo, Arc<Vec<Diag>>), StatusCode> {
+    if let Some(job) = state.job_manager.get_job(id)
+        && job.scan_root == root
+    {
+        let findings = job.findings.unwrap_or_default();
+        let info = CompareScanInfo {
+            id: job.id,
+            status: format!("{:?}", job.status).to_ascii_lowercase(),
+            started_at: job.started_at.map(crate::utils::time::rfc3339),
+            finding_count: findings.len(),
+        };
+        return Ok((info, findings));
     }
-    if let Some(pool) = state.active_db_pool() {
-        if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(Some(record)) = idx.get_scan(id) {
-                return Ok(record
-                    .findings_json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str::<Vec<Diag>>(j).ok())
-                    .unwrap_or_default());
-            }
-        }
-    }
-    Err(StatusCode::NOT_FOUND)
+    let pool = state
+        .db_pool_for(root)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let idx = Indexer::from_pool("_scans", &pool).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let record = idx
+        .get_scan(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .filter(|record| Path::new(&record.scan_root) == root)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let findings: Vec<Diag> = record
+        .findings_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or_default();
+    let info = CompareScanInfo {
+        id: record.id,
+        status: record.status,
+        started_at: record.started_at,
+        finding_count: record
+            .finding_count
+            .map(|count| count as usize)
+            .unwrap_or(findings.len()),
+    };
+    Ok((info, Arc::new(findings)))
 }
 
-/// Load minimal scan info for comparison headers.
-fn load_scan_info(state: &AppState, id: &str) -> Result<CompareScanInfo, StatusCode> {
-    let scan_root = state.active_scan_root();
-    if let Some(job) = state.job_manager.get_job(id) {
-        if job.scan_root == scan_root {
-            return Ok(CompareScanInfo {
-                id: job.id.clone(),
-                started_at: job.started_at.map(crate::utils::time::rfc3339),
-                finding_count: job.findings.as_ref().map(|f| f.len()).unwrap_or(0),
-            });
-        }
-    }
-    if let Some(pool) = state.active_db_pool() {
-        if let Ok(idx) = Indexer::from_pool("_scans", &pool) {
-            if let Ok(Some(record)) = idx.get_scan(id) {
-                return Ok(CompareScanInfo {
-                    id: record.id.clone(),
-                    started_at: record.started_at.clone(),
-                    finding_count: record.finding_count.map(|c| c as usize).unwrap_or(0),
-                });
-            }
-        }
-    }
-    Err(StatusCode::NOT_FOUND)
+pub(super) fn load_scan_findings(
+    state: &AppState,
+    root: &Path,
+    id: &str,
+) -> Result<Arc<Vec<Diag>>, StatusCode> {
+    Ok(load_scan_snapshot(state, root, id)?.1)
 }
 
 async fn get_scan_findings(
@@ -425,19 +435,21 @@ async fn get_scan_findings(
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(query): Query<FindingsQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let findings = load_scan_findings(&state, &id)?;
+    let scan_root = state.active_scan_root();
+    let findings = load_scan_findings(&state, &scan_root, &id)?;
+    let scope = FindingScope::new(&scan_root, &id);
 
     // Apply filters
-    let mut filtered: Vec<&Diag> = findings.iter().collect();
+    let mut filtered: Vec<_> = findings.iter().enumerate().collect();
     if let Some(ref sev) = query.severity {
-        filtered.retain(|d| d.severity.as_db_str().eq_ignore_ascii_case(sev));
+        filtered.retain(|(_, d)| d.severity.as_db_str().eq_ignore_ascii_case(sev));
     }
     if let Some(ref cat) = query.category {
-        filtered.retain(|d| d.category.to_string().eq_ignore_ascii_case(cat));
+        filtered.retain(|(_, d)| d.category.to_string().eq_ignore_ascii_case(cat));
     }
     if let Some(ref search) = query.search {
         let s = search.to_ascii_lowercase();
-        filtered.retain(|d| {
+        filtered.retain(|(_, d)| {
             d.path.to_ascii_lowercase().contains(&s)
                 || d.id.to_ascii_lowercase().contains(&s)
                 || d.message
@@ -449,16 +461,18 @@ async fn get_scan_findings(
 
     let total = filtered.len();
     let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(50).min(200);
-    let start = (page - 1) * per_page;
-    let scan_root = state.active_scan_root();
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 200);
+    let start = (page - 1).saturating_mul(per_page);
 
     let page_findings: Vec<FindingView> = filtered
         .into_iter()
-        .enumerate()
         .skip(start)
         .take(per_page)
-        .map(|(i, d)| models::finding_from_diag_with_context(i, d, &scan_root))
+        .map(|(i, d)| {
+            let mut view = models::finding_from_diag_with_context(i, d, &scan_root);
+            view.scope = Some(scope.clone());
+            view
+        })
         .collect();
 
     Ok(Json(serde_json::json!({
@@ -477,103 +491,131 @@ struct CompareQuery {
     right: String,
 }
 
+pub(super) type FingerprintIndex = HashMap<String, Vec<usize>>;
+
+pub(super) fn fingerprint_index(findings: &[Diag]) -> FingerprintIndex {
+    let mut groups = FingerprintIndex::new();
+    for (index, diag) in findings.iter().enumerate() {
+        groups
+            .entry(models::compute_fingerprint(diag))
+            .or_default()
+            .push(index);
+    }
+    groups
+}
+
+/// Match repeated fingerprints in scan order, leaving excess occurrences on
+/// either side. Overview uses the same groups as the detailed comparison.
+pub(super) fn visit_finding_groups(
+    left: &FingerprintIndex,
+    right: &FingerprintIndex,
+    mut visit: impl FnMut(&str, &[usize], &[usize], usize),
+) {
+    for (fingerprint, right_group) in right {
+        let left_group = left.get(fingerprint).map(Vec::as_slice).unwrap_or_default();
+        visit(
+            fingerprint,
+            left_group,
+            right_group,
+            left_group.len().min(right_group.len()),
+        );
+    }
+    for (fingerprint, left_group) in left {
+        if !right.contains_key(fingerprint) {
+            visit(fingerprint, left_group, &[], 0);
+        }
+    }
+}
+
 async fn compare_scans(
     State(state): State<AppState>,
     Query(query): Query<CompareQuery>,
 ) -> Result<Json<CompareResponse>, StatusCode> {
-    let left_info = load_scan_info(&state, &query.left)?;
-    let right_info = load_scan_info(&state, &query.right)?;
-
-    let left_findings = load_scan_findings(&state, &query.left)?;
-    let right_findings = load_scan_findings(&state, &query.right)?;
     let scan_root = state.active_scan_root();
-
-    // Build fingerprint → Vec<(index, diag)> multi-maps so duplicate
-    // fingerprints are preserved instead of silently dropped.
-    let mut left_map: HashMap<String, Vec<(usize, &Diag)>> = HashMap::new();
-    for (i, d) in left_findings.iter().enumerate() {
-        left_map
-            .entry(models::compute_fingerprint(d))
-            .or_default()
-            .push((i, d));
-    }
-    let mut right_map: HashMap<String, Vec<(usize, &Diag)>> = HashMap::new();
-    for (i, d) in right_findings.iter().enumerate() {
-        right_map
-            .entry(models::compute_fingerprint(d))
-            .or_default()
-            .push((i, d));
-    }
+    let (left_info, left_findings) = load_scan_snapshot(&state, &scan_root, &query.left)?;
+    let (right_info, right_findings) = load_scan_snapshot(&state, &scan_root, &query.right)?;
+    let left_scope = FindingScope::new(&scan_root, &query.left);
+    let right_scope = FindingScope::new(&scan_root, &query.right);
+    let scoped_view = |index, diag: &Diag, scope: &FindingScope| {
+        let mut view = models::finding_from_diag_with_context(index, diag, &scan_root);
+        view.scope = Some(scope.clone());
+        view
+    };
 
     let mut new_findings = Vec::new();
     let mut fixed_findings = Vec::new();
     let mut changed_findings = Vec::new();
     let mut unchanged_findings = Vec::new();
-
-    // For each fingerprint that appears on the right side, match 1:1 with
-    // left-side findings sharing the same fingerprint.  Excess right entries
-    // are "new"; excess left entries are "fixed".
-    for (fp, right_group) in &right_map {
-        if let Some(left_group) = left_map.get(fp) {
-            let matched = right_group.len().min(left_group.len());
-            // Matched pairs → unchanged or changed
-            for i in 0..matched {
-                let (idx, diag) = right_group[i];
-                let (_, left_diag) = left_group[i];
-                let view = models::finding_from_diag_with_context(idx, diag, &scan_root);
-                let changes = compute_field_changes(left_diag, diag);
-                if changes.is_empty() {
+    let completed_pair = left_info.status == "completed"
+        && right_info.status == "completed"
+        && left_info.id != right_info.id;
+    visit_finding_groups(
+        &fingerprint_index(&left_findings),
+        &fingerprint_index(&right_findings),
+        |fp, left, right, matched| {
+            for (&li, &ri) in left.iter().zip(right) {
+                // Duplicate fingerprints still contribute to the existing counts, but
+                // their scan-order pairing cannot identify corresponding traces.
+                let before = &left_findings[li];
+                let after = &right_findings[ri];
+                let trace_pair = before
+                    .evidence
+                    .as_ref()
+                    .zip(after.evidence.as_ref())
+                    .map(|(a, b)| (&a.flow_steps, &b.flow_steps))
+                    .filter(|(a, b)| {
+                        completed_pair
+                            && left.len() == 1
+                            && right.len() == 1
+                            && !a.is_empty()
+                            && !b.is_empty()
+                    });
+                let trace_baseline_index = trace_pair.map(|_| li);
+                let trace_changed =
+                    trace_pair.is_some_and(|(a, b)| saved_trace_changed(a, b, &scan_root));
+                let finding = scoped_view(ri, after, &right_scope);
+                let changes = compute_field_changes(before, after);
+                if changes.is_empty() && !trace_changed {
                     unchanged_findings.push(ComparedFinding {
-                        fingerprint: fp.clone(),
-                        finding: view,
+                        fingerprint: fp.to_owned(),
+                        trace_baseline_index,
+                        finding,
                     });
                 } else {
                     changed_findings.push(ChangedFinding {
-                        fingerprint: fp.clone(),
-                        finding: view,
+                        fingerprint: fp.to_owned(),
+                        trace_baseline_index,
+                        trace_changed,
+                        finding,
                         changes,
                     });
                 }
             }
-            // Excess right entries → new
-            for &(idx, diag) in &right_group[matched..] {
+            for &i in &right[matched..] {
                 new_findings.push(ComparedFinding {
-                    fingerprint: fp.clone(),
-                    finding: models::finding_from_diag_with_context(idx, diag, &scan_root),
+                    fingerprint: fp.to_owned(),
+                    trace_baseline_index: None,
+                    finding: scoped_view(i, &right_findings[i], &right_scope),
                 });
             }
-        } else {
-            // Entire group is new (fingerprint not in left)
-            for &(idx, diag) in right_group {
-                new_findings.push(ComparedFinding {
-                    fingerprint: fp.clone(),
-                    finding: models::finding_from_diag_with_context(idx, diag, &scan_root),
+            for &i in &left[matched..] {
+                fixed_findings.push(ComparedFinding {
+                    fingerprint: fp.to_owned(),
+                    trace_baseline_index: None,
+                    finding: scoped_view(i, &left_findings[i], &left_scope),
                 });
             }
-        }
-    }
-
-    // Fixed findings: left-side entries whose fingerprint is missing from
-    // right, or excess left entries beyond the matched count.
-    for (fp, left_group) in &left_map {
-        let right_count = right_map.get(fp).map(|g| g.len()).unwrap_or(0);
-        let start = left_group.len().min(right_count);
-        for &(idx, diag) in &left_group[start..] {
-            fixed_findings.push(ComparedFinding {
-                fingerprint: fp.clone(),
-                finding: models::finding_from_diag_with_context(idx, diag, &scan_root),
-            });
-        }
-    }
+        },
+    );
 
     // Compute severity delta: right counts - left counts
     let mut severity_delta: HashMap<String, i64> = HashMap::new();
-    for d in &right_findings {
+    for d in right_findings.iter() {
         *severity_delta
             .entry(d.severity.as_db_str().to_string())
             .or_insert(0) += 1;
     }
-    for d in &left_findings {
+    for d in left_findings.iter() {
         *severity_delta
             .entry(d.severity.as_db_str().to_string())
             .or_insert(0) -= 1;
@@ -592,7 +634,37 @@ async fn compare_scans(
     let verdict_diff_result =
         crate::baseline::compute_verdict_diff(&left_baseline, &right_findings);
 
+    // The diff uses the last diagnostic per stable hash, preferring the
+    // current side whenever it exists. Preserve that exact array position.
+    let mut verdict_locations = HashMap::new();
+    for (findings, scope) in [
+        (&left_findings, &left_scope),
+        (&right_findings, &right_scope),
+    ] {
+        for (index, diag) in findings
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.stable_hash != 0)
+        {
+            verdict_locations.insert(diag.stable_hash, (scope, index, diag.line));
+        }
+    }
+    let verdict_diff = verdict_diff_result
+        .entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            let &(scope, index, line) = verdict_locations.get(&entry.stable_hash)?;
+            entry.line = line;
+            Some(models::ComparedVerdict {
+                entry,
+                scope: scope.clone(),
+                index,
+            })
+        })
+        .collect();
+
     Ok(Json(CompareResponse {
+        scan_root: scan_root.to_string_lossy().into_owned(),
         left_scan: left_info,
         right_scan: right_info,
         summary,
@@ -600,8 +672,33 @@ async fn compare_scans(
         fixed_findings,
         changed_findings,
         unchanged_findings,
-        verdict_diff: verdict_diff_result.entries,
+        verdict_diff,
     }))
+}
+
+/// Compare ordered content in a single pass, including traces too long for
+/// side-by-side alignment. Coordinate shifts alone are not content edits.
+fn saved_trace_changed(left: &[FlowStep], right: &[FlowStep], root: &Path) -> bool {
+    fn file<'a>(path: &'a str, root: &Path) -> &'a Path {
+        let path = Path::new(path);
+        path.strip_prefix(root)
+            .or_else(|_| path.strip_prefix("."))
+            .unwrap_or(path)
+    }
+    left.len() != right.len()
+        || left.iter().zip(right).any(|(a, b)| {
+            std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind)
+                || file(&a.file, root) != file(&b.file, root)
+                || a.snippet.as_deref().unwrap_or_default().trim()
+                    != b.snippet.as_deref().unwrap_or_default().trim()
+                || a.function.as_deref().unwrap_or_default()
+                    != b.function.as_deref().unwrap_or_default()
+                || a.variable.as_deref().unwrap_or_default()
+                    != b.variable.as_deref().unwrap_or_default()
+                || a.callee.as_deref().unwrap_or_default()
+                    != b.callee.as_deref().unwrap_or_default()
+                || a.is_cross_file != b.is_cross_file
+        })
 }
 
 /// Compare two Diags with the same fingerprint and return field-level changes.

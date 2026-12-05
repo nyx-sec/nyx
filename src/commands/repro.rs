@@ -7,7 +7,8 @@
 
 use crate::dynamic::repro::{self, LocatedReproBundle, ReplayResult, ReproManifest};
 use crate::errors::{NyxError, NyxResult};
-use std::io::Write;
+use console::style;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -43,7 +44,7 @@ pub fn handle(
         && resolved.matching_bundle_count > 1
     {
         eprintln!(
-            "note: found {} repro bundles for finding {}; using newest spec hash {}",
+            "{} bundles matched finding {}; using the newest ({})",
             resolved.matching_bundle_count, manifest.finding_id, manifest.spec_hash
         );
     }
@@ -57,6 +58,7 @@ fn list_bundles_for_finding(finding_id: &str) -> NyxResult<()> {
         return Err(NyxError::Msg(missing_finding_message(finding_id)));
     }
 
+    let terminal = std::io::stdout().is_terminal();
     println!(
         "{} repro bundle{} for finding {} (newest first)",
         bundles.len(),
@@ -64,12 +66,20 @@ fn list_bundles_for_finding(finding_id: &str) -> NyxResult<()> {
         finding_id
     );
     for bundle in bundles {
-        println!(
-            "{}\tspec_hash={}\ttoolchain={}",
-            bundle.root.display(),
-            bundle.manifest.spec_hash,
-            bundle.manifest.toolchain_id.as_deref().unwrap_or("-")
-        );
+        if terminal {
+            print!("  {}", style(&bundle.manifest.spec_hash).cyan().bold());
+            if let Some(toolchain) = &bundle.manifest.toolchain_id {
+                print!("  ·  {toolchain}");
+            }
+            println!("\n    {}", bundle.root.display());
+        } else {
+            println!(
+                "{}\tspec_hash={}\ttoolchain={}",
+                bundle.root.display(),
+                bundle.manifest.spec_hash,
+                bundle.manifest.toolchain_id.as_deref().unwrap_or("-")
+            );
+        }
     }
     Ok(())
 }
@@ -165,7 +175,12 @@ fn replay(resolved: ResolvedBundle, docker: bool) -> NyxResult<()> {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
 
-    writeln!(stdout, "Repro bundle: {}", resolved.root.display())?;
+    writeln!(
+        stdout,
+        "{} {}",
+        style("Repro bundle:").cyan().bold(),
+        resolved.root.display()
+    )?;
     if let Some(manifest) = &resolved.manifest {
         writeln!(
             stdout,
@@ -181,6 +196,7 @@ fn replay(resolved: ResolvedBundle, docker: bool) -> NyxResult<()> {
         "Backend: {}",
         if docker { "docker" } else { "process" }
     )?;
+    stdout.flush()?;
 
     let extra_args: Vec<&str> = if docker { vec!["--docker"] } else { Vec::new() };
     let replay = repro::replay_bundle_capture(&resolved.root, &extra_args);
@@ -195,15 +211,23 @@ fn replay(resolved: ResolvedBundle, docker: bool) -> NyxResult<()> {
 
     match replay.result {
         ReplayResult::Pass => {
-            writeln!(stdout, "Replay result: pass")?;
+            writeln!(stdout, "Replay result: {}", style("pass").green().bold())?;
             Ok(())
         }
         ReplayResult::Mismatch => {
-            writeln!(stderr, "Replay result: mismatch")?;
+            writeln!(
+                stderr,
+                "Replay result: {}",
+                style("mismatch").red().bold().for_stderr()
+            )?;
             exit(1);
         }
         ReplayResult::DockerUnavailable => {
-            writeln!(stderr, "Replay result: docker unavailable")?;
+            writeln!(
+                stderr,
+                "Replay result: {}",
+                style("docker unavailable").yellow().for_stderr()
+            )?;
             exit(2);
         }
         ReplayResult::ToolchainMismatch => {

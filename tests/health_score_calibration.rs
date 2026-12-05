@@ -1,4 +1,4 @@
-//! Health-score calibration regression net (v3.5).
+//! Health-score calibration regression net.
 //!
 //! Pins synthetic reference scenarios to expected score bands. When a constant
 //! or weight in `src/server/health.rs` changes, this test fails fast if the
@@ -9,7 +9,7 @@
 //! it's a "did weights silently change everyone's grade?" guard, not
 //! an exact-output snapshot.
 //!
-//! v3.5 protections this test enforces:
+//! Scoring behavior covered here:
 //!
 //! 1. **No-HIGH floor.**  Any repo with `effective_high == 0` grades
 //!    ≥ C (70) regardless of MEDIUM/LOW/quality volume.
@@ -139,7 +139,7 @@ fn assert_band(case: &str, score: u8, low: u8, high: u8) {
 fn sev(h: &HealthScore) -> u8 {
     h.components
         .iter()
-        .find(|c| c.label == "Severity pressure")
+        .find(|c| c.label == "Finding density")
         .unwrap()
         .score
 }
@@ -343,83 +343,57 @@ fn calibration_density_is_size_aware_with_caps() {
 }
 
 #[test]
-fn calibration_triage_drops_when_total_under_floor() {
-    let findings: Vec<Diag> = (0..5)
-        .map(|_| diag(Severity::Low, "rs.x", Some(Confidence::High)))
-        .collect();
-    let s = summary_of(&findings);
-    let h = compute(&first_scan(&s, &findings, 0.0, 100));
-    let tri = h
-        .components
-        .iter()
-        .find(|c| c.label == "Triage coverage")
-        .unwrap();
-    assert_eq!(tri.weight, 0.0);
-    assert!(tri.detail.contains("Not applicable"));
-}
-
-#[test]
-fn calibration_trend_drops_on_first_scan() {
-    let findings: Vec<Diag> = (0..30)
-        .map(|_| diag(Severity::Medium, "rs.x", Some(Confidence::High)))
-        .collect();
-    let s = summary_of(&findings);
-    let h = compute(&first_scan(&s, &findings, 0.5, 100));
-    let trend = h.components.iter().find(|c| c.label == "Trend").unwrap();
-    assert_eq!(trend.weight, 0.0);
-    assert!(trend.detail.contains("Not applicable"));
-}
-
-#[test]
-fn calibration_stale_high_lowers_regression_component() {
-    let findings = vec![with_verdict(
-        diag(Severity::High, "rs.taint.x", Some(Confidence::High)),
-        Verdict::Confirmed,
-    )];
-    let s = summary_of(&findings);
-
-    let backlog_clean = BacklogStats {
-        oldest_open_days: Some(2),
-        median_age_days: Some(1),
-        stale_count: 0,
-        age_buckets: vec![],
+fn only_evidence_that_changes_static_credibility_changes_its_score() {
+    let high = diag(Severity::High, "rs.security.x", Some(Confidence::High));
+    let unresolved = with_verdict(high.clone(), Verdict::NotAttempted);
+    let mut unconfirmed = unresolved.clone();
+    unconfirmed.evidence.as_mut().unwrap().dynamic_verdict = Some(
+        serde_json::from_value(serde_json::json!({
+            "finding_id": "x",
+            "status": "NotConfirmed",
+            "wrong": true
+        }))
+        .unwrap(),
+    );
+    let score = |finding| {
+        nyx_scanner::server::health::score_scan(&[finding], None, std::path::Path::new("")).score
     };
-    let backlog_stale = BacklogStats {
+    assert_eq!(score(unresolved.clone()), score(unconfirmed));
+    assert!(score(with_verdict(high, Verdict::Infeasible)) > score(unresolved));
+}
+
+#[test]
+fn review_and_history_cannot_change_a_scan_grade() {
+    let mut findings = vec![diag(Severity::Medium, "rs.issue", Some(Confidence::High)); 32];
+    let summary = summary_of(&findings);
+    let initial = compute(&first_scan(&summary, &findings, 0.0, 100));
+    let backlog = BacklogStats {
         oldest_open_days: Some(120),
         median_age_days: Some(60),
-        stale_count: 3,
+        stale_count: 32,
         age_buckets: vec![],
     };
-
-    let fresh_inputs = HealthInputs {
-        backlog: Some(&backlog_clean),
+    for (finding, state) in findings.iter_mut().zip(
+        ["fixed", "false_positive", "in_progress", "suppressed"]
+            .iter()
+            .cycle(),
+    ) {
+        finding.triage_state = state.to_string();
+        finding.triage_note = "Reviewed".into();
+        finding.suppressed = true;
+    }
+    let reviewed = compute(&HealthInputs {
         has_history: true,
-        ..first_scan(&s, &findings, 0.0, 100)
-    };
-    let rotting_inputs = HealthInputs {
-        backlog: Some(&backlog_stale),
-        has_history: true,
-        ..first_scan(&s, &findings, 0.0, 100)
-    };
-    let fresh = compute(&fresh_inputs);
-    let rotting = compute(&rotting_inputs);
-    let f_reg = fresh
-        .components
-        .iter()
-        .find(|c| c.label == "Regression resistance")
-        .unwrap()
-        .score;
-    let r_reg = rotting
-        .components
-        .iter()
-        .find(|c| c.label == "Regression resistance")
-        .unwrap()
-        .score;
-    assert!(
-        r_reg < f_reg,
-        "stale should lower regression: fresh {} vs rotting {}",
-        f_reg,
-        r_reg
+        new_since_last: 31,
+        fixed_since_last: 52,
+        reintroduced: 17,
+        blanket_suppression_rate: Some(1.0),
+        backlog: Some(&backlog),
+        ..first_scan(&summary, &findings, 1.0, 100)
+    });
+    assert_eq!(
+        serde_json::to_value(initial).unwrap(),
+        serde_json::to_value(reviewed).unwrap()
     );
 }
 

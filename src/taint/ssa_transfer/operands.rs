@@ -32,20 +32,12 @@ use super::{
 };
 use crate::cfg::{CallSlot, NestedCallTree, NestedUse, NodeInfo};
 use crate::labels::{Cap, DataLabel};
-#[cfg(feature = "dynamic")]
-use crate::ssa::ir::{SsaBody, SsaValue};
-
-#[cfg(not(feature = "dynamic"))]
 use crate::ssa::ir::{SsaBody, SsaInst, SsaValue};
 
 #[cfg(not(feature = "dynamic"))]
 use crate::summary::field_flow::FieldFlowSummary;
 
 use crate::summary::ssa_summary::TaintTransform;
-#[cfg(feature = "dynamic")]
-use crate::taint::domain::TaintOrigin;
-
-#[cfg(not(feature = "dynamic"))]
 use crate::taint::domain::{TaintOrigin, VarTaint};
 
 use smallvec::SmallVec;
@@ -79,6 +71,16 @@ pub(super) struct NestedOperands<'a, 't> {
     /// ([`Self::with_values`]): needed to name the object a nested accessor
     /// call runs on.
     values: Option<(&'a SsaInst, &'a SsaBody, &'a crate::cfg::Cfg)>,
+}
+
+/// The operand of `inst` whose variable is `name`.
+pub(super) fn operand_named(inst: &SsaInst, ssa: &SsaBody, name: &str) -> Option<SsaValue> {
+    super::inst_use_values(inst).into_iter().find(|v| {
+        ssa.value_defs
+            .get(v.0 as usize)
+            .and_then(|d| d.var_name.as_deref())
+            == Some(name)
+    })
 }
 
 impl<'a, 't> NestedOperands<'a, 't> {
@@ -239,7 +241,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
                         .find(|u| u.call == Some(cur) && u.slot == CallSlot::Receiver)?
                         .text
                         .as_str();
-                    let v = super::field_flow::operand_named(inst, ssa, name)?;
+                    let v = operand_named(inst, ssa, name)?;
                     return super::field_flow::constructed_class(ssa, cfg, v);
                 }
             }
@@ -285,7 +287,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
     fn object_value(&self, c: u16) -> Option<SsaValue> {
         let (inst, ssa, _) = self.values?;
         let name = self.chain_receiver(c)?;
-        super::field_flow::operand_named(inst, ssa, name)
+        operand_named(inst, ssa, name)
     }
 
     #[cfg(not(feature = "dynamic"))]
@@ -304,11 +306,16 @@ impl<'a, 't> NestedOperands<'a, 't> {
         Some((cell.taint.caps, cell.taint.origins.clone()))
     }
 
-    #[cfg(not(feature = "dynamic"))]
-    /// Taint of argument `k` of call `c`: every operand and source call
-    /// inside that argument, passed through the calls between it and `c`.
-    /// Returns the taint and its `validated_must` / `validated_may` bits.
-    fn arg_taint(&self, c: u16, k: u16, state: &SsaTaintState) -> (VarTaint, bool, bool) {
+    /// Taint of a call slot after applying the effects of its nested calls.
+    /// Also returns the contributing operands' must/may validation facts.
+    fn slot_taint(
+        &self,
+        c: u16,
+        target: CallSlot,
+        inst: &SsaInst,
+        ssa: &SsaBody,
+        state: &SsaTaintState,
+    ) -> (VarTaint, bool, bool) {
         let mut out = VarTaint {
             caps: Cap::empty(),
             origins: SmallVec::new(),
@@ -316,12 +323,6 @@ impl<'a, 't> NestedOperands<'a, 't> {
         };
         let mut must = true;
         let mut may = false;
-        let Some((inst, ssa, _)) = self.values else {
-            return (out, false, false);
-        };
-        // Path from a call or occurrence up to `c`: the calls passed and the
-        // slot entered at each, or `None` when it does not reach argument
-        // `k` of `c`.
         let path_to = |mut call: Option<u16>, mut slot: CallSlot| {
             let mut hops: SmallVec<[(u16, CallSlot); 4]> = SmallVec::new();
             while let Some(cc) = call {
@@ -333,7 +334,7 @@ impl<'a, 't> NestedOperands<'a, 't> {
                 slot = node.slot;
                 call = node.parent;
             }
-            (call == Some(c) && slot == CallSlot::Arg(k)).then_some(hops)
+            (call == Some(c) && slot == target).then_some(hops)
         };
         let through = |hops: &[(u16, CallSlot)], mut caps: Cap| {
             for &(cc, slot) in hops {
@@ -348,26 +349,29 @@ impl<'a, 't> NestedOperands<'a, 't> {
             let Some(hops) = path_to(u.call, u.slot) else {
                 continue;
             };
-            // A source read in the argument (`$_POST['email']`), which the
-            // op carries as a label rather than as an operand value.
-            let read_source = super::field_flow::occurrence_source_caps(self.transfer, &u.text);
-            if !read_source.is_empty() {
-                let caps = through(&hops, read_source);
-                if !caps.is_empty() {
-                    out.caps |= caps;
-                    must = false;
-                    super::push_origin_bounded(
-                        &mut out.origins,
-                        TaintOrigin {
-                            node: inst.cfg_node,
-                            source_kind: crate::labels::infer_source_kind(read_source, &u.text),
-                            source_span: None,
-                        },
-                    );
+            #[cfg(not(feature = "dynamic"))]
+            {
+                // A source read in the argument (`$_POST['email']`), which the
+                // op carries as a label rather than as an operand value.
+                let read_source = super::field_flow::occurrence_source_caps(self.transfer, &u.text);
+                if !read_source.is_empty() {
+                    let caps = through(&hops, read_source);
+                    if !caps.is_empty() {
+                        out.caps |= caps;
+                        must = false;
+                        super::push_origin_bounded(
+                            &mut out.origins,
+                            TaintOrigin {
+                                node: inst.cfg_node,
+                                source_kind: crate::labels::infer_source_kind(read_source, &u.text),
+                                source_span: None,
+                            },
+                        );
+                    }
+                    continue;
                 }
-                continue;
             }
-            let Some(v) = super::field_flow::operand_named(inst, ssa, &u.text) else {
+            let Some(v) = operand_named(inst, ssa, &u.text) else {
                 continue;
             };
             let Some(t) = state.get(v) else {
@@ -419,11 +423,36 @@ impl<'a, 't> NestedOperands<'a, 't> {
         (out, must, may)
     }
 
+    /// The receiver of a JavaScript or TypeScript `split(...).join(...)`
+    /// call is a fresh array produced by the split expression.
+    pub(super) fn split_receiver_taint(
+        &self,
+        callee: &str,
+        inst: &SsaInst,
+        ssa: &SsaBody,
+        state: &SsaTaintState,
+    ) -> Option<VarTaint> {
+        let anchor = &self.tree.calls[self.anchor as usize];
+        if anchor.callee != callee
+            || !self.tree.calls.iter().any(|call| {
+                call.parent == Some(self.anchor)
+                    && call.slot == CallSlot::Receiver
+                    && crate::labels::bare_method_name(&call.callee) == "split"
+            })
+        {
+            return None;
+        }
+        Some(
+            self.slot_taint(self.anchor, CallSlot::Receiver, inst, ssa, state)
+                .0,
+        )
+    }
+
     #[cfg(not(feature = "dynamic"))]
     /// Store the arguments of every setter call of the record into the
     /// accessor cells of the object the call runs on.
     pub(super) fn apply_setters(&self, state: &mut SsaTaintState) {
-        let Some((_, ssa, _)) = self.values else {
+        let Some((inst, ssa, _)) = self.values else {
             return;
         };
         for c in 0..self.tree.calls.len() as u16 {
@@ -437,7 +466,8 @@ impl<'a, 't> NestedOperands<'a, 't> {
                 continue;
             };
             for (param, field) in &ff.param_to_self_field {
-                let (taint, must, may) = self.arg_taint(c, *param as u16, state);
+                let (taint, must, may) =
+                    self.slot_taint(c, CallSlot::Arg(*param as u16), inst, ssa, state);
                 super::field_flow::store_field(state, ssa, obj, field, taint, must, may);
             }
         }
@@ -637,18 +667,34 @@ impl<'a, 't> NestedOperands<'a, 't> {
     /// (`exec(getCmd(r))`, `system(getenv("CMD"))`).  Each comes back with
     /// the caps that survive the calls between it and the anchor, the anchor
     /// slot it feeds, the callee text, its span, and whether a call matching
-    /// `confines` sits on that path.
+    /// `confines` sits on that path.  A node whose sink reads the spans of
+    /// [`NestedCallTree::sink_inputs`] takes the sources inside those spans
+    /// instead, wherever they sit, with the caps that survive up to the call
+    /// that reads the span; such a source is in an anchor slot only when
+    /// that call is the anchor.
     pub(super) fn nested_sources(
         &self,
         state: &SsaTaintState,
         confines: impl Fn(&str) -> bool,
     ) -> SmallVec<[NestedSource<'a>; 1]> {
         let mut out = SmallVec::new();
+        let inputs = &self.tree.sink_inputs;
         for (i, call) in self.tree.calls.iter().enumerate() {
             let i = i as u16;
-            if i == self.anchor || !self.tree.call_within(i, self.anchor) {
-                continue;
-            }
+            let input = if inputs.is_empty() {
+                if i == self.anchor || !self.tree.call_within(i, self.anchor) {
+                    continue;
+                }
+                None
+            } else {
+                match inputs
+                    .iter()
+                    .find(|&&(start, end)| start <= call.span.0 && call.span.1 <= end)
+                {
+                    Some(&span) => Some(span),
+                    None => continue,
+                }
+            };
             #[cfg(feature = "dynamic")]
             let source = self.source(i, true);
 
@@ -684,6 +730,10 @@ impl<'a, 't> NestedOperands<'a, 't> {
                     break;
                 }
                 let node = &self.tree.calls[c as usize];
+                if input.is_some_and(|(start, end)| node.span.0 < start || end < node.span.1) {
+                    slot = CallSlot::Other;
+                    break;
+                }
                 confined |= confines(&node.callee);
                 caps = self.apply(c, slot, caps, state);
                 slot = node.slot;
@@ -1264,6 +1314,10 @@ pub(super) fn value_confined_by(
 /// `param_to_sink`, then every argument.  A position whose pre-emitted
 /// member-source variable still reaches the sink (it is in `existing`) is
 /// skipped, as that argument is already reported through the variable.
+/// A sink with [`crate::cfg::NestedCallTree::sink_inputs`] counts the
+/// sources inside those spans instead, on a receiver chain too
+/// (`template.Must(template.New("t").Parse(r.FormValue("t"))).Execute(w, d)`),
+/// and none outside them.
 /// Callers leave out destination-filtered sinks, whose payload is a set of
 /// object fields rather than positions.
 #[allow(clippy::too_many_arguments)]
@@ -1283,50 +1337,58 @@ pub(super) fn add_nested_source_values(
     out: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
 ) -> bool {
     let mut via_summary = false;
+    // Sink inputs given as spans already place each source; positions of the
+    // anchor call say nothing about them.
+    let by_input = !ops.tree.sink_inputs.is_empty();
     for src in ops.nested_sources(state, producer) {
         if type_suppressible && src.confined {
             continue;
         }
-        let CallSlot::Arg(p) = src.slot else {
-            continue;
+        let pos = match src.slot {
+            CallSlot::Arg(p) => Some(p as usize),
+            _ if by_input => None,
+            _ => continue,
         };
-        let pos = p as usize;
         let synth = |u: &String| u.starts_with(SYNTH_SOURCE_PREFIX);
-        let bound = if ops.anchor_is_outermost() {
-            // A member-source binding at this position that still reaches
-            // the sink already reports the argument.
-            info.call.arg_uses.get(pos).is_some_and(|g| {
-                g.iter().filter(|u| synth(u)).any(|u| {
-                    existing.iter().any(|(v, _, _)| {
-                        ssa.value_defs
-                            .get(v.0 as usize)
-                            .and_then(|d| d.var_name.as_deref())
-                            == Some(u.as_str())
+        let bound = pos.is_some_and(|pos| {
+            if ops.anchor_is_outermost() {
+                // A member-source binding at this position that still reaches
+                // the sink already reports the argument.
+                info.call.arg_uses.get(pos).is_some_and(|g| {
+                    g.iter().filter(|u| synth(u)).any(|u| {
+                        existing.iter().any(|(v, _, _)| {
+                            ssa.value_defs
+                                .get(v.0 as usize)
+                                .and_then(|d| d.var_name.as_deref())
+                                == Some(u.as_str())
+                        })
                     })
                 })
-            })
-        } else {
-            // Pre-emitted positions index the outermost call, not a nested
-            // anchor; any binding may stand for this source.
-            info.taint.uses.iter().any(synth)
-        };
+            } else {
+                // Pre-emitted positions index the outermost call, not a nested
+                // anchor; any binding may stand for this source.
+                info.taint.uses.iter().any(synth)
+            }
+        });
         if bound {
             continue;
         }
         let mut reach = src.caps & sink_caps;
-        if let Some(ps) = positions {
-            if !ps.contains(&pos) {
-                continue;
-            }
-        } else if !param_to_sink.is_empty() {
-            let per_param = param_to_sink
-                .iter()
-                .filter(|(i, _)| *i == pos)
-                .map(|(_, c)| *c)
-                .reduce(|a, b| a | b);
-            match per_param {
-                Some(c) => reach &= c,
-                None => continue,
+        if let Some(pos) = pos.filter(|_| !by_input) {
+            if let Some(ps) = positions {
+                if !ps.contains(&pos) {
+                    continue;
+                }
+            } else if !param_to_sink.is_empty() {
+                let per_param = param_to_sink
+                    .iter()
+                    .filter(|(i, _)| *i == pos)
+                    .map(|(_, c)| *c)
+                    .reduce(|a, b| a | b);
+                match per_param {
+                    Some(c) => reach &= c,
+                    None => continue,
+                }
             }
         }
         if reach.is_empty() {

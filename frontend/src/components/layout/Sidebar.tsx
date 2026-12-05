@@ -1,4 +1,5 @@
-import { NavLink } from 'react-router-dom';
+import { NavLink, useMatch } from 'react-router-dom';
+import { scopedFindingRoute } from '../../api/queries/findings';
 import {
   OverviewIcon,
   FindingsIcon,
@@ -261,6 +262,7 @@ function TargetSwitcher({ scanRoot }: { scanRoot?: string }) {
 }
 
 export function Sidebar() {
+  const scopedFinding = useMatch(scopedFindingRoute);
   const { data: health } = useHealth();
   const { data: overview } = useOverview();
   const { isScanRunning } = useSSE();
@@ -283,9 +285,15 @@ export function Sidebar() {
         {primary.map((item) => (
           <li key={item.id}>
             <NavLink
+              aria-label={item.label}
               to={item.path}
               end={item.path === '/'}
-              className={navLinkClass}
+              className={({ isActive }) =>
+                navLinkClass({
+                  isActive:
+                    isActive || (item.id === 'findings' && !!scopedFinding),
+                })
+              }
             >
               <span className="nav-icon">
                 <item.Icon />
@@ -302,7 +310,11 @@ export function Sidebar() {
 
         {secondary.map((item) => (
           <li key={item.id}>
-            <NavLink to={item.path} className={navLinkClass}>
+            <NavLink
+              aria-label={item.label}
+              to={item.path}
+              className={navLinkClass}
+            >
               <span className="nav-icon">
                 <item.Icon />
               </span>
@@ -316,7 +328,11 @@ export function Sidebar() {
         <ul className="nav-list" style={{ flex: 'none' }}>
           {footer.map((item) => (
             <li key={item.id}>
-              <NavLink to={item.path} className={navLinkClass}>
+              <NavLink
+                aria-label={item.label}
+                to={item.path}
+                className={navLinkClass}
+              >
                 <span className="nav-icon">
                   <item.Icon />
                 </span>

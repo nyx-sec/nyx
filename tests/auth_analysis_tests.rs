@@ -1492,3 +1492,316 @@ fn js_role_middleware_naming_an_admin_role_is_an_admin_guard() {
         &[4, 8, 12],
     );
 }
+
+/// A database/sql `Exec` with a literal `DELETE` is a mutation by its SQL
+/// verb; the row is picked by the request path alone.
+#[test]
+fn go_sql_exec_delete_by_request_id_flags() {
+    assert_has(
+        "go_sql_exec_delete_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// The caller read from the session table fills an owner filter bind of
+/// the `DELETE`, so the row is the caller's own.
+#[test]
+fn go_sql_exec_owner_pinned_by_session_actor_is_clean() {
+    assert_absent(
+        "go_sql_exec_owner_pinned_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+    assert_absent(
+        "go_sql_exec_owner_pinned_clean.go",
+        "go.auth.token_override_without_validation",
+    );
+}
+
+/// The caller id bound into `SET owner_id = ?` is stored data, not a row
+/// filter: the `UPDATE` still picks the row by the request id alone.
+#[test]
+fn go_sql_update_actor_in_set_only_flags() {
+    assert_has(
+        "go_sql_update_owner_in_set_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A role scanned through the session lookup and compared with `"admin"`
+/// before an early return guards the rest of the handler.
+#[test]
+fn go_sql_session_role_guard_is_clean() {
+    assert_absent(
+        "go_sql_session_role_guard_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// An inline handler passed to a same-file wrapper that only calls it after
+/// a role check runs behind that check.
+#[test]
+fn go_sql_admin_wrapper_closure_is_clean() {
+    assert_absent(
+        "go_sql_admin_wrapper_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A reset-token lookup that reads no expiry, followed by a password
+/// write, overrides the account on a stale token.
+#[test]
+fn go_sql_reset_token_without_expiry_flags() {
+    assert_has(
+        "go_sql_reset_token_unchecked.go",
+        "go.auth.token_override_without_validation",
+    );
+}
+
+/// The expiry predicate in the lookup SQL is the expiry check.
+#[test]
+fn go_sql_reset_token_with_sql_expiry_is_clean() {
+    assert_absent(
+        "go_sql_reset_token_expiry_clean.go",
+        "go.auth.token_override_without_validation",
+    );
+    assert_absent(
+        "go_sql_reset_token_expiry_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// An `INSERT` creates a row instead of picking one, and a write keyed by
+/// the session credential reaches only the caller's session.
+#[test]
+fn go_sql_insert_and_session_keyed_write_are_clean() {
+    assert_absent(
+        "go_sql_insert_and_session_write_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A local function value named like the gated wrapper shadows it, so the
+/// inline handler runs without the role check.
+#[test]
+fn go_sql_shadowed_admin_wrapper_flags() {
+    assert_has(
+        "go_sql_admin_wrapper_shadowed_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A wrapper that also registers the handler on its own route lets it run
+/// without the role check.
+#[test]
+fn go_sql_leaking_admin_wrapper_flags() {
+    assert_has(
+        "go_sql_admin_wrapper_leaks_handler_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// `caller != id` with an early return pins the request id to the caller.
+#[test]
+fn go_sql_actor_equality_guard_is_clean() {
+    assert_absent(
+        "go_sql_actor_equality_guard_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// The same comparison inside a method branch does not guard the write
+/// that follows the branch.
+#[test]
+fn go_sql_nested_actor_equality_guard_flags() {
+    assert_has(
+        "go_sql_actor_equality_guard_nested_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// An owner column scanned by the row id and compared with the caller
+/// guards the later write on that id.  The lookup ran before the guard and
+/// keeps its own verdict.
+#[test]
+fn go_sql_owner_column_guard_covers_delete() {
+    let lines = lines_for(
+        "go_sql_owner_column_guard_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+    assert!(!lines.contains(&28), "DELETE reported: {lines:?}");
+}
+
+/// An owner column overwritten from the request before the guard says
+/// nothing about the board row.
+#[test]
+fn go_sql_owner_column_overwritten_flags() {
+    assert!(
+        lines_for(
+            "go_sql_owner_column_reassigned_missing.go",
+            "go.auth.missing_ownership_check",
+        )
+        .contains(&28)
+    );
+}
+
+/// A membership lookup keyed by the caller and the request id, whose miss
+/// returns early, authorises the request id.
+#[test]
+fn go_sql_membership_lookup_gate_is_clean() {
+    assert_absent(
+        "go_sql_membership_gate_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// The same lookup read through a scanned count tested against zero.
+#[test]
+fn go_sql_membership_count_gate_is_clean() {
+    assert_absent(
+        "go_sql_membership_count_gate_clean.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A caller bind joined to the row filter with `OR` pins nothing: the
+/// `DELETE` reaches any row by its id.
+#[test]
+fn go_sql_actor_bind_under_or_flags() {
+    assert_has(
+        "go_sql_exec_or_pin_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+/// A membership lookup whose error is overwritten before the test guards
+/// nothing.
+#[test]
+fn go_sql_untested_membership_lookup_flags() {
+    assert_has(
+        "go_sql_membership_untested_missing.go",
+        "go.auth.missing_ownership_check",
+    );
+}
+
+const CLIENT_AUTHZ: &str = "go.auth.client_controlled_authorization";
+
+/// A role read from a request header decides who may run the `DELETE`.
+#[test]
+fn go_client_role_header_flags() {
+    assert_lines("go_client_role_header_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// gin: a query flag named for a privilege, through a bool local.
+#[test]
+fn go_client_role_query_flag_flags() {
+    assert_lines("go_client_role_query_flag_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// A cookie value grants the branch that answers; the 403 follows it.
+#[test]
+fn go_client_role_cookie_flags() {
+    assert_lines("go_client_role_cookie_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// Middleware: the granted side hands the request to the wrapped handler.
+#[test]
+fn go_client_role_middleware_flags() {
+    assert_lines("go_client_role_middleware_missing.go", CLIENT_AUTHZ, &[9]);
+}
+
+/// echo: a header accepted in place of the stored admin bit.
+#[test]
+fn go_client_role_or_bypass_flags() {
+    assert_lines("go_client_role_or_bypass_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// The role claim of a token parsed without its signature is client data.
+/// The parse itself is the JWT rule's finding, on its own line.
+#[test]
+fn go_client_role_unverified_claim_flags() {
+    let file = "go_client_role_unverified_claim_missing.go";
+    assert_lines(file, CLIENT_AUTHZ, &[22]);
+    assert_lines(file, "go.auth.jwt_unverified_parse", &[15]);
+}
+
+/// A role from the caller's users row, from a verified token, or from the
+/// request context that middleware fills is the server's.
+#[test]
+fn go_client_role_server_side_origins_are_clean() {
+    for file in [
+        "go_client_role_session_clean.go",
+        "go_client_role_verified_claim_clean.go",
+        "go_client_role_context_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A proxy identity header is the deployment's; a flag that names no
+/// privilege is a feature switch.
+#[test]
+fn go_client_role_proxy_and_flag_are_clean() {
+    for file in [
+        "go_client_role_proxy_header_clean.go",
+        "go_client_role_feature_flag_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A header value overwritten by a lookup is no longer the request's, a
+/// role being granted to someone else is not the caller's claim, and a test
+/// that lets an ordinary role through decides no privilege.
+#[test]
+fn go_client_role_overwritten_and_target_role_are_clean() {
+    for file in [
+        "go_client_role_overwritten_clean.go",
+        "go_client_role_target_role_clean.go",
+        "go_client_role_any_role_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// Two headers in one test: the role header alone decides.  A check of the
+/// role's form alone does not make it the server's.
+#[test]
+fn go_client_role_two_headers_flags() {
+    assert_lines("go_client_role_two_headers_missing.go", CLIENT_AUTHZ, &[13]);
+    assert_lines(
+        "go_client_role_format_check_missing.go",
+        CLIENT_AUTHZ,
+        &[20],
+    );
+}
+
+/// An environment variable is the deployment's, a role the server checks
+/// the caller holds is no longer the client's word, and a header asked for
+/// after a stored admin check only narrows access.
+#[test]
+fn go_client_role_settled_by_server_is_clean() {
+    for file in [
+        "go_client_role_env_clean.go",
+        "go_client_role_checked_clean.go",
+        "go_client_role_server_first_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A query copied to a local is still the request's; values the handler
+/// builds itself are not.
+#[test]
+fn go_client_role_query_alias_flags() {
+    assert_lines("go_client_role_query_alias_missing.go", CLIENT_AUTHZ, &[14]);
+    assert_absent("go_client_role_built_values_clean.go", CLIENT_AUTHZ);
+}
+
+#[test]
+fn go_client_role_requires_a_denial_response() {
+    assert_lines(
+        "go_client_role_public_status_values.go",
+        CLIENT_AUTHZ,
+        &[17],
+    );
+}

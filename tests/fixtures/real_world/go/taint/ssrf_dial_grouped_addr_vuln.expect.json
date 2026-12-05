@@ -1,0 +1,14 @@
+{
+  "description": "A request value that reaches the address of net.DialTimeout through a helper with grouped string formals is SSRF.",
+  "tags": ["taint", "go", "ssrf"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [9, 21],
+      "notes": "the query value reaches the address argument through dialBackend"
+    }
+  ]
+}

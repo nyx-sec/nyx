@@ -79,20 +79,20 @@ interface Token {
 }
 
 /**
- * Apply simple regex-based syntax highlighting to already-escaped HTML.
+ * Highlight source text, escaping all text before adding the span wrappers.
  * Returns HTML string with `<span class="tok-*">` wrappers.
  */
-export function highlightSyntax(escapedHtml: string, lang: string): string {
+export function highlightSyntax(source: string, lang: string): string {
   const rules = SYNTAX_RULES[lang];
-  if (!rules || escapedHtml.length > MAX_HIGHLIGHT_INPUT_CHARS)
-    return escapedHtml;
+  if (!rules || source.length > MAX_HIGHLIGHT_INPUT_CHARS)
+    return escapeHtml(source);
 
   const tokens: Token[] = [];
 
   const addTokens = (regex: RegExp, cls: string) => {
     regex.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = regex.exec(escapedHtml)) !== null) {
+    while ((m = regex.exec(source)) !== null) {
       tokens.push({
         start: m.index,
         end: m.index + m[0].length,
@@ -125,11 +125,11 @@ export function highlightSyntax(escapedHtml: string, lang: string): string {
   let result = '';
   let pos = 0;
   for (const t of filtered) {
-    result += escapedHtml.slice(pos, t.start);
-    result += `<span class="${t.cls}">${t.text}</span>`;
+    result += escapeHtml(source.slice(pos, t.start));
+    result += `<span class="${t.cls}">${escapeHtml(t.text)}</span>`;
     pos = t.end;
   }
-  result += escapedHtml.slice(pos);
+  result += escapeHtml(source.slice(pos));
   return result;
 }
 

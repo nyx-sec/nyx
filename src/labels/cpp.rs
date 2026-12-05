@@ -17,7 +17,15 @@ pub static RULES: &[LabelRule] = &[
         case_sensitive: false,
     },
     LabelRule {
-        matchers: &["std::cin", "std::getline", "fgets", "scanf", "gets"],
+        matchers: &["std::cin", "std::getline"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    // The C stdio readers and their wide and bounds-checked twins.  `read`
+    // stays C only: in C++ it is mostly `std::istream::read(buf, n)`, whose
+    // buffer is arg 0, not the `read(fd, buf, n)` arg 1.
+    LabelRule {
+        matchers: super::c::STDIO_INPUT_SOURCES,
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -167,37 +175,8 @@ pub static GATED_SINKS: &[SinkGate] = &[
         dangerous_kwargs: &[],
         activation: GateActivation::ValueMatch,
     },
-    // Format-string sinks: only the format parameter is dangerous. Tainted
-    // data arguments paired with a literal format string are not format-string
-    // vulnerabilities.
-    SinkGate {
-        callee_matcher: "printf",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::FMT_STRING),
-        case_sensitive: false,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "fprintf",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::FMT_STRING),
-        case_sensitive: false,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
+    // The format-string gates of the printf family are shared with C:
+    // `c::PRINTF_FORMAT_GATES`.
     SinkGate {
         callee_matcher: "execv",
         arg_index: 1,
@@ -330,8 +309,7 @@ pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
     ("getline", &[1]),
     // std::getline(stream, str), str receives input
     ("std::getline", &[1]),
-    ("fgets", &[0]),
-    ("gets", &[0]),
+    // The C stdio readers come from `c::STDIO_INPUT_OUTPUT_PARAMS`.
     ("recv", &[1]),
     ("recvfrom", &[1]),
     #[cfg(not(feature = "dynamic"))]
@@ -343,17 +321,3 @@ pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
 
 // Arg-to-arg propagations (`snprintf`, `strcat`, `memcpy`, `inet_pton`, ...)
 // are shared with C: see `c::ARG_PROPAGATIONS` and `labels::arg_propagation`.
-#[cfg(feature = "dynamic")]
-/// Arg-to-arg taint propagation for known C++ functions.
-pub static ARG_PROPAGATIONS: &[super::ArgPropagation] = &[
-    super::ArgPropagation {
-        callee: "inet_pton",
-        from_args: &[1],
-        to_args: &[2],
-    },
-    super::ArgPropagation {
-        callee: "inet_aton",
-        from_args: &[0],
-        to_args: &[1],
-    },
-];

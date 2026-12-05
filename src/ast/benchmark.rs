@@ -1,7 +1,12 @@
 //! Measure individual parse stages while the parsed source's thread-local guard is in scope.
 
-use super::{Config, ParsedFile, ParsedSource, Path, TaintSuppressionCtx};
+use super::parsed_file::ParsedFile;
+use super::source::ParsedSource;
+use super::suppression::TaintSuppressionCtx;
+use crate::commands::scan::Diag;
+use crate::utils::Config;
 use std::hint::black_box;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn source<'a>(bytes: &'a [u8], path: &'a Path) -> ParsedSource<'a> {
@@ -79,10 +84,7 @@ pub fn fused_stages(
     let suppression = TaintSuppressionCtx::build(&parsed, &taint_diags);
     let _filtered: Vec<_> = ast_findings
         .into_iter()
-        .filter(|d| {
-            !suppression.should_suppress(&d.id, d.line)
-                && !suppression.is_redundant_ast_pattern(&d.id, d.line)
-        })
+        .filter(|d| suppression.keeps(&parsed, d))
         .collect();
     let t_suppr = s_suppr.elapsed();
 
@@ -107,4 +109,110 @@ pub fn fused_stages(
         ],
         lower_breakdown,
     ))
+}
+
+/// Benchmark/test hook: parse `bytes` and run only the AST pattern-query pass.
+///
+/// Isolates the query pass — the combined-vs-legacy traversal switchable via
+/// `NYX_DISABLE_QUERY_COMBINE` — from the rest of the per-file pipeline so a
+/// criterion bench can measure it directly. Returns an empty vec for binary
+/// files / unsupported languages.
+#[doc(hidden)]
+pub fn bench_run_ast_queries(bytes: &[u8], path: &Path, cfg: &Config) -> Vec<Diag> {
+    match ParsedSource::try_new(bytes, path, None) {
+        Ok(Some(source)) => source.run_ast_queries(cfg),
+        _ => Vec::new(),
+    }
+}
+
+/// Benchmark hook isolating the node-text extraction path: parse `bytes` (which
+/// installs the [`crate::cfg::ValidSourceGuard`] fast path) then decode every
+/// node's text via `slice_str`, returning a checksum of the total decoded
+/// length. Exercises exactly the `from_utf8` / `str::get` primitive that the
+/// pre-validated source cache optimises. `NYX_DISABLE_SRC_STR_CACHE=1` forces
+/// the checked baseline for a single-binary A/B. Returns 0 for binary /
+/// unsupported files.
+#[doc(hidden)]
+pub fn bench_node_text_walk(bytes: &[u8], path: &Path) -> usize {
+    let Ok(Some(source)) = ParsedSource::try_new(bytes, path, None) else {
+        return 0;
+    };
+    fn walk(n: tree_sitter::Node, code: &[u8], total: &mut usize) {
+        if let Some(s) = crate::cfg::slice_str(code, n.start_byte(), n.end_byte()) {
+            *total = total.wrapping_add(s.len());
+        }
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            walk(child, code, total);
+        }
+    }
+    let mut total = 0usize;
+    walk(source.tree.root_node(), source.bytes, &mut total);
+    total
+}
+
+/// Production-equivalent fused-path stage timing.
+///
+/// Returns `[parse+CFG, shared_lower, taint_flow, build_eligible,
+///           ast_queries, suppression, auth, run_cfg_state]` in µs, plus
+/// the per-substage breakdown of `shared_lower` from the thread-local
+/// timers in `taint::perf_lower_timings_*`.
+///
+/// Mirrors `analyse_file_fused`'s control flow so each chunk is timed
+/// without the double-lowering overcount that `perf_stage_breakdown`
+/// suffers (the latter calls `run_cfg_analyses` and
+/// `extract_ssa_artifacts` separately, both of which lower).
+#[doc(hidden)]
+pub fn perf_stage_breakdown_fused(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    global_summaries: Option<&crate::summary::GlobalSummaries>,
+    scan_root: Option<&Path>,
+) -> Option<([u128; 8], [u128; 7])> {
+    let (stages, lower) = fused_stages(bytes, path, cfg, global_summaries, scan_root)?;
+    Some((stages.map(|time| time.as_micros()), lower))
+}
+
+/// Diagnostic stage-timing helper for the perf audit.
+///
+/// Times each stage of pass 2 internally and returns µs counts.  Returns
+/// `None` for unsupported languages.  Not used in production, just for
+/// `tests/perf_breakdown.rs` to attribute time inside `run_rules_on_bytes`
+/// without touching the hot path.
+#[doc(hidden)]
+pub fn perf_stage_breakdown(
+    bytes: &[u8],
+    path: &Path,
+    cfg: &Config,
+    global_summaries: Option<&crate::summary::GlobalSummaries>,
+    scan_root: Option<&Path>,
+) -> Option<[u128; 6]> {
+    use std::time::Instant;
+    let s_parse = Instant::now();
+    let source = ParsedSource::try_new(bytes, path, scan_root).ok()??;
+    let parsed = ParsedFile::from_source(source, cfg);
+    let t_parse_cfg = s_parse.elapsed().as_micros();
+
+    let s_taint = Instant::now();
+    let taint = parsed.run_cfg_analyses(cfg, global_summaries, scan_root);
+    let t_taint = s_taint.elapsed().as_micros();
+
+    let s_suppr = Instant::now();
+    let _ = TaintSuppressionCtx::build(&parsed, &taint);
+    let t_suppr = s_suppr.elapsed().as_micros();
+
+    let s_ast = Instant::now();
+    let _ast_findings = parsed.source.run_ast_queries(cfg);
+    let t_ast = s_ast.elapsed().as_micros();
+
+    let s_auth = Instant::now();
+    let _ = parsed.run_auth_analyses(cfg, global_summaries, scan_root);
+    let t_auth = s_auth.elapsed().as_micros();
+
+    let s_ssa = Instant::now();
+    let _ = parsed.extract_ssa_artifacts(global_summaries, scan_root, cfg.module_graph.as_deref());
+    let t_ssa = s_ssa.elapsed().as_micros();
+
+    Some([t_parse_cfg, t_taint, t_suppr, t_ast, t_auth, t_ssa])
 }
