@@ -1,0 +1,276 @@
+//! Resolve single-path std::fs inspection and directory creation calls.
+use super::fast_kind::FastKind;
+use super::helpers::node_str;
+use crate::rust_resolve::{RustUseMap, parse_scope_uses_tracking_conditions};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use tree_sitter::Node;
+
+#[derive(Default)]
+struct Names {
+    parent: Option<usize>,
+    uses: RustUseMap,
+    blocked: HashMap<String, usize>,
+}
+
+thread_local! {
+    static CALLS: RefCell<HashSet<usize>> = RefCell::default();
+}
+
+pub(super) struct Scope(HashSet<usize>);
+
+impl Scope {
+    pub(super) fn enter(root: Node, code: &[u8]) -> Self {
+        Self(CALLS.replace(collect(root, code)))
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CALLS.replace(std::mem::take(&mut self.0));
+    }
+}
+
+pub(super) fn is_path_sink(call: Node) -> bool {
+    CALLS.with_borrow(|calls| calls.contains(&call.id()))
+}
+
+impl Names {
+    fn new(node: Node, code: &[u8], parent: Option<usize>) -> Self {
+        let mut conditional = BTreeSet::new();
+        let mut uses = parse_scope_uses_tracking_conditions(code, node, Some(&mut conditional));
+        // A raw identifier binds the ordinary spelling as well.
+        if uses
+            .aliases
+            .iter()
+            .any(|(alias, path)| alias.contains("r#") || path.contains("r#"))
+        {
+            uses.aliases = uses
+                .aliases
+                .into_iter()
+                .map(|(alias, path)| {
+                    (
+                        alias.trim_start_matches("r#").to_owned(),
+                        path.replace("r#", ""),
+                    )
+                })
+                .collect();
+        }
+        let blocked = conditional
+            .into_iter()
+            .map(|name| (name.trim_start_matches("r#").to_owned(), 0))
+            .collect();
+        Self {
+            parent,
+            uses,
+            blocked,
+        }
+    }
+
+    fn block_pattern(&mut self, pattern: Node, code: &[u8], start: usize) {
+        let mut parts = vec![pattern];
+        while let Some(p) = parts.pop() {
+            if matches!(p.fkind(), "identifier" | "shorthand_field_identifier") {
+                if let Some(name) = spelling(p, code) {
+                    let pos = self.blocked.entry(name.to_owned()).or_insert(start);
+                    *pos = (*pos).min(start);
+                }
+            } else if p.fkind() == "match_pattern" {
+                parts.extend(p.named_child(0));
+            } else if p.fkind() == "parameter" {
+                parts.extend(p.child_by_field_name("pattern"));
+            } else {
+                parts.extend(p.named_children(&mut p.walk()));
+            }
+        }
+    }
+}
+
+fn spelling<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    node_str(node, code).map(|s| s.trim_start_matches("r#"))
+}
+
+fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
+    if !root.utf8_text(code).is_ok_and(|text| {
+        ["metadata", "read_dir", "read_link", "create_dir"]
+            .iter()
+            .any(|word| text.contains(word))
+    }) {
+        return HashSet::new();
+    }
+    let mut names = vec![Names::default()];
+    let mut calls = Vec::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((n, mut scope)) = pending.pop() {
+        let declared = match n.fkind() {
+            "extern_crate_declaration" => n
+                .child_by_field_name("alias")
+                .or_else(|| n.child_by_field_name("name")),
+            "mod_item"
+            | "type_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "function_item"
+            | "function_signature_item"
+            | "const_item"
+            | "static_item"
+            | "type_parameter"
+            | "const_parameter" => n.child_by_field_name("name"),
+            _ => None,
+        };
+        if let Some(name) = declared.and_then(|id| spelling(id, code)) {
+            names[scope].blocked.insert(name.to_owned(), 0);
+        }
+        match n.fkind() {
+            "source_file" | "block" | "function_item" | "impl_item" | "trait_item"
+            | "closure_expression" | "match_arm" | "for_expression" | "if_expression"
+            | "while_expression" => {
+                names.push(Names::new(n, code, Some(scope)));
+                scope = names.len() - 1;
+            }
+            "declaration_list" if n.parent().is_some_and(|p| p.fkind() == "mod_item") => {
+                names.push(Names::new(n, code, None));
+                scope = names.len() - 1;
+            }
+            "call_expression" => calls.push((n, scope)),
+            "use_declaration" => continue,
+            _ => {}
+        }
+        let pattern = match n.fkind() {
+            "let_declaration" | "parameter" | "let_condition" | "match_arm" | "for_expression" => {
+                n.child_by_field_name("pattern")
+            }
+            "closure_parameters" => Some(n),
+            _ => None,
+        };
+        if let Some(pattern) = pattern {
+            let start = if n.fkind() == "let_declaration" {
+                n.end_byte()
+            } else {
+                0
+            };
+            names[scope].block_pattern(pattern, code, start);
+        }
+        pending.extend(n.named_children(&mut n.walk()).map(|child| (child, scope)));
+    }
+    calls
+        .into_iter()
+        .filter(|&(n, scope)| resolved_call(n, scope, &names, code).is_some())
+        .map(|(n, _)| n.id())
+        .collect()
+}
+
+// An explicit import is resolved where it was declared. A nested module starts
+// a fresh namespace, and a local binding can shadow an imported function.
+fn binding<'a>(
+    names: &'a [Names],
+    mut scope: usize,
+    name: &str,
+    pos: usize,
+) -> Option<(usize, &'a str)> {
+    for _ in 0..64 {
+        let here = &names[scope];
+        if here.blocked.get(name).is_some_and(|&start| start <= pos) {
+            return None;
+        }
+        if let Some(path) = here.uses.aliases.get(name) {
+            return Some((scope, path));
+        }
+        if !here.uses.wildcards.is_empty() {
+            return None;
+        }
+        if let Some(parent) = here.parent {
+            scope = parent;
+        } else {
+            return (name == "std").then_some((scope, "std"));
+        }
+    }
+    None
+}
+
+fn resolved_call(call: Node, scope: usize, names: &[Names], code: &[u8]) -> Option<()> {
+    let mut node = call.child_by_field_name("function")?;
+    if node.fkind() == "generic_function" {
+        node = node.child_by_field_name("function")?;
+    }
+    let mut segments = smallvec::SmallVec::<[&str; 3]>::new();
+    let absolute = loop {
+        match node.fkind() {
+            "identifier" => {
+                segments.push(spelling(node, code)?);
+                break false;
+            }
+            "scoped_identifier" if segments.len() < 3 => {
+                segments.push(spelling(node.child_by_field_name("name")?, code)?);
+                let Some(parent) = node.child_by_field_name("path") else {
+                    break true;
+                };
+                node = parent;
+            }
+            _ => return None,
+        }
+    };
+    let (&head, tail) = segments.split_last()?;
+    if absolute && head != "std" {
+        return None;
+    }
+    let (scope, base) = binding(names, scope, head, call.start_byte())?;
+    let leaf = match (base, tail) {
+        ("std", [leaf, "fs"]) | ("std::fs", [leaf]) => leaf,
+        (path, []) => path.strip_prefix("std::fs::")?,
+        _ => return None,
+    };
+    if binding(names, scope, "std", 0)?.1 != "std" {
+        return None;
+    }
+    matches!(
+        leaf,
+        "metadata"
+            | "symlink_metadata"
+            | "read_dir"
+            | "read_link"
+            | "create_dir"
+            | "create_dir_all"
+    )
+    .then_some(())
+}
+
+pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
+    CALLS.with_borrow(|calls| {
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let primary = super::rust_collections::statement_value(root, code);
+        let mut sinks = Vec::new();
+        let mut pending = vec![root];
+        while let Some(n) = pending.pop() {
+            if calls.contains(&n.id()) && Some(n) != primary {
+                sinks.push(n);
+            }
+            if matches!(
+                n.fkind(),
+                "block"
+                    | "if_expression"
+                    | "match_expression"
+                    | "loop_expression"
+                    | "while_expression"
+                    | "for_expression"
+                    | "closure_expression"
+                    | "function_item"
+                    | "macro_invocation"
+                    | "async_block"
+                    | "const_block"
+            ) || (n.fkind() == "binary_expression"
+                && n.child_by_field_name("operator")
+                    .is_some_and(|op| matches!(op.fkind(), "&&" | "||")))
+            {
+                continue;
+            }
+            pending.extend(n.named_children(&mut n.walk()));
+        }
+        sinks.reverse();
+        sinks
+    })
+}

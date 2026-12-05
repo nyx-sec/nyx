@@ -1224,6 +1224,16 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
+            if lang == "rust"
+                && rust_fs::is_path_sink(cn)
+                && scope.and_then(|s| rust_collections::statement_value(s, code)) == Some(cn)
+            {
+                matches.push(crate::labels::GateMatch {
+                    label: DataLabel::Sink(Cap::FILE_IO),
+                    payload_args: &[0],
+                    object_destination_fields: &[],
+                });
+            }
             if lang == "go"
                 && matches!(gate_callee_text.rsplit('.').next(), Some("Set" | "Add"))
                 && go_http::redirects_response(cn, code).is_some()

@@ -106,6 +106,7 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
 ) -> Option<NodeIndex> {
     let nested_sinks = match lang {
         "python" => python_pathlib::nested_path_sinks(ast, code),
+        "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
         "go" => language::go::mixed_go_template_sinks(
             ast,

@@ -814,3 +814,168 @@ pub trait Render { fn Html(value: String) -> String; }"#,
         ]
     );
 }
+
+#[test]
+fn filesystem_path_calls_use_the_visible_import_and_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, imports, body, report) in [
+        (
+            "qualified",
+            "",
+            "match std::fs::metadata(&path) { _ => () }",
+            true,
+        ),
+        (
+            "module",
+            "use std::fs;",
+            "fs::symlink_metadata(path);",
+            true,
+        ),
+        (
+            "module_alias",
+            "use std::fs as disk;",
+            "disk::read_dir(path);",
+            true,
+        ),
+        (
+            "direct_alias",
+            "use std::fs::{read_link as target};",
+            "target(path);",
+            true,
+        ),
+        (
+            "block",
+            "",
+            "{ use std::fs::create_dir; create_dir(path); }",
+            true,
+        ),
+        (
+            "absolute",
+            "",
+            "::std::fs::create_dir_all(&path).unwrap();",
+            true,
+        ),
+        (
+            "constant",
+            "use std::fs;",
+            "fs::metadata(\"/srv/catalog\"); record(path);",
+            false,
+        ),
+        ("lookalike", "", "project::std::fs::read_dir(path);", false),
+        ("unimported", "", "fs::metadata(path);", false),
+        (
+            "sibling_import",
+            "mod a { use std::fs; }",
+            "fs::metadata(path);",
+            false,
+        ),
+        (
+            "module_shadow",
+            "use std::fs;",
+            "{ use project::fs; fs::read_link(path); }",
+            false,
+        ),
+        (
+            "std_shadow",
+            "mod std { pub mod fs {} }",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "value_shadow",
+            "use std::fs::metadata;",
+            "let metadata = record; metadata(path);",
+            false,
+        ),
+        (
+            "sibling_argument",
+            "",
+            "record_pair(path, std::fs::metadata(\"catalog\"));",
+            false,
+        ),
+        (
+            "outer_argument",
+            "",
+            "record_pair(std::fs::metadata(\"catalog\"), path);",
+            false,
+        ),
+        (
+            "nested",
+            "",
+            "record_pair(1, std::fs::metadata(path));",
+            true,
+        ),
+        (
+            "chain",
+            "",
+            "let ok = std::fs::metadata(&path).is_ok();",
+            true,
+        ),
+        (
+            "raw_shadow",
+            "use local as r#std;",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "qualified_tokens",
+            "",
+            "std :: fs :: r#metadata(&path);",
+            true,
+        ),
+        (
+            "raw_import",
+            "use std::fs::{self as r#disk};",
+            "disk::read_dir(path);",
+            true,
+        ),
+        (
+            "conditional",
+            "#[cfg(feature = \"disk\")] use std::fs;",
+            "fs::metadata(path);",
+            false,
+        ),
+        (
+            "parameter",
+            "use std::fs::metadata;",
+            "fn local(metadata: fn(String), path: String) { metadata(path); } local(record, path);",
+            false,
+        ),
+        (
+            "sibling_block",
+            "",
+            "{ use std::fs; } { fs::metadata(path); }",
+            false,
+        ),
+        ("glob", "use local::*;", "std::fs::read_link(path);", false),
+        (
+            "unexecuted",
+            "",
+            "let thunk = || std::fs::read_dir(\"catalog\"); record(path);",
+            false,
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        let code = format!(
+            "{imports}\nfn handle(r: &local::WebRequest) -> local::Reply {{ let path = r.param(\"entry\"); {body} unimplemented!() }}"
+        );
+        std::fs::write(dir.path().join(&file), code).unwrap();
+        if report {
+            expected.insert(file);
+        }
+    }
+    let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}
