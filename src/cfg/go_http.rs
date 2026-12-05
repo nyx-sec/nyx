@@ -228,25 +228,31 @@ impl<'a> Response<'a> {
                 continue;
             }
             // A straight-line if arm ending in return cannot reach the header.
-            if n.fkind() == "block"
-                && root.fkind() == "if_statement"
-                && n.parent() == Some(root)
-                && let Some(list) = n.named_child(0).filter(|n| n.fkind() == "statement_list")
-            {
-                let mut cursor = list.walk();
-                let mut stmts = list.named_children(&mut cursor).filter(|c| !c.is_extra());
-                if stmts
-                    .find(|s| s.fkind() != "expression_statement")
-                    .is_some_and(|s| s.fkind() == "return_statement")
-                    && stmts.next().is_none()
-                {
-                    continue;
-                }
+            if n.parent() == Some(root) && simple_return_arm(n) {
+                continue;
             }
             stack.extend(n.named_children(&mut n.walk()));
         }
         false
     }
+}
+
+pub(super) fn simple_return_arm(block: Node) -> bool {
+    if block.fkind() != "block" || !block.parent().is_some_and(|p| p.fkind() == "if_statement") {
+        return false;
+    }
+    let Some(list) = block
+        .named_child(0)
+        .filter(|n| n.fkind() == "statement_list")
+    else {
+        return false;
+    };
+    let mut cursor = list.walk();
+    let mut stmts = list.named_children(&mut cursor).filter(|n| !n.is_extra());
+    stmts
+        .find(|s| s.fkind() != "expression_statement")
+        .is_some_and(|s| s.fkind() == "return_statement")
+        && stmts.next().is_none()
 }
 
 fn informational(status: Node, code: &[u8]) -> bool {

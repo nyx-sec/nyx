@@ -1,5 +1,5 @@
 //! HTML output from unescaped Go text templates.
-use super::go_http::{header_write, only_child, selector_call, string_literal};
+use super::go_http::{header_write, only_child, selector_call, simple_return_arm, string_literal};
 use super::{BodyCfg, Cap, DataLabel, find_call_node, go_imports};
 use crate::patterns::go_jwt::{Binding, sole_binding, sole_local_binding};
 use std::collections::HashMap;
@@ -19,7 +19,9 @@ fn argument(call: Node, index: usize) -> Option<Node> {
 fn printed_field(body: &str) -> Option<&str> {
     let (_, after) = body.split_once("{{")?;
     let (action, tail) = after.split_once("}}")?;
-    let field = action.trim().strip_prefix('.')?;
+    let field = action
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .strip_prefix('.')?;
     if tail.contains("{{") || !field.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
@@ -46,7 +48,11 @@ impl<'t> Bindings<'t, '_> {
         if ident.kind() != "identifier" || self.uses.get(text)?.len() != 2 {
             return None;
         }
-        match sole_binding(ident, text, ident, self.code)? {
+        self.binding_value(ident)
+    }
+
+    fn binding_value(&self, ident: Node<'t>) -> Option<Node<'t>> {
+        match sole_binding(ident, name(ident, self.code)?, ident, self.code)? {
             Binding::Value(value) | Binding::Result(value, 0) => Some(value),
             _ => None,
         }
@@ -80,64 +86,68 @@ impl<'t> Bindings<'t, '_> {
         Some((template_name, printed_field(template_text)?))
     }
 
-    fn data_matches(&self, data: Node<'t>, field: &str) -> Option<()> {
-        let code = self.code;
-        if field.is_empty()
-            && data.kind() == "identifier"
-            && let Some(Binding::Param(ty) | Binding::Declared(ty)) =
-                sole_local_binding(data, name(data, code)?, code)
-            && ty.kind() == "type_identifier"
-            && name(ty, code) == Some("string")
-        {
-            return Some(());
-        }
-        let value = if data.kind() == "identifier" {
-            self.value(data)?
-        } else {
-            data
-        };
-        let ty = value.child_by_field_name("type")?;
-        if value.kind() != "composite_literal" || ty.kind() != "struct_type" {
+    fn parameter(&self, function: Node<'t>, ty_name: &str, pointer: bool) -> Option<Node<'t>> {
+        let parameters = function.child_by_field_name("parameters")?;
+        let mut cursor = parameters.walk();
+        let mut matching = parameters.named_children(&mut cursor).filter_map(|param| {
+            let mut ty = param.child_by_field_name("type")?;
+            if pointer {
+                (ty.kind() == "pointer_type").then_some(())?;
+                ty = only_child(ty)?;
+            }
+            if ty.kind() != "qualified_type"
+                || name(ty.child_by_field_name("name")?, self.code)? != ty_name
+                || !self.imported(ty.child_by_field_name("package")?, self.http_pkg)
+            {
+                return None;
+            }
+            param.child_by_field_name("name")
+        });
+        let id = matching.next()?;
+        if matching.next().is_some() {
             return None;
         }
-        let decl = only_child(only_child(ty)?)?;
-        let first = decl.child_by_field_name("name")?;
-        let mut fields = decl.walk();
-        if decl.children_by_field_name("name", &mut fields).count() != 1
-            || decl.child_by_field_name("type")?.kind() != "type_identifier"
-            || name(decl.child_by_field_name("type")?, code) != Some("string")
-        {
-            return None;
-        }
-        (field.is_empty()
-            || (name(first, code) == Some(field) && field.chars().next()?.is_uppercase()))
-        .then_some(())
+        matches!(
+            sole_local_binding(id, name(id, self.code)?, self.code)?,
+            Binding::Param(_)
+        )
+        .then_some(id)
     }
 
-    fn serves_html(&self, writer: Node, call: Node) -> Option<()> {
-        let code = self.code;
-        let id = name(writer, code)?;
-        let Binding::Param(ty) = sole_local_binding(writer, id, code)? else {
-            return None;
+    /// Find the first use that can commit or expose the writer on a path
+    /// reaching the following statements. A straight-line error arm exits.
+    fn response_call(&self, function: Node<'t>) -> Option<Node<'t>> {
+        let writer = self.parameter(function, "ResponseWriter", false)?;
+        let list = only_child(function.child_by_field_name("body")?)?;
+        let mut stack = vec![list];
+        let owner = loop {
+            let node = stack.pop()?;
+            if node.kind() == "identifier" && name(node, self.code) == name(writer, self.code) {
+                break node;
+            }
+            if node.kind() == "block"
+                && node.parent().and_then(|p| p.parent()) == Some(list)
+                && simple_return_arm(node)
+            {
+                continue;
+            }
+            let start = stack.len();
+            stack.extend(node.named_children(&mut node.walk()));
+            stack[start..].reverse();
         };
-        if ty.kind() != "qualified_type"
-            || name(ty.child_by_field_name("name")?, code) != Some("ResponseWriter")
-            || !self.imported(ty.child_by_field_name("package")?, self.http_pkg)
-        {
-            return None;
-        }
-        let statement = call.parent()?;
+        let statement = std::iter::successors(owner.parent(), |n| n.parent())
+            .find(|n| n.parent() == Some(list))?;
         if statement.kind() != "expression_statement" {
             return None;
         }
-        let prior =
-            std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
-                .find(|n| !n.is_extra())?;
-        let header = only_child(prior)?;
-        let (owner, key, content) = header_write(header, code)?;
-        let mime = string_literal(content, code)?.split(';').next()?.trim();
-        if selector_call(header, code)?.1 != "Set"
-            || name(owner, code) != Some(id)
+        let header = only_child(statement)?;
+        let (receiver, key, value) = header_write(header, self.code)?;
+        let mime = string_literal(value, self.code)?
+            .split(';')
+            .next()?
+            .trim_matches([' ', '\t']);
+        if owner != receiver
+            || selector_call(header, self.code)?.1 != "Set"
             || !key.eq_ignore_ascii_case("content-type")
             || !["text/html", "application/xhtml+xml"]
                 .iter()
@@ -145,38 +155,179 @@ impl<'t> Bindings<'t, '_> {
         {
             return None;
         }
-        // A response can already have committed its headers. A prior use of
-        // this writer is harmless here only in a branch that exits the handler.
-        for site in self.uses.get(id)? {
-            if site.start_byte() >= owner.start_byte() || site.end_byte() <= ty.start_byte() {
-                continue;
+        let next =
+            std::iter::successors(statement.next_named_sibling(), |n| n.next_named_sibling())
+                .find(|n| !n.is_extra())?;
+        let call = only_child(next)?;
+        (next.kind() == "expression_statement"
+            && name(argument(call, 0)?, self.code) == name(writer, self.code))
+        .then_some(call)
+    }
+
+    fn rendered_value(&self, data: Node<'t>, field: &str) -> Option<Node<'t>> {
+        let value = if data.kind() == "identifier" {
+            let value = self.binding_value(data)?;
+            if value.kind() != "composite_literal" {
+                return field.is_empty().then_some(data);
             }
-            let mut n = *site;
-            loop {
-                let parent = n.parent()?;
-                if matches!(
-                    parent.kind(),
-                    "func_literal" | "function_declaration" | "method_declaration"
-                ) {
-                    return None;
+            (self.uses.get(name(data, self.code)?)?.len() == 2).then_some(())?;
+            value
+        } else {
+            data
+        };
+        if value.kind() != "composite_literal" {
+            return field.is_empty().then_some(value);
+        }
+        let ty = value.child_by_field_name("type")?;
+        if ty.kind() != "struct_type" {
+            return None;
+        }
+        let decl = only_child(only_child(ty)?)?;
+        let member = name(decl.child_by_field_name("name")?, self.code)?;
+        if member == "_"
+            || decl
+                .children_by_field_name("name", &mut decl.walk())
+                .count()
+                != 1
+            || (!field.is_empty() && (field != member || !field.chars().next()?.is_uppercase()))
+        {
+            return None;
+        }
+        let elem = only_child(value.child_by_field_name("body")?)?;
+        match elem.kind() {
+            "literal_element" => only_child(elem),
+            "keyed_element" if name(elem.child_by_field_name("key")?, self.code)? == member => {
+                only_child(elem.child_by_field_name("value")?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The selected runtime value must carry the request string itself.
+    /// Aggregate taint can also come from a lookup key or a conversion.
+    fn request_text(&self, mut value: Node<'t>, request: Node<'t>) -> Option<()> {
+        for _ in 0..8 {
+            value = crate::patterns::go_jwt::unparen(value);
+            match value.kind() {
+                "identifier" => value = self.binding_value(value)?,
+                "binary_expression" if value.child_by_field_name("operator")?.kind() == "+" => {
+                    let left = value.child_by_field_name("left")?;
+                    let right = value.child_by_field_name("right")?;
+                    value = if string_literal(left, self.code).is_some() {
+                        right
+                    } else if string_literal(right, self.code).is_some() {
+                        left
+                    } else {
+                        return None;
+                    };
                 }
-                if parent.kind() == "block"
-                    && parent.end_byte() <= prior.start_byte()
-                    && parent.parent().is_some_and(|p| p.kind() == "if_statement")
-                    && only_child(parent)
-                        .and_then(|list| {
-                            list.named_children(&mut list.walk())
-                                .filter(|node| !node.is_extra())
-                                .last()
-                        })
-                        .is_some_and(|last| last.kind() == "return_statement")
-                {
-                    break;
-                }
-                n = parent;
+                _ => break,
             }
         }
-        Some(())
+        let base = self.request_receiver(value)?;
+        let id = name(request, self.code)?;
+        if base.kind() != "identifier" || name(base, self.code)? != id {
+            return None;
+        }
+        // A helper or a write through a request alias may have replaced its data.
+        self.uses
+            .get(id)?
+            .iter()
+            .filter(|site| {
+                site.start_byte() > request.end_byte() && site.start_byte() < base.start_byte()
+            })
+            .all(|site| {
+                site.parent().is_some_and(|p| {
+                    p.kind() == "selector_expression"
+                        && p.child_by_field_name("field")
+                            .and_then(|f| name(f, self.code))
+                            == Some("Method")
+                }) || std::iter::successors(site.parent(), |n| n.parent())
+                    .take(7)
+                    .any(|n| self.request_receiver(n) == Some(*site))
+            })
+            .then_some(())
+    }
+    /// Unknown uses of Method can restrict execution to HEAD, whose response
+    /// never carries a body. A top-level early return must leave a body method.
+    fn permits_body(&self, request: Node, call: Node) -> bool {
+        let Some(uses) = name(request, self.code).and_then(|id| self.uses.get(id)) else {
+            return false;
+        };
+        let list = call.parent().and_then(|s| s.parent());
+        uses.iter()
+            .filter(|n| n.start_byte() < call.start_byte())
+            .all(|id| {
+                let Some(method) = id.parent().filter(|p| {
+                    p.kind() == "selector_expression"
+                        && p.child_by_field_name("field")
+                            .and_then(|f| name(f, self.code))
+                            == Some("Method")
+                }) else {
+                    return true;
+                };
+                let Some(test) = method.parent().filter(|p| p.kind() == "binary_expression") else {
+                    return false;
+                };
+                if !test.parent().is_some_and(|p| {
+                    p.kind() == "if_statement"
+                        && p.parent() == list
+                        && p.child_by_field_name("condition") == Some(test)
+                        && p.child_by_field_name("alternative").is_none()
+                }) || test.child_by_field_name("left") != Some(method)
+                {
+                    return false;
+                }
+                let Some(other) = test.child_by_field_name("right") else {
+                    return false;
+                };
+                match test.child_by_field_name("operator").map(|o| o.kind()) {
+                    Some("==") => {
+                        string_literal(other, self.code).is_some()
+                            || (other
+                                .child_by_field_name("operand")
+                                .is_some_and(|o| self.imported(o, self.http_pkg))
+                                && other
+                                    .child_by_field_name("field")
+                                    .and_then(|f| name(f, self.code))
+                                    == Some("MethodHead"))
+                    }
+                    Some("!=") => string_literal(other, self.code).is_some_and(|s| s != "HEAD"),
+                    _ => false,
+                }
+            })
+    }
+
+    fn request_receiver(&self, value: Node<'t>) -> Option<Node<'t>> {
+        let (receiver, method) = selector_call(value, self.code)?;
+        string_literal(
+            only_child(value.child_by_field_name("arguments")?)?,
+            self.code,
+        )?;
+        let base = match method {
+            "FormValue" | "PostFormValue" | "PathValue" => receiver,
+            "Get" => {
+                let map = if let Some((url, "Query")) = selector_call(receiver, self.code) {
+                    (receiver
+                        .child_by_field_name("arguments")?
+                        .named_child_count()
+                        == 0
+                        && name(url.child_by_field_name("field")?, self.code)? == "URL")
+                        .then_some(())?;
+                    url
+                } else {
+                    matches!(
+                        name(receiver.child_by_field_name("field")?, self.code)?,
+                        "Header" | "Form" | "PostForm"
+                    )
+                    .then_some(())?;
+                    receiver
+                };
+                map.child_by_field_name("operand")?
+            }
+            _ => return None,
+        };
+        Some(base)
     }
 }
 
@@ -205,20 +356,35 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         let Some(function) = root.descendant_for_byte_range(start, end) else {
             continue;
         };
+        if function.child_by_field_name("parameters").is_none() {
+            continue;
+        }
         let mut facts = Bindings {
             code,
             uses: HashMap::new(),
             template_pkg,
             http_pkg,
         };
-        let mut nodes = vec![function];
-        while let Some(node) = nodes.pop() {
+        let mut has_jump = false;
+        for node in crate::patterns::go_jwt::descendants(function) {
+            has_jump |= node.kind() == "goto_statement";
             if node.kind() == "identifier"
                 && let Some(text) = name(node, code)
             {
                 facts.uses.entry(text).or_default().push(node);
             }
-            nodes.extend(node.named_children(&mut node.walk()));
+        }
+        if has_jump {
+            continue;
+        }
+        let Some(response) = facts.response_call(function) else {
+            continue;
+        };
+        let Some(request) = facts.parameter(function, "Request", true) else {
+            continue;
+        };
+        if !facts.permits_body(request, response) {
+            continue;
         }
         for info in body.graph.node_weights_mut() {
             let Some(callee) = info.call.callee.as_deref() else {
@@ -230,12 +396,18 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 continue;
             }
             let (start, end) = info.ast.span;
+            if start > response.start_byte() || end < response.end_byte() {
+                continue;
+            }
             let Some(call) = root
                 .descendant_for_byte_range(start, end)
                 .and_then(|n| find_call_node(n, "go"))
             else {
                 continue;
             };
+            if response != call {
+                continue;
+            }
             let Some((receiver, method)) = selector_call(call, code) else {
                 continue;
             };
@@ -256,8 +428,10 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 continue;
             };
             if args.named_child_count() != payload + 1
-                || !argument(call, 0).is_some_and(|w| facts.serves_html(w, call).is_some())
-                || !argument(call, payload).is_some_and(|d| facts.data_matches(d, field).is_some())
+                || argument(call, payload)
+                    .and_then(|d| facts.rendered_value(d, field))
+                    .and_then(|value| facts.request_text(value, request))
+                    .is_none()
             {
                 continue;
             }

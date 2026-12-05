@@ -462,6 +462,118 @@ fn go_text_template_response_renders_only_the_selected_data() {
             .iter()
             .filter(|d| d.line == 12 && d.id.starts_with("taint-unsanitised-flow"))
             .collect();
-        assert_eq!(!hits.is_empty(), expected, "{label}: {findings:?}");
+        assert_eq!(hits.len(), usize::from(expected), "{label}: {findings:?}");
+        if let Some(finding) = hits.first() {
+            let evidence = finding.evidence.as_ref().unwrap();
+            let source = evidence.source.as_ref().unwrap();
+            let sink = evidence.sink.as_ref().unwrap();
+            let last = evidence.flow_steps.last().unwrap();
+            assert_eq!((source.line, source.col), (7, 10), "{label}");
+            assert_eq!((sink.line, sink.col), (12, 2), "{label}");
+            assert_eq!(
+                (&last.file, last.line, last.col),
+                (&sink.path, sink.line, sink.col)
+            );
+            assert_eq!(source.path, sink.path);
+        }
+    }
+}
+
+#[test]
+fn go_text_template_response_requires_raw_text_and_effective_headers() {
+    let source = r#"package report
+import "net/http"
+import t "text/template"
+func render(w http.ResponseWriter, r *http.Request) {
+ text := r.FormValue("q")
+ view := t.Must(t.New("report").Parse(`Answer: {{.Body}}`))
+ model := struct{ Body string }{text}
+ w.Header().Set("Content-Type", "text/html")
+ view.Execute(w, model)
+}
+"#;
+    let cases = [
+        ("ordinary field", "", "", true),
+        ("query", "r.FormValue", "r.URL.Query().Get", true),
+        ("scalar", "struct{ Body string }{text}", "text", true),
+        ("prefix", "{text}", r#"{"> " + text}"#, true),
+        ("additional read", " model :=", " _ = text\n model :=", true),
+        (
+            "blank",
+            "struct{ Body string }",
+            "struct{ _ string }",
+            false,
+        ),
+        (
+            "lookup",
+            "{text}",
+            r#"{map[string]string{"blue": "sky"}[text]}"#,
+            false,
+        ),
+        ("conversion", "{text}", "{string(text)}", false),
+        ("operator setting", "r.FormValue", "os.Getenv", false),
+        ("invalid action", "{{.Body}}", "{{\u{a0}.Body}}", false),
+        ("deferred header", "w.Header()", "defer w.Header()", false),
+        ("different mime", "text/html", "\u{a0}text/html", false),
+        (
+            "earlier commit",
+            " w.Header()",
+            " w.WriteHeader(204)\n w.Header()",
+            false,
+        ),
+        (
+            "exiting guard",
+            " w.Header()",
+            " if r.Method == \"HEAD\" {w.WriteHeader(204); return}\n w.Header()",
+            true,
+        ),
+        (
+            "branch can break",
+            " w.Header()",
+            " for {if r.Method != \"\" {w.WriteHeader(204); if r.Method == \"HEAD\" {break}; return}; return}\n w.Header()",
+            false,
+        ),
+        (
+            "HEAD only",
+            " w.Header()",
+            " if r.Method != \"HEAD\" {return}\n w.Header()",
+            false,
+        ),
+        (
+            "backward jump",
+            " w.Header()",
+            " goto commit\nbody: {w.Header()",
+            false,
+        ),
+        (
+            "request already edited",
+            " text :=",
+            " r.Form.Set(\"q\", \"fixed\")\n text :=",
+            false,
+        ),
+    ];
+    for (label, from, to, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut code = source.replacen(from, to, 1);
+        match label {
+            "scalar" | "blank" => code = code.replace("{{.Body}}", "{{.}}"),
+            "conversion" => std::fs::write(
+                dir.path().join("types.go"),
+                "package report\ntype string = []byte\n",
+            )
+            .unwrap(),
+            "operator setting" => code = code.replace("import t", "import \"os\"\nimport t"),
+            "backward jump" => {
+                code = code.replace(
+                    "Execute(w, model)",
+                    "Execute(w, model)}; return\ncommit: w.WriteHeader(204); goto body",
+                )
+            }
+            _ => {}
+        }
+        std::fs::write(dir.path().join("report.go"), code).unwrap();
+        let findings = scan_dir(dir.path());
+        let hits = count_by_prefix(&findings, "taint-unsanitised-flow");
+        assert_eq!(hits, usize::from(expected), "{label}: {findings:?}");
     }
 }
