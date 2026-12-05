@@ -49,11 +49,28 @@ struct References<'t> {
 /// A binding and its use may cross a function boundary. Reject a second
 /// declaration, a write or an untracked alias anywhere in the file.
 fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
+    let mut reads = HashSet::new();
+    for_each_projection(root, code, |member, value| {
+        if matches!(
+            value.fkind(),
+            "string" | "number" | "true" | "false" | "null"
+        ) {
+            reads.insert(member.id());
+        }
+    });
+    reads
+}
+
+pub(super) fn for_each_projection<'t>(
+    root: Node<'t>,
+    code: &[u8],
+    mut visit: impl FnMut(Node<'t>, Node<'t>),
+) {
     let mut names: HashMap<&str, References> = HashMap::new();
     let mut members = Vec::new();
     let mut freezes = HashMap::new();
     if root.has_error() || !stable_builtins_except(root, code, |_| false) {
-        return HashSet::new();
+        return;
     }
     for node in descendants(root) {
         match node.fkind() {
@@ -76,25 +93,21 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
             _ => {}
         }
     }
-    members
-        .into_iter()
-        .filter(|member| {
-            let Some(object) = member.child_by_field_name("object") else {
-                return false;
-            };
-            let Some(property) = member
-                .child_by_field_name("property")
-                .and_then(|n| node_str(n, code))
-            else {
-                return false;
-            };
-            let mut path = vec![property];
-            resolve(object, &mut path, &names, &mut freezes, code, 16).is_some_and(|n| {
-                matches!(n.fkind(), "string" | "number" | "true" | "false" | "null")
-            })
-        })
-        .map(|member| member.id())
-        .collect()
+    for member in members {
+        let Some(object) = member.child_by_field_name("object") else {
+            continue;
+        };
+        let Some(property) = member
+            .child_by_field_name("property")
+            .and_then(|node| node_str(node, code))
+        else {
+            continue;
+        };
+        let mut path = vec![property];
+        if let Some(value) = resolve(object, &mut path, &names, &mut freezes, code, 16) {
+            visit(member, value);
+        }
+    }
 }
 
 fn declarator<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>)> {

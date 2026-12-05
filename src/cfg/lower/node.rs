@@ -92,7 +92,17 @@ pub(in crate::cfg) fn push_node<'a>(
         inner_text_span = Some(span);
     }
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
+    let h3_query = matches!(lang, "javascript" | "typescript" | "tsx")
+        .then(|| scope.and_then(js_http_route_proof::h3::source_for))
+        .flatten();
+    if let Some(span) = h3_query {
+        text = js_http_route_proof::h3::SOURCE.to_owned();
+        inner_text_span = Some(span);
+    }
     let mut labels = classify_all(lang, &text, extra);
+    if h3_query.is_some() {
+        labels.push(DataLabel::Source(Cap::all()));
+    }
     if rust_path_call.is_some() {
         labels.push(DataLabel::Sink(Cap::FILE_IO));
     }

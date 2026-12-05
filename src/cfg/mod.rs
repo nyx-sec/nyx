@@ -77,6 +77,7 @@ mod js_host_guard;
 mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
+pub(crate) use js_http_route_proof::h3::SOURCE as H3_QUERY_SOURCE;
 mod js_object_projection;
 mod js_package_calls;
 mod js_returned_records;
