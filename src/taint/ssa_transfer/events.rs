@@ -192,6 +192,22 @@ pub(super) fn reconstruct_flow_path(
 
         match &inst.op {
             SsaOp::Source | SsaOp::Param { .. } | SsaOp::SelfParam | SsaOp::CatchParam => {
+                // A classified source may read a synthetic external, for example
+                // the property name in a browser location read. Taint begins at
+                // the read itself.
+                if ssa.synthetic_externals.contains(&current)
+                    && let Some(read) = steps.last_mut()
+                    && read.cfg_node == origin.node
+                    && !matches!(read.op_kind, FlowStepKind::Sink)
+                    && cfg[origin.node]
+                        .taint
+                        .labels
+                        .iter()
+                        .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+                {
+                    read.op_kind = FlowStepKind::Source;
+                    break;
+                }
                 steps.push(FlowStepRaw {
                     cfg_node: inst.cfg_node,
                     var_name: inst.var_name.clone(),
