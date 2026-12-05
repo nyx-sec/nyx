@@ -1,5 +1,5 @@
 import type { MutableRefObject, ReactNode } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import Sigma from 'sigma';
 import { GraphToolbar } from '../../components/GraphToolbar';
 import { readGraphPalette } from '../../styles';
@@ -124,6 +124,7 @@ export function SigmaGraph({
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
+  const notifyNodeClick = useEffectEvent((node: string) => onNodeClick?.(node));
   const palette = useMemo(() => readGraphPalette(), []);
   const renderGraph = useMemo(
     () => buildSigmaGraph(graph, palette, false),
@@ -160,6 +161,7 @@ export function SigmaGraph({
         settings: {
           allowInvalidContainer: true,
           autoRescale: true,
+          itemSizesReference: 'screen',
           enableEdgeEvents: false,
           renderEdgeLabels: false,
           renderLabels: false,
@@ -204,7 +206,7 @@ export function SigmaGraph({
     };
 
     const handleClickNode = ({ node }: { node: string }) => {
-      onNodeClick?.(node);
+      notifyNodeClick(node);
       const nodeDisplay = renderer.getNodeDisplayData(node);
       if (!nodeDisplay) return;
 
@@ -262,7 +264,7 @@ export function SigmaGraph({
       renderer.kill();
       rendererRef.current = null;
     };
-  }, [graph, onNodeClick, overlayGraph, palette, renderGraph, viewKind]);
+  }, [graph, overlayGraph, palette, renderGraph, viewKind]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -316,11 +318,10 @@ export function SigmaGraph({
           )
         }
       />
-      <div className="graph-surface" ref={containerRef}>
-        {loading ? (
-          <div className="graph-loading-overlay">Computing ELK layout…</div>
-        ) : null}
-      </div>
+      <div className="graph-surface" ref={containerRef} />
+      {loading ? (
+        <div className="graph-loading-overlay">Computing ELK layout…</div>
+      ) : null}
     </div>
   );
 }
