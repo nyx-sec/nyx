@@ -1500,6 +1500,56 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
 }
 
 #[test]
+fn rust_copy_requires_two_sufficient_disjoint_arrays() {
+    let cases = [
+        (
+            "bounded",
+            "let used = n.min(left.len()).min(right.len());",
+            "left.as_ptr()",
+            "used",
+            false,
+        ),
+        (
+            "source_only",
+            "let used = n.min(left.len());",
+            "left.as_ptr()",
+            "used",
+            true,
+        ),
+        ("literal", "", "left.as_ptr()", "2", false),
+        ("too_many", "", "left.as_ptr()", "7", true),
+        ("offset", "", "left.as_ptr().wrapping_add(2)", "2", true),
+        ("overlap", "", "right.as_ptr()", "2", true),
+        ("unchecked", "", "left.as_ptr()", "n", true),
+        (
+            "mutated",
+            "let mut used = 1; used = n;",
+            "left.as_ptr()",
+            "used",
+            true,
+        ),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    for (name, binding, from, count, _) in cases {
+        std::fs::write(root.path().join(format!("{name}.rs")), format!(
+            "fn copy(request: usize) {{ let n: usize = request; let left = [4u16; 6]; let mut right = [0u16; 3]; {binding} unsafe {{ std::ptr::copy_nonoverlapping({from}, right.as_mut_ptr(), {count}); }} }}"
+        )).unwrap();
+    }
+    let findings =
+        common::scan_fixture_dir(root.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, _, warn) in cases {
+        let file = format!("{name}.rs");
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.id == "rs.memory.copy_nonoverlapping" && f.path.ends_with(&file)),
+            warn,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn rust_raw_slice_checks_the_backing_array() {
     let root = tempfile::tempdir().unwrap();
     let cases = [

@@ -232,6 +232,7 @@ enum StandardPath {
     Mem,
     MaybeUninit,
     Slice,
+    Ptr,
     Primitive,
 }
 
@@ -242,6 +243,7 @@ impl StandardPath {
         let second = parts.next();
         parts.next().is_none()
             && match self {
+                Self::Ptr => first == Some("ptr") && second.is_none(),
                 Self::Slice => first == Some("slice") && second.is_none(),
                 Self::Mem => first == Some("mem") && second.is_none(),
                 Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
@@ -569,4 +571,4 @@ pub(crate) fn assumes_fresh_uninit(
 
 #[path = "rust_array_extent.rs"]
 mod array_extent;
-pub(crate) use array_extent::oversized_array_slice;
+pub(crate) use array_extent::{bounded_array_copy, oversized_array_slice};
