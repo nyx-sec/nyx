@@ -29,7 +29,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
 - Rust 1.89+ (edition 2024)
 - Git
-- Node.js and npm to build the browser UI under `frontend/`. CI uses Node 20.
+- Node.js and npm to build the browser UI under `frontend/`. CI uses Node 24.
 
 ### Building
 
