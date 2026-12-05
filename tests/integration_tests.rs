@@ -2490,6 +2490,68 @@ void check(const char *input) {
     }
 }
 
+#[test]
+fn c_printf_keeps_unresolved_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let headers = "#include <stdio.h>\n#include <string.h>\n";
+    let body = "void render(void) {\n char row[32];\n strcpy(row, \"ready\");\n printf(row);\n}\n";
+    std::fs::write(
+        dir.path().join("display.h"),
+        "#define strcpy display_copy\n",
+    )
+    .unwrap();
+    for (name, source) in [
+        (
+            "included.c",
+            format!("{headers}#include \"display.h\"\n{body}"),
+        ),
+        (
+            "macro.c",
+            format!("{headers}#define printf(x) display_write(x)\n{body}"),
+        ),
+        (
+            "escaped.c",
+            format!(
+                "{headers}void publish(char *);\n{}",
+                body.replace(" strcpy", " publish(row);\n strcpy")
+            ),
+        ),
+        (
+            "static.c",
+            format!("{headers}{}", body.replace(" char row", " static char row")),
+        ),
+        (
+            "overload.cpp",
+            format!(
+                "#include <stdio.h>\nstruct Mark {{ ~Mark(); }};\nMark strcpy(char *, const char *, Mark = {{}});\n{body}"
+            ),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.ends_with(".memory.printf_no_fmt"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = [
+        "included.c",
+        "macro.c",
+        "escaped.c",
+        "static.c",
+        "overload.cpp",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    assert_eq!(found, expected);
+}
+
 /// String lengths drive copy bounds.  A copy sized from `strlen` of a
 /// buffer whose contents are known (a literal, a fill and terminator, a
 /// `snprintf`) is checked against the destination.  Lengths the analysis
