@@ -17,7 +17,7 @@ use crate::cfg::expressions::numeric_values::{
     collect_format_macro_method_idents, collect_numeric_confined_value_idents,
 };
 use crate::cfg::expressions::strings::{lead_ident_of, template_prefix_of, url_operand_nodes};
-use crate::cfg::language::go::go_writer_arg_is_non_response;
+use crate::cfg::language::go::{go_writer_arg_is_non_response, go_writes_to_fresh_digest};
 use crate::cfg::language::java_types::{
     html_escape_only_sink_or_non_sink, java_empty_generic_map_constructor,
     java_statement_add_batch, java_veto_non_reflective_lookup,
@@ -1900,8 +1900,11 @@ pub(in crate::cfg) fn push_node<'a>(
         && labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE)))
-        && crate::ssa::type_facts::is_go_writer_sink_callee(&text)
-        && call_ast.is_some_and(|cn| go_writer_arg_is_non_response(cn, code))
+        && call_ast.is_some_and(|cn| {
+            crate::ssa::type_facts::is_go_writer_sink_callee(&text)
+                && go_writer_arg_is_non_response(cn, code)
+                || go_writes_to_fresh_digest(cn, code)
+        })
     {
         for label in labels.iter_mut() {
             if let DataLabel::Sink(c) = label {
