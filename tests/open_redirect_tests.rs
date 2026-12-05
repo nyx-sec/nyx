@@ -790,7 +790,7 @@ func fixed(input string) string { return "/help" }
 func echo(input string) string { return input }
 func forwardFixed(input string) string { return fixed(input) }
 func forwardEcho(input string) string { return (echo(input)) }
-func compound(input string) string { return fixed(input) + input }
+func compound(input string) string { return input + fixed(input) }
 func page(w http.ResponseWriter,r *http.Request) {
     user:=r.URL.Query().Get("target")
     a:=forwardFixed(user)
