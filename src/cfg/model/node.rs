@@ -235,10 +235,10 @@ pub struct NodeInfo {
     /// resource that must be released before the function returns.
     #[serde(default)]
     pub escaping_store: bool,
-    /// The primary result initializes a new Go local in a short declaration.
+    /// The primary result starts a new Go local with a name reused in another block.
     /// An older binding with the same spelling cannot be updated by this write.
     #[serde(default)]
-    pub fresh_go_local: bool,
+    pub distinct_go_binding: bool,
     /// Shape of this C / C++ assignment's value; see [`RhsShape`].
     #[serde(default)]
     pub rhs_shape: RhsShape,

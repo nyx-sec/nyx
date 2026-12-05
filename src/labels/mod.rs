@@ -62,8 +62,9 @@ pub(crate) use go::{
     expr_is_literal_string as go_expr_is_literal_string, file_function as go_file_function,
     local_binding as go_local_binding, local_writes_visible as go_local_writes_visible,
     name_bound_locally as go_name_bound_locally, package_call as go_package_call,
-    spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
-    spawn_reexecs_self as go_spawn_reexecs_self, sql_text_argument as go_sql_text_argument,
+    reused_local as go_reused_local, spawn_call_is_benign as go_spawn_call_is_benign,
+    spawn_calls_all as go_spawn_calls_all, spawn_reexecs_self as go_spawn_reexecs_self,
+    sql_text_argument as go_sql_text_argument,
 };
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,

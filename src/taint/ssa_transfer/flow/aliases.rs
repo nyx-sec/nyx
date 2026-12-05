@@ -36,7 +36,7 @@ pub(super) fn plain_ident_rebind_may_write_through(
     info: &NodeInfo,
 ) -> bool {
     matches!(lang, Lang::Go | Lang::Rust | Lang::C | Lang::Cpp)
-        && !(info.fresh_go_local && inst.var_name == info.taint.defines)
+        && !(info.distinct_go_binding && inst.var_name == info.taint.defines)
 }
 
 /// The values a plain-identifier definition at `inst` must update besides

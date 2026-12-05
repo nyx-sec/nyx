@@ -3187,12 +3187,12 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let fresh_go_local = lang == "go"
+    let distinct_go_binding = lang == "go"
         && ast.kind() == "short_var_declaration"
         && ast
             .child_by_field_name("left")
             .and_then(|left| left.named_child(0))
-            .filter(|id| id.kind() == "identifier")
+            .filter(|id| id.kind() == "identifier" && crate::labels::go_reused_local(*id))
             .is_some_and(|id| {
                 node_str(id, code).is_some_and(|name| {
                     defines.as_deref() == Some(name)
@@ -3287,7 +3287,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
-        fresh_go_local,
+        distinct_go_binding,
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
         } else {
@@ -3438,7 +3438,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
-        fresh_go_local,
+        distinct_go_binding,
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
         } else {

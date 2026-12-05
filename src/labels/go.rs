@@ -2105,7 +2105,21 @@ struct LocalDecl {
     span: (usize, usize),
 }
 
-type LocalDecls = std::collections::HashMap<usize, std::collections::HashMap<String, LocalDecl>>;
+#[derive(Default)]
+struct LocalDecls {
+    scopes: std::collections::HashMap<usize, std::collections::HashMap<String, LocalDecl>>,
+    reused: std::collections::HashSet<usize>,
+}
+
+/// Whether a separate block of this function declares another local with the
+/// same name. Copy propagation's name-based alias groups join these bindings.
+pub(crate) fn reused_local(id: tree_sitter::Node) -> bool {
+    STATEMENT_DECLS.with_borrow(|index| {
+        index
+            .as_ref()
+            .is_some_and(|i| i.reused.contains(&id.start_byte()))
+    })
+}
 
 thread_local! {
     static STATEMENT_DECLS: std::cell::RefCell<Option<LocalDecls>> = const { std::cell::RefCell::new(None) };
@@ -2118,7 +2132,8 @@ pub(crate) fn with_local_declarations<R>(
     code: &[u8],
     run: impl FnOnce() -> R,
 ) -> R {
-    let mut decls = LocalDecls::new();
+    let mut decls = LocalDecls::default();
+    let mut first_decl = std::collections::HashMap::new();
     let mut functions = std::collections::HashMap::new();
     for decl in root
         .named_children(&mut root.walk())
@@ -2137,9 +2152,17 @@ pub(crate) fn with_local_declarations<R>(
             );
         }
     }
-    decls.insert(root.id(), functions);
-    let mut nodes = vec![root];
-    while let Some(n) = nodes.pop() {
+    decls.scopes.insert(root.id(), functions);
+    let mut nodes = vec![(root, root.id())];
+    while let Some((n, owner)) = nodes.pop() {
+        let owner = if matches!(
+            n.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            n.id()
+        } else {
+            owner
+        };
         if n.kind() == "statement_list" {
             let mut names = std::collections::HashMap::new();
             for stmt in n.named_children(&mut n.walk()) {
@@ -2178,10 +2201,16 @@ pub(crate) fn with_local_declarations<R>(
                 }
             }
             if !names.is_empty() {
-                decls.insert(n.id(), names);
+                for decl in names.values() {
+                    let key = (owner, &code[decl.span.0..decl.span.1]);
+                    if let Some(first) = first_decl.insert(key, decl.span.0) {
+                        decls.reused.extend([first, decl.span.0]);
+                    }
+                }
+                decls.scopes.insert(n.id(), names);
             }
         }
-        nodes.extend(n.named_children(&mut n.walk()));
+        nodes.extend(n.named_children(&mut n.walk()).map(|child| (child, owner)));
     }
     struct Restore(Option<LocalDecls>);
     impl Drop for Restore {
@@ -2206,8 +2235,8 @@ pub(crate) fn file_function<'t>(
     while let Some(parent) = root.parent() {
         root = parent;
     }
-    let span =
-        STATEMENT_DECLS.with(|v| Some(v.borrow().as_ref()?.get(&root.id())?.get(name)?.span))?;
+    let span = STATEMENT_DECLS
+        .with(|v| Some(v.borrow().as_ref()?.scopes.get(&root.id())?.get(name)?.span))?;
     root.named_descendant_for_byte_range(span.0, span.1)
 }
 
@@ -2234,7 +2263,7 @@ pub fn local_binding<'t>(
             }
             "statement_list" => STATEMENT_DECLS.with_borrow(|index| {
                 if let Some(index) = index {
-                    let decl = index.get(&parent.id())?.get(name)?;
+                    let decl = index.scopes.get(&parent.id())?.get(name)?;
                     return (decl.visible_from <= child.start_byte())
                         .then(|| parent.descendant_for_byte_range(decl.span.0, decl.span.1))
                         .flatten();
