@@ -94,3 +94,39 @@ func len(s string) string { return s }
         assert_eq!(count(indexed), expected);
     }
 }
+
+#[test]
+fn private_template_cache_requires_a_closed_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("record.go");
+    std::fs::write(
+        &record,
+        r#"package records
+import ("bytes"; "log"; "net/http"; "text/template")
+var label = template.Must(template.New("label").Parse("{{.Title}}"))
+func view() *template.Template { return label }
+func report(r *http.Request) {
+    row := &struct {Title string}{}
+    row.Title = r.FormValue("title")
+    if err := view().Execute(new(bytes.Buffer), row); err != nil { log.Print(err) }
+}
+"#,
+    )
+    .unwrap();
+    let count = || {
+        nyx_scanner::scan_no_index(dir.path(), &config())
+            .unwrap()
+            .iter()
+            .filter(|d| d.id.starts_with("taint-log-injection"))
+            .count()
+    };
+    assert_eq!(count(), 0);
+    std::fs::write(dir.path().join("callbacks.go"), r#"package records
+import ("errors"; "text/template")
+func init() {
+    label.Funcs(template.FuncMap{"check": func(s string) (string,error) { return "",errors.New(s) }})
+    template.Must(label.Parse("{{check .Title}}"))
+}
+"#).unwrap();
+    assert_eq!(count(), 1);
+}

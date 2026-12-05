@@ -2,6 +2,8 @@
 use crate::cfg::{go_import_binding, node_str};
 use tree_sitter::Node;
 
+mod template_error;
+
 fn imported(operand: Node<'_>, code: &[u8], path: &str) -> bool {
     operand.kind() == "identifier"
         && node_str(operand, code)
@@ -665,7 +667,7 @@ pub(in crate::cfg) fn clean_definition(stmt: Node<'_>, code: &[u8]) -> bool {
     let Some(value) = single_rhs(stmt) else {
         return false;
     };
-    if line_safe(value, code) {
+    if line_safe(value, code) || template_error::independent(value, code) {
         return true;
     }
     let (input, removed) = removed_breaks(value, code);

@@ -8,6 +8,8 @@ use tree_sitter::Node;
 
 const LEN: u8 = 1;
 const STRING: u8 = 2;
+const NEW: u8 = 4;
+const SINGLE_FILE: u8 = 8;
 
 #[derive(Debug, Default)]
 pub struct GoBuiltins(BTreeMap<PathBuf, u8>);
@@ -38,12 +40,39 @@ impl GoBuiltins {
 }
 
 fn unshadowed(dir: &Path, selected: &BTreeSet<&Path>) -> Option<u8> {
-    let mut bits = LEN | STRING;
+    let mut bits = LEN | STRING | NEW;
+    if selected.len() == 1 {
+        bits |= SINGLE_FILE;
+    }
     let mut remaining = 64 * 1024 * 1024usize;
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "go") {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "s" | "sx"
+                            | "syso"
+                            | "c"
+                            | "cc"
+                            | "cpp"
+                            | "cxx"
+                            | "m"
+                            | "mm"
+                            | "f"
+                            | "for"
+                            | "f90"
+                            | "swig"
+                            | "swigcxx"
+                    )
+                })
+            {
+                bits &= !SINGLE_FILE;
+            }
             continue;
         }
         if !selected.contains(path.as_path()) || !entry.file_type().ok()?.is_file() {
@@ -59,7 +88,15 @@ fn unshadowed(dir: &Path, selected: &BTreeSet<&Path>) -> Option<u8> {
             return None;
         }
         remaining = remaining.checked_sub(bytes.len())?;
-        if !bytes.windows(3).any(|w| w == b"len") && !bytes.windows(6).any(|w| w == b"string") {
+        if bits & SINGLE_FILE != 0
+            && (bytes.windows(6).any(|w| w == b"unsafe")
+                || bytes.windows(3).any(|w| w == br#""C""# || w == b"`C`"))
+        {
+            bits &= !SINGLE_FILE;
+        }
+        if !bytes.windows(3).any(|w| w == b"len" || w == b"new")
+            && !bytes.windows(6).any(|w| w == b"string")
+        {
             continue;
         }
         let tree = crate::ast::go_package_tree(&bytes, &path)?;
@@ -83,6 +120,7 @@ fn unshadowed(dir: &Path, selected: &BTreeSet<&Path>) -> Option<u8> {
                         for id in n.children_by_field_name("name", &mut n.walk()) {
                             match id.utf8_text(&bytes).ok()? {
                                 "len" => bits &= !LEN,
+                                "new" => bits &= !NEW,
                                 "string" => bits &= !STRING,
                                 _ => {}
                             }
@@ -122,9 +160,14 @@ impl Drop for Scope {
     }
 }
 
+pub(super) fn complete_single_file() -> bool {
+    CURRENT.get() & SINGLE_FILE != 0
+}
+
 pub(super) fn resolves(id: Node<'_>, name: &str, code: &[u8]) -> bool {
     let bit = match name {
         "len" => LEN,
+        "new" => NEW,
         "string" => STRING,
         _ => return false,
     };
