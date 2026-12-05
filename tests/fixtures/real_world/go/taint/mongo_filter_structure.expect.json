@@ -113,6 +113,58 @@
       "evidence_contains": [],
       "severity": null,
       "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        82,
+        82
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": false,
+      "line_range": [
+        91,
+        91
+      ],
+      "evidence_contains": [],
+      "severity": null,
+      "must_not_match": true
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        98,
+        98
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        102,
+        102
+      ],
+      "evidence_contains": [],
+      "severity": null
+    },
+    {
+      "rule_id": "taint-nosql-injection",
+      "must_match": true,
+      "line_range": [
+        110,
+        110
+      ],
+      "evidence_contains": [],
+      "severity": null
     }
   ]
 }

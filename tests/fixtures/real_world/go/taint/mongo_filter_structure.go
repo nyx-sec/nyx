@@ -75,3 +75,37 @@ func searchByInlineValue(collection *driver.Collection, request *http.Request) {
 	filter := doc.M{"title": request.FormValue("title")}
 	collection.FindOne(request.Context(), filter)
 }
+
+func searchByZone(collection *driver.Collection, request *http.Request, zones map[string]string) {
+	key := request.FormValue("zone")
+	filter := doc.M{"zone": zones[key]}
+	collection.FindOne(request.Context(), filter)
+}
+
+type displayRecord struct{}
+
+func (displayRecord) FormValue(_ string) string { return "zone" }
+
+func viewRecord(collection *driver.Collection, r displayRecord) {
+	field := r.FormValue("field")
+	collection.FindOne(context.Background(), doc.M{field: true})
+}
+
+func byRequestField(collection *driver.Collection, request *http.Request) {
+	fields := doc.M{}
+	alias := fields
+	alias[request.FormValue("field")] = true
+	collection.Find(request.Context(), fields)
+}
+
+func byOrderedField(collection *driver.Collection, request *http.Request) {
+	collection.FindOne(request.Context(), doc.D{{Key: request.FormValue("field"), Value: "blue"}})
+}
+
+func byRequestDocument(collection *driver.Collection, request *http.Request) {
+	var fields doc.M
+	if err := json.NewDecoder(request.Body).Decode(&fields); err != nil {
+		return
+	}
+	collection.FindOne(request.Context(), fields)
+}

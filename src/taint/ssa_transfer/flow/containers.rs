@@ -524,26 +524,6 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
     #[cfg(not(feature = "dynamic"))] inline_source: Option<(Cap, &SmallVec<[TaintOrigin; 2]>)>,
 ) -> bool {
     let lang = transfer.lang;
-    if info.bson_unmarshal
-        && let (Some(bytes), Some(dest)) = (args.first(), args.get(1))
-    {
-        for v in bytes {
-            if let Some(mut t) = state.get(*v).cloned()
-                && t.caps.contains(Cap::NOSQL_QUERY)
-            {
-                t.caps = Cap::NOSQL_QUERY;
-                taint_writeback_dest(state, transfer, dest, &t);
-                for &target in dest {
-                    state.heap.store(
-                        HeapObjectId(target),
-                        HeapSlot::BsonStructure,
-                        t.caps,
-                        &t.origins,
-                    );
-                }
-            }
-        }
-    }
     use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 
     // Rust `vec![a, b]` proven local: the elements are stored into the new
@@ -746,7 +726,12 @@ pub(in crate::taint::ssa_transfer) fn try_container_propagation(
             // argument's Source label on the outer call. Loads carry the
             // source on their result and never write it back to the receiver.
             #[cfg(not(feature = "dynamic"))]
-            if let Some((caps, origins)) = inline_source {
+            if let Some((mut caps, origins)) = inline_source {
+                // The BSON store above writes this capability to the structural
+                // slot. A scalar inline source still taints the element value.
+                if info.bson_structure.is_some() {
+                    caps.remove(Cap::NOSQL_QUERY);
+                }
                 if let Some(pts) = lookup_pts(transfer, container_val) {
                     // A proven Rust element slot comes from a literal key or
                     // position, so the source is in the stored value.

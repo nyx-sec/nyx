@@ -142,9 +142,9 @@ pub struct NodeInfo {
     /// Only these operands can control BSON document structure in this definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bson_structure: Option<Vec<String>>,
-    /// A resolved package decoder writes bytes from argument zero into a BSON document at one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) bson_unmarshal: bool,
+    /// Position written by a resolved JSON or BSON document decoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_decode_destination: Option<usize>,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).

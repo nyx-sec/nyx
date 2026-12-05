@@ -111,7 +111,7 @@ fn mongo_writes_separate_keys_from_values_and_package_decoders() {
     assert_eq!(writes, vec![vec!["key"], vec![], vec!["raw"]]);
     let decoders: Vec<_> = nodes
         .iter()
-        .filter(|n| n.bson_unmarshal)
+        .filter(|n| n.bson_decode_destination == Some(1))
         .filter_map(|n| n.call.callee.as_deref())
         .collect();
     assert_eq!(decoders, vec!["wire.Unmarshal"]);
@@ -130,6 +130,8 @@ fn mongo_package_index_uses_declared_type_alias_and_package_directory() {
         var (
             archived *CollectionAlias
             separate *Separate
+            storage *store.Database
+            current = storage.Collection("records")
         )"#,
     )
     .unwrap();
@@ -138,7 +140,45 @@ fn mongo_package_index_uses_declared_type_alias_and_package_directory() {
     let globals = packages.names(&path, "shelf").unwrap();
     assert_eq!(
         globals.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["archived"]
+        vec!["archived", "current"]
     );
     assert!(packages.names(&path, "other").is_none());
+}
+
+#[test]
+fn mongo_uses_the_lookup_element_type_and_decode_receiver() {
+    let file = cfg(r#"package app
+        import wire "encoding/json"
+        import doc "go.mongodb.org/mongo-driver/bson"
+        import "net/http"
+        func choose(req *http.Request, key string, known map[string]string, other any) {
+            scalar := doc.M{"category": known[key]}
+            selected := doc.M{key: true}
+            var dynamic doc.M
+            wire.NewDecoder(req.Body).Decode(&dynamic)
+            other.Decode(&dynamic)
+        }"#);
+    let nodes: Vec<_> = file
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .collect();
+    let roles = |name| {
+        nodes
+            .iter()
+            .find(|n| n.taint.defines.as_deref() == Some(name))
+            .unwrap()
+            .bson_structure
+            .as_ref()
+            .unwrap()
+    };
+    assert!(roles("scalar").is_empty());
+    assert!(roles("selected").iter().any(|name| name == "key"));
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n.bson_decode_destination == Some(0))
+            .count(),
+        1
+    );
 }
