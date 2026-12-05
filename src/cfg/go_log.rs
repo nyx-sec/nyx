@@ -674,6 +674,28 @@ pub(in crate::cfg) fn clean_definition(stmt: Node<'_>, code: &[u8]) -> bool {
     removed != 0 && removed | previous_removed(stmt, input, code) == 3
 }
 
+/// A clean result can still evaluate a local helper with observable sinks.
+/// Give those calls their own CFG nodes before transferring the outer RHS.
+pub(in crate::cfg) fn evaluated_local_calls<'a>(stmt: Node<'a>, code: &[u8]) -> Vec<Node<'a>> {
+    let Some(value) = single_rhs(stmt) else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    if let Some(args) = value.child_by_field_name("arguments") {
+        for arg in args.named_children(&mut args.walk()) {
+            if let Some(func) = arg.child_by_field_name("function")
+                && crate::labels::go_file_function(func, code).is_some()
+            {
+                calls.push(arg);
+            }
+        }
+    }
+    if !calls.is_empty() && !clean_definition(stmt, code) {
+        calls.clear();
+    }
+    calls
+}
+
 fn binary_parts<'a>(node: Node<'a>, code: &[u8], operator: &str) -> Option<(Node<'a>, Node<'a>)> {
     if node.kind() != "binary_expression"
         || node_str(node.child_by_field_name("operator")?, code)? != operator
