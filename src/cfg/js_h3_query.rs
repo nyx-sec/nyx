@@ -3,6 +3,7 @@ use super::{
     arguments, children, descendants, formal_parameters, has_token, node_str, string_literal,
 };
 use crate::cfg::helpers::unwrap_ts_expression_wrappers;
+use smallvec::SmallVec;
 use std::{cell::RefCell, collections::HashMap};
 use tree_sitter::Node;
 
@@ -164,20 +165,46 @@ fn declaration<'t>(site: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Value<'t>)>
     }
 }
 
+#[derive(Default)]
+struct Name<'t> {
+    declarations: SmallVec<[(Node<'t>, Value<'t>); 1]>,
+    references: Vec<Node<'t>>,
+}
+
 struct Bindings<'t, 'c> {
-    names: HashMap<(usize, &'c str), Value<'t>>,
+    names: HashMap<&'c str, Name<'t>>,
     code: &'c [u8],
 }
 impl<'t> Bindings<'t, '_> {
+    fn named_value(&self, node: Node<'t>, name: &str) -> Option<Value<'t>> {
+        let declarations = &self.names.get(name)?.declarations;
+        if let [(scope, value)] = declarations.as_slice() {
+            return (scope.start_byte() <= node.start_byte()
+                && node.end_byte() <= scope.end_byte())
+            .then_some(*value);
+        }
+        ancestors(node).find_map(|scope| {
+            declarations
+                .iter()
+                .find(|(owner, _)| *owner == scope)
+                .map(|(_, value)| *value)
+        })
+    }
+
+    fn relevant(&self, name: &Name<'t>, wanted: impl Fn(Value<'t>) -> bool) -> bool {
+        name.declarations.iter().any(|&(_, value)| match value {
+            Value::Constant(init) => wanted(self.value(init, 16)),
+            other => wanted(other),
+        })
+    }
+
     fn value(&self, node: Node<'t>, limit: u8) -> Value<'t> {
         let Some(limit) = limit.checked_sub(1) else {
             return Value::Other;
         };
         let node = unwrap_ts_expression_wrappers(node);
         if let Some(name) = super::reference(node, self.code) {
-            let value = ancestors(node)
-                .find_map(|scope| self.names.get(&(scope.id(), name)))
-                .copied();
+            let value = self.named_value(node, name);
             return match value {
                 Some(Value::Constant(init)) if init.end_byte() <= node.start_byte() => {
                     self.value(init, limit)
@@ -240,10 +267,10 @@ fn wrapped(mut value: Node) -> Node {
     value
 }
 
-fn source_owners(mut node: Node, span: Span, reads: &mut Reads) {
+fn source_owners(mut node: Node, span: Span, reads: &mut Reads) -> bool {
     loop {
         reads.insert(node.id(), span);
-        let Some(p) = node.parent() else { return };
+        let Some(p) = node.parent() else { return false };
         let carries = match p.kind() {
             "member_expression" | "subscript_expression" => {
                 p.child_by_field_name("object") == Some(node)
@@ -264,7 +291,7 @@ fn source_owners(mut node: Node, span: Span, reads: &mut Reads) {
             _ => false,
         };
         if !carries {
-            return;
+            return p.kind() == "pair" && p.child_by_field_name("value") == Some(node);
         }
         node = p;
     }
@@ -301,31 +328,33 @@ fn handler_reads<'t>(
     event: Node<'t>,
     bindings: &Bindings<'t, '_>,
     reads: &mut Reads,
-) {
+) -> bool {
     let Some(body) = handler.child_by_field_name("body") else {
-        return;
+        return false;
     };
     let mut candidates = Vec::new();
     let mut hazards = Vec::new();
-    for reference in descendants(body) {
-        // Non-arrow callbacks can also expose the event through arguments[0].
-        if handler.kind() == "function_expression"
-            && super::identifier(reference, bindings.code) == Some("arguments")
-            && ancestors(reference).find(|&n| function(n) && n.kind() != "arrow_function")
+    if handler.kind() == "function_expression"
+        && let Some(arguments) = bindings.names.get("arguments")
+    {
+        hazards.extend(arguments.references.iter().copied().filter(|&n| {
+            ancestors(n).find(|&scope| function(scope) && scope.kind() != "arrow_function")
                 == Some(handler)
-        {
-            hazards.push(reference);
-        }
-        if !matches!(
-            reference.kind(),
-            "identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) || bindings.value(reference, 16) != Value::Parameter(event)
-            || declaration(reference, bindings.code).is_some()
-        {
-            continue;
-        }
+        }));
+    }
+    let mut property_value = false;
+    let event = Value::Parameter(event);
+    for reference in bindings
+        .names
+        .values()
+        .filter(|name| bindings.relevant(name, |v| v == event))
+        .flat_map(|name| name.references.iter().copied())
+        .filter(|&n| {
+            body.start_byte() <= n.start_byte()
+                && n.end_byte() <= body.end_byte()
+                && bindings.value(n, 16) == event
+        })
+    {
         let value = wrapped(reference);
         if let Some(call) = value
             .parent()
@@ -353,15 +382,16 @@ fn handler_reads<'t>(
     let mut first_hazard = usize::MAX;
     for hazard in hazards {
         if !straight_line(hazard) {
-            return;
+            return false;
         }
         first_hazard = first_hazard.min(hazard.start_byte());
     }
     for query in candidates {
         if first_hazard == usize::MAX || straight_line(query) && query.end_byte() <= first_hazard {
-            source_owners(query, (query.start_byte(), query.end_byte()), reads);
+            property_value |= source_owners(query, (query.start_byte(), query.end_byte()), reads);
         }
     }
+    property_value
 }
 
 fn collect(root: Node, code: &[u8]) -> Reads {
@@ -398,7 +428,10 @@ fn collect(root: Node, code: &[u8]) -> Reads {
         }
         if !matches!(
             node.kind(),
-            "identifier" | "type_identifier" | "shorthand_property_identifier_pattern"
+            "identifier"
+                | "type_identifier"
+                | "shorthand_property_identifier_pattern"
+                | "shorthand_property_identifier"
         ) {
             continue;
         }
@@ -408,25 +441,31 @@ fn collect(root: Node, code: &[u8]) -> Reads {
         if name.contains('\\') || name == "eval" {
             return reads;
         }
+        let uses = bindings.names.entry(name).or_default();
         if let Some((scope, value)) = declaration(node, code) {
-            let key = (scope.id(), name);
-            bindings
-                .names
-                .entry(key)
-                .and_modify(|v| *v = Value::Other)
-                .or_insert(value);
+            if let Some((_, old)) = uses
+                .declarations
+                .iter_mut()
+                .find(|(owner, _)| *owner == scope)
+            {
+                *old = Value::Other;
+            } else {
+                uses.declarations.push((scope, value));
+            }
+        } else if node.kind() != "type_identifier" {
+            uses.references.push(node);
         }
     }
-    for node in descendants(root) {
-        if !matches!(
-            node.kind(),
-            "identifier"
-                | "shorthand_property_identifier_pattern"
-                | "shorthand_property_identifier"
-        ) || declaration(node, code).is_some()
-        {
-            continue;
-        }
+    for node in bindings
+        .names
+        .values()
+        .filter(|name| {
+            bindings.relevant(name, |v| {
+                matches!(v, Value::Namespace | Value::Query | Value::Handler)
+            })
+        })
+        .flat_map(|name| name.references.iter().copied())
+    {
         let symbol = bindings.value(node, 16);
         if matches!(symbol, Value::Handler | Value::Query) && write_target(node) {
             return reads;
@@ -452,6 +491,7 @@ fn collect(root: Node, code: &[u8]) -> Reads {
             }
         }
     }
+    let mut property_value = false;
     for export in children(root) {
         if export.kind() != "export_statement" || !has_token(export, "default") {
             continue;
@@ -477,16 +517,10 @@ fn collect(root: Node, code: &[u8]) -> Reads {
             continue;
         };
         if let [event] = params.as_slice() {
-            handler_reads(handler, *event, &bindings, &mut reads);
+            property_value |= handler_reads(handler, *event, &bindings, &mut reads);
         }
     }
-    if !reads.is_empty()
-        && descendants(root).any(|n| {
-            n.kind() == "pair"
-                && n.child_by_field_name("value")
-                    .is_some_and(|value| reads.contains_key(&value.id()))
-        })
-    {
+    if property_value {
         crate::cfg::js_object_projection::for_each_projection(root, code, |member, value| {
             if let Some(&span) = reads.get(&value.id()) {
                 source_owners(member, span, &mut reads);
