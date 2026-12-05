@@ -29,7 +29,7 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 
 - Rust 1.89+ (edition 2024)
 - Git
-- Node.js and npm to build the browser UI under `frontend/`. CI uses Node 20. Run `npm run typecheck` in `frontend/` for the TypeScript 7 compiler. ESLint uses the TypeScript 6 API required by its parser.
+- Node.js and npm to build the browser UI under `frontend/`. CI uses Node 20. Run `npm run typecheck` in `frontend/` for TypeScript 7. The `frontend/lint/` workspace supplies the TypeScript 6 API that ESLint’s parser requires.
 
 ### Building
 
