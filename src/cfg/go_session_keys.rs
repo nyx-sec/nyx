@@ -1,6 +1,7 @@
 //! Request-selected keys and unverified claims persisted to a Gorilla session map.
 use super::*;
 use crate::cfg::{AstMeta, helpers::has_call_descendant};
+use crate::patterns::go_jwt::{ClaimInput, unverified_map_input};
 
 impl<'t> Model<'_, 't> {
     pub(super) fn session_store(&self, stmt: Node<'t>, info: &NodeInfo) -> Option<NodeInfo> {
@@ -32,8 +33,8 @@ impl<'t> Model<'_, 't> {
             {
                 return None;
             }
-            crate::patterns::go_jwt::unverified_map_input(holder, self.code, |raw| {
-                self.request_token_bytes(raw, 0)
+            unverified_map_input(holder, self.code, |input| {
+                self.request_token_bytes(input.raw, input, 0)
             })?;
             ("__go_session_claim__", node_str(holder, self.code)?)
         } else {
@@ -127,15 +128,16 @@ impl<'a, 't> Model<'a, 't> {
     /// Accept raw request text, optionally copied or stripped of a fixed prefix.
     /// An arbitrary helper result could be a separately issued signed token,
     /// even when another return slot or struct field echoes the request.
-    fn request_token_bytes(&self, raw: Node<'t>, depth: usize) -> bool {
+    fn request_token_bytes(&self, raw: Node<'t>, input: &ClaimInput<'t>, depth: usize) -> bool {
         if depth > 16 {
             return false;
         }
         let raw = unwrap(raw);
         if raw.kind() == "identifier" {
-            return self
-                .initial_value(raw, false)
-                .is_some_and(|v| self.request_token_bytes(v, depth + 1));
+            return input.uses_allowed(raw, self.code, raw.end_byte(), |_| false)
+                && self
+                    .initial_value(raw, false)
+                    .is_some_and(|v| self.request_token_bytes(v, input, depth + 1));
         }
         let Some(f) = raw.child_by_field_name("function") else {
             return false;
@@ -154,17 +156,17 @@ impl<'a, 't> Model<'a, 't> {
                 && args.named_child(1).is_some_and(literal_string)
                 && args
                     .named_child(0)
-                    .is_some_and(|v| self.request_token_bytes(v, depth + 1));
+                    .is_some_and(|v| self.request_token_bytes(v, input, depth + 1));
         }
         match method {
             Some("FormValue" | "PostFormValue" | "PathValue") => {
-                self.kind(recv, 0) == Kind::Request
+                self.unmodified_request(recv, input)
             }
             Some("Get") => {
                 let Some(obj) = recv.child_by_field_name("operand") else {
                     return false;
                 };
-                self.kind(obj, 0) == Kind::Request
+                self.unmodified_request(obj, input)
                     && recv
                         .child_by_field_name("field")
                         .and_then(|f| node_str(f, self.code))
@@ -172,6 +174,51 @@ impl<'a, 't> Model<'a, 't> {
             }
             _ => false,
         }
+    }
+
+    /// An earlier helper may authenticate the message or replace the value
+    /// on the request itself. A typed Gorilla store lookup just retrieves
+    /// the session used by the matching assignment.
+    fn unmodified_request(&self, recv: Node<'t>, input: &ClaimInput<'t>) -> bool {
+        if recv.kind() != "identifier"
+            || self.kind(recv, 0) != Kind::Request
+            || !self.binding(recv).is_some_and(|b| {
+                b.start == 0
+                    && b.ty
+                        .and_then(|ty| ty.parent())
+                        .is_some_and(|p| p.kind() == "parameter_declaration")
+            })
+        {
+            return false;
+        }
+        input.uses_allowed(recv, self.code, 0, |usage| {
+            let Some(args) = usage.parent() else {
+                return false;
+            };
+            if args.kind() == "selector_expression"
+                && args.child_by_field_name("operand") == Some(usage)
+            {
+                return args
+                    .child_by_field_name("field")
+                    .and_then(|f| node_str(f, self.code))
+                    == Some("Method");
+            }
+            let Some(call) = args
+                .parent()
+                .and_then(|c| c.child_by_field_name("function"))
+            else {
+                return false;
+            };
+            args.kind() == "argument_list"
+                && args.named_child(0) == Some(usage)
+                && call
+                    .child_by_field_name("operand")
+                    .is_some_and(|o| self.kind(o, 0) == Kind::SessionStore)
+                && call
+                    .child_by_field_name("field")
+                    .and_then(|f| node_str(f, self.code))
+                    .is_some_and(|m| matches!(m, "Get" | "New"))
+        })
     }
 
     /// Maps must remain unaliased. For a key proven to be a string, copying
