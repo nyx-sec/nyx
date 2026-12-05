@@ -611,6 +611,19 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.int_to_ptr"
+            && !vuln_node.is_some_and(|cast| {
+                self.rust_parsed_addresses.matches(
+                    cast,
+                    self.bytes,
+                    cfg.rust_crate_scopes
+                        .as_deref()
+                        .map(|scopes| (scopes, self.path)),
+                )
+            })
+        {
+            return None;
+        }
         if meta.id == "rs.memory.get_unchecked"
             && cfg
                 .rust_include_paths

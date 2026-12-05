@@ -1498,3 +1498,71 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
         );
     }
 }
+
+#[test]
+fn rust_parsed_integer_address_requires_a_memory_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let samples = [
+        (
+            "numeric",
+            "let n: usize = text.parse().unwrap(); unsafe { *(n as *const u8) };",
+            true,
+        ),
+        (
+            "method",
+            "unsafe { (text.parse::<usize>().unwrap_or(0) as *const u8).read() };",
+            true,
+        ),
+        (
+            "ptr",
+            "let n = usize::from_str_radix(text, 10).unwrap(); unsafe { core::ptr::read(n as *const u8) };",
+            true,
+        ),
+        (
+            "roundtrip",
+            "let n = text.as_ptr() as usize; unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "unused",
+            "let n: usize = text.parse().unwrap(); let _ptr = n as *mut u8;",
+            false,
+        ),
+        (
+            "constant",
+            "let n: usize = \"4\".parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "shadow",
+            "let n: usize = text.parse().unwrap(); { let n = text.as_ptr() as usize; unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "local",
+            "mod ptr { pub fn read(_: *const u8) {} } let n:usize=text.parse().unwrap(); ptr::read(n as *const u8);",
+            false,
+        ),
+    ];
+    for (label, body, _) in samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect(text: &str) {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let diags = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    for (label, _, expected) in samples {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.int_to_ptr"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    == Some(label)),
+            expected,
+            "{label}"
+        );
+    }
+}
