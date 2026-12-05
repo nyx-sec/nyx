@@ -316,3 +316,135 @@ app.get('/view', (req, res) => {
 "#,
     );
 }
+
+#[test]
+fn h3_query_requires_the_exported_handler_event() {
+    let cases = [
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "",
+            true,
+        ),
+        (
+            "import * as web from 'h3';",
+            "web.defineEventHandler",
+            "web.getQuery",
+            "event",
+            "",
+            true,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from './local';",
+            "handler",
+            "read",
+            "event",
+            "",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "fixed",
+            "",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "event = fixed;",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "const read = () => ({ page: 'fixed' });",
+            false,
+        ),
+    ];
+    for (binding, handler, read, argument, before, expected) in cases {
+        let source = format!(
+            "{binding}\nexport default {handler}(async (event) => {{\n {before}\n const query = {read}({argument});\n const url=String(query.page || '');\n await fetch(url);\n}});"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("handler.js"), source).unwrap();
+        let ds = scan_fixture_dir(temp.path(), AnalysisMode::Full);
+        assert_eq!(
+            ds.iter().any(|d| d.line == 6
+                && d.id.starts_with("taint-")
+                && d.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SSRF.bits() != 0)),
+            expected,
+            "{binding} {before} {argument}: {ds:?}"
+        );
+    }
+}
+
+#[test]
+fn h3_query_preserves_lexical_bindings_and_event_order() {
+    assert_requests_in_file(
+        "route.ts",
+        r#"
+import type { H3Event } from 'h3';
+import { defineEventHandler as handler } from 'h3';
+import { getQuery } from 'h3';
+const read = getQuery;
+const marker = Symbol('h3');
+function separate(read: () => string) { return read(); }
+export default handler((event: H3Event) => {
+    const method = event.method;
+    const current = event;
+    const {page} = read(current);
+    fetch(page); // report
+    {
+        const event = fixed;
+        fetch(read(event).page); // clean
+    }
+    event = fixed;
+    fetch(read(event).page); // clean
+});
+"#,
+    );
+}
+
+#[test]
+fn h3_query_projects_the_selected_value() {
+    assert_requests(
+        r#"
+import * as api from 'h3';
+export default api['defineEventHandler'](event => {
+    const row = {input: api['getQuery'](event).page, fixed: 'fixed'};
+    fetch(row.input); // report
+    fetch(row.fixed); // clean
+    const result = api['getQuery'](event) ? 'first' : 'second';
+    fetch(result); // clean
+});
+"#,
+    );
+}
+
+#[test]
+fn h3_query_reports_the_accessor_as_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "import {defineEventHandler, getQuery as read} from 'h3';\nexport default defineEventHandler(event => {\nconst page = read(event).page;\nreturn fetch(page);\n});";
+    std::fs::write(dir.path().join("route.js"), source).unwrap();
+    let ds = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let evidence = ds
+        .iter()
+        .find(|d| d.line == 4 && d.id.starts_with("taint-"))
+        .and_then(|d| d.evidence.as_ref())
+        .unwrap();
+    assert_eq!(
+        evidence.source_kind,
+        Some(nyx_scanner::labels::SourceKind::UserInput)
+    );
+    assert_eq!(evidence.source.as_ref().unwrap().line, 3);
+}

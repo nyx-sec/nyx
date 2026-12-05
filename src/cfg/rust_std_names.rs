@@ -12,13 +12,16 @@ struct Names {
     command_methods_ambiguous: bool,
     vector_scope: bool,
     fs_import: bool,
+    hash_map_import: bool,
+    tree_map_import: bool,
+    map_scope_available: bool,
     collection_method_ambiguous: bool,
     format_rebound: bool,
     quote_names_ambiguous: bool,
     scalar_rebound: bool,
     match_methods_ambiguous: bool,
     match_glob_import: bool,
-    opaque_redirect_scope: bool,
+    opaque_item_scope: bool,
     opaque_mutation_scope: bool,
     has_string_mutation: bool,
 }
@@ -30,7 +33,7 @@ thread_local! {
 pub(super) fn with_file_scope<R>(
     root: Node,
     code: &[u8],
-    standard_vector_scope: bool,
+    project: super::RustProjectScope,
     build: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Names);
@@ -41,7 +44,8 @@ pub(super) fn with_file_scope<R>(
     }
     let mut names = Names {
         paths: std_path_names(root, code),
-        vector_scope: standard_vector_scope && !root.has_error(),
+        vector_scope: project.standard_vectors && !root.has_error(),
+        map_scope_available: project.standard_maps && !root.has_error(),
         match_methods_ambiguous: code.windows(9).any(|w| w == b"macro_use"),
         ..Names::default()
     };
@@ -49,6 +53,23 @@ pub(super) fn with_file_scope<R>(
     let mut fs_rebound = false;
     let mut pending = vec![root];
     while let Some(n) = pending.pop() {
+        if matches!(
+            n.fkind(),
+            "attribute_item"
+                | "inner_attribute_item"
+                | "trait_item"
+                | "macro_definition"
+                | "extern_crate_declaration"
+        ) || n.fkind() == "macro_invocation"
+            && n.parent().is_some_and(|p| {
+                p.fkind() == "source_file"
+                    || p.fkind() == "expression_statement"
+                        && p.parent()
+                            .is_some_and(|scope| scope.fkind() == "source_file")
+            })
+        {
+            names.map_scope_available = false;
+        }
         match n.fkind() {
             "field_identifier" if !names.has_string_mutation => {
                 names.has_string_mutation = node_str(n, code).is_some_and(|s| {
@@ -69,6 +90,22 @@ pub(super) fn with_file_scope<R>(
                     let name = name.strip_prefix("r#").unwrap_or(&name);
                     names.vector_scope &= !matches!(name, "vec" | "std" | "*")
                         && (name != "Command" || path == "std::process::Command");
+                    let top_level = n.parent().is_some_and(|p| p.fkind() == "source_file");
+                    match (name, path) {
+                        ("HashMap", "std::collections::HashMap") if top_level => {
+                            names.hash_map_import = true
+                        }
+                        ("BTreeMap", "std::collections::BTreeMap") if top_level => {
+                            names.tree_map_import = true
+                        }
+                        ("HashMap" | "BTreeMap" | "std" | "core" | "*", _) => {
+                            names.map_scope_available = false
+                        }
+                        _ if !path.starts_with("std::") && !path.starts_with("core::") => {
+                            names.map_scope_available = false
+                        }
+                        _ => {}
+                    }
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
                     // An imported trait can supply a by-value builder method before
@@ -113,7 +150,7 @@ pub(super) fn with_file_scope<R>(
             // Item and statement macros can introduce traits or rebind a name.
             // An attribute can rewrite the checked code or remove the guard.
             "attribute_item" | "inner_attribute_item" => {
-                names.opaque_redirect_scope = true;
+                names.opaque_item_scope = true;
                 names.opaque_mutation_scope |= !builtin_derive(n, code);
                 names.vector_scope = false;
             }
@@ -137,7 +174,7 @@ pub(super) fn with_file_scope<R>(
                             })
                     });
                 names.vector_scope &= !opaque || vector_tail;
-                names.opaque_redirect_scope |= opaque;
+                names.opaque_item_scope |= opaque;
                 names.opaque_mutation_scope |= opaque;
             }
             "extern_crate_declaration" => {
@@ -157,6 +194,8 @@ pub(super) fn with_file_scope<R>(
                     names.match_methods_ambiguous |=
                         matches!(n.fkind(), "trait_item" | "macro_definition")
                             || matches!(name, "String" | "str" | "char" | "std" | "alloc");
+                    names.map_scope_available &=
+                        !matches!(name, "std" | "core" | "HashMap" | "BTreeMap");
                     names.command_methods_ambiguous |= n.fkind() == "trait_item"
                         || matches!(name, "std" | "tokio" | "async_process");
                     command_rebound |= name == "Command";
@@ -233,7 +272,7 @@ pub(super) fn string_methods_available() -> bool {
 
 pub(super) fn redirect_methods_available() -> bool {
     let names = NAMES.get();
-    !names.match_methods_ambiguous && !names.opaque_redirect_scope
+    !names.match_methods_ambiguous && !names.opaque_item_scope
 }
 
 pub(super) fn match_format_available() -> bool {
@@ -242,6 +281,27 @@ pub(super) fn match_format_available() -> bool {
 
 pub(super) fn quote_names_ambiguous() -> bool {
     NAMES.get().quote_names_ambiguous
+}
+
+pub(super) fn map_scope_available() -> bool {
+    NAMES.get().map_scope_available
+}
+
+pub(super) fn map_block_macros() -> bool {
+    NAMES.get().opaque_item_scope
+}
+
+pub(super) fn map_constructor(name: &str) -> bool {
+    let names = NAMES.get();
+    match name {
+        "HashMap::new" => names.hash_map_import,
+        "BTreeMap::new" => names.tree_map_import,
+        "std::collections::HashMap::new"
+        | "::std::collections::HashMap::new"
+        | "std::collections::BTreeMap::new"
+        | "::std::collections::BTreeMap::new" => true,
+        _ => false,
+    }
 }
 
 pub(super) fn collection_method_ambiguous() -> bool {

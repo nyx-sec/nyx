@@ -2657,6 +2657,143 @@ fn check_loop<'t>(
     out
 }
 
+/// A source-only scan can resolve these calls when the translation unit imports
+/// their standard headers and contains no declarations or directives replacing them.
+fn imports_format_library(root: Node, call: Node, code: &[u8]) -> bool {
+    if root.has_error() {
+        return false;
+    }
+    let mut stdio = false;
+    let mut string = false;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= call.start_byte() {
+            continue;
+        }
+        match node.kind() {
+            "preproc_include" => {
+                let path = node
+                    .child_by_field_name("path")
+                    .map(|p| &code[p.byte_range()]);
+                let unconditional = node.parent().is_some_and(|p| p == root);
+                match path {
+                    Some(b"<stdio.h>" | b"<cstdio>") => stdio |= unconditional,
+                    Some(b"<string.h>" | b"<cstring>") => string |= unconditional,
+                    Some(
+                        b"<stddef.h>" | b"<stdint.h>" | b"<stdlib.h>" | b"<limits.h>"
+                        | b"<stdbool.h>" | b"<cstddef>" | b"<cstdint>" | b"<cstdlib>"
+                        | b"<climits>",
+                    ) => {}
+                    _ => return false,
+                }
+                continue;
+            }
+            "preproc_def"
+            | "preproc_function_def"
+            | "preproc_call"
+            | "using_declaration"
+            | "gnu_asm_expression" => return false,
+            "identifier" | "field_identifier" | "type_identifier" => {
+                // A block or global prototype can overload a reader or allocator
+                // used by the size and escape proofs as well as the copy itself.
+                if node.parent().is_some_and(|p| {
+                    p.kind() == "function_declarator"
+                        && p.child_by_field_name("declarator") == Some(node)
+                }) && node.utf8_text(code).is_ok_and(|name| {
+                    lengths::models_pointer_arguments(name) || allocator_size_args(name).is_some()
+                }) {
+                    return false;
+                }
+                match &code[node.byte_range()] {
+                    b"import" | b"_Pragma" | b"__pragma" => return false,
+                    b"strcpy" | b"printf"
+                        if !node.parent().is_some_and(|p| {
+                            p.kind() == "call_expression"
+                                && p.child_by_field_name("function") == Some(node)
+                        }) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    stdio && string
+}
+
+/// A standalone printf immediately after a fitting strcpy sees the bytes copied
+/// into that local object. Unknown encodings and format directives stay visible.
+pub fn fixed_local_format(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, call: Node) -> bool {
+    let args = call_args(call);
+    let [format] = args.as_slice() else {
+        return false;
+    };
+    let Some(statement) = call.parent().filter(|node| {
+        node.kind() == "expression_statement"
+            && node
+                .parent()
+                .is_some_and(|block| block.kind() == "compound_statement")
+    }) else {
+        return false;
+    };
+    // Labels, switches and other statements can enter or alter the flow.
+    // Comments between two ordinary sibling statements have no effect.
+    let Some(previous) =
+        std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
+            .find(|n| n.kind() != "comment")
+            .filter(|n| n.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    let Some(copy) = previous
+        .named_child(0)
+        .filter(|n| n.kind() == "call_expression")
+    else {
+        return false;
+    };
+    let copied = call_args(copy);
+    let [target, source] = copied.as_slice() else {
+        return false;
+    };
+    if format.kind() != "identifier"
+        || target.kind() != "identifier"
+        || format.utf8_text(code).ok() != target.utf8_text(code).ok()
+        || source.kind() != "string_literal"
+    {
+        return false;
+    }
+    let bytes = &code[source.byte_range()];
+    let Some(plain) = bytes
+        .strip_prefix(b"\"")
+        .and_then(|s| s.strip_suffix(b"\""))
+    else {
+        return false;
+    };
+    if !plain.iter().all(|c| c.is_ascii_graphic() || *c == b' ')
+        || plain
+            .iter()
+            .any(|c| matches!(c, b'%' | b'\\' | b'?' | b'"'))
+        || callee_name(copy, code) != Some("strcpy")
+        || !crate::cfg::c_library_callee(copy, "strcpy", code)
+        || !crate::cfg::c_library_callee(call, "printf", code)
+    {
+        return false;
+    }
+    if !imports_format_library(root, call, code) {
+        return false;
+    }
+    copy_fits(body, root, code, lang, copy, CopyUse::Format(*format))
+}
+
+enum CopyUse<'t> {
+    Copy,
+    Append,
+    Format(Node<'t>),
+}
+
 /// Whether `strcpy(dst, src)` (or `strcat` when `append`) at `call`
 /// provably fits: on every path reaching the call the string in `src` has a
 /// proven terminator, and its length plus the terminator, plus for `strcat`
@@ -2669,6 +2806,22 @@ pub fn string_copy_fits(
     lang: Lang,
     call: Node,
     append: bool,
+) -> bool {
+    let operation = if append {
+        CopyUse::Append
+    } else {
+        CopyUse::Copy
+    };
+    copy_fits(body, root, code, lang, call, operation)
+}
+
+fn copy_fits<'t>(
+    body: &BodyCfg,
+    root: Node<'t>,
+    code: &[u8],
+    lang: Lang,
+    call: Node<'t>,
+    operation: CopyUse<'t>,
 ) -> bool {
     if !lang_ok(lang) {
         return false;
@@ -2718,7 +2871,34 @@ pub fn string_copy_fits(
         Some(n) => Some(n),
         None => proven(facts.string_length(src, Width::Narrow)),
     };
-    let dst_len = if append {
+    if let CopyUse::Format(format) = operation {
+        // The length pass follows the local object through aliases and stops
+        // recording writes once the object escapes. Both reads must see one
+        // complete narrow string in an ordinary free function.
+        let Some(function) = fn_body.parent() else {
+            return false;
+        };
+        if lang == Lang::Cpp
+            && !(function.parent() == Some(root)
+                && function
+                    .child_by_field_name("declarator")
+                    .and_then(|d| d.child_by_field_name("declarator"))
+                    .is_some_and(|n| n.kind() == "identifier"))
+        {
+            return false;
+        }
+        let length = facts.string_length(format, Width::Narrow);
+        if !length
+            .as_ref()
+            .and_then(LengthFact::bounded)
+            .is_some_and(|(range, written)| {
+                written && src_len.is_some() && range.lo == src_len && range.hi == src_len
+            })
+        {
+            return false;
+        }
+    }
+    let dst_len = if matches!(operation, CopyUse::Append) {
         proven(facts.string_length(dst, Width::Narrow))
     } else {
         Some(0)

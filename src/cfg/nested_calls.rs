@@ -450,7 +450,13 @@ impl Builder<'_> {
             return;
         }
         let idx = self.tree.calls.len() as u16;
-        let callee = call_ident_of(call, self.lang, self.code).unwrap_or_default();
+        let h3_query = matches!(self.lang, "javascript" | "typescript" | "tsx")
+            && super::js_http_route_proof::h3::source_for(call).is_some();
+        let callee = if h3_query {
+            super::js_http_route_proof::h3::SOURCE.to_owned()
+        } else {
+            call_ident_of(call, self.lang, self.code).unwrap_or_default()
+        };
         let mut label_source = Cap::empty();
         let mut label_strip = Cap::empty();
         let mut label_sink = (self.lang == "go"
@@ -458,6 +464,10 @@ impl Builder<'_> {
             || (matches!(self.lang, "javascript" | "typescript" | "tsx")
                 && super::js_template_compilers::gate(call).is_some());
         let mut labelled = false;
+        if h3_query {
+            label_source |= Cap::all();
+            labelled = true;
+        }
         if matches!(self.lang, "javascript" | "typescript" | "tsx")
             && super::js_html_sanitizers::is_default_policy_call((
                 call.start_byte(),

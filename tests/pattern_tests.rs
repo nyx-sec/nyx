@@ -635,6 +635,61 @@ fn rust_unchecked_index_keeps_included_trait_scope() {
 }
 
 #[test]
+fn rust_fixed_map_requires_standard_crates_and_a_known_module_scope() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let code = r#"use std::process::Command;
+        fn pick(input: String) {
+            let mut slots = std::collections::HashMap::new();
+            slots.insert("other", input.clone());
+            slots.insert("tag", "atlas".to_string());
+            let choice = slots.get("tag").unwrap();
+            let _ = Command::new(choice).status();
+        }"#;
+    for (name, root) in [
+        ("standard", "mod piece;"),
+        ("included", r#"use extras::Pick; include!("piece.rs");"#),
+        ("rebound", "extern crate self as std; mod piece;"),
+        ("dependency", "mod piece;"),
+        ("root_module", "#![no_std] mod std; mod piece;"),
+    ] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), root).unwrap();
+        std::fs::write(dir.join("piece.rs"), code).unwrap();
+        if name == "dependency" {
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                r#"[dependencies]
+                std = { package = "alternate", path = "../alternate" }"#,
+            )
+            .unwrap();
+        }
+    }
+    for mode in [AnalysisMode::Full, AnalysisMode::Cfg] {
+        let mut cfg = common::test_config(mode);
+        cfg.scanner.verify = false;
+        let found: std::collections::BTreeSet<_> = nyx_scanner::scan_no_index(tmp.path(), &cfg)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.id == "cfg-unguarded-sink")
+            .map(|d| {
+                Path::new(&d.path)
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let expected = ["dependency", "included", "rebound", "root_module"]
+            .map(std::ffi::OsString::from)
+            .into();
+        assert_eq!(found, expected, "{mode:?}");
+    }
+}
+
+#[test]
 fn positive_java() {
     assert_positive_match(
         "java",

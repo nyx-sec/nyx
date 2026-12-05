@@ -139,6 +139,24 @@ pub(super) fn reconstruct_flow_path(
             None => break,
         };
 
+        // getQuery returns request data. Its event argument locates the
+        // request but does not supply a preceding step in this flow.
+        if inst.cfg_node == origin.node
+            && cfg[origin.node].call.callee.as_deref() == Some(crate::cfg::H3_QUERY_SOURCE)
+            && cfg[origin.node]
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, crate::labels::DataLabel::Source(_)))
+        {
+            steps.push(FlowStepRaw {
+                cfg_node: origin.node,
+                var_name: inst.var_name.clone(),
+                op_kind: FlowStepKind::Source,
+            });
+            break;
+        }
+
         // Skip if same cfg_node as previous step (dedup consecutive same-line)
         if let Some(prev) = steps.last() {
             if prev.cfg_node == inst.cfg_node {

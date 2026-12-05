@@ -1902,6 +1902,18 @@ fn is_literal_property_key(node: Node) -> bool {
     false
 }
 
+// A property selected on a call result cannot refer to a same-named local.
+// The walk still visits the call receiver, its arguments and computed keys.
+fn is_call_result_property(node: Node) -> bool {
+    node.parent().is_some_and(|member| {
+        member.fkind() == "member_expression"
+            && member.child_by_field_name("property") == Some(node)
+            && member.child_by_field_name("object").is_some_and(|object| {
+                unwrap_ts_expression_wrappers(object).fkind() == "call_expression"
+            })
+    })
+}
+
 /// Recursively collect identifiers AND full dotted member-expression paths.
 ///
 /// For `member_expression` / `attribute` / `selector_expression` / `field_expression`
@@ -1915,7 +1927,7 @@ pub(crate) fn collect_idents_with_paths(
     paths: &mut Vec<String>,
 ) {
     match n.fkind() {
-        "property_identifier" if is_literal_property_key(n) => {}
+        "property_identifier" if is_literal_property_key(n) || is_call_result_property(n) => {}
         "member_expression" | "attribute" | "selector_expression" | "field_expression" => {
             if let Some(path) = member_expr_text(n, code) {
                 paths.push(path);
@@ -2435,7 +2447,7 @@ fn object_slot(value: Node, code: &[u8], depth: usize) -> crate::cfg::RhsObjectS
 /// (JS/TS object-literal shorthand uses and destructuring binding patterns).
 pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
-        "property_identifier" if is_literal_property_key(n) => {}
+        "property_identifier" if is_literal_property_key(n) || is_call_result_property(n) => {}
         "identifier"
         | "field_identifier"
         | "property_identifier"

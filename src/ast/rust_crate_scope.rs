@@ -27,6 +27,7 @@ pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
+    map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
 impl RustCrateScopes {
@@ -128,6 +129,7 @@ impl RustCrateScopes {
             owned.as_ref()
         };
         let Some(tree) = tree.map(|tree| tree.root_node()) else {
+            self.map_root_scopes.insert(dir.to_owned(), false);
             self.roots.entry(dir.to_owned()).or_default().insert(
                 file.to_owned(),
                 Prelude {
@@ -141,7 +143,21 @@ impl RustCrateScopes {
             opaque: tree.has_error() || has_item_macro(tree),
             ..Default::default()
         };
+        // In Rust 2015, a child's use declaration starts in its crate root.
+        // Record possible root-level rebinding once, outside the per-file CFG.
+        let mut map_shadow = text.contains("prelude_import");
         for item in tree.named_children(&mut tree.walk()) {
+            map_shadow = map_shadow
+                || match item.kind() {
+                    "use_declaration" => {
+                        crate::rust_resolve::use_may_bind_standard_crate(item, bytes)
+                    }
+                    "mod_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
+                    | "union_item" => {
+                        matches!(name_field(item, "name", bytes), Some("std" | "core"))
+                    }
+                    _ => false,
+                };
             if item.kind() == "extern_crate_declaration"
                 && let Some(name) = name_field(item, "name", bytes)
             {
@@ -166,6 +182,16 @@ impl RustCrateScopes {
                 prelude.children.insert(dir.join(name).join("mod.rs"));
             }
         }
+        if entrypoint || !prelude.children.is_empty() {
+            let standard = !map_shadow
+                && ["std", "core"]
+                    .into_iter()
+                    .all(|head| prelude.standard(head, true));
+            self.map_root_scopes
+                .entry(dir.to_owned())
+                .and_modify(|ok| *ok &= standard)
+                .or_insert(standard);
+        }
         if entrypoint || (!prelude.aliases.is_empty() && !prelude.children.is_empty()) {
             self.roots
                 .entry(dir.to_owned())
@@ -178,6 +204,7 @@ impl RustCrateScopes {
         !self.uncertain_vector_modules.is_empty()
             || !self.roots.is_empty()
             || self.dependencies.values().any(|deps| !deps.is_empty())
+            || self.map_root_scopes.values().any(|standard| !standard)
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
@@ -195,6 +222,16 @@ impl RustCrateScopes {
         file.ancestors()
             .find_map(|dir| self.dependencies.get(dir))
             .is_some_and(|deps| deps.contains(name))
+    }
+
+    pub(crate) fn standard_map_scope(&self, file: &Path) -> bool {
+        !self.dependency(file, "std")
+            && !self.dependency(file, "core")
+            && file
+                .ancestors()
+                .find_map(|dir| self.map_root_scopes.get(dir))
+                .copied()
+                .unwrap_or(true)
     }
 
     pub(crate) fn standard_crate(&self, file: &Path, head: &str) -> Option<bool> {
