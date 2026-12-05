@@ -26,14 +26,6 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Source line reported on a taint finding (from `evidence.source.line`).
-fn source_line_of(d: &Diag) -> Option<u32> {
-    d.evidence
-        .as_ref()
-        .and_then(|e| e.source.as_ref())
-        .map(|s| s.line)
-}
-
 /// Sink snippet (e.g. `child_process.exec`) reported on a taint finding.
 fn sink_snippet_of(d: &Diag) -> Option<String> {
     d.evidence
@@ -65,42 +57,44 @@ fn two_call_sites_get_distinct_source_attributions() {
         diags.iter().map(|d| &d.id).collect::<Vec<_>>()
     );
 
-    let exec_finding = taint
-        .iter()
-        .find(|d| {
-            sink_snippet_of(d)
-                .unwrap_or_default()
-                .contains("child_process.exec")
-        })
-        .expect("missing child_process.exec finding for call site 1");
-    let write_finding = taint
-        .iter()
-        .find(|d| {
-            sink_snippet_of(d)
-                .unwrap_or_default()
-                .contains("fs.writeFileSync")
-        })
-        .expect("missing fs.writeFileSync finding for call site 2");
-
-    let exec_src = source_line_of(exec_finding).expect("exec finding missing source line");
-    let write_src = source_line_of(write_finding).expect("write finding missing source line");
-
     let fixture =
         std::fs::read_to_string(dir.join("app.js")).expect("read cache attribution fixture");
-    let statement_at = |line: u32| {
-        line.checked_sub(1)
-            .and_then(|index| fixture.lines().nth(index as usize))
-            .map(str::trim)
-    };
-    assert_ne!(exec_src, write_src, "the two calls shared a source line");
-    assert_eq!(
-        statement_at(exec_src),
-        Some("const firstInput = req.query.first;")
-    );
-    assert_eq!(
-        statement_at(write_src),
-        Some("const secondInput = req.query.second;")
-    );
+    for (sink, field, statement) in [
+        (
+            "child_process.exec",
+            "req.query.first",
+            "const firstInput = req.query.first;",
+        ),
+        (
+            "fs.writeFileSync",
+            "req.query.second",
+            "const secondInput = req.query.second;",
+        ),
+    ] {
+        let mut matching = taint
+            .iter()
+            .filter(|d| sink_snippet_of(d).is_some_and(|snippet| snippet.contains(sink)))
+            .peekable();
+        assert!(matching.peek().is_some(), "missing {sink} finding");
+        for finding in matching {
+            let source = finding
+                .evidence
+                .as_ref()
+                .and_then(|e| e.source.as_ref())
+                .expect("missing taint source");
+            let source_statement = source
+                .line
+                .checked_sub(1)
+                .and_then(|index| fixture.lines().nth(index as usize))
+                .map(str::trim);
+            assert_eq!(source_statement, Some(statement), "{sink} source location");
+            assert_eq!(
+                source.snippet.as_deref(),
+                Some(field),
+                "{sink} source expression"
+            );
+        }
+    }
 }
 
 #[test]
