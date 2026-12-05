@@ -955,6 +955,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Package declarations visible across the selected Go source files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
     /// Literal Java classpath resources discovered in the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1001,6 +1005,7 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });

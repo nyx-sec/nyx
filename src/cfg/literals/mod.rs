@@ -14,6 +14,7 @@ mod pointer_reads;
 mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
+mod rust_encoded_maps;
 mod rust_macros;
 mod rust_paths;
 mod shell_args;
@@ -31,6 +32,9 @@ pub(super) use call_nodes::{
     call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
     find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
     walk_chain_inner_call_args,
+};
+pub(crate) use constant_values::{
+    CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,

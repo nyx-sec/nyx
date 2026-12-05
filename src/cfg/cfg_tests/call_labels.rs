@@ -1669,3 +1669,60 @@ fn js_mutations_resolve_to_the_declared_client() {
         );
     }
 }
+
+#[test]
+fn go_cookie_header_confines_only_the_field_value() {
+    let ts_lang = Language::from(tree_sitter_go::LANGUAGE);
+    for (fields, statement, expected) in [
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", c.String())"#,
+            true,
+        ),
+        (
+            r#"Name:"accent", Domain:raw, Value:"blue""#,
+            r#"w.Header().Add("Set-Cookie", c.String())"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Location", c.String())"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", fmt.Sprintf("%.2s", c.String()))"#,
+            false,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"w.Header().Add("Set-Cookie", fmt.Sprintf("%s; Secure", c.String()))"#,
+            true,
+        ),
+        (
+            r#"Name:"accent", Value:raw"#,
+            r#"update(c); w.Header().Add("Set-Cookie", c.String())"#,
+            false,
+        ),
+    ] {
+        let src = format!(
+            "package p\nimport (\"net/http\";\"fmt\")\nfunc f(w http.ResponseWriter, raw string) {{ c := &http.Cookie{{{fields}}}; {statement} }}"
+        );
+        let (cfg, _) = parse_and_build(src.as_bytes(), "go", ts_lang.clone());
+        let header = cfg
+            .node_weights()
+            .find(|n| {
+                n.call
+                    .callee
+                    .as_ref()
+                    .is_some_and(|c| c.ends_with(".Header().Add"))
+            })
+            .expect("header sink");
+        let tree = header.call.nested_calls.as_ref().expect("nested calls");
+        assert_eq!(
+            tree.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload),
+            expected,
+            "{src}: {tree:?}"
+        );
+    }
+}

@@ -64,6 +64,37 @@ pub(super) fn transfer_call(
         return ControlFlow::Break(());
     }
 
+    // The package and receiver are resolved from Go declarations. An unrelated
+    // same-named method in the scan must not override this writeback.
+    if let Some(pos) = info.bson_decode_destination
+        && let Some(dest) = args.get(pos)
+    {
+        // Unmarshal reads the bytes in its first argument. Decode reads its
+        // receiver, including the SSA sources on a chained NewDecoder call.
+        let inputs = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| if pos == 1 { *i == 0 } else { *i != pos })
+            .flat_map(|(_, values)| values.iter())
+            .chain(receiver.iter().filter(|_| pos == 0));
+        for v in inputs {
+            if let Some(mut t) = state.get(*v).cloned()
+                && t.caps.contains(Cap::NOSQL_QUERY)
+            {
+                t.caps = Cap::NOSQL_QUERY;
+                taint_writeback_dest(state, transfer, dest, &t);
+                for &target in dest {
+                    state.heap.store(
+                        HeapObjectId(target),
+                        HeapSlot::BsonStructure,
+                        t.caps,
+                        &t.origins,
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(closure) = info.call.python_returned_closure.as_deref() {
         let returned = returned_closure_taint(closure, *receiver, state, transfer, ssa);
         state.remove(inst.value);

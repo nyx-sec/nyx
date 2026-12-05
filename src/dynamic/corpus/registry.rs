@@ -47,7 +47,8 @@ use crate::symbol::Lang;
 pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::RESPONSE_ORIGIN.bits()
     | Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
-    | Cap::URL_ENCODE.bits();
+    | Cap::URL_ENCODE.bits()
+    | Cap::NOSQL_QUERY.bits();
 
 /// Caps for which no sound oracle exists — emitted as
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]

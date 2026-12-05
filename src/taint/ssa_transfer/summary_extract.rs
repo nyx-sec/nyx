@@ -2578,7 +2578,7 @@ pub fn extract_ssa_func_summary_full(
         // surfaced by Novu CVE GHSA-4x48-cgf9-q33f.
         let mut param_sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
         for event in &events {
-            if event.all_validated {
+            if event.all_validated || confined_go_cookie_param(cfg, event, var_name) {
                 continue;
             }
             for pos in extract_sink_arg_positions(event, ssa) {
@@ -2901,7 +2901,7 @@ pub fn extract_ssa_func_summary_full(
         // surfaced by Novu CVE GHSA-4x48-cgf9-q33f.
         let mut param_sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
         for event in &events {
-            if event.all_validated {
+            if event.all_validated || confined_go_cookie_param(cfg, event, var_name) {
                 continue;
             }
             for pos in extract_sink_arg_positions(event, ssa) {
@@ -3304,6 +3304,14 @@ pub fn extract_ssa_func_summary_full(
             forwarded_filter,
         }
     }
+}
+
+/// This summary pass probes one formal at a time. Keep the independent
+/// metadata formals and any other sink reached by the same value.
+fn confined_go_cookie_param(cfg: &Cfg, event: &SsaTaintEvent, param: &str) -> bool {
+    event.sink_caps == Cap::HEADER_INJECTION && cfg[event.sink_node].call.nested_calls.as_ref().is_some_and(|tree| {
+        matches!(&tree.confined_go_cookie_value, Some(crate::cfg::GoCookieValue::SummaryParameter(name)) if name.as_ref() == param)
+    })
 }
 
 #[cfg(not(feature = "dynamic"))]

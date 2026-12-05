@@ -5,7 +5,7 @@ use super::argument_shapes::{is_c_unevaluated_operand, peel_c_value_wrappers};
 use super::call_nodes::call_ident_of;
 use crate::cfg::fast_kind::FastKind;
 use crate::cfg::helpers::text_of;
-use crate::cfg::{BodyCfg, PassedPointer, PointerReads};
+use crate::cfg::{AggregateSlot, BodyCfg, PassedPointer, PointerReads};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use tree_sitter::Node;
@@ -30,6 +30,41 @@ pub(in crate::cfg) fn extract_c_pointer_reads(
     code: &[u8],
 ) -> Option<Box<PointerReads>> {
     let mut out = PointerReads::default();
+    let expression = if scope.fkind() == "expression_statement" {
+        scope.named_child(0).unwrap_or(scope)
+    } else {
+        scope
+    };
+    let binding = if expression.fkind() == "declaration" {
+        let mut cursor = expression.walk();
+        let mut declarators = expression
+            .named_children(&mut cursor)
+            .filter(|c| c.fkind() == "init_declarator");
+        let first = declarators.next();
+        first.filter(|_| declarators.next().is_none())
+    } else {
+        Some(expression)
+    };
+    if let Some(binding) = binding {
+        let value = match binding.fkind() {
+            "init_declarator" => binding.child_by_field_name("value"),
+            "assignment_expression" => {
+                out.stored = binding
+                    .child_by_field_name("left")
+                    .and_then(|lhs| aggregate_slot(lhs, code));
+                (binding
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.fkind() == "="))
+                .then(|| binding.child_by_field_name("right"))
+                .flatten()
+            }
+            _ => None,
+        };
+        if let Some(value) = value.map(peel_c_value_wrappers) {
+            out.copied = plain_name(value, code);
+            out.loaded = aggregate_slot(value, code);
+        }
+    }
     walk(scope, Ctx::Value, lang, code, 0, &mut out);
     if is_return && scope.fkind() == "return_statement" {
         let mut cursor = scope.walk();
@@ -39,10 +74,39 @@ pub(in crate::cfg) fn extract_c_pointer_reads(
             .and_then(|value| plain_name(peel_c_value_wrappers(value), code));
     }
     let empty = out.deref.is_empty()
+        && out.copied.is_none()
+        && out.loaded.is_none()
+        && out.stored.is_none()
+        && out.projected_args.is_empty()
         && out.passed.is_empty()
         && out.addressed.is_empty()
         && out.returned.is_none();
     (!empty).then(|| Box::new(out))
+}
+
+fn aggregate_slot(node: Node, code: &[u8]) -> Option<AggregateSlot> {
+    let node = peel_c_value_wrappers(node);
+    let owner = plain_name(
+        peel_c_value_wrappers(node.child_by_field_name("argument")?),
+        code,
+    )?;
+    let key = match node.fkind() {
+        "field_expression" => Some(text_of(node.child_by_field_name("field")?, code)?),
+        "subscript_expression" => {
+            let index = node.child_by_field_name("index").or_else(|| {
+                let indices = node.child_by_field_name("indices")?;
+                (indices.named_child_count() == 1)
+                    .then(|| indices.named_child(0))
+                    .flatten()
+            })?;
+            crate::cfg::parse_int_literal(index, code).map(|index| format!("[{index}]"))
+        }
+        "pointer_expression" if node.child_by_field_name("operator")?.fkind() == "*" => {
+            Some("[0]".into())
+        }
+        _ => return None,
+    };
+    Some(AggregateSlot { owner, key })
 }
 
 fn walk(n: Node, ctx: Ctx, lang: &str, code: &[u8], depth: usize, out: &mut PointerReads) {
@@ -202,6 +266,9 @@ fn record_passed(call: Node, lang: &str, code: &[u8], out: &mut PointerReads) {
     };
     for (pos, arg) in args.into_iter().enumerate() {
         let value = peel_c_value_wrappers(arg);
+        if let Some(slot) = aggregate_slot(value, code) {
+            out.projected_args.push((callee.clone(), pos, slot));
+        }
         let entry = if let Some(name) = plain_name(value, code) {
             Some((name, true))
         } else if value.fkind() == "binary_expression" {

@@ -1,0 +1,23 @@
+{
+  "description": "The request chooses the cookie Path field. Serializing the cookie must preserve its header diagnostic.",
+  "tags": [
+    "taint",
+    "go",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        12,
+        12
+      ],
+      "must_match": true
+    }
+  ]
+}

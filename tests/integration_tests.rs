@@ -41,6 +41,71 @@ fn rust_module_path_resolution() {
 }
 
 #[test]
+fn rust_bounded_maps_preserve_html_findings_outside_the_output_alphabet() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.7\"\n",
+    )
+    .unwrap();
+    let handler = |escape: &str| {
+        format!(
+            "use axum::extract::Path;\nuse axum::response::Html;\n\
+             pub async fn show(Path(name): Path<String>) -> Html<String> {{\n\
+             \x20   let shown = {escape};\n\
+             \x20   let page = format!(\"<p title='{{}}'>{{}}</p>\", shown, shown);\n\
+             \x20   Html(page)\n}}\n"
+        )
+    };
+    let entity_chain = r#"name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")"#;
+    let percent_map = |extra: &str| {
+        format!(
+            "name.bytes().map(|b| match b {{ b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' {extra} \
+             => (b as char).to_string(), _ => format!(\"%{{:02X}}\", b) }}).collect::<String>()"
+        )
+    };
+    let bounded_chars =
+        "name.chars().map(|c| match c { 'a'..='z' => c, _ => '_' }).collect::<String>()";
+    let sources = [
+        ("bounded_chars.rs", handler(bounded_chars)),
+        (
+            "raw_chars.rs",
+            handler(&bounded_chars.replace("'a'..='z'", "'a'..='z' | '<'")),
+        ),
+        ("bounded.rs", handler(&percent_map(""))),
+        ("quote.rs", handler(&percent_map("| b'\\\''"))),
+        (
+            "unquoted.rs",
+            handler(entity_chain).replace("title='{}'", "title={}"),
+        ),
+    ];
+    for (file, src) in sources {
+        std::fs::write(root.path().join(file), src).unwrap();
+    }
+    let findings = scan_fixture_dir(root.path(), AnalysisMode::Full);
+    let flagged: HashSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence.as_ref().is_some_and(|evidence| {
+                evidence.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0
+            })
+        })
+        .map(|diag| {
+            std::path::Path::new(&diag.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        HashSet::from(["quote.rs", "unquoted.rs", "raw_chars.rs"]),
+        "{findings:#?}",
+    );
+}
+
+#[test]
 fn express_app() {
     let dir = fixture_path("express_app");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
@@ -2359,6 +2424,54 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
     assert_eq!(strcpy_in("strcpy_fits.c"), 0);
     assert_eq!(strcpy_in("strcpy_overflow.c"), 1);
     assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
+}
+
+/// String lengths drive copy bounds.  A copy sized from `strlen` of a
+/// buffer whose contents are known (a literal, a fill and terminator, a
+/// `snprintf`) is checked against the destination.  Lengths the analysis
+/// cannot follow (an escape, a write through an alias, a lambda capture,
+/// a macro) leave the copy unreported.
+#[test]
+fn c_string_length_overflow_and_safe_twins() {
+    let dir = fixture_path("c_string_length");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    let marked = |name: &str, marker: &str| -> HashSet<usize> {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(marker))
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    let reported = |name: &str, ids: &[&str]| -> HashSet<usize> {
+        diags
+            .iter()
+            .filter(|d| ids.contains(&d.id.as_str()) && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect()
+    };
+    for name in [
+        "overflow.c",
+        "safe.c",
+        "overflow.cpp",
+        "safe.cpp",
+        "macro_bindings.c",
+    ] {
+        assert_eq!(
+            reported(name, &["cfg-buffer-overflow"]),
+            marked(name, "VULN"),
+            "cfg-buffer-overflow lines in {name}"
+        );
+    }
+    // `strcpy` and `strcat` are dropped only when the source length is
+    // proven to fit; unterminated or possibly unset sources keep them.
+    let copies = ["c.memory.strcpy", "c.memory.strcat"];
+    assert!(reported("copy_fits.c", &copies).is_empty());
+    assert_eq!(
+        reported("copy_overflow.c", &copies),
+        marked("copy_overflow.c", "KEEP")
+    );
 }
 
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every

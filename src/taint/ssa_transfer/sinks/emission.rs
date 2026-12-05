@@ -67,6 +67,7 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
     transfer: &SsaTaintTransfer,
     mut state: SsaTaintState,
     events: &mut Vec<SsaTaintEvent>,
+    bson_inputs: &std::cell::OnceCell<HashMap<SsaValue, Vec<SsaValue>>>,
     induction_vars: &HashSet<SsaValue>,
     pred_states: Option<&PredStates>,
     // See [`transfer_block`]; skips the per-call confinement string work when no
@@ -669,6 +670,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             continue;
         }
 
+        // Only the cookie value can carry input at this specific Set-Cookie
+        // write. Go's Cookie.String confines that field during serialization.
+        if sink_caps.intersects(Cap::HEADER_INJECTION)
+            && info.call.nested_calls.as_ref().is_some_and(|tree| {
+                tree.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+            })
+        {
+            sink_caps &= !Cap::HEADER_INJECTION;
+        }
         if sink_caps.is_empty() {
             continue;
         }
@@ -885,7 +895,11 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         .map(|ops| ops.with_values(inst, ssa, cfg));
 
         if nested_operands.is_none() {
-            sink_caps &= !arg_callee_strip;
+            let mut strip = arg_callee_strip;
+            if transfer.lang == Lang::Go {
+                strip |= template_file_ssti_strip(sink_caps, strip);
+            }
+            sink_caps &= !strip;
         }
         if sink_caps.is_empty() {
             continue;
@@ -1169,6 +1183,77 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 positions_override,
                 destination_override,
             );
+            if filter_caps == Cap::NOSQL_QUERY {
+                let projections = bson_inputs.get_or_init(|| {
+                    // Preserve the structural input at the point it was read. A
+                    // later reassignment of the same name is a different SSA value.
+                    ssa.blocks
+                        .iter()
+                        .flat_map(|b| &b.body)
+                        .filter_map(|definition| {
+                            let info = &cfg[definition.cfg_node];
+                            info.taint.defines.as_ref()?;
+                            let roles = info.bson_structure.as_ref()?;
+                            let mut inputs: Vec<_> = inst_use_values(definition)
+                                .into_iter()
+                                .filter(|v| {
+                                    ssa.def_of(*v).var_name.as_deref().is_some_and(|n| {
+                                        roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok()
+                                    })
+                                })
+                                .collect();
+                            if info.bson_inline_structure_source(roles) {
+                                inputs.push(definition.value);
+                            }
+                            Some((definition.value, inputs))
+                        })
+                        .collect()
+                });
+                let writes = |v| {
+                    use crate::taint::ssa_transfer::flow::containers::lookup_pts;
+                    state
+                        .heap
+                        .load(HeapObjectId(v), HeapSlot::BsonStructure)
+                        .or_else(|| {
+                            let pts = lookup_pts(transfer, v)?;
+                            state.heap.load_set(&pts, HeapSlot::BsonStructure)
+                        })
+                };
+                tainted.retain_mut(|(v, _, origins)| {
+                    let Some(inputs) = projections.get(v) else {
+                        return true;
+                    };
+                    let stored = writes(*v);
+                    origins.retain(|origin| {
+                        stored.as_ref().is_some_and(|t| t.origins.contains(origin))
+                            || inputs.iter().any(|input| {
+                                state.get(*input).is_some_and(|t| {
+                                    t.caps.contains(Cap::NOSQL_QUERY) && t.origins.contains(origin)
+                                })
+                            })
+                    });
+                    !origins.is_empty()
+                });
+                // An alias may carry the map through its heap identity without
+                // carrying a new SSA definition at the point of the write.
+                if let SsaOp::Call { args, .. } = &inst.op
+                    && let Some(filter) = args.get(1)
+                {
+                    for &v in filter {
+                        if let Some(t) = writes(v) {
+                            if let Some((_, _, origins)) =
+                                tainted.iter_mut().find(|(value, _, _)| *value == v)
+                            {
+                                for o in t.origins {
+                                    push_origin_bounded(origins, o);
+                                }
+                            } else {
+                                tainted.push((v, Cap::NOSQL_QUERY, t.origins));
+                            }
+                        }
+                    }
+                }
+            }
             refine_exec_argv_array_shell_taint(inst, transfer.lang, &state, ssa, &mut tainted);
             let page_markup_sink = info.call.page_markup;
             let reaches_markup = |value: SsaValue| {
@@ -1238,6 +1323,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                     if !page_markup_sink {
                         strip_remote_content_origins(&mut inline_tainted, reaches_markup);
                     }
+                    if transfer.lang == Lang::Go {
+                        confine_template_file_taint(filter_caps, &mut inline_tainted);
+                    }
                     if !inline_tainted.is_empty() {
                         emit_ssa_taint_events(
                             events,
@@ -1252,6 +1340,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                         );
                     }
                 }
+            }
+            if transfer.lang == Lang::Go {
+                confine_template_file_taint(filter_caps, &mut tainted);
             }
             // A go-ldap DN escaped for a filter, or a filter escaped for a
             // DN, is still injectable.
@@ -1511,6 +1602,30 @@ fn emit_callback_param_sinks(
             false,
         );
     }
+}
+
+/// A template file loader (`Sink(FILE_IO | SSTI)`, Go `template.ParseFiles`)
+/// runs the file it reads as a template, so its `SSTI` comes from the path.
+/// Once a path check cleared `FILE_IO` (`filepath.Base`, a confined helper)
+/// the loader reads a file the server chose, and the `SSTI` goes with it.
+/// Returns the `SSTI` bit to clear when `cleared` holds `FILE_IO`.
+fn template_file_ssti_strip(sink_caps: Cap, cleared: Cap) -> Cap {
+    if sink_caps.contains(Cap::FILE_IO | Cap::SSTI) && cleared.contains(Cap::FILE_IO) {
+        Cap::SSTI
+    } else {
+        Cap::empty()
+    }
+}
+
+/// [`template_file_ssti_strip`] for each tainted value at the sink.
+fn confine_template_file_taint(
+    sink_caps: Cap,
+    tainted: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+) {
+    for (_, caps, _) in tainted.iter_mut() {
+        *caps &= !template_file_ssti_strip(sink_caps, !*caps);
+    }
+    tainted.retain(|(_, caps, _)| caps.intersects(sink_caps));
 }
 
 /// Longest chain of Rust `if` or `match` arm copies followed when checking

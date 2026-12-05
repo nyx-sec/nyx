@@ -45,7 +45,10 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+mod go_cookie;
 pub(crate) mod go_decode_target;
+mod go_mongo;
+pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
@@ -117,7 +120,7 @@ use helpers::{
     php_output_construct, php_output_value_uses, root_member_receiver,
     scope_sets_html_content_type, subscript_components, subscript_lhs_node,
 };
-pub use nested_calls::{CallSlot, NestedCall, NestedCallTree, NestedUse};
+pub use nested_calls::{CallSlot, GoCookieValue, NestedCall, NestedCallTree, NestedUse};
 
 use decorators::{extract_auth_decorators, extract_route_path_captures};
 #[cfg(not(feature = "dynamic"))]
@@ -143,6 +146,9 @@ use literals::go_leading_arg_is_context;
 #[cfg(test)]
 use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
+pub(crate) use literals::{
+    CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
+};
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
     detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
@@ -189,7 +195,9 @@ use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_neg
 pub(crate) use expressions::go_collections::go_base_def_count;
 use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
+#[cfg(test)]
 pub(crate) use file::build_cfg;
+pub(crate) use file::build_cfg_with_mongo;
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
@@ -233,8 +241,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings, MembershipLookup, NodeInfo,
-    PassedPointer, PointerReads, PythonLdapSearch, PythonValue, RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings,
+    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
+    RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
