@@ -383,6 +383,16 @@ pub struct CallMeta {
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_decode_target: Option<GoDecodeTarget>,
+    /// DFS declaration index of a direct top-level call in the same Go file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_file_function: Option<u32>,
+    /// A plain-text Go log sink at this call, with its own payload positions.
+    #[serde(default)]
+    pub go_log_record: bool,
+    /// The complete Go assignment RHS has a proven single-line result, even
+    /// when a nested call supplies the CFG node's primary label.
+    #[serde(default)]
+    pub go_log_clean_result: bool,
     #[cfg(not(feature = "dynamic"))]
     /// Java: simple name of the receiver's declared class or interface
     /// (`LogServer` for `private LogServer logServer;`), generics and

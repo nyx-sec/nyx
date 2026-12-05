@@ -54,17 +54,19 @@ pub use gates::{
     GateMatch, classify_all_ctx, classify_gated_matches, classify_gated_only, classify_gated_sink,
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
+pub(crate) use go::with_local_declarations as with_go_local_declarations;
 pub(crate) use go::{
     GO_TEMPLATE_APIS, GoTemplateApi, binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
     database_method as go_database_method, declaration_binding as go_declaration_binding,
-    expr_is_literal_string as go_expr_is_literal_string, local_binding as go_local_binding,
-    local_binding_with as go_local_binding_with, local_writes_visible as go_local_writes_visible,
-    name_bound_locally as go_name_bound_locally, package_call as go_package_call,
-    redeclared_parameter as go_redeclared_parameter,
-    spawn_call_is_benign as go_spawn_call_is_benign, spawn_calls_all as go_spawn_calls_all,
-    spawn_reexecs_self as go_spawn_reexecs_self, sql_text_argument as go_sql_text_argument,
+    expr_is_literal_string as go_expr_is_literal_string, file_function as go_file_function,
+    local_binding as go_local_binding, local_binding_with as go_local_binding_with,
+    local_writes_visible as go_local_writes_visible, name_bound_locally as go_name_bound_locally,
+    package_call as go_package_call, redeclared_parameter as go_redeclared_parameter,
+    reused_local as go_reused_local, spawn_call_is_benign as go_spawn_call_is_benign,
+    spawn_calls_all as go_spawn_calls_all, spawn_reexecs_self as go_spawn_reexecs_self,
+    sql_text_argument as go_sql_text_argument,
 };
 pub(crate) use matching::{
     POLYMORPHIC_DECODE, is_polymorphic_decode_head, rust_decode_target_is_dyn, rust_target_is_dyn,

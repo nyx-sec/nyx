@@ -17,8 +17,12 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
     // 1. Identify copies: Assign with single operand and no labels on CFG node
     let mut replace_map: HashMap<SsaValue, SsaValue> = HashMap::new();
 
+    let retained = super::retained_field_updates(body, cfg);
     for block in &body.blocks {
         for inst in &block.body {
+            if retained.contains(&inst.value) {
+                continue;
+            }
             if let SsaOp::Assign(uses) = &inst.op {
                 if uses.len() == 1 {
                     let src = uses[0];

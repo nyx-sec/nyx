@@ -3198,6 +3198,21 @@ fn rerun_extraction_with_augmented_summaries(
             // the confinement-aware pass dropped, *then* add-merge the rest.
             prune_confined_file_io_sinks(entry, &new_summary);
         }
+        // The first probe has no SSA summaries for its same-file callees.
+        // Refine the return mapping when the call operand is lexically bound
+        // to a local Go function. Unresolved calls retain their fallback.
+        if lang == Lang::Go
+            && parent_cfg
+                .node_weights()
+                .any(|n| n.call.go_file_function.is_some())
+        {
+            entry
+                .param_to_return
+                .clone_from(&new_summary.param_to_return);
+            entry
+                .param_return_paths
+                .clone_from(&new_summary.param_return_paths);
+        }
         merge_sink_fields(entry, &new_summary);
     }
 }

@@ -28,9 +28,15 @@ pub(in crate::taint::ssa_transfer) fn find_inst_for_value(
 /// local never changes its copies: `b = a; b = req.query.c` leaves `a` alone
 /// and `b = escape(b)` does not sanitize `a`.  Writes through a shared object
 /// (`b.f = v`, `b.push(v)`) go through the dotted-path branch, the receiver
-/// value and the points-to cells instead.
-fn plain_ident_rebind_may_write_through(lang: Lang) -> bool {
+/// value and the points-to cells instead. A newly declared Go local is also
+/// a new storage location, even if other blocks used the same name.
+pub(super) fn plain_ident_rebind_may_write_through(
+    lang: Lang,
+    inst: &SsaInst,
+    info: &NodeInfo,
+) -> bool {
     matches!(lang, Lang::Go | Lang::Rust | Lang::C | Lang::Cpp)
+        && !(info.distinct_go_binding && inst.var_name == info.taint.defines)
 }
 
 /// The values a plain-identifier definition at `inst` must update besides
@@ -93,7 +99,7 @@ pub(in crate::taint::ssa_transfer) fn propagate_sanitization_to_aliases(
     sanitizer_bits: Cap,
     aliases: &crate::ssa::alias::BaseAliasResult,
     ssa: &SsaBody,
-    lang: Lang,
+    binding_may_write_through_to_aliases: bool,
 ) {
     let var_name = match inst.var_name.as_deref() {
         Some(n) => n,
@@ -107,7 +113,7 @@ pub(in crate::taint::ssa_transfer) fn propagate_sanitization_to_aliases(
     };
 
     let to_sanitize: SmallVec<[SsaValue; 8]> =
-        if suffix.is_empty() && !plain_ident_rebind_may_write_through(lang) {
+        if suffix.is_empty() && !binding_may_write_through_to_aliases {
             plain_ident_copy_targets(inst, aliases)
         } else {
             let alias_bases = match aliases.aliases_of(base) {
@@ -186,7 +192,7 @@ pub(in crate::taint::ssa_transfer) fn propagate_taint_to_aliases(
     taint_origins: &SmallVec<[TaintOrigin; 2]>,
     aliases: &crate::ssa::alias::BaseAliasResult,
     ssa: &SsaBody,
-    lang: Lang,
+    binding_may_write_through_to_aliases: bool,
 ) {
     let var_name = match inst.var_name.as_deref() {
         Some(n) => n,
@@ -200,7 +206,7 @@ pub(in crate::taint::ssa_transfer) fn propagate_taint_to_aliases(
     };
 
     let to_taint: SmallVec<[SsaValue; 8]> =
-        if suffix.is_empty() && !plain_ident_rebind_may_write_through(lang) {
+        if suffix.is_empty() && !binding_may_write_through_to_aliases {
             plain_ident_copy_targets(inst, aliases)
         } else {
             let alias_bases = match aliases.aliases_of(base) {
@@ -242,7 +248,7 @@ pub(in crate::taint::ssa_transfer) fn propagate_taint_to_aliases(
                 .filter(|v| {
                     !matches!(op_for_value(ssa, *v), Some(SsaOp::Const(_) | SsaOp::Nop))
                         || (suffix.is_empty()
-                            && plain_ident_rebind_may_write_through(lang)
+                            && binding_may_write_through_to_aliases
                             && def_precedes(ssa, *v, inst.value))
                 })
                 .collect()

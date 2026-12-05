@@ -47,9 +47,12 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+pub(crate) mod go_builtins;
+pub use go_builtins::GoBuiltins;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_http;
+mod go_log;
 mod go_mongo;
 mod go_redirect_origin;
 pub use go_mongo::MongoPackages;
