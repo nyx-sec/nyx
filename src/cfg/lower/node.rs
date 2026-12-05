@@ -3286,6 +3286,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
@@ -3444,6 +3445,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },
