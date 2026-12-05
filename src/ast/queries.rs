@@ -612,8 +612,15 @@ impl ParsedSource<'_> {
             return None;
         }
         if meta.id == "rs.memory.uninit"
-            && !vuln_node
-                .is_some_and(|call| crate::patterns::rust::assumes_fresh_uninit(call, self.bytes))
+            && !vuln_node.is_some_and(|call| {
+                crate::patterns::rust::assumes_fresh_uninit(
+                    call,
+                    self.bytes,
+                    cfg.rust_crate_scopes
+                        .as_deref()
+                        .map(|scopes| (scopes, self.path)),
+                )
+            })
         {
             return None;
         }

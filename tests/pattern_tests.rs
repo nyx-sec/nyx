@@ -1206,6 +1206,42 @@ fn uninit_checks_the_constructor_and_inner_representation() {
             true,
         ),
         (
+            "reexport",
+            "mod api { pub use ::core::mem::MaybeUninit as Slot; } use self::api as slots;",
+            "slots::Slot::<u8>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "other_reexport",
+            "mod api { pub struct Slot<T>(T); impl<T: Default> Slot<T> { pub fn uninit() -> Self { Self(T::default()) } pub fn assume_init(self) -> T { self.0 } } }",
+            "api::Slot::<u8>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "qualified_primitive",
+            "type u8 = ();",
+            "std::mem::MaybeUninit::<core::primitive::u8>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "primitive_alias",
+            "use core::primitive::i32 as Word;",
+            "std::mem::MaybeUninit::<[Word; 0x10_usize]>::uninit().assume_init()",
+            true,
+        ),
+        (
+            "empty_hex",
+            "",
+            "std::mem::MaybeUninit::<[i32; 0x0_usize]>::uninit().assume_init()",
+            false,
+        ),
+        (
+            "parens_comments",
+            "",
+            "(std::mem::MaybeUninit::< /* type */ i32>::uninit(/* empty */)).assume_init(/* empty */)",
+            true,
+        ),
+        (
             "nonempty",
             "use core::mem::MaybeUninit;",
             "MaybeUninit::<[u8; 2]>::uninit().assume_init()",
@@ -1227,6 +1263,59 @@ fn uninit_checks_the_constructor_and_inner_representation() {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn uninit_checks_crate_root_bindings_and_textual_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = "extern crate self as core; pub mod mem { pub struct MaybeUninit<T>(T); impl<T: Default> MaybeUninit<T> { pub fn uninit() -> Self { Self(T::default()) } pub fn assume_init(self) -> T { self.0 } } }";
+    let files = [
+        (
+            "root_alias",
+            "extern crate core as runtime; mod piece;".to_owned(),
+            "runtime",
+            true,
+        ),
+        ("root_shadow", format!("{fake} mod piece;"), "core", false),
+        (
+            "include",
+            r#"type u8 = (); include!("piece.rs");"#.to_owned(),
+            "core",
+            false,
+        ),
+        (
+            "separate",
+            "type u8 = (); mod piece;".to_owned(),
+            "core",
+            true,
+        ),
+        ("dependency_alias", "mod piece;".to_owned(), "core", false),
+    ];
+    for (name, root, krate, _) in &files {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), root).unwrap();
+        if *name == "dependency_alias" {
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                "[dependencies]\ncore = { package = \"storage\", path = \"../storage\" }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("piece.rs"), format!("fn inspect() {{ unsafe {{ ::{krate}::mem::MaybeUninit::<u8>::uninit().assume_init(); }} }}")).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(tmp.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, expected) in files {
+        let file = tmp.path().join(name).join("piece.rs");
+        assert_eq!(
+            diags
+                .iter()
+                .any(|d| d.id == "rs.memory.uninit" && std::path::Path::new(&d.path) == file),
             expected,
             "{name}"
         );

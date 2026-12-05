@@ -575,7 +575,10 @@ pub(crate) fn with_source_contracts(
     let cpp_defaults = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::CppVariadicDefaults::collect(files))
         .flatten();
+    let rust = crate::ast::RustCrateScopes::collect(root, files);
     if routes.is_none()
+        && rust.is_none()
+        && cfg.rust_crate_scopes.is_none()
         && cpp_defaults.is_none()
         && cfg.cpp_variadic_defaults.is_none()
         && cfg.js_http_contracts.is_none()
@@ -585,6 +588,7 @@ pub(crate) fn with_source_contracts(
         return None;
     }
     let mut cfg = cfg.clone();
+    cfg.rust_crate_scopes = rust.map(std::sync::Arc::new);
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
     cfg.go_mongo_packages = mongo.map(std::sync::Arc::new);
     cfg.cpp_variadic_defaults = cpp_defaults.map(std::sync::Arc::new);

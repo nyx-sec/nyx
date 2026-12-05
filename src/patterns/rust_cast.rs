@@ -58,7 +58,7 @@ fn unwrap_parens(mut n: Node) -> Node {
     n
 }
 
-fn parse_int_literal(text: &str) -> Option<u128> {
+pub(super) fn parse_int_literal(text: &str) -> Option<u128> {
     let t: String = text.chars().filter(|c| *c != '_').collect();
     let (digits, radix) = if let Some(r) = t.strip_prefix("0x") {
         (r.to_string(), 16)
