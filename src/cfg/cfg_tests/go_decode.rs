@@ -460,15 +460,14 @@ func form(dec *json.Decoder) {
     let calls = decode_nodes(&cfg, "Decode");
     assert_eq!(calls.len(), 2);
     for (call, name) in calls.iter().zip(["first", "second"]) {
-        let slots = &call.call.arg_uses[0];
-        assert!(
-            slots.iter().any(|s| s.ends_with(&format!(".{name}.Title"))),
-            "{slots:?}"
-        );
-        assert!(
-            !slots
-                .iter()
-                .any(|s| s.ends_with(".secret") || s.ends_with(".Ignore"))
-        );
+        let writes: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|n| n.ast.span == call.ast.span && n.call.callee.is_none())
+            .filter_map(|n| n.taint.defines.as_deref())
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].ends_with(&format!(".{name}.Title")), "{writes:?}");
     }
 }

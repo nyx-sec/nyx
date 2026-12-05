@@ -978,7 +978,7 @@ pub(super) fn annotate(
     let model = Model::new(root, code, im, globals);
     let fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
     for body in bodies {
-        let mut key_stores = Vec::new();
+        let mut stores = Vec::new();
         let mut removed_key_source = false;
         for (index, info) in body.graph.node_weights_mut().enumerate() {
             let (a, b) = info.ast.span;
@@ -989,10 +989,16 @@ pub(super) fn annotate(
                 continue;
             };
             if let Some(fields) = &fields {
-                fields.annotate(n, info, &model);
+                fields.annotate(n, info, code);
+                stores.extend(
+                    fields
+                        .stores(n, info, &model)
+                        .into_iter()
+                        .map(|store| (NodeIndex::new(index), store)),
+                );
             }
             if sessions && let Some(store) = model.session_store(n, info) {
-                key_stores.push((NodeIndex::new(index), store));
+                stores.push((NodeIndex::new(index), store));
             }
             if let Some(tree) = info.call.nested_calls.as_deref_mut() {
                 for call in &mut tree.calls {
@@ -1040,7 +1046,7 @@ pub(super) fn annotate(
                 info.bson_structure = Some(shape.names)
             }
             if let Some(store) = val.and_then(|v| model.inline_key_store(n, v, info)) {
-                key_stores.push((NodeIndex::new(index), store));
+                stores.push((NodeIndex::new(index), store));
             }
             if let Some(index) = n.child_by_field_name("left").map(unwrap)
                 && index.kind() == "index_expression"
@@ -1203,7 +1209,7 @@ pub(super) fn annotate(
         {
             summary.source_caps.remove(Cap::TRUST_BOUNDARY);
         }
-        for (after, store) in key_stores {
+        for (after, store) in stores {
             let store = body.graph.add_node(store);
             while let Some((edge, next, kind)) = body
                 .graph
