@@ -117,7 +117,7 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             "sqlx_shadowed_constructor",
             "github.com/jmoiron/sqlx",
             "factory",
-            "sqlx := handle; db, _ := sqlx.Open(\"local\", \"config\"); db.QueryxContext(r.Context(), value)",
+            "store := handle; db, _ := store.Open(\"local\", \"config\"); db.QueryxContext(r.Context(), value)",
             false,
         ),
         (

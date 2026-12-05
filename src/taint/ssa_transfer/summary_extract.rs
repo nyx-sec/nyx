@@ -3027,7 +3027,7 @@ pub fn extract_ssa_func_summary_full(
                 python_ldap_return_type(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
             })
             .or_else(|| {
-                infer_summary_return_type(ssa, cfg, lang)
+                infer_summary_return_type(ssa, lang)
                     .filter(|kind| lang != Lang::Python || !kind.is_ldap_connection())
             })
     });
@@ -3710,7 +3710,6 @@ fn python_ldap_return_type(
 /// return-reaching blocks produce values from known constructor/factory calls.
 fn infer_summary_return_type(
     ssa: &SsaBody,
-    cfg: &Cfg,
     lang: Lang,
 ) -> Option<crate::ssa::type_facts::TypeKind> {
     // Find blocks with Return terminators, then look at the last defined value
@@ -3731,9 +3730,6 @@ fn infer_summary_return_type(
                 ..
             } = &inst.op
         {
-            if lang == Lang::Go && cfg[inst.cfg_node].decl_type == Some(TypeKind::SqlxDb) {
-                return Some(TypeKind::SqlxDb);
-            }
             if let Some(ty) = crate::ssa::type_facts::constructor_type(lang, callee) {
                 return Some(ty);
             }

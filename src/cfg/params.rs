@@ -1036,13 +1036,7 @@ pub(in crate::cfg) fn go_sqlx_result(mut node: Node, code: &[u8]) -> Option<Type
     if package.fkind() != "identifier"
         || !matches!(
             method,
-            "Connect"
-                | "MustConnect"
-                | "Open"
-                | "MustOpen"
-                | "NewDb"
-                | "ConnectContext"
-                | "MustConnectContext"
+            "Connect" | "MustConnect" | "Open" | "MustOpen" | "NewDb" | "ConnectContext"
         )
     {
         return None;
