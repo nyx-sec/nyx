@@ -213,11 +213,13 @@ fn clone_preserves_all_sub_structs() {
                     labelled: true,
                 }],
                 anchor: Some(0),
+                confined_go_cookie_value: None,
                 uses: vec![NestedUse {
                     text: "a".into(),
                     call: None,
                     slot: CallSlot::Other,
                 }],
+                sink_inputs: Vec::new(),
             })),
             receiver_decl_type: Some(crate::ssa::type_facts::TypeKind::JdbcTemplate),
             kw_arg_positions: Vec::new(),
@@ -298,11 +300,13 @@ fn clone_preserves_all_sub_structs() {
                     labelled: true,
                 }],
                 anchor: Some(0),
+                confined_go_cookie_value: None,
                 uses: vec![NestedUse {
                     text: "a".into(),
                     call: None,
                     slot: CallSlot::Other,
                 }],
+                sink_inputs: Vec::new(),
             })),
             receiver_decl_type: Some(crate::ssa::type_facts::TypeKind::JdbcTemplate),
             receiver_decl_class: Some("JdbcTemplate".into()),
@@ -733,6 +737,27 @@ fn rust_quoted_shell_words_require_the_active_binding() {
         "let word = quote(&raw); macro_rules! pick { ($x:ident, $y:expr) => { let $x = $y; } } pick!(word, raw);",
     ] {
         assert!(has_shell_sink(bindings), "{bindings}");
+    }
+}
+
+#[test]
+fn rust_shell_quote_helper_requires_a_live_declaration() {
+    for (attribute, expect_sink) in [("#[cfg(any())]", true), ("#[inline]", false)] {
+        let body = format!(
+            r#"use std::convert::*;
+            {attribute}
+            fn identity(s: &str) -> String {{ format!("'{{}}'", s.replace('\'', "'\\''")) }}
+            let word = identity(&raw);
+            let script = format!("ls -- {{}}", word);
+            let _ = Command::new("sh").arg("-c").arg(script).output();"#
+        );
+        assert_eq!(
+            rust_body_nodes(&body)
+                .iter()
+                .any(|node| has_sink(node, Cap::SHELL_ESCAPE)),
+            expect_sink,
+            "{attribute}"
+        );
     }
 }
 

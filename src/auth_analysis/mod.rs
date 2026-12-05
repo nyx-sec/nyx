@@ -59,6 +59,7 @@
 pub mod auth_markers;
 pub mod caller_scope;
 pub mod checks;
+mod client_authz;
 pub mod config;
 pub mod extract;
 #[cfg(test)]
@@ -1130,7 +1131,14 @@ fn auth_finding_to_diag(finding: &checks::AuthFinding, tree: &Tree, file_path: &
         // and verify gates while remaining available for access-control audits.
         // assert_has tests pin rule-id presence, not confidence, so they stay
         // green.
-        confidence: Some(Confidence::Low),
+        // A role read from the request decides access on its own, with no
+        // further shape to infer; only the deployment (a gateway that
+        // overwrites the header) can make it safe.
+        confidence: Some(if client_authz::is_rule(&finding.rule_id) {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        }),
         evidence: Some(Evidence {
             source: None,
             sink: Some(SpanEvidence {
@@ -1225,6 +1233,7 @@ mod tests {
             authorization_scoped_vars: HashSet::new(),
             admin_gated_spans: Vec::new(),
             closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 
@@ -1352,6 +1361,7 @@ mod tests {
             authorization_scoped_vars: HashSet::new(),
             admin_gated_spans: Vec::new(),
             closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 
