@@ -72,6 +72,9 @@ pub struct PythonReturnedClosure {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallMeta {
     pub callee: Option<String>,
+    /// Format position of a resolved va_list call whose output can carry input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_va_format: Option<u8>,
     /// Original textual callee path (e.g. `"c.mu.Lock"`) preserved for legacy
     /// consumers when SSA lowering decomposes a chained-receiver call into a
     /// `FieldProj` chain plus a bare-method `Call`.
@@ -373,6 +376,9 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Concrete Go method receiver established by a declared struct or pointer field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_receiver_type: Option<String>,
     /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

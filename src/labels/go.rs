@@ -1934,6 +1934,21 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "package_clause"           => Kind::Trivia,
 };
 
+/// Methods with a query-text gate on a concrete database receiver.
+pub(crate) fn database_method(method: &str) -> bool {
+    static METHODS: std::sync::LazyLock<std::collections::HashSet<&str>> =
+        std::sync::LazyLock::new(|| {
+            GATED_SINKS
+                .iter()
+                .filter_map(|gate| {
+                    let (owner, method) = gate.callee_matcher.split_once('.')?;
+                    matches!(owner, "DatabaseConnection" | "GormDb" | "SqlxDb").then_some(method)
+                })
+                .collect()
+        });
+    METHODS.contains(method)
+}
+
 pub static PARAM_CONFIG: ParamConfig = ParamConfig {
     params_field: "parameters",
     // `variadic_parameter_declaration` covers `func run(args ...string)`;
@@ -2248,32 +2263,52 @@ pub fn local_binding<'t>(
     name: &str,
     code: &[u8],
 ) -> Option<tree_sitter::Node<'t>> {
+    local_binding_with(at, name, code, |list, before| {
+        if list.kind() != "statement_list" {
+            return None;
+        }
+        STATEMENT_DECLS.with_borrow(|index| {
+            if let Some(index) = index {
+                let decl = index.scopes.get(&list.id())?.get(name)?;
+                return (decl.visible_from <= before)
+                    .then(|| list.descendant_for_byte_range(decl.span.0, decl.span.1))
+                    .flatten();
+            }
+            let mut cursor = list.walk();
+            list.named_children(&mut cursor)
+                .take_while(|s| s.end_byte() <= before)
+                .find_map(|s| declaration_binding(s, name, code))
+        })
+    })
+}
+
+/// Resolve a Go local using the caller's lookup for preceding declarations.
+pub(crate) fn local_binding_with<'t>(
+    at: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+    prior: impl Fn(tree_sitter::Node<'t>, usize) -> Option<tree_sitter::Node<'t>>,
+) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {
         let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
         let bound = match parent.kind() {
             "function_declaration" | "method_declaration" | "func_literal" => {
-                ["receiver", "type_parameters", "parameters", "result"]
-                    .iter()
-                    .find_map(|f| {
-                        parent
-                            .child_by_field_name(f)
-                            .and_then(|list| parameters_binding(list, name, code))
-                    })
+                // Value parameters, receivers and results enter scope in the body.
+                let lists: &[&str] = if parent.child_by_field_name("body") == Some(child) {
+                    &["receiver", "type_parameters", "parameters", "result"]
+                } else {
+                    &["type_parameters"]
+                };
+                lists.iter().find_map(|f| {
+                    parent
+                        .child_by_field_name(f)
+                        .and_then(|list| parameters_binding(list, name, code))
+                })
             }
-            "statement_list" => STATEMENT_DECLS.with_borrow(|index| {
-                if let Some(index) = index {
-                    let decl = index.scopes.get(&parent.id())?.get(name)?;
-                    return (decl.visible_from <= child.start_byte())
-                        .then(|| parent.descendant_for_byte_range(decl.span.0, decl.span.1))
-                        .flatten();
-                }
-                let mut cursor = parent.walk();
-                parent
-                    .named_children(&mut cursor)
-                    .take_while(|s| before(*s))
-                    .find_map(|s| declaration_binding(s, name, code))
-            }),
+            "statement_list" | "var_spec_list" | "const_spec_list" => {
+                prior(parent, child.start_byte())
+            }
             "if_statement"
             | "expression_switch_statement"
             | "type_switch_statement"
@@ -2347,7 +2382,7 @@ fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
 
 /// The identifier with which the declaration or simple statement `stmt`
 /// binds `name`.
-fn declaration_binding<'t>(
+pub(crate) fn declaration_binding<'t>(
     stmt: tree_sitter::Node<'t>,
     name: &str,
     code: &[u8],
@@ -2363,7 +2398,8 @@ fn declaration_binding<'t>(
         "range_clause" | "receive_statement" if defines() => stmt
             .child_by_field_name("left")
             .and_then(|l| identifiers_binding(l, name, code)),
-        "var_declaration" | "var_spec_list" | "const_declaration" | "type_declaration" => {
+        "labeled_statement" | "var_declaration" | "var_spec_list" | "const_declaration"
+        | "type_declaration" => {
             let mut cursor = stmt.walk();
             stmt.named_children(&mut cursor)
                 .find_map(|c| declaration_binding(c, name, code))
@@ -2394,6 +2430,27 @@ fn identifiers_binding<'t>(
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
         .find(|c| c.kind() == "identifier" && c.utf8_text(code).ok() == Some(name))
+}
+
+/// A short declaration in the function body's block can reassign a formal.
+pub(crate) fn redeclared_parameter<'t>(
+    short: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let list = short.parent().filter(|n| n.kind() == "statement_list")?;
+    let block = list.parent()?;
+    let func = block.parent()?;
+    if !matches!(
+        func.kind(),
+        "function_declaration" | "method_declaration" | "func_literal"
+    ) || func.child_by_field_name("body") != Some(block)
+    {
+        return None;
+    }
+    ["receiver", "parameters", "result"]
+        .iter()
+        .find_map(|field| parameters_binding(func.child_by_field_name(field)?, name, code))
 }
 
 /// The identifier with which a parameter, receiver, result or type

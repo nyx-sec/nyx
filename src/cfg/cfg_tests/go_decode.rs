@@ -445,3 +445,29 @@ func h(r *http.Request) {
     assert!(!reaching.iter().any(|u| u.starts_with("__nyx_argsrc_")));
     assert!(!reaching.iter().any(|u| u == "v"));
 }
+
+#[test]
+fn anonymous_struct_declarations_bind_their_decodable_fields() {
+    let cfg = go_cfg(
+        r#"package desk
+import "encoding/json"
+func form(dec *json.Decoder) {
+    var first, second struct { Title string; secret string; Ignore string `json:"-"` }
+    dec.Decode(&first)
+    dec.Decode(&second)
+}"#,
+    );
+    let calls = decode_nodes(&cfg, "Decode");
+    assert_eq!(calls.len(), 2);
+    for (call, name) in calls.iter().zip(["first", "second"]) {
+        let writes: Vec<_> = cfg
+            .bodies
+            .iter()
+            .flat_map(|body| body.graph.node_weights())
+            .filter(|n| n.ast.span == call.ast.span && n.call.callee.is_none())
+            .filter_map(|n| n.taint.defines.as_deref())
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].ends_with(&format!(".{name}.Title")), "{writes:?}");
+    }
+}

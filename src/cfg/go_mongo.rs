@@ -13,6 +13,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "go_decode_fields.rs"]
+mod decode_fields;
+
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
@@ -23,7 +26,7 @@ fn driver_package(path: &str, package: &str) -> bool {
         .and_then(|s| s.strip_prefix("/v2/").or_else(|| s.strip_prefix('/')))
         == Some(package)
 }
-fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
+pub(super) fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
     let mut c = root.walk();
     root.named_children(&mut c)
         .find(|n| n.kind() == "package_clause")
@@ -86,14 +89,55 @@ struct PackageBindings {
 
 #[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct MongoPackages(BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>);
+pub struct MongoPackages {
+    bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
+    import_paths: BTreeMap<PathBuf, String>,
+}
+
+// Within the source root, the closest go.mod owns a directory. Cache each
+// lookup once so nested modules and packages with the same name stay distinct.
+fn go_import_path(
+    dir: &Path,
+    root: &Path,
+    cache: &mut BTreeMap<PathBuf, Option<String>>,
+) -> Option<String> {
+    if let Some(path) = cache.get(dir) {
+        return path.clone();
+    }
+    let manifest = dir.join("go.mod");
+    let path = if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        crate::utils::project::read_bounded(&manifest).and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                if fields.next()? != "module" {
+                    return None;
+                }
+                Some(fields.next()?.trim_matches(['"', '`']).to_owned())
+            })
+        })
+    } else if dir != root {
+        go_import_path(dir.parent()?, root, cache)
+            .and_then(|parent| Some(format!("{parent}/{}", dir.file_name()?.to_str()?)))
+    } else {
+        None
+    };
+    cache.insert(dir.to_owned(), path.clone());
+    path
+}
 impl MongoPackages {
     pub(crate) fn collect(root: &Path, files: &[PathBuf]) -> Option<Self> {
         let mut found = Self::default();
+        let root_dir = root.canonicalize().ok()?;
+        let mut import_paths = BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
         {
+            if let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok())
+                && dir.starts_with(&root_dir)
+            {
+                go_import_path(&dir, &root_dir, &mut import_paths);
+            }
             // A platform or build-tag declaration only exists in some builds.
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -134,7 +178,7 @@ impl MongoPackages {
                     continue;
                 };
                 let bindings = found
-                    .0
+                    .bindings
                     .entry(dir)
                     .or_default()
                     .entry(pkg.to_owned())
@@ -148,13 +192,22 @@ impl MongoPackages {
                 }
             }
         }
-        (!found.0.is_empty()).then_some(found)
+        found.import_paths = import_paths
+            .into_iter()
+            .filter_map(|(dir, path)| Some((dir, path?)))
+            .collect();
+        (!found.bindings.is_empty() || !found.import_paths.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
-        crate::summary::deps::fp_value(&self.0)
+        crate::summary::deps::fp_value(&(&self.bindings, &self.import_paths))
+    }
+    pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
+        self.import_paths
+            .get(&path.parent()?.canonicalize().ok()?)
+            .map(String::as_str)
     }
     fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
-        self.0
+        self.bindings
             .get(&path.parent()?.canonicalize().ok()?)?
             .get(package)
     }
@@ -475,17 +528,21 @@ impl<'a, 't> Model<'a, 't> {
     }
     /// Declared type of a simple expression, including the element type of a lookup.
     fn expression_type(&self, n: Node<'t>, depth: usize) -> Option<Node<'t>> {
+        Some(self.resolved_type(self.declared_expression_type(n, depth)?))
+    }
+
+    fn declared_expression_type(&self, n: Node<'t>, depth: usize) -> Option<Node<'t>> {
         if depth > 16 {
             return None;
         }
         let ty = match n.kind() {
             "identifier" => {
                 let b = self.binding(n)?;
-                b.ty.or_else(|| self.expression_type(b.inferred?, depth + 1))?
+                b.ty.or_else(|| self.declared_expression_type(b.inferred?, depth + 1))?
             }
             "composite_literal" => n.child_by_field_name("type")?,
             "parenthesized_expression" | "unary_expression" => {
-                return self.expression_type(n.named_child(0)?, depth + 1);
+                return self.declared_expression_type(n.named_child(0)?, depth + 1);
             }
             "selector_expression" => {
                 let base = self.expression_type(n.child_by_field_name("operand")?, depth + 1)?;
@@ -513,7 +570,74 @@ impl<'a, 't> Model<'a, 't> {
             }
             _ => return None,
         };
-        Some(self.resolved_type(ty))
+        Some(ty)
+    }
+
+    fn concrete_method_receiver(
+        &self,
+        call: Node<'t>,
+        local_package: &str,
+        module_known: bool,
+    ) -> Option<String> {
+        let method = call.child_by_field_name("function")?;
+        let operand = method.child_by_field_name("operand")?;
+        let mut ty = self.declared_expression_type(operand, 0)?;
+        let mut pointer = false;
+        for _ in 0..16 {
+            match ty.kind() {
+                "pointer_type" => {
+                    pointer = true;
+                    ty = ty.named_child(0)?;
+                }
+                "type_identifier" => {
+                    let underlying = self.binding(ty)?.ty?;
+                    if underlying.parent()?.kind() == "type_alias" {
+                        ty = underlying;
+                        continue;
+                    }
+                    let name = node_str(ty, self.code)?;
+                    return (underlying.kind() == "struct_type")
+                        .then(|| format!("{local_package}::{name}"));
+                }
+                "qualified_type" if pointer => {
+                    let path = self.pkg_of(ty.child_by_field_name("package")?)?;
+                    let name = node_str(ty.child_by_field_name("name")?, self.code)?;
+                    let package = if module_known {
+                        path.to_owned()
+                    } else {
+                        super::imports::go_package_names(path).into_iter().next()?
+                    };
+                    return Some(format!("{package}::{name}"));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn empty_slice(&self, call: Node<'t>) -> bool {
+        let Some(name) = call.child_by_field_name("function") else {
+            return false;
+        };
+        if name.kind() != "identifier"
+            || node_str(name, self.code) != Some("make")
+            || self.binding(name).is_some()
+        {
+            return false;
+        }
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return false;
+        };
+        let mut cursor = args.walk();
+        let mut args = args
+            .named_children(&mut cursor)
+            .filter(|arg| !arg.is_extra());
+        args.next().is_some_and(|ty| ty.kind() == "slice_type")
+            && args
+                .next()
+                .is_some_and(|n| n.kind() == "int_literal" && node_str(n, self.code) == Some("0"))
+            && args.next().is_some()
+            && args.next().is_none()
     }
 
     /// The stdlib accessor heuristic also recognizes request-shaped variable names.
@@ -941,6 +1065,8 @@ pub(super) fn annotate(
     packages: Option<&MongoPackages>,
 ) {
     let im = imports(root, code);
+    let import_path = packages.and_then(|packages| packages.import_path(path));
+    let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
     let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
     let mongo = globals.is_some_and(|g| !g.collections.is_empty())
         || im.values().any(|p| p.starts_with(DRIVER));
@@ -960,12 +1086,37 @@ pub(super) fn annotate(
                 })
             })
     };
-    if !mongo && !sessions && !local_accessors() {
+    let json_locals = im.values().any(|p| p == "encoding/json")
+        && bodies.iter().any(|body| {
+            body.graph.node_weights().any(|info| {
+                info.call
+                    .callee
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(".Decode"))
+            })
+        });
+    let method_names: std::collections::HashSet<String> = summaries
+        .keys()
+        .filter(|key| !key.container.is_empty())
+        .map(|key| key.name.clone())
+        .collect();
+    let methods = bodies.iter().any(|body| {
+        body.graph.node_weights().any(|node| {
+            node.call.callee.as_deref().is_some_and(|name| {
+                name == "make"
+                    || name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, method)| method_names.contains(method))
+            })
+        })
+    });
+    if !mongo && !sessions && !json_locals && !methods && !local_accessors() {
         return;
     }
     let model = Model::new(root, code, im, globals);
+    let fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
     for body in bodies {
-        let mut key_stores = Vec::new();
+        let mut stores = Vec::new();
         let mut removed_key_source = false;
         for (index, info) in body.graph.node_weights_mut().enumerate() {
             let (a, b) = info.ast.span;
@@ -975,8 +1126,48 @@ pub(super) fn annotate(
             let Some(n) = root.descendant_for_byte_range(a, b) else {
                 continue;
             };
-            if sessions && let Some(store) = model.session_key_store(n, info) {
-                key_stores.push((NodeIndex::new(index), store));
+            if methods
+                && let Some(callee) = info.call.callee.as_deref()
+                && let Some(call) = super::literals::find_call_node(n, "go")
+            {
+                if let Some(method) = call
+                    .child_by_field_name("function")
+                    .and_then(|f| f.child_by_field_name("field"))
+                    .and_then(|f| node_str(f, code))
+                    && method_names.contains(method)
+                    && callee.rsplit('.').next() == Some(method)
+                {
+                    info.call.go_receiver_type =
+                        model.concrete_method_receiver(call, local_package, import_path.is_some());
+                }
+                if callee == "make"
+                    && model.empty_slice(call)
+                    && let Some(target) = &info.taint.defines
+                {
+                    stores.push((
+                        NodeIndex::new(index),
+                        NodeInfo {
+                            taint: TaintMeta {
+                                defines: Some(target.clone()),
+                                ..Default::default()
+                            },
+                            ast: info.ast.clone(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            if let Some(fields) = &fields {
+                fields.annotate(n, info, code);
+                stores.extend(
+                    fields
+                        .stores(n, info, &model)
+                        .into_iter()
+                        .map(|store| (NodeIndex::new(index), store)),
+                );
+            }
+            if sessions && let Some(store) = model.session_store(n, info) {
+                stores.push((NodeIndex::new(index), store));
             }
             if let Some(tree) = info.call.nested_calls.as_deref_mut() {
                 for call in &mut tree.calls {
@@ -1024,7 +1215,7 @@ pub(super) fn annotate(
                 info.bson_structure = Some(shape.names)
             }
             if let Some(store) = val.and_then(|v| model.inline_key_store(n, v, info)) {
-                key_stores.push((NodeIndex::new(index), store));
+                stores.push((NodeIndex::new(index), store));
             }
             if let Some(index) = n.child_by_field_name("left").map(unwrap)
                 && index.kind() == "index_expression"
@@ -1187,7 +1378,7 @@ pub(super) fn annotate(
         {
             summary.source_caps.remove(Cap::TRUST_BOUNDARY);
         }
-        for (after, store) in key_stores {
+        for (after, store) in stores {
             let store = body.graph.add_node(store);
             while let Some((edge, next, kind)) = body
                 .graph

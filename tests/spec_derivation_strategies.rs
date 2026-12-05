@@ -195,6 +195,7 @@ mod spec_strategies {
         );
         diag.evidence = Some(Evidence::default());
         let summary = FuncSummary {
+            variadic_min_arity: None,
             name: "read_path".into(),
             file_path: "tests/dynamic_fixtures/spec_strategies/func_summary_walk.rs".into(),
             lang: "rust".into(),

@@ -209,6 +209,7 @@ pub(super) fn is_test_suppressible_pattern(id: &str) -> bool {
         || id.ends_with(".crypto.weak_digest")
         || id.ends_with(".crypto.weak_algorithm")
         || id.ends_with(".crypto.weak_cipher")
+        || id == crate::patterns::go_cipher::STATIC_IV.id
         || id.ends_with(".crypto.md5")
         || id.ends_with(".crypto.sha1")
         || id.ends_with(".crypto.rand")

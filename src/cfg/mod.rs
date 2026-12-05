@@ -38,6 +38,9 @@ mod blocks;
 #[cfg(not(feature = "dynamic"))]
 mod c_labels;
 
+mod cpp_variadic_defaults;
+pub use cpp_variadic_defaults::CppVariadicDefaults;
+
 mod conditions;
 mod decorators;
 mod dto;
@@ -48,8 +51,10 @@ pub(crate) mod go_builtins;
 pub use go_builtins::GoBuiltins;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+pub(crate) mod go_http;
 mod go_log;
 mod go_mongo;
+mod go_redirect_origin;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
@@ -100,11 +105,16 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
+pub(crate) mod rust_format_dirs;
+mod rust_meta_refresh;
 mod rust_receivers;
+mod rust_redirect_origin;
 mod rust_request;
+pub(crate) mod rust_returned_text;
 mod rust_shell_words;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
+mod rust_string_mutation;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
@@ -170,10 +180,7 @@ use literals::{
     ruby_statement_ar_queries_safe, walk_chain_inner_call_args,
 };
 
-use params::{
-    compute_container_and_kind, extract_param_meta, inject_framework_param_sources,
-    is_terminator_call,
-};
+use params::{compute_container_and_kind, inject_framework_param_sources, is_terminator_call};
 
 mod context;
 mod expressions;
@@ -262,7 +269,8 @@ pub fn extract_param_meta_for_test<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<crate::ssa::type_facts::TypeKind>)> {
-    extract_param_meta(func_node, lang, code)
+    params::function_signature(func_node, lang, code)
+        .0
         .into_iter()
         .map(|(name, ty, _siblings)| (name, ty))
         .collect()
@@ -281,7 +289,7 @@ pub fn extract_param_meta_with_destructured_for_test<'a>(
     Option<crate::ssa::type_facts::TypeKind>,
     Vec<String>,
 )> {
-    extract_param_meta(func_node, lang, code)
+    params::function_signature(func_node, lang, code).0
 }
 
 /// Test-only helper to populate the per-file DTO class map without

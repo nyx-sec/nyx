@@ -4,20 +4,19 @@ use crate::cfg::*;
 /// conditionals and wrapper calls.
 const MAX_FORMAT_DEPTH: u8 = 8;
 
-/// The format argument of `call`, a C or C++ call to `callee` that a
-/// printf-family format gate matched with format position `format` (see
-/// [`crate::labels::printf_format_arg`]).  `None` when the callee only
-/// shares the library name, and when the format is a constant (see
-/// [`constant_format`]): such a call has no format-string flow, whatever its
-/// other arguments carry.  Where the layout depends on the overload, the
-/// argument before the usual format position decides: text there is the
-/// format of the form without the size, a number is the size.
+pub(in crate::cfg) struct PrintfFormat {
+    pub position: usize,
+    pub constant: bool,
+    pub propagates_va_args: bool,
+}
+
+/// Resolve the payload and whether its value is a proven constant.
 pub(in crate::cfg) fn printf_format_arg(
     call: Node,
     callee: &str,
     format: usize,
     code: &[u8],
-) -> Option<usize> {
+) -> Option<PrintfFormat> {
     let mut args: SmallVec<[Node; 8]> = SmallVec::new();
     if let Some(list) = call.child_by_field_name("arguments") {
         let mut cursor = list.walk();
@@ -31,13 +30,80 @@ pub(in crate::cfg) fn printf_format_arg(
         args.get(pos)
             .is_some_and(|arg| holds_text(*arg, code, MAX_FORMAT_DEPTH))
     };
-    crate::labels::printf_format_arg(callee, format, args.len(), string_literal_at, text_at).filter(
-        |&pos| {
-            !args
-                .get(pos)
-                .is_some_and(|arg| constant_format(*arg, code, MAX_FORMAT_DEPTH))
-        },
-    )
+    let leaf = callee.rsplit([':', '.', '>']).next()?;
+    let gate = crate::labels::va_format_gate(leaf);
+    let position = if let Some(gate) = gate {
+        if !library_format_callee(call, leaf, code) {
+            return None;
+        }
+        crate::labels::va_format_position(gate, args.len())?
+    } else {
+        crate::labels::printf_format_arg(callee, format, args.len(), string_literal_at, text_at)?
+    };
+    let format = *args.get(position)?;
+    let propagates_va_args = gate.is_some_and(|gate| {
+        let capacity = (position == 2 && args[1].fkind() == "number_literal")
+            .then(|| {
+                args[1]
+                    .utf8_text(code)
+                    .ok()
+                    .and_then(crate::cfg_analysis::buffers::parse_c_int)
+            })
+            .flatten();
+        // A size-one C99 vsnprintf can only store the terminating NUL.
+        capacity != Some(0)
+            && !(gate.callee_matcher == "vsnprintf" && capacity == Some(1))
+            && !literal_without_conversions(format, code)
+    });
+    Some(PrintfFormat {
+        position,
+        constant: constant_format(format, code, MAX_FORMAT_DEPTH),
+        propagates_va_args,
+    })
+}
+
+/// Recognize library calls before suffix matching can discard the scope or receiver.
+fn library_format_callee(call: Node, expected: &str, code: &[u8]) -> bool {
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let (ident, qualified) = match func.fkind() {
+        "identifier" => (func, false),
+        "qualified_identifier" => {
+            let Some(mut ident) = func.child_by_field_name("name") else {
+                return false;
+            };
+            let mut scope = func.child_by_field_name("scope");
+            // ::std::name is a global qualifier around std::name.
+            if ident.fkind() == "qualified_identifier" && scope.is_none() {
+                scope = ident.child_by_field_name("scope");
+                let Some(name) = ident.child_by_field_name("name") else {
+                    return false;
+                };
+                ident = name;
+            }
+            if scope.is_some_and(|scope| scope.utf8_text(code) != Ok("std")) {
+                return false;
+            }
+            (ident, true)
+        }
+        _ => return false,
+    };
+    ident
+        .utf8_text(code)
+        .is_ok_and(|name| name.eq_ignore_ascii_case(expected))
+        && (qualified
+            || !nearest_declaration(ident, code).is_some_and(|decl| decl.shadows_function))
+}
+
+/// Plain text and escaped percent signs consume no va_list argument.
+fn literal_without_conversions(arg: Node, code: &[u8]) -> bool {
+    arg.fkind() == "string_literal"
+        && arg.utf8_text(code).is_ok_and(|text| {
+            !text.contains('\\')
+                && !text.contains("??/")
+                && text.split("%%").all(|part| !part.contains('%'))
+        })
 }
 
 fn is_string_literal(arg: Node) -> bool {
@@ -144,6 +210,8 @@ struct Declared {
     text: bool,
     /// An immutable array of string literals.
     literal_table: bool,
+    /// A local binding, definition or class member with the library name.
+    shadows_function: bool,
 }
 
 /// The declaration of the identifier `ident` that is nearest to it: a local
@@ -213,7 +281,28 @@ fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Op
             break;
         }
         let found = match child.fkind() {
-            "declaration" | "field_declaration" => declaration_of(child, name, code),
+            "declaration" | "field_declaration" | "function_definition" => {
+                declaration_of(child, name, code)
+            }
+            "using_declaration" => {
+                let mut cursor = child.walk();
+                child
+                    .named_children(&mut cursor)
+                    .find(|item| {
+                        item.fkind() == "qualified_identifier"
+                            && item
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(code).ok())
+                                == Some(name)
+                    })
+                    .map(|item| Declared {
+                        text: false,
+                        literal_table: false,
+                        shadows_function: item
+                            .child_by_field_name("scope")
+                            .is_some_and(|scope| scope.utf8_text(code) != Ok("std")),
+                    })
+            }
             "preproc_def" => macro_definition(child, name, code),
             "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
                 if child.end_byte() < use_offset && conditional_declares(child, name, code, 4) =>
@@ -221,6 +310,7 @@ fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Op
                 Some(Declared {
                     text: false,
                     literal_table: false,
+                    shadows_function: false,
                 })
             }
             _ => None,
@@ -276,6 +366,7 @@ fn macro_definition(def: Node, name: &str, code: &[u8]) -> Option<Declared> {
     Some(Declared {
         text: literal,
         literal_table: false,
+        shadows_function: !value.eq_ignore_ascii_case(name),
     })
 }
 
@@ -314,6 +405,7 @@ fn declaration_of(decl: Node, name: &str, code: &[u8]) -> Option<Declared> {
         let mut node = declarator;
         let mut initializer = None;
         let mut indirect = false;
+        let mut prototype = false;
         // Every pointer level of an immutable table is itself const.
         let mut mutable_pointer = false;
         let mut array = false;
@@ -326,6 +418,13 @@ fn declaration_of(decl: Node, name: &str, code: &[u8]) -> Option<Declared> {
                         Some(inner) => node = inner,
                         None => break,
                     }
+                }
+                "function_declarator" => {
+                    let Some(inner) = node.child_by_field_name("declarator") else {
+                        break;
+                    };
+                    prototype = matches!(inner.fkind(), "identifier" | "field_identifier");
+                    node = inner;
                 }
                 "pointer_declarator" | "array_declarator" => {
                     indirect = true;
@@ -371,6 +470,17 @@ fn declaration_of(decl: Node, name: &str, code: &[u8]) -> Option<Declared> {
         return Some(Declared {
             text: indirect || windows_string_type,
             literal_table,
+            shadows_function: !prototype
+                || matches!(
+                    decl.fkind(),
+                    "function_definition" | "field_declaration" | "parameter_declaration"
+                )
+                || decl.parent().is_some_and(|scope| {
+                    scope.fkind() == "declaration_list"
+                        && scope
+                            .parent()
+                            .is_some_and(|p| p.fkind() == "namespace_definition")
+                }),
         });
     }
     None

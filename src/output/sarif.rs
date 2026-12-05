@@ -46,6 +46,9 @@ pub(crate) fn cfg_rule_description(id: &str) -> Option<&'static str> {
         }
         "cfg-resource-leak" => Some("Resource acquired but not released on all exit paths"),
         "cfg-lock-not-released" => Some("Lock acquired but not released on all exit paths"),
+        "cfg-buffer-underwrite" => {
+            Some("Indexed write before the beginning of its destination array")
+        }
         "cfg-buffer-overflow" => {
             Some("Write longer than the proven capacity of its destination buffer")
         }

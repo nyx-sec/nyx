@@ -439,7 +439,7 @@ fn is_single_quote_escape_call(
 
 /// Value of a Rust string, raw string or char literal, escapes decoded.
 /// `None` for anything else or an escape this does not decode.
-fn rust_literal_value(lit: Node, code: &[u8]) -> Option<String> {
+pub(in crate::cfg) fn rust_literal_value(lit: Node, code: &[u8]) -> Option<String> {
     let raw = text_of(lit, code)?;
     match lit.fkind() {
         "raw_string_literal" => {

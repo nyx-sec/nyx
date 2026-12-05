@@ -1110,6 +1110,7 @@ pub(in crate::cfg) fn push_node<'a>(
             .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
         });
     let mut destination_uses: Option<Vec<String>> = None;
+    let mut c_va_format = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;
     let mut xpath_gate_labelled = false;
@@ -1242,6 +1243,28 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
+            if lang == "go"
+                && matches!(gate_callee_text.rsplit('.').next(), Some("Set" | "Add"))
+                && go_http::redirects_response(cn, code).is_some()
+            {
+                // A proven header map alias has the same value argument as
+                // w.Header().Set and w.Header().Add.
+                for cap in [Cap::HEADER_INJECTION, Cap::OPEN_REDIRECT] {
+                    if cap == Cap::OPEN_REDIRECT
+                        && go_redirect_origin::request_url_copy(cn, code).is_some()
+                    {
+                        continue;
+                    }
+                    let gate = crate::labels::GateMatch {
+                        label: DataLabel::Sink(cap),
+                        payload_args: &[1],
+                        object_destination_fields: &[],
+                    };
+                    if !matches.contains(&gate) {
+                        matches.push(gate);
+                    }
+                }
+            }
             if lang == "python" {
                 matches.extend(python_shapes::elementpath_selector_gate(cn, code));
                 if gate_callee_text.rsplit('.').next() == Some("xpath")
@@ -1297,7 +1320,15 @@ pub(in crate::cfg) fn push_node<'a>(
                                 *format,
                                 code,
                             ) {
-                                Some(format) => Some(format),
+                                Some(layout) => {
+                                    if layout.propagates_va_args && call_ast == Some(cn) {
+                                        c_va_format = Some(layout.position as u8);
+                                    }
+                                    if layout.constant {
+                                        continue;
+                                    }
+                                    Some(layout.position)
+                                }
                                 None => continue,
                             }
                         }
@@ -1654,6 +1685,35 @@ pub(in crate::cfg) fn push_node<'a>(
             }
         }
     }
+
+    let go_database_receiver = if lang == "go" {
+        call_ast.and_then(|call| params::go_database_receiver(call, code))
+    } else {
+        None
+    };
+    if matches!(
+        go_database_receiver,
+        Some(params::GoDatabaseHandle::Prepared)
+    ) && labels
+        .iter()
+        .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SQL_QUERY)))
+        && let (Some(stmt), Some(call)) = (scope, call_ast)
+        && literals::go_prepared_call_covers_statement(stmt, call, code, extra)
+    {
+        // A name such as db.Query also matches when db is a prepared statement.
+        SinkSlots {
+            labels: &mut labels,
+            payload_args: &mut sink_payload_args,
+            destination_uses: &mut destination_uses,
+            gate_filters: &mut gate_filters,
+            reaching_uses: &mut sink_reaching_uses,
+        }
+        .strip_sink_cap(Cap::SQL_QUERY);
+    }
+    let go_query_receiver = match go_database_receiver {
+        Some(params::GoDatabaseHandle::Queries(kind)) => Some(kind),
+        _ => None,
+    };
 
     // Tagged SQL templates bind their substitutions as parameters; see
     // `apply_js_sql_template_params`.
@@ -2040,11 +2100,14 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
 
-    if lang == "python"
+    if matches!(lang, "python" | "rust")
         && labels.iter().any(
             |label| matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::OPEN_REDIRECT)),
         )
-        && call_ast.is_some_and(|call| python_redirect::forwards_checked_https_origin(call, code))
+        && call_ast.is_some_and(|call| match lang {
+            "rust" => rust_redirect_origin::checked_destination(call, code).is_some(),
+            _ => python_redirect::forwards_checked_https_origin(call, code),
+        })
     {
         for label in &mut labels {
             if let DataLabel::Sink(caps) = label {
@@ -2512,6 +2575,26 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    // A C declaration can bury sibling calls below the shallow call lookup.
+    // Use the exact call already chosen for the SSA op so its fixed slots
+    // cannot absorb identifiers from another operand of the expression.
+    if call_ast.is_none()
+        && kind == StmtKind::Call
+        && matches!(lang, "c" | "cpp")
+        && let Some(tree) = nested_calls.as_deref()
+        && let Some(anchor) = tree.anchor
+        && tree
+            .calls
+            .iter()
+            .filter(|c| c.parent.is_none())
+            .nth(1)
+            .is_some()
+    {
+        let (start, end) = tree.calls[usize::from(anchor)].span;
+        call_ast = ast
+            .descendant_for_byte_range(start, end)
+            .filter(|c| c.byte_range() == (start..end) && c.fkind() == "call_expression");
+    }
     // Carry verified sink labels onto the anchor for per-argument analysis.
     if (express_end_html_sink
         || java_response_format_sink
@@ -3088,6 +3171,7 @@ pub(in crate::cfg) fn push_node<'a>(
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => go_query_receiver,
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
@@ -3116,6 +3200,7 @@ pub(in crate::cfg) fn push_node<'a>(
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => go_query_receiver,
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
@@ -3217,6 +3302,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            c_va_format,
             outer_callee,
             callee_span,
             call_ordinal,
@@ -3254,6 +3340,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
             go_file_function,
             go_log_record,
@@ -3321,6 +3408,14 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        directory_format: if rust_composes_uses {
+            call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
+        } else {
+            None
+        },
+        declares_string_return: false,
+        rust_forwards_text: false,
+        rust_stores_response_body: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3349,6 +3444,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        if_arms: None,
         is_ternary_condition: false,
         index_read_key,
         elem_reads,
@@ -3362,6 +3458,7 @@ pub(in crate::cfg) fn push_node<'a>(
         call: CallMeta {
             callee,
             callee_text: None,
+            c_va_format,
             outer_callee,
             callee_span,
             call_ordinal,
@@ -3402,6 +3499,7 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
             go_file_function,
             go_log_record,
@@ -3473,6 +3571,14 @@ pub(in crate::cfg) fn push_node<'a>(
         string_prefix,
         string_concat_tail,
         format_path_root: None,
+        directory_format: if rust_composes_uses {
+            call_ast.and_then(|n| crate::cfg::rust_format_dirs::directory_format(n, code))
+        } else {
+            None
+        },
+        declares_string_return: false,
+        rust_forwards_text: false,
+        rust_stores_response_body: false,
         path_leaf_value: false,
         string_prefix_ident,
         root_unterminated: false,
@@ -3501,6 +3607,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        if_arms: None,
         is_ternary_condition: false,
         index_read_key,
         elem_reads,
@@ -3508,6 +3615,9 @@ pub(in crate::cfg) fn push_node<'a>(
         map_stores,
     });
 
+    if lang == "rust" {
+        rust_string_mutation::resolve_names(&mut g[idx], ast);
+    }
     debug!(
         target: "cfg",
         "node {} ← {:?} txt=`{}` span={:?} labels={:?}",

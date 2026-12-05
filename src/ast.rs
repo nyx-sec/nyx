@@ -29,6 +29,7 @@ mod parsed_file;
 mod paths;
 pub(crate) mod preparation;
 mod queries;
+mod rust_format_scope;
 mod scan;
 mod source;
 mod summaries;

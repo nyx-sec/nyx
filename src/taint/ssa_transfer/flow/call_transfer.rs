@@ -837,35 +837,28 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary =
-        if local_java_map_call || info.call.callee_nesting == CalleeNesting::Hoisted {
-            None
-        } else {
-            #[cfg(feature = "dynamic")]
-            {
-                resolve_callee_typed(
-                    transfer,
-                    callee,
-                    caller_func,
-                    info.call.call_ordinal,
-                    arity_hint,
-                    *receiver,
-                )
-            }
-
+    let callee_summary = if local_java_map_call
+        || info.call.callee_nesting == CalleeNesting::Hoisted
+    {
+        None
+    } else {
+        let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
+            crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(transfer, *receiver)
+        });
+        resolve_callee_full(
+            transfer,
+            callee,
+            caller_func,
+            info.call.call_ordinal,
+            arity_hint,
+            receiver_type,
             #[cfg(not(feature = "dynamic"))]
-            {
-                resolve_callee_typed(
-                    transfer,
-                    callee,
-                    caller_func,
-                    info.call.call_ordinal,
-                    arity_hint,
-                    *receiver,
-                    info.call.receiver_decl_class.as_deref(),
-                )
-            }
-        };
+            ReceiverDecl {
+                class: info.call.receiver_decl_class.as_deref(),
+                dispatch: false,
+            },
+        )
+    };
 
     if transfer.lang == Lang::Python
         && inst.var_name.is_some()
@@ -1475,7 +1468,7 @@ pub(super) fn transfer_call(
             // Arg-to-arg propagation for known C/C++ functions (e.g.,
             // inet_pton). When an input arg is tainted, propagate to
             // all SSA values in the output arg positions.
-            if let Some(prop) = crate::labels::arg_propagation(transfer.lang.as_str(), callee) {
+            if let Some(prop) = info.arg_propagation(transfer.lang.as_str(), callee) {
                 let mut input_caps = Cap::empty();
                 let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
                 let sizes = propagation_size_args(info, callee, prop);
@@ -1688,7 +1681,7 @@ pub(super) fn transfer_call(
             // Arg-to-arg propagation for known C/C++ functions (e.g.,
             // inet_pton). When an input arg is tainted, propagate to
             // all SSA values in the output arg positions.
-            if let Some(prop) = crate::labels::arg_propagation(transfer.lang.as_str(), callee) {
+            if let Some(prop) = info.arg_propagation(transfer.lang.as_str(), callee) {
                 let mut input_caps = Cap::empty();
                 let mut input_origins: SmallVec<[TaintOrigin; 2]> = SmallVec::new();
                 // A call nested in an input argument

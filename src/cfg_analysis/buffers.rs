@@ -30,6 +30,7 @@
 //! is left to the domain's join, which never shrinks a capacity.
 
 mod lengths;
+mod offsets;
 
 use super::{CfgFinding, Confidence};
 use crate::abstract_interp::IntervalFact;
@@ -1105,6 +1106,15 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     /// what each SSA definition reaching the read assigns, when nothing
     /// writes it behind the SSA form.
     fn int_value(&self, ident: Node<'t>, at: NodeIndex, depth: usize) -> Option<Quantity> {
+        self.fold_int(ident, at, |rhs, at, _| self.eval_in(rhs, at, depth + 1))
+    }
+
+    fn fold_int(
+        &self,
+        ident: Node<'t>,
+        at: NodeIndex,
+        mut fold: impl FnMut(Node<'t>, NodeIndex, LocalDecl<'t>) -> Option<Quantity>,
+    ) -> Option<Quantity> {
         let name = self.syn.text(ident);
         let decl = self.syn.lookup(name, ident)?;
         let inner = match decl.declarator.kind() {
@@ -1149,7 +1159,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 "init_declarator" => def.child_by_field_name("value")?,
                 _ => return None,
             };
-            let q = self.eval_in(rhs, inst.cfg_node, depth + 1)?;
+            let q = fold(rhs, inst.cfg_node, decl)?;
             acc = Some(match acc {
                 None => q,
                 Some(a) if a.unit == q.unit => Quantity {
@@ -1636,9 +1646,10 @@ fn lang_ok(lang: Lang) -> bool {
 }
 
 /// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
+fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
     let mut calls = Vec::new();
     let mut loops = Vec::new();
+    let mut subtracts_literal = false;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -1649,6 +1660,13 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
                 }
             }
             "for_statement" => loops.push(n),
+            "binary_expression" if !subtracts_literal => {
+                subtracts_literal = n
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "-")
+                    && n.child_by_field_name("right")
+                        .is_some_and(|rhs| strip_parens(rhs).kind() == "number_literal");
+            }
             _ => {}
         }
         let mut cursor = n.walk();
@@ -1656,7 +1674,7 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
     }
     calls.sort_by_key(|n| n.start_byte());
     loops.sort_by_key(|n| n.start_byte());
-    (calls, loops)
+    (calls, loops, subtracts_literal)
 }
 
 fn finding(
@@ -1687,7 +1705,7 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops) = collect(fn_body, code);
+    let (calls, loops, subtracts_literal) = collect(fn_body, code);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {
@@ -1708,13 +1726,20 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
             })
         })
         .collect();
-    let loops: Vec<Node> = loops
+    let loops: Vec<_> = loops
         .into_iter()
-        .filter(|l| {
-            counted_loop(&syn, *l).is_some_and(|cl| {
-                syn.eval(cl.bound).and_then(|q| cl.max(&q)).is_some()
-                    || mentions_length(cl.bound, code, &names)
-            })
+        .filter_map(|l| {
+            let cl = counted_loop(&syn, l)?;
+            let capacity_bound = syn.eval(cl.bound).is_some_and(|q| q.unit.is_none())
+                || mentions_length(cl.bound, code, &names);
+            // The underwrite check can also prove a named integer bound after
+            // applying the conversion at each reaching definition.
+            let bound = strip_parens(cl.bound);
+            (capacity_bound
+                || (subtracts_literal
+                    && bound.kind() == "identifier"
+                    && syn.lookup(syn.text(bound), bound).is_some()))
+            .then_some((l, cl, capacity_bound))
         })
         .collect();
     if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
@@ -1730,8 +1755,8 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
             out.push(f);
         }
     }
-    for l in loops {
-        out.extend(check_loop(&mut facts, l));
+    for (l, cl, capacity_bound) in loops {
+        out.extend(check_loop(&mut facts, l, cl, capacity_bound));
     }
     out
 }
@@ -1889,6 +1914,8 @@ fn u_name(u: &Unit) -> Box<str> {
 struct CountedLoop<'t> {
     body: Node<'t>,
     var: String,
+    counter: Node<'t>,
+    initial: Node<'t>,
     start: i64,
     /// `i <= n` rather than `i < n`.
     inclusive: bool,
@@ -1914,7 +1941,7 @@ impl CountedLoop<'_> {
 
 fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
     let init = l.child_by_field_name("initializer")?;
-    let (var, start) = match init.kind() {
+    let (var, initial) = match init.kind() {
         "assignment_expression" => {
             let left = init.child_by_field_name("left")?;
             if left.kind() != "identifier"
@@ -1922,8 +1949,7 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
             {
                 return None;
             }
-            let s = syn.eval(init.child_by_field_name("right")?)?;
-            (left, s)
+            (left, init.child_by_field_name("right")?)
         }
         "declaration" => {
             let mut cursor = init.walk();
@@ -1938,11 +1964,12 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
             if id.kind() != "identifier" {
                 return None;
             }
-            (id, syn.eval(d.child_by_field_name("value")?)?)
+            (id, d.child_by_field_name("value")?)
         }
         _ => return None,
     };
     let name = var.utf8_text(syn.code).ok()?.to_string();
+    let start = syn.eval(initial)?;
     let start = start.exact().filter(|_| start.unit.is_none())?;
     let cond = strip_parens(l.child_by_field_name("condition")?);
     if cond.kind() != "binary_expression" {
@@ -1954,10 +1981,11 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
         strip_parens(cond.child_by_field_name("right")?),
     );
     let is_var = |n: Node| n.kind() == "identifier" && syn.text(n) == name.as_str();
-    let (op, bound) = if is_var(lhs) {
-        (op, rhs)
+    let (counter, op, bound) = if is_var(lhs) {
+        (lhs, op, rhs)
     } else if is_var(rhs) {
         (
+            rhs,
             match op {
                 ">" => "<",
                 ">=" => "<=",
@@ -1999,6 +2027,8 @@ fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'
     Some(CountedLoop {
         body,
         var: name,
+        counter,
+        initial,
         start,
         inclusive,
         cond,
@@ -2097,30 +2127,27 @@ fn subscript_index(s: Node) -> Option<Node> {
         .flatten()
 }
 
-fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFinding> {
+fn check_loop<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    l: Node<'t>,
+    cl: CountedLoop<'t>,
+    capacity_bound: bool,
+) -> Vec<CfgFinding> {
     let mut out = Vec::new();
-    let Some(cl) = counted_loop(&facts.syn, l) else {
-        return out;
+    // The capacity check reads its bound at the loop header.
+    let max = if capacity_bound {
+        facts
+            .node_covering(cl.cond)
+            .and_then(|header| facts.eval_at(cl.bound, header))
+            .and_then(|n| cl.max(&n))
+    } else {
+        None
     };
-    // The bound is read at the loop header, where the condition is.
-    let Some(max) = facts
-        .node_covering(cl.cond)
-        .and_then(|header| facts.eval_at(cl.bound, header))
-        .and_then(|n| cl.max(&n))
-    else {
-        return out;
-    };
-    let (body, var) = (cl.body, cl.var);
-    // A counter whose address is taken may be written through a pointer.
-    let count = max.add(&IntervalFact::exact(1));
-    if count.hi.is_none() || facts.hidden.aliased.contains(&var) {
+    let first_index = std::cell::OnceCell::new();
+    let (body, var) = (cl.body, &cl.var);
+    if facts.hidden.aliased.contains(var) {
         return out;
     }
-    let max_text = match (max.lo, max.hi) {
-        (Some(a), Some(b)) if a == b => a.to_string(),
-        (Some(a), Some(b)) => format!("{a} to {b}"),
-        _ => return out,
-    };
     // Statements every iteration runs: the body's direct statements.
     let stmts: Vec<Node> = if body.kind() == "compound_statement" {
         let mut cursor = body.walk();
@@ -2163,10 +2190,36 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         let Some(elem) = facts.syn.element_unit(base) else {
             continue;
         };
-        let Some(need) = Size::new(elem, count.clone()) else {
+        let Some(node) = facts.node_covering(assign) else {
             continue;
         };
-        let Some(node) = facts.node_covering(assign) else {
+        // An offset is measured in the destination element type. Prove that
+        // the first indexed store is before the object even on the path
+        // with the largest pointer offset.
+        if let Some(offset) = offsets::upper_offset(facts, node, base, &elem)
+            && offset < 0
+            && let Some(start) = *first_index.get_or_init(|| offsets::first_index(facts, &cl))
+            && let Some(first) = offset.checked_add(start)
+            && first < 0
+            && !facts
+                .lengths
+                .macro_can_precede(facts.root, facts.syn.body, assign)
+        {
+            let distance = first.unsigned_abs();
+            let unit = if distance == 1 { "element" } else { "elements" };
+            out.push(CfgFinding {
+                rule_id: "cfg-buffer-underwrite".into(),
+                ..finding(
+                    (assign.start_byte(), assign.end_byte()),
+                    node,
+                    Confidence::High,
+                    format!("The first indexed write through `{dest}` is at least {distance} {unit} before its array"),
+                )
+            });
+            continue;
+        }
+        let Some(max) = &max else { continue };
+        let Some(need) = Size::new(elem, max.add(&IntervalFact::exact(1))) else {
             continue;
         };
         let cap = facts.extent_at(node, base);
@@ -2175,6 +2228,11 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         }
         let Some(smallest) = cap.smallest() else {
             continue;
+        };
+        let max_text = match (max.lo, max.hi) {
+            (Some(a), Some(b)) if a == b => a.to_string(),
+            (Some(a), Some(b)) => format!("{a} to {b}"),
+            _ => continue,
         };
         out.push(finding(
             (assign.start_byte(), assign.end_byte()),

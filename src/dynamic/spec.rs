@@ -471,6 +471,15 @@ impl HarnessSpec {
         diag: &Diag,
         ctx: &SpecDerivationCtx,
     ) -> Vec<(SpecCandidate, SpecScore)> {
+        // Construction alone identifies no database or browser operation to verify.
+        if matches!(
+            diag.id.as_str(),
+            crate::cfg::rust_returned_text::SQL_RULE
+                | crate::cfg::rust_returned_text::MARKUP_RULE
+                | crate::cfg::rust_returned_text::REFRESH_RULE
+        ) {
+            return Vec::new();
+        }
         let Some(evidence) = diag.evidence.as_ref() else {
             return Vec::new();
         };
@@ -2662,6 +2671,7 @@ mod tests {
             file_path: "src/lib.rs".into(),
             lang: "rust".into(),
             param_count: 2,
+            variadic_min_arity: None,
             param_names: vec!["root".into(), "name".into()],
             source_caps: 0,
             sanitizer_caps: 0,
@@ -2768,6 +2778,7 @@ mod tests {
             file_path: file.into(),
             lang: lang.into(),
             param_count: 1,
+            variadic_min_arity: None,
             param_names: vec!["req".into()],
             source_caps: 0,
             sanitizer_caps: 0,

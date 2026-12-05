@@ -852,7 +852,7 @@ fn struct_field<'a>(st: Node<'a>, field: &str, code: &[u8]) -> Option<Node<'a>> 
 /// The type a `type <name> ...` declaration visible at `at` binds: one in an
 /// enclosing block before `at`, or a top-level one.  A `type A = B` alias
 /// yields `B`, which the caller resolves in turn.
-fn file_type_decl<'a>(name: &str, at: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
+pub(super) fn file_type_decl<'a>(name: &str, at: Node<'a>, code: &[u8]) -> Option<Node<'a>> {
     scoped_declarations(at, "type_declaration", |decl| {
         let mut w = decl.walk();
         for spec in decl.named_children(&mut w) {

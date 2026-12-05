@@ -136,15 +136,19 @@ impl ParsedSource<'_> {
         mut vuln_node: Option<tree_sitter::Node<'tree>>,
         cfg: &Config,
     ) -> Option<Diag> {
-        if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
+        let mut severity = meta.severity;
+        let mut resolved_cipher = false;
+        if meta.id == "java.crypto.weak_algorithm" {
             let call = cap_node.parent()?;
-            if !java_classpath_crypto::matches(
+            let algorithm = java_classpath_crypto::resolve(
                 call,
                 self.bytes,
                 self.path,
-                cfg.java_resources.as_deref()?,
-            ) {
-                return None;
+                cfg.java_resources.as_deref(),
+            )?;
+            if let java_classpath_crypto::Algorithm::Cipher(cipher_severity) = algorithm {
+                severity = cipher_severity;
+                resolved_cipher = true;
             }
             vuln_node = Some(call);
         }
@@ -202,11 +206,24 @@ impl ParsedSource<'_> {
         }
         // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
         // import of a broken cipher package, not `aes` or a local named `des`.
-        if meta.id == crate::patterns::go_cipher::RULE_ID
-            && !vuln_node.is_some_and(|call| {
-                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
+        if meta.id == crate::patterns::go_cipher::RULE_ID {
+            severity = crate::patterns::go_cipher::constructor_severity(vuln_node?, self.bytes)?;
+        }
+        if meta.id == crate::patterns::go_cipher::STATIC_IV.id
+            && !vuln_node.is_some_and(|selector| {
+                self.go_fixed_ivs
+                    .get_or_init(|| {
+                        crate::patterns::go_cipher::FixedIvs::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(selector)
             })
         {
+            return None;
+        }
+        if severity > cfg.scanner.min_severity {
             return None;
         }
         // Go JWT rules: the query finds the call shape only; the jwt package is
@@ -476,7 +493,9 @@ impl ParsedSource<'_> {
         // see or classify (another file, an unknown call, a visible field,
         // a response, a comparison) keeps the finding.  See
         // `patterns::crypto_purpose`.
-        if let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id) {
+        if !resolved_cipher
+            && let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id)
+        {
             use crate::patterns::crypto_purpose as cp;
             let value = vuln_node.unwrap_or(cap_node);
             if meta.id == "java.crypto.math_random"
@@ -589,6 +608,12 @@ impl ParsedSource<'_> {
             "rb.code_exec.instance_eval" | "rb.code_exec.class_eval"
         ) && self.lang_slug == "ruby"
             && !is_ruby_eval_string_arg(cap_node)
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.transmute"
+            && let Some(call) = vuln_node
+            && !crate::patterns::rust::standard_transmute_path(call, self.bytes)
         {
             return None;
         }
@@ -718,7 +743,7 @@ impl ParsedSource<'_> {
             path: self.path.to_string_lossy().into_owned(),
             line: point.row + 1,
             col: point.column + 1,
-            severity: meta.severity,
+            severity,
             id: meta.id.to_owned(),
             category: meta.reporting_category(),
             path_validated: false,

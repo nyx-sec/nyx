@@ -371,6 +371,7 @@ pub fn build_index_with_observer(
                     key.container,
                     key.disambig,
                     key.kind,
+                    key.variadic_min_arity,
                     sum,
                 )
             })
@@ -404,6 +405,7 @@ pub fn build_index_with_observer(
                     key.container,
                     key.disambig,
                     key.kind,
+                    key.variadic_min_arity,
                     sum,
                 )
             })
