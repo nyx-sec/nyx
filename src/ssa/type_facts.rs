@@ -385,7 +385,10 @@ impl TypeKind {
             Self::ActiveRecordRelation => Some("ActiveRecordRelation"),
             Self::GormDb => Some("GormDb"),
             // The package-qualified prefix cannot name a source-level Go receiver.
-            Self::SqlxDb => Some("github.com/jmoiron/sqlx.DB"),
+            // A package-qualified type is one receiver. The method separator
+            // follows that type, so generic receiver suffixes such as
+            // `db.QueryContext` cannot match inside the package/type name.
+            Self::SqlxDb => Some("github.com/jmoiron/sqlx#DB"),
             Self::HibernateSession => Some("HibernateSession"),
             Self::ProcessBuilder => Some("ProcessBuilder"),
             Self::Runtime => Some("Runtime"),

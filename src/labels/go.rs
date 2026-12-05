@@ -261,7 +261,7 @@ pub static RULES: &[LabelRule] = &[
     // `Exec(sql)` as raw-SQL passthrough; the type-qualified resolver
     // rewrites `db.Raw(...)` → `GormDb.Raw`.  `*sqlx.DB` likewise gets
     // `NamedExec` / `NamedQuery` / `Select` / `Get` rewriting via
-    // `github.com/jmoiron/sqlx.DB.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
+    // `github.com/jmoiron/sqlx#DB.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
     // `*sql.DB` / `*sql.Tx` receivers tagged by the existing
     // `sql.Open` / `sql.OpenDB` constructor mapping — currently the
     // chained QueryContext shape suffix-matches `db.QueryContext` above,
@@ -271,20 +271,20 @@ pub static RULES: &[LabelRule] = &[
         matchers: &[
             "GormDb.Raw",
             "GormDb.Exec",
-            "github.com/jmoiron/sqlx.DB.Queryx",
-            "github.com/jmoiron/sqlx.DB.QueryRowx",
-            "github.com/jmoiron/sqlx.DB.NamedExec",
-            "github.com/jmoiron/sqlx.DB.NamedQuery",
-            "github.com/jmoiron/sqlx.DB.MustExec",
-            "github.com/jmoiron/sqlx.DB.Select",
-            "github.com/jmoiron/sqlx.DB.Get",
-            "github.com/jmoiron/sqlx.DB.QueryxContext",
-            "github.com/jmoiron/sqlx.DB.QueryRowxContext",
-            "github.com/jmoiron/sqlx.DB.NamedExecContext",
-            "github.com/jmoiron/sqlx.DB.NamedQueryContext",
-            "github.com/jmoiron/sqlx.DB.MustExecContext",
-            "github.com/jmoiron/sqlx.DB.SelectContext",
-            "github.com/jmoiron/sqlx.DB.GetContext",
+            "github.com/jmoiron/sqlx#DB.Queryx",
+            "github.com/jmoiron/sqlx#DB.QueryRowx",
+            "github.com/jmoiron/sqlx#DB.NamedExec",
+            "github.com/jmoiron/sqlx#DB.NamedQuery",
+            "github.com/jmoiron/sqlx#DB.MustExec",
+            "github.com/jmoiron/sqlx#DB.Select",
+            "github.com/jmoiron/sqlx#DB.Get",
+            "github.com/jmoiron/sqlx#DB.QueryxContext",
+            "github.com/jmoiron/sqlx#DB.QueryRowxContext",
+            "github.com/jmoiron/sqlx#DB.NamedExecContext",
+            "github.com/jmoiron/sqlx#DB.NamedQueryContext",
+            "github.com/jmoiron/sqlx#DB.MustExecContext",
+            "github.com/jmoiron/sqlx#DB.SelectContext",
+            "github.com/jmoiron/sqlx#DB.GetContext",
             "DatabaseConnection.QueryContext",
             "DatabaseConnection.ExecContext",
             "DatabaseConnection.QueryRowContext",
@@ -1532,20 +1532,20 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.Queryx", &[0]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.QueryRowx", &[0]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.NamedExec", &[0]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.NamedQuery", &[0]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.MustExec", &[0]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.Select", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.Get", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.QueryxContext", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.QueryRowxContext", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.NamedExecContext", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.NamedQueryContext", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.MustExecContext", &[1]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.SelectContext", &[2]),
-    sqlx_query_gate("github.com/jmoiron/sqlx.DB.GetContext", &[2]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Queryx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQuery", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Select", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Get", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQueryContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.SelectContext", &[2]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.GetContext", &[2]),
     SinkGate {
         callee_matcher: "DatabaseConnection.Query",
         arg_index: 0,
@@ -1915,7 +1915,7 @@ pub(crate) fn database_method(method: &str) -> bool {
                     let (owner, method) = gate.callee_matcher.rsplit_once('.')?;
                     matches!(
                         owner,
-                        "DatabaseConnection" | "GormDb" | "github.com/jmoiron/sqlx.DB"
+                        "DatabaseConnection" | "GormDb" | "github.com/jmoiron/sqlx#DB"
                     )
                     .then_some(method)
                 })
