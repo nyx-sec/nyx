@@ -17,7 +17,7 @@ pub(super) fn first_index<'t>(facts: &BodyFacts<'_, 't, '_>, cl: &CountedLoop<'t
     (start < end || (cl.inclusive && start == end)).then_some(start)
 }
 
-fn integer_type<'t>(syn: &FnSyntax, counter: LocalDecl<'t>) -> Option<Node<'t>> {
+pub(super) fn integer_type<'t>(syn: &FnSyntax, counter: LocalDecl<'t>) -> Option<Node<'t>> {
     let id = if counter.declarator.kind() == "init_declarator" {
         counter.declarator.child_by_field_name("declarator")?
     } else {
@@ -39,7 +39,11 @@ fn integer_type<'t>(syn: &FnSyntax, counter: LocalDecl<'t>) -> Option<Node<'t>> 
 
 /// Nonnegative integer constant in its expression type. Keep arithmetic in
 /// the range shared by all promoted integer types.
-fn constant<'t>(facts: &BodyFacts<'_, 't, '_>, expr: Node<'t>, budget: &mut usize) -> Option<i64> {
+pub(super) fn constant<'t>(
+    facts: &BodyFacts<'_, 't, '_>,
+    expr: Node<'t>,
+    budget: &mut usize,
+) -> Option<i64> {
     let syn = &facts.syn;
     *budget = budget.checked_sub(1)?;
     let expr = strip_parens(expr);
@@ -53,9 +57,26 @@ fn constant<'t>(facts: &BodyFacts<'_, 't, '_>, expr: Node<'t>, budget: &mut usiz
             let value = constant(facts, expr.child_by_field_name("value")?, budget)?;
             converted(facts, target.child_by_field_name("type")?, value)
         }
-        "call_expression" => facts
-            .eval_leaf(expr, facts.node_covering(expr)?, 0)?
-            .exact(),
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            if facts.hidden.lang == Lang::Cpp
+                && let Some(ty) = cpp_conversion_type(syn, func)
+            {
+                let [arg] = call_args(expr)[..] else {
+                    return None;
+                };
+                return converted(facts, ty, constant(facts, arg, budget)?);
+            }
+            let name = callee_name(expr, syn.code)?;
+            if !matches!(name, "strlen" | "wcslen")
+                || !facts.lengths.library_call(facts.root, expr, name)
+            {
+                return None;
+            }
+            facts
+                .eval_leaf(expr, facts.node_covering(expr)?, 0)?
+                .exact()
+        }
         "identifier" => facts
             .fold_int(expr, facts.node_covering(expr)?, |rhs, _, decl| {
                 let value = constant(facts, rhs, budget)?;
@@ -87,6 +108,27 @@ fn constant<'t>(facts: &BodyFacts<'_, 't, '_>, expr: Node<'t>, budget: &mut usiz
         }
         _ => None,
     }
+}
+
+/// The scalar target of an explicit C++ conversion; exclude reference and pointer casts.
+fn cpp_conversion_type<'t>(syn: &FnSyntax, func: Node<'t>) -> Option<Node<'t>> {
+    if func.kind() == "primitive_type" {
+        return Some(func);
+    }
+    if func.kind() != "template_function"
+        || syn.text(func.child_by_field_name("name")?) != "static_cast"
+    {
+        return None;
+    }
+    let args = func.child_by_field_name("arguments")?;
+    let target = args.named_child(0)?;
+    if args.named_child_count() != 1
+        || target.kind() != "type_descriptor"
+        || target.child_by_field_name("declarator").is_some()
+    {
+        return None;
+    }
+    target.child_by_field_name("type")
 }
 
 /// `sizeof a / sizeof a[0]` (or `sizeof *a`) counts elements of the same array.
@@ -134,7 +176,7 @@ fn array_count<'t>(
 
 /// Fixed-width unsigned types wrap at their stated width. For native types
 /// require a value representable on every supported data model.
-fn converted(facts: &BodyFacts, ty: Node, value: i64) -> Option<i64> {
+pub(super) fn converted(facts: &BodyFacts, ty: Node, value: i64) -> Option<i64> {
     let ty = facts.syn.text(ty);
     if ty.ends_with("_t") && facts.lengths.declares_type(facts.root, ty) {
         return None;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ir::*;
 use crate::cfg::Cfg;
@@ -10,7 +10,7 @@ use crate::cfg::Cfg;
 /// all uses of the destination value to use the source value directly.
 ///
 /// Returns `(copies_eliminated, resolved_replacement_map)`. The replacement map
-/// maps each eliminated destination SsaValue to its transitive root source
+/// maps each known copy destination SsaValue to its transitive root source
 /// SsaValue, used downstream by alias analysis to recover base-variable
 /// aliasing relationships.
 pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue, SsaValue>) {
@@ -120,6 +120,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
 
     // 3. Rewrite all uses
     let mut count = 0;
+    let mut retained = HashSet::new();
     for block in &mut body.blocks {
         // Rewrite phi operands
         for phi in &mut block.phis {
@@ -153,10 +154,20 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                             *rv = root;
                         }
                     }
-                    for arg in args.iter_mut() {
-                        for val in arg.iter_mut() {
+                    for (position, arg) in args.iter_mut().enumerate() {
+                        // Object-field filters match the name used at the call.
+                        // Replacing that operand with its source changes which
+                        // binding the destination names. Other uses can fold.
+                        let keep_names = cfg[inst.cfg_node].call.gate_filters.iter().any(|gate| {
+                            gate.destination_uses.is_some() && gate.payload_args.contains(&position)
+                        });
+                        for val in arg {
                             if let Some(&root) = resolved.get(val) {
-                                *val = root;
+                                if keep_names {
+                                    retained.insert(*val);
+                                } else {
+                                    *val = root;
+                                }
                             }
                         }
                     }
@@ -169,7 +180,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
     // 4. Convert copy instructions to Nop (DCE will clean up)
     for block in &mut body.blocks {
         for inst in &mut block.body {
-            if resolved.contains_key(&inst.value) {
+            if resolved.contains_key(&inst.value) && !retained.contains(&inst.value) {
                 inst.op = SsaOp::Nop;
                 count += 1;
             }

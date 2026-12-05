@@ -623,6 +623,23 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.uninit"
+            && (!cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+                || !vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::assumes_fresh_uninit(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                    )
+                }))
+        {
+            return None;
+        }
         if meta.id == "rs.memory.transmute"
             && let Some(call) = vuln_node
             && !crate::patterns::rust::standard_transmute_path(call, self.bytes)

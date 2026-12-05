@@ -12,7 +12,7 @@ fn span(n: Node) -> Span {
     (n.start_byte(), n.end_byte())
 }
 
-fn children(n: Node) -> impl Iterator<Item = Node> {
+fn children(n: Node) -> impl DoubleEndedIterator<Item = Node> {
     n.named_children(&mut n.walk())
         .filter(|n| !n.is_extra())
         .collect::<Vec<_>>()
@@ -46,6 +46,42 @@ fn plain_keys(n: Node) -> bool {
         })
 }
 
+fn property_name<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
+    let name = if key.fkind() == "computed_property_name" {
+        children(key).next()?
+    } else {
+        key
+    };
+    match name.fkind() {
+        "property_identifier" => node_str(name, code).filter(|s| !s.contains('\\')),
+        "string" => super::js_host_guard::string_literal(name, code),
+        _ => None,
+    }
+}
+
+fn simple_getter<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(&'c str, Node<'t>)> {
+    if node.fkind() != "method_definition" || node.child(0)?.fkind() != "get" {
+        return None;
+    }
+    let mut statements = children(node.child_by_field_name("body")?);
+    let ret = statements.next()?;
+    if statements.next().is_some() || ret.fkind() != "return_statement" {
+        return None;
+    }
+    let value = children(ret).next()?;
+    if !literal(value)
+        && value.fkind() != "identifier"
+        && field_path(value, code).is_none()
+        && !value
+            .child_by_field_name("object")
+            .is_some_and(|n| value.fkind() == "member_expression" && n.fkind() == "this")
+    {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    Some((property_name(name, code)?, value))
+}
+
 fn static_data(value: Node) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -71,7 +107,10 @@ struct Factory<'t> {
 fn field_path<'c>(mut target: Node, code: &'c [u8]) -> Option<(&'c str, Vec<&'c str>)> {
     let mut path = Vec::new();
     while target.fkind() == "member_expression" {
-        path.push(node_str(target.child_by_field_name("property")?, code)?);
+        path.push(property_name(
+            target.child_by_field_name("property")?,
+            code,
+        )?);
         target = target.child_by_field_name("object")?;
     }
     if target.fkind() != "identifier" || path.is_empty() {
@@ -83,27 +122,73 @@ fn field_path<'c>(mut target: Node, code: &'c [u8]) -> Option<(&'c str, Vec<&'c 
 
 // The initializer has one aggregate SSA value. Only use it for a field
 // when every other field is literal data and the field is its only input.
-fn initial_fields<'c>(
-    object: Node,
+fn initial_fields<'t, 'c>(
+    object: Node<'t>,
     code: &'c [u8],
     initial: NodeIndex,
     fields: &mut HashMap<String, Option<JsRecordInput>>,
     objects: &mut HashSet<&'c str>,
+    getters: &mut HashMap<&'c str, Node<'t>>,
+    params: &FactoryParameters<'c>,
 ) -> bool {
-    if !plain_keys(object) {
+    if object.fkind() != "object" {
         return false;
     }
     let mut dynamic = Vec::new();
+    let mut aggregate_has_other_inputs = false;
     for pair in children(object) {
+        if pair.fkind() == "spread_element" {
+            let Some(value) = children(pair).next() else {
+                return false;
+            };
+            if value.fkind() != "identifier" && field_path(value, code).is_none() {
+                return false;
+            }
+            // Later own data properties override copied properties. Earlier
+            // values and reads from the aggregate have lost their identity.
+            fields.clear();
+            dynamic.clear();
+            // A nested write through an earlier own property still cannot
+            // change a distinct top-level field of this newly created object.
+            // Its value may be replaced by the spread. Calls which could
+            // publish the new object disable this projection in `factory`.
+            aggregate_has_other_inputs = true;
+            continue;
+        }
+        if let Some((name, value)) = simple_getter(pair, code) {
+            aggregate_has_other_inputs = true;
+            fields.remove(name);
+            objects.remove(name);
+            getters.insert(name, value);
+            if literal(value) {
+                fields.insert(name.into(), None);
+            } else if value.fkind() == "identifier"
+                && let Some(binding) = node_str(value, code).filter(|s| params.names.contains(s))
+            {
+                fields.insert(
+                    name.into(),
+                    Some(JsRecordInput::Binding(initial, binding.into())),
+                );
+            }
+            continue;
+        }
         let (Some(key), Some(value)) = (
-            pair.child_by_field_name("key")
-                .and_then(|k| node_str(k, code)),
+            pair.child_by_field_name("key").and_then(|key| {
+                property_name(key, code).or_else(|| {
+                    let param = computed_parameter(key, code)?;
+                    params.keys.get(param).copied()
+                })
+            }),
             pair.child_by_field_name("value"),
         ) else {
             return false;
         };
+        if pair.fkind() != "pair" || key == "__proto__" {
+            return false;
+        }
         fields.remove(key);
         objects.remove(key);
+        getters.remove(key);
         if literal(value) {
             fields.insert(key.to_owned(), None);
         } else if static_data(value) {
@@ -125,7 +210,8 @@ fn initial_fields<'c>(
             return false;
         }
     }
-    if let [(key, value)] = dynamic.as_slice()
+    if !aggregate_has_other_inputs
+        && let [(key, value)] = dynamic.as_slice()
         && value.fkind() == "member_expression"
         && !fields.contains_key(*key)
         && !objects.contains(key)
@@ -135,7 +221,75 @@ fn initial_fields<'c>(
     true
 }
 
-fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Option<Factory<'t>> {
+struct FactoryParameters<'c> {
+    names: Vec<&'c str>,
+    keys: HashMap<&'c str, &'c str>,
+}
+
+fn computed_parameter<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
+    if key.fkind() != "computed_property_name" {
+        return None;
+    }
+    let key = children(key).next()?;
+    (key.fkind() == "identifier").then(|| node_str(key, code))?
+}
+
+/// Resolve computed parameter keys only when every call supplies the same string.
+fn constant_keys<'c>(f: &Factory, sites: &[Node], code: &'c [u8]) -> HashMap<&'c str, &'c str> {
+    let computed: HashSet<_> = children(f.possible.initial)
+        .filter_map(|p| computed_parameter(p.child_by_field_name("key")?, code))
+        .collect();
+    let mut keys = HashMap::new();
+    if computed.is_empty() {
+        return keys;
+    }
+    let Some(params) = f
+        .name_node
+        .parent()
+        .and_then(|fun| simple_params(fun, code))
+    else {
+        return keys;
+    };
+    let mut calls = sites
+        .iter()
+        .filter(|&&site| site != f.name_node)
+        .map(|site| {
+            let args = site.parent()?.child_by_field_name("arguments")?;
+            Some(
+                params
+                    .iter()
+                    .zip(children(args).take_while(|arg| arg.fkind() != "spread_element"))
+                    .filter_map(|(&name, arg)| {
+                        if !computed.contains(name) {
+                            return None;
+                        }
+                        Some((name, super::js_host_guard::string_literal(arg, code)?))
+                    })
+                    .collect::<HashMap<_, _>>(),
+            )
+        });
+    if let Some(Some(first)) = calls.next() {
+        keys = first;
+        for call in calls {
+            let Some(values) = call else {
+                return HashMap::new();
+            };
+            keys.retain(|name, value| values.get(name) == Some(value));
+            if keys.is_empty() {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+fn factory<'t, 'c>(
+    body: &BodyCfg,
+    idx: usize,
+    root: Node<'t>,
+    code: &'c [u8],
+    keys: HashMap<&'c str, &'c str>,
+) -> Option<Factory<'t>> {
     let (start, end) = body.meta.span;
     let fun = root.descendant_for_byte_range(start, end)?;
     if fun.fkind() != "function_declaration"
@@ -172,13 +326,30 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
     }
     let mut fields = HashMap::new();
     let mut objects = HashSet::new();
-    let mut known = initial_fields(object, code, initial, &mut fields, &mut objects);
+    let mut getters = HashMap::new();
+    let mut known = initial_fields(
+        object,
+        code,
+        initial,
+        &mut fields,
+        &mut objects,
+        &mut getters,
+        &FactoryParameters {
+            names: simple_params(fun, code).unwrap_or_default(),
+            keys,
+        },
+    );
     let mut possible = PossibleInputs {
         initial: object,
         inputs: vec![JsRecordInput::Value(initial)],
         written: HashMap::new(),
         callbacks: Vec::new(),
     };
+    let last_spread = children(object)
+        .filter(|pair| pair.fkind() == "spread_element")
+        .map(|pair| pair.end_byte())
+        .next_back();
+    let mut nested_through_spread = false;
     let mut aliases = HashSet::from([record]);
     for &statement in middle {
         if let Some((binding, value)) = const_binding(statement) {
@@ -194,6 +365,9 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         let expr = children(statement).next()?;
         let node = *nodes.get(&span(statement))?;
         if expr.fkind() == "call_expression" {
+            if nested_through_spread || !getters.is_empty() {
+                known = false;
+            }
             let mut record_args = Vec::new();
             for (index, arg) in children(expr.child_by_field_name("arguments")?).enumerate() {
                 if arg.fkind() == "spread_element" {
@@ -224,6 +398,9 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         {
             return None;
         }
+        if getters.contains_key(path[0]) {
+            known = false;
+        }
         possible
             .written
             .insert(path[0].to_owned(), statement.start_byte());
@@ -246,11 +423,30 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
                     (!literal(value)).then_some(JsRecordInput::Value(node)),
                 );
             }
-            [field, _] if objects.contains(field) => {}
+            [field, _] if objects.contains(field) => {
+                nested_through_spread |= last_spread.is_some();
+                known &= !nested_through_spread || possible.callbacks.is_empty();
+            }
             _ => known = false,
         }
     }
-    if !known {
+    if known {
+        // Read the final value of an own data field at getter invocation.
+        for (&name, &value) in &getters {
+            if value.start_byte() >= last_spread.unwrap_or_default()
+                && value.fkind() == "member_expression"
+                && let Some(owner) = value.child_by_field_name("object")
+                && (owner.fkind() == "this" || node_str(owner, code) == Some(record))
+                && let Some(field) = value
+                    .child_by_field_name("property")
+                    .and_then(|key| property_name(key, code))
+                && !getters.contains_key(field)
+                && let Some(input) = fields.get(field).cloned()
+            {
+                fields.insert(name.into(), input);
+            }
+        }
+    } else {
         fields.clear();
     }
     if fields.is_empty() && plain_keys(object) && possible.callbacks.is_empty() {
@@ -532,6 +728,7 @@ impl PossibleInputs<'_> {
         field: &str,
         code: &[u8],
         effects: Vec<JsRecordInput>,
+        source: &impl Fn(Node) -> Option<crate::labels::DataLabel>,
     ) -> Option<Vec<JsRecordInput>> {
         if !effects.is_empty() || self.initial.fkind() == "call_expression" {
             let mut inputs = self.inputs.clone();
@@ -544,39 +741,59 @@ impl PossibleInputs<'_> {
             return None;
         }
         let mut open = false;
+        let mut spread_path = None;
         for property in children(self.initial) {
             match property.fkind() {
                 "spread_element" => {
-                    if open {
+                    let value = children(property).next()?;
+                    if open
+                        && (spread_path.is_some()
+                            || field_path(value, code).is_none()
+                            || source(value).is_none())
+                    {
                         return None;
                     }
                     open = true;
+                    spread_path = Some(value);
                 }
                 "method_definition"
                     if property
                         .child_by_field_name("name")
-                        .and_then(|n| node_str(n, code))
+                        .and_then(|n| property_name(n, code))
                         == Some(field)
                         && property
                             .children(&mut property.walk())
                             .any(|n| n.fkind() == "get") =>
                 {
                     if open {
-                        return None;
+                        // A getter replaces the copied field. The aggregate can
+                        // represent this read if the spread reads its receiver.
+                        let (_, value) = simple_getter(property, code)?;
+                        let (base, path) = field_path(value, code)?;
+                        let spread = spread_path.take()?;
+                        let (owner, prefix) = field_path(spread, code)?;
+                        let label = source(spread)?;
+                        if owner != base
+                            || !path.starts_with(&prefix)
+                            || source(value) != Some(label)
+                        {
+                            return None;
+                        }
                     }
                     open = true;
+                    spread_path = None;
                 }
                 "pair"
                     if property
                         .child_by_field_name("key")
-                        .is_some_and(|k| k.fkind() == "property_identifier")
+                        .is_some_and(|k| property_name(k, code).is_some())
                         && property
                             .child_by_field_name("value")
                             .is_some_and(static_data) =>
                 {
                     if property
                         .child_by_field_name("key")
-                        .and_then(|k| node_str(k, code))
+                        .and_then(|k| property_name(k, code))
                         == Some(field)
                     {
                         open = false;
@@ -589,19 +806,22 @@ impl PossibleInputs<'_> {
     }
 }
 
+struct FreshRead<'c> {
+    statement: Span,
+    base: &'c str,
+    field: String,
+    receiver: Option<&'c str>,
+}
+
 /// If the very next expression reads a fresh object's own literal field, no
 /// call or alias could have replaced it with the value of a different field.
-fn fresh_literal_read<'c>(
-    init: Node,
-    code: &'c [u8],
-    params: &[String],
-) -> Option<(Span, &'c str, String)> {
+fn fresh_literal_read<'c>(init: Node, code: &'c [u8]) -> Option<FreshRead<'c>> {
     let (record, object) = const_binding(init)?;
     let base = node_str(record, code)?;
     let next = std::iter::successors(init.next_named_sibling(), |n| n.next_named_sibling())
         .find(|n| !n.is_extra())?;
-    let read = match next.fkind() {
-        "lexical_declaration" => const_binding(next)?.1,
+    let (read, receiver) = match next.fkind() {
+        "lexical_declaration" => (const_binding(next)?.1, None),
         "expression_statement" => {
             let expr = children(next).next()?;
             if expr.fkind() != "assignment_expression" {
@@ -614,26 +834,18 @@ fn fresh_literal_read<'c>(
                 _ => return None,
             };
             let owner_name = node_str(owner, code)?;
-            if owner.fkind() != "identifier"
-                || owner_name == base
-                || (!params.iter().any(|p| p == owner_name)
-                    && super::js_host_guard::lexical_binding(owner, code, false).is_none())
-            {
+            if owner.fkind() != "identifier" || owner_name == base {
                 return None;
             }
-            expr.child_by_field_name("right")?
+            (expr.child_by_field_name("right")?, Some(owner_name))
         }
         _ => return None,
     };
-    let (receiver, path) = field_path(read, code)?;
+    let (object_name, path) = field_path(read, code)?;
     let [field] = path.as_slice() else {
         return None;
     };
-    if receiver != base
-        || *field == "__proto__"
-        || object.fkind() != "object"
-        || std::iter::successors(Some(init), |n| n.parent()).any(|n| n.fkind() == "with_statement")
-    {
+    if object_name != base || *field == "__proto__" || object.fkind() != "object" {
         return None;
     }
     let mut fixed = false;
@@ -653,29 +865,101 @@ fn fresh_literal_read<'c>(
             fixed = property.child_by_field_name("value").is_some_and(literal);
         }
     }
-    fixed.then(|| (span(next), base, format!("{base}.{field}")))
+    fixed.then(|| FreshRead {
+        statement: span(next),
+        base,
+        field: format!("{base}.{field}"),
+        receiver,
+    })
 }
 
 fn clear_fresh_literal_reads(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
-    for body in bodies {
-        let clean: HashMap<_, _> = body
-            .graph
-            .node_weights()
-            .filter(|info| {
-                info.taint
-                    .rhs_object_literal
-                    .as_ref()
-                    .is_some_and(|obj| !obj.open)
-            })
-            .filter_map(|info| {
-                let init = root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1)?;
-                let (at, base, field) = fresh_literal_read(init, code, &body.meta.params)?;
-                Some((at, (base, field)))
-            })
-            .collect();
-        if clean.is_empty() {
+    let mut reads: HashMap<_, _> = bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|info| {
+            info.taint
+                .rhs_object_literal
+                .as_ref()
+                .is_some_and(|obj| !obj.open)
+        })
+        .filter_map(|info| {
+            let (start, end) = info.ast.span;
+            let init = root.descendant_for_byte_range(start, end)?;
+            Some((init.id(), fresh_literal_read(init, code)?))
+        })
+        .collect();
+    if reads.is_empty() {
+        return;
+    }
+
+    // In source order, a binding can prove a receiver local until the end of
+    // its scope. Shadowing by another local cannot turn it into a global getter.
+    let mut local_until: HashMap<_, _> = reads
+        .values()
+        .filter_map(|read| Some((read.receiver?, 0)))
+        .collect();
+    let mut clean = HashMap::new();
+    let mut pending = vec![root];
+    let mut function_end = 0;
+    while let Some(node) = pending.pop() {
+        if node.fkind() == "with_statement" {
             continue;
         }
+        let mut bind = |name: Node, scope: Node| {
+            if name.fkind() == "identifier"
+                && let Some(end) = node_str(name, code).and_then(|name| local_until.get_mut(name))
+            {
+                *end = (*end).max(scope.end_byte());
+            }
+        };
+        if node.fkind() == "statement_block"
+            && let Some(func) = node.parent()
+            && super::lookup_node("typescript", func) == super::Kind::Function
+            && func.child_by_field_name("body") == Some(node)
+            && let Some(params) = func
+                .child_by_field_name("parameters")
+                .or_else(|| func.child_by_field_name("parameter"))
+        {
+            function_end = function_end.max(node.end_byte());
+            if params.fkind() == "identifier" {
+                bind(params, node);
+            } else {
+                for param in children(params) {
+                    let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+                    bind(pattern.child_by_field_name("left").unwrap_or(pattern), node);
+                }
+            }
+        }
+        if matches!(node.fkind(), "lexical_declaration" | "variable_declaration")
+            && let Some(scope) = node.parent()
+            && matches!(scope.fkind(), "statement_block" | "program")
+            && (node.fkind() == "lexical_declaration" || function_end >= node.end_byte())
+        {
+            for declaration in children(node) {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    bind(name, scope);
+                }
+            }
+        }
+        if let Some(read) = reads.remove(&node.id())
+            && read.receiver.is_none_or(|name| {
+                local_until
+                    .get(name)
+                    .is_some_and(|&end| end >= read.statement.1)
+            })
+        {
+            clean.insert(read.statement, (read.base, read.field));
+        }
+        if reads.is_empty() {
+            break;
+        }
+        pending.extend(children(node).rev());
+    }
+    if clean.is_empty() {
+        return;
+    }
+    for body in bodies {
         for info in body.graph.node_weights_mut() {
             if let Some((base, field)) = clean.get(&info.ast.span) {
                 info.taint
@@ -689,7 +973,12 @@ fn clear_fresh_literal_reads(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     }
 }
 
-pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+pub(super) fn mark(
+    bodies: &mut [BodyCfg],
+    root: Node,
+    code: &[u8],
+    source: impl Fn(Node) -> Option<crate::labels::DataLabel>,
+) {
     if root.has_error() {
         return;
     }
@@ -698,7 +987,7 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         .iter()
         .enumerate()
         .filter_map(|(i, body)| {
-            let f = factory(body, i, root, code)?;
+            let f = factory(body, i, root, code, HashMap::new())?;
             Some((node_str(f.name_node, code)?, f))
         })
         .collect();
@@ -754,6 +1043,12 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         }) {
             continue;
         }
+        let keys = constant_keys(&f, sites, code);
+        let f = if keys.is_empty() {
+            f
+        } else {
+            factory(&bodies[f.body], f.body, root, code, keys).unwrap_or(f)
+        };
         for &n in sites.iter().filter(|&&n| n != f.name_node) {
             let Some((stmt, field, reads)) = caller_read(n, &refs, code) else {
                 continue;
@@ -789,7 +1084,7 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
                 && let Some(operand) = selected
             {
                 (true, operand.into_iter().collect())
-            } else if let Some(inputs) = f.possible.for_field(field, code, effects) {
+            } else if let Some(inputs) = f.possible.for_field(field, code, effects, &source) {
                 (false, inputs)
             } else {
                 continue;
@@ -926,7 +1221,7 @@ fn caller_read<'t, 'c>(
                     return None;
                 }
                 reads.push(parent);
-                let key = node_str(parent.child_by_field_name("property")?, code)?;
+                let key = property_name(parent.child_by_field_name("property")?, code)?;
                 if field.replace(key).is_some_and(|previous| previous != key) {
                     return None;
                 }

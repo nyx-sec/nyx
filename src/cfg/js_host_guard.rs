@@ -554,7 +554,7 @@ fn frozen_property_value<'t>(read: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     Some(fields.first()?.1)
 }
 
-fn intrinsic_method_input<'t>(
+pub(super) fn intrinsic_method_input<'t>(
     call: Node<'t>,
     builtin: &str,
     method: &str,
@@ -1043,11 +1043,7 @@ fn data_object<'t, 'c>(
     Some(fields)
 }
 
-pub(super) fn lexical_binding<'t>(
-    reference: Node<'t>,
-    code: &[u8],
-    constant: bool,
-) -> Option<Node<'t>> {
+fn lexical_binding<'t>(reference: Node<'t>, code: &[u8], constant: bool) -> Option<Node<'t>> {
     let name = node_str(reference, code)?;
     lexical_binding_at(name, reference, code, constant)
 }
@@ -1144,7 +1140,7 @@ fn children(node: Node) -> SmallVec<[Node; 8]> {
         .collect()
 }
 
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+pub(super) fn descendants(root: Node) -> impl Iterator<Item = Node> {
     let mut pending = vec![root];
     std::iter::from_fn(move || {
         let node = pending.pop()?;
@@ -1251,7 +1247,7 @@ fn identifier<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
         .flatten()
 }
 
-fn string_literal<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
+pub(super) fn string_literal<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
     let text = node_str(node, code)?;
     (node.fkind() == "string" && !text.contains('\\')).then(|| &text[1..text.len() - 1])
 }
