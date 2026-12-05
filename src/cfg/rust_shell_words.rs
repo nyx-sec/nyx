@@ -72,12 +72,29 @@ fn immutable_local<'a>(at: Node<'a>, name: &str, code: &[u8]) -> Option<Node<'a>
             let mut prev = stmt.prev_named_sibling();
             for _ in 0..32 {
                 let n = prev?;
+                // A statement macro can introduce a binding in this block.
+                if n.fkind() == "macro_invocation"
+                    || (n.fkind() == "expression_statement"
+                        && only_child(n).is_some_and(|e| e.fkind() == "macro_invocation"))
+                {
+                    return None;
+                }
                 if n.fkind() == "let_declaration" {
                     let pattern = n.child_by_field_name("pattern")?;
                     if pattern.fkind() != "identifier" {
                         return None;
                     }
-                    if node_str(pattern, code) == Some(name) {
+                    let binder = node_str(pattern, code)?;
+                    if binder.strip_prefix("r#").unwrap_or(binder)
+                        == name.strip_prefix("r#").unwrap_or(name)
+                    {
+                        // An attributed declaration may be absent after cfg expansion.
+                        if std::iter::successors(n.prev_named_sibling(), |s| s.prev_named_sibling())
+                            .find(|s| !s.is_extra())
+                            .is_some_and(|s| s.fkind() == "attribute_item")
+                        {
+                            return None;
+                        }
                         let mut c = n.walk();
                         if n.children(&mut c).any(|x| x.fkind() == "mutable_specifier") {
                             return None;

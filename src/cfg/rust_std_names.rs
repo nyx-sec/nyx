@@ -42,9 +42,10 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 }
                 for (name, path) in bindings {
                     let path = path.trim_start_matches("::");
-                    names.quote_names_ambiguous |= matches!(name.as_str(), "str" | "std" | "alloc")
+                    let name = name.strip_prefix("r#").unwrap_or(&name);
+                    names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
-                    match name.as_str() {
+                    match name {
                         "Command"
                             if matches!(
                                 path,
@@ -73,6 +74,7 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                     .child_by_field_name("name")
                     .and_then(|n| node_str(n, code))
                 {
+                    let name = name.strip_prefix("r#").unwrap_or(name);
                     command_rebound |= name == "Command";
                     fs_rebound |= name == "fs";
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc");
