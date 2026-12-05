@@ -474,7 +474,12 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
             }
             stack.extend(n.named_children(&mut n.walk()));
         }
+        // Import paths can suggest a name also used by another package. Only
+        // publish under an inferred qualifier that matches this declaration.
+        let names = super::super::imports::go_package_names(package);
         if !cgo
+            && names.len() == 1
+            && pkg(node, &bytes) == Some(names[0].as_str())
             && unconditional_go_filename(path)
             && !has_build_constraint(std::str::from_utf8(&bytes).ok()?)
             && bytes.windows(6).any(|s| s == b"struct")

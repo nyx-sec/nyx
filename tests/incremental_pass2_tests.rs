@@ -582,6 +582,24 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
 "#;
     check(injectable, 1);
 
+    let handler = std::fs::read_to_string(project.root.join("handler.go")).unwrap();
+    std::fs::create_dir(project.root.join("source")).unwrap();
+    project.write(
+        "source/source.go",
+        &provider.replace("return in,\"standard\"", "return \"standard\",in"),
+    );
+    project.write(
+        "handler.go",
+        &handler
+            .replace(
+                "\"local.sample/provider\"",
+                "\"local.sample/source\"\n    \"local.sample/provider\"",
+            )
+            .replace("type App struct", "var _ metadata.Catalog\ntype App struct"),
+    );
+    check(&provider.replace("package provider", "package metadata"), 1);
+    project.write("handler.go", &handler);
+
     let alternate = provider.replace("return in,\"standard\"", "return \"standard\",in");
     project.write(
         "provider/alternate.go",
