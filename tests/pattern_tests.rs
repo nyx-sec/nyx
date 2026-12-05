@@ -582,6 +582,95 @@ fn go_hardcoded_secret_binding_forms() {
     );
 }
 
+/// Go `math/rand` output reports only when the value is followed to a
+/// secret; each vulnerable shape is next to a safe twin.
+#[test]
+fn go_insecure_random_security_uses() {
+    let run = |src: &str, path: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            format!("package main\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"time\"\n)\n{src}\n")
+                .as_bytes(),
+            Path::new(path),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.crypto.insecure_random")
+    };
+    let reported = |src: &str| run(src, "src/auth.go");
+    let pairs = [
+        // The value two statements before the secret binding.
+        (
+            "import \"math/rand\"\nfunc f() { n := rand.Int63(); sessionToken := fmt.Sprintf(\"%x\", n); use(sessionToken) }",
+            "import \"math/rand\"\nfunc f() { n := rand.Int63(); requestID := fmt.Sprintf(\"%x\", n); use(requestID) }",
+        ),
+        // Package identity comes from the import, not the name `rand`.
+        (
+            "import mathrand \"math/rand\"\nfunc f() []byte { nonce := make([]byte, 12); mathrand.Read(nonce); return nonce }",
+            "import \"crypto/rand\"\nfunc f() []byte { nonce := make([]byte, 12); rand.Read(nonce); return nonce }",
+        ),
+        (
+            "import \"math/rand/v2\"\nfunc f() string { otp := fmt.Sprintf(\"%06d\", rand.IntN(1000000)); return otp }",
+            "import \"math/rand/v2\"\nfunc f() { rand := fake{}; otp := rand.IntN(10); use(otp) }",
+        ),
+        // The last word decides: `tokenCount` and a jitter are not secrets.
+        (
+            "import \"math/rand\"\nfunc f() { csrfToken := rand.Int(); use(csrfToken) }",
+            "import \"math/rand\"\nfunc f() { tokenCount := rand.Intn(5); sessionTimeoutJitter := rand.Intn(9); use(tokenCount, sessionTimeoutJitter) }",
+        ),
+        // Characters picked from an alphabet carry randomness, an element
+        // picked from a list of values is a selection.
+        (
+            "import \"math/rand\"\nconst letters = \"abcdef0123\"\nfunc f(n int) string { b := make([]byte, n); for i := range b { b[i] = letters[rand.Intn(len(letters))] }; apiKey := string(b); return apiKey }",
+            "import \"math/rand\"\nfunc f(sessions []*Session) *Session { session := sessions[rand.Intn(len(sessions))]; return session }",
+        ),
+        // Cookie value against another cookie attribute.
+        (
+            "import \"math/rand\"\nfunc f(w http.ResponseWriter) { v := fmt.Sprint(rand.Uint64()); http.SetCookie(w, &http.Cookie{Name: \"sid\", Value: v}) }",
+            "import \"math/rand\"\nfunc f(w http.ResponseWriter) { http.SetCookie(w, &http.Cookie{Name: \"theme\", Value: \"dark\", MaxAge: rand.Intn(60)}) }",
+        ),
+        // The SQL column a bind value is written to.
+        (
+            "import \"math/rand\"\nfunc f(id string) { v := rand.Int63(); db.Exec(\"UPDATE users SET reset_token = ? WHERE id = ?\", v, id) }",
+            "import \"math/rand\"\nfunc f() { off := rand.Intn(5); db.Query(\"SELECT id FROM products LIMIT 10 OFFSET ?\", off) }",
+        ),
+        // A seeded generator in a local; a custom source may read crypto/rand.
+        (
+            "import \"math/rand\"\nfunc f() { rng := rand.New(rand.NewSource(time.Now().UnixNano())); iv := make([]byte, 16); rng.Read(iv); use(iv) }",
+            "import \"math/rand\"\nfunc f() { rng := rand.New(cryptoSource{}); iv := make([]byte, 16); rng.Read(iv); use(iv) }",
+        ),
+        // A generator in a struct field, used by a method whose callers
+        // name the value.
+        (
+            "import \"math/rand\"\ntype gen struct{ rng *rand.Rand }\nvar g = gen{rng: rand.New(rand.NewSource(1))}\nfunc (g gen) next() string { return fmt.Sprint(g.rng.Int63()) }\nfunc f() { inviteCode := g.next(); use(inviteCode) }",
+            "import \"math/rand\"\ntype gen struct{ rng *rand.Rand }\nvar g = gen{rng: rand.New(rand.NewSource(1))}\nfunc (g gen) next() string { return fmt.Sprint(g.rng.Int63()) }\nfunc f() { backend := g.next(); use(backend) }",
+        ),
+        // Through a channel.
+        (
+            "import \"math/rand\"\nfunc f() { ch := make(chan int64, 1); go func() { ch <- rand.Int63() }(); token := <-ch; use(token) }",
+            "import \"math/rand\"\nfunc f() { ch := make(chan int64, 1); go func() { ch <- rand.Int63() }(); delay := <-ch; time.Sleep(time.Duration(delay)) }",
+        ),
+        // A shuffled alphabet against a shuffled display list.
+        (
+            "import \"math/rand\"\nfunc f() string { b := []byte(\"abcdef\"); rand.Shuffle(len(b), func(i, j int) { b[i], b[j] = b[j], b[i] }); salt := string(b); return salt }",
+            "import \"math/rand\"\nfunc f(items []string) []string { rand.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] }); shown := items; return shown }",
+        ),
+        // A key for a crypto API against a sampling comparison.
+        (
+            "import (\n\t\"crypto/hmac\"\n\t\"crypto/sha256\"\n\t\"math/rand\"\n)\nfunc f() { k := make([]byte, 32); rand.Read(k); hmac.New(sha256.New, k) }",
+            "import \"math/rand\"\nfunc f() bool { session := rand.Float64() < 0.5; return session }",
+        ),
+    ];
+    for (vulnerable, safe) in pairs {
+        assert!(reported(vulnerable), "not reported: {vulnerable}");
+        assert!(!reported(safe), "reported: {safe}");
+    }
+    // Test modules use math/rand for fixtures.
+    assert!(!run(
+        "import \"math/rand\"\nfunc f() { sessionToken := rand.Int63(); use(sessionToken) }",
+        "src/auth_test.go",
+    ));
+}
+
 #[test]
 fn java_method_invoke_query_needs_a_receiver_and_an_argument() {
     let hit = |body: &str| {

@@ -216,6 +216,22 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        // Go `math/rand` calls report only when the value is followed to a
+        // secret (see `go_rand`).
+        if meta.id == crate::patterns::go_rand::RULE_ID
+            && !vuln_node.is_some_and(|call| {
+                self.go_rand
+                    .get_or_init(|| {
+                        crate::patterns::go_rand::GoRandIndex::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(call)
+            })
+        {
+            return None;
+        }
         // A Go connection or secret-named binding contains a literal credential.
         // Test helpers import testing even when their filename does not end in _test.go.
         if meta.id == crate::patterns::go_secrets::RULE_ID

@@ -440,7 +440,7 @@ const NON_CREDENTIAL_TOKEN_QUALIFIERS: &[&str] = &[
 /// parameter, column, flag or environment variable (`formPassword`,
 /// `paramToken`), or an error about a credential (`ErrInvalidToken`,
 /// `ERRCODE_INVALID_PASSWORD`): the binding holds that key or code.
-const NON_HOLDER_PREFIXES: &[&str] = &[
+pub(crate) const NON_HOLDER_PREFIXES: &[&str] = &[
     "arg", "attr", "col", "column", "env", "err", "errcode", "error", "field", "flag", "form",
     "json", "label", "msg", "param", "query", "xml", "yaml",
 ];
@@ -468,6 +468,12 @@ fn names_a_credential(segs: &[String]) -> Option<CredentialKind> {
     } else {
         CredentialKind::Chosen
     })
+}
+
+/// Whether the name split into `segs` ends in a credential noun, with the
+/// exclusions of [`names_a_credential`].
+pub(crate) fn names_credential(segs: &[String]) -> bool {
+    names_a_credential(segs).is_some()
 }
 
 /// Whether a value is a single credential noun (`passwd`, `api_key`): it
