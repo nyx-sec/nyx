@@ -176,7 +176,7 @@ matching CLI flag (pair of `--foo` / `--no-foo`) that overrides the config
 value for a single run.  These used to be `NYX_*` environment variables
 (`NYX_CONSTRAINT`, `NYX_ABSTRACT_INTERP`, `NYX_SYMEX`, `NYX_CROSS_FILE_SYMEX`,
 `NYX_SYMEX_INTERPROC`, `NYX_CONTEXT_SENSITIVE`, `NYX_BACKWARDS`,
-`NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`); those env vars are still honored as a
+`NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`, `NYX_ENV_SOURCES`); those env vars are still honored as a
 fallback default when nyx is used as a library (no CLI entry point), but the
 config/CLI surface is the stable path.
 
@@ -189,6 +189,7 @@ config/CLI surface is the stable path.
 | `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |
 | `max_pointsto` | int | `32` | Maximum abstract heap objects retained per intra-procedural points-to set. Excess objects are dropped and a `PointsToTruncated` engine note is recorded. CLI: `--max-pointsto`. |
+| `env_sources` | string | build | `"operator"`: an environment read that names its variable with a literal is operator input, not an attacker source; CGI request variables, `HTTP_*` and CI pull request metadata stay sources. `"attacker"`: every environment read is a source. Defaults to `"attacker"` in builds with dynamic verification and `"operator"` without it. CLI: `--env-sources`. See [environment sources](cli.md#environment-sources). |
 
 **`[analysis.engine.symex]`** sub-section:
 
@@ -214,6 +215,7 @@ CLI flag map (each pair is `--enable / --no-enable`):
 | `symex.smt` | `--smt` / `--no-smt` |
 | `max_origins` | `--max-origins <N>` |
 | `max_pointsto` | `--max-pointsto <N>` |
+| `env_sources` | `--env-sources <operator\|attacker>` |
 
 **Engine-depth profile shortcut**: instead of flipping individual toggles, pass `--engine-profile {fast,balanced,deep}` to set the whole stack at once.  Individual flags override the profile, so `--engine-profile fast --backwards-analysis` runs the fast stack with backwards analysis on.  See the [engine profile table](cli.md#engine-depth-profile).
 

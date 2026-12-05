@@ -1,9 +1,25 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, GatedLabelRule, Kind, LabelGate, LabelRule, ParamConfig,
-    RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, GatedLabelRule, Kind, LabelGate, LabelRule,
+    ParamConfig, RuntimeLabelRule, SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
+
+/// Environment reads (`process.env`), one rule set per environment source
+/// policy (`EnvSourcePolicy`).  The registry puts the active set in front of
+/// [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
+        matchers: &["process.env"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    }],
+    operator: &[LabelRule {
+        matchers: &["process.env"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    }],
+};
 
 pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
@@ -30,31 +46,6 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT)),
         case_sensitive: false,
     },
-    #[cfg(feature = "dynamic")]
-    LabelRule {
-        matchers: &[
-            "document.location",
-            "window.location",
-            "req.body",
-            "req.query",
-            "req.params",
-            "req.headers",
-            "req.cookies",
-            "req.hostname",
-            "req.ip",
-            "req.path",
-            "req.protocol",
-            "req.url",
-            "req.get",
-            "req.header",
-            "process.env",
-            "location.search",
-            "location.hash",
-        ],
-        label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
     LabelRule {
         matchers: &[
             "document.location",
@@ -75,12 +66,6 @@ pub static RULES: &[LabelRule] = &[
             "location.hash",
         ],
         label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    LabelRule {
-        matchers: &["process.env"],
-        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     // Phase 10 — Web `Request` receiver-method reads.  Triggered when

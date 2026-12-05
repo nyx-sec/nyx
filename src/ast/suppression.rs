@@ -92,7 +92,6 @@ pub(super) struct TaintSuppressionCtx {
     specific_taint_finding_caps_by_line: HashMap<usize, u32>,
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Spans of sinks the SSA engine proved read only constants and proven
 /// operator-config reads (see `note_operator_only_sink`), with the sink caps
 /// evaluated there.
@@ -136,7 +135,6 @@ impl TaintSuppressionCtx {
         let mut source_lines_by_body: HashMap<BodyId, HashSet<usize>> = HashMap::new();
         let mut sanitizer_caps_by_body: HashMap<BodyId, Cap> = HashMap::new();
         let mut sink_bodies_at_line: HashMap<usize, Vec<BodyId>> = HashMap::new();
-        #[cfg(not(feature = "dynamic"))]
         // Spans of the Sink-labeled nodes on each line, as the SSA engine
         // records them for operator-config sinks.
         let mut sink_spans_at_line: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -230,10 +228,7 @@ impl TaintSuppressionCtx {
                     if !bodies.contains(&body_id) {
                         bodies.push(body_id);
                     }
-                    #[cfg(not(feature = "dynamic"))]
                     let spans = sink_spans_at_line.entry(line).or_default();
-
-                    #[cfg(not(feature = "dynamic"))]
                     if !spans.contains(&info.ast.span) {
                         spans.push(info.ast.span);
                     }
@@ -339,13 +334,6 @@ impl TaintSuppressionCtx {
 
         let local_diags = || taint_diags.iter().filter(|d| d.path == file_path);
 
-        #[cfg(feature = "dynamic")]
-        let taint_finding_lines: HashSet<usize> = local_diags()
-            .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
-            .map(|d| d.line)
-            .collect();
-
-        #[cfg(not(feature = "dynamic"))]
         // Sinks operator-config taint (an environment read) reached, through
         // no sanitizer covering the sink's class, and no attacker taint did.
         // Before environment reads stopped being attacker sources, such a
@@ -353,9 +341,9 @@ impl TaintSuppressionCtx {
         // The engine's silence there now says nothing about the sink's other
         // inputs, so the line keeps its pattern (Condition 3).  It is not
         // counted as evidence for other lines.
+        // Only the operator policy records these facts.
         let operator_facts = crate::taint::ssa_transfer::operator_sink_facts();
 
-        #[cfg(not(feature = "dynamic"))]
         let operator_lines: HashSet<usize> = sink_spans_at_line
             .iter()
             .filter(|(_, spans)| {
@@ -368,7 +356,6 @@ impl TaintSuppressionCtx {
             .map(|(line, _)| *line)
             .collect();
 
-        #[cfg(not(feature = "dynamic"))]
         let taint_finding_lines: HashSet<usize> = local_diags()
             .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
             .map(|d| d.line)

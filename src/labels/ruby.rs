@@ -1,38 +1,42 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`ENV`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of
+/// [`RULES`].  Under the operator policy only the `ENV` constant is the
+/// environment: lowercase `env` is the Rack request hash (`env["PATH_INFO"]`,
+/// `request.env`), request data.  `gets` is a source under both.
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["ENV", "gets"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
+    }],
+    operator: &[
+        LabelRule {
+            matchers: &["ENV"],
+            label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+            case_sensitive: true,
+        },
+        LabelRule {
+            matchers: &["env"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: true,
+        },
+        LabelRule {
+            matchers: &["gets"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: false,
+        },
+    ],
+};
+
+pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
-    LabelRule {
-        matchers: &["ENV"],
-        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
-        case_sensitive: true,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // Lowercase `env` is the Rack request hash (`env["PATH_INFO"]`,
-    // `request.env`), request data rather than the process environment.
-    LabelRule {
-        matchers: &["env"],
-        label: DataLabel::Source(Cap::all()),
-        case_sensitive: true,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    LabelRule {
-        matchers: &["gets"],
-        label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
-    },
     LabelRule {
         matchers: &["params"],
         label: DataLabel::Source(Cap::all()),

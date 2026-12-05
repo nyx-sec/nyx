@@ -23,37 +23,13 @@ use std::collections::HashSet;
 
 pub struct UnguardedSink;
 
-#[cfg(feature = "dynamic")]
-/// True when this CFG node introduces untrusted data into the structural
-/// analysis.
-///
-/// A [`DataLabel::Source`] label is the base signal, minus the hardcoded
-/// network-fetch exemption the SSA taint engine already applies
-/// (`file_get_contents("https://api.example.com/health")`): a network-fetch
-/// primitive is a source only because it reaches out over the network, so
-/// when its endpoint is pinned by a literal URL the response is
-/// developer-chosen and the result is as constant as the URL that produced
-/// it.  Without the mirror the taint engine stays silent on such a flow
-/// while the structural rule still treats the fetch result as a source,
-/// which both defeats the constant-argument suppressions below and promotes
-/// the finding to High via `sink_arg_is_source_derived`.  A fetched
-/// response body (`Cap::REMOTE_CONTENT`) is left to the taint engine, which
-/// reports it only at sinks that render page markup.
-pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
-    info.taint
-        .labels
-        .iter()
-        .any(|l| matches!(l, DataLabel::Source(c) if *c != Cap::REMOTE_CONTENT))
-        && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
-}
-#[cfg(not(feature = "dynamic"))]
 /// True when this CFG node introduces untrusted data into the structural
 /// analysis.
 ///
 /// A source label an attacker can steer ([`DataLabel::is_attacker_source`],
-/// so not an environment read) is the base signal, minus the hardcoded
-/// network-fetch exemption the SSA taint engine already applies
-/// (`file_get_contents("https://api.example.com/health")`): a network-fetch
+/// so not a proven operator-config environment read) is the base signal,
+/// minus the hardcoded network-fetch exemption the SSA taint engine already
+/// applies (`file_get_contents("https://api.example.com/health")`): a network-fetch
 /// primitive is a source only because it reaches out over the network, so
 /// when its endpoint is pinned by a literal URL the response is
 /// developer-chosen and the result is as constant as the URL that produced
@@ -4644,18 +4620,6 @@ fn local_is_param_derived<'a>(
             all_def_clear = false;
             break;
         }
-        #[cfg(feature = "dynamic")]
-        if info
-            .taint
-            .labels
-            .iter()
-            .any(|l| matches!(l, DataLabel::Source(_)))
-        {
-            all_def_clear = false;
-            break;
-        }
-
-        #[cfg(not(feature = "dynamic"))]
         if info.taint.labels.iter().any(DataLabel::is_attacker_source) {
             all_def_clear = false;
             break;
@@ -5338,11 +5302,7 @@ impl CfgAnalysis for UnguardedSink {
                 let has_sources = ctx.cfg.node_indices().any(|n| {
                     let info = &ctx.cfg[n];
                     info.ast.enclosing_func.as_deref() == sink_func
-                        && info
-                            .taint
-                            .labels
-                            .iter()
-                            .any(|l| matches!(l, DataLabel::Source(_)))
+                        && info.taint.labels.iter().any(DataLabel::is_attacker_source)
                 });
                 let has_params = ctx.scope_param_names().next().is_some();
                 if !has_sources && !has_params {
