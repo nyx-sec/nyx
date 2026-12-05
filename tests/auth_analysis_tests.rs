@@ -2013,6 +2013,6 @@ fn rust_raw_actix_privilege_requires_a_client_value_and_denial() {
     assert_lines(
         "rs_raw_actix_role.rs",
         "rs.auth.client_controlled_authorization",
-        &[4, 13],
+        &[4, 13, 62, 98, 106, 114],
     );
 }

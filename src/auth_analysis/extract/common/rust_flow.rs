@@ -484,14 +484,14 @@ pub(super) fn scan_rust_unit<'a>(
             env.locals.insert(name, (b, value.end_byte(), end));
         }
     }
+    if !has_item_scope
+        && !opaque_calls
+        && let Some(types) = file.and_then(|f| f.role_types.as_ref())
+        && let Some(decision) = role::decision(unit, &counts, types, bytes)
+    {
+        state.client_role_decisions.push(decision);
+    }
     for if_node in ifs {
-        if !has_item_scope
-            && !opaque_calls
-            && let Some(types) = file.and_then(|f| f.role_types.as_ref())
-            && let Some(decision) = role::decision(unit, if_node, &counts, types, bytes)
-        {
-            state.client_role_decisions.push(decision);
-        }
         let Some(condition) = if_node.child_by_field_name("condition") else {
             continue;
         };
