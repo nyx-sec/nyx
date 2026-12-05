@@ -7,48 +7,101 @@ pub(super) struct IndexedWrite<'t> {
     index: Node<'t>,
 }
 
-pub(super) fn indexed_assignment(statement: Node<'_>) -> Option<IndexedWrite<'_>> {
-    let assignment = statement.named_child(0)?;
-    if assignment.kind() != "assignment_expression" {
-        return None;
+impl IndexedWrite<'_> {
+    pub(super) fn literal_index(&self, syn: &FnSyntax) -> Option<i64> {
+        parse_c_int(syn.text(self.index))
     }
-    let dest = strip_parens(assignment.child_by_field_name("left")?);
+}
+
+pub(super) fn indexed_assignment(statement: Node<'_>) -> Option<IndexedWrite<'_>> {
+    let expr = strip_parens(statement.named_child(0)?);
+    let dest = strip_parens(match expr.kind() {
+        "assignment_expression" => expr.child_by_field_name("left")?,
+        "update_expression" => expr.child_by_field_name("argument")?,
+        _ => return None,
+    });
     if dest.kind() != "subscript_expression" {
         return None;
     }
     let array = strip_parens(dest.child_by_field_name("argument")?);
     let index = strip_parens(subscript_index(dest)?);
-    (array.kind() == "identifier" && matches!(index.kind(), "number_literal" | "identifier"))
-        .then_some(IndexedWrite {
-            statement,
-            array,
-            index,
-        })
+    (array.kind() == "identifier").then_some(IndexedWrite {
+        statement,
+        array,
+        index,
+    })
 }
 
 fn truth<'t>(facts: &BodyFacts<'_, 't, '_>, node: Node<'t>, budget: &mut usize) -> Option<bool> {
     *budget = budget.checked_sub(1)?;
     let node = if node.kind() == "condition_clause" {
-        if node.child_by_field_name("initializer").is_some() {
-            return None;
+        let value = node.child_by_field_name("value")?;
+        if let Some(init) = node.child_by_field_name("initializer") {
+            let decl = init.named_child(0)?;
+            if value.kind() == "identifier" {
+                // The condition reads its new binding immediately after initialization.
+                let dd = facts.syn.decl_declarator(decl, facts.syn.text(value))?;
+                if decl
+                    .children_by_field_name("declarator", &mut decl.walk())
+                    .count()
+                    != 1
+                {
+                    return None;
+                }
+                let binding = LocalDecl {
+                    decl,
+                    declarator: dd,
+                };
+                if facts.syn.is_static_or_extern(decl) {
+                    return None;
+                }
+                let val = offsets::constant(facts, dd.child_by_field_name("value")?, budget)?;
+                return offsets::converted(facts, offsets::integer_type(&facts.syn, binding)?, val)
+                    .map(|v| v != 0);
+            }
+            if !matches!(value.kind(), "true" | "false" | "number_literal") {
+                return None;
+            }
         }
-        node.child_by_field_name("value")?
+        value
     } else {
         node
     };
     let node = strip_parens(node);
-    if node.kind() != "binary_expression" {
-        return offsets::constant(facts, node, budget).map(|x| x != 0);
+    match node.kind() {
+        "true" => return Some(true),
+        "false" => return Some(false),
+        "number_literal" => {
+            return parse_c_int(facts.syn.text(node).trim_start_matches('-')).map(|v| v != 0);
+        }
+        "unary_expression" if node.child_by_field_name("operator")?.kind() == "!" => {
+            return truth(facts, node.child_by_field_name("argument")?, budget).map(|v| !v);
+        }
+        "binary_expression" => {}
+        _ => return offsets::constant(facts, node, budget).map(|x| x != 0),
     }
     let left = node.child_by_field_name("left")?;
     let right = node.child_by_field_name("right")?;
     let op = node.child_by_field_name("operator")?.kind();
     match op {
-        "&&" => Some(truth(facts, left, budget)? && truth(facts, right, budget)?),
-        "||" => Some(truth(facts, left, budget)? || truth(facts, right, budget)?),
-        _ => {
-            // Both comparison operands must be representable regardless of
-            // integral promotion. The shared folder proves nonnegative values.
+        "&&" | "||" => {
+            let a = truth(facts, left, budget);
+            let b = truth(facts, right, budget);
+            let decisive = op == "||";
+            // Either C++ operand can select an overloaded logical operator.
+            if facts.hidden.lang == Lang::Cpp
+                && ((a.is_none() && !facts.syn.builtin_operand(left))
+                    || (b.is_none() && !facts.syn.builtin_operand(right)))
+            {
+                return None;
+            }
+            if a == Some(decisive) || b == Some(decisive) {
+                Some(decisive)
+            } else {
+                Some(if op == "&&" { a? && b? } else { a? || b? })
+            }
+        }
+        "<" | "<=" | ">" | ">=" | "==" | "!=" => {
             let a = offsets::constant(facts, left, budget)?;
             let b = offsets::constant(facts, right, budget)?;
             Some(match op {
@@ -57,112 +110,120 @@ fn truth<'t>(facts: &BodyFacts<'_, 't, '_>, node: Node<'t>, budget: &mut usize) 
                 ">" => a > b,
                 ">=" => a >= b,
                 "==" => a == b,
-                "!=" => a != b,
-                _ => return None,
+                _ => a != b,
             })
         }
+        _ => offsets::constant(facts, node, budget).map(|x| x != 0),
     }
 }
 
-fn reachable_write<'t>(facts: &BodyFacts<'_, 't, '_>, mut stmt: Node<'t>) -> bool {
-    while let Some(parent) = stmt.parent() {
-        if parent == facts.syn.body {
-            return true;
+/// Collect eligible statements and their possible normal, break and continue
+/// exits in source order. This also handles short-circuit conditions whose
+/// operands are split across several CFG blocks.
+pub(super) fn reachable_writes(facts: &BodyFacts<'_, '_, '_>) -> HashSet<usize> {
+    const NEXT: u8 = 1;
+    const BREAK: u8 = 2;
+    const CONTINUE: u8 = 4;
+
+    fn visit<'t>(
+        facts: &BodyFacts<'_, 't, '_>,
+        node: Node<'t>,
+        eligible: bool,
+        depth: usize,
+        out: &mut HashSet<usize>,
+    ) -> u8 {
+        if depth > 80 {
+            return NEXT | BREAK | CONTINUE;
         }
-        match parent.kind() {
-            "compound_statement" | "else_clause" => {}
+        let mut child = |n, eligible| visit(facts, n, eligible, depth + 1, out);
+        match node.kind() {
+            "compound_statement" | "else_clause" => {
+                let mut flow = NEXT;
+                for stmt in node.named_children(&mut node.walk()) {
+                    if flow & NEXT == 0 {
+                        break;
+                    }
+                    flow = (flow & !NEXT) | child(stmt, eligible);
+                }
+                flow
+            }
             "if_statement" => {
-                let Some(value) = parent
+                let test = node
                     .child_by_field_name("condition")
-                    .and_then(|c| truth(facts, c, &mut 32))
-                else {
-                    return false;
-                };
-                if parent.child_by_field_name(if value { "consequence" } else { "alternative" })
-                    != Some(stmt)
-                {
-                    return false;
+                    .and_then(|n| truth(facts, n, &mut 32));
+                let mut flow = 0;
+                for (taken, field) in [(true, "consequence"), (false, "alternative")] {
+                    if test.is_some_and(|v| v != taken) {
+                        continue;
+                    }
+                    flow |= node
+                        .child_by_field_name(field)
+                        .map_or(NEXT, |arm| child(arm, eligible && test.is_some()));
+                }
+                flow
+            }
+            "while_statement" | "for_statement" | "do_statement" => {
+                let test = node
+                    .child_by_field_name("condition")
+                    .map_or(Some(true), |n| truth(facts, n, &mut 32));
+                let body = node
+                    .child_by_field_name("body")
+                    .map_or(NEXT | BREAK, |n| child(n, false));
+                let may_test_false = test != Some(true)
+                    && (node.kind() != "do_statement" || body & (NEXT | CONTINUE) != 0);
+                if may_test_false || body & BREAK != 0 {
+                    NEXT
+                } else {
+                    0
                 }
             }
-            _ => return false,
-        }
-        stmt = parent;
-    }
-    false
-}
-
-/// Return the proven value of the original C/C++ if condition.
-fn branch_value(facts: &BodyFacts<'_, '_, '_>, cond: NodeIndex) -> Option<bool> {
-    let (start, end) = facts.cfg.node_weight(cond)?.ast.span;
-    let expr = facts.root.descendant_for_byte_range(start, end)?;
-    if start >= end || (expr.start_byte(), expr.end_byte()) != (start, end) {
-        return None;
-    }
-    let test = if expr.kind() == "if_statement" {
-        expr.child_by_field_name("condition")?
-    } else {
-        let parent = expr.parent()?;
-        if parent.kind() != "if_statement" || parent.child_by_field_name("condition") != Some(expr)
-        {
-            return None;
-        }
-        expr
-    };
-    truth(facts, test, &mut 32)
-}
-
-/// Branch folding can disconnect a whole chain of blocks from the entry.
-pub(super) fn reachable_blocks(facts: &BodyFacts<'_, '_, '_>) -> Vec<bool> {
-    let mut reachable = vec![false; facts.ssa.blocks.len()];
-    let mut pending = vec![facts.ssa.entry];
-    while let Some(block) = pending.pop() {
-        let index = block.0 as usize;
-        if !reachable[index] {
-            reachable[index] = true;
-            let current = &facts.ssa.blocks[index];
-            if let Terminator::Branch {
-                cond,
-                true_blk,
-                false_blk,
-                ..
-            } = current.terminator
-                && let Some(taken) = branch_value(facts, cond)
-            {
-                pending.push(if taken { true_blk } else { false_blk });
-            } else {
-                pending.extend(current.succs.iter().copied());
+            "return_statement" | "throw_statement" => 0,
+            "break_statement" => BREAK,
+            "continue_statement" => CONTINUE,
+            "expression_statement" => {
+                if eligible {
+                    out.insert(node.id());
+                }
+                NEXT
             }
+            // An unmodelled control statement can contain a break or continue.
+            kind if kind.ends_with("_statement") || kind.starts_with("preproc_") => {
+                NEXT | BREAK | CONTINUE
+            }
+            _ => NEXT,
         }
     }
-    reachable
+
+    let mut out = HashSet::new();
+    visit(facts, facts.syn.body, true, 0, &mut out);
+    out
 }
 
 pub(super) fn check<'t>(
     facts: &BodyFacts<'_, 't, '_>,
     store: IndexedWrite<'t>,
     capacity: i64,
-    reachable: &[bool],
+    reachable: &HashSet<usize>,
 ) -> Option<CfgFinding> {
     let IndexedWrite {
         statement,
         index,
         array,
     } = store;
+    if !reachable.contains(&statement.id()) {
+        return None;
+    }
     let value = offsets::constant(facts, index, &mut 32)?;
     if value < capacity
-        || !reachable_write(facts, statement)
         || facts
             .lengths
             .macro_can_precede(facts.root, facts.syn.body, statement)
     {
         return None;
     }
-    let at = facts.node_covering(statement.named_child(0)?)?;
-    let def = facts.ssa.cfg_node_map.get(&at)?;
-    let block = facts.ssa.value_defs.get(def.0 as usize)?.block;
-    if !reachable.get(block.0 as usize).copied()? {
-        return None;
-    }
+    let at = facts.node_covering(strip_parens(statement.named_child(0)?))?;
+    // Lowering drops blocks disconnected by a terminating call.
+    facts.ssa.cfg_node_map.get(&at)?;
     Some(finding(
         (statement.start_byte(), statement.end_byte()),
         at,

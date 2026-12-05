@@ -398,6 +398,26 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                         return Some(d);
                     }
                 }
+                "if_statement" | "while_statement" | "switch_statement" => {
+                    if let Some(cond) = n.child_by_field_name("condition")
+                        && cond.kind() == "condition_clause"
+                    {
+                        for decl in [
+                            cond.child_by_field_name("value"),
+                            cond.child_by_field_name("initializer")
+                                .and_then(|init| init.named_child(0)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if decl.start_byte() < at.start_byte()
+                                && let Some(binding) = self.statement_binding(decl, name)
+                            {
+                                return Some(binding);
+                            }
+                        }
+                    }
+                }
                 "for_statement" => {
                     if let Some(init) = n.child_by_field_name("initializer")
                         && init.kind() == "declaration"
@@ -419,31 +439,47 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         None
     }
 
-    /// Whether `name` is a parameter of the function.
-    fn is_parameter(&self, name: &str) -> bool {
-        let Some(params) = self
-            .body
-            .parent()
-            .and_then(|f| f.child_by_field_name("declarator"))
-            .and_then(|mut d| {
-                for _ in 0..8 {
-                    if d.kind() == "function_declarator" {
-                        return d.child_by_field_name("parameters");
-                    }
-                    d = d.child_by_field_name("declarator")?;
-                }
-                None
-            })
-        else {
-            // Unknown signature: assume it might be.
-            return true;
-        };
-        let mut cursor = params.walk();
-        params.named_children(&mut cursor).any(|p| {
-            p.child_by_field_name("declarator")
-                .and_then(|d| self.declarator_name(d))
-                .is_some_and(|id| self.text(id) == name)
+    fn parameters(&self) -> Option<Node<'t>> {
+        let mut d = self.body.parent()?.child_by_field_name("declarator")?;
+        for _ in 0..8 {
+            if d.kind() == "function_declarator" {
+                return d.child_by_field_name("parameters");
+            }
+            d = d.child_by_field_name("declarator")?;
+        }
+        None
+    }
+
+    fn parameter(&self, params: Node<'t>, name: &str) -> Option<LocalDecl<'t>> {
+        params.named_children(&mut params.walk()).find_map(|decl| {
+            let declarator = self.decl_declarator(decl, name)?;
+            Some(LocalDecl { decl, declarator })
         })
+    }
+
+    fn is_parameter(&self, name: &str) -> bool {
+        self.parameters()
+            .is_none_or(|params| self.parameter(params, name).is_some())
+    }
+
+    /// A built-in operand cannot bring a C++ operator overload into scope.
+    fn builtin_operand(&self, expr: Node<'t>) -> bool {
+        let expr = strip_parens(expr);
+        match expr.kind() {
+            "number_literal" | "true" | "false" | "char_literal" | "string_literal" => true,
+            "identifier" => {
+                let name = self.text(expr);
+                let decl = self
+                    .lookup(name, expr)
+                    .or_else(|| self.parameter(self.parameters()?, name));
+                decl.is_some_and(|d| {
+                    d.decl.child_by_field_name("type").is_some_and(|ty| {
+                        matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+                    })
+                })
+            }
+            _ => false,
+        }
     }
 
     fn lookup_in_block(
@@ -453,24 +489,97 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         name: &str,
     ) -> Option<LocalDecl<'t>> {
         let mut found = None;
-        let mut cursor = block.walk();
-        for stmt in block.named_children(&mut cursor) {
-            if stmt.start_byte() >= child.start_byte() && stmt.id() != child.id() {
+        for stmt in block.named_children(&mut block.walk()) {
+            if stmt.start_byte() > child.start_byte() {
                 break;
             }
-            if stmt.kind() == "declaration"
-                && let Some(dd) = self.decl_declarator(stmt, name)
-            {
-                found = Some(LocalDecl {
-                    decl: stmt,
-                    declarator: dd,
-                });
-            }
-            if stmt.id() == child.id() {
-                break;
+            if let Some(binding) = self.statement_binding(stmt, name) {
+                found = Some(binding);
             }
         }
         found
+    }
+
+    /// A conditional declaration or a C++ using declaration can hide an
+    /// outer local even when its own type and extent are unknown.
+    fn statement_binding(&self, stmt: Node<'t>, name: &str) -> Option<LocalDecl<'t>> {
+        if !matches!(
+            stmt.kind(),
+            "declaration" | "using_declaration" | "preproc_if" | "preproc_ifdef" | "enum_specifier"
+        ) {
+            return None;
+        }
+        let opaque = LocalDecl {
+            decl: stmt,
+            declarator: stmt,
+        };
+        let mut pending = vec![stmt];
+        while let Some(n) = pending.pop() {
+            match n.kind() {
+                "declaration" => {
+                    if let Some(dd) = self.decl_declarator(n, name) {
+                        return Some(if n == stmt {
+                            LocalDecl {
+                                decl: n,
+                                declarator: dd,
+                            }
+                        } else {
+                            opaque
+                        });
+                    }
+                    if let Some(ty) = n.child_by_field_name("type")
+                        && ty.kind() == "enum_specifier"
+                    {
+                        pending.push(ty);
+                    }
+                    for mut dd in n.children_by_field_name("declarator", &mut n.walk()) {
+                        while let Some(inner) = dd.child_by_field_name("declarator").or_else(|| {
+                            (dd.kind() == "reference_declarator")
+                                .then(|| dd.named_child(0))
+                                .flatten()
+                        }) {
+                            dd = inner;
+                        }
+                        if dd.kind() == "structured_binding_declarator"
+                            && dd
+                                .named_children(&mut dd.walk())
+                                .any(|id| self.text(id) == name)
+                        {
+                            return Some(opaque);
+                        }
+                    }
+                }
+                "enum_specifier" => {
+                    if !n
+                        .children(&mut n.walk())
+                        .any(|c| matches!(c.kind(), "class" | "struct"))
+                        && n.child_by_field_name("body").is_some_and(|body| {
+                            body.named_children(&mut body.walk()).any(|enumerator| {
+                                enumerator
+                                    .child_by_field_name("name")
+                                    .is_some_and(|id| self.text(id) == name)
+                            })
+                        })
+                    {
+                        return Some(opaque);
+                    }
+                }
+                "using_declaration" => {
+                    let mut id = n.named_child(0)?;
+                    while let Some(inner) = id.child_by_field_name("name") {
+                        id = inner;
+                    }
+                    if self.text(id) == name {
+                        return Some(opaque);
+                    }
+                }
+                "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_else" => {
+                    pending.extend(n.named_children(&mut n.walk()));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn has_storage_class(&self, decl: Node, classes: &[&str]) -> bool {
@@ -711,6 +820,7 @@ struct HiddenWrites<'t, 'c> {
 
 impl<'t, 'c> HiddenWrites<'t, 'c> {
     fn collect(body: Node<'t>, root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+        let syn = FnSyntax { body, code };
         let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
         let mut out = HiddenWrites {
             lang,
@@ -776,6 +886,37 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                         out.aliased.insert(text(v));
                     }
                 }
+                "binary_expression" | "assignment_expression" if lang == Lang::Cpp => {
+                    if let Some((left, right)) = n
+                        .child_by_field_name("left")
+                        .zip(n.child_by_field_name("right"))
+                    {
+                        for (arg, other) in [(left, right), (right, left)] {
+                            let arg = strip_parens(arg);
+                            if arg.kind() == "identifier" && !syn.builtin_operand(other) {
+                                // A class operand can dispatch an overload taking the
+                                // scalar operand by mutable reference.
+                                out.calls.push((n, "", vec![text(arg)]));
+                            }
+                        }
+                    }
+                }
+                "initializer_list" | "argument_list"
+                    if lang == Lang::Cpp
+                        && !n
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "call_expression") =>
+                {
+                    let names: Vec<_> = n
+                        .named_children(&mut n.walk())
+                        .map(strip_parens)
+                        .filter(|arg| arg.kind() == "identifier")
+                        .map(text)
+                        .collect();
+                    if !names.is_empty() {
+                        out.calls.push((n, "", names));
+                    }
+                }
                 "lambda_expression" => out.has_lambda = true,
                 "call_expression" => {
                     let names: Vec<String> = call_args(n)
@@ -821,6 +962,7 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                     // A copy reads its own pointer argument before the call.
                     // A different call in this loop may have run on an earlier iteration.
                     && (call.end_byte() <= at.start_byte()
+                        || (self.lang == Lang::Cpp && same_assignment_rhs(*call, at))
                         || (shares_loop(*call, at)
                             && !call_args(*call).iter().any(|arg| strip_parens(*arg).id() == at.id())))
                     && self.call_may_rebind(callee)
@@ -835,6 +977,27 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
     fn writes_of(&self, name: &str) -> &[Node<'t>] {
         self.writes.get(name).map_or(&[], Vec::as_slice)
     }
+}
+
+/// C++ evaluates an assignment's right operand before its left operand.
+fn same_assignment_rhs(call: Node, index: Node) -> bool {
+    if call.start_byte() <= index.end_byte() {
+        return false;
+    }
+    let mut n = index;
+    while let Some(parent) = n.parent() {
+        if parent.kind().ends_with("_statement") {
+            break;
+        }
+        if parent.kind() == "assignment_expression"
+            && parent.child_by_field_name("left") == Some(n)
+            && parent.end_byte() >= call.end_byte()
+        {
+            return true;
+        }
+        n = parent;
+    }
+    false
 }
 
 /// The identifier a declarator declares.
@@ -1825,10 +1988,29 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
         .into_iter()
         .filter_map(|store| {
             let decl = syn.lookup(syn.text(store.array), store.array)?;
-            let LocalShape::Array { len, .. } = syn.shape(decl) else {
+            let array = decl
+                .declarator
+                .child_by_field_name("declarator")
+                .filter(|_| decl.declarator.kind() == "init_declarator")
+                .unwrap_or(decl.declarator);
+            if array.kind() != "array_declarator"
+                || array.child_by_field_name("declarator")?.kind() != "identifier"
+                || syn.has_storage_class(decl.decl, &["extern"])
+            {
                 return None;
+            }
+            let size = array.child_by_field_name("size");
+            let literal = match size {
+                Some(n) => parse_c_int(syn.text(strip_parens(n))),
+                None => match syn.shape(decl) {
+                    LocalShape::Array { len, .. } => Some(len),
+                    _ => return None,
+                },
             };
-            Some((store, len))
+            if literal.is_some_and(|len| store.literal_index(&syn).is_some_and(|i| i < len)) {
+                return None;
+            }
+            Some((store, literal, size))
         })
         .collect();
     if (calls.is_empty() && loops.is_empty() && stores.is_empty())
@@ -1842,9 +2024,12 @@ pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFind
     let mut facts = BodyFacts::new(body, &ssa, fn_body, file);
     let mut out = Vec::new();
     if !stores.is_empty() {
-        let reachable = constant_index::reachable_blocks(&facts);
-        for (store, len) in stores {
-            if let Some(finding) = constant_index::check(&facts, store, len, &reachable) {
+        let reachable = constant_index::reachable_writes(&facts);
+        for (store, literal, size) in stores {
+            let len = literal.or_else(|| offsets::constant(&facts, size?, &mut 32));
+            if let Some(len) = len.filter(|len| *len > 0)
+                && let Some(finding) = constant_index::check(&facts, store, len, &reachable)
+            {
                 out.push(finding);
             }
         }
