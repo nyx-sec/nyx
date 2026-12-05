@@ -73,10 +73,7 @@ pub(in crate::cfg) fn spawn_argv_use(
         if !is_output_only_program(&program) {
             usage = ArgvUse::CheckOptions;
         }
-        match started_chain(call, code) {
-            Some(ids) => chain_ids.extend(ids),
-            None => return None,
-        }
+        chain_ids.extend(started_chain(call, code)?);
     }
     if chain_ids.is_empty() {
         return None;
