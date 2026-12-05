@@ -19,6 +19,7 @@ mod body_cell;
 pub mod deps;
 #[cfg(not(feature = "dynamic"))]
 pub mod field_flow;
+pub mod lifetime;
 
 pub mod points_to;
 pub mod ssa_summary;
@@ -447,6 +448,13 @@ pub struct FuncSummary {
     /// semantics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_kind: Option<crate::entry_points::EntryKind>,
+    /// C / C++ only: what the function does to the memory its pointer
+    /// parameters hold, per parameter slot (see [`lifetime::ParamLifetime`]).
+    /// `None` when it was not summarised (another language, a method, a
+    /// parameter list read by name only); `Some` with no entries when no
+    /// parameter is read, released, kept or passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_lifetimes: Option<Vec<lifetime::ParamLifetime>>,
 }
 #[cfg(not(feature = "dynamic"))]
 /// Serialisable summary of a single function's taint behaviour.
@@ -634,6 +642,13 @@ pub struct FuncSummary {
     /// a parameter-only structural sink.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reads_input: bool,
+    /// C / C++ only: what the function does to the memory its pointer
+    /// parameters hold, per parameter slot (see [`lifetime::ParamLifetime`]).
+    /// `None` when it was not summarised (another language, a method, a
+    /// parameter list read by name only); `Some` with no entries when no
+    /// parameter is read, released, kept or passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_lifetimes: Option<Vec<lifetime::ParamLifetime>>,
 }
 
 #[cfg(not(feature = "dynamic"))]
@@ -1693,6 +1708,7 @@ impl GlobalSummaries {
                     }
                 }
                 union_param_sink_sites(&mut existing.param_to_sink, &summary.param_to_sink);
+                lifetime::merge_into(&mut existing.param_lifetimes, &summary.param_lifetimes);
                 for c in &summary.callees {
                     if !existing.callees.iter().any(|e| {
                         e.name == c.name
@@ -1742,6 +1758,7 @@ impl GlobalSummaries {
                     }
                 }
                 union_param_sink_sites(&mut existing.param_to_sink, &summary.param_to_sink);
+                lifetime::merge_into(&mut existing.param_lifetimes, &summary.param_lifetimes);
                 for c in &summary.callees {
                     if !existing.callees.iter().any(|e| {
                         e.name == c.name

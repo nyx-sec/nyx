@@ -406,6 +406,208 @@ pub fn solve_extents(
     facts
 }
 
+/// Where the first NUL element of a string buffer can be: from `lo` to
+/// `hi` elements past the start, `hi` unbounded when nothing caps it.  The
+/// position is the length `strlen` or `wcslen` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NulRange {
+    pub lo: i64,
+    pub hi: Option<i64>,
+}
+
+impl NulRange {
+    pub const ANY: NulRange = NulRange { lo: 0, hi: None };
+
+    pub fn exact(n: i64) -> Self {
+        NulRange { lo: n, hi: Some(n) }
+    }
+
+    fn hull(self, other: NulRange) -> NulRange {
+        NulRange {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.zip(other.hi).map(|(a, b)| a.max(b)),
+        }
+    }
+
+    /// The range after `add` more elements are appended; unbounded on
+    /// overflow.
+    pub fn plus(self, add: NulRange) -> NulRange {
+        match self.lo.checked_add(add.lo) {
+            Some(lo) => NulRange {
+                lo,
+                hi: self.hi.zip(add.hi).and_then(|(a, b)| a.checked_add(b)),
+            },
+            None => NulRange::ANY,
+        }
+    }
+}
+
+/// Value written by a single element store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    Nul,
+    NonNul,
+    Unknown,
+}
+
+/// String length of one buffer object at a program point.
+///
+/// Paths where the object holds contents nobody wrote (a fresh array or
+/// allocation) carry no string; `range` covers the other paths and
+/// `unwritten` says whether such a path exists.  A length read on an
+/// unwritten path is undefined behaviour, so a check that some path
+/// overflows may leave those paths out, while a proof that every path fits
+/// must not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LengthFact {
+    /// No path reaches the point.
+    Unreached,
+    Known {
+        range: Option<NulRange>,
+        unwritten: bool,
+    },
+    /// The object escaped to code the analysis does not follow, which may
+    /// write it at any later point.
+    Escaped,
+}
+
+impl LengthFact {
+    /// Contents nobody wrote.
+    pub fn fresh() -> Self {
+        LengthFact::Known {
+            range: None,
+            unwritten: true,
+        }
+    }
+
+    /// Written contents of unknown length.
+    pub fn any() -> Self {
+        LengthFact::set(NulRange::ANY)
+    }
+
+    pub fn set(range: NulRange) -> Self {
+        LengthFact::Known {
+            range: Some(range),
+            unwritten: false,
+        }
+    }
+
+    /// The bounded length on the written paths, and whether every path
+    /// reaching the point wrote the object.
+    pub fn bounded(&self) -> Option<(IntervalFact, bool)> {
+        match self {
+            LengthFact::Known {
+                range: Some(NulRange { lo, hi: Some(hi) }),
+                unwritten,
+            } => Some((
+                IntervalFact {
+                    lo: Some(*lo),
+                    hi: Some(*hi),
+                },
+                !unwritten,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Change the range of the written paths with `f`.  Unwritten paths
+    /// keep no string, unless `unwritten_to` is the range the operation
+    /// gives them.
+    fn map(&self, f: impl Fn(NulRange) -> NulRange, unwritten_to: Option<NulRange>) -> Self {
+        match self {
+            LengthFact::Known { range, unwritten } => {
+                let mut range = range.map(&f);
+                let mut still = *unwritten;
+                if *unwritten && let Some(u) = unwritten_to {
+                    range = Some(range.map_or(u, |r| r.hull(u)));
+                    still = false;
+                }
+                LengthFact::Known {
+                    range,
+                    unwritten: still,
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// A store of `value` at element `j`.  The first NUL moves to `j` when
+    /// a NUL lands before it, and may move past `j` when the NUL at `j` is
+    /// overwritten.
+    pub fn store(&self, j: i64, value: Stored) -> Self {
+        let nul = |r: NulRange| NulRange {
+            lo: r.lo.min(j),
+            hi: Some(r.hi.map_or(j, |h| h.min(j))),
+        };
+        let non_nul = |r: NulRange| {
+            if j < r.lo || r.hi.is_some_and(|h| j > h) {
+                r
+            } else {
+                NulRange { lo: r.lo, hi: None }
+            }
+        };
+        // Unwritten contents get a NUL at `j` at the latest.
+        let at_most_j = NulRange { lo: 0, hi: Some(j) };
+        match value {
+            Stored::Nul => self.map(nul, Some(at_most_j)),
+            Stored::NonNul => self.map(non_nul, None),
+            Stored::Unknown => self.map(|r| nul(r).hull(non_nul(r)), None),
+        }
+    }
+
+    /// `n` elements past the end are appended (`strcat`).  Unwritten
+    /// contents stay without a string.
+    pub fn append(&self, add: NulRange) -> Self {
+        self.map(|r| r.plus(add), None)
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (LengthFact::Unreached, x) | (x, LengthFact::Unreached) => x.clone(),
+            (LengthFact::Escaped, _) | (_, LengthFact::Escaped) => LengthFact::Escaped,
+            (
+                LengthFact::Known {
+                    range: a,
+                    unwritten: ua,
+                },
+                LengthFact::Known {
+                    range: b,
+                    unwritten: ub,
+                },
+            ) => LengthFact::Known {
+                range: match (a, b) {
+                    (Some(a), Some(b)) => Some(a.hull(*b)),
+                    (x, None) | (None, x) => *x,
+                },
+                unwritten: *ua || *ub,
+            },
+        }
+    }
+
+    /// Join for a loop head: a bound that keeps moving is dropped.
+    pub fn widen(&self, next: &Self) -> Self {
+        match (self, next) {
+            (
+                LengthFact::Known { range: Some(a), .. },
+                LengthFact::Known {
+                    range: Some(b),
+                    unwritten,
+                },
+            ) => LengthFact::Known {
+                range: Some(NulRange {
+                    lo: if b.lo < a.lo { 0 } else { a.lo },
+                    hi: match (a.hi, b.hi) {
+                        (Some(x), Some(y)) if y <= x => Some(x),
+                        _ => None,
+                    },
+                }),
+                unwritten: *unwritten,
+            },
+            _ => next.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +707,71 @@ mod tests {
         assert_eq!(a.widen(&a), a);
         assert_eq!(a.widen(&b), ExtentFact::Top);
         assert_eq!(ExtentFact::Bottom.widen(&a), a);
+    }
+
+    #[test]
+    fn fill_then_terminate_gives_an_exact_length() {
+        // memset(p, 'A', 99) then p[99] = 0.
+        let filled = LengthFact::set(NulRange { lo: 99, hi: None });
+        let done = filled.store(99, Stored::Nul);
+        assert_eq!(done.bounded(), Some((IntervalFact::exact(99), true)));
+        // A NUL past an unbounded fill only caps it.
+        let capped = LengthFact::any().store(31, Stored::Nul);
+        assert_eq!(
+            capped.bounded(),
+            Some((
+                IntervalFact {
+                    lo: Some(0),
+                    hi: Some(31)
+                },
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn stores_below_the_length_or_on_the_nul_weaken_it() {
+        let s = LengthFact::set(NulRange::exact(10));
+        assert_eq!(s.store(3, Stored::NonNul), s);
+        assert_eq!(s.store(12, Stored::Unknown), s);
+        assert_eq!(s.store(10, Stored::NonNul).bounded(), None);
+        assert_eq!(
+            s.store(3, Stored::Unknown).bounded(),
+            Some((
+                IntervalFact {
+                    lo: Some(3),
+                    hi: Some(10)
+                },
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn unwritten_paths_are_kept_apart() {
+        let j = LengthFact::fresh().join(&LengthFact::set(NulRange::exact(99)));
+        // Some path overflows at 99; no proof covers every path.
+        assert_eq!(j.bounded(), Some((IntervalFact::exact(99), false)));
+        assert_eq!(LengthFact::fresh().bounded(), None);
+        assert_eq!(
+            LengthFact::fresh().append(NulRange::exact(3)).bounded(),
+            None
+        );
+        // A NUL store gives unwritten contents a bound.
+        assert_eq!(
+            LengthFact::fresh().store(0, Stored::Nul).bounded(),
+            Some((IntervalFact::exact(0), true))
+        );
+        let esc = LengthFact::Escaped;
+        assert_eq!(esc.join(&LengthFact::set(NulRange::exact(1))), esc);
+        assert_eq!(esc.store(0, Stored::Nul), esc);
+    }
+
+    #[test]
+    fn widening_drops_moving_bounds() {
+        let a = LengthFact::set(NulRange::exact(3));
+        let b = LengthFact::set(NulRange { lo: 3, hi: Some(6) });
+        assert_eq!(a.widen(&b), LengthFact::set(NulRange { lo: 3, hi: None }));
+        assert_eq!(a.widen(&a), a);
     }
 }

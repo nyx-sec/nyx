@@ -667,18 +667,34 @@ impl<'a, 't> NestedOperands<'a, 't> {
     /// (`exec(getCmd(r))`, `system(getenv("CMD"))`).  Each comes back with
     /// the caps that survive the calls between it and the anchor, the anchor
     /// slot it feeds, the callee text, its span, and whether a call matching
-    /// `confines` sits on that path.
+    /// `confines` sits on that path.  A node whose sink reads the spans of
+    /// [`NestedCallTree::sink_inputs`] takes the sources inside those spans
+    /// instead, wherever they sit, with the caps that survive up to the call
+    /// that reads the span; such a source is in an anchor slot only when
+    /// that call is the anchor.
     pub(super) fn nested_sources(
         &self,
         state: &SsaTaintState,
         confines: impl Fn(&str) -> bool,
     ) -> SmallVec<[NestedSource<'a>; 1]> {
         let mut out = SmallVec::new();
+        let inputs = &self.tree.sink_inputs;
         for (i, call) in self.tree.calls.iter().enumerate() {
             let i = i as u16;
-            if i == self.anchor || !self.tree.call_within(i, self.anchor) {
-                continue;
-            }
+            let input = if inputs.is_empty() {
+                if i == self.anchor || !self.tree.call_within(i, self.anchor) {
+                    continue;
+                }
+                None
+            } else {
+                match inputs
+                    .iter()
+                    .find(|&&(start, end)| start <= call.span.0 && call.span.1 <= end)
+                {
+                    Some(&span) => Some(span),
+                    None => continue,
+                }
+            };
             #[cfg(feature = "dynamic")]
             let source = self.source(i, true);
 
@@ -714,6 +730,10 @@ impl<'a, 't> NestedOperands<'a, 't> {
                     break;
                 }
                 let node = &self.tree.calls[c as usize];
+                if input.is_some_and(|(start, end)| node.span.0 < start || end < node.span.1) {
+                    slot = CallSlot::Other;
+                    break;
+                }
                 confined |= confines(&node.callee);
                 caps = self.apply(c, slot, caps, state);
                 slot = node.slot;
@@ -1294,6 +1314,10 @@ pub(super) fn value_confined_by(
 /// `param_to_sink`, then every argument.  A position whose pre-emitted
 /// member-source variable still reaches the sink (it is in `existing`) is
 /// skipped, as that argument is already reported through the variable.
+/// A sink with [`crate::cfg::NestedCallTree::sink_inputs`] counts the
+/// sources inside those spans instead, on a receiver chain too
+/// (`template.Must(template.New("t").Parse(r.FormValue("t"))).Execute(w, d)`),
+/// and none outside them.
 /// Callers leave out destination-filtered sinks, whose payload is a set of
 /// object fields rather than positions.
 #[allow(clippy::too_many_arguments)]
@@ -1313,50 +1337,58 @@ pub(super) fn add_nested_source_values(
     out: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
 ) -> bool {
     let mut via_summary = false;
+    // Sink inputs given as spans already place each source; positions of the
+    // anchor call say nothing about them.
+    let by_input = !ops.tree.sink_inputs.is_empty();
     for src in ops.nested_sources(state, producer) {
         if type_suppressible && src.confined {
             continue;
         }
-        let CallSlot::Arg(p) = src.slot else {
-            continue;
+        let pos = match src.slot {
+            CallSlot::Arg(p) => Some(p as usize),
+            _ if by_input => None,
+            _ => continue,
         };
-        let pos = p as usize;
         let synth = |u: &String| u.starts_with(SYNTH_SOURCE_PREFIX);
-        let bound = if ops.anchor_is_outermost() {
-            // A member-source binding at this position that still reaches
-            // the sink already reports the argument.
-            info.call.arg_uses.get(pos).is_some_and(|g| {
-                g.iter().filter(|u| synth(u)).any(|u| {
-                    existing.iter().any(|(v, _, _)| {
-                        ssa.value_defs
-                            .get(v.0 as usize)
-                            .and_then(|d| d.var_name.as_deref())
-                            == Some(u.as_str())
+        let bound = pos.is_some_and(|pos| {
+            if ops.anchor_is_outermost() {
+                // A member-source binding at this position that still reaches
+                // the sink already reports the argument.
+                info.call.arg_uses.get(pos).is_some_and(|g| {
+                    g.iter().filter(|u| synth(u)).any(|u| {
+                        existing.iter().any(|(v, _, _)| {
+                            ssa.value_defs
+                                .get(v.0 as usize)
+                                .and_then(|d| d.var_name.as_deref())
+                                == Some(u.as_str())
+                        })
                     })
                 })
-            })
-        } else {
-            // Pre-emitted positions index the outermost call, not a nested
-            // anchor; any binding may stand for this source.
-            info.taint.uses.iter().any(synth)
-        };
+            } else {
+                // Pre-emitted positions index the outermost call, not a nested
+                // anchor; any binding may stand for this source.
+                info.taint.uses.iter().any(synth)
+            }
+        });
         if bound {
             continue;
         }
         let mut reach = src.caps & sink_caps;
-        if let Some(ps) = positions {
-            if !ps.contains(&pos) {
-                continue;
-            }
-        } else if !param_to_sink.is_empty() {
-            let per_param = param_to_sink
-                .iter()
-                .filter(|(i, _)| *i == pos)
-                .map(|(_, c)| *c)
-                .reduce(|a, b| a | b);
-            match per_param {
-                Some(c) => reach &= c,
-                None => continue,
+        if let Some(pos) = pos.filter(|_| !by_input) {
+            if let Some(ps) = positions {
+                if !ps.contains(&pos) {
+                    continue;
+                }
+            } else if !param_to_sink.is_empty() {
+                let per_param = param_to_sink
+                    .iter()
+                    .filter(|(i, _)| *i == pos)
+                    .map(|(_, c)| *c)
+                    .reduce(|a, b| a | b);
+                match per_param {
+                    Some(c) => reach &= c,
+                    None => continue,
+                }
             }
         }
         if reach.is_empty() {

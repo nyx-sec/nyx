@@ -1,0 +1,16 @@
+{
+  "description": "Input passed only as a value of a literal format, a macro format, a constant array format, a translated literal or a format built from literals is not a format-string flow, nor is a line overwritten with a literal before it is used as a format.",
+  "tags": [
+    "taint",
+    "fmt",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

@@ -71,12 +71,13 @@ Standalone authorization IDs use `rs.auth`, `py.auth`, `go.auth`, `rb.auth`, `ja
 | Rule suffix | Base severity |
 |---|---|
 | `admin_route_missing_admin_check` | High |
+| `client_controlled_authorization` | High |
 | `missing_ownership_check` | High |
 | `partial_batch_authorization` | High |
 | `stale_authorization` | Medium |
 | `token_override_without_validation` | High |
 
-These structural findings have Low confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
+These structural findings have Low confidence, except `client_controlled_authorization` (Go only), which has Medium confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
 
 ## AST patterns by language
 

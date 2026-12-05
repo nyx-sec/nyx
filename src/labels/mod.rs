@@ -35,6 +35,7 @@ mod typescript;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use c::printf_format_arg;
 pub use call_models::{
     ArgPropagation, ParamConfig, PromiseCombinatorKind, arg_propagation, arg_propagation_size_args,
     is_any_promise_combinator, is_code_flag, is_command_runner_program,
@@ -54,7 +55,7 @@ pub use gates::{
     classify_gated_sink_with_presence, type_qualified_sink_payload_args,
 };
 pub(crate) use go::{
-    binding_is_literal_string as go_binding_is_literal_string,
+    GO_TEMPLATE_APIS, GoTemplateApi, binding_is_literal_string as go_binding_is_literal_string,
     binding_is_own_executable as go_binding_is_own_executable,
     bound_expression as go_bound_expression, composite_of_literals as go_composite_of_literals,
     expr_is_literal_string as go_expr_is_literal_string, local_binding as go_local_binding,
