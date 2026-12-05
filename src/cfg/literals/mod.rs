@@ -30,16 +30,16 @@ pub(super) use argument_shapes::{
 #[cfg(not(feature = "dynamic"))]
 pub(super) use argument_shapes::{extract_arg_zero_literal_mask, extract_php_arg_const_names};
 pub(super) use call_nodes::{
-    call_ident_of, chain_level_is_gated, chain_receiver_calls, find_call_node, find_call_node_deep,
-    find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
-    go_prepared_call_covers_statement, walk_chain_inner_call_args,
+    call_ident_of, chain_level_is_gated, chain_receiver_calls, classify_gates_at_call,
+    find_call_node, find_call_node_deep, find_chained_gated_sink_call, find_chained_inner_call,
+    go_chain_gate_covers_statement, go_prepared_call_covers_statement, walk_chain_inner_call_args,
 };
 pub(crate) use constant_values::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
 };
 pub(super) use constant_values::{
-    extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
-    is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,
+    extract_literal_rhs, has_only_literal_args, is_syntactic_literal,
+    literal_scalar_collection_rhs, returns_literal_choice,
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
@@ -55,9 +55,8 @@ pub(in crate::cfg) use js_string_values::{
     is_unshadowed_string, js_has_single_read, js_known_string_receiver,
 };
 pub(super) use named_args::{
-    call_has_arg_at, extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,
-    extract_ruby_kw_arg_positions, has_keyword_arg, has_object_arg_property,
-    object_arg_sets_property_without_spread,
+    extract_const_keyword_arg, extract_kwargs, extract_object_arg_property,
+    extract_ruby_kw_arg_positions, has_keyword_arg, object_arg_sets_property_without_spread,
 };
 pub(super) use pointer_reads::{drop_address_taken_pointer_reads, extract_c_pointer_reads};
 #[cfg(test)]
