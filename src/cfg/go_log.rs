@@ -538,7 +538,9 @@ fn quoted_positions(format: Node<'_>, code: &[u8], values: &[Node<'_>]) -> Vec<b
             && values
                 .get(operand)
                 .is_some_and(|v| parsed_integer(*v, code));
-        quoted[operand] &= safe_quote || safe_hex || numeric;
+        // fmt handles %T before consulting Formatter or Stringer. The value
+        // can still be rendered by a second verb referring to the same slot.
+        quoted[operand] &= verb == 'T' || safe_quote || safe_hex || numeric;
         operand += 1;
     }
     if !indexed {
