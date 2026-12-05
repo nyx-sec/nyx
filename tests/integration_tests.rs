@@ -2497,7 +2497,7 @@ fn c_printf_keeps_unresolved_copies() {
     let body = "void render(void) {\n char row[32];\n strcpy(row, \"ready\");\n printf(row);\n}\n";
     std::fs::write(
         dir.path().join("display.h"),
-        "#define strcpy display_copy\n",
+        "char *display_copy(char *, const char *);\n#define strcpy display_copy\n",
     )
     .unwrap();
     for (name, source) in [
@@ -2507,7 +2507,9 @@ fn c_printf_keeps_unresolved_copies() {
         ),
         (
             "macro.c",
-            format!("{headers}#define printf(x) display_write(x)\n{body}"),
+            format!(
+                "{headers}void display_write(char *);\n#define printf(x) display_write(x)\n{body}"
+            ),
         ),
         (
             "escaped.c",
@@ -2519,6 +2521,26 @@ fn c_printf_keeps_unresolved_copies() {
         (
             "static.c",
             format!("{headers}{}", body.replace(" char row", " static char row")),
+        ),
+        (
+            "reader.cpp",
+            format!(
+                "{headers}{}",
+                body.replace(
+                    "char row[32];",
+                    "char storage[32]; char *row = storage; void strlen(char *&); strlen(row);"
+                )
+            ),
+        ),
+        (
+            "allocator.cpp",
+            format!(
+                "{headers}{}",
+                body.replace(
+                    "char row[32];",
+                    "void *malloc(int); char *row = (char *)malloc(32);"
+                )
+            ),
         ),
         (
             "overload.cpp",
@@ -2545,6 +2567,8 @@ fn c_printf_keeps_unresolved_copies() {
         "escaped.c",
         "static.c",
         "overload.cpp",
+        "reader.cpp",
+        "allocator.cpp",
     ]
     .into_iter()
     .map(std::ffi::OsString::from)

@@ -2694,6 +2694,16 @@ fn imports_format_library(root: Node, call: Node, code: &[u8]) -> bool {
             | "using_declaration"
             | "gnu_asm_expression" => return false,
             "identifier" | "field_identifier" | "type_identifier" => {
+                // A block or global prototype can overload a reader or allocator
+                // used by the size and escape proofs as well as the copy itself.
+                if node.parent().is_some_and(|p| {
+                    p.kind() == "function_declarator"
+                        && p.child_by_field_name("declarator") == Some(node)
+                }) && node.utf8_text(code).is_ok_and(|name| {
+                    lengths::models_pointer_arguments(name) || allocator_size_args(name).is_some()
+                }) {
+                    return false;
+                }
                 match &code[node.byte_range()] {
                     b"import" | b"_Pragma" | b"__pragma" => return false,
                     b"strcpy" | b"printf"
