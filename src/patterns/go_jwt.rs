@@ -239,7 +239,7 @@ fn outer_function(n: Node) -> Option<Node> {
 
 /// Named nodes under `root` (itself included) in document order, walked with
 /// one cursor: the rules walk a function once per question asked.
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+pub(crate) fn descendants(root: Node) -> impl Iterator<Item = Node> {
     let mut cursor = root.walk();
     let mut done = false;
     std::iter::from_fn(move || {
@@ -261,7 +261,7 @@ fn descendants(root: Node) -> impl Iterator<Item = Node> {
     })
 }
 
-fn unparen(mut n: Node) -> Node {
+pub(crate) fn unparen(mut n: Node) -> Node {
     while n.kind() == "parenthesized_expression" {
         match n.named_child(0) {
             Some(inner) => n = inner,
@@ -389,6 +389,36 @@ pub(crate) fn sole_local_binding<'t>(
     code: &'t [u8],
 ) -> Option<Binding<'t>> {
     with_scope(at, code, |ctx| ctx.sole_value(name)).flatten()
+}
+
+/// The only binding of the local `name` used at `use_node`, when it comes
+/// before the use in a scope that holds it.
+pub(crate) fn sole_binding<'t>(
+    use_node: Node<'t>,
+    name: &str,
+    at: Node<'t>,
+    bytes: &'t [u8],
+) -> Option<Binding<'t>> {
+    let binding = sole_local_binding(at, name, bytes)?;
+    let value = match binding {
+        Binding::Value(v) | Binding::Result(v, _) => v,
+        _ => return None,
+    };
+    // The statement binding it, and the block that statement sits in.
+    let statement = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "short_var_declaration"
+                | "assignment_statement"
+                | "var_declaration"
+                | "const_declaration"
+        )
+    })?;
+    let scope = statement.parent()?;
+    let before = statement.end_byte() <= use_node.start_byte();
+    let inside =
+        scope.start_byte() <= use_node.start_byte() && use_node.end_byte() <= scope.end_byte();
+    (before && inside).then_some(binding)
 }
 
 fn with_scope<'t, R>(at: Node<'t>, code: &'t [u8], f: impl FnOnce(&Ctx<'t, 't>) -> R) -> Option<R> {
@@ -710,6 +740,12 @@ where
                         });
                     }
                 }
+                "inc_statement" | "dec_statement"
+                    if n.named_child(0)
+                        .is_some_and(|t| self.text(unparen(t)) == name) =>
+                {
+                    out.push(Binding::Opaque)
+                }
                 "short_var_declaration" | "assignment_statement" => {
                     let (Some(left), right) = (
                         n.child_by_field_name("left"),
@@ -723,7 +759,7 @@ where
                     let targets = list_items(left);
                     let values = right.map(list_items).unwrap_or_default();
                     for (i, t) in targets.iter().enumerate() {
-                        if t.kind() != "identifier" || self.text(*t) != name {
+                        if unparen(*t).kind() != "identifier" || self.text(unparen(*t)) != name {
                             continue;
                         }
                         out.push(match values.as_slice() {
@@ -799,6 +835,7 @@ where
                 && n.child_by_field_name("operator")
                     .is_some_and(|op| self.text(op) == "&")
                 && n.child_by_field_name("operand")
+                    .map(unparen)
                     .is_some_and(|o| o.kind() == "identifier" && self.text(o) == name)
         })
     }

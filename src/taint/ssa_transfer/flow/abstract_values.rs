@@ -40,12 +40,12 @@ fn url_builder_concrete_base(
     }
 }
 
-/// String knowledge for the path (reference) argument of a URL builder call:
+/// String knowledge for a URL-bearing argument of a call:
 /// the inline literal, the literal head of an inline `"/v1/" + p` /
 /// template / f-string argument, or, for a plain variable argument, the
 /// variable's abstract fact.  An argument that is itself a call result has no
 /// usable fact, since the callee may rewrite the text.
-fn url_builder_path_fact(
+pub(in crate::taint::ssa_transfer) fn url_argument_fact(
     info: &NodeInfo,
     callee: &str,
     args: &[SmallVec<[SsaValue; 2]>],
@@ -194,7 +194,7 @@ fn transfer_abstract_inner(inst: &SsaInst, cfg: &Cfg, abs: &mut AbstractState, l
             let lang_u = lang.expect("a URL builder fact implies a language");
             let (path_idx, base_idx) = facts.url_builder.expect("guard ensures Some");
             if let Some(base) = url_builder_concrete_base(info, args, abs, base_idx) {
-                let path_fact = url_builder_path_fact(info, callee, args, abs, path_idx);
+                let path_fact = url_argument_fact(info, callee, args, abs, path_idx);
                 let string = if crate::ssa::type_facts::url_builder_appends_path(lang_u) {
                     StringFact::from_url_joined_path(&base, &path_fact)
                 } else {
