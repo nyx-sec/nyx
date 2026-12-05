@@ -388,6 +388,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         );
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
+        language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
