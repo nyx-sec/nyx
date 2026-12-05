@@ -97,6 +97,7 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
+pub(crate) mod rust_format_dirs;
 mod rust_receivers;
 mod rust_request;
 mod rust_shell_words;

@@ -1652,14 +1652,14 @@ fn classify_param_type_rust<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeK
 /// framework's inbound request is a [`TypeKind::Request`], so its accessors
 /// (`req.uri()`, `req.match_info()`, `req.param("id")`) resolve to the
 /// `Request.<accessor>` source rules.
-fn rust_receiver_type(t: &str) -> Option<TypeKind> {
+fn rust_receiver_type(t: &str, function: Option<Node>) -> Option<TypeKind> {
     if matches!(
         strip_rust_ref_markers(t),
         "File" | "std::fs::File" | "fs::File"
     ) {
         return Some(TypeKind::FileHandle);
     }
-    if super::rust_request::is_server_request_type(t) {
+    if super::rust_request::is_server_request_type(t, function) {
         return Some(TypeKind::Request);
     }
 
@@ -1704,6 +1704,7 @@ pub(super) fn rust_receiver_alias_frame(
         return Vec::new();
     };
     let body = func_node.child_by_field_name("body");
+    let mut handler = None;
     let mut frame = Vec::new();
     let mut bound = Vec::new();
     let mut cursor = params.walk();
@@ -1729,7 +1730,15 @@ pub(super) fn rust_receiver_alias_frame(
             continue;
         };
         let prefix = rust_param_type_text(param, code)
-            .and_then(|t| rust_receiver_type(&t))
+            .and_then(|t| {
+                rust_receiver_type(&t, Some(func_node)).or_else(|| {
+                    (super::rust_request::is_handler_request_type(func_node, &t)
+                        && *handler.get_or_insert_with(|| {
+                            super::rust_request::has_handler_shape(func_node, code)
+                        }))
+                    .then_some(TypeKind::Request)
+                })
+            })
             .and_then(|k| k.label_prefix())
             .filter(|_| !body.is_some_and(|b| rust_formal_rebound(b, &name, code)));
         frame.push((name, prefix));
@@ -2523,7 +2532,7 @@ mod rust_request_receiver_tests {
             "&actix_web::HttpRequest",
             "tide::Request<State>",
         ] {
-            assert_eq!(rust_receiver_type(t), Some(TypeKind::Request), "{t}");
+            assert_eq!(rust_receiver_type(t, None), Some(TypeKind::Request), "{t}");
         }
         for t in [
             "Request<Body>",
@@ -2535,7 +2544,7 @@ mod rust_request_receiver_tests {
             "RequestBuilder",
             "reqwest::Request",
         ] {
-            assert_eq!(rust_receiver_type(t), None, "{t}");
+            assert_eq!(rust_receiver_type(t, None), None, "{t}");
         }
     }
 }
