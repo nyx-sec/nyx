@@ -30,6 +30,7 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
             | "cfg-resource-leak"
             | "cfg-error-fallthrough"
             | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     ) || id.starts_with("cfg-unreachable-")
 }
 
@@ -41,7 +42,10 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
 fn is_preproc_whole_function_rule(id: &str) -> bool {
     matches!(
         id,
-        "state-double-close" | "state-use-after-close" | "cfg-buffer-overflow"
+        "state-double-close"
+            | "state-use-after-close"
+            | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     )
 }
 
