@@ -268,7 +268,59 @@ func (s *Store) Second(w http.ResponseWriter, r *http.Request) {
     };
     let both = [("first", 8), ("second", 13)];
     verify(&both);
-    let first_manifest = root.join("first/vendor/modules.txt");
+    let first = root.join("first");
+    let first_manifest = first.join("vendor/modules.txt");
+    fs::write(
+        first.join("go.mod"),
+        module("first").replace("go 1.22", "go 1.13"),
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+    fs::write(
+        first.join("go.mod"),
+        module("first").replace("go 1.22", "go 1.14"),
+    )
+    .unwrap();
+    verify(&both);
+
+    // An explicitly bound qualifier can also be the basename of an unrelated
+    // import. Its package clause gives that import a different local name.
+    let decoy = first.join("vendor/library.test/records/remote");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("store.go"), "package records\nimport \"net/http\"\ntype Store struct{}\nfunc (*Store) Show(w http.ResponseWriter, s string) {}\nfunc (*Store) Quiet(w http.ResponseWriter, s string) { w.Header().Set(\"X-Name\", s) }\n").unwrap();
+    fs::write(
+        &first_manifest,
+        format!("{manifest}library.test/records/remote\n"),
+    )
+    .unwrap();
+    let imports = r#"remote "library.test/records/service"; "library.test/records/remote""#;
+    let both_imports = caller.replace(r#"remote "library.test/records/service""#, imports);
+    fs::write(
+        first.join("handlers.go"),
+        format!("{both_imports}var _ records.Store\n"),
+    )
+    .unwrap();
+    verify(&both);
+    fs::write(
+        first.join("handlers.go"),
+        caller
+            .replace(
+                r#"remote "library.test/records/service""#,
+                r#""library.test/records/service""#,
+            )
+            .replace("remote.Store", "ledger.Store"),
+    )
+    .unwrap();
+    let store = first.join("vendor/library.test/records/service/store.go");
+    let original = fs::read_to_string(&store).unwrap();
+    fs::write(
+        &store,
+        original.replace("package service", "package ledger"),
+    )
+    .unwrap();
+    verify(&both);
+    fs::write(&store, original).unwrap();
+    fs::write(first.join("handlers.go"), caller).unwrap();
     fs::write(
         &first_manifest,
         "# library.test/other v1.0.0\nlibrary.test/records/service\n",

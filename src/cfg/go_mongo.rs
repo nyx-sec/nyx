@@ -36,11 +36,23 @@ pub(super) fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
         .and_then(|n| node_str(n, code))
 }
 type Imports = HashMap<String, String>;
-fn imports(root: Node, code: &[u8]) -> Imports {
-    go_imports(root, code)
-        .into_iter()
-        .map(|i| (i.name, i.path))
-        .collect()
+fn imports(root: Node, code: &[u8], vendored: Option<&vendor_imports::Packages>) -> Imports {
+    let mut inferred = Imports::new();
+    let mut known = Imports::new();
+    for import in go_imports(root, code) {
+        if import.aliased {
+            known.insert(import.name, import.path);
+        } else if let Some(name) = vendored
+            .and_then(|v| v.get(&import.path))
+            .and_then(|v| v.name.as_ref())
+        {
+            known.insert(name.clone(), import.path);
+        } else {
+            inferred.insert(import.name, import.path);
+        }
+    }
+    inferred.extend(known);
+    inferred
 }
 fn parts<'a>(node: Node, code: &'a [u8]) -> Option<(&'a str, &'a str)> {
     let n = if node.kind() == "pointer_type" {
@@ -95,7 +107,7 @@ pub struct MongoPackages {
     bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
     import_paths: BTreeMap<PathBuf, String>,
     module_roots: BTreeSet<PathBuf>,
-    vendored: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    vendored: BTreeMap<PathBuf, vendor_imports::Packages>,
 }
 
 // Within the source root, the closest go.mod owns a directory. Cache each
@@ -135,11 +147,12 @@ impl MongoPackages {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
-        let mut selected_vendored = BTreeSet::new();
+        let mut selected_vendored = BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
         {
+            let mut vendored_source = None;
             if let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok())
                 && dir.starts_with(&root_dir)
             {
@@ -148,7 +161,10 @@ impl MongoPackages {
                     .strip_prefix(&root_dir)
                     .is_ok_and(|rel| rel.iter().any(|p| p == "vendor"))
                 {
-                    selected_vendored.insert(dir);
+                    let source = selected_vendored.entry(dir).or_insert(None);
+                    if source.is_none_or(|old| path.as_path() < old) {
+                        vendored_source = Some(source);
+                    }
                 }
             }
             // A platform or build-tag declaration only exists in some builds.
@@ -167,7 +183,9 @@ impl MongoPackages {
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
+            let has_bindings =
+                src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS);
+            if (!has_bindings && vendored_source.is_none())
                 || src
                     .lines()
                     .take_while(|line| !line.trim_start().starts_with("package "))
@@ -178,6 +196,12 @@ impl MongoPackages {
             {
                 continue;
             }
+            if let Some(source) = vendored_source {
+                *source = Some(path.as_path());
+            }
+            if !has_bindings {
+                continue;
+            }
             let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
                 continue;
             };
@@ -185,7 +209,7 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
-            let names = locals(node, &bytes, imports(node, &bytes));
+            let names = locals(node, &bytes, imports(node, &bytes, None));
             if !names.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
@@ -230,7 +254,7 @@ impl MongoPackages {
             .get(&path.parent()?.canonicalize().ok()?)
             .map(String::as_str)
     }
-    fn vendored_imports(&self, path: &Path) -> Option<&BTreeMap<String, String>> {
+    fn vendored_imports(&self, path: &Path) -> Option<&vendor_imports::Packages> {
         if self.vendored.is_empty() {
             return None;
         }
@@ -610,7 +634,7 @@ impl<'a, 't> Model<'a, 't> {
         call: Node<'t>,
         local_package: &str,
         module_known: bool,
-        vendored: Option<&BTreeMap<String, String>>,
+        vendored: Option<&vendor_imports::Packages>,
     ) -> Option<String> {
         let method = call.child_by_field_name("function")?;
         let operand = method.child_by_field_name("operand")?;
@@ -638,7 +662,7 @@ impl<'a, 't> Model<'a, 't> {
                     let package = if module_known {
                         vendored
                             .and_then(|packages| packages.get(path))
-                            .cloned()
+                            .map(|package| package.identity.clone())
                             .unwrap_or_else(|| path.to_owned())
                     } else {
                         super::imports::go_package_names(path).into_iter().next()?
@@ -1100,10 +1124,10 @@ pub(super) fn annotate(
     path: &Path,
     packages: Option<&MongoPackages>,
 ) {
-    let im = imports(root, code);
     let import_path = packages.and_then(|packages| packages.import_path(path));
     let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
     let vendored = packages.and_then(|p| p.vendored_imports(path));
+    let im = imports(root, code, vendored);
     let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
     let mongo = globals.is_some_and(|g| !g.collections.is_empty())
         || im.values().any(|p| p.starts_with(DRIVER));
