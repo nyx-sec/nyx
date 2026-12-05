@@ -405,3 +405,32 @@ fn method_guard_requires_the_registered_callback_and_response() {
         );
     }
 }
+
+#[test]
+fn tagged_next_calls_do_not_advance_to_session_readers() {
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for (early, last, method, expected) in [
+        ("go()", "go()", "post", Some(4)),
+        ("go()", "go()", "head", Some(5)),
+        ("go``", "go()", "post", None),
+        ("go()", "go``", "head", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let code = format!(
+            "const express = require('express');\nconst session = require('express-session');\nconst app = express(); app.use(session({{secret:'unit'}}));\napp.use((r,s,n) => {{ r.session.tab = r.query.first; n(); }});\napp.use((r,s,go) => {{ if (r.method !== 'HEAD') return {early}; r.session.tab = r.query.second; {last}; }});\napp.{method}('/read', (r,s) => s.redirect(r.session.tab));\n"
+        );
+        std::fs::write(dir.path().join("routes.js"), code).unwrap();
+        let sources = scan_no_index(dir.path(), &config)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.line == 6 && d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.evidence.unwrap().source.unwrap().line)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{early} {last} {method}"
+        );
+    }
+}

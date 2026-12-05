@@ -1383,9 +1383,9 @@ fn arguments(node: Node<'_>) -> Option<Nodes<'_>> {
         return None;
     }
     let args = match node.child_by_field_name("arguments") {
-        Some(args) => children(args),
+        Some(args) if args.kind() == "arguments" => children(args),
         None if node.kind() == "new_expression" => Nodes::new(),
-        None => return None,
+        _ => return None,
     };
     args.iter()
         .all(|arg| arg.kind() != "spread_element")
