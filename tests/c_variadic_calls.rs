@@ -175,3 +175,72 @@ int read_overload() { return choose("entry", 1); }"#,
         }
     }
 }
+
+#[test]
+fn c_variadic_header_defaults_are_visible_only_to_including_callers() {
+    use nyx_scanner::{commands::scan::scan_with_index_parallel, database::index::Indexer};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src");
+    fs::create_dir(&source).unwrap();
+    let header = source.join("labels.hpp");
+    let write_header = |default: &str| {
+        fs::write(
+            &header,
+            format!("void archive(const char *, unsigned mode{default}, ...);\n"),
+        )
+        .unwrap();
+    };
+    write_header(" = 0");
+    fs::write(
+        source.join("writer.cpp"),
+        r#"#include "labels.hpp"
+#include <stdio.h>
+void archive(const char *path, unsigned mode, ...) {
+    FILE *log = fopen(path, "r");
+    if (log) fclose(log);
+}
+"#,
+    )
+    .unwrap();
+    let call = r#"#include <stdio.h>
+static void collect(FILE *src) {
+    char name[60];
+    fgets(name, sizeof name, src);
+    archive(name);
+}
+"#;
+    fs::write(
+        source.join("visible.cpp"),
+        format!("#include \"labels.hpp\"\n{call}"),
+    )
+    .unwrap();
+    fs::write(
+        source.join("required.cpp"),
+        format!("void archive(const char *, unsigned, ...);\n{call}"),
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.scanner.verify = false;
+    let db = dir.path().join("headers.sqlite");
+    for (default, expected) in [(" = 0", true), ("", false), (" = 0", true)] {
+        write_header(default);
+        let pool = Indexer::init(&db).unwrap();
+        let indexed = scan_with_index_parallel("headers", pool, &cfg, false, &source).unwrap();
+        let direct = scan_no_index(&source, &cfg).unwrap();
+        for findings in [indexed, direct] {
+            let path_flow = |file: &str| {
+                findings.iter().any(|f| {
+                    f.id.starts_with("taint-")
+                        && f.evidence.as_ref().is_some_and(|e| {
+                            e.sink_caps & Cap::FILE_IO.bits() != 0
+                                && e.source
+                                    .as_ref()
+                                    .is_some_and(|src| src.path.ends_with(file))
+                        })
+                })
+            };
+            assert_eq!(path_flow("visible.cpp"), expected);
+            assert!(!path_flow("required.cpp"));
+        }
+    }
+}
