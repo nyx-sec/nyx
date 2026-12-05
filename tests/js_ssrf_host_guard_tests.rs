@@ -316,3 +316,74 @@ app.get('/view', (req, res) => {
 "#,
     );
 }
+
+#[test]
+fn h3_query_requires_the_exported_handler_event() {
+    let cases = [
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "",
+            true,
+        ),
+        (
+            "import * as web from 'h3';",
+            "web.defineEventHandler",
+            "web.getQuery",
+            "event",
+            "",
+            true,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from './local';",
+            "handler",
+            "read",
+            "event",
+            "",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "fixed",
+            "",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "event = fixed;",
+            false,
+        ),
+        (
+            "import {defineEventHandler as handler,getQuery as read} from 'h3';",
+            "handler",
+            "read",
+            "event",
+            "const read = () => ({ page: 'fixed' });",
+            false,
+        ),
+    ];
+    for (binding, handler, read, argument, before, expected) in cases {
+        let source = format!(
+            "{binding}\nexport default {handler}(async (event) => {{\n {before}\n const query = {read}({argument});\n const url=String(query.page || '');\n await fetch(url);\n}});"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("handler.js"), source).unwrap();
+        let ds = scan_fixture_dir(temp.path(), AnalysisMode::Full);
+        assert_eq!(
+            ds.iter().any(|d| d.line == 6
+                && d.id.starts_with("taint-")
+                && d.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SSRF.bits() != 0)),
+            expected,
+            "{binding} {before} {argument}: {ds:?}"
+        );
+    }
+}

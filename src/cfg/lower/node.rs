@@ -118,6 +118,15 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
+    if matches!(lang, "javascript" | "typescript" | "tsx")
+        && labels.is_empty()
+        && let Some(span) = scope
+            .and_then(|s| find_call_node(s, lang))
+            .and_then(js_http_route_proof::h3::source_for)
+    {
+        labels.push(DataLabel::Source(Cap::all()));
+        inner_text_span = Some(span);
+    }
     if lang == "python"
         && labels.is_empty()
         && let Some(source) = scope

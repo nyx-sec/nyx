@@ -456,6 +456,12 @@ impl Builder<'_> {
         let mut label_sink = self.lang == "go" && super::imports::go_websocket_gate(call).is_some();
         let mut labelled = false;
         if matches!(self.lang, "javascript" | "typescript" | "tsx")
+            && super::js_http_route_proof::h3::source_for(call).is_some()
+        {
+            label_source |= Cap::all();
+            labelled = true;
+        }
+        if matches!(self.lang, "javascript" | "typescript" | "tsx")
             && super::js_html_sanitizers::is_default_policy_call((
                 call.start_byte(),
                 call.end_byte(),

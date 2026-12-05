@@ -373,10 +373,13 @@ fn emit_call_arg_sources(
     let pointer_on = crate::pointer::is_enabled();
 
     for (pos, child) in children.iter().enumerate() {
-        let session_source = matches!(lang, "javascript" | "typescript" | "tsx")
-            .then(|| js_http_route_proof::session_fields::source_for(*child))
+        let request_source = matches!(lang, "javascript" | "typescript" | "tsx")
+            .then(|| {
+                js_http_route_proof::session_fields::source_for(*child)
+                    .or_else(|| js_http_route_proof::h3::source_for(*child))
+            })
             .flatten();
-        let src_label = session_source
+        let src_label = request_source
             .map(|_| DataLabel::Source(Cap::all()))
             .or_else(|| first_member_label(*child, lang, code, extra));
         #[cfg(not(feature = "dynamic"))]
@@ -400,7 +403,7 @@ fn emit_call_arg_sources(
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
             let span = (child.start_byte(), child.end_byte());
-            let member_text = if let Some((start, end)) = session_source {
+            let member_text = if let Some((start, end)) = request_source {
                 std::str::from_utf8(&code[start..end])
                     .ok()
                     .map(str::to_owned)
@@ -415,7 +418,7 @@ fn emit_call_arg_sources(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
-                    callee_span: session_source,
+                    callee_span: request_source,
                     ..Default::default()
                 },
                 taint: TaintMeta {

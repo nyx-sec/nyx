@@ -48,6 +48,8 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
+    let _h3 = is_js_ts_lang(lang)
+        .then(|| js_http_route_proof::h3::FileScope::enter(tree.root_node(), code));
     let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
