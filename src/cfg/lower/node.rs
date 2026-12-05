@@ -2021,11 +2021,14 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.push(DataLabel::Sanitizer(Cap::HTML_ESCAPE));
     }
 
-    if lang == "python"
+    if matches!(lang, "python" | "rust")
         && labels.iter().any(
             |label| matches!(label, DataLabel::Sink(caps) if caps.contains(Cap::OPEN_REDIRECT)),
         )
-        && call_ast.is_some_and(|call| python_redirect::forwards_checked_https_origin(call, code))
+        && call_ast.is_some_and(|call| match lang {
+            "rust" => rust_redirect_origin::checked_destination(call, code).is_some(),
+            _ => python_redirect::forwards_checked_https_origin(call, code),
+        })
     {
         for label in &mut labels {
             if let DataLabel::Sink(caps) = label {
