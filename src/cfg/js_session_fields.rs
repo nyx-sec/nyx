@@ -1,5 +1,6 @@
 //! Request values carried by straight-line, same-app Express middleware.
 use super::*;
+use crate::cfg::helpers::unwrap_ts_expression_wrappers;
 use std::cell::RefCell;
 
 type Span = (usize, usize);
@@ -343,8 +344,7 @@ impl<'c> Handler<'c> {
     }
 
     fn value(&self, node: Node) -> Option<Value<'c>> {
-        let unwrap = crate::cfg::helpers::unwrap_ts_expression_wrappers;
-        let mut left = unwrap(node);
+        let mut left = unwrap_ts_expression_wrappers(node);
         if left.kind() != "binary_expression" {
             return self.member_value(left, 2);
         }
@@ -359,14 +359,14 @@ impl<'c> Handler<'c> {
             {
                 return None;
             }
-            left = unwrap(left.child_by_field_name("left")?);
+            left = unwrap_ts_expression_wrappers(left.child_by_field_name("left")?);
         }
         let field = self.member_value(left, 2)?;
         matches!(field, Value::Field(_)).then_some(field)
     }
 
     fn member_value(&self, node: Node, depth: usize) -> Option<Value<'c>> {
-        let node = crate::cfg::helpers::unwrap_ts_expression_wrappers(node);
+        let node = unwrap_ts_expression_wrappers(node);
         if let Some(name) = identifier(node, self.code) {
             return self.locals.get(name).copied();
         }
@@ -443,13 +443,12 @@ impl FieldWrite<'_> {
                 equal,
                 other,
             } => {
-                // Express GET routes can also serve HEAD. For a route that can
-                // take either arm, retain a source only if it is unambiguous.
-                if route == "all" || (route == "get" && matches!(method, "GET" | "HEAD")) {
-                    match (equal, other) {
-                        (Some(a), Some(b)) if a != b => None,
-                        _ => equal.or(other),
-                    }
+                // Each finding carries one reachable source. For a GET route,
+                // prefer its GET request before falling back to HEAD.
+                if route == "all" || (route == "get" && method == "GET") {
+                    equal.or(other)
+                } else if route == "get" && method == "HEAD" {
+                    other.or(equal)
                 } else if method.eq_ignore_ascii_case(route) {
                     equal
                 } else {
@@ -463,11 +462,11 @@ impl FieldWrite<'_> {
 type Writes<'c> = SmallVec<[(&'c str, FieldWrite<'c>); 2]>;
 
 fn assignment<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, Option<Span>)> {
-    let assign = expression(statement)?;
+    let assign = unwrap_ts_expression_wrappers(expression_from_body(statement)?);
     if assign.kind() != "assignment_expression" || !has_token(assign, "=") {
         return None;
     }
-    let target = assign.child_by_field_name("left")?;
+    let target = unwrap_ts_expression_wrappers(assign.child_by_field_name("left")?);
     // Assigning an alias variable does not write through to the field.
     if !matches!(target.kind(), "member_expression" | "subscript_expression") {
         return None;
@@ -484,14 +483,13 @@ fn assignment<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, Op
 }
 
 fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, FieldWrite<'c>)> {
-    let condition =
-        crate::cfg::conditions::unwrap_parens(statement.child_by_field_name("condition")?);
+    let condition = unwrap_ts_expression_wrappers(statement.child_by_field_name("condition")?);
     if condition.kind() != "binary_expression" {
         return None;
     }
     let op = condition.child_by_field_name("operator")?.kind();
-    let left = condition.child_by_field_name("left")?;
-    let right = condition.child_by_field_name("right")?;
+    let left = unwrap_ts_expression_wrappers(condition.child_by_field_name("left")?);
+    let right = unwrap_ts_expression_wrappers(condition.child_by_field_name("right")?);
     let (read, method) = string_literal(right, handler.code)
         .map(|s| (left, s))
         .or_else(|| string_literal(left, handler.code).map(|s| (right, s)))?;
@@ -505,20 +503,12 @@ fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, 
     {
         return None;
     }
-    let single = |arm: Option<Node<'_>>| {
-        if let Some(block) = arm {
-            if block.kind() != "statement_block" {
-                return assignment(block, handler);
-            }
-            if let [one] = children(block).as_slice() {
-                return assignment(*one, handler);
-            }
-        }
-        None
+    let (key, yes) = assignment(statement.child_by_field_name("consequence")?, handler)?;
+    let alternative = children(statement.child_by_field_name("alternative")?);
+    let [other] = alternative.as_slice() else {
+        return None;
     };
-    let (key, yes) = single(statement.child_by_field_name("consequence"))?;
-    let alternative = statement.child_by_field_name("alternative")?;
-    let (other_key, no) = single(alternative.named_child(0))?;
+    let (other_key, no) = assignment(*other, handler)?;
     if key != other_key {
         return None;
     }

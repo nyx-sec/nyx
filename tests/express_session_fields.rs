@@ -90,6 +90,12 @@ fn registration_aliases_and_prior_routes_preserve_only_the_matching_writer() {
             true,
         ),
         (
+            "wrapped comparison and commented alternative",
+            "bag['note'] = value;",
+            "if ((/* read */ incoming.method) !== (/* verb */ 'GET')) { bag.note = '/local'; } else /* saved */ { ((bag.note) = value); }",
+            true,
+        ),
+        (
             "other method arm",
             "bag['note'] = value;",
             "if ('POST' !== incoming.method) bag.note = '/local'; else bag.note = value;",
@@ -99,6 +105,12 @@ fn registration_aliases_and_prior_routes_preserve_only_the_matching_writer() {
             "head handled by get",
             "bag['note'] = value;",
             "if (incoming.method === 'HEAD') {bag.note = value;} else {bag.note = '/local';}",
+            true,
+        ),
+        (
+            "distinct sources for get and head",
+            "bag['note'] = value;",
+            "if (incoming.method === 'HEAD') bag.note = incoming.query.fallback; else bag.note = value;",
             true,
         ),
         (
