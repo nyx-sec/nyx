@@ -68,3 +68,44 @@ export function fromConstant(req: Request) {
         "{findings:#?}"
     );
 }
+
+#[test]
+fn callback_reads_point_to_the_member_that_supplied_the_value() {
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let source = r#"const app = require('express')();
+function read(cb) { return cb(); }
+function ignore(cb) { return '/home'; }
+function handle(req, res) {
+    const selected = WRAPPER(() => req.query.palette);
+    res.redirect(selected);
+}
+app.get('/display', handle);
+"#;
+    for ext in ["js", "ts"] {
+        for wrapper in ["read", "ignore"] {
+            let file = source.replace("WRAPPER", wrapper);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(format!("routes.{ext}")), &file).unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            let flows: Vec<_> = findings
+                .iter()
+                .filter(|d| d.id.starts_with("taint-open-redirect"))
+                .collect();
+            if wrapper == "ignore" {
+                assert!(flows.is_empty(), "{ext}: {flows:?}");
+                continue;
+            }
+            assert_eq!(flows.len(), 1, "{ext}: {flows:?}");
+            let input = flows[0].evidence.as_ref().unwrap().source.as_ref().unwrap();
+            assert_eq!(input.line, 5);
+            let line = file.lines().nth(4).unwrap();
+            assert_eq!(
+                input.col as usize,
+                line.find("req.query.palette").unwrap() + 1
+            );
+            assert_eq!(input.snippet.as_deref(), Some("req.query.palette"));
+            assert_eq!(flows[0].line, 6);
+        }
+    }
+}
