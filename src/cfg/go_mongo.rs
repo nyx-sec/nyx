@@ -122,17 +122,31 @@ fn go_import_path(
         return path.clone();
     }
     let manifest = dir.join("go.mod");
-    let path = if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+    let path = if let Ok(meta) = manifest.symlink_metadata()
+        && (meta.is_file() || meta.is_symlink())
+    {
         module_roots.insert(dir.to_owned());
-        crate::utils::project::read_bounded(&manifest).and_then(|text| {
-            text.lines().find_map(|line| {
-                let mut fields = line.split_whitespace();
-                if fields.next()? != "module" {
-                    return None;
-                }
-                Some(fields.next()?.trim_matches(['"', '`']).to_owned())
+        // A linked manifest still starts a module. Only read its contents when
+        // the resolved regular file belongs to the scan.
+        let manifest = if meta.is_symlink() {
+            manifest
+                .canonicalize()
+                .ok()
+                .filter(|p| p.starts_with(root) && p.is_file())
+        } else {
+            Some(manifest)
+        };
+        manifest
+            .and_then(|p| crate::utils::project::read_bounded(&p))
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    if fields.next()? != "module" {
+                        return None;
+                    }
+                    Some(fields.next()?.trim_matches(['"', '`']).to_owned())
+                })
             })
-        })
     } else if dir != root {
         go_import_path(dir.parent()?, root, cache, module_roots)
             .and_then(|parent| Some(format!("{parent}/{}", dir.file_name()?.to_str()?)))
@@ -239,7 +253,7 @@ impl MongoPackages {
             &found.module_roots,
             &found.import_paths,
         );
-        (!found.bindings.is_empty() || !found.import_paths.is_empty()).then_some(found)
+        (!found.bindings.is_empty() || !found.module_roots.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(&(
@@ -254,13 +268,21 @@ impl MongoPackages {
             .get(&path.parent()?.canonicalize().ok()?)
             .map(String::as_str)
     }
+    fn module_root(&self, path: &Path) -> Option<&PathBuf> {
+        if self.module_roots.is_empty() {
+            return None;
+        }
+        path.parent()?
+            .canonicalize()
+            .ok()?
+            .ancestors()
+            .find_map(|dir| self.module_roots.get(dir))
+    }
     fn vendored_imports(&self, path: &Path) -> Option<&vendor_imports::Packages> {
         if self.vendored.is_empty() {
             return None;
         }
-        let dir = path.parent()?.canonicalize().ok()?;
-        let owner = dir.ancestors().find(|p| self.module_roots.contains(*p))?;
-        self.vendored.get(owner)
+        self.vendored.get(self.module_root(path)?)
     }
     fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
         self.bindings
@@ -633,7 +655,7 @@ impl<'a, 't> Model<'a, 't> {
         &self,
         call: Node<'t>,
         local_package: &str,
-        module_known: bool,
+        module_scoped: bool,
         vendored: Option<&vendor_imports::Packages>,
     ) -> Option<String> {
         let method = call.child_by_field_name("function")?;
@@ -659,7 +681,7 @@ impl<'a, 't> Model<'a, 't> {
                 "qualified_type" if pointer => {
                     let path = self.pkg_of(ty.child_by_field_name("package")?)?;
                     let name = node_str(ty.child_by_field_name("name")?, self.code)?;
-                    let package = if module_known {
+                    let package = if module_scoped {
                         vendored
                             .and_then(|packages| packages.get(path))
                             .map(|package| package.identity.clone())
@@ -1125,6 +1147,9 @@ pub(super) fn annotate(
     packages: Option<&MongoPackages>,
 ) {
     let import_path = packages.and_then(|packages| packages.import_path(path));
+    // Even an unreadable module manifest rules out bare package-name lookup.
+    let module_scoped =
+        import_path.is_some() || packages.and_then(|p| p.module_root(path)).is_some();
     let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
     let vendored = packages.and_then(|p| p.vendored_imports(path));
     let im = imports(root, code, vendored);
@@ -1201,7 +1226,7 @@ pub(super) fn annotate(
                     info.call.go_receiver_type = model.concrete_method_receiver(
                         call,
                         local_package,
-                        import_path.is_some(),
+                        module_scoped,
                         vendored,
                     );
                 }

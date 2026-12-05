@@ -345,4 +345,28 @@ func (s *Store) Second(w http.ResponseWriter, r *http.Request) {
     )
     .unwrap();
     verify(&[("second", 13)]);
+
+    #[cfg(unix)]
+    {
+        let nested = first.join("addon");
+        let dep = nested.join("vendor/library.test/records/service");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(&first_manifest, manifest).unwrap();
+        fs::write(nested.join("vendor/modules.txt"), manifest).unwrap();
+        fs::copy(
+            root.join("second/vendor/library.test/records/service/store.go"),
+            dep.join("store.go"),
+        )
+        .unwrap();
+        fs::write(nested.join("handlers.go"), caller).unwrap();
+        let linked = nested.join("go.mod");
+        fs::write(root.join("addon.mod"), module("addon")).unwrap();
+        std::os::unix::fs::symlink("../../addon.mod", &linked).unwrap();
+        verify(&[("first", 8), ("first/addon", 13), ("second", 13)]);
+
+        fs::write(temp.path().join("outside.mod"), module("outside")).unwrap();
+        fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink("../../../outside.mod", linked).unwrap();
+        verify(&both);
+    }
 }
