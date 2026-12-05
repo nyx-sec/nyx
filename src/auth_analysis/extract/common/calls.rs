@@ -135,7 +135,13 @@ pub(super) fn collect_call(
     // SinkClass (what resource?).  The sink class drives the
     // ownership gate; OperationKind is kept for partial-batch / stale-
     // session checks that care about read-vs-mutation semantics.
-    let (op_kind, sink_class) = if let Some(sql) = &go_sql {
+    let row_selector = state.rust_row_selectors.get(&node.id()).copied();
+    let (op_kind, sink_class) = if row_selector.is_some() {
+        (
+            Some(OperationKind::Read),
+            Some(SinkClass::DbCrossTenantRead),
+        )
+    } else if let Some(sql) = &go_sql {
         // The statement's verb decides, whatever the method is called.  A
         // session lookup authenticates the caller, like a token lookup.  An
         // `INSERT` picks no existing row, and a write that reaches session
@@ -258,6 +264,15 @@ pub(super) fn collect_call(
     }
 
     if let Some(kind) = op_kind {
+        let subjects = match row_selector {
+            Some(slot) => state
+                .call_sites
+                .last()
+                .and_then(|call| call.args_value_refs.get(slot))
+                .cloned()
+                .unwrap_or_default(),
+            None => subjects,
+        };
         // Go driver calls take a context first (`UpdateOne(ctx, filter, update)`),
         // so positions differ there; Go carries `request_roots`.
         let payload_subjects_start = if state.request_roots.is_none()
