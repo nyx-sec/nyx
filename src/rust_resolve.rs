@@ -355,7 +355,7 @@ pub(crate) fn use_may_bind_standard_crate(item: Node<'_>, src: &[u8]) -> bool {
         return true;
     }
     let mut imports = RustUseMap::default();
-    collect_use_paths(arg, src, &[], &mut imports, false);
+    collect_use_paths(arg, src, &[], &mut imports, false, &mut Vec::new());
     !imports.wildcards.is_empty()
         || imports
             .aliases
