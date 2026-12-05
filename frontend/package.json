@@ -7,9 +7,12 @@
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
+  "workspaces": [
+    "lint"
+  ],
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "npm run typecheck && vite build",
     "preview": "vite preview",
     "license:check": "node ./scripts/check-licenses.mjs",
     "lint": "eslint .",
@@ -30,7 +33,6 @@
     "sigma": "^3.0.3"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.13",
@@ -39,14 +41,10 @@
     "@vitejs/plugin-react": "^6.3.0",
     "@vitest/coverage-v8": "^4.1.12",
     "eslint": "^10.16.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.8",
-    "globals": "^17.14.0",
     "jsdom": "^31.0.1",
     "license-checker-rseidelsohn": "4.4.2",
     "prettier": "^3.10.1",
-    "typescript": "~6.0.3",
-    "typescript-eslint": "^8.74.0",
+    "typescript": "~7.0.2",
     "vite": "^8.4.0",
     "vitest": "^4.1.12"
   },
