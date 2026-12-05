@@ -85,6 +85,18 @@ void counted(void) {
     char *p = origin - 2;
     for (int i = 0; i < sizeof(origin) / sizeof(*origin); ++i) p[i] = 1;
 }
+void local_bound(void) {
+    char origin[16];
+    char *p = (char *)(origin - 2);
+    int end = 3;
+    for (int i = 0; i < end; ++i) p[i] = 1;
+}
+void changed_units(void) {
+    int origin[16];
+    char *p = (char *)(origin + 2) - 2;
+    int end = 3;
+    for (int i = 0; i < end; ++i) p[i] = 1;
+}
 "#;
     for ext in ["c", "cpp"] {
         fs::write(dir.path().join(format!("entries.{ext}")), fixture).unwrap();
@@ -107,7 +119,7 @@ void counted(void) {
         .collect();
     let expected: BTreeSet<_> = ["c", "cpp"]
         .into_iter()
-        .flat_map(|ext| [24, 29].map(|n| (std::ffi::OsString::from(ext), n)))
+        .flat_map(|ext| [24, 29, 35].map(|n| (std::ffi::OsString::from(ext), n)))
         .collect();
     assert_eq!(actual, expected);
 }

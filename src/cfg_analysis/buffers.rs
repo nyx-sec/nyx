@@ -1646,9 +1646,10 @@ fn lang_ok(lang: Lang) -> bool {
 }
 
 /// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
+fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
     let mut calls = Vec::new();
     let mut loops = Vec::new();
+    let mut subtracts_literal = false;
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -1659,6 +1660,13 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
                 }
             }
             "for_statement" => loops.push(n),
+            "binary_expression" if !subtracts_literal => {
+                subtracts_literal = n
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "-")
+                    && n.child_by_field_name("right")
+                        .is_some_and(|rhs| strip_parens(rhs).kind() == "number_literal");
+            }
             _ => {}
         }
         let mut cursor = n.walk();
@@ -1666,7 +1674,7 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>) {
     }
     calls.sort_by_key(|n| n.start_byte());
     loops.sort_by_key(|n| n.start_byte());
-    (calls, loops)
+    (calls, loops, subtracts_literal)
 }
 
 fn finding(
@@ -1697,7 +1705,7 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops) = collect(fn_body, code);
+    let (calls, loops, subtracts_literal) = collect(fn_body, code);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {
@@ -1718,15 +1726,20 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
             })
         })
         .collect();
-    let loops: Vec<Node> = loops
+    let loops: Vec<_> = loops
         .into_iter()
-        .filter(|l| {
-            counted_loop(&syn, *l).is_some_and(|cl| {
-                // The initializer can narrow when assigned to the counter. Its
-                // unconverted value cannot establish that this loop is empty.
-                syn.eval(cl.bound).is_some_and(|q| q.unit.is_none())
-                    || mentions_length(cl.bound, code, &names)
-            })
+        .filter_map(|l| {
+            let cl = counted_loop(&syn, l)?;
+            let capacity_bound = syn.eval(cl.bound).is_some_and(|q| q.unit.is_none())
+                || mentions_length(cl.bound, code, &names);
+            // The underwrite check can also prove a named integer bound after
+            // applying the conversion at each reaching definition.
+            let bound = strip_parens(cl.bound);
+            (capacity_bound
+                || (subtracts_literal
+                    && bound.kind() == "identifier"
+                    && syn.lookup(syn.text(bound), bound).is_some()))
+            .then_some((l, cl, capacity_bound))
         })
         .collect();
     if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
@@ -1742,8 +1755,8 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
             out.push(f);
         }
     }
-    for l in loops {
-        out.extend(check_loop(&mut facts, l));
+    for (l, cl, capacity_bound) in loops {
+        out.extend(check_loop(&mut facts, l, cl, capacity_bound));
     }
     out
 }
@@ -2114,16 +2127,22 @@ fn subscript_index(s: Node) -> Option<Node> {
         .flatten()
 }
 
-fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFinding> {
+fn check_loop<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    l: Node<'t>,
+    cl: CountedLoop<'t>,
+    capacity_bound: bool,
+) -> Vec<CfgFinding> {
     let mut out = Vec::new();
-    let Some(cl) = counted_loop(&facts.syn, l) else {
-        return out;
+    // The capacity check reads its bound at the loop header.
+    let max = if capacity_bound {
+        facts
+            .node_covering(cl.cond)
+            .and_then(|header| facts.eval_at(cl.bound, header))
+            .and_then(|n| cl.max(&n))
+    } else {
+        None
     };
-    // The bound is read at the loop header, where the condition is.
-    let max = facts
-        .node_covering(cl.cond)
-        .and_then(|header| facts.eval_at(cl.bound, header))
-        .and_then(|n| cl.max(&n));
     let first_index = std::cell::OnceCell::new();
     let (body, var) = (cl.body, &cl.var);
     if facts.hidden.aliased.contains(var) {

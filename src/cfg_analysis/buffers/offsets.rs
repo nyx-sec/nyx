@@ -192,6 +192,42 @@ fn expression<'t>(
         return None;
     }
     let expr = strip_parens(expr);
+    if expr.kind() == "cast_expression" {
+        let target = expr.child_by_field_name("type")?;
+        let ptr = target.child_by_field_name("declarator")?;
+        if ptr.kind() != "abstract_pointer_declarator"
+            || ptr.child_by_field_name("declarator").is_some()
+        {
+            return None;
+        }
+        let ty = target.child_by_field_name("type")?;
+        if !matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+            || (facts.syn.text(ty).ends_with("_t")
+                && facts.lengths.declares_type(facts.root, facts.syn.text(ty)))
+        {
+            return None;
+        }
+        let rhs = strip_parens(expr.child_by_field_name("value")?);
+        // A cast may only preserve the unit of the pointer expression on its
+        // right. Its declared element type must be the same built-in type.
+        let mut origin = rhs;
+        while origin.kind() == "binary_expression" {
+            *budget = budget.checked_sub(1)?;
+            origin = strip_parens(origin.child_by_field_name("left")?);
+        }
+        if origin.kind() != "identifier" {
+            return None;
+        }
+        let source = facts
+            .syn
+            .lookup(facts.syn.text(origin), origin)?
+            .decl
+            .child_by_field_name("type")?;
+        if source.kind() != ty.kind() || facts.syn.text(source) != facts.syn.text(ty) {
+            return None;
+        }
+        return expression(facts, at, rhs, unit, budget, depth + 1);
+    }
     if expr.kind() == "binary_expression" {
         let right = strip_parens(expr.child_by_field_name("right")?);
         if right.kind() != "number_literal" {
