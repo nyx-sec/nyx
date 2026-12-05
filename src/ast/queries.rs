@@ -137,14 +137,19 @@ impl ParsedSource<'_> {
         cfg: &Config,
     ) -> Option<Diag> {
         let mut severity = meta.severity;
+        let mut resolved_cipher = false;
         if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
             let call = cap_node.parent()?;
-            severity = java_classpath_crypto::severity(
+            let algorithm = java_classpath_crypto::resolve(
                 call,
                 self.bytes,
                 self.path,
                 cfg.java_resources.as_deref(),
             )?;
+            if let java_classpath_crypto::Algorithm::Cipher(cipher_severity) = algorithm {
+                severity = cipher_severity;
+                resolved_cipher = true;
+            }
             vuln_node = Some(call);
         }
 
@@ -474,7 +479,9 @@ impl ParsedSource<'_> {
         // see or classify (another file, an unknown call, a visible field,
         // a response, a comparison) keeps the finding.  See
         // `patterns::crypto_purpose`.
-        if let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id) {
+        if !resolved_cipher
+            && let Some(kind) = crate::patterns::crypto_purpose::weak_crypto_rule_kind(meta.id)
+        {
             use crate::patterns::crypto_purpose as cp;
             let value = vuln_node.unwrap_or(cap_node);
             if meta.id == "java.crypto.math_random"

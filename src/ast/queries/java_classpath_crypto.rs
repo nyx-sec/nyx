@@ -8,12 +8,17 @@ use crate::utils::java_resources::JavaResources;
 use std::path::Path;
 use tree_sitter::Node;
 
-pub(super) fn severity(
+pub(super) enum Algorithm {
+    Cipher(Severity),
+    Digest,
+}
+
+pub(super) fn resolve(
     call: Node,
     code: &[u8],
     source: &Path,
     resources: Option<&JavaResources>,
-) -> Option<Severity> {
+) -> Option<Algorithm> {
     let first = argument(call, 0)?;
     let algorithm = if first.kind() == "string_literal" {
         plain_literal(first, code)?
@@ -24,20 +29,20 @@ pub(super) fn severity(
         return ["MD2", "MD4", "MD5", "SHA1", "SHA-1"]
             .iter()
             .any(|name| name.eq_ignore_ascii_case(algorithm))
-            .then_some(Severity::Medium);
+            .then_some(Algorithm::Digest);
     }
     if is_jdk_factory(call, "javax.crypto.Cipher", code) {
         let (name, mode) = algorithm
             .split_once('/')
             .map_or((algorithm, None), |(name, mode)| (name, Some(mode)));
         if name.eq_ignore_ascii_case("DESede") {
-            return Some(Severity::Low);
+            return Some(Algorithm::Cipher(Severity::Low));
         }
         return ((mode.is_some() && name.eq_ignore_ascii_case("DES"))
             || ["RC2", "RC4", "Blowfish"]
                 .iter()
                 .any(|weak| weak.eq_ignore_ascii_case(name)))
-        .then_some(Severity::Medium);
+        .then_some(Algorithm::Cipher(Severity::Medium));
     }
     None
 }
