@@ -3187,6 +3187,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let fresh_go_local = lang == "go"
+        && ast.kind() == "short_var_declaration"
+        && ast
+            .child_by_field_name("left")
+            .and_then(|left| left.named_child(0))
+            .filter(|id| id.kind() == "identifier")
+            .is_some_and(|id| {
+                node_str(id, code).is_some_and(|name| {
+                    defines.as_deref() == Some(name)
+                        && crate::labels::go_local_binding(id, name, code).is_none()
+                })
+            });
     let go_file_function = if lang == "go" && !arg_uses.is_empty() {
         call_ast
             .and_then(|call| call.child_by_field_name("function"))
@@ -3275,6 +3287,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
+        fresh_go_local,
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
         } else {
@@ -3425,6 +3438,7 @@ pub(in crate::cfg) fn push_node<'a>(
         returned_call_callees: return_escapes.call_callees,
         implicit_return: false,
         escaping_store: assignment_target_is_indirect(ast, lang),
+        fresh_go_local,
         rhs_shape: if matches!(lang, "c" | "cpp") {
             rhs_shape_of(ast)
         } else {

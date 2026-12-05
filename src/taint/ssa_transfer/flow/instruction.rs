@@ -4,7 +4,8 @@ use crate::taint::ssa_transfer::calls::confinement::{
 };
 use crate::taint::ssa_transfer::flow::abstract_values::transfer_abstract;
 use crate::taint::ssa_transfer::flow::aliases::{
-    propagate_sanitization_to_aliases, propagate_taint_to_aliases,
+    plain_ident_rebind_may_write_through, propagate_sanitization_to_aliases,
+    propagate_taint_to_aliases,
 };
 use crate::taint::ssa_transfer::flow::containers::{
     apply_container_elem_read_w4, apply_container_read_receiver_validation,
@@ -490,7 +491,7 @@ fn transfer_inst_value(
                             sanitizer_bits,
                             aliases,
                             ssa,
-                            transfer.lang,
+                            plain_ident_rebind_may_write_through(transfer.lang, inst, info),
                         );
                     }
                 }
@@ -537,7 +538,7 @@ fn transfer_inst_value(
                             &combined_origins,
                             aliases,
                             ssa,
-                            transfer.lang,
+                            plain_ident_rebind_may_write_through(transfer.lang, inst, info),
                         );
                     }
                 }

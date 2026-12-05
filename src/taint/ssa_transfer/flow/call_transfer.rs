@@ -12,7 +12,8 @@ use crate::taint::ssa_transfer::flow::abstract_values::{
     bare_name_arg, forget_abstract_value, has_source_label_on_node, node_describes_call,
 };
 use crate::taint::ssa_transfer::flow::aliases::{
-    find_inst_for_value, propagate_sanitization_to_aliases, propagate_taint_to_aliases,
+    find_inst_for_value, plain_ident_rebind_may_write_through, propagate_sanitization_to_aliases,
+    propagate_taint_to_aliases,
 };
 use crate::taint::ssa_transfer::flow::containers::{
     apply_container_elem_read_w4, apply_container_read_receiver_validation, java_builder_store_op,
@@ -1894,7 +1895,7 @@ pub(super) fn transfer_call(
                     sanitizer_bits,
                     aliases,
                     ssa,
-                    transfer.lang,
+                    plain_ident_rebind_may_write_through(transfer.lang, inst, info),
                 );
             }
         }
@@ -2187,7 +2188,7 @@ pub(super) fn transfer_call(
                     &return_origins,
                     aliases,
                     ssa,
-                    transfer.lang,
+                    plain_ident_rebind_may_write_through(transfer.lang, inst, info),
                 );
             }
         }
@@ -2412,7 +2413,7 @@ pub(super) fn transfer_call(
                 &sib.origins,
                 aliases,
                 ssa,
-                transfer.lang,
+                plain_ident_rebind_may_write_through(transfer.lang, inst, info),
             );
         }
     }
