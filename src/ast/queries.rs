@@ -209,6 +209,11 @@ impl ParsedSource<'_> {
         if meta.id == crate::patterns::go_cipher::RULE_ID {
             severity = crate::patterns::go_cipher::constructor_severity(vuln_node?, self.bytes)?;
         }
+        if meta.id == crate::patterns::go_cipher::STATIC_IV.id
+            && !vuln_node.is_some_and(|call| crate::patterns::go_cipher::fixed_iv(call, self.bytes))
+        {
+            return None;
+        }
         if severity > cfg.scanner.min_severity {
             return None;
         }

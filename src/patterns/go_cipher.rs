@@ -36,6 +36,158 @@ pub(super) const PATTERN: Pattern = Pattern {
     confidence: Confidence::High,
 };
 
+pub(crate) const STATIC_IV: Pattern = Pattern {
+    id: "go.crypto.static_iv",
+    description: "A fixed initialization vector is used for CBC or CFB encryption",
+    query: r#"(call_expression function: (selector_expression field: (field_identifier) @f)
+                    (#any-of? @f "NewCBCEncrypter" "NewCFBEncrypter")) @vuln"#,
+    severity: Severity::Medium,
+    tier: PatternTier::A,
+    category: PatternCategory::Crypto,
+    confidence: Confidence::High,
+};
+
+/// A freshly allocated, zero-filled IV or a byte slice with a literal value.
+/// An IV in a named local must have no use other than its declaration and
+/// this read, including addresses, slice aliases and calls in nested blocks.
+/// Mutable package storage needs a package-wide write proof.
+pub(crate) fn fixed_iv(call: Node<'_>, code: &[u8]) -> bool {
+    let Some((pkg, "NewCBCEncrypter" | "NewCFBEncrypter")) =
+        crate::labels::go_package_call(call, code)
+    else {
+        return false;
+    };
+    if imported_path(call, pkg, code) != Some("crypto/cipher") {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut actuals = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let Some(iv) = actuals.nth(1) else {
+        return false;
+    };
+    if actuals.next().is_some() {
+        return false;
+    }
+    let mut value = iv;
+    if iv.kind() == "identifier" {
+        let Ok(name) = iv.utf8_text(code) else {
+            return false;
+        };
+        let Some(binding) = crate::labels::go_local_binding(iv, name, code) else {
+            return false;
+        };
+        let mut ancestors = std::iter::successors(binding.parent(), |n| n.parent());
+        let Some(decl) = ancestors.find(|n| {
+            matches!(
+                n.kind(),
+                "short_var_declaration" | "var_spec" | "parameter_declaration"
+            )
+        }) else {
+            return false;
+        };
+        let Some((initial, None)) = crate::labels::go_bound_expression(decl, name, code) else {
+            return false;
+        };
+        let Some(scope) = ancestors.find(|n| n.kind() == "block") else {
+            return false;
+        };
+        if !only_iv_read(scope, binding, iv, code) {
+            return false;
+        }
+        value = initial;
+    }
+    literal_iv(value, code)
+}
+
+fn only_iv_read(scope: Node<'_>, binding: Node<'_>, read: Node<'_>, code: &[u8]) -> bool {
+    let mut pending = vec![scope];
+    let name = read.utf8_text(code).ok();
+    // The point-only AST rule can decline large bodies without a data-flow proof.
+    // Bound the scan separately from source byte length to cover generated expressions.
+    for _ in 0..2048 {
+        let Some(n) = pending.pop() else {
+            return true;
+        };
+        if n.kind() == "identifier" && n != binding && n != read && n.utf8_text(code).ok() == name {
+            return false;
+        }
+        if n.named_child_count() > 2048 - pending.len() {
+            return false;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    false
+}
+
+fn literal_iv(value: Node<'_>, code: &[u8]) -> bool {
+    let is_bytes = |ty: Node<'_>| {
+        ty.kind() == "slice_type"
+            && ty
+                .child_by_field_name("element")
+                .is_some_and(|el| matches!(el.utf8_text(code), Ok("byte" | "uint8")))
+    };
+    match value.kind() {
+        "type_conversion_expression" => {
+            value.child_by_field_name("type").is_some_and(is_bytes)
+                && value.child_by_field_name("operand").is_some_and(|v| {
+                    matches!(
+                        v.kind(),
+                        "interpreted_string_literal" | "raw_string_literal"
+                    ) && v.end_byte() > v.start_byte() + 2
+                })
+        }
+        "composite_literal" => {
+            value.child_by_field_name("type").is_some_and(is_bytes)
+                && value
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.named_child(0).is_some())
+                && crate::labels::go_composite_of_literals(value)
+        }
+        "call_expression" => {
+            let Some(fun) = value.child_by_field_name("function") else {
+                return false;
+            };
+            if fun.kind() != "identifier"
+                || fun.utf8_text(code) != Ok("make")
+                || crate::labels::go_name_bound_locally(fun, "make", code)
+            {
+                return false;
+            }
+            let Some(args) = value.child_by_field_name("arguments") else {
+                return false;
+            };
+            let mut cursor = args.walk();
+            let mut vals = args
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() != "comment");
+            vals.next().is_some_and(is_bytes)
+                && vals.next().is_some_and(|len| {
+                    len.kind() == "int_literal" && matches!(len.utf8_text(code), Ok("8" | "16"))
+                        || len.kind() == "selector_expression"
+                            && len
+                                .child_by_field_name("field")
+                                .is_some_and(|n| n.utf8_text(code) == Ok("BlockSize"))
+                            && len.child_by_field_name("operand").is_some_and(|n| {
+                                n.kind() == "identifier"
+                                    && n.utf8_text(code).ok().is_some_and(|pkg| {
+                                        !crate::labels::go_name_bound_locally(n, pkg, code)
+                                            && matches!(
+                                                imported_path(n, pkg, code),
+                                                Some("crypto/aes" | "crypto/des")
+                                            )
+                                    })
+                            })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// The severity of a deprecated cipher constructor. The callee must be
 /// `pkg.F` with `pkg` a package qualifier no local declaration binds
 /// ([`crate::labels::go_package_call`]) and `pkg` names an import of one of

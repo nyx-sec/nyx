@@ -86,6 +86,7 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::Medium,
     },
     super::go_cipher::PATTERN,
+    super::go_cipher::STATIC_IV,
     super::go_rand::PATTERN,
     // ── Tier B: SQL injection (concatenation heuristic) ────────────────
     Pattern {
