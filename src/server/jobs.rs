@@ -586,72 +586,46 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn bounded_history() {
+    #[tokio::test]
+    async fn bounded_history() {
         let manager = Arc::new(JobManager::new(2, 8 * 1024 * 1024));
-        let (tx, _rx) = broadcast::channel(16);
-        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut events) = broadcast::channel(16);
+        let project = tempfile::tempdir().unwrap();
+        let database = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
 
-        // Start scan and wait for it to finish.
-        let id1 = manager
-            .start_scan(
-                dir.path().to_path_buf(),
-                test_config(),
-                tx.clone(),
-                None,
-                dir.path().to_path_buf(),
-            )
-            .unwrap();
-
-        // Wait for scan to complete (it's scanning an empty dir so should be fast).
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if let Some(j) = manager.get_job(&id1)
-                && j.status != JobStatus::Running
-            {
-                break;
-            }
+        for _ in 0..3 {
+            let id = manager
+                .start_scan(
+                    project.path().to_owned(),
+                    test_config(),
+                    tx.clone(),
+                    None,
+                    database.path().to_owned(),
+                )
+                .unwrap();
+            // The completion event is emitted after clearing the active slot.
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    match events.recv().await {
+                        Ok(ServerEvent::ScanCompleted { job_id }) if job_id == id => break,
+                        Ok(ServerEvent::ScanFailed { job_id, error }) if job_id == id => {
+                            panic!("scan {id} failed: {error}")
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(e) => panic!("scan event channel closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the empty project scan should finish");
+            ids.push(id);
         }
 
-        let id2 = manager
-            .start_scan(
-                dir.path().to_path_buf(),
-                test_config(),
-                tx.clone(),
-                None,
-                dir.path().to_path_buf(),
-            )
-            .unwrap();
-
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if let Some(j) = manager.get_job(&id2)
-                && j.status != JobStatus::Running
-            {
-                break;
-            }
-        }
-
-        // Third scan should evict the oldest.
-        let _id3 = manager
-            .start_scan(
-                dir.path().to_path_buf(),
-                test_config(),
-                tx,
-                None,
-                dir.path().to_path_buf(),
-            )
-            .unwrap();
-
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if manager.active_job().is_none() {
-                break;
-            }
-        }
-
-        // First job should be evicted.
-        assert!(manager.get_job(&id1).is_none());
+        assert!(manager.get_job(&ids[0]).is_none());
+        assert!(manager.get_job(&ids[1]).is_some());
+        assert!(manager.get_job(&ids[2]).is_some());
+        assert_eq!(manager.list_jobs().len(), 2);
     }
 
     #[test]

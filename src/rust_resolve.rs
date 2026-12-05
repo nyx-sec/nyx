@@ -152,9 +152,47 @@ pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
 
 /// Imports declared directly in a file or inline module.
 pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
+    parse_scope_uses_tracking_conditions(src, root, None)
+}
+
+/// Track conditional imports when a caller needs the origin of a runtime value.
+/// Mutually exclusive imports of the same name do not have a single origin.
+pub(crate) fn parse_scope_uses_tracking_conditions(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: Option<&mut std::collections::BTreeSet<String>>,
+) -> RustUseMap {
+    scope_uses(src, root, conditional, false)
+}
+
+/// Lexical resolution distinguishes absolute crate paths from relative imports.
+pub(crate) fn lexical_scope_uses(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: &mut std::collections::BTreeSet<String>,
+) -> RustUseMap {
+    scope_uses(src, root, Some(conditional), true)
+}
+
+fn scope_uses(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: Option<&mut std::collections::BTreeSet<String>>,
+    lexical: bool,
+) -> RustUseMap {
+    let mut conditional_bindings = RustUseMap::default();
+    let mut conditional_next = false;
     let mut map = RustUseMap::default();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
+        if child.is_extra() {
+            continue;
+        }
+        if child.kind() == "attribute_item" {
+            conditional_next |= conditional.is_some() && is_cfg_attribute(child, src);
+            continue;
+        }
+        let conditional_item = std::mem::take(&mut conditional_next);
         if child.kind() != "use_declaration" {
             continue;
         }
@@ -170,9 +208,22 @@ pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
                 }
             }
         };
-        collect_use_paths(arg, src, &[], &mut map);
+        if conditional_item {
+            collect_use_paths(arg, src, &[], &mut conditional_bindings, lexical);
+        }
+        collect_use_paths(arg, src, &[], &mut map, lexical);
+    }
+    if let Some(conditional) = conditional {
+        conditional.extend(conditional_bindings.aliases.into_keys());
     }
     map
+}
+
+pub(crate) fn is_cfg_attribute(attribute: Node<'_>, src: &[u8]) -> bool {
+    attribute
+        .named_child(0)
+        .and_then(|attr| attr.named_child(0))
+        .is_some_and(|name| matches!(name.utf8_text(src), Ok("cfg" | "cfg_attr")))
 }
 
 /// Recursively flatten a use clause into `(local_alias, fully_qualified)`
@@ -180,7 +231,19 @@ pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
 ///
 /// `prefix` carries the parent path segments already consumed (so a nested
 /// `b::c` inside `a::{b::c}` is flattened to `a::b::c`).
-fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut RustUseMap) {
+fn collect_use_paths(
+    node: Node<'_>,
+    src: &[u8],
+    prefix: &[String],
+    map: &mut RustUseMap,
+    lexical: bool,
+) {
+    let absolute = [String::new()];
+    let prefix = if lexical && prefix.is_empty() && node_text(node, src).starts_with("::") {
+        &absolute[..]
+    } else {
+        prefix
+    };
     match node.kind() {
         // `crate::auth::token::validate`, terminal scoped path, leaf is the alias.
         "scoped_identifier" => {
@@ -208,9 +271,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
         // right side is a use_list of further use clauses.
         "scoped_use_list" => {
             // path field carries the prefix; the list field carries the body.
-            let path_node = node
-                .child_by_field_name("path")
-                .or_else(|| node.named_child(0));
+            let path_node = node.child_by_field_name("path");
             let mut new_prefix: Vec<String> = prefix.to_vec();
             if let Some(p) = path_node {
                 let segs = scoped_segments_or_ident(p, src);
@@ -231,7 +292,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
             if let Some(list) = list_node {
                 let mut cursor = list.walk();
                 for c in list.named_children(&mut cursor) {
-                    collect_use_paths(c, src, &new_prefix, map);
+                    collect_use_paths(c, src, &new_prefix, map, lexical);
                 }
             }
         }
@@ -246,7 +307,7 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
         "use_list" => {
             let mut cursor = node.walk();
             for c in node.named_children(&mut cursor) {
-                collect_use_paths(c, src, prefix, map);
+                collect_use_paths(c, src, prefix, map, lexical);
             }
         }
         // `crate::auth::token::validate as ok`, alias the leaf identifier.
@@ -280,6 +341,8 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
                 if !full.is_empty() {
                     map.wildcards.push(full);
                 }
+            } else if lexical && !prefix.is_empty() {
+                map.wildcards.push(prefix.join("::"));
             }
         }
         _ => {
@@ -288,6 +351,18 @@ fn collect_use_paths(node: Node<'_>, src: &[u8], prefix: &[String], map: &mut Ru
             // here to keep the walk total.
         }
     }
+}
+
+/// Return a plain module path as Rust resolves it, preserving its leading `::`.
+pub(crate) fn lexical_module_path(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if !matches!(node.kind(), "identifier" | "scoped_identifier") {
+        return None;
+    }
+    let mut path = scoped_segments_or_ident(node, src).join("::");
+    if node_text(node, src).starts_with("::") {
+        path.insert_str(0, "::");
+    }
+    Some(path)
 }
 
 /// Pull dotted identifier segments out of a `scoped_identifier` node.

@@ -462,3 +462,355 @@ fn returned_sql_text_uses_the_request_operand() {
                 .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::SQL_QUERY.bits() != 0)
     }));
 }
+
+#[test]
+fn html_text_requires_a_request_value_in_the_returned_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+    pub fn empty(value: &str) -> Self { Self {status: 204,body: value.to_owned()} }
+}
+pub struct LabelResponse { pub body: &'static str, pub label: String }
+impl LabelResponse {
+    pub fn ok(value: &str) -> Self { Self {body: "ok",label: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    for (name, getter, template, ty, method) in [
+        (
+            "markup",
+            "param",
+            "<article><p>Hi {}</p></article>",
+            "PageResponse",
+            "ok",
+        ),
+        (
+            "ordinary",
+            "param",
+            "Return value: {}",
+            "PageResponse",
+            "ok",
+        ),
+        ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "metadata",
+            "param",
+            "<strong>{}</strong>",
+            "LabelResponse",
+            "ok",
+        ),
+        ("empty", "param", "<p>{}</p>", "PageResponse", "empty"),
+        (
+            "encoded",
+            "param",
+            "&lt;div&gt;{}&lt;/div&gt;",
+            "PageResponse",
+            "ok",
+        ),
+    ] {
+        let code = format!(
+            "fn render(req: &super::web::InboxRequest) -> super::web::{ty} {{\nlet value = req.{getter}(\"note\");\nlet page = format!(\"{template}\",value);\nsuper::web::{ty}::{method}(&page)\n}}"
+        );
+        std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
+    }
+    let markup = std::fs::read_to_string(root.join("markup.rs")).unwrap();
+    std::fs::write(
+        root.join("data.rs"),
+        markup
+            .replace("super::web::PageResponse", "Draft")
+            .replace("InboxRequest)", "InboxRequest, _response: &super::web::PageResponse)")
+            + "\nstruct Draft { body: String }\nimpl Draft { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("generic.rs"),
+        markup.replace("super::web::PageResponse", "LocalReply")
+            .replace("fn render(", "fn render<LocalReply: super::service::Create>(")
+            + "\nstruct LocalReply { body: String }\nimpl LocalReply { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("service.rs"),
+        "pub trait Create { fn ok(body: &str) -> Self; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("extension.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            + r#"
+trait Param { fn param(&self, key: &str) -> String; }
+impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "local".to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("text.rs"),
+        markup.replace("super::web::PageResponse", "TextResponse")
+            + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("adapter.rs"),
+        r#"impl axum::response::IntoResponse for super::text::TextResponse {
+    fn into_response(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self.body)
+    }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("inherited.rs"), &markup).unwrap();
+    std::fs::write(root.join("conditional.rs"), &markup).unwrap();
+    let local_macro = r#"macro_rules! format { ($($t:tt)*) => { String::new() } }"#;
+    std::fs::write(root.join("names.inc"), local_macro).unwrap();
+    std::fs::write(root.join("macros.rs"), local_macro).unwrap();
+    std::fs::write(
+        root.join("included.rs"),
+        format!("include!(\"names.inc\");\n{markup}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        r#"mod web;
+mod markup;
+mod included;
+#[cfg_attr(all(), macro_use)] mod macros;
+mod conditional;
+macro_rules! format { ($($t:tt)*) => { String::new() } }
+mod inherited;"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.html.request_markup")
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                evidence.source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    assert_eq!(actual, [("markup.rs", 2, 3)]);
+}
+
+#[test]
+fn request_selected_refresh_requires_a_framework_html_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+"#,
+    )
+    .unwrap();
+    for (file, wrapper, template, getter) in [
+        (
+            "rocket",
+            "rocket::response::content::RawHtml",
+            "<META CONTENT='15; uRL={value}' HTTP-EQUIV=Refresh>",
+            "param",
+        ),
+        (
+            "axum",
+            "axum::response::Html",
+            "<meta http-equiv='refresh' content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "fixed_origin",
+            "axum::response::Html",
+            "<meta http-equiv=refresh content='0; url=/list/{value}'>",
+            "param",
+        ),
+        (
+            "after_tag",
+            "axum::response::Html",
+            "<meta data-note=preview> http-equiv=refresh content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "quoted",
+            "axum::response::Html",
+            "<meta hidden content=\"0.5; URL='{value}'\" http-equiv=refresh>",
+            "param",
+        ),
+        (
+            "different_equiv",
+            "axum::response::Html",
+            "<meta http-equiv=other content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "comment",
+            "axum::response::Html",
+            "<!-- <meta http-equiv=refresh content='0;url={value}'> -->",
+            "param",
+        ),
+        (
+            "text",
+            "super::mock::PlainResponse",
+            "<meta http-equiv=refresh content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "constant",
+            "axum::response::Html",
+            "<meta http-equiv=refresh content='0;url={value}'>",
+            "header",
+        ),
+    ] {
+        let code = format!(
+            "fn page(req: &super::web::InboxRequest) -> {wrapper}<String> {{\nlet value = req.{getter}(\"return\");\n{wrapper}(format!(r#\"{template}\"#))\n}}"
+        );
+        std::fs::write(root.join(format!("{file}.rs")), code).unwrap();
+    }
+    let source = std::fs::read_to_string(root.join("axum.rs")).unwrap();
+    for (name, imports, constructor, signature) in [
+        (
+            "alias",
+            "use axum as framework; use framework::response::Html as Page;",
+            "Page",
+            "fn page",
+        ),
+        (
+            "project",
+            "use crate::mock as axum; use axum::response::Html as Page;",
+            "Page",
+            "fn page",
+        ),
+        (
+            "generic",
+            "use axum::response as View;",
+            "View::Html",
+            "fn page<View: super::mock::Render>",
+        ),
+        (
+            "conditional",
+            "#[cfg(all())] use crate::mock::response::Html as Page; #[cfg(any())] use axum::response::Html as Page;",
+            "Page",
+            "fn page",
+        ),
+        (
+            "raw_alias",
+            "use crate::mock as r#axum;",
+            "axum::response::Html",
+            "fn page",
+        ),
+        (
+            "local_macro",
+            "macro_rules! format { ($($x:tt)*) => { String::new() } }",
+            "axum::response::Html",
+            "fn page",
+        ),
+    ] {
+        let code = source
+            .replace("axum::response::Html(", &format!("{constructor}("))
+            .replace("fn page", signature)
+            .replace(
+                "-> axum::response::Html<String>",
+                "-> impl ::axum::response::IntoResponse",
+            );
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!("{imports}\n{code}"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("mock.rs"),
+        r#"pub mod response { pub fn Html(value: String) -> String { value } }
+pub struct PlainResponse<T>(pub T);
+pub trait Render { fn Html(value: String) -> String; }"#,
+    )
+    .unwrap();
+    for (name, expression) in [
+        (
+            "named",
+            r#"format!("<meta http-equiv=refresh content='0;url={target}'>", target = value)"#,
+        ),
+        (
+            "direct_return",
+            r#"format!("<meta http-equiv=refresh content='1 {0}'>", value)"#,
+        ),
+        (
+            "different_operand",
+            r#"format!("<meta http-equiv=refresh content='0;url={target}'>", target = "fixed")"#,
+        ),
+        (
+            "ignored_content",
+            r#"format!("<meta http-equiv=refresh content='0;url=/here' content='0;url={value}'>")"#,
+        ),
+        (
+            "quoted_fixed",
+            r#"format!("<meta http-equiv=refresh content=\"0;url='/here' {value}\">")"#,
+        ),
+        (
+            "not_returned",
+            r#"format!("<meta http-equiv=refresh content='0;url={value}'>")"#,
+        ),
+    ] {
+        let tail = if name == "not_returned" {
+            "axum::response::Html(String::new())".to_owned()
+        } else {
+            "return axum::response::Html(body);".to_owned()
+        };
+        std::fs::write(root.join(format!("{name}.rs")), format!(
+            "fn page(req: &super::web::InboxRequest) -> axum::response::Html<String> {{\nlet value = req.param(\"next\");\nlet body = {expression};\n{tail}\n}}"
+        )).unwrap();
+    }
+    std::fs::write(root.join("inherited.rs"), &source).unwrap();
+    std::fs::write(root.join("lib.rs"), "mod web; mod mock; macro_rules! format { ($($t:tt)*) => { String::new() } } mod inherited;").unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut hits: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.redirect.meta_refresh")
+        .map(|d| {
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                d.evidence.as_ref().unwrap().source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(
+        hits,
+        [
+            ("alias.rs", 3, 4),
+            ("axum.rs", 2, 3),
+            ("direct_return.rs", 2, 3),
+            ("named.rs", 2, 3),
+            ("quoted.rs", 2, 3),
+            ("rocket.rs", 2, 3)
+        ]
+    );
+}

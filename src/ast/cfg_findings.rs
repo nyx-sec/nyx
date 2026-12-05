@@ -30,6 +30,7 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
             | "cfg-resource-leak"
             | "cfg-error-fallthrough"
             | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     ) || id.starts_with("cfg-unreachable-")
 }
 
@@ -41,7 +42,10 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
 fn is_preproc_whole_function_rule(id: &str) -> bool {
     matches!(
         id,
-        "state-double-close" | "state-use-after-close" | "cfg-buffer-overflow"
+        "state-double-close"
+            | "state-use-after-close"
+            | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     )
 }
 
@@ -278,32 +282,40 @@ impl ParsedFile<'_> {
             cross_package_imports_ref,
         );
         if caller_lang == Lang::Rust {
-            let executed = std::cell::LazyCell::new(|| {
-                taint_results
-                    .iter()
-                    .filter(|f| f.effective_sink_caps.contains(Cap::SQL_QUERY))
-                    .map(|f| {
-                        (
-                            f.body_id,
-                            f.source_span.unwrap_or_else(|| {
-                                self.file_cfg.body(f.body_id).graph[f.source]
+            let inherited_format = std::cell::LazyCell::new(|| {
+                super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
+            let consumed = std::cell::LazyCell::new(|| {
+                let mut sites = std::collections::HashSet::new();
+                for finding in &taint_results {
+                    for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
+                        if finding.effective_sink_caps.contains(cap) {
+                            let source = finding.source_span.unwrap_or_else(|| {
+                                self.file_cfg.body(finding.body_id).graph[finding.source]
                                     .classification_span()
                                     .0
-                            }),
-                        )
-                    })
-                    .collect::<std::collections::HashSet<_>>()
+                            });
+                            sites.insert((finding.body_id, source, cap.bits()));
+                        }
+                    }
+                }
+                sites
             });
             for (body, candidate) in self
                 .file_cfg
                 .bodies
                 .iter()
-                .filter_map(|b| Some((b, b.meta.returned_sql_text.as_deref()?)))
+                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
             {
                 // The candidate body has a single request read and one use of
-                // that value. If a modeled query consumes it, prefer that site.
-                if executed.contains(&(body.meta.id, candidate.source))
-                    || !candidate.confirmed(global_summaries, &namespace)
+                // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                if consumed.contains(&(
+                    body.meta.id,
+                    candidate.source,
+                    candidate.kind.capability().bits(),
+                )) || !candidate.confirmed(global_summaries, &namespace)
+                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                        && *inherited_format)
                 {
                     continue;
                 }
@@ -322,13 +334,10 @@ impl ParsedFile<'_> {
                     path: construction.path.clone(),
                     line: construction.line as usize,
                     col: construction.col as usize,
-                    id: crate::cfg::rust_sql_text::RULE.to_owned(),
+                    id: candidate.kind.id().to_owned(),
                     severity: crate::patterns::Severity::Medium,
                     category: FindingCategory::Security,
-                    message: Some(
-                        "Request data is formatted into a SQL value in the returned text."
-                            .to_owned(),
-                    ),
+                    message: Some(candidate.kind.message().to_owned()),
                     confidence: Some(crate::evidence::Confidence::Medium),
                     evidence: Some(Evidence {
                         source: Some(location(candidate.source, "source")),

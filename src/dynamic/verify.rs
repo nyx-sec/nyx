@@ -475,8 +475,12 @@ fn format_spec_scoring_detail(
 /// "derivation should have worked" — such findings route to `Unsupported`
 /// (a non-engine outcome), not engine-`Inconclusive(SpecDerivationFailed)`.
 fn should_be_inconclusive(diag: &Diag) -> bool {
-    let has_rule_ns = diag.id != crate::cfg::rust_sql_text::RULE
-        && diag.id.split('.').count() >= 2
+    let has_rule_ns = !matches!(
+        diag.id.as_str(),
+        crate::cfg::rust_returned_text::SQL_RULE
+            | crate::cfg::rust_returned_text::MARKUP_RULE
+            | crate::cfg::rust_returned_text::REFRESH_RULE
+    ) && diag.id.split('.').count() >= 2
         && !diag.id.starts_with("taint-")
         && !diag.id.starts_with("cfg-")
         && !diag.id.starts_with("state-");

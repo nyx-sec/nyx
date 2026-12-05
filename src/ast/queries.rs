@@ -611,6 +611,12 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.transmute"
+            && let Some(call) = vuln_node
+            && !crate::patterns::rust::standard_transmute_path(call, self.bytes)
+        {
+            return None;
+        }
         // Layer N: Rust `as u8/i8/u16/i16` whose operand provably fits the
         // target (same-file `repr` enum variant, in-range literal or const,
         // masked value, bool, ASCII char).

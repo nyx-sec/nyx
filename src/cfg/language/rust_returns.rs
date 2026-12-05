@@ -112,8 +112,14 @@ pub(in crate::cfg) fn mark_tail_returns(
             .child_by_field_name("return_type")
             .and_then(|t| t.utf8_text(code).ok())
             .is_some_and(standard_string_type);
-        entry.rust_forwards_text =
-            super::super::rust_sql_text::forwards_text(func, code, entry.declares_string_return);
+        entry.rust_forwards_text = super::super::rust_returned_text::forwards_text(
+            func,
+            code,
+            entry.declares_string_return,
+        );
+        entry.rust_stores_response_body = entry.rust_forwards_text
+            && !entry.declares_string_return
+            && super::super::rust_returned_text::stores_response_body(func, code);
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {
@@ -469,7 +475,7 @@ pub(in crate::cfg) fn standard_string_type(ty: &str) -> bool {
     }
 }
 
-fn standard_name(name: &str) -> bool {
+pub(in crate::cfg) fn standard_name(name: &str) -> bool {
     STANDARD_NAMES.with(|slot| {
         let facts = slot.borrow();
         !facts.unknown_imports && !facts.shadowed.contains(name)
@@ -826,6 +832,11 @@ pub(in crate::cfg) fn mark_constant_call_uses(bodies: &mut [BodyCfg], root: Node
             };
             if (node.start_byte(), node.end_byte()) != (start, end) {
                 continue;
+            }
+            if info.rmw_rhs_from_pred
+                && crate::cfg::rust_string_mutation::appends_constant(node, code, &functions)
+            {
+                info.rmw_rhs_from_pred = false;
             }
             let Some((calls, names)) = uses_only_in_constant_calls(node, code, &functions) else {
                 continue;
