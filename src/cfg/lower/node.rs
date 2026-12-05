@@ -1224,6 +1224,28 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
+            if lang == "go"
+                && matches!(gate_callee_text.rsplit('.').next(), Some("Set" | "Add"))
+                && go_http::redirects_response(cn, code).is_some()
+            {
+                // A proven header map alias has the same value argument as
+                // w.Header().Set and w.Header().Add.
+                for cap in [Cap::HEADER_INJECTION, Cap::OPEN_REDIRECT] {
+                    if cap == Cap::OPEN_REDIRECT
+                        && go_redirect_origin::request_url_copy(cn, code).is_some()
+                    {
+                        continue;
+                    }
+                    let gate = crate::labels::GateMatch {
+                        label: DataLabel::Sink(cap),
+                        payload_args: &[1],
+                        object_destination_fields: &[],
+                    };
+                    if !matches.contains(&gate) {
+                        matches.push(gate);
+                    }
+                }
+            }
             if lang == "python" {
                 matches.extend(python_shapes::elementpath_selector_gate(cn, code));
                 if gate_callee_text.rsplit('.').next() == Some("xpath")

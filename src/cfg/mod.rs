@@ -46,7 +46,9 @@ mod env_reads;
 mod fast_kind;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+pub(crate) mod go_http;
 mod go_mongo;
+mod go_redirect_origin;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
