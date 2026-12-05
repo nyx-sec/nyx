@@ -611,6 +611,12 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.get_unchecked"
+            && let Some(call) = vuln_node
+            && crate::patterns::rust_bounds::unchecked_index_is_bounded(call, self.bytes)
+        {
+            return None;
+        }
         if meta.id == "rs.memory.transmute"
             && let Some(call) = vuln_node
             && !crate::patterns::rust::standard_transmute_path(call, self.bytes)
