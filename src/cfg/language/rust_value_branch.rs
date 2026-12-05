@@ -30,6 +30,15 @@ pub(in crate::cfg) struct ValueBranch<'a> {
     pub(in crate::cfg) name: String,
     pub(in crate::cfg) expr: Node<'a>,
     tails: Vec<Node<'a>>,
+    /// The type a `let` declares (`let id: u64 = match ..`), which every
+    /// arm value has.
+    decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// An immutable `let` whose value cannot begin with `-` (see
+    /// `cfg::rust_spawn::let_binding_facts`), so no arm value can.
+    dash_free: bool,
+    /// For such a `let` of a `match`, the spans of the arm patterns whose
+    /// `Ok(x)` / `Some(x)` binding is the arm's value.
+    dash_free_patterns: Vec<(usize, usize)>,
 }
 
 /// Match `let <ident> = if ..` or `let <ident> = match ..` (optionally `mut`
@@ -74,10 +83,27 @@ pub(in crate::cfg) fn value_branch_binding<'a>(
     if !collect_value_tails(value, &mut tails, &mut arm_budget) {
         return None;
     }
+    let name = text_of(target, code)?;
+    let (decl_type, dash_free) = if ast.fkind() == "let_declaration" {
+        (
+            crate::cfg::expressions::assignments::extract_decl_type(ast, "rust", code),
+            crate::cfg::rust_spawn::let_binding_facts(ast, code, Some(&name)).0,
+        )
+    } else {
+        (None, false)
+    };
+    let dash_free_patterns = if dash_free && value.fkind() == "match_expression" {
+        crate::cfg::rust_spawn::binding_arm_patterns(value, code)
+    } else {
+        Vec::new()
+    };
     Some(ValueBranch {
-        name: text_of(target, code)?,
+        name,
         expr: value,
         tails,
+        decl_type,
+        dash_free,
+        dash_free_patterns,
     })
 }
 
@@ -191,9 +217,15 @@ fn collect_value_tails<'a>(
 
 /// Make each exit node built for a tail of `value` define the bound name and
 /// mark it as an arm value ([`crate::cfg::NodeInfo::value_arm`]).  A literal
-/// tail also records its text, so SSA lowers it to that constant.
+/// tail also records its text, so SSA lowers it to that constant.  The
+/// node also takes the facts the `let` states about the whole value: its
+/// declared type and whether it can begin with `-`.  When it cannot, neither
+/// can the `Ok(x)` / `Some(x)` binding an arm yields, which the node for the
+/// arm's pattern defines (`let p = match path.canonicalize() { Ok(p) => p,
+/// .. }` reads that `p` too).
 pub(in crate::cfg) fn define_value_arm_tails(
     g: &mut Cfg,
+    first_arm_node: usize,
     exits: &[NodeIndex],
     value: &ValueBranch,
     code: &[u8],
@@ -213,8 +245,25 @@ pub(in crate::cfg) fn define_value_arm_tails(
         }
         info.taint.defines = Some(value.name.clone());
         info.value_arm = true;
+        if info.decl_type.is_none() {
+            info.decl_type = value.decl_type.clone();
+        }
+        info.call.rust_dash_free_binding = value.dash_free;
         if info.taint.uses.is_empty() && is_syntactic_literal(*tail, code) {
             info.taint.const_text = text_of(*tail, code);
+        }
+    }
+    if value.dash_free_patterns.is_empty() {
+        return;
+    }
+    for idx in first_arm_node..g.node_count() {
+        let info = &mut g[NodeIndex::new(idx)];
+        if info.taint.defines.is_some()
+            && info.taint.extra_defines.is_empty()
+            && !info.value_arm
+            && value.dash_free_patterns.contains(&info.ast.span)
+        {
+            info.call.rust_dash_free_binding = true;
         }
     }
 }

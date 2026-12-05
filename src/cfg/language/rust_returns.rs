@@ -610,6 +610,15 @@ fn macro_cannot_return(m: Node, code: &[u8]) -> bool {
 /// module.  Any other mention (a `use`, a path, a local or parameter of the
 /// same name, a macro token) leaves the function out.
 fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
+    resolved_functions(root, code, returns_only_literals)
+}
+
+/// Functions accepted by `qualifies` whose plain calls resolve uniquely in the file.
+pub(in crate::cfg) fn resolved_functions(
+    root: Node,
+    code: &[u8],
+    qualifies: impl Fn(Node, &[u8]) -> bool,
+) -> HashSet<String> {
     let mut functions: Vec<Node> = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -626,7 +635,7 @@ fn constant_functions(root: Node, code: &[u8]) -> HashSet<String> {
             "declaration_list" => p.parent().is_some_and(|m| m.kind() == "mod_item"),
             _ => false,
         });
-        if scope_ok && returns_only_literals(f, code) {
+        if scope_ok && qualifies(f, code) {
             let Some(name) = f.child_by_field_name("name") else {
                 continue;
             };

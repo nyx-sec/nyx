@@ -58,6 +58,7 @@ pub mod guards;
 pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]
 mod param_basis;
+pub(crate) mod rust_values;
 
 #[cfg(not(feature = "dynamic"))]
 pub use param_basis::FileFacts;

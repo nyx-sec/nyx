@@ -15,7 +15,7 @@ mod query_shapes;
 mod replace_sanitizers;
 mod ruby_bindings;
 mod rust_macros;
-mod rust_paths;
+pub(super) mod rust_paths;
 mod shell_args;
 mod sql_templates;
 
@@ -64,10 +64,13 @@ pub(super) use query_shapes::{
 };
 pub(super) use replace_sanitizers::{
     detect_go_replace_call_sanitizer, detect_rust_charset_filter_sanitizer,
-    detect_rust_replace_chain_sanitizer, js_html_entity_encoding,
+    detect_rust_replace_chain_sanitizer, js_html_entity_encoding, rust_single_quote_shell_word,
 };
 pub(super) use ruby_bindings::{clear_ruby_scope_bindings, ruby_implicit_call_arg};
-pub(super) use rust_macros::{extract_rust_format_macro_named_idents, is_rust_format_style_macro};
+pub(super) use rust_macros::{
+    extract_rust_format_macro_named_idents, is_rust_format_style_macro, rust_binding_composes_uses,
+    rust_reshapes_scalars,
+};
 pub(super) use rust_paths::mark_rust_path_shapes;
 pub(super) use shell_args::{extract_shell_array_payload_idents, js_shell_option_argv_positions};
 pub(super) use sql_templates::js_sql_template_raw_splices;

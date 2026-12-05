@@ -482,6 +482,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }
@@ -682,6 +683,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }

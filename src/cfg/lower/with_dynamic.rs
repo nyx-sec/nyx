@@ -1490,6 +1490,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             if lang == "rust"
                 && let Some(value) = value_branch_binding(ast, code)
             {
+                let first_arm_node = g.node_count();
                 let exits = build_sub(
                     value.expr,
                     preds,
@@ -1508,7 +1509,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     next_body_id,
                     current_body_id,
                 );
-                define_value_arm_tails(g, &exits, &value, code);
+                define_value_arm_tails(g, first_arm_node, &exits, &value, code);
                 return exits;
             }
 
