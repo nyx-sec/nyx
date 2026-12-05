@@ -35,6 +35,13 @@ pub(in crate::cfg) fn statement_collection_call(
     call: Node,
     code: &[u8],
 ) -> Option<RustCollectionCall> {
+    if statement_value(ast, code)? != call {
+        return None;
+    }
+    rust_collection_call(call, code)
+}
+
+pub(in crate::cfg) fn statement_value<'t>(ast: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     let mut value = match ast.fkind() {
         "let_declaration" => ast.child_by_field_name("value")?,
         "expression_statement" | "return_expression" => ast.named_child(0)?,
@@ -53,11 +60,7 @@ pub(in crate::cfg) fn statement_collection_call(
             _ => break,
         };
     }
-    let value = peel_rust_result_unwrap(value, code).unwrap_or(value);
-    if value.id() != call.id() {
-        return None;
-    }
-    rust_collection_call(call, code)
+    Some(peel_rust_result_unwrap(value, code).unwrap_or(value))
 }
 
 /// Locals that the condition or iterable `expr` of a branch or loop header

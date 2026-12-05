@@ -20,6 +20,7 @@ pub(super) mod rust_paths;
 mod shell_args;
 mod sql_templates;
 
+pub(crate) use argument_shapes::is_c_unevaluated_operand;
 pub(super) use argument_shapes::{
     extract_arg_bare_name_mask, extract_arg_callees, extract_arg_raw_string_mask,
     extract_arg_string_literals, extract_arg_string_prefixes, extract_arg_uses,

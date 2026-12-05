@@ -1659,6 +1659,7 @@ fn rust_literal_tail_helper_returns_no_parameter() {
 
 #[test]
 fn rust_literal_tail_helper_drops_caller_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let safe = br#"
         use std::env; use std::process::Command;
         fn main() {

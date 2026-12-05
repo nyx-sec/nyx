@@ -522,6 +522,11 @@ impl ParsedFile<'_> {
             &self.source.tree,
             self.source.bytes,
         );
+        let buffer_file = cfg_analysis::buffers::BufferFile::new(
+            self.source.tree.root_node(),
+            self.source.bytes,
+            caller_lang,
+        );
         #[cfg(feature = "dynamic")]
         for body in &self.file_cfg.bodies {
             let body_taint: Vec<_> = taint_results
@@ -570,12 +575,7 @@ impl ParsedFile<'_> {
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
-            let buffer_findings = cfg_analysis::buffers::findings(
-                body,
-                self.source.tree.root_node(),
-                self.source.bytes,
-                caller_lang,
-            );
+            let buffer_findings = cfg_analysis::buffers::findings_in_file(body, &buffer_file);
             for cf in cfg_analysis::run_all(&cfg_ctx)
                 .into_iter()
                 .chain(buffer_findings)
@@ -764,12 +764,7 @@ impl ParsedFile<'_> {
             };
             // Bounded writes past a proven capacity need the syntax tree,
             // which the analysis context does not carry in every build.
-            let buffer_findings = cfg_analysis::buffers::findings(
-                body,
-                self.source.tree.root_node(),
-                self.source.bytes,
-                caller_lang,
-            );
+            let buffer_findings = cfg_analysis::buffers::findings_in_file(body, &buffer_file);
             for cf in cfg_analysis::run_all(&cfg_ctx)
                 .into_iter()
                 .chain(buffer_findings)

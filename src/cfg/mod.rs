@@ -79,6 +79,7 @@ mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
 mod js_remote_content;
+mod js_returned_records;
 #[doc(hidden)]
 pub use js_http_context::JsHttpContracts;
 pub(crate) use js_http_context::{
@@ -107,6 +108,7 @@ mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
 pub(crate) mod rust_format_dirs;
+mod rust_fs;
 mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;
@@ -162,6 +164,7 @@ use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
 pub(crate) use literals::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
+    is_c_unevaluated_operand,
 };
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
@@ -187,6 +190,7 @@ mod context;
 mod expressions;
 mod file;
 mod language;
+pub(crate) use language::c_printf::{c_library_callee, c_library_identifier};
 pub(crate) use language::nest::DecoratorMetadataScope;
 mod lower;
 mod model;
@@ -257,6 +261,7 @@ pub use model::node::{
     MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
     PythonValue, RhsShape, StmtKind,
 };
+pub(crate) use model::node::{JsRecordInput, JsRecordRead};
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
 

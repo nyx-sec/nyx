@@ -45,6 +45,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     let _kind_table = fast_kind::install(&tree.language(), lang);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
+    let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
@@ -330,6 +331,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // each call's leading identifier in the view to decide whether the
     // ImportedFromModule gate fires.
     let local_imports = if matches!(lang, "javascript" | "typescript" | "tsx") {
+        js_returned_records::mark(&mut bodies, tree.root_node(), code);
         let local_imports = extract_local_import_view(tree, code);
         // The global `fetch` response source needs no import, so a file
         // without one still takes the pass when it calls `fetch`.
@@ -399,6 +401,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         );
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
+        language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
