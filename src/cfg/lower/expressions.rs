@@ -239,7 +239,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     let tail = if never_returns {
         node
     } else {
-        split_rmw_call(g, node, ast, lang, code)
+        split_rmw_call(g, node, ast, lang, code, analysis_rules)
     };
 
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
@@ -515,7 +515,7 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
     apply_arg_source_bindings(g, n, &src_bindings, &src_uses_only);
     connect_all(g, &effective_preds, n, EdgeKind::Seq);
     // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
-    let n = split_rmw_call(g, n, ast, lang, code);
+    let n = split_rmw_call(g, n, ast, lang, code, analysis_rules);
     // Gorilla `sess.Values[k] = v`: a trust boundary sink on the stored value.
     let n = crate::cfg::language::go::append_go_session_store_sink(
         g,

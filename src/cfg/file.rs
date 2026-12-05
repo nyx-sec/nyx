@@ -430,6 +430,19 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // value.  Empty for other languages.
     let class_constant_scalars =
         safe_fields::collect_class_constant_scalars(tree.root_node(), lang, code);
+    let c_literal_returns = if lang == "c" {
+        bodies
+            .iter()
+            .filter_map(|b| {
+                b.meta.func_key.as_ref()?;
+                let (start, end) = b.meta.span;
+                let function = tree.root_node().descendant_for_byte_range(start, end)?;
+                language::c_strings::returns_literal_text(function).then_some(b.meta.id)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let java_constant_return_owners = if lang == "java" {
         let raw_lexing = std::cell::OnceCell::new();
         bodies
@@ -467,6 +480,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         entry_kinds,
         safe_lookup_fields,
         class_constant_scalars,
+        c_literal_returns,
         java_constant_return_owners,
     }
 }

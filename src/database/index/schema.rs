@@ -27,6 +27,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             container TEXT NOT NULL DEFAULT '',
             disambig INTEGER,
@@ -34,7 +35,7 @@ pub(super) const SCHEMA: &str = r#"
             summary TEXT NOT NULL,
             entry_kind TEXT,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS ssa_function_summaries (
@@ -44,6 +45,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -52,7 +54,7 @@ pub(super) const SCHEMA: &str = r#"
             summary TEXT NOT NULL,
             entry_kind TEXT,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS auth_check_summaries (
@@ -62,6 +64,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -69,7 +72,7 @@ pub(super) const SCHEMA: &str = r#"
             kind TEXT NOT NULL DEFAULT 'fn',
             summary TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS ssa_function_bodies (
@@ -79,6 +82,7 @@ pub(super) const SCHEMA: &str = r#"
             file_hash BLOB NOT NULL,
             name TEXT NOT NULL,
             arity INTEGER NOT NULL DEFAULT -1,
+            variadic_min_arity INTEGER NOT NULL DEFAULT -1,
             lang TEXT NOT NULL,
             namespace TEXT NOT NULL DEFAULT '',
             container TEXT NOT NULL DEFAULT '',
@@ -90,7 +94,7 @@ pub(super) const SCHEMA: &str = r#"
             body_fp INTEGER NOT NULL DEFAULT 0,
             shape_fp INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
-            UNIQUE(project, file_path, name, container, arity, disambig, kind)
+            UNIQUE(project, file_path, name, container, arity, variadic_min_arity, disambig, kind)
         );
 
         CREATE TABLE IF NOT EXISTS cross_package_imports (
@@ -355,4 +359,10 @@ pub(super) const SCHEMA: &str = r#"
 ///   "not summarised", so the bump makes unchanged files fill it.
 /// * `10` (`9` in dynamic builds), C and C++ parameter summaries identify
 ///   exact aggregate elements and definite heap releases.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "9" } else { "10" };
+/// * `12` (`11` in dynamic builds), store the required and total fixed slots
+///   of C-style variadic functions.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
+    "11"
+} else {
+    "12"
+};

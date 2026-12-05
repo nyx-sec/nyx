@@ -842,6 +842,8 @@ struct UnitState<'a> {
     /// (patterns, parameters, assignments).  Facts keyed by a local name are
     /// only trusted for a name bound once.
     rust_binding_counts: HashMap<String, u32>,
+    /// The argument selecting the row at an awaited call to a resolved local SQL helper.
+    rust_row_selectors: HashMap<usize, usize>,
     rust_predecessors: HashMap<usize, Node<'a>>,
     /// Rust: node ids of `if` branches whose condition is a constant that
     /// never selects them.  The walk does not enter them.

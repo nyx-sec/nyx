@@ -23,6 +23,9 @@
 //! No SQL parser dependency: the rules below operate on lower-cased
 //! whitespace-normalised text and pattern-match the relevant clauses.
 
+mod row_select;
+pub(crate) use row_select::selects_unscoped_row;
+
 /// Classification of a literal SQL query for authorization purposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlAuthClassification {

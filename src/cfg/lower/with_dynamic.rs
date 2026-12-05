@@ -1126,7 +1126,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
 
             let is_anon = is_anon_fn_name(&fn_name);
-            let param_meta = extract_param_meta(ast, lang, code);
+            let (param_meta, variadic_min_arity) = params::function_signature(ast, lang, code);
             let param_count = param_meta.len();
             let param_names: Vec<String> = param_meta.iter().map(|(n, _, _)| n.clone()).collect();
             let param_types: Vec<Option<crate::ssa::type_facts::TypeKind>> =
@@ -1313,7 +1313,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                         DataLabel::Sink(bits) => {
                             fn_sink_bits |= bits;
                             for u in &info.taint.uses {
-                                if let Some(pos) = param_names.iter().position(|p| p == u)
+                                if crate::cfg::summaries::reads_sink_operand(info, lang, bits, u)
+                                    && let Some(pos) = param_names.iter().position(|p| p == u)
                                     && !tainted_sink_params.contains(&pos)
                                 {
                                     tainted_sink_params.push(pos);
@@ -1410,7 +1411,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                 Some(param_count),
                 fn_disambig,
                 fn_kind,
-            );
+            )
+            .with_variadic_min_arity(variadic_min_arity);
             let body_func_key = key.clone();
             summaries.insert(
                 key,
@@ -1723,7 +1725,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             let tail = if never_returns {
                 node
             } else {
-                split_rmw_call(g, node, ast, lang, code)
+                split_rmw_call(g, node, ast, lang, code, analysis_rules)
             };
 
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
@@ -1944,7 +1946,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             apply_arg_source_bindings(g, n, &[], &rhs_sources);
             connect_all(g, &effective_preds, n, EdgeKind::Seq);
             // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
-            let n = split_rmw_call(g, n, ast, lang, code);
+            let n = split_rmw_call(g, n, ast, lang, code, analysis_rules);
             // Gorilla `sess.Values[k] = v`: a trust boundary sink on the stored value.
             let n = crate::cfg::language::go::append_go_session_store_sink(
                 g,
