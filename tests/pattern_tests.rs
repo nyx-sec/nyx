@@ -7,6 +7,8 @@
 //! 4. Positive fixtures trigger expected patterns.
 //! 5. Negative fixtures do NOT trigger security patterns.
 
+mod common;
+
 use nyx_scanner::patterns::{self, PatternTier, Severity};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -293,6 +295,12 @@ fn rust_memory_patterns_match_every_path_spelling() {
         ),
         ("std::mem::zeroed();", "rs.memory.mem_zeroed"),
         ("mem::zeroed::<u64>();", "rs.memory.mem_zeroed"),
+        ("mem::transmute_copy(&value);", "rs.memory.transmute"),
+        ("::std::mem::transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "core::mem::transmute_copy::<[u8; 4], u32>(&value);",
+            "rs.memory.transmute",
+        ),
         ("std::ptr::read(p);", "rs.memory.ptr_read"),
         ("ptr::read_volatile::<u8>(p);", "rs.memory.ptr_read"),
         ("core::mem::forget(v);", "rs.memory.mem_forget"),
@@ -310,6 +318,12 @@ fn rust_memory_patterns_match_every_path_spelling() {
             "rs.memory.copy_nonoverlapping",
         ),
         ("other::transmute(y);", "rs.memory.transmute"),
+        ("decoder.transmute_copy(&value);", "rs.memory.transmute"),
+        ("other::transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "mem::transmute_copy_checked(&value);",
+            "rs.memory.transmute",
+        ),
         ("read(p);", "rs.memory.ptr_read"),
         ("forget(v);", "rs.memory.mem_forget"),
         ("zeroed();", "rs.memory.mem_zeroed"),
@@ -318,6 +332,46 @@ fn rust_memory_patterns_match_every_path_spelling() {
     ] {
         assert!(!hits(call).contains(id), "{call} must not match {id}");
     }
+}
+
+#[test]
+fn rust_transmute_copy_reports_standard_module_calls() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let cases = [
+        ("absolute", "mod std {}", "::std::mem", true),
+        ("qualified", "", "core::mem", true),
+        ("imported", "use core::mem;", "mem", true),
+        ("grouped", "use std::{mem, fmt};", "mem", true),
+        ("custom", "mod mem {}", "mem", false),
+        ("renamed", "use crate::custom as mem;", "mem", false),
+        ("nested", "mod std { pub mod mem {} }", "std::mem", false),
+        ("raw", "mod r#mem {}", "mem", false),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for (name, declarations, path, matched) in cases {
+        let file = format!("{name}.rs");
+        let source = format!(
+            "{declarations}\nfn read(word: &u32) -> u32 {{ unsafe {{ {path}::transmute_copy(word) }} }}"
+        );
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if matched {
+            expected.insert(file);
+        }
+    }
+    let actual = common::scan_fixture_dir(dir.path(), AnalysisMode::Ast)
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.transmute")
+        .map(|d| {
+            Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected, actual);
 }
 
 #[test]

@@ -11,13 +11,13 @@ pub const PATTERNS: &[Pattern] = &[
     // ── Tier A: Memory Safety (unsafe) ─────────────────────────────────
     Pattern {
         id: "rs.memory.transmute",
-        description: "std::mem::transmute performs unchecked type reinterpretation",
+        description: "Rust memory transmutation requires a valid destination representation",
         // `mem::`, `std::mem::`, `core::mem::` and the turbofish form.  A bare
         // `transmute(..)` is not matched: without import resolution it cannot
         // be told apart from a user-defined helper of the same name.
         query: r#"(call_expression
                      function: (_) @fn
-                     (#match? @fn "(?s)^((::)?(std|core)::)?mem::transmute(::\\s*<.*>)?$"))
+                     (#match? @fn "(?s)^((::)?(std|core)::)?mem::transmute(_copy)?(::\\s*<.*>)?$"))
                    @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
@@ -166,3 +166,96 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
 ];
+
+/// A relative `mem` path may name an application module. Resolve the copy
+/// primitive in its lexical scope before treating it as standard-library code.
+pub(crate) fn standard_transmute_path(call: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let Some(mut function) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if function.kind() == "generic_function" {
+        let Some(inner) = function.child_by_field_name("function") else {
+            return false;
+        };
+        function = inner;
+    }
+    if function
+        .child_by_field_name("name")
+        .and_then(|n| n.utf8_text(bytes).ok())
+        != Some("transmute_copy")
+    {
+        return true;
+    }
+    let Some(path) = function
+        .child_by_field_name("path")
+        .and_then(|p| p.utf8_text(bytes).ok())
+    else {
+        return false;
+    };
+    if path.starts_with("::") {
+        return true;
+    }
+    let mut name = path.split("::").next().unwrap_or(path);
+    let mut scope = call.parent();
+    while let Some(node) = scope {
+        if node
+            .child_by_field_name("type_parameters")
+            .is_some_and(|parameters| declares_path_root(parameters, bytes, name))
+        {
+            return false;
+        }
+        if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
+            let mut conditional = std::collections::BTreeSet::new();
+            let imports = crate::rust_resolve::parse_scope_uses_tracking_conditions(
+                bytes,
+                node,
+                Some(&mut conditional),
+            );
+            if declares_path_root(node, bytes, name) || conditional.contains(name) {
+                return false;
+            }
+            if let Some(import) = imports.aliases.get(name) {
+                match (name, import.as_str()) {
+                    ("mem", "std::mem") => name = "std",
+                    ("mem", "core::mem") => name = "core",
+                    _ => return false,
+                }
+                if imports.aliases.contains_key(name)
+                    || conditional.contains(name)
+                    || declares_path_root(node, bytes, name)
+                {
+                    return false;
+                }
+            } else if !imports.wildcards.is_empty() {
+                return false;
+            }
+            if node.kind() == "declaration_list"
+                && node.parent().is_some_and(|n| n.kind() == "mod_item")
+            {
+                break;
+            }
+        }
+        scope = node.parent();
+    }
+    matches!(name, "std" | "core")
+}
+
+fn declares_path_root(scope: tree_sitter::Node<'_>, bytes: &[u8], name: &str) -> bool {
+    let mut cursor = scope.walk();
+    scope.named_children(&mut cursor).any(|item| {
+        matches!(
+            item.kind(),
+            "mod_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "type_item"
+                | "type_parameter"
+                | "extern_crate_declaration"
+        ) && item
+            .child_by_field_name("alias")
+            .or_else(|| item.child_by_field_name("name"))
+            .and_then(|n| n.utf8_text(bytes).ok())
+            .is_some_and(|s| s.trim_start_matches("r#") == name)
+    })
+}
