@@ -46,6 +46,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
+    let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
@@ -331,6 +332,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // each call's leading identifier in the view to decide whether the
     // ImportedFromModule gate fires.
     let local_imports = if matches!(lang, "javascript" | "typescript" | "tsx") {
+        js_returned_records::mark(&mut bodies, tree.root_node(), code);
         let local_imports = extract_local_import_view(tree, code);
         if !local_imports.is_empty() {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);
@@ -379,6 +381,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
 
     if lang == "go" {
         language::go::mark_fixed_return_calls(&mut bodies, tree.root_node(), code);
+        go_text_template::mark(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
             &mut summaries,
@@ -389,6 +392,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         );
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
+        language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
