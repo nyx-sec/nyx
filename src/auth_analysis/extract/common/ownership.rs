@@ -610,6 +610,10 @@ pub(in crate::auth_analysis::extract) fn is_owner_field_subject(subject: &ValueR
             .or(subject.base.as_deref())
             .unwrap_or(&subject.name),
     };
+    is_owner_field_name(raw)
+}
+
+pub(super) fn is_owner_field_name(raw: &str) -> bool {
     let key = canonical_name(raw);
     matches!(
         key.as_str(),

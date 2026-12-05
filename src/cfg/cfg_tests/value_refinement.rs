@@ -518,3 +518,19 @@ fn format_macro_method_idents_records_machinery() {
         sink.format_macro_method_idents
     );
 }
+
+#[test]
+fn single_quote_shell_word_retains_taint_until_consumed() {
+    for body in [
+        r#"format!("'{}'", s.replace('\'', "'\\''"))"#,
+        r#"format!("'{}'", s.replace("'", "'\"'\"'"))"#,
+        r#"local::format!("'{}'", s.replace('\'', "'\\''"))"#,
+    ] {
+        let src = format!("fn q(s: &str) -> String {{\n    {body}\n}}\n");
+        let caps = rust_body_sanitizer_caps(src.as_bytes());
+        assert!(
+            !caps.iter().any(|c| c.contains(Cap::SHELL_ESCAPE)),
+            "{body}"
+        );
+    }
+}

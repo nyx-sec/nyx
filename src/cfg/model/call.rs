@@ -297,6 +297,39 @@ pub struct CallMeta {
     /// SSA does not need to re-walk the AST.
     #[serde(default)]
     pub produces_null_proto: bool,
+    /// Rust: every process this node starts runs a fixed program that takes
+    /// caller data only as argv words and cannot run commands through its
+    /// options (`Command::new("ping").arg(host).output()`).  Such a word is
+    /// only dangerous when it can begin with `-`; see `cfg::rust_spawn`.
+    #[serde(default)]
+    pub argv_only_spawn: bool,
+    /// Rust: this node binds a value composed only of its uses and literals:
+    /// an immutable `let` of a `format!` with a literal template whose
+    /// arguments are names, literals and arithmetic (`let sql =
+    /// format!("LIMIT {}", n)`), or arithmetic and comparisons over names and
+    /// number literals (`let offset = (page - 1) * size`).  Its printed form
+    /// carries nothing beyond its operands' printed forms.  A cast or a call
+    /// never qualifies, since `n as u8 as char` turns a number into any
+    /// character.
+    #[serde(default)]
+    pub rust_composes_uses: bool,
+    /// Rust: this node is an immutable `let` of one name whose value cannot
+    /// begin with `-`: a string literal, a `format!` whose template begins
+    /// with other literal text, or a canonicalised path.  See
+    /// `cfg::rust_spawn::let_binding_facts`.
+    #[serde(default)]
+    pub rust_dash_free_binding: bool,
+    /// Rust: this node is an immutable `let` of one name whose value is
+    /// another name or a reference to one (`let q = &p;`), so it holds the
+    /// same text.
+    #[serde(default)]
+    pub rust_copy_binding: bool,
+    /// Rust: this node turns a number into other text, so a declared number
+    /// among its operands says nothing about what it prints: a cast to
+    /// `char`, a `char` or UTF-8 constructor, or a `format!` hole right
+    /// after `-`, where a negative value starts a `--` SQL comment.
+    #[serde(default)]
+    pub rust_reshapes_scalars: bool,
     /// Provenance for a `Sink` label that was HOISTED onto this wrapper call
     /// from an inner call nested inside a callback-argument function literal.
     ///

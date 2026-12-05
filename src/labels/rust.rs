@@ -953,6 +953,20 @@ mod tests {
     use crate::labels::{Cap, DataLabel, Kind, classify_all};
 
     #[test]
+    fn unwrapped_read_keeps_its_output_argument() {
+        use crate::labels::output_param_source_positions;
+        let pos = |callee: &str| output_param_source_positions("rust", callee);
+        assert_eq!(pos("file.read_to_end"), Some(&[0][..]));
+        assert_eq!(pos("file.read_to_end(&mut data).unwrap"), Some(&[0][..]));
+        assert_eq!(
+            pos("f.read_to_string(&mut self.text).expect"),
+            Some(&[0][..])
+        );
+        assert_eq!(pos("file.metadata().unwrap"), None);
+        assert_eq!(pos("lock.unwrap"), None);
+    }
+
+    #[test]
     fn mod_item_is_walkable_block_not_trivia() {
         // Inline `mod foo { ... }` must be a Block so the CFG builder recurses
         // into the module body; the old Trivia mapping dropped every function,

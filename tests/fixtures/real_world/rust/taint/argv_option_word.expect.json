@@ -1,0 +1,46 @@
+{
+  "description": "A raw argv word to a fixed program can be read as an option; an option-running program or a shell stays command injection",
+  "tags": [
+    "taint",
+    "cmdi",
+    "rust"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        11,
+        11
+      ],
+      "evidence_contains": [],
+      "notes": "a raw header value can start with a dash and be read as an option by cat"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        17,
+        17
+      ],
+      "evidence_contains": [],
+      "notes": "find runs commands through its options, so a word under a literal root still reaches -exec"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        27,
+        27
+      ],
+      "evidence_contains": [],
+      "notes": "sh -c parses the whole script; a canonical file name can hold $(...)"
+    }
+  ]
+}
