@@ -213,6 +213,7 @@ fn clone_preserves_all_sub_structs() {
                     labelled: true,
                 }],
                 anchor: Some(0),
+                confined_go_cookie_value: None,
                 uses: vec![NestedUse {
                     text: "a".into(),
                     call: None,
@@ -298,6 +299,7 @@ fn clone_preserves_all_sub_structs() {
                     labelled: true,
                 }],
                 anchor: Some(0),
+                confined_go_cookie_value: None,
                 uses: vec![NestedUse {
                     text: "a".into(),
                     call: None,

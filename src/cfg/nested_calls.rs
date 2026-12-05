@@ -72,6 +72,13 @@ pub struct NestedUse {
     pub slot: CallSlot,
 }
 
+/// Input flow that a standard cookie's Set-Cookie serialization confines.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GoCookieValue {
+    EntirePayload,
+    SummaryParameter(Box<str>),
+}
+
 /// Call nesting of one CFG node.  See the module docs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NestedCallTree {
@@ -80,6 +87,10 @@ pub struct NestedCallTree {
     /// The call the node's SSA op stands for (the one whose callee became
     /// `CallMeta::callee`), when it could be pinned to a call of the tree.
     pub anchor: Option<u16>,
+    /// The Go header anchor emits a fresh standard-library cookie whose
+    /// value input can be distinguished from cookie metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined_go_cookie_value: Option<GoCookieValue>,
     /// Value-use occurrences in source order.  Assignment targets are left
     /// out (they are written, not read), except for compound assignments.
     pub uses: Vec<NestedUse>,
@@ -176,6 +187,16 @@ pub(super) fn build_nested_call_tree(
             .position(|c| c.span == span && c.callee == text)
             .map(|i| i as u16)
     });
+    if lang == "go"
+        && let Some(anchor) = b.tree.anchor
+    {
+        let call = &b.tree.calls[usize::from(anchor)];
+        if call.callee.ends_with(".Header().Set") || call.callee.ends_with(".Header().Add") {
+            b.tree.confined_go_cookie_value = ast
+                .descendant_for_byte_range(call.span.0, call.span.1)
+                .and_then(|n| super::go_cookie::serialized_value(n, code));
+        }
+    }
     Some(Box::new(b.tree))
 }
 

@@ -3970,7 +3970,14 @@ fn find_guard_nodes(ctx: &AnalysisContext) -> Vec<(NodeIndex, Cap)> {
 /// sanitizers such as `escapeHtml` or `DOMPurify.sanitize` count.
 fn arg_callee_label_sanitizer_caps(ctx: &AnalysisContext, sink: NodeIndex) -> Cap {
     let extra = ctx.analysis_rules.map(|r| r.extra_labels.as_slice());
-    let mut caps = Cap::empty();
+    let info = &ctx.cfg[sink];
+    let mut caps = if info.call.nested_calls.as_ref().is_some_and(|t| {
+        t.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+    }) {
+        Cap::HEADER_INJECTION
+    } else {
+        Cap::empty()
+    };
     for callee in ctx.cfg[sink].arg_callees.iter().flatten() {
         let leaf = callee_leaf_name(callee);
         if ctx.func_summaries.keys().any(|k| k.name == leaf) {

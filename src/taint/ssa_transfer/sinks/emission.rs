@@ -711,6 +711,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             continue;
         }
 
+        // Only the cookie value can carry input at this specific Set-Cookie
+        // write. Go's Cookie.String confines that field during serialization.
+        if sink_caps.intersects(Cap::HEADER_INJECTION)
+            && info.call.nested_calls.as_ref().is_some_and(|tree| {
+                tree.confined_go_cookie_value == Some(crate::cfg::GoCookieValue::EntirePayload)
+            })
+        {
+            sink_caps &= !Cap::HEADER_INJECTION;
+        }
         if sink_caps.is_empty() {
             continue;
         }
