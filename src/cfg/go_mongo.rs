@@ -15,6 +15,9 @@ use tree_sitter::Node;
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
+#[path = "go_fixed_fields.rs"]
+mod fixed_fields;
+
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
@@ -89,6 +92,7 @@ struct PackageBindings {
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct MongoPackages {
+    fixed_fields: fixed_fields::Projects,
     bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
     import_paths: BTreeMap<PathBuf, String>,
 }
@@ -123,11 +127,36 @@ fn go_import_path(
     cache.insert(dir.to_owned(), path.clone());
     path
 }
+fn unconditional_go_filename(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem.starts_with(['.', '_']) {
+        return false;
+    }
+    // Go's internal/syslist keeps historical targets for filename matching.
+    const BUILD_SUFFIXES: &str = "test aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos 386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm";
+    !stem
+        .rsplit_once('_')
+        .is_some_and(|(_, suffix)| BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix))
+}
+
+fn has_build_constraint(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("//go:build")
+            || line
+                .strip_prefix("//")
+                .is_some_and(|body| body.trim_start().starts_with("+build"))
+    })
+}
+
 impl MongoPackages {
     pub(crate) fn collect(root: &Path, files: &[PathBuf]) -> Option<Self> {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
+        let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
@@ -137,14 +166,7 @@ impl MongoPackages {
             {
                 go_import_path(&dir, &root_dir, &mut import_paths);
             }
-            // A platform or build-tag declaration only exists in some builds.
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            const BUILD_SUFFIXES: &str = "test linux darwin windows freebsd openbsd netbsd android aix illumos ios solaris dragonfly plan9 js wasip1 386 amd64 arm arm64 riscv64 s390x mips mips64 mipsle mips64le ppc64 ppc64le loong64 wasm";
-            if stem.rsplit_once('_').is_some_and(|(_, suffix)| {
-                BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix)
-            }) {
+            if !unconditional_go_filename(path) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(path) else {
@@ -154,13 +176,7 @@ impl MongoPackages {
                 continue;
             };
             if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
-                || src
-                    .lines()
-                    .take_while(|line| !line.trim_start().starts_with("package "))
-                    .any(|l| {
-                        l.trim_start().starts_with("//go:build")
-                            || l.trim_start().starts_with("// +build")
-                    })
+                || has_build_constraint(src)
             {
                 continue;
             }
@@ -171,7 +187,16 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
-            let names = locals(node, &bytes, imports(node, &bytes));
+            let im = imports(node, &bytes);
+            if im.values().any(|p| p == SESSIONS)
+                && let Some(module) = fixed_fields::module(path)
+            {
+                session_imports
+                    .entry(module)
+                    .or_default()
+                    .extend(im.values().cloned());
+            }
+            let names = locals(node, &bytes, im);
             if !names.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
@@ -195,10 +220,12 @@ impl MongoPackages {
             .into_iter()
             .filter_map(|(dir, path)| Some((dir, path?)))
             .collect();
+        found.fixed_fields =
+            fixed_fields::packages(root, files, &found.import_paths, &session_imports);
         (!found.bindings.is_empty() || !found.import_paths.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
-        crate::summary::deps::fp_value(&(&self.bindings, &self.import_paths))
+        crate::summary::deps::fp_value(&(&self.bindings, &self.import_paths, &self.fixed_fields))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
         self.import_paths
@@ -1109,11 +1136,26 @@ pub(super) fn annotate(
             })
         })
     });
-    if !mongo && !sessions && !json_locals && !methods && !local_accessors() {
+    let fixed = packages.and_then(|p| {
+        if p.fixed_fields.is_empty() || !im.values().any(|name| name == SESSIONS) {
+            return None;
+        }
+        p.fixed_fields.get(&fixed_fields::module(path)?)
+    });
+    if !mongo && !sessions && !json_locals && !methods && fixed.is_none() && !local_accessors() {
         return;
     }
     let model = Model::new(root, code, im, globals);
-    let fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
+    let mut fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
+    if let Some(fixed) = fixed {
+        fixed_fields::collect_reads(
+            root,
+            &model,
+            local_package,
+            fixed,
+            fields.get_or_insert_with(Default::default),
+        );
+    }
     for body in bodies {
         let mut stores = Vec::new();
         let mut removed_key_source = false;
