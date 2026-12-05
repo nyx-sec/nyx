@@ -898,6 +898,10 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     let Some(key) = value.key.as_deref() else {
         return value.origin == ClientOrigin::Header;
     };
+    deployment_key(value.origin, key)
+}
+
+pub(super) fn deployment_key(origin: ClientOrigin, key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let credential = [
         "authorization",
@@ -912,8 +916,7 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     // `X-Requested-By: admin-console` marks a request as sent by script, as
     // a guard against cross-site requests; it names no identity.
     let marker = lower.starts_with("x-requested-");
-    credential
-        || (value.origin == ClientOrigin::Header && (marker || is_proxy_identity_header(&lower)))
+    credential || (origin == ClientOrigin::Header && (marker || is_proxy_identity_header(&lower)))
 }
 
 /// Identity headers of authenticating proxies and gateways: oauth2-proxy,
