@@ -462,3 +462,84 @@ fn returned_sql_text_uses_the_request_operand() {
                 .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::SQL_QUERY.bits() != 0)
     }));
 }
+
+#[test]
+fn html_text_requires_a_request_value_in_the_returned_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+    pub fn empty(value: &str) -> Self { Self {status: 204,body: value.to_owned()} }
+}
+pub struct LabelResponse { pub body: &'static str, pub label: String }
+impl LabelResponse {
+    pub fn ok(value: &str) -> Self { Self {body: "ok",label: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    for (name, getter, template, ty, method) in [
+        (
+            "markup",
+            "param",
+            "<article><p>Hi {}</p></article>",
+            "PageResponse",
+            "ok",
+        ),
+        (
+            "ordinary",
+            "param",
+            "Return value: {}",
+            "PageResponse",
+            "ok",
+        ),
+        ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "metadata",
+            "param",
+            "<strong>{}</strong>",
+            "LabelResponse",
+            "ok",
+        ),
+        ("empty", "param", "<p>{}</p>", "PageResponse", "empty"),
+        (
+            "encoded",
+            "param",
+            "&lt;div&gt;{}&lt;/div&gt;",
+            "PageResponse",
+            "ok",
+        ),
+    ] {
+        let code = format!(
+            "fn render(req: &super::web::InboxRequest) -> super::web::{ty} {{\nlet value = req.{getter}(\"note\");\nlet page = format!(\"{template}\",value);\nsuper::web::{ty}::{method}(&page)\n}}"
+        );
+        std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
+    }
+    let diagnostics = scan_fixture_dir(root, AnalysisMode::Full);
+    let actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.html.request_markup")
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                evidence.source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    assert_eq!(actual, [("markup.rs", 2, 3)]);
+}

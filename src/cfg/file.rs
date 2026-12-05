@@ -225,7 +225,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         meta: BodyMeta {
             id: BodyId(0),
             kind: BodyKind::TopLevel,
-            returned_sql_text: None,
+            returned_request_text: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
@@ -247,7 +247,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         meta: BodyMeta {
             id: BodyId(0),
             kind: BodyKind::TopLevel,
-            returned_sql_text: None,
+            returned_request_text: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),

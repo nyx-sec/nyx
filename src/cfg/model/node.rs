@@ -416,6 +416,9 @@ pub struct NodeInfo {
     /// An inherent Rust method returns request field text or stores its text argument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_forwards_text: bool,
+    /// A string-preserving constructor stores its argument as the response body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_stores_response_body: bool,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by

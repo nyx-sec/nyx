@@ -112,8 +112,14 @@ pub(in crate::cfg) fn mark_tail_returns(
             .child_by_field_name("return_type")
             .and_then(|t| t.utf8_text(code).ok())
             .is_some_and(standard_string_type);
-        entry.rust_forwards_text =
-            super::super::rust_sql_text::forwards_text(func, code, entry.declares_string_return);
+        entry.rust_forwards_text = super::super::rust_returned_text::forwards_text(
+            func,
+            code,
+            entry.declares_string_return,
+        );
+        entry.rust_stores_response_body = entry.rust_forwards_text
+            && !entry.declares_string_return
+            && super::super::rust_returned_text::stores_response_body(func, code);
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {

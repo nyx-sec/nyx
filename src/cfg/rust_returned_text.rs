@@ -1,4 +1,4 @@
-//! SQL text that a function returns with a request string in a value position.
+//! Request text interpolated into SQL values or HTML response bodies.
 use super::helpers::node_str;
 use super::rust_format_dirs::{StringAccessor, method_key};
 use super::rust_shell_words::literal;
@@ -6,10 +6,42 @@ use crate::ssa::type_facts::TypeKind;
 use crate::summary::GlobalSummaries;
 use tree_sitter::Node;
 
-pub(crate) const RULE: &str = "rs.sql.request_text";
+pub(crate) const SQL_RULE: &str = "rs.sql.request_text";
+
+pub(crate) const MARKUP_RULE: &str = "rs.html.request_markup";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateKind {
+    Sql,
+    Markup,
+}
+
+impl TemplateKind {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Sql => SQL_RULE,
+            Self::Markup => MARKUP_RULE,
+        }
+    }
+    pub(crate) fn capability(self) -> crate::labels::Cap {
+        match self {
+            Self::Sql => crate::labels::Cap::SQL_QUERY,
+            Self::Markup => crate::labels::Cap::HTML_ESCAPE,
+        }
+    }
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Sql => "Request data is formatted into a SQL value in the returned text.",
+            Self::Markup => {
+                "Request data is formatted into unescaped HTML text in the response body."
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReturnedSqlText {
+pub struct ReturnedRequestText {
+    pub kind: TemplateKind,
     pub source: usize,
     pub construction: usize,
     accessor: StringAccessor,
@@ -17,7 +49,7 @@ pub struct ReturnedSqlText {
     constructor: Option<StringAccessor>,
 }
 
-impl ReturnedSqlText {
+impl ReturnedRequestText {
     pub(crate) fn confirmed(&self, globals: Option<&GlobalSummaries>, namespace: &str) -> bool {
         let parameter_reaches_return = |method: &StringAccessor, receiver: bool| {
             let global = globals?;
@@ -28,10 +60,12 @@ impl ReturnedSqlText {
             Some(
                 (first == "self") == receiver
                     && (!receiver || global.get_ssa(key)?.return_type == Some(TypeKind::String))
-                    && body
-                        .node_meta
-                        .get(&0)
-                        .is_some_and(|entry| entry.info.rust_forwards_text),
+                    && body.node_meta.get(&0).is_some_and(|entry| {
+                        entry.info.rust_forwards_text
+                            && (receiver
+                                || self.kind == TemplateKind::Sql
+                                || entry.info.rust_stores_response_body)
+                    }),
             )
         };
         (self.framework_string || parameter_reaches_return(&self.accessor, true) == Some(true))
@@ -185,7 +219,7 @@ fn request_field<'a>(mut node: Node, code: &'a [u8]) -> Option<&'a str> {
 
 /// Walk one straight-line binding from a request read to the returned
 /// expression. An intervening guard, reassignment or call needs dataflow proof.
-pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedSqlText>> {
+pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedRequestText>> {
     if function.kind() != "function_item" || function.has_error() {
         return None;
     }
@@ -244,20 +278,32 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedS
     if operand != source_name {
         return None;
     }
-    let (left, right) = match (left.strip_suffix('\''), right.strip_prefix('\'')) {
-        (Some(l), Some(r)) => (l, r),
-        _ => (left, right),
+    let kind = if constructor.is_some()
+        && markup_text_position(left, right)
+        && (binding.is_none() || identifier(value, code).is_some())
+    {
+        TemplateKind::Markup
+    } else {
+        let (left, right) = match (left.strip_suffix('\''), right.strip_prefix('\'')) {
+            (Some(l), Some(r)) => (l, r),
+            _ => (left, right),
+        };
+        if !crate::auth_analysis::sql_semantics::is_sql_value_at(
+            &format!("{left}?{right}"),
+            left.len(),
+        ) {
+            return None;
+        }
+        TemplateKind::Sql
     };
-    crate::auth_analysis::sql_semantics::is_sql_value_at(&format!("{left}?{right}"), left.len())
-        .then(|| {
-            Box::new(ReturnedSqlText {
-                source: read.start_byte(),
-                construction: mac.start_byte(),
-                accessor,
-                framework_string,
-                constructor,
-            })
-        })
+    Some(Box::new(ReturnedRequestText {
+        kind,
+        source: read.start_byte(),
+        construction: mac.start_byte(),
+        accessor,
+        framework_string,
+        constructor,
+    }))
 }
 
 fn identifier<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
@@ -336,4 +382,124 @@ fn returned_value<'a>(
             method: method.to_owned(),
         }),
     ))
+}
+
+/// A sequence of ordinary open tags surrounds the hole, with the corresponding
+/// closing tags on the other side. Raw-text and foreign content need separate
+/// HTML, JavaScript or CSS context checks.
+fn markup_text_position(mut before: &str, mut after: &str) -> bool {
+    if before.len() + after.len() > 4096 {
+        return false;
+    }
+    before = before.trim_start();
+    after = after.trim_end();
+    let mut opened = smallvec::SmallVec::<[&str; 4]>::new();
+    while let Some(rest) = before.strip_prefix('<') {
+        let Some((name, tail)) = rest.split_once('>') else {
+            return false;
+        };
+        if opened.len() == 16
+            || !matches!(
+                name,
+                "html"
+                    | "body"
+                    | "main"
+                    | "article"
+                    | "section"
+                    | "div"
+                    | "span"
+                    | "p"
+                    | "strong"
+                    | "em"
+                    | "label"
+                    | "li"
+                    | "ul"
+                    | "ol"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "code"
+                    | "blockquote"
+                    | "header"
+                    | "footer"
+                    | "aside"
+                    | "nav"
+            )
+        {
+            return false;
+        }
+        opened.push(name);
+        before = tail.trim_start();
+    }
+    if opened.is_empty() || before.contains(['<', '>']) {
+        return false;
+    }
+    // Consume the outer tags from the end, leaving only literal text after the hole.
+    for name in opened {
+        let Some((remaining, last)) = after.rsplit_once("</") else {
+            return false;
+        };
+        if last.strip_suffix('>') != Some(name) {
+            return false;
+        }
+        after = remaining.trim_end();
+    }
+    !after.contains(['<', '>'])
+}
+
+/// Restrict a response body's construction proof to an ordinary body field and
+/// an optional literal HTTP status. Explicit media, encodings and other response
+/// metadata require their own semantics.
+pub(in crate::cfg) fn stores_response_body(function: Node, code: &[u8]) -> bool {
+    let get = || {
+        let params = function.child_by_field_name("parameters")?;
+        let param = identifier(params.named_child(0)?.child_by_field_name("pattern")?, code)?;
+        let body = function.child_by_field_name("body")?;
+        let value = body.named_child(0)?;
+        if value.kind() != "struct_expression" {
+            return None;
+        }
+        let fields = value.child_by_field_name("body")?;
+        let mut found = false;
+        for field in fields
+            .named_children(&mut fields.walk())
+            .filter(|n| !n.is_extra())
+        {
+            if field.kind() == "shorthand_field_initializer" {
+                if node_str(field, code)? != "body" || param != "body" {
+                    return None;
+                }
+                found = true;
+                continue;
+            }
+            let key = node_str(field.child_by_field_name("field")?, code)?;
+            let value = field.child_by_field_name("value")?;
+            match key {
+                "body" => {
+                    let stored = if value.kind() == "call_expression" {
+                        copy_receiver(value, code)?
+                    } else {
+                        value
+                    };
+                    if identifier(stored, code)? != param {
+                        return None;
+                    }
+                    found = true;
+                }
+                "status" => {
+                    let status = node_str(value, code)?.parse::<u16>().ok()?;
+                    if !(200..600).contains(&status) || matches!(status, 204 | 205 | 304) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(found)
+    };
+    get() == Some(true)
 }

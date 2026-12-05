@@ -1228,8 +1228,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                 next_body_id,
                 fn_body_id,
             );
-            let returned_sql_text = (lang == "rust")
-                .then(|| crate::cfg::rust_sql_text::returned_text(ast, code))
+            let returned_request_text = (lang == "rust")
+                .then(|| crate::cfg::rust_returned_text::returned_text(ast, code))
                 .flatten();
             drop(receiver_aliases);
 
@@ -1456,7 +1456,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
             bodies.push(BodyCfg {
                 meta: BodyMeta {
-                    returned_sql_text,
+                    returned_request_text,
                     id: fn_body_id,
                     kind: if is_anon {
                         BodyKind::AnonymousFunction
