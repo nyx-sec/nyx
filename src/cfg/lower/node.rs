@@ -1707,6 +1707,7 @@ pub(in crate::cfg) fn push_node<'a>(
         );
     }
 
+    let mut dockerode_shell_command = false;
     // ── Inline shell-array sink synthesis ────────────────────────────────
     //
     // Recognise `[<shell>, "-c", <payload>]` (and `cmd /c <payload>`)
@@ -1768,6 +1769,7 @@ pub(in crate::cfg) fn push_node<'a>(
 
                 let mut union_payload: Vec<usize> = sink_payload_args.clone().unwrap_or_default();
                 for sm in shell_matches {
+                    dockerode_shell_command |= sm.dockerode_command;
                     if !union_payload.contains(&sm.arg_position) {
                         union_payload.push(sm.arg_position);
                     }
@@ -1920,10 +1922,11 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     let argv_only_spawn = argv_use == Some(crate::cfg::rust_spawn::ArgvUse::CheckOptions);
-    // Direct echo only writes its operands. A POSIX shell is safe here only
+    // A fixed argv supplies no input words; direct echo only writes its operands.
+    // A POSIX shell is safe here only
     // when all interpolated words are proven at the consuming template.
     if rust_shell_sink
-        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::OutputOnly)
+        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::NoCommandInput)
             || scope.is_some_and(|n| crate::cfg::rust_shell_words::safe_shell_spawn(n, code)))
     {
         for label in labels.iter_mut() {
@@ -3290,6 +3293,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,
@@ -3451,6 +3455,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,

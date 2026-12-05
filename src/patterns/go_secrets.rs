@@ -31,7 +31,7 @@ pub(crate) const RULE_ID: &str = "go.secrets.hardcoded_key";
 /// arguments without any intermediate binding.
 pub(super) const PATTERN: Pattern = Pattern {
     id: RULE_ID,
-    description: "A Go literal embeds a credential in a connection or a secret-named binding",
+    description: "A Go literal embeds a credential in a connection, a private key, or a secret-named binding",
     query: r#"[(interpreted_string_literal) (raw_string_literal)] @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
@@ -45,7 +45,10 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers
     let Some(value) = string_content(lit, code) else {
         return false;
     };
-    if connection_value(lit, value).is_some_and(|s| {
+    if decoded_string(lit, value).is_some_and(|s| {
+        if super::secret_values::contains_private_key_material(&s) {
+            return true;
+        }
         let formatted = s.contains('%') && is_printf_argument(lit, code, fmt);
         super::secret_values::has_connection_password(&s, formatted)
     }) {
@@ -79,9 +82,9 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers
     !(compared && is_plain_word_list(value))
 }
 
-/// Decode interpreted strings before reading the connection fields. The existing
+/// Decode interpreted strings before checking the literal for embedded credentials. The existing
 /// binding recognizer judges the source spelling independently.
-fn connection_value<'a>(lit: Node<'_>, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+fn decoded_string<'a>(lit: Node<'_>, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
     use std::borrow::Cow;
     if lit.kind() != "interpreted_string_literal" || !value.contains('\\') {
         return Some(Cow::Borrowed(value));

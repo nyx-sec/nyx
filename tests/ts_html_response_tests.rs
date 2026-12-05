@@ -333,10 +333,210 @@ class Files {
     assert_nest_sink_lines(source, Cap::FILE_IO, "// file sink");
 }
 
+#[test]
+fn nest_redirect_uses_only_the_effective_location() {
+    let source = r#"import { Controller, Get, Redirect, Render, Query as Input, Redirect as Move } from '@nestjs/common';
+import { Redirect as Other } from './other';
+
+@Controller() class Pages {
+    @Get() @Redirect() fallback(@Input('place') place: string) {
+        return { url: place || '/home', statusCode: 302 }; // redirect sink
+    }
+    @Get() @Move('/home') async override(@Input('url') url: string) {
+        return await ({ url }); // redirect sink
+    }
+    @Get() @Move('/local', 200) @Redirect() outerDisabled(@Input('url') url: string) {
+        return {url};
+    }
+    @Get() @Move() @Redirect('/local', 200) outerEnabled(@Input('url') url: string) {
+        return {url}; // redirect sink
+    }
+    @Get() @Move('/local', 200) overrideStatus(@Input('url') url: string) {
+        return {url, statusCode: 307}; // redirect sink
+    }
+    @Get() @Move() pathChoice(@Input('url') url: string, @Input('mode') mode: string) {
+        return {url: (mode === 'one' ? '/recent/' : '/archive/') + url};
+    }
+    @Get() @Move() openChoice(@Input('url') url: string, @Input('mode') mode: string) {
+        return {url: (mode === 'one' ? '/recent/' : url) + '/details'}; // redirect sink
+    }
+    @Get() @Move() finalFields(@Input('url') url: string, @Input('rest') rest: any) {
+        return {...rest, url, statusCode: 302}; // redirect sink
+    }
+    @Get() @Move() fallbackCode(@Input('url') url: string) {
+        return {url, statusCode: 0}; // redirect sink
+    }
+    @Get() @Move() static absent(@Input('url') url: string) { return {url}; }
+    @Get() @Move() *iterator(@Input('url') url: string) { return {url}; }
+    @Get() @Move() fixed(@Input('label') label: string) {
+        return { url: '/home/' + label };
+    }
+    @Get() @Move() selected(@Input('label') label: string) {
+        return { url: label === 'one' ? '/one' : '/two' };
+    }
+    @Get() @Move('/home') status(@Input('status') status: string) {
+        return { statusCode: status };
+    }
+    @Get() @Move('/home') unrelated(@Input('label') label: string) {
+        return { url: '/home', label };
+    }
+    @Get() @Move() overwritten(@Input('url') url: string) {
+        return { url, url: '/home' };
+    }
+    @Get() @Move() uncertain(@Input('url') url: string) {
+        return { url, ...options };
+    }
+    @Get() @Move() noRedirect(@Input('url') url: string) {
+        return { url, statusCode: 200 };
+    }
+    @Get() @Render('page') @Move() render(@Input('url') url: string) {
+        return { url };
+    }
+    @Get() @Other() ordinary(@Input('url') url: string) {
+        return { url };
+    }
+    @Get() @Move() helper(@Input('url') url: string) {
+        function projected() { return { url }; }
+        return { url: '/home' };
+    }
+}
+class Separate {
+    @Get() @Move() entry(@Input('url') url: string) { return { url }; }
+}
+"#;
+    assert_nest_sink_lines(source, Cap::OPEN_REDIRECT, "// redirect sink");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pages.ts"), source).unwrap();
+    std::fs::write(
+        dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@nestjs/common":["./local"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("local.ts"), "export const Get = () => () => {}; export {Get as Redirect, Get as Render, Get as Query, Get as Controller};").unwrap();
+    assert_nest_project(dir.path(), source, Cap::OPEN_REDIRECT, "// none");
+}
+
+#[test]
+fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
+    let source = r#"import { Controller as Routes, Get as Read, Header, Head, Query as Input, Redirect, Render, Res, Req, Next, HttpCode, UseInterceptors } from '@nestjs/common';
+@Routes() export class Pages {
+    @Read() greeting(@Input('label') label: string) {
+        return `Page ${label}`; // html sink
+    }
+    @Read() typed(@Input('label') label: string): string {
+        return label; // html sink
+    }
+    @Read() join(@Input('label') label: string) {
+        return 'Page ' + label; // html sink
+    }
+    @Read() conditional(@Input('label') label: string) {
+        return label === 'other' ? 'Hello ' + label : 'Hi'; // html sink
+    }
+    @Read() @Head() outerRead(@Input('label') label: string) {
+        return 'Hi ' + label; // html sink
+    }
+    @Read() @HttpCode(200) @HttpCode(204) outerResponse(@Input('label') label: string) {
+        return 'Hi ' + label; // html sink
+    }
+    @Read() static absent(@Input('label') label: string) { return 'Hi ' + label; }
+    @Read() *iterator(@Input('label') label: string) { return 'Hi ' + label; }
+    @Read() objectText(@Input('label') label: string) { return `${{ label }}`; }
+    @Read() requestType(@Input('label') label: string, @Req() req: any) { req.res.type('text/plain'); return `${label}`; }
+    @Read() @UseInterceptors(custom) wrapped(@Input('label') label: string) { return `${label}`; }
+    @Read() literal(@Input('label') label: string) { return 'Page'; }
+    @Read() json(@Input('label') label: string) { return { label }; }
+    @Read() array(@Input('label') label: string) { return [label]; }
+    @Read() @Header('Content-Type', 'text/plain') plain(@Input('label') label: string) { return `${label}`; }
+    @Read() @Header('Content-Type', 'application/json') jsonText(@Input('label') label: string) { return `${label}`; }
+    @Read() @Header('Content-Disposition', 'attachment') download(@Input('label') label: string) { return `${label}`; }
+    @Read() @HttpCode(204) empty(@Input('label') label: string) { return `${label}`; }
+    @Head() head(@Input('label') label: string) { return `${label}`; }
+    @Read() @Redirect() redirect(@Input('label') label: string) { return `${label}`; }
+    @Read() @Render('page') view(@Input('label') label: string) { return `${label}`; }
+    @Read() manual(@Input('label') label: string, @Res() res: unknown) { return `${label}`; }
+    @Read() next(@Input('label') label: string, @Next() next: unknown) { return `${label}`; }
+    @Read() pass(@Input('label') label: string, @Res({passthrough: true}) res: any) { res.type('text/plain'); return `${label}`; }
+    @Read() nested(@Input('label') label: string) { function helper() { return `${label}`; } return 'done'; }
+}
+@Routes() export class Unregistered {
+    @Read() oldPage(@Input('label') label: string) { return 'Draft ' + label; }
+}
+@UseInterceptors(custom) @Routes() export class Wrapped {
+    @Read() page(@Input('label') label: string) { return `${label}`; }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pages.ts"), source).unwrap();
+    for (deps, bootstrap, marker) in [
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App)",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App, adapter)",
+            "// none",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App); F.create(Other, adapter)",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11","@nestjs/platform-fastify":"^11""#,
+            "F.create(App)",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-fastify":"^11""#,
+            "F.create(App)",
+            "// none",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App, { logger: false })",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App, new E())",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "function unused() { F.create(App); } F.create(App, adapter)",
+            "// none",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "function start(E:any) { F.create(App,new E()); } start(OtherAdapter)",
+            "// none",
+        ),
+        ("", "F.create(App)", "// none"),
+    ] {
+        std::fs::write(
+            dir.path().join("package.json"),
+            format!(r#"{{"name":"pages","dependencies":{{{deps}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.ts"),
+            format!("import {{ NestFactory as F }} from '@nestjs/core';\nimport {{ ExpressAdapter as E }} from '@nestjs/platform-express';\nimport {{ Module }} from '@nestjs/common';\nimport {{ Pages, Wrapped, Unregistered }} from './pages';\n@Module({{controllers:[Pages,Wrapped]}}) class Feature {{}}\n@Module({{imports:[Feature]}}) class App {{}}\n@Module({{controllers:[Unregistered]}}) class Other {{}}\n{bootstrap};"),
+        )
+        .unwrap();
+        assert_nest_project(dir.path(), source, Cap::HTML_ESCAPE, marker);
+    }
+}
+
 fn assert_nest_sink_lines(source: &str, caps: Cap, marker: &str) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("pages.ts"), source).unwrap();
-    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    assert_nest_project(dir.path(), source, caps, marker);
+}
+
+fn assert_nest_project(root: &std::path::Path, source: &str, caps: Cap, marker: &str) {
+    let findings = scan_fixture_dir(root, AnalysisMode::Full);
     let actual: std::collections::BTreeSet<_> = findings
         .iter()
         .filter(|diag| {

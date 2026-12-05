@@ -1862,6 +1862,46 @@ pub(crate) fn control_header_expr<'a>(ast: Node<'a>, lang: &str) -> Option<Heade
     }
 }
 
+// The key of a JS/TS object pair names a property. A shorthand or a
+// computed key instead evaluates an expression and must keep its operands.
+fn is_literal_property_key(node: Node) -> bool {
+    let Some(pair) = node
+        .parent()
+        .filter(|p| p.fkind() == "pair" && p.child_by_field_name("key") == Some(node))
+    else {
+        return false;
+    };
+    // A call argument, stored value or condition has an observable value at
+    // this use. A returned aggregate uses a separate interprocedural summary.
+    let mut value = pair;
+    while let Some(parent) = value.parent() {
+        match parent.fkind() {
+            "arguments" => {
+                return parent
+                    .parent()
+                    .is_some_and(|n| matches!(n.fkind(), "call_expression" | "new_expression"));
+            }
+            "variable_declarator" => return parent.child_by_field_name("value") == Some(value),
+            "assignment_expression" => return parent.child_by_field_name("right") == Some(value),
+            "if_statement" | "while_statement" | "do_statement" | "for_statement"
+            | "ternary_expression" => {
+                return parent.child_by_field_name("condition") == Some(value);
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "return_statement"
+            | "statement_block"
+            | "program" => return false,
+            _ => value = parent,
+        }
+    }
+    false
+}
+
 /// Recursively collect identifiers AND full dotted member-expression paths.
 ///
 /// For `member_expression` / `attribute` / `selector_expression` / `field_expression`
@@ -1875,6 +1915,7 @@ pub(crate) fn collect_idents_with_paths(
     paths: &mut Vec<String>,
 ) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) => {}
         "member_expression" | "attribute" | "selector_expression" | "field_expression" => {
             if let Some(path) = member_expr_text(n, code) {
                 paths.push(path);
@@ -1887,7 +1928,7 @@ pub(crate) fn collect_idents_with_paths(
         | "shorthand_property_identifier"
         | "shorthand_property_identifier_pattern" => {
             if let Some(txt) = text_of(n, code) {
-                idents.push(txt);
+                idents.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         "variable_name" => {
@@ -2394,6 +2435,7 @@ fn object_slot(value: Node, code: &[u8], depth: usize) -> crate::cfg::RhsObjectS
 /// (JS/TS object-literal shorthand uses and destructuring binding patterns).
 pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) => {}
         "identifier"
         | "field_identifier"
         | "property_identifier"
@@ -2406,7 +2448,7 @@ pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
         // breaking cross-function summary lookup at the call site.
         | "name" => {
             if let Some(txt) = text_of(n, code) {
-                out.push(txt);
+                out.push(super::c_identifier_macros::operand(n).unwrap_or(txt));
             }
         }
         // PHP: $x is `variable_name` → `$` + `name`. Use the whole text minus `$`.

@@ -1543,3 +1543,30 @@ fn c_file_scope_array_literal_dropped_when_written() {
         None
     );
 }
+
+#[test]
+fn object_keys_do_not_read_same_named_variables() {
+    let src = b"const record = {port: 3, nested: {value: item.path}, short, [selector]: other};";
+    for lang in [
+        tree_sitter_javascript::LANGUAGE.into(),
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+    ] {
+        let tree = parse_tree(src, lang);
+        let object = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("value")
+            .unwrap();
+        let mut idents = Vec::new();
+        helpers::collect_idents(object, src, &mut idents);
+        assert_eq!(idents, ["item", "path", "short", "selector", "other"]);
+        let mut with_paths = Vec::new();
+        let mut paths = Vec::new();
+        helpers::collect_idents_with_paths(object, src, &mut with_paths, &mut paths);
+        assert_eq!(with_paths, idents);
+        assert_eq!(paths, ["item.path"]);
+    }
+}

@@ -306,6 +306,9 @@ pub struct CallMeta {
     /// only dangerous when it can begin with `-`; see `cfg::rust_spawn`.
     #[serde(default)]
     pub argv_only_spawn: bool,
+    /// A typed Dockerode Container.exec interprets the Cmd command operand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dockerode_shell_command: bool,
     /// Rust: this node binds a value composed only of its uses and literals:
     /// an immutable `let` of a `format!` with a literal template whose
     /// arguments are names, literals and arithmetic (`let sql =

@@ -651,6 +651,37 @@ impl ParsedSource<'_> {
         {
             return None;
         }
+        if meta.id == "rs.memory.raw_extent"
+            && (!cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+                || !vuln_node.is_some_and(|call| {
+                    crate::patterns::rust::oversized_array_slice(
+                        call,
+                        self.bytes,
+                        cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                        &self.rust_bounds,
+                    ) == Some(true)
+                }))
+        {
+            return None;
+        }
+        if meta.id == "rs.memory.copy_nonoverlapping"
+            && cfg
+                .rust_include_paths
+                .as_deref()
+                .is_some_and(|files| !files.contains(self.path))
+            && let Some(call) = vuln_node
+            && crate::patterns::rust::bounded_array_copy(
+                call,
+                self.bytes,
+                cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),
+                &self.rust_bounds,
+            ) == Some(true)
+        {
+            return None;
+        }
         if meta.id == "rs.memory.get_unchecked"
             && cfg
                 .rust_include_paths
