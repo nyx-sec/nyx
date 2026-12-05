@@ -1,4 +1,4 @@
-import type Sigma from 'sigma';
+import type { GraphRenderer } from './renderer';
 import type { MultiDirectedGraph } from 'graphology';
 import { getEdgeStyle, getNodeStyle, withAlpha } from '../../styles';
 import type {
@@ -54,10 +54,7 @@ export function buildInteractionState(
   };
 }
 
-function setCanvasSize(
-  canvas: HTMLCanvasElement,
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
-) {
+function setCanvasSize(canvas: HTMLCanvasElement, renderer: GraphRenderer) {
   const { width, height } = renderer.getDimensions();
   const pixelRatio = window.devicePixelRatio || 1;
   const nextWidth = Math.max(1, Math.floor(width * pixelRatio));
@@ -142,10 +139,7 @@ function drawTerminalRect(
   drawRoundedRect(context, x, y, width, height, height / 2);
 }
 
-function getViewportRect(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
-  node: SigmaNodeAttributes,
-) {
+function getViewportRect(renderer: GraphRenderer, node: SigmaNodeAttributes) {
   const center = renderer.graphToViewport({ x: node.x, y: node.y });
   const xExtent = renderer.graphToViewport({
     x: node.x + node.width / 2,
@@ -273,7 +267,7 @@ function drawNodeText(
 
 function drawNodes(
   context: CanvasRenderingContext2D,
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  renderer: GraphRenderer,
   graph: MultiDirectedGraph<SigmaNodeAttributes, SigmaEdgeAttributes>,
   viewKind: GraphViewKind,
   palette: GraphThemePalette,
@@ -450,7 +444,7 @@ function resolveLineWidth(
 }
 
 function shouldDrawLabel(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  renderer: GraphRenderer,
   graph: MultiDirectedGraph<SigmaNodeAttributes, SigmaEdgeAttributes>,
   edge: SigmaEdgeAttributes,
   interaction: GraphInteractionState,
@@ -573,7 +567,7 @@ function drawEdgeLabels(
 
 export function drawGraphOverlay(
   canvas: HTMLCanvasElement,
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  renderer: GraphRenderer,
   graph: MultiDirectedGraph<SigmaNodeAttributes, SigmaEdgeAttributes>,
   viewKind: GraphViewKind,
   palette: GraphThemePalette,

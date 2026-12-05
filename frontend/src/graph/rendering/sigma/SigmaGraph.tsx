@@ -1,6 +1,8 @@
 import type { MutableRefObject, ReactNode } from 'react';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import Sigma from 'sigma';
+import SigmaWebGL1 from 'sigma-webgl1';
+import type { GraphRenderer } from './renderer';
 import { GraphToolbar } from '../../components/GraphToolbar';
 import { readGraphPalette } from '../../styles';
 import type {
@@ -24,28 +26,31 @@ interface SigmaGraphProps {
 
 const EMPTY_MATCHES = new Set<string>();
 const MIN_CAMERA_RATIO = 0.001;
+const MAX_CAMERA_RATIO = 4;
 
-function zoomPercentage(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null,
-): number {
+let supportsModernContext: boolean | undefined;
+
+function supportsWebGL2(): boolean {
+  if (supportsModernContext === undefined) {
+    const context = document.createElement('canvas').getContext('webgl2');
+    supportsModernContext = context !== null;
+    context?.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+  return supportsModernContext;
+}
+
+function zoomPercentage(renderer: GraphRenderer | null): number {
   if (!renderer) return 100;
   const ratio = renderer.getCamera().getState().ratio;
   return Math.max(10, Math.round(100 / ratio));
 }
 
-function clampCameraRatio(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
-  ratio: number,
-): number {
-  const minCameraRatio = renderer.getSetting('minCameraRatio') ?? 0;
-  const maxCameraRatio =
-    renderer.getSetting('maxCameraRatio') ?? Number.POSITIVE_INFINITY;
-
-  return Math.min(maxCameraRatio, Math.max(minCameraRatio, ratio));
+function clampCameraRatio(ratio: number): number {
+  return Math.min(MAX_CAMERA_RATIO, Math.max(MIN_CAMERA_RATIO, ratio));
 }
 
 function getReadableFocusRatio(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  renderer: GraphRenderer,
   graph: LayoutGraphModel,
   nodeKey: string,
 ): number {
@@ -87,7 +92,7 @@ function getReadableFocusRatio(
   const heightRatio = currentRatio * (renderedHeight / desiredHeight);
   const targetRatio = Math.min(widthRatio, heightRatio, currentRatio);
 
-  return clampCameraRatio(renderer, Math.max(MIN_CAMERA_RATIO, targetRatio));
+  return clampCameraRatio(Math.max(MIN_CAMERA_RATIO, targetRatio));
 }
 
 function createNodeReducer(
@@ -117,10 +122,7 @@ export function SigmaGraph({
   loading = false,
 }: SigmaGraphProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const rendererRef = useRef<Sigma<
-    SigmaNodeAttributes,
-    SigmaEdgeAttributes
-  > | null>(null);
+  const rendererRef = useRef<GraphRenderer | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
@@ -154,39 +156,62 @@ export function SigmaGraph({
     const container = containerRef.current;
     if (!container) return;
 
-    const renderer = new Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>(
-      renderGraph,
-      container,
-      {
-        settings: {
-          allowInvalidContainer: true,
-          autoRescale: true,
-          itemSizesReference: 'screen',
-          enableEdgeEvents: false,
-          renderEdgeLabels: false,
-          renderLabels: false,
-          minCameraRatio: MIN_CAMERA_RATIO,
-          maxCameraRatio: 4,
-          stagePadding: 24,
-        },
-        styles: {
-          nodes: {
-            size: { attribute: 'size' },
-            color: 'rgba(0, 0, 0, 0)',
-            backdropVisibility: 'hidden',
-            labelVisibility: 'hidden',
+    const renderer: GraphRenderer = supportsWebGL2()
+      ? new Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>(
+          renderGraph,
+          container,
+          {
+            settings: {
+              allowInvalidContainer: true,
+              autoRescale: true,
+              itemSizesReference: 'screen',
+              enableEdgeEvents: false,
+              renderEdgeLabels: false,
+              renderLabels: false,
+              minCameraRatio: MIN_CAMERA_RATIO,
+              maxCameraRatio: MAX_CAMERA_RATIO,
+              stagePadding: 24,
+            },
+            styles: {
+              nodes: {
+                size: { attribute: 'size' },
+                color: 'rgba(0, 0, 0, 0)',
+                backdropVisibility: 'hidden',
+                labelVisibility: 'hidden',
+              },
+              edges: { visibility: 'hidden' },
+            },
+            nodeReducer: createNodeReducer(interactionRef),
           },
-          edges: { visibility: 'hidden' },
-        },
-        nodeReducer: createNodeReducer(interactionRef),
-      },
-    );
+        )
+      : new SigmaWebGL1<SigmaNodeAttributes, SigmaEdgeAttributes>(
+          renderGraph,
+          container,
+          {
+            allowInvalidContainer: true,
+            itemSizesReference: 'screen',
+            enableEdgeEvents: false,
+            renderLabels: false,
+            renderEdgeLabels: false,
+            defaultDrawNodeHover: () => {},
+            minCameraRatio: MIN_CAMERA_RATIO,
+            maxCameraRatio: MAX_CAMERA_RATIO,
+            stagePadding: 24,
+            zIndex: true,
+            nodeReducer: (key, data) => ({
+              ...data,
+              color: 'rgba(0, 0, 0, 0)',
+              ...createNodeReducer(interactionRef)(key),
+            }),
+            edgeReducer: () => ({ hidden: true }),
+          },
+        );
 
     rendererRef.current = renderer;
     setZoom(zoomPercentage(renderer));
 
     const overlayCanvas = renderer.createCanvas('graphOverlay', {
-      afterLayer: 'stage',
+      afterLayer: renderer instanceof SigmaWebGL1 ? 'edges' : 'stage',
       style: {
         pointerEvents: 'none',
       },
@@ -235,10 +260,30 @@ export function SigmaGraph({
       redraw();
     };
 
-    renderer.on('clickNode', handleClickNode);
-    renderer.on('enterNode', handleEnterNode);
-    renderer.on('leaveNode', handleLeaveNode);
-    renderer.on('afterRender', handleAfterRender);
+    const listen = (active: {
+      on(
+        event: 'clickNode' | 'enterNode',
+        listener: (data: { node: string }) => void,
+      ): unknown;
+      on(event: 'leaveNode' | 'afterRender', listener: () => void): unknown;
+      off(
+        event: 'clickNode' | 'enterNode',
+        listener: (data: { node: string }) => void,
+      ): unknown;
+      off(event: 'leaveNode' | 'afterRender', listener: () => void): unknown;
+    }) => {
+      active.on('clickNode', handleClickNode);
+      active.on('enterNode', handleEnterNode);
+      active.on('leaveNode', handleLeaveNode);
+      active.on('afterRender', handleAfterRender);
+      return () => {
+        active.off('clickNode', handleClickNode);
+        active.off('enterNode', handleEnterNode);
+        active.off('leaveNode', handleLeaveNode);
+        active.off('afterRender', handleAfterRender);
+      };
+    };
+    const unsubscribe = listen(renderer);
 
     const resizeObserver =
       typeof ResizeObserver === 'undefined'
@@ -253,10 +298,7 @@ export function SigmaGraph({
 
     return () => {
       resizeObserver?.disconnect();
-      renderer.off('clickNode', handleClickNode);
-      renderer.off('enterNode', handleEnterNode);
-      renderer.off('leaveNode', handleLeaveNode);
-      renderer.off('afterRender', handleAfterRender);
+      unsubscribe();
       if (overlayCanvasRef.current) {
         renderer.killLayer('graphOverlay');
         overlayCanvasRef.current = null;
@@ -273,15 +315,24 @@ export function SigmaGraph({
   }, [hoveredNodeKey, overlayGraph, searchMatchKeys, selectedNodeKey]);
 
   const handleZoomIn = () => {
-    void rendererRef.current?.getCamera().zoomIn();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedZoom();
+    else void renderer?.getCamera().zoomIn();
   };
 
   const handleZoomOut = () => {
-    void rendererRef.current?.getCamera().zoomOut();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedUnzoom();
+    else void renderer?.getCamera().zoomOut();
   };
 
   const handleFitGraph = () => {
-    void rendererRef.current?.getCamera().reset();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedReset();
+    else void renderer?.getCamera().reset();
   };
 
   const handleFocusSelection = () => {
