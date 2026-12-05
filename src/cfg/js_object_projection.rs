@@ -69,7 +69,7 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
                 if refs.other.len() < 3 && !is_property_read(node) {
                     refs.other.push(node);
                 }
-                if let Some((decl, pattern)) = declarator(node) {
+                if let Some((decl, pattern)) = declarator(node, code) {
                     refs.binding = Some((node, decl, pattern));
                 }
             }
@@ -97,7 +97,7 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
         .collect()
 }
 
-fn declarator(node: Node) -> Option<(Node, Node)> {
+fn declarator<'t>(node: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Node<'t>)> {
     let parent = node.parent()?;
     let pattern = match parent.fkind() {
         "object_pattern" => parent,
@@ -108,8 +108,9 @@ fn declarator(node: Node) -> Option<(Node, Node)> {
     (decl.fkind() == "variable_declarator"
         && decl.child_by_field_name("name") == Some(pattern)
         && decl.parent()?.child_by_field_name("kind")?.fkind() == "const"
-        && decl.parent()?.parent()?.fkind() != "export_statement")
-        .then_some((decl, pattern))
+        && (decl.parent()?.parent()?.fkind() != "export_statement"
+            || super::js_http_context::export_used_only_here(node_str(node, code)?)))
+    .then_some((decl, pattern))
 }
 
 fn resolve<'t, 'c>(
@@ -131,6 +132,11 @@ fn resolve<'t, 'c>(
             let (binding, decl, pattern) = refs.binding?;
             let init = decl.child_by_field_name("value")?;
             let scope = decl.parent()?.parent()?;
+            let scope = if scope.fkind() == "export_statement" {
+                scope.parent()?
+            } else {
+                scope
+            };
             if init.end_byte() >= expr.start_byte()
                 || scope.start_byte() > expr.start_byte()
                 || scope.end_byte() < expr.end_byte()

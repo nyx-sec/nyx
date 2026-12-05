@@ -6,7 +6,7 @@ use super::js_host_guard::RequestData;
 use super::js_http_route_proof::JsHttpAdapter;
 use crate::labels::Kind;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -25,11 +25,18 @@ type FileContracts = BTreeMap<String, HttpContract>;
 #[derive(Debug, Default)]
 pub struct JsHttpContracts {
     files: BTreeMap<PathBuf, Arc<FileContracts>>,
+    // Exports with object initializers whose identities never leave the
+    // defining module through a selected import or re-export.
+    local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
 }
 
 impl JsHttpContracts {
-    fn new(files: BTreeMap<PathBuf, FileContracts>) -> Self {
+    fn new(
+        files: BTreeMap<PathBuf, FileContracts>,
+        local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
+    ) -> Self {
         Self {
+            local_objects,
             files: files
                 .into_iter()
                 .map(|(path, entries)| (path, Arc::new(entries)))
@@ -57,34 +64,50 @@ impl JsHttpContracts {
                 (path.as_os_str().as_encoded_bytes(), handlers)
             })
             .collect();
-        crate::summary::deps::fp_value(&ordered)
+        let objects: Vec<_> = self
+            .local_objects
+            .iter()
+            .map(|(path, names)| (path.as_os_str().as_encoded_bytes(), names.as_ref()))
+            .collect();
+        crate::summary::deps::fp_value(&(ordered, objects))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty()
+        self.files.is_empty() && self.local_objects.is_empty()
     }
 }
 
 thread_local! {
+    static LOCAL_OBJECTS: RefCell<Option<Arc<BTreeSet<String>>>> = const { RefCell::new(None) };
     static FILE_CONTRACTS: RefCell<Option<Arc<FileContracts>>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct JsHttpRequestScope(Option<Arc<FileContracts>>);
+pub(crate) struct JsHttpRequestScope(Option<Arc<FileContracts>>, Option<Arc<BTreeSet<String>>>);
 
 impl JsHttpRequestScope {
     pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
-        let contracts = project.and_then(|project| {
-            let canonical = path.canonicalize().ok()?;
-            project.files.get(&canonical).cloned()
-        });
-        Self(FILE_CONTRACTS.replace(contracts))
+        let path = project.and_then(|_| path.canonicalize().ok());
+        let canonical = project.zip(path.as_ref());
+        let contracts = canonical.and_then(|(p, file)| p.files.get(file)).cloned();
+        let objects = canonical
+            .and_then(|(p, file)| p.local_objects.get(file))
+            .cloned();
+        Self(
+            FILE_CONTRACTS.replace(contracts),
+            LOCAL_OBJECTS.replace(objects),
+        )
     }
 }
 
 impl Drop for JsHttpRequestScope {
     fn drop(&mut self) {
         FILE_CONTRACTS.replace(self.0.take());
+        LOCAL_OBJECTS.replace(self.1.take());
     }
+}
+
+pub(super) fn export_used_only_here(name: &str) -> bool {
+    LOCAL_OBJECTS.with_borrow(|objects| objects.as_ref().is_some_and(|all| all.contains(name)))
 }
 
 pub(super) fn request_data(node: Node, code: &[u8]) -> Option<RequestData> {
@@ -414,7 +437,6 @@ pub(crate) fn collect_contracts(
         JsHttpHandler, JsHttpRouteProof, JsKoaRouterMount, collect_js_http_route_inventory,
     };
     use rayon::prelude::*;
-    use std::collections::BTreeSet;
 
     type Target = (PathBuf, String);
     struct FileEvidence {
@@ -422,8 +444,14 @@ pub(crate) fn collect_contracts(
         routes: Vec<(Target, HttpContract, JsHttpRouteProof)>,
         mounts: Vec<(PathBuf, JsKoaRouterMount)>,
         unproved: BTreeSet<Target>,
+        objects: BTreeSet<String>,
+        imported: BTreeSet<Target>,
     }
 
+    // Computed module loads and unavailable source files leave the set of
+    // clients open. They must not serve as evidence for a local projection.
+    let unresolved = std::sync::atomic::AtomicBool::new(false);
+    let unknown_client = || unresolved.store(true, std::sync::atomic::Ordering::Relaxed);
     let selected: BTreeSet<_> = paths
         .iter()
         .filter(|path| {
@@ -432,7 +460,7 @@ pub(crate) fn collect_contracts(
                 Some("javascript" | "typescript" | "tsx")
             )
         })
-        .filter_map(|path| path.canonicalize().ok())
+        .filter_map(|path| path.canonicalize().inspect_err(|_| unknown_client()).ok())
         .collect();
     let resolve = |path: &Path, specifier: &str| {
         let resolved = modules
@@ -445,16 +473,28 @@ pub(crate) fn collect_contracts(
     let chunks: Vec<FileEvidence> = selected
         .par_iter()
         .filter_map(|path| {
-            let bytes = std::fs::read(path).ok()?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            if !["import", "require", "export"]
-                .iter()
-                .any(|word| text.contains(word))
+            let bytes = std::fs::read(path).inspect_err(|_| unknown_client()).ok()?;
+            let text = std::str::from_utf8(&bytes)
+                .inspect_err(|_| unknown_client())
+                .ok()?;
+            if ![
+                "import", "require", "export", "eval", "Function", "module", "\\",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
             {
                 return None;
             }
-            let tree = crate::ast::js_http_route_tree(&bytes, path, root)?;
+            let Some(tree) = crate::ast::js_http_route_tree(&bytes, path, root) else {
+                unknown_client();
+                return None;
+            };
             let root = tree.root_node();
+            if root.has_error() {
+                unknown_client();
+            }
+            let objects = super::js_export_uses::object_exports(root, &bytes);
+            let mut imported = BTreeSet::new();
             let inventory = collect_js_http_route_inventory(root, &bytes);
             let mut routes = Vec::new();
             let mut registered_imports = BTreeSet::new();
@@ -492,8 +532,19 @@ pub(crate) fn collect_contracts(
             let mut unproved = BTreeSet::new();
             for import in crate::resolve::walk_js_root_imports(root, &bytes) {
                 let Some(target) = resolve(path, &import.source_spec) else {
+                    if !import.source_spec.starts_with("node:") {
+                        unknown_client();
+                    }
                     continue;
                 };
+                imported.insert((
+                    target.clone(),
+                    if import.exported == "*" || import.exported == "default" {
+                        String::new()
+                    } else {
+                        import.exported.clone()
+                    },
+                ));
                 if import.exported == "*"
                     || import.exported == "default"
                     || import.exported.is_empty()
@@ -515,6 +566,9 @@ pub(crate) fn collect_contracts(
             let mut pending = vec![root];
             while let Some(node) = pending.pop() {
                 pending.extend(node.named_children(&mut node.walk()));
+                if super::js_export_uses::opaque_loader(node, &bytes) {
+                    unknown_client();
+                }
                 let specifier = match node.kind() {
                     "export_statement" => node.child_by_field_name("source"),
                     "call_expression"
@@ -528,6 +582,9 @@ pub(crate) fn collect_contracts(
                     }
                     _ => None,
                 };
+                if specifier.is_some_and(|n| n.kind() != "string") {
+                    unknown_client();
+                }
                 let Some(specifier) = specifier.filter(|node| node.kind() == "string") else {
                     continue;
                 };
@@ -536,8 +593,12 @@ pub(crate) fn collect_contracts(
                 };
                 let specifier = raw.trim_matches(['\'', '"']);
                 let Some(target) = resolve(path, specifier) else {
+                    if !specifier.starts_with("node:") {
+                        unknown_client();
+                    }
                     continue;
                 };
+                imported.insert((target.clone(), String::new()));
                 if node.kind() == "export_statement"
                     || !registered_imports
                         .iter()
@@ -551,6 +612,8 @@ pub(crate) fn collect_contracts(
                 routes,
                 mounts,
                 unproved,
+                imported,
+                objects,
             })
         })
         .collect();
@@ -583,7 +646,33 @@ pub(crate) fn collect_contracts(
             files.entry(path).or_default().insert(name, proof);
         }
     }
-    JsHttpContracts::new(files)
+    let mut local_objects = BTreeMap::new();
+    if !unresolved.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut escaped: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
+        for chunk in &chunks {
+            for (path, name) in &chunk.imported {
+                escaped.entry(path).or_default().insert(name);
+            }
+        }
+        for chunk in &chunks {
+            if chunk.objects.is_empty() {
+                continue;
+            }
+            let exports = escaped.get(chunk.path.as_path());
+            let names: BTreeSet<_> = chunk
+                .objects
+                .iter()
+                .filter(|name| {
+                    !exports.is_some_and(|used| used.contains("") || used.contains(name.as_str()))
+                })
+                .cloned()
+                .collect();
+            if !names.is_empty() {
+                local_objects.insert(chunk.path.clone(), Arc::new(names));
+            }
+        }
+    }
+    JsHttpContracts::new(files, local_objects)
 }
 
 fn merge_contract<K: Ord>(

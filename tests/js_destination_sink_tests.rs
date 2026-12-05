@@ -225,3 +225,42 @@ app.get('/preview', (req, res) => {
         Cap::SSRF,
     );
 }
+
+#[test]
+fn imported_payload_fields_are_affected_by_external_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"
+export const settings = {local: {endpoint: process.env.HOST, token: 'none'}};
+export function send() {
+    const {local} = settings;
+    return fetch(local.endpoint, {headers: {Authorization: local.token}});
+}
+"#;
+    std::fs::write(dir.path().join("config.ts"), source).unwrap();
+    for (client, expected) in [
+        ("import {send} from './config'; send();", false),
+        (
+            "import {settings, send} from './config'; settings.local.token = process.env.CLIENT_SECRET; send();",
+            true,
+        ),
+        (
+            "const load = require; const access = load('./config'); access.settings.local.token = process.env.CLIENT_SECRET; access.send();",
+            true,
+        ),
+        (
+            "import * as fs from 'node:fs'; import {send} from './config'; fs.statSync('.'); send();",
+            false,
+        ),
+    ] {
+        std::fs::write(dir.path().join("client.ts"), client).unwrap();
+        let results = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert_eq!(
+            results.iter().any(|d| d.path.ends_with("config.ts")
+                && d.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::DATA_EXFIL.bits() != 0)),
+            expected,
+            "{client}"
+        );
+    }
+}
