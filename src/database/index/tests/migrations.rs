@@ -61,6 +61,7 @@ fn populate_project(
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         make_test_ssa_summary(),
     )];
     idx.replace_ssa_summaries_for_file(&f, &hash, &ssa_sums)
@@ -389,6 +390,7 @@ fn missing_ssa_namespace_column_triggers_recreate() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         make_test_ssa_summary(),
     )];
     // This would fail if the namespace column doesn't exist
@@ -649,6 +651,7 @@ fn version_reset_wipes_all_projects() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         make_test_ssa_summary(),
     )];
     idx1.replace_ssa_summaries_for_file(&f1, &hash1, &sums1)
@@ -665,6 +668,7 @@ fn version_reset_wipes_all_projects() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        None,
         make_test_ssa_summary(),
     )];
     idx2.replace_ssa_summaries_for_file(&f2, &hash2, &sums2)
