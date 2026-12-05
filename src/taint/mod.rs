@@ -1007,6 +1007,8 @@ fn containment_order(bodies: &[BodyCfg]) -> Vec<usize> {
     order
 }
 
+type ScopeSeed = HashMap<ssa_transfer::BindingKey, domain::VarTaint>;
+
 /// Build the lexical-scope seed map for a non-toplevel body.
 ///
 /// A body's `global_seed` ancestor lookup
@@ -1029,12 +1031,8 @@ fn containment_order(bodies: &[BodyCfg]) -> Vec<usize> {
 /// parent map is returned unchanged with no clone.
 fn seed_for_nested_body<'a>(
     parent_id: BodyId,
-    body_exit_states: &'a HashMap<
-        BodyId,
-        HashMap<ssa_transfer::BindingKey, crate::taint::domain::VarTaint>,
-    >,
-) -> Option<std::borrow::Cow<'a, HashMap<ssa_transfer::BindingKey, crate::taint::domain::VarTaint>>>
-{
+    body_exit_states: &'a HashMap<BodyId, ScopeSeed>,
+) -> Option<std::borrow::Cow<'a, ScopeSeed>> {
     let parent_exit = body_exit_states.get(&parent_id);
     if parent_id == BodyId(0) {
         // Depth-1 body: the parent IS the top level, so its exit already
@@ -1050,6 +1048,51 @@ fn seed_for_nested_body<'a>(
         (None, Some(t)) => Some(std::borrow::Cow::Borrowed(t)),
         (None, None) => None,
     }
+}
+
+/// A formal gets its value from its caller. An outer binding of the same
+/// name cannot seed it, or a closure that captures it.
+fn lexical_seed_for_body<'a>(
+    body: &BodyCfg,
+    file: &FileCfg,
+    lang: Lang,
+    exits: &'a HashMap<BodyId, ScopeSeed>,
+) -> Option<std::borrow::Cow<'a, ScopeSeed>> {
+    let parent = body.meta.parent_body_id?;
+    let mut seed = seed_for_nested_body(parent, exits)?;
+    if seed.is_empty() || !matches!(lang, Lang::JavaScript | Lang::TypeScript) {
+        return Some(seed);
+    }
+
+    // The seed has two possible owners: the direct parent and the top
+    // level. A binding declared in this body shadows either owner. A
+    // formal in an intervening function shadows only the top-level entry.
+    let mut nearest_formals = HashMap::new();
+    let scopes = std::iter::successors(Some(body), |scope| {
+        file.bodies.get(scope.meta.parent_body_id?.0 as usize)
+    });
+    for scope in scopes.take_while(|scope| scope.meta.parent_body_id.is_some()) {
+        for name in scope
+            .meta
+            .params
+            .iter()
+            .chain(scope.meta.param_destructured_fields.iter().flatten())
+        {
+            nearest_formals
+                .entry(name.as_str())
+                .or_insert(scope.meta.id);
+        }
+    }
+    let hidden = |key: &ssa_transfer::BindingKey| {
+        let name = key.name.split('.').next().unwrap_or(&key.name);
+        nearest_formals
+            .get(name)
+            .is_some_and(|&owner| owner == body.meta.id || key.body_id == BodyId(0))
+    };
+    if seed.keys().any(hidden) {
+        seed.to_mut().retain(|key, _| !hidden(key));
+    }
+    Some(seed)
 }
 
 /// Build a `var_name → TypeKind` map from a body's optimised SSA + type-fact
@@ -1821,10 +1864,7 @@ fn analyse_multi_body(
         // seed so the `global_seed` ancestor lookup's `BodyId(0)` leg can
         // reach globals written by sibling top-level functions (see
         // [`seed_for_nested_body`]).
-        let parent_seed_owned = body
-            .meta
-            .parent_body_id
-            .and_then(|pid| seed_for_nested_body(pid, &body_exit_states));
+        let parent_seed_owned = lexical_seed_for_body(body, file_cfg, lang, &body_exit_states);
         let parent_seed = parent_seed_owned.as_deref();
         let parent_var_types = body
             .meta
@@ -2099,10 +2139,8 @@ fn analyse_multi_body(
                 // `body_exit_states[BodyId(0)]` holds the freshest
                 // `current_seed` (updated above, and per-body under
                 // Gauss-Seidel).
-                let parent_seed_owned = body
-                    .meta
-                    .parent_body_id
-                    .and_then(|pid| seed_for_nested_body(pid, &body_exit_states));
+                let parent_seed_owned =
+                    lexical_seed_for_body(body, file_cfg, lang, &body_exit_states);
                 let parent_seed = parent_seed_owned.as_deref();
                 let parent_var_types = body
                     .meta

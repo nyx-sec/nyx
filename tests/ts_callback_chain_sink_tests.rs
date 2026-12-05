@@ -114,3 +114,41 @@ app.get('/direct', immediate);
         }
     }
 }
+
+#[test]
+fn formals_shadow_same_named_globals_in_callbacks() {
+    let cases = [
+        (
+            "function run(state, res) { register(() => res.redirect(state)); }\nrun('/fixed', res);",
+            vec![],
+        ),
+        (
+            "function run(state, res) { function nested() { register(() => res.redirect(state)); } nested(); }\nrun('/fixed', res);",
+            vec![],
+        ),
+        (
+            "function run(res) { register(() => res.redirect(state)); }\nrun(res);",
+            vec![2],
+        ),
+        (
+            "function run(state, res) { res.redirect(state); }\nrun(state, res);",
+            vec![3],
+        ),
+    ];
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        for (source, expected) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let code = format!("const state = window.location.hash;\n{source}");
+            std::fs::write(dir.path().join(format!("handler.{ext}")), code).unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            let lines: Vec<_> = findings
+                .iter()
+                .filter(|diag| diag.id.starts_with("taint-open-redirect"))
+                .map(|diag| diag.line)
+                .collect();
+            assert_eq!(&lines, expected, "{ext}: {source}");
+        }
+    }
+}
