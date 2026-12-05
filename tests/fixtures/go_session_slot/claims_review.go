@@ -81,3 +81,14 @@ func replacedHeader(r *http.Request, s *sess.Session, issued string) {
 	d := t.Claims.(tok.MapClaims)
 	s.Values["stored"] = d["a"]
 }
+
+func checkedMap(r *http.Request, s *sess.Session) {
+	token, _, _ := tok.NewParser().ParseUnverified(r.FormValue("packet"), tok.MapClaims{})
+	m := token.Claims.(tok.MapClaims)
+	memo := make(map[string]interface{})
+	memo["seen"] = m["display"]
+	if memo["seen"] != "scheduled" {
+		return
+	}
+	s.Values["label"] = m["display"]
+}

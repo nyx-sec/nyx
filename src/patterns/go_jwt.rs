@@ -490,6 +490,7 @@ fn declared_before(value: Node, read: Node) -> bool {
 pub(crate) fn unverified_map_input(
     holder: Node,
     code: &[u8],
+    session_slot: impl Fn(Node) -> bool,
     accepts: impl FnOnce(&ClaimInput) -> bool,
 ) -> Option<()> {
     let scope = outer_function(holder)?;
@@ -595,14 +596,14 @@ pub(crate) fn unverified_map_input(
             return None;
         }
         // A local copy can be authenticated or compared with a trusted
-        // value before the store. Only allow prior direct map-slot writes.
+        // value before the store. Only allow prior direct session writes.
         let values = lookup.parent()?;
         let stmt = values.parent()?;
         let targets = list_items(stmt.child_by_field_name("left")?);
         if values.kind() != "expression_list"
             || stmt.child_by_field_name("right") != Some(values)
             || stmt.kind() != "assignment_statement"
-            || !matches!(targets.as_slice(), [target] if target.kind() == "index_expression")
+            || !matches!(targets.as_slice(), [target] if session_slot(*target))
         {
             return None;
         }

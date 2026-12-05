@@ -4,6 +4,15 @@ use crate::cfg::{AstMeta, helpers::has_call_descendant};
 use crate::patterns::go_jwt::{ClaimInput, unverified_map_input};
 
 impl<'t> Model<'_, 't> {
+    fn session_values(&self, index: Node<'t>) -> Option<Node<'t>> {
+        let map = index.child_by_field_name("operand")?;
+        (index.kind() == "index_expression"
+            && map.kind() == "selector_expression"
+            && node_str(map.child_by_field_name("field")?, self.code)? == "Values"
+            && self.kind(map.child_by_field_name("operand")?, 0) == Kind::Session)
+            .then_some(map)
+    }
+
     pub(super) fn session_store(&self, stmt: Node<'t>, info: &NodeInfo) -> Option<NodeInfo> {
         if stmt.kind() != "assignment_statement"
             || stmt
@@ -15,14 +24,7 @@ impl<'t> Model<'_, 't> {
             return None;
         }
         let index = unwrap(stmt.child_by_field_name("left")?);
-        let map = index.child_by_field_name("operand")?;
-        if index.kind() != "index_expression"
-            || map.kind() != "selector_expression"
-            || node_str(map.child_by_field_name("field")?, self.code)? != "Values"
-            || self.kind(map.child_by_field_name("operand")?, 0) != Kind::Session
-        {
-            return None;
-        }
+        let map = self.session_values(index)?;
         let key = unwrap(index.child_by_field_name("index")?);
         let (callee, input) = if literal_string(key) {
             let value = unwrap(stmt.child_by_field_name("right")?);
@@ -33,9 +35,12 @@ impl<'t> Model<'_, 't> {
             {
                 return None;
             }
-            unverified_map_input(holder, self.code, |input| {
-                self.request_token_bytes(input.raw, input, 0)
-            })?;
+            unverified_map_input(
+                holder,
+                self.code,
+                |index| self.session_values(index).is_some(),
+                |input| self.request_token_bytes(input.raw, input, 0),
+            )?;
             ("__go_session_claim__", node_str(holder, self.code)?)
         } else {
             if !self.eligible_key(key, 0) {
