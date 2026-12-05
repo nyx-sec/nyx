@@ -423,6 +423,9 @@ pub struct CallMeta {
     /// Assignment reads only a standard numeric or boolean Fetch field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fetch_metadata_read: bool,
+    /// Concrete Go method receiver established by a declared struct or pointer field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_receiver_type: Option<String>,
     /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

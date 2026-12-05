@@ -862,30 +862,22 @@ pub(super) fn transfer_call(
     {
         None
     } else {
-        #[cfg(feature = "dynamic")]
-        {
-            resolve_callee_typed(
-                transfer,
-                callee,
-                caller_func,
-                info.call.call_ordinal,
-                arity_hint,
-                *receiver,
-            )
-        }
-
-        #[cfg(not(feature = "dynamic"))]
-        {
-            resolve_callee_typed(
-                transfer,
-                callee,
-                caller_func,
-                info.call.call_ordinal,
-                arity_hint,
-                *receiver,
-                info.call.receiver_decl_class.as_deref(),
-            )
-        }
+        let receiver_type = info.call.go_receiver_type.as_deref().or_else(|| {
+            crate::taint::ssa_transfer::calls::resolve::receiver_type_prefix(transfer, *receiver)
+        });
+        resolve_callee_full(
+            transfer,
+            callee,
+            caller_func,
+            info.call.call_ordinal,
+            arity_hint,
+            receiver_type,
+            #[cfg(not(feature = "dynamic"))]
+            ReceiverDecl {
+                class: info.call.receiver_decl_class.as_deref(),
+                dispatch: false,
+            },
+        )
     };
 
     if transfer.lang == Lang::Python

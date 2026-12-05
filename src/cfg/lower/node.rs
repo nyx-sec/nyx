@@ -1241,6 +1241,20 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
+            if matches!(lang, "javascript" | "typescript" | "tsx")
+                && gate_callee_text.ends_with(".redirect")
+                && call_ast == Some(cn)
+                && !matches.iter().any(|gate| {
+                    matches!(gate.label, DataLabel::Sink(caps) if caps.contains(Cap::OPEN_REDIRECT))
+                })
+                && js_http_route_proof::session_fields::is_session_redirect(cn, code)
+            {
+                matches.push(crate::labels::GateMatch {
+                    label: DataLabel::Sink(Cap::OPEN_REDIRECT),
+                    payload_args: &[0],
+                    object_destination_fields: &[],
+                });
+            }
             if lang == "go"
                 && matches!(gate_callee_text.rsplit('.').next(), Some("Set" | "Add"))
                 && go_http::redirects_response(cn, code).is_some()
@@ -3324,6 +3338,7 @@ pub(in crate::cfg) fn push_node<'a>(
             js_response_query: None,
             page_markup,
             fetch_metadata_read: false,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
@@ -3490,6 +3505,7 @@ pub(in crate::cfg) fn push_node<'a>(
             js_response_query: None,
             page_markup,
             fetch_metadata_read: false,
+            go_receiver_type: None,
             go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },

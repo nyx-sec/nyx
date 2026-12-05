@@ -105,11 +105,13 @@ pub(crate) use calls::local_names::{
     FuncNameIndex, LocalNameIndexGuard, resolve_local_func_key, resolve_local_func_key_query,
     split_qualifier,
 };
-pub(super) use calls::resolve::ResolveMemoScope;
-use calls::resolve::resolve_callee_hinted;
-use calls::resolve::resolve_callee_typed;
 #[cfg(not(feature = "dynamic"))]
-use calls::resolve::{ReceiverDecl, resolve_callee_full};
+use calls::resolve::ReceiverDecl;
+pub(super) use calls::resolve::ResolveMemoScope;
+use calls::resolve::resolve_callee_full;
+use calls::resolve::resolve_callee_hinted;
+#[cfg(not(feature = "dynamic"))]
+use calls::resolve::resolve_callee_typed;
 use calls::resolved_summary::{
     ResolvedSummary, effective_param_sanitizer, merge_resolved_summaries_fanout,
 };

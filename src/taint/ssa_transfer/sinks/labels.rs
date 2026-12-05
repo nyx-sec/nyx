@@ -55,17 +55,6 @@ pub(in crate::taint::ssa_transfer) fn resolve_sink_info(
     } else {
         Some(info.call.arg_uses.len())
     };
-    #[cfg(feature = "dynamic")]
-    let primary = info
-        .call
-        .callee
-        .as_ref()
-        .filter(|_| info.call.callee_nesting != CalleeNesting::Hoisted)
-        .and_then(|c| {
-            resolve_callee_hinted(transfer, c, caller_func, info.call.call_ordinal, arity_hint)
-        });
-
-    #[cfg(not(feature = "dynamic"))]
     let primary = info
         .call
         .callee
@@ -78,7 +67,8 @@ pub(in crate::taint::ssa_transfer) fn resolve_sink_info(
                 caller_func,
                 info.call.call_ordinal,
                 arity_hint,
-                None,
+                info.call.go_receiver_type.as_deref(),
+                #[cfg(not(feature = "dynamic"))]
                 ReceiverDecl {
                     class: info.call.receiver_decl_class.as_deref(),
                     // Only Java can dispatch without an explicit receiver class.
