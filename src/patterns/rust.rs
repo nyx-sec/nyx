@@ -396,7 +396,7 @@ fn resolves_to_std_path(
                             | (StandardPath::String, "String")
                             | (StandardPath::Vector, "Vec")
                     ) && tail.is_empty()
-                        && !bytes.windows(19).any(|s| s == b"no_implicit_prelude"))
+                        && !prelude_disabled(node, bytes))
                     || external_std_path(node, bytes, head, tail, target, scope);
             }
         }
@@ -405,6 +405,44 @@ fn resolves_to_std_path(
         };
         node = parent;
     }
+}
+
+// A mention in a comment or string does not change identifier lookup.
+fn prelude_disabled(site: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    const ATTR: &[u8] = b"no_implicit_prelude";
+    if !bytes.windows(ATTR.len()).any(|s| s == ATTR) {
+        return false;
+    }
+    let disables = |item: tree_sitter::Node<'_>| {
+        let attr = item.named_child(0)?;
+        let name = attr
+            .named_child(0)?
+            .utf8_text(bytes)
+            .ok()?
+            .trim_start_matches("r#");
+        Some(
+            name == "no_implicit_prelude"
+                || (name == "cfg_attr"
+                    && attr.utf8_text(bytes).ok()?.contains("no_implicit_prelude")),
+        )
+    };
+    for node in std::iter::successors(Some(site), |n| n.parent()) {
+        if module_scope(node)
+            && node
+                .named_children(&mut node.walk())
+                .any(|item| item.kind() == "inner_attribute_item" && disables(item) == Some(true))
+        {
+            return true;
+        }
+        if node.kind() == "mod_item"
+            && std::iter::successors(node.prev_named_sibling(), |n| n.prev_named_sibling())
+                .take_while(|n| n.is_extra() || n.kind() == "attribute_item")
+                .any(|item| !item.is_extra() && disables(item) == Some(true))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn namespace_item<'tree>(
@@ -506,6 +544,18 @@ fn type_path(ty: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
 #[path = "rust_vector_init.rs"]
 mod vector_init;
 
+fn usize_literal(n: Node, bytes: &[u8]) -> Option<u128> {
+    if n.kind() != "integer_literal" {
+        return None;
+    }
+    let text = n.utf8_text(bytes).ok()?;
+    let value = text.strip_suffix("usize").unwrap_or(text);
+    if value.contains(['i', 'u']) {
+        return None;
+    }
+    crate::patterns::rust_cast::parse_int_literal(value)
+}
+
 /// Only scalars and nonempty arrays of them require initialized bytes here.
 fn requires_initialized_bytes(
     mut ty: tree_sitter::Node<'_>,
@@ -516,19 +566,8 @@ fn requires_initialized_bytes(
         let Some(len) = ty.child_by_field_name("length") else {
             return false;
         };
-        if len.kind() != "integer_literal"
-            || !len
-                .utf8_text(bytes)
-                .ok()
-                .and_then(|literal| {
-                    let number = literal.strip_suffix("usize").unwrap_or(literal);
-                    if number.contains(['u', 'i']) {
-                        return None;
-                    }
-                    crate::patterns::rust_cast::parse_int_literal(number)
-                })
-                .is_some_and(|n| n > 0)
-        {
+        // With overflowing literals enabled a large array bound can truncate to zero.
+        if !usize_literal(len, bytes).is_some_and(|n| n as u16 != 0) {
             return false;
         }
         let Some(element) = ty.child_by_field_name("element") else {
