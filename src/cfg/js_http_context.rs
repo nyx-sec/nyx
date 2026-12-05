@@ -478,7 +478,17 @@ pub(crate) fn collect_contracts(
                 .inspect_err(|_| unknown_client())
                 .ok()?;
             if ![
-                "import", "require", "export", "eval", "Function", "module", "\\",
+                "import",
+                "require",
+                "export",
+                "eval",
+                "Function",
+                "module",
+                "getBuiltinModule",
+                "mainModule",
+                "process",
+                "global",
+                "\\",
             ]
             .iter()
             .any(|word| text.contains(word))
@@ -531,20 +541,23 @@ pub(crate) fn collect_contracts(
                 .collect();
             let mut unproved = BTreeSet::new();
             for import in crate::resolve::walk_js_root_imports(root, &bytes) {
+                let name = super::js_export_uses::imported_name(&import.exported);
+                // A namespace exposes its loaders through computed keys too.
+                if matches!(import.source_spec.as_str(), "module" | "node:module") {
+                    if import.local.is_empty() || matches!(name, "isBuiltin" | "builtinModules") {
+                        continue;
+                    }
+                    unknown_client();
+                } else if import.source_spec == "node:process" && name.is_empty() {
+                    unknown_client();
+                }
                 let Some(target) = resolve(path, &import.source_spec) else {
                     if !import.source_spec.starts_with("node:") {
                         unknown_client();
                     }
                     continue;
                 };
-                imported.insert((
-                    target.clone(),
-                    if import.exported == "*" || import.exported == "default" {
-                        String::new()
-                    } else {
-                        import.exported.clone()
-                    },
-                ));
+                imported.insert((target.clone(), name.to_owned()));
                 if import.exported == "*"
                     || import.exported == "default"
                     || import.exported.is_empty()
@@ -570,7 +583,9 @@ pub(crate) fn collect_contracts(
                     unknown_client();
                 }
                 let specifier = match node.kind() {
-                    "export_statement" => node.child_by_field_name("source"),
+                    "export_statement" | "import_require_clause" => {
+                        node.child_by_field_name("source")
+                    }
                     "call_expression"
                         if node
                             .child_by_field_name("function")
@@ -592,6 +607,9 @@ pub(crate) fn collect_contracts(
                     continue;
                 };
                 let specifier = raw.trim_matches(['\'', '"']);
+                if matches!(specifier, "module" | "node:module" | "node:process") {
+                    unknown_client();
+                }
                 let Some(target) = resolve(path, specifier) else {
                     if !specifier.starts_with("node:") {
                         unknown_client();

@@ -248,6 +248,22 @@ export function send() {
             true,
         ),
         (
+            "import {'settings' as record, send} from './config'; record.local.token = process.env.CLIENT_SECRET; send();",
+            true,
+        ),
+        (
+            "import record = require('./config'); record.settings.local.token = process.env.CLIENT_SECRET; record.send();",
+            true,
+        ),
+        (
+            "import * as tools from 'node:module'; const load = tools['createRequire'](import.meta.url); const record = load('./config'); record.settings.local.token = process.env.CLIENT_SECRET; record.send();",
+            true,
+        ),
+        (
+            "import {isBuiltin} from 'node:module'; import {send} from './config'; isBuiltin('fs'); send();",
+            false,
+        ),
+        (
             "import * as fs from 'node:fs'; import {send} from './config'; fs.statSync('.'); send();",
             false,
         ),

@@ -33,6 +33,21 @@ pub(super) fn object_exports(root: Node<'_>, bytes: &[u8]) -> BTreeSet<String> {
     objects
 }
 
+/// A quoted export name denotes the same binding. With an escape we do
+/// not decode, keep the entire namespace live.
+pub(super) fn imported_name(raw: &str) -> &str {
+    let name = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw);
+    if matches!(name, "*" | "default") || name.contains('\\') {
+        ""
+    } else {
+        name
+    }
+}
+
 /// An untracked module lookup can pass the object to another writer.
 pub(super) fn opaque_loader(node: Node<'_>, bytes: &[u8]) -> bool {
     if !matches!(
@@ -44,7 +59,20 @@ pub(super) fn opaque_loader(node: Node<'_>, bytes: &[u8]) -> bool {
     let Some(name) = node.utf8_text(bytes).ok() else {
         return true;
     };
-    if name.contains('\\') || matches!(name, "eval" | "Function" | "createRequire" | "module") {
+    if node.kind() != "property_identifier" && matches!(name, "process" | "globalThis" | "global") {
+        // A computed access or an alias of an ambient object can retrieve
+        // the module loader. A normal static read such as process.env cannot.
+        return !node.parent().is_some_and(|parent| {
+            parent.kind() == "member_expression"
+                && parent.child_by_field_name("object") == Some(node)
+        });
+    }
+    if name.contains('\\')
+        || matches!(
+            name,
+            "eval" | "Function" | "createRequire" | "module" | "getBuiltinModule" | "mainModule"
+        )
+    {
         return true;
     }
     name == "require"
