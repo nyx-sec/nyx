@@ -1,5 +1,5 @@
 use crate::cfg::fast_kind::FastKind;
-use crate::cfg::helpers::{collect_idents_with_paths, text_of};
+use crate::cfg::helpers::{collect_idents_with_paths, member_expr_text, text_of};
 use tree_sitter::Node;
 
 /// Extract `(field_name, ident_name)` pairs from specified fields of an
@@ -28,7 +28,11 @@ pub(in crate::cfg) fn extract_destination_field_pairs(
     for (key, val_node) in values {
         let mut idents: Vec<String> = Vec::new();
         let mut paths: Vec<String> = Vec::new();
-        collect_idents_with_paths(val_node, code, &mut idents, &mut paths);
+        if matches!(call_node.fkind(), "call_expression" | "new_expression") {
+            collect_js_payload_names(val_node, code, &mut idents, &mut paths);
+        } else {
+            collect_idents_with_paths(val_node, code, &mut idents, &mut paths);
+        }
         if idents.is_empty() && paths.is_empty() {
             // Shorthand `{ url }`: the node is the binding itself.
             if let Some(name) = text_of(val_node, code)
@@ -47,6 +51,36 @@ pub(in crate::cfg) fn extract_destination_field_pairs(
         }
     }
     Some(out)
+}
+
+/// A static member key names a property, while a computed key reads its
+/// expression. Only value references can select an SSA operand of the call.
+fn collect_js_payload_names(
+    node: Node,
+    code: &[u8],
+    names: &mut Vec<String>,
+    paths: &mut Vec<String>,
+) {
+    match node.fkind() {
+        "member_expression" => {
+            if crate::cfg::js_object_projection::reads_literal(node, code) {
+                return;
+            }
+            if let Some(path) = member_expr_text(node, code) {
+                paths.push(path);
+            }
+            if let Some(object) = node.child_by_field_name("object") {
+                collect_js_payload_names(object, code, names, paths);
+            }
+        }
+        "property_identifier" => {}
+        _ if node.named_child_count() == 0 => collect_idents_with_paths(node, code, names, paths),
+        _ => {
+            for child in node.named_children(&mut node.walk()) {
+                collect_js_payload_names(child, code, names, paths);
+            }
+        }
+    }
 }
 
 /// The first destination field of the object-literal argument at

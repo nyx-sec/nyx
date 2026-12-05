@@ -75,6 +75,7 @@ mod js_host_guard;
 mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
+mod js_object_projection;
 #[doc(hidden)]
 pub use js_http_context::JsHttpContracts;
 pub(crate) use js_http_context::{

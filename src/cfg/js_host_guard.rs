@@ -554,7 +554,7 @@ fn frozen_property_value<'t>(read: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     Some(fields.first()?.1)
 }
 
-fn intrinsic_method_input<'t>(
+pub(super) fn intrinsic_method_input<'t>(
     call: Node<'t>,
     builtin: &str,
     method: &str,
@@ -1140,7 +1140,7 @@ fn children(node: Node) -> SmallVec<[Node; 8]> {
         .collect()
 }
 
-fn descendants(root: Node) -> impl Iterator<Item = Node> {
+pub(super) fn descendants(root: Node) -> impl Iterator<Item = Node> {
     let mut pending = vec![root];
     std::iter::from_fn(move || {
         let node = pending.pop()?;

@@ -165,3 +165,63 @@ function unrelated(req, socket) {
 "#;
     assert_marked_sinks(source, "socket.ts", Cap::SSRF);
 }
+
+#[test]
+fn copied_objects_keep_the_selected_payload_field() {
+    assert_marked_sinks(
+        r#"
+const settings = {local: {endpoint: process.env.CONTROL_ENDPOINT, tag: 'preview'}};
+export function preview() {
+    const {local} = settings;
+    fetch('/service', {headers: {label: local.tag}}); // clean
+    fetch('/service', {headers: {label: local.endpoint}}); // report
+}
+const credential = process.env.ACCESS_TOKEN;
+const record = {tag: 'preview', credential: credential};
+const first = record;
+const chosen = first;
+fetch('/service', {headers: {label: chosen.tag}}); // clean
+fetch('/service', {headers: {label: chosen.credential}}); // report
+"#,
+        "outbound.ts",
+        Cap::DATA_EXFIL,
+    );
+}
+
+#[test]
+fn escaped_and_modified_objects_keep_the_payload_flow() {
+    assert_marked_sinks(
+        r#"
+const credential = process.env.ACCESS_TOKEN;
+const record = {tag: 'preview', credential: credential};
+const chosen = record;
+chosen.tag = credential;
+fetch('/service', {headers: {label: chosen.tag}}); // report
+const external = {local: {tag: 'preview', credential: credential}};
+const {local} = external;
+setTag(local, credential);
+fetch('/service', {headers: {label: local.tag}}); // report
+"#,
+        "outbound.ts",
+        Cap::DATA_EXFIL,
+    );
+}
+
+#[test]
+fn member_keys_do_not_read_same_named_local_variables() {
+    assert_marked_sinks(
+        r#"
+const axios = require('axios');
+const app = require('express')();
+app.get('/preview', (req, res) => {
+    const raw = String(req.query.value);
+    const label = raw;
+    const settings = getSettings();
+    axios.request({url: settings.label, data: label}); // clean
+    axios.request({url: label, data: settings.label}); // report
+});
+"#,
+        "route.js",
+        Cap::SSRF,
+    );
+}
