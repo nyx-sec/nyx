@@ -51,3 +51,63 @@ void record_rows(int choice, unsigned char *caller) {
         .collect();
     assert_eq!(found, expected);
 }
+
+#[test]
+fn checks_converted_loop_entry_and_macro_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = r#"
+#include <stdint.h>
+#define advance() (p = origin + 4)
+#define strlen(x) break
+void empty(void) {
+    char origin[16];
+    char *p = origin - 2;
+    for (int i = 0; i < (uint8_t)256; ++i) p[i] = 1;
+}
+void adjusted(void) {
+    char origin[16];
+    char *p = origin - 2;
+    advance();
+    for (int i = 0; i < 4; ++i) p[i] = 1;
+}
+void exited(void) {
+    char origin[16];
+    char *p = origin - 2;
+    for (int i = 0; i < 4; ++i) { strlen(origin); p[i] = 1; }
+}
+void wrapped(void) {
+    char origin[16];
+    char *p = origin - 6;
+    for (uint8_t i = 260; i < 8; ++i) p[i] = 1;
+}
+void counted(void) {
+    char origin[16];
+    char *p = origin - 2;
+    for (int i = 0; i < sizeof(origin) / sizeof(*origin); ++i) p[i] = 1;
+}
+"#;
+    for ext in ["c", "cpp"] {
+        fs::write(dir.path().join(format!("entries.{ext}")), fixture).unwrap();
+    }
+    let mut config = Config::default();
+    config.scanner.verify = false;
+    let findings = scan_no_index(dir.path(), &config).unwrap();
+    let actual: BTreeSet<_> = findings
+        .iter()
+        .filter(|f| f.id == "cfg-buffer-underwrite")
+        .map(|f| {
+            (
+                std::path::Path::new(&f.path)
+                    .extension()
+                    .unwrap()
+                    .to_owned(),
+                f.line,
+            )
+        })
+        .collect();
+    let expected: BTreeSet<_> = ["c", "cpp"]
+        .into_iter()
+        .flat_map(|ext| [24, 29].map(|n| (std::ffi::OsString::from(ext), n)))
+        .collect();
+    assert_eq!(actual, expected);
+}
