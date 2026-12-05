@@ -305,3 +305,87 @@ fn record_redirect_lines(extension: &str, src: &str) -> Vec<u64> {
     lines.dedup();
     lines
 }
+
+#[test]
+fn returned_record_uses_callback_writes() {
+    for ext in ["js", "ts"] {
+        for (helper, call, expected) in [
+            (
+                "function update(value, color) { value.route = color; }",
+                "update(record, req.query.color)",
+                true,
+            ),
+            (
+                "function update(value, color) { value.other = color; }",
+                "update(record, req.query.color)",
+                false,
+            ),
+            (
+                "function update(value, color) { value.route = color; }",
+                "edit?.(record, req.query.color)",
+                true,
+            ),
+            (
+                "function update(value, color) { return value; }",
+                "edit?.(record, req.query.color)",
+                false,
+            ),
+            (
+                "function update(value, color, noise) { value.route = color; }",
+                "edit(record, 'constant', req.query.color)",
+                false,
+            ),
+            ("", "isNaN(record,req.query.color)", false),
+            ("", "Array(record,req.query.color)", false),
+            ("", "clearTimeout(record,req.query.color)", false),
+            (
+                "import { observe as isNaN } from 'observer';",
+                "isNaN(record,req.query.color)",
+                true,
+            ),
+            ("", "plugin?.update?.(record,req.query.color)", true),
+        ] {
+            let src = format!(
+                "import plugin from 'plugin';\nconst app=require('express')();\n{helper}\nfunction make(req,edit) {{\n const record={{route:'fixed',log:{{}}}};\n {call};\n record.log.level='info';\n return record;\n}}\nfunction serve(req,res) {{\n const item=make(req,update);\n res.redirect(item.route);\n}}\napp.get('/scan',serve);"
+            );
+            let src = if call.starts_with("edit") {
+                src
+            } else {
+                src.replace("make(req,update)", "make(req)")
+            };
+            assert_eq!(
+                record_redirect_lines(ext, &src).contains(&12),
+                expected,
+                "{ext}: {src}"
+            );
+        }
+    }
+}
+
+#[test]
+fn returned_record_respects_mutation_order_and_optional_calls() {
+    for ext in ["js", "ts"] {
+        let src = "const app=require('express')();\nfunction fill(dst, color) {dst.route=color;}\nfunction make(color, edit) {\n const rec={route:color,other:'unused'};\n edit?.(rec,'fixed');\n return rec;\n}\nfunction serve(req,res) {\n const color=req.query.color;\n const kept=make(color,null);\n const route=kept.route;\n res.redirect(route);\n const cleared=make(color,fill);\n res.redirect(cleared.route);\n}\napp.get('/scan',serve);";
+        assert_eq!(record_redirect_lines(ext, src), [12], "{ext}");
+        let omitted = "const app=require('express')();
+function make(req, update) {
+ const rec={log:{}, route:req.query.color};
+ update?.(rec, 'fixed'); rec.log.level='info';
+ return rec;
+}
+function serve(req,res) {
+ const kept=make(req);
+ res.redirect(kept.route);
+}
+app.get('/scan',serve);";
+        assert_eq!(record_redirect_lines(ext, omitted), [9], "{ext}");
+    }
+}
+
+#[test]
+fn returned_record_separates_named_inputs() {
+    for ext in ["js", "ts"] {
+        let src = "const app=require('express')();\nfunction make(first,second) {\n const rec={other:second,route:first,log:{}};\n rec.log.level='info';\n return rec;\n}\nfunction serve(req,res) {\n const raw=req.query.color;\n const dirty=make(raw,'blue');\n res.redirect(dirty.route);\n const fixed=make('blue',raw);\n res.redirect(fixed.route);\n}\napp.get('/scan',serve);";
+        assert_eq!(record_redirect_lines(ext, src), [10], "{ext}");
+    }
+}

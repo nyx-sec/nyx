@@ -499,7 +499,7 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
                         );
                     }
                 }
-                crate::cfg::JsRecordInput::Arguments(node) => {
+                crate::cfg::JsRecordInput::Arguments(node, index) => {
                     let Some(&v) = ssa.cfg_node_map.get(&node) else {
                         continue;
                     };
@@ -516,7 +516,11 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
                             .body_graph
                             .as_ref()
                             .map_or(0, |cfg| cfg[node].call.arg_uses.len());
-                        projected_values.extend(args.iter().take(count).flatten().copied());
+                        if let Some(index) = index {
+                            projected_values.extend(args.get(index).into_iter().flatten().copied());
+                        } else {
+                            projected_values.extend(args.iter().take(count).flatten().copied());
+                        }
                     }
                 }
             }
@@ -1094,7 +1098,7 @@ fn extract_inline_return_taint(
                     projected_values
                         .iter()
                         .copied()
-                        .filter(|_| !exact_projection),
+                        .filter(|&projected| projected != rv),
                 ) {
                     let Some(taint) = exit.get(rv) else { continue };
                     if param_values.contains(&rv) {

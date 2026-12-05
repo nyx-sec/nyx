@@ -167,7 +167,7 @@ pub(crate) struct IfArms {
 pub(crate) enum JsRecordInput {
     Value(NodeIndex),
     Binding(NodeIndex, Box<str>),
-    Arguments(NodeIndex),
+    Arguments(NodeIndex, Option<usize>),
 }
 
 /// A same-file call whose local result is consumed through one own data property.

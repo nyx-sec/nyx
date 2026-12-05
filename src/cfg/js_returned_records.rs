@@ -108,7 +108,16 @@ fn initial_fields<'c>(
             fields.insert(key.to_owned(), None);
         } else if static_data(value) {
             objects.insert(key);
-        } else if value.fkind() == "identifier" || field_path(value, code).is_some() {
+        } else if value.fkind() == "identifier" {
+            let Some(name) = node_str(value, code) else {
+                return false;
+            };
+            fields.insert(
+                key.to_owned(),
+                Some(JsRecordInput::Binding(initial, name.into())),
+            );
+            dynamic.push((key, value));
+        } else if field_path(value, code).is_some() {
             dynamic.push((key, value));
         } else {
             // A callback in the initializer could publish a closure over the
@@ -117,19 +126,11 @@ fn initial_fields<'c>(
         }
     }
     if let [(key, value)] = dynamic.as_slice()
-        && matches!(value.fkind(), "identifier" | "member_expression")
+        && value.fkind() == "member_expression"
         && !fields.contains_key(*key)
         && !objects.contains(key)
     {
-        let operand = if value.fkind() == "identifier" {
-            let Some(name) = node_str(*value, code) else {
-                return false;
-            };
-            JsRecordInput::Binding(initial, name.into())
-        } else {
-            JsRecordInput::Value(initial)
-        };
-        fields.insert((*key).to_owned(), Some(operand));
+        fields.insert((*key).to_owned(), Some(JsRecordInput::Value(initial)));
     }
     true
 }
@@ -174,9 +175,8 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
     let mut known = initial_fields(object, code, initial, &mut fields, &mut objects);
     let mut possible = PossibleInputs {
         initial: object,
-        escaped: false,
         inputs: vec![JsRecordInput::Value(initial)],
-        written: HashSet::new(),
+        written: HashMap::new(),
         callbacks: Vec::new(),
     };
     let mut aliases = HashSet::from([record]);
@@ -193,18 +193,24 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         }
         let expr = children(statement).next()?;
         let node = *nodes.get(&span(statement))?;
-        if expr.fkind() == "call_expression"
-            && children(expr.child_by_field_name("arguments")?).any(|arg| {
-                arg.fkind() == "identifier"
-                    && node_str(arg, code).is_some_and(|name| aliases.contains(name))
-            })
-        {
-            known = false;
-            possible.escaped = true;
-            possible
-                .callbacks
-                .push(expr.child_by_field_name("function")?);
-            possible.inputs.push(JsRecordInput::Arguments(node));
+        if expr.fkind() == "call_expression" {
+            let mut record_args = Vec::new();
+            for (index, arg) in children(expr.child_by_field_name("arguments")?).enumerate() {
+                if arg.fkind() == "spread_element" {
+                    return None;
+                }
+                if arg.fkind() == "identifier" && aliases.contains(node_str(arg, code)?) {
+                    record_args.push(index);
+                }
+            }
+            if record_args.is_empty() {
+                return None;
+            }
+            possible.callbacks.push(Callback {
+                callee: expr.child_by_field_name("function")?,
+                node,
+                record_args,
+            });
             continue;
         }
         if expr.fkind() != "assignment_expression" {
@@ -218,7 +224,9 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         {
             return None;
         }
-        possible.written.insert(path[0].to_owned());
+        possible
+            .written
+            .insert(path[0].to_owned(), statement.start_byte());
         possible.inputs.push(JsRecordInput::Value(node));
         let value = expr.child_by_field_name("right")?;
         let simple_value = literal(value)
@@ -245,7 +253,7 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
     if !known {
         fields.clear();
     }
-    if fields.is_empty() && plain_keys(object) && !possible.escaped {
+    if fields.is_empty() && plain_keys(object) && possible.callbacks.is_empty() {
         return None;
     }
     Some(Factory {
@@ -259,10 +267,263 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
 
 struct PossibleInputs<'t> {
     initial: Node<'t>,
-    escaped: bool,
     inputs: Vec<JsRecordInput>,
-    written: HashSet<String>,
-    callbacks: Vec<Node<'t>>,
+    written: HashMap<String, usize>,
+    callbacks: Vec<Callback<'t>>,
+}
+
+struct Callback<'t> {
+    callee: Node<'t>,
+    node: NodeIndex,
+    record_args: Vec<usize>,
+}
+
+fn simple_params<'c>(function: Node, code: &'c [u8]) -> Option<Vec<&'c str>> {
+    let mut seen = HashSet::new();
+    children(function.child_by_field_name("parameters")?)
+        .map(|param| {
+            let ident = match param.fkind() {
+                "identifier" => param,
+                "required_parameter" | "optional_parameter"
+                    if param.child_by_field_name("value").is_none() =>
+                {
+                    param.child_by_field_name("pattern")?
+                }
+                _ => return None,
+            };
+            let name = node_str(ident, code)?;
+            (ident.fkind() == "identifier" && seen.insert(name)).then_some(name)
+        })
+        .collect()
+}
+
+enum CallbackEffect {
+    Observe,
+    Store(Option<JsRecordInput>),
+    Opaque(JsRecordInput),
+}
+
+fn ambient_builtin(name: &str) -> bool {
+    // ECMAScript globals and common host functions. An import or parameter
+    // with the same spelling is resolved before consulting this list.
+    matches!(
+        name,
+        "AggregateError"
+            | "Array"
+            | "ArrayBuffer"
+            | "Atomics"
+            | "BigInt"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "Boolean"
+            | "DataView"
+            | "Date"
+            | "Error"
+            | "EvalError"
+            | "FinalizationRegistry"
+            | "Float16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "Function"
+            | "Infinity"
+            | "Int16Array"
+            | "Int32Array"
+            | "Int8Array"
+            | "Intl"
+            | "Iterator"
+            | "JSON"
+            | "Map"
+            | "Math"
+            | "NaN"
+            | "Number"
+            | "Object"
+            | "Promise"
+            | "Proxy"
+            | "RangeError"
+            | "ReferenceError"
+            | "Reflect"
+            | "RegExp"
+            | "Set"
+            | "SharedArrayBuffer"
+            | "String"
+            | "Symbol"
+            | "SyntaxError"
+            | "TypeError"
+            | "URIError"
+            | "URL"
+            | "URLSearchParams"
+            | "Uint16Array"
+            | "Uint32Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "WeakMap"
+            | "WeakRef"
+            | "WeakSet"
+            | "atob"
+            | "btoa"
+            | "clearImmediate"
+            | "clearInterval"
+            | "clearTimeout"
+            | "decodeURI"
+            | "decodeURIComponent"
+            | "encodeURI"
+            | "encodeURIComponent"
+            | "escape"
+            | "eval"
+            | "globalThis"
+            | "isFinite"
+            | "isNaN"
+            | "parseFloat"
+            | "parseInt"
+            | "undefined"
+            | "unescape"
+    )
+}
+
+impl Callback<'_> {
+    fn inputs(
+        &self,
+        field: &str,
+        factory: Node,
+        site: Node,
+        refs: &HashMap<&str, Vec<Node>>,
+        code: &[u8],
+    ) -> Option<CallbackEffect> {
+        let mut callee = self.callee;
+        let receiver = callee.fkind() == "member_expression";
+        if receiver {
+            callee = callee.child_by_field_name("object")?;
+        }
+        if callee.fkind() != "identifier" {
+            return None;
+        }
+        let mut name = node_str(callee, code)?;
+        let params = simple_params(factory, code)?;
+        if let Some(index) = params.iter().position(|&param| param == name) {
+            let arguments = children(site.child_by_field_name("arguments")?).collect::<Vec<_>>();
+            if arguments.iter().any(|a| a.fkind() == "spread_element") {
+                return None;
+            }
+            let argument = arguments.get(index);
+            if argument.is_none_or(|arg| arg.fkind() == "null") {
+                let optional = if receiver {
+                    self.callee
+                } else {
+                    self.callee.parent()?
+                };
+                return optional
+                    .children(&mut optional.walk())
+                    .any(|token| matches!(token.fkind(), "?." | "optional_chain"))
+                    .then_some(CallbackEffect::Observe);
+            }
+            callee = *argument?;
+            if callee.fkind() != "identifier" {
+                return None;
+            }
+            name = node_str(callee, code)?;
+        }
+        let uses = refs.get(name)?;
+        let mut definition = None;
+        let mut externally_bound = false;
+        for &usage in uses {
+            let parent = usage.parent()?;
+            match parent.fkind() {
+                "function_declaration"
+                    if parent.child_by_field_name("name") == Some(usage)
+                        && definition.is_none() =>
+                {
+                    definition = Some(parent)
+                }
+                "call_expression" if parent.child_by_field_name("function") == Some(usage) => {}
+                "member_expression"
+                    if receiver && parent.child_by_field_name("object") == Some(usage) => {}
+                "arguments" => {}
+                "formal_parameters" | "required_parameter" | "optional_parameter" => {
+                    let scope = if parent.fkind() == "formal_parameters" {
+                        parent.parent()?
+                    } else {
+                        parent.parent()?.parent()?
+                    };
+                    externally_bound |= scope.start_byte() <= callee.start_byte()
+                        && callee.end_byte() <= scope.end_byte();
+                }
+                "import_specifier" => {
+                    externally_bound |= parent
+                        .child_by_field_name("alias")
+                        .is_none_or(|alias| alias == usage);
+                }
+                "import_clause" | "namespace_import" => externally_bound = true,
+                _ => return None,
+            }
+        }
+        if receiver {
+            // A method on an injected or imported receiver has no local body.
+            return (externally_bound && definition.is_none()).then_some(CallbackEffect::Opaque(
+                JsRecordInput::Arguments(self.node, None),
+            ));
+        }
+        let Some(function) = definition else {
+            // Standard globals have their own semantics. An unused argument
+            // to a constructor or a timer cancellation is not a record write.
+            if !externally_bound && ambient_builtin(name) {
+                return None;
+            }
+            return Some(CallbackEffect::Opaque(JsRecordInput::Arguments(
+                self.node, None,
+            )));
+        };
+        // Only a unique module-local function can explain the effects of an
+        // indirect call. A shadowing parameter may designate another target.
+        if function.parent()?.fkind() != "program" || externally_bound {
+            return None;
+        }
+        let params = simple_params(function, code)?;
+        let mut effect = CallbackEffect::Observe;
+        for stmt in children(function.child_by_field_name("body")?) {
+            if stmt.fkind() == "return_statement"
+                && children(stmt).all(|n| {
+                    literal(n)
+                        || (n.fkind() == "identifier"
+                            && node_str(n, code).is_some_and(|name| params.contains(&name)))
+                })
+            {
+                break;
+            }
+            let assignment = children(stmt).next()?;
+            if stmt.fkind() != "expression_statement"
+                || assignment.fkind() != "assignment_expression"
+            {
+                return None;
+            }
+            let (base, path) = field_path(assignment.child_by_field_name("left")?, code)?;
+            let [key] = path.as_slice() else { return None };
+            let base_index = params.iter().position(|&param| param == base)?;
+            // Other receivers may have accessors with arbitrary side effects.
+            if !self.record_args.contains(&base_index) {
+                return None;
+            }
+            let rhs = assignment.child_by_field_name("right")?;
+            let input = if literal(rhs) {
+                None
+            } else {
+                if rhs.fkind() != "identifier" {
+                    return None;
+                }
+                let source = params
+                    .iter()
+                    .position(|&param| Some(param) == node_str(rhs, code))?;
+                let args = self.callee.parent()?.child_by_field_name("arguments")?;
+                children(args)
+                    .nth(source)
+                    .filter(|arg| !literal(*arg))
+                    .map(|_| JsRecordInput::Arguments(self.node, Some(source)))
+            };
+            if *key == field {
+                effect = CallbackEffect::Store(input);
+            }
+        }
+        Some(effect)
+    }
 }
 
 impl PossibleInputs<'_> {
@@ -270,41 +531,16 @@ impl PossibleInputs<'_> {
         &self,
         field: &str,
         code: &[u8],
-        refs: &HashMap<&str, Vec<Node>>,
+        effects: Vec<JsRecordInput>,
     ) -> Option<Vec<JsRecordInput>> {
-        // A known local implementation has its own summary. Only an opaque
-        // callback justifies treating all of its arguments as possible writes.
-        if !self.callbacks.iter().all(|callback| {
-            callback.fkind() == "identifier"
-                && node_str(*callback, code).is_some_and(|name| {
-                    !matches!(
-                        name,
-                        "Object" | "String" | "Number" | "Boolean" | "parseInt" | "parseFloat"
-                    ) && refs.get(name).is_some_and(|uses| {
-                        uses.iter().all(|reference| {
-                            reference.parent().is_some_and(|p| match p.fkind() {
-                                "call_expression" => {
-                                    p.child_by_field_name("function") == Some(*reference)
-                                }
-                                "formal_parameters" | "required_parameter"
-                                | "optional_parameter" | "import_specifier" | "import_clause" => {
-                                    true
-                                }
-                                _ => false,
-                            })
-                        })
-                    })
-                })
-        }) {
-            return None;
-        }
-
-        if self.escaped || self.initial.fkind() == "call_expression" {
-            return Some(self.inputs.clone());
+        if !effects.is_empty() || self.initial.fkind() == "call_expression" {
+            let mut inputs = self.inputs.clone();
+            inputs.extend(effects);
+            return Some(inputs);
         }
         // Only the selected accessor or spread can supply input from this
         // initializer. Another dynamic property would share the same SSA value.
-        if self.written.contains(field) {
+        if self.written.contains_key(field) {
             return None;
         }
         let mut open = false;
@@ -383,6 +619,11 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         }
         pending.extend(n.named_children(&mut n.walk()));
     }
+    // The stack visits sibling subtrees in reverse source order. The indexed
+    // identifier nodes are leaves, so reversing gives a source-ordered list.
+    for uses in refs.values_mut() {
+        uses.reverse();
+    }
     // Top-level function declarations in ordinary browser scripts are writable
     // through the global object. Only resolve a module-local declaration.
     let module = children(root)
@@ -399,6 +640,7 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
         return;
     }
     let mut projected = HashMap::new();
+    let mut member_reads = HashMap::<Span, Vec<(Option<usize>, &str)>>::new();
     for (name, f) in candidates {
         let Some(sites) = refs.get(name) else {
             continue;
@@ -412,12 +654,41 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             continue;
         }
         for &n in sites.iter().filter(|&&n| n != f.name_node) {
-            let Some((stmt, field)) = caller_read(n, &refs, code) else {
+            let Some((stmt, field, reads)) = caller_read(n, &refs, code) else {
                 continue;
             };
-            let (exact, inputs) = if let Some(operand) = f.fields.get(field) {
-                (true, operand.iter().cloned().collect())
-            } else if let Some(inputs) = f.possible.for_field(field, code, &refs) {
+            let mut selected = f.fields.get(field).cloned();
+            let mut effects = Vec::new();
+            let last_write = f.possible.written.get(field).copied().unwrap_or_default();
+            if !f.possible.callbacks.iter().all(|cb| {
+                let effect = n
+                    .parent()
+                    .and_then(|site| cb.inputs(field, f.name_node.parent()?, site, &refs, code));
+                match effect {
+                    Some(CallbackEffect::Observe) => {}
+                    Some(CallbackEffect::Opaque(input)) => effects.push(input),
+                    Some(CallbackEffect::Store(input)) => {
+                        // Only a proven own data field can be replaced exactly.
+                        // An accessor or escaped record keeps its ordinary inputs.
+                        if selected.is_some() && effects.is_empty() {
+                            if cb.callee.start_byte() > last_write {
+                                selected = Some(input);
+                            }
+                        } else {
+                            effects.extend(input);
+                        }
+                    }
+                    None => return false,
+                }
+                true
+            }) {
+                continue;
+            }
+            let (exact, inputs) = if effects.is_empty()
+                && let Some(operand) = selected
+            {
+                (true, operand.into_iter().collect())
+            } else if let Some(inputs) = f.possible.for_field(field, code, effects) {
                 (false, inputs)
             } else {
                 continue;
@@ -425,6 +696,47 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
             for input in &inputs {
                 if let JsRecordInput::Value(node) | JsRecordInput::Binding(node, _) = *input {
                     bodies[f.body].graph[node].js_record_operand = true;
+                }
+            }
+            for read in reads {
+                let Some(object) = read.child_by_field_name("object") else {
+                    continue;
+                };
+                if node_str(object, code) == Some(field) {
+                    continue;
+                }
+                let Some(consumer) = read.parent() else {
+                    continue;
+                };
+                let index = (consumer.fkind() == "arguments")
+                    .then(|| children(consumer).position(|arg| arg == read))
+                    .flatten();
+                let Some(statement) = std::iter::successors(Some(consumer), |n| n.parent())
+                    .find(|n| n.parent().is_some_and(|p| p.fkind() == "statement_block"))
+                else {
+                    continue;
+                };
+                // A static property name is not a read of a same-named local.
+                // Keep real uses elsewhere in the statement, e.g. f(o.x, x).
+                let uses = refs.get(field).map(Vec::as_slice).unwrap_or_default();
+                let first = uses.partition_point(|n| n.start_byte() < statement.start_byte());
+                if uses
+                    .get(first)
+                    .is_none_or(|n| n.end_byte() > statement.end_byte())
+                {
+                    member_reads
+                        .entry(span(statement))
+                        .or_default()
+                        .push((index, field));
+                    if let Some(call) = consumer.parent()
+                        && consumer.fkind() == "arguments"
+                        && call != statement
+                    {
+                        member_reads
+                            .entry(span(call))
+                            .or_default()
+                            .push((index, field));
+                    }
                 }
             }
             projected.insert(
@@ -439,6 +751,17 @@ pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     }
     for body in bodies {
         for n in body.graph.node_weights_mut() {
+            if let Some(reads) = member_reads
+                .get(&n.call.callee_span.unwrap_or(n.ast.span))
+                .or_else(|| member_reads.get(&n.ast.span))
+            {
+                for &(arg, field) in reads {
+                    n.taint.uses.retain(|name| name != field);
+                    if let Some(uses) = arg.and_then(|i| n.call.arg_uses.get_mut(i)) {
+                        uses.retain(|name| name != field);
+                    }
+                }
+            }
             if n.kind == StmtKind::Call
                 && n.taint.defines.is_some()
                 && let Some(projection) = projected.get(&n.ast.span)
@@ -454,7 +777,7 @@ fn caller_read<'t, 'c>(
     function: Node<'t>,
     refs: &HashMap<&str, Vec<Node<'t>>>,
     code: &'c [u8],
-) -> Option<(Node<'t>, &'c str)> {
+) -> Option<(Node<'t>, &'c str, Vec<Node<'t>>)> {
     let call = function.parent()?;
     let decl = call.parent()?;
     let statement = decl.parent()?;
@@ -466,15 +789,16 @@ fn caller_read<'t, 'c>(
     let mut bindings = vec![name];
     let mut visited = HashSet::new();
     let mut field = None;
+    let mut reads = Vec::new();
     while let Some(binding) = bindings.pop() {
         if !visited.insert(binding) {
             return None;
         }
-        for &use_site in refs.get(node_str(binding, code)?)? {
-            if use_site == binding
-                || use_site.start_byte() < scope.start_byte()
-                || use_site.end_byte() > scope.end_byte()
-            {
+        let uses = refs.get(node_str(binding, code)?)?;
+        let start = uses.partition_point(|n| n.start_byte() < scope.start_byte());
+        let end = uses.partition_point(|n| n.end_byte() <= scope.end_byte());
+        for &use_site in &uses[start..end] {
+            if use_site == binding {
                 continue;
             }
             if use_site.start_byte() <= binding.end_byte() {
@@ -492,10 +816,15 @@ fn caller_read<'t, 'c>(
             } else {
                 if parent.fkind() != "member_expression"
                     || parent.child_by_field_name("object") != Some(use_site)
-                    || parent.parent()?.fkind() != "arguments"
+                    || !parent.parent().is_some_and(|consumer| {
+                        consumer.fkind() == "arguments"
+                            || (consumer.fkind() == "variable_declarator"
+                                && consumer.child_by_field_name("value") == Some(parent))
+                    })
                 {
                     return None;
                 }
+                reads.push(parent);
                 let key = node_str(parent.child_by_field_name("property")?, code)?;
                 if field.replace(key).is_some_and(|previous| previous != key) {
                     return None;
@@ -503,5 +832,5 @@ fn caller_read<'t, 'c>(
             }
         }
     }
-    Some((statement, field?))
+    Some((statement, field?, reads))
 }
