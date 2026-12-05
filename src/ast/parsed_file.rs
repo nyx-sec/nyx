@@ -113,6 +113,15 @@ impl<'a> ParsedFile<'a> {
             &source.file_path_str,
             rules_ref,
             cfg.go_mongo_packages.as_deref(),
+            source.lang_slug == "rust"
+                && cfg
+                    .rust_include_paths
+                    .as_ref()
+                    .is_some_and(|paths| !paths.contains(source.path))
+                && cfg
+                    .rust_crate_scopes
+                    .as_ref()
+                    .is_none_or(|scopes| scopes.standard_vector_scope(source.path)),
         );
 
         if source.lang_slug == "cpp"

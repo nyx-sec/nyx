@@ -2432,6 +2432,45 @@ fn fp_guard_c_buffer_literal_src() {
 /// reference parameter, a loop that may stop early, a platform-sized type,
 /// a shadowed name, a macro or a condition that replaces the pointer).
 #[test]
+fn rust_optional_fixed_argument_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"use std::process::Command;
+fn display(req: &Request) {
+    let choice = req.param("view");
+    let word = if choice == "long" { "wide" } else { "small" };
+    let _ = Command::new("ls").args(if choice.is_empty() { vec![] } else { vec![word] }).output();
+}"#;
+    for (file, text) in [
+        ("fixed.rs", source.to_owned()),
+        ("input.rs", source.replace("vec![word]", "vec![choice]")),
+        ("program.rs", source.replace("new(\"ls\")", "new(&choice)")),
+        (
+            "sibling.rs",
+            source.replace(".output()", ".arg(&choice).output()"),
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        found,
+        ["input.rs", "program.rs", "sibling.rs"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
+    );
+}
+
+#[test]
 fn c_buffer_capacity_overflow_and_safe_twins() {
     let dir = fixture_path("c_buffer_capacity");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);

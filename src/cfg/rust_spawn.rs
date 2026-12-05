@@ -47,6 +47,7 @@ pub(in crate::cfg) fn spawn_argv_use(
     extra: Option<&[RuntimeLabelRule]>,
 ) -> Option<ArgvUse> {
     let mut calls: Vec<Node> = Vec::new();
+    let mut macros = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if n.fkind() == "closure_expression" && n.id() != root.id() {
@@ -54,6 +55,8 @@ pub(in crate::cfg) fn spawn_argv_use(
         }
         if n.fkind() == "call_expression" {
             calls.push(n);
+        } else if n.fkind() == "macro_invocation" {
+            macros.push(n);
         }
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
@@ -61,6 +64,7 @@ pub(in crate::cfg) fn spawn_argv_use(
     let mut usage = ArgvUse::NoCommandInput;
     let mut chain_ids = rustc_hash::FxHashSet::default();
     let mut has_fixed_choice = false;
+    let mut has_vector = false;
     for &call in &calls {
         let Some(program) = command_new_program(call, code) else {
             if is_command_new(call, code) {
@@ -68,15 +72,50 @@ pub(in crate::cfg) fn spawn_argv_use(
             }
             continue;
         };
-        if !is_argv_only_program(&program) {
+        let (ids, fixed_choice, vector) = started_chain(call, code)?;
+        has_vector |= vector;
+        // uptime also accepts a file operand on some platforms. Only its
+        // entirely fixed argument lists qualify here.
+        if !(is_argv_only_program(&program)
+            || vector
+                && matches!(
+                    program.as_str(),
+                    "uptime" | "/bin/uptime" | "/usr/bin/uptime"
+                ))
+        {
             return None;
         }
-        let (ids, fixed_choice) = started_chain(call, code)?;
         has_fixed_choice |= fixed_choice;
         if !is_output_only_program(&program) && !fixed_choice {
             usage = ArgvUse::CheckOptions;
         }
         chain_ids.extend(ids);
+    }
+    if has_vector
+        && macros.into_iter().any(|m| {
+            // Only the two lists already inspected by started_chain may conceal
+            // expressions in token trees. A sibling stream argument is separate.
+            let Some(block) = m.parent().filter(|n| n.fkind() == "block") else {
+                return true;
+            };
+            let Some(branch) = block.parent().and_then(|p| {
+                if p.fkind() == "else_clause" {
+                    p.parent()
+                } else {
+                    Some(p)
+                }
+            }) else {
+                return true;
+            };
+            branch.fkind() != "if_expression"
+                || !branch
+                    .parent()
+                    .filter(|n| n.fkind() == "arguments")
+                    .and_then(|a| a.parent())
+                    .is_some_and(|c| chain_ids.contains(&c.id()))
+        })
+    {
+        return None;
     }
     if chain_ids.is_empty() {
         return None;
@@ -182,7 +221,8 @@ fn plain_string_literal(lit: Node, code: &[u8]) -> Option<String> {
 /// starts the process, or `None` when the chain calls anything else before
 /// the start or does not start the process in this expression (it is bound
 /// to a variable or passed on).
-fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
+fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool, bool)> {
+    let mut has_vector = false;
     let mut has_choice = false;
     let mut all_fixed = true;
     let mut ids = vec![new_call.id()];
@@ -203,7 +243,7 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
                 })?;
                 ids.push(call.id());
                 if START_METHODS.contains(&method) {
-                    return (!has_choice || all_fixed).then_some((ids, has_choice));
+                    return (!has_choice || all_fixed).then_some((ids, has_choice, has_vector));
                 }
                 if !ARGV_METHODS.contains(&method) {
                     return None;
@@ -211,10 +251,13 @@ fn started_chain(new_call: Node, code: &[u8]) -> Option<(Vec<usize>, bool)> {
                 if matches!(method, "arg" | "args") {
                     let arg = only_child(call.child_by_field_name("arguments")?)?;
                     if matches!(arg.fkind(), "if_expression" | "match_expression") {
-                        if !crate::cfg::rust_std_names::fixed_command_methods_available()
-                            || !fixed_choice_words(arg, method == "args")
-                        {
-                            return None;
+                        let fixed = crate::cfg::rust_std_names::fixed_command_methods_available()
+                            && fixed_choice_words(arg, method == "args");
+                        if !fixed {
+                            if method != "args" || !fixed_vector_choice(arg, code) {
+                                return None;
+                            }
+                            has_vector = true;
                         }
                         has_choice = true;
                     } else {
@@ -265,6 +308,102 @@ fn fixed_choice_words(expr: Node, array: bool) -> bool {
     }
     crate::cfg::language::rust_value_branch::value_tails(expr).is_some_and(|tails| {
         !tails.is_empty() && tails.into_iter().all(|tail| literal_words(tail, array))
+    })
+}
+
+/// Direct vector literals in both arms of an if. An immutable local word
+/// can select between authored literals without passing request text to argv.
+fn fixed_vector_choice(expr: Node, code: &[u8]) -> bool {
+    if expr.fkind() != "if_expression" || !crate::cfg::rust_std_names::standard_vector_arguments() {
+        return false;
+    }
+    let Some(condition) = expr.child_by_field_name("condition") else {
+        return false;
+    };
+    let mut pending = vec![condition];
+    while let Some(n) = pending.pop() {
+        if matches!(
+            n.fkind(),
+            "macro_invocation" | "closure_expression" | "let_condition" | "let_chain" | "block"
+        ) {
+            return false;
+        }
+        pending.extend(n.named_children(&mut n.walk()));
+    }
+    let Some(yes) = expr.child_by_field_name("consequence").and_then(only_child) else {
+        return false;
+    };
+    let Some(no) = expr
+        .child_by_field_name("alternative")
+        .and_then(only_child)
+        .filter(|n| n.fkind() == "block")
+        .and_then(only_child)
+    else {
+        return false;
+    };
+    [yes, no].into_iter().all(|v| {
+        if v.fkind() != "macro_invocation"
+            || v.child_by_field_name("macro")
+                .and_then(|m| node_str(m, code))
+                != Some("vec")
+        {
+            return false;
+        }
+        let Some(tokens) = v
+            .named_children(&mut v.walk())
+            .find(|n| n.fkind() == "token_tree")
+        else {
+            return false;
+        };
+        let mut cursor = tokens.walk();
+        let mut words = tokens.children(&mut cursor).filter(|n| !n.is_extra());
+        if words.next().is_none_or(|n| n.fkind() != "[") {
+            return false;
+        }
+        let mut need_word = true;
+        for tok in words {
+            match tok.fkind() {
+                "]" => return true,
+                "," if !need_word => need_word = true,
+                "string_literal" | "raw_string_literal" if need_word => need_word = false,
+                "identifier" if need_word && preceding_literal_choice(expr, tok, code) => {
+                    need_word = false
+                }
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
+fn preceding_literal_choice(expr: Node, word: Node, code: &[u8]) -> bool {
+    // A pattern between the outer let and this vector can bind a different word.
+    let mut stmt = expr;
+    loop {
+        let Some(parent) = stmt.parent() else {
+            return false;
+        };
+        match parent.fkind() {
+            "block" => break,
+            "arguments"
+            | "call_expression"
+            | "field_expression"
+            | "parenthesized_expression"
+            | "expression_statement"
+            | "let_declaration" => stmt = parent,
+            _ => return false,
+        }
+    }
+    let Some(decl) = std::iter::successors(stmt.prev_named_sibling(), |n| n.prev_named_sibling())
+        .find(|n| !n.is_extra())
+        .filter(|n| n.fkind() == "let_declaration" && n.child_by_field_name("type").is_none())
+    else {
+        return false;
+    };
+    immutable_let_value(decl, code, node_str(word, code)).is_some_and(|v| {
+        literal_words(v, false)
+            || (matches!(v.fkind(), "if_expression" | "match_expression")
+                && fixed_choice_words(v, false))
     })
 }
 

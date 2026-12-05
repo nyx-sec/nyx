@@ -74,7 +74,8 @@ pub(crate) fn rust_source_scopes(
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
         uses_crate_scopes |= std::str::from_utf8(&bytes).is_ok_and(|s| {
-            s.contains("assume_init")
+            (s.contains("args") && s.contains("vec"))
+                || s.contains("assume_init")
                 || s.contains("set_len")
                 || (s.contains("as") && s.contains('*'))
         });

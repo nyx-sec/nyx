@@ -25,6 +25,7 @@ impl Prelude {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
+    uncertain_vector_modules: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
@@ -62,7 +63,10 @@ impl RustCrateScopes {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
-        if !(entrypoint || text.contains("extern") && text.contains("mod")) {
+        // Textual macro definitions can reach an out-of-line module in any
+        // declaring source, including a custom Cargo crate root.
+        let macro_parent = text.contains("mod") && (text.contains('#') || text.contains('!'));
+        if !(entrypoint || macro_parent || text.contains("extern") && text.contains("mod")) {
             return;
         }
         let owned;
@@ -73,6 +77,9 @@ impl RustCrateScopes {
             owned.as_ref()
         };
         let Some(tree) = tree.map(|tree| tree.root_node()) else {
+            if macro_parent {
+                self.uncertain_vector_modules.insert(scan_root.to_owned());
+            }
             self.roots.entry(dir.to_owned()).or_default().insert(
                 file.to_owned(),
                 Prelude {
@@ -82,6 +89,30 @@ impl RustCrateScopes {
             );
             return;
         };
+        if macro_parent {
+            let mut external_module = false;
+            let mut opaque = tree.has_error();
+            let mut redirect = false;
+            let mut pending = vec![tree];
+            while let Some(node) = pending.pop() {
+                match node.kind() {
+                    "mod_item" => external_module |= node.child_by_field_name("body").is_none(),
+                    "macro_definition" | "macro_invocation" => opaque = true,
+                    "attribute_item" | "inner_attribute_item" => {
+                        opaque = true;
+                        redirect |= node
+                            .utf8_text(bytes)
+                            .is_ok_and(|attr| attr.contains("path"));
+                    }
+                    _ => {}
+                }
+                pending.extend(node.named_children(&mut node.walk()));
+            }
+            if external_module && opaque {
+                self.uncertain_vector_modules
+                    .insert(if redirect { scan_root } else { dir }.to_owned());
+            }
+        }
         let mut prelude = Prelude {
             opaque: tree.has_error() || has_item_macro(tree),
             ..Default::default()
@@ -120,11 +151,20 @@ impl RustCrateScopes {
     }
 
     pub(crate) fn has_bindings(&self) -> bool {
-        !self.roots.is_empty() || self.dependencies.values().any(|deps| !deps.is_empty())
+        !self.uncertain_vector_modules.is_empty()
+            || !self.roots.is_empty()
+            || self.dependencies.values().any(|deps| !deps.is_empty())
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(self)
+    }
+
+    pub(crate) fn standard_vector_scope(&self, file: &Path) -> bool {
+        !file
+            .ancestors()
+            .any(|p| self.uncertain_vector_modules.contains(p))
+            && self.standard_crate(file, "std") != Some(false)
     }
 
     pub(crate) fn dependency(&self, file: &Path, name: &str) -> bool {
