@@ -814,3 +814,302 @@ pub trait Render { fn Html(value: String) -> String; }"#,
         ]
     );
 }
+
+#[test]
+fn filesystem_path_calls_use_the_visible_import_and_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, imports, body, report) in [
+        (
+            "qualified",
+            "",
+            "match std::fs::metadata(&path) { _ => () }",
+            true,
+        ),
+        (
+            "module",
+            "use std::fs;",
+            "fs::symlink_metadata(path);",
+            true,
+        ),
+        (
+            "module_alias",
+            "use std::fs as disk;",
+            "disk::read_dir(path);",
+            true,
+        ),
+        (
+            "direct_alias",
+            "use std::fs::{read_link as target};",
+            "target(path);",
+            true,
+        ),
+        (
+            "block",
+            "",
+            "{ use std::fs::create_dir; create_dir(path); }",
+            true,
+        ),
+        (
+            "absolute",
+            "",
+            "::std::fs::create_dir_all(&path).unwrap();",
+            true,
+        ),
+        (
+            "constant",
+            "use std::fs;",
+            "fs::metadata(\"/srv/catalog\"); record(path);",
+            false,
+        ),
+        ("lookalike", "", "project::std::fs::read_dir(path);", false),
+        ("unimported", "", "fs::metadata(path);", false),
+        (
+            "sibling_import",
+            "mod a { use std::fs; }",
+            "fs::metadata(path);",
+            false,
+        ),
+        (
+            "module_shadow",
+            "use std::fs;",
+            "{ use project::fs; fs::read_link(path); }",
+            false,
+        ),
+        (
+            "std_shadow",
+            "mod std { pub mod fs {} }",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "value_shadow",
+            "use std::fs::metadata;",
+            "let metadata = record; metadata(path);",
+            false,
+        ),
+        (
+            "sibling_argument",
+            "",
+            "record_pair(path, std::fs::metadata(\"catalog\"));",
+            false,
+        ),
+        (
+            "outer_argument",
+            "",
+            "record_pair(std::fs::metadata(\"catalog\"), path);",
+            false,
+        ),
+        (
+            "nested",
+            "",
+            "record_pair(1, std::fs::metadata(path));",
+            true,
+        ),
+        (
+            "chain",
+            "",
+            "let ok = std::fs::metadata(&path).is_ok();",
+            true,
+        ),
+        (
+            "raw_shadow",
+            "use local as r#std;",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "qualified_tokens",
+            "",
+            "std :: fs :: r#metadata(&path);",
+            true,
+        ),
+        (
+            "raw_import",
+            "use std::fs::{self as r#disk};",
+            "disk::read_dir(path);",
+            true,
+        ),
+        (
+            "conditional",
+            "#[cfg(feature = \"disk\")] use std::fs;",
+            "fs::metadata(path);",
+            false,
+        ),
+        (
+            "parameter",
+            "use std::fs::metadata;",
+            "fn local(metadata: fn(String), path: String) { metadata(path); } local(record, path);",
+            false,
+        ),
+        (
+            "sibling_block",
+            "",
+            "{ use std::fs; } { fs::metadata(path); }",
+            false,
+        ),
+        ("glob", "use local::*;", "std::fs::read_link(path);", false),
+        (
+            "grouped_glob",
+            "use std::fs::read_dir as inspect; mod local { pub fn inspect(_: String) {} }",
+            "{ use local::{*}; inspect(path); }",
+            false,
+        ),
+        (
+            "nested_grouped_glob",
+            "use local::{catalog::{*}};",
+            "std::fs::metadata(path);",
+            false,
+        ),
+        (
+            "unrelated_module_glob",
+            "mod other { use local::{*}; }",
+            "std::fs::metadata(path);",
+            true,
+        ),
+        (
+            "chained_use",
+            "use std::fs as storage; use storage::read_dir as inspect;",
+            "inspect(path);",
+            true,
+        ),
+        (
+            "local_qualifier",
+            "",
+            "let std = 8; std::fs::metadata(path); record(std);",
+            true,
+        ),
+        (
+            "else_scope",
+            "use std::fs::metadata as inspect;",
+            "if let Some(inspect) = lookup() { record(inspect); } else { inspect(path); }",
+            true,
+        ),
+        (
+            "loop_input",
+            "use std::fs::read_dir as inspect;",
+            "for inspect in inspect(path).unwrap() { record(inspect); }",
+            true,
+        ),
+        (
+            "fixed_path_value",
+            "",
+            "std::fs::read_link({ record(path); \"catalog\" });",
+            false,
+        ),
+        (
+            "fixed_path_choice",
+            "",
+            "std::fs::read_dir(if path.is_empty() { \"red\" } else { \"blue\" });",
+            false,
+        ),
+        (
+            "path_value",
+            "",
+            "std::fs::read_link({ record(\"catalog\"); path });",
+            true,
+        ),
+        (
+            "local_path_result",
+            "",
+            "std::fs::read_dir({ let selected = path; selected });",
+            true,
+        ),
+        (
+            "borrowed_fixed_result",
+            "",
+            "std::fs::read_dir(&{ record(path); let selected = \"catalog\"; selected });",
+            false,
+        ),
+        (
+            "inline_read",
+            "",
+            "record(std::fs::metadata(r.param(\"catalog\")));",
+            true,
+        ),
+        (
+            "inline_lookalike",
+            "",
+            "record(std::fs::metadata(other.param(\"catalog\")));",
+            false,
+        ),
+        (
+            "unexecuted",
+            "",
+            "let thunk = || std::fs::read_dir(\"catalog\"); record(path);",
+            false,
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        let code = format!(
+            "{imports}\nfn handle(r: &local::WebRequest) -> local::Reply {{ let path = r.param(\"entry\"); {body} unimplemented!() }}"
+        );
+        std::fs::write(dir.path().join(&file), code).unwrap();
+        if report {
+            expected.insert(file);
+        }
+    }
+    let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn inline_filesystem_path_keeps_the_accessor_and_filesystem_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"fn browse(r: &local::WebRequest) -> local::Reply {
+    record(std::fs::metadata(
+        r.param("entry")
+    ));
+    unimplemented!()
+}"#;
+    std::fs::write(dir.path().join("browse.rs"), code).unwrap();
+    let findings: Vec<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .collect();
+    assert_eq!(findings.len(), 1);
+    let evidence = findings[0].evidence.as_ref().unwrap();
+    let source = evidence.source.as_ref().unwrap();
+    let sink = evidence.sink.as_ref().unwrap();
+    let step = evidence.flow_steps.last().unwrap();
+    assert_eq!((source.line, source.col), (3, 9));
+    assert_eq!((sink.line, sink.col), (2, 12));
+    assert_eq!((step.line, step.col), (sink.line, sink.col));
+    assert_eq!(step.callee.as_deref(), Some("std::fs::metadata"));
+}
+
+#[test]
+fn filesystem_resolution_keeps_unrelated_request_flows_in_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"use actix_web::web::{Data, *};
+async fn browse(Query(params): Query<Catalog>, context: Data<Settings>) -> Reply {
+    let next = fixed_location();
+    let options = context.settings().catalog()?;
+    let result = if params.kind {
+        "index".to_owned()
+    } else {
+        let mut next = format!("{}{}", options.url, params.item);
+        if params.kind { next = format!("{next}x"); }
+        next
+    };
+    display(result);
+    Redirect::to(next.to_string())
+}"#;
+    std::fs::write(dir.path().join("browse.rs"), code).unwrap();
+    assert!(
+        !scan_fixture_dir(dir.path(), AnalysisMode::Full)
+            .iter()
+            .any(|d| d.id.starts_with("taint-open-redirect"))
+    );
+}
