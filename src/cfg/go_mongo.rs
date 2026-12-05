@@ -1,11 +1,10 @@
 //! Resolve Go package, type, and receiver evidence for MongoDB filter structure
 //! and writes to a Gorilla session map.
 use super::{
-    BodyCfg, CallMeta, EdgeKind, NodeInfo, StmtKind, TaintMeta, helpers::node_str,
-    imports::go_imports,
+    BodyCfg, CallMeta, NodeInfo, StmtKind, TaintMeta, helpers::node_str, imports::go_imports,
 };
 use crate::labels::{Cap, DataLabel};
-use petgraph::{graph::NodeIndex, visit::EdgeRef};
+use petgraph::graph::NodeIndex;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -1379,17 +1378,7 @@ pub(super) fn annotate(
             summary.source_caps.remove(Cap::TRUST_BOUNDARY);
         }
         for (after, store) in stores {
-            let store = body.graph.add_node(store);
-            while let Some((edge, next, kind)) = body
-                .graph
-                .edges(after)
-                .next()
-                .map(|e| (e.id(), e.target(), *e.weight()))
-            {
-                body.graph.remove_edge(edge);
-                body.graph.add_edge(store, next, kind);
-            }
-            body.graph.add_edge(after, store, EdgeKind::Seq);
+            body.insert_after(after, store);
         }
     }
 }
