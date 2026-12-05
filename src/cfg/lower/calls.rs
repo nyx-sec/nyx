@@ -117,6 +117,30 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     };
     let mut last = None;
     for call in nested_sinks {
+        if lang == "rust"
+            && let Some(read) = rust_fs::inline_path_read(call, code)
+        {
+            let node = push_node(
+                g,
+                StmtKind::Call,
+                read,
+                lang,
+                code,
+                enclosing_func,
+                0,
+                analysis_rules,
+            );
+            g[node].taint.defines = Some(format!("__nyx_fs_path_{}", read.start_byte()));
+            if let Some(previous) = last {
+                g.add_edge(previous, node, EdgeKind::Seq);
+            } else {
+                connect_all(g, preds, node, pred_edge);
+            }
+            last = Some(node);
+            if rust_collections::statement_value(ast, code) == Some(call) {
+                continue;
+            }
+        }
         let node = push_node(
             g,
             StmtKind::Call,

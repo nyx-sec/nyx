@@ -2741,6 +2741,19 @@ pub(in crate::cfg) fn push_node<'a>(
         paths.extend(idents);
         arg_uses.push(paths);
     }
+    if lang == "rust"
+        && let Some(call) = call_ast.filter(|c| rust_fs::is_path_sink(*c))
+        && let Some(path_uses) = arg_uses.first_mut()
+    {
+        if let Some(values) = rust_fs::path_value_uses(call, code) {
+            *path_uses = values;
+        }
+        if let Some(read) = rust_fs::inline_path_read(call, code) {
+            let binding = format!("__nyx_fs_path_{}", read.start_byte());
+            path_uses.push(binding.clone());
+            uses.push(binding);
+        }
+    }
     // String-literal values at each positional argument, parallel to
     // `arg_uses`.  Populated whenever there is a call AST so downstream
     // passes (static-map, symex, sink suppression) can consume literals

@@ -10,7 +10,8 @@ use tree_sitter::Node;
 struct Names {
     parent: Option<usize>,
     uses: RustUseMap,
-    blocked: HashMap<String, usize>,
+    blocked: HashSet<String>,
+    values: HashMap<String, usize>,
 }
 
 thread_local! {
@@ -58,12 +59,13 @@ impl Names {
         }
         let blocked = conditional
             .into_iter()
-            .map(|name| (name.trim_start_matches("r#").to_owned(), 0))
+            .map(|name| name.trim_start_matches("r#").to_owned())
             .collect();
         Self {
             parent,
             uses,
             blocked,
+            values: HashMap::new(),
         }
     }
 
@@ -72,7 +74,7 @@ impl Names {
         while let Some(p) = parts.pop() {
             if matches!(p.fkind(), "identifier" | "shorthand_field_identifier") {
                 if let Some(name) = spelling(p, code) {
-                    let pos = self.blocked.entry(name.to_owned()).or_insert(start);
+                    let pos = self.values.entry(name.to_owned()).or_insert(start);
                     *pos = (*pos).min(start);
                 }
             } else if p.fkind() == "match_pattern" {
@@ -121,8 +123,9 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
             _ => None,
         };
         if let Some(name) = declared.and_then(|id| spelling(id, code)) {
-            names[scope].blocked.insert(name.to_owned(), 0);
+            names[scope].blocked.insert(name.to_owned());
         }
+        let outer_scope = scope;
         match n.fkind() {
             "source_file" | "block" | "function_item" | "impl_item" | "trait_item"
             | "closure_expression" | "match_arm" | "for_expression" | "if_expression"
@@ -146,14 +149,28 @@ fn collect(root: Node, code: &[u8]) -> HashSet<usize> {
             _ => None,
         };
         if let Some(pattern) = pattern {
-            let start = if n.fkind() == "let_declaration" {
-                n.end_byte()
-            } else {
-                0
+            let start = match n.fkind() {
+                "let_declaration" | "let_condition" => n.end_byte(),
+                "for_expression" => n
+                    .child_by_field_name("body")
+                    .map_or(n.end_byte(), |b| b.start_byte()),
+                _ => 0,
             };
             names[scope].block_pattern(pattern, code, start);
         }
-        pending.extend(n.named_children(&mut n.walk()).map(|child| (child, scope)));
+        let alternative = (n.fkind() == "if_expression")
+            .then(|| n.child_by_field_name("alternative"))
+            .flatten();
+        pending.extend(n.named_children(&mut n.walk()).map(|child| {
+            (
+                child,
+                if Some(child) == alternative {
+                    outer_scope
+                } else {
+                    scope
+                },
+            )
+        }));
     }
     calls
         .into_iter()
@@ -168,15 +185,17 @@ fn binding<'a>(
     names: &'a [Names],
     mut scope: usize,
     name: &str,
-    pos: usize,
-) -> Option<(usize, &'a str)> {
+    value_pos: Option<usize>,
+) -> Option<(usize, Option<&'a str>)> {
     for _ in 0..64 {
         let here = &names[scope];
-        if here.blocked.get(name).is_some_and(|&start| start <= pos) {
+        if here.blocked.contains(name)
+            || value_pos.is_some_and(|pos| here.values.get(name).is_some_and(|&start| start <= pos))
+        {
             return None;
         }
         if let Some(path) = here.uses.aliases.get(name) {
-            return Some((scope, path));
+            return Some((scope, Some(path)));
         }
         if !here.uses.wildcards.is_empty() {
             return None;
@@ -184,7 +203,7 @@ fn binding<'a>(
         if let Some(parent) = here.parent {
             scope = parent;
         } else {
-            return (name == "std").then_some((scope, "std"));
+            return (name == "std").then_some((scope, None));
         }
     }
     None
@@ -212,19 +231,34 @@ fn resolved_call(call: Node, scope: usize, names: &[Names], code: &[u8]) -> Opti
             _ => return None,
         }
     };
-    let (&head, tail) = segments.split_last()?;
-    if absolute && head != "std" {
+    let mut scope = scope;
+    let mut value_pos = (segments.len() == 1).then(|| call.start_byte());
+    if absolute && segments.last() != Some(&"std") {
         return None;
     }
-    let (scope, base) = binding(names, scope, head, call.start_byte())?;
-    let leaf = match (base, tail) {
-        ("std", [leaf, "fs"]) | ("std::fs", [leaf]) => leaf,
-        (path, []) => path.strip_prefix("std::fs::")?,
-        _ => return None,
-    };
-    if binding(names, scope, "std", 0)?.1 != "std" {
-        return None;
+    // Expand the head of each import in its declaration's scope. A long or
+    // cyclic alias chain cannot prove a standard-library origin.
+    for _ in 0..64 {
+        let head = segments.pop()?;
+        let (origin, path) = binding(names, scope, head, value_pos.take())?;
+        let Some(path) = path else {
+            let [leaf, "fs"] = segments.as_slice() else {
+                return None;
+            };
+            return supported_leaf(leaf).then_some(());
+        };
+        for segment in path.rsplit("::") {
+            if segments.len() == 3 {
+                return None;
+            }
+            segments.push(segment);
+        }
+        scope = origin;
     }
+    None
+}
+
+fn supported_leaf(leaf: &str) -> bool {
     matches!(
         leaf,
         "metadata"
@@ -234,7 +268,73 @@ fn resolved_call(call: Node, scope: usize, names: &[Names], code: &[u8]) -> Opti
             | "create_dir"
             | "create_dir_all"
     )
-    .then_some(())
+}
+
+fn path_operand(call: Node<'_>) -> Option<Node<'_>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut arg = args
+        .named_children(&mut args.walk())
+        .find(|n| !n.is_extra())?;
+    while matches!(
+        arg.fkind(),
+        "reference_expression" | "parenthesized_expression"
+    ) {
+        arg = arg
+            .child_by_field_name("value")
+            .or_else(|| arg.named_child(0))?;
+    }
+    Some(arg)
+}
+
+/// When the path is a block or branch, only the values it yields are passed to
+/// the filesystem. Conditions and earlier statements need not supply a path.
+pub(super) fn path_value_uses(call: Node, code: &[u8]) -> Option<Vec<String>> {
+    let arg = path_operand(call)?;
+    if !matches!(
+        arg.fkind(),
+        "block" | "if_expression" | "match_expression" | "unsafe_block"
+    ) {
+        return None;
+    }
+    let tails = super::language::rust_value_branch::value_tails(arg)?;
+    let mut idents = Vec::new();
+    let mut paths = Vec::new();
+    for tail in tails {
+        let value = tail_binding_value(tail, code).unwrap_or(tail);
+        super::collect_idents_with_paths(value, code, &mut idents, &mut paths);
+    }
+    idents.extend(paths);
+    Some(idents)
+}
+
+/// A block can name its result with a final immutable let binding.
+fn tail_binding_value<'t>(tail: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    if tail.fkind() != "identifier" {
+        return None;
+    }
+    let mut statement = tail.prev_named_sibling()?;
+    while statement.is_extra() {
+        statement = statement.prev_named_sibling()?;
+    }
+    let pattern = statement.child_by_field_name("pattern")?;
+    (statement.fkind() == "let_declaration"
+        && pattern.fkind() == "identifier"
+        && spelling(pattern, code) == spelling(tail, code))
+    .then(|| statement.child_by_field_name("value"))
+    .flatten()
+}
+
+/// A request accessor passed directly as the filesystem path. Its receiver
+/// must be the request formal established by the current function's scope.
+pub(super) fn inline_path_read<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let arg = path_operand(call)?;
+    let method = arg.child_by_field_name("function")?;
+    let receiver = method.child_by_field_name("value")?;
+    let member = method.child_by_field_name("field")?;
+    (receiver.fkind() == "identifier"
+        && crate::labels::receiver_alias_prefix(spelling(receiver, code)?) == Some("Request")
+        && crate::labels::rust_request_text_source(spelling(member, code)?))
+    .then_some(arg)
 }
 
 pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
@@ -246,7 +346,9 @@ pub(super) fn nested_sinks<'t>(root: Node<'t>, code: &[u8]) -> Vec<Node<'t>> {
         let mut sinks = Vec::new();
         let mut pending = vec![root];
         while let Some(n) = pending.pop() {
-            if calls.contains(&n.id()) && Some(n) != primary {
+            if calls.contains(&n.id())
+                && (Some(n) != primary || inline_path_read(n, code).is_some())
+            {
                 sinks.push(n);
             }
             if matches!(
