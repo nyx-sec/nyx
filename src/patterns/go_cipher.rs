@@ -6,12 +6,12 @@
 //! itself is the weakness, so the rule reports it without following the
 //! key, and it is not part of the weak-hash purpose check.
 //!
-//! The query matches any `pkg.NewCipher(..)`; [`is_broken_cipher_constructor`]
+//! The query matches any `pkg.NewCipher(..)`; [`constructor_severity`]
 //! keeps the call only when `pkg` names an import of one of those packages
 //! and no local declaration shadows it.  `aes.NewCipher`, a local or field
 //! named `des`, and a project package of the same name stay silent, while an
-//! aliased import (`legacy "crypto/des"`) still reports.  Triple DES
-//! (`des.NewTripleDESCipher`) is not reported here, and neither is
+//! aliased import (`legacy "crypto/des"`) still reports. Triple DES carries
+//! a lower severity than single DES or RC4. The rule excludes
 //! `blowfish.NewSaltedCipher`: it is the bcrypt key schedule
 //! (`x/crypto/bcrypt`, bcrypt_pbkdf), a password hash rather than a cipher
 //! that encrypts data.
@@ -24,12 +24,12 @@ pub(crate) const RULE_ID: &str = "go.crypto.weak_cipher";
 
 pub(super) const PATTERN: Pattern = Pattern {
     id: RULE_ID,
-    description: "DES, RC4, Blowfish, CAST5, TEA or XTEA cipher constructor (broken cipher)",
+    description: "Legacy cipher constructor (DES, Triple DES, RC4, Blowfish, CAST5, TEA or XTEA)",
     query: r#"(call_expression
                  function: (selector_expression
                    operand: (identifier) @pkg
                    field: (field_identifier) @f
-                     (#match? @f "^(NewCipher|NewCipherWithRounds)$")))
+                     (#match? @f "^(NewCipher|NewTripleDESCipher|NewCipherWithRounds)$")))
                @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
@@ -37,31 +37,28 @@ pub(super) const PATTERN: Pattern = Pattern {
     confidence: Confidence::High,
 };
 
-/// True when the Go `call` constructs a broken cipher: its callee is
+/// The severity of a deprecated cipher constructor. The callee must be
 /// `pkg.F` with `pkg` a package qualifier no local declaration binds
 /// ([`crate::labels::go_package_call`]) and `pkg` names an import of one of
 /// the modelled packages, with `F` a constructor of that package.
-pub(crate) fn is_broken_cipher_constructor(call: Node, code: &[u8]) -> bool {
-    let Some((package, function)) = crate::labels::go_package_call(call, code) else {
-        return false;
-    };
-    let Some(path) = imported_path(call, package, code) else {
-        return false;
-    };
-    matches!(
-        (path, function),
+pub(crate) fn constructor_severity(call: Node, code: &[u8]) -> Option<Severity> {
+    let (package, function) = crate::labels::go_package_call(call, code)?;
+    let path = imported_path(call, package, code)?;
+    match (path, function) {
+        ("crypto/des", "NewTripleDESCipher") => Some(Severity::Low),
         (
             "crypto/des"
-                | "crypto/rc4"
-                | "golang.org/x/crypto/blowfish"
-                | "golang.org/x/crypto/cast5"
-                | "golang.org/x/crypto/xtea",
-            "NewCipher"
-        ) | (
-            "golang.org/x/crypto/tea",
-            "NewCipher" | "NewCipherWithRounds"
+            | "crypto/rc4"
+            | "golang.org/x/crypto/blowfish"
+            | "golang.org/x/crypto/cast5"
+            | "golang.org/x/crypto/xtea",
+            "NewCipher",
         )
-    )
+        | ("golang.org/x/crypto/tea", "NewCipher" | "NewCipherWithRounds") => {
+            Some(Severity::Medium)
+        }
+        _ => None,
+    }
 }
 
 /// The import path the file of `at` binds to the qualifier `name`: an

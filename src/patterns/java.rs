@@ -199,20 +199,18 @@ pub const PATTERNS: &[Pattern] = &[
     //   * `^.des/` — single-DES *cipher transforms* (`"DES/CBC/PKCS5Padding"`).
     //     The trailing `/` (mode separator) is required so the genuinely-weak
     //     single-DES Cipher fires while a bare `KeyGenerator.getInstance("DES")`
-    //     key-spec and the stronger triple-DES `"DESede/…"` (which the OWASP
-    //     Benchmark labels benign) do NOT — `"DESe"` has no `/` after `des`.
+    //     key-spec stays quiet. Triple DES uses a separate severity and receiver check.
     //   * `^.(rc2|rc4|blowfish)` — broken stream/block ciphers (rare, real).
     //   * `^.(md2|md4|md5|sha1|sha-1).$` — broken hash digests as the WHOLE
     //     algorithm string (the trailing `.$` matches the closing quote so
     //     `"SHA1PRNG"` / `"HmacSHA1"` / `"SHA-256"` do NOT match).
     // `getInstance` with any of these is `Cipher`/`MessageDigest` by
     // construction; strong transforms (`AES/CBC`, `AES/GCM`, `SHA-256`) miss.
-    // The second match is for a local algorithm from a proven classpath
-    // resource. It omits @vuln so the diagnostic gate can distinguish it
-    // from the existing literal matches and resolve the algorithm first.
+    // Matches without @vuln resolve the JDK factory and its first argument.
+    // That argument may be a Triple DES literal or a local classpath property.
     Pattern {
         id: "java.crypto.weak_algorithm",
-        description: "Cipher/MessageDigest.getInstance with a broken algorithm (DES/RC4/MD5/SHA-1)",
+        description: "Cipher/MessageDigest.getInstance with a legacy cryptographic algorithm",
         query: r#"(method_invocation
                      name: (identifier) @id (#eq? @id "getInstance")
                      arguments: (argument_list
@@ -221,7 +219,12 @@ pub const PATTERNS: &[Pattern] = &[
 
                    (method_invocation
                      name: (identifier) @id (#eq? @id "getInstance")
-                     arguments: (argument_list . (identifier)))"#,
+                     arguments: (argument_list . (identifier)))
+
+                   (method_invocation
+                     name: (identifier) @id (#eq? @id "getInstance")
+                     arguments: (argument_list . (string_literal) @alg
+                       (#match? @alg "(?i)^.desede(/|.$)")))"#,
         severity: Severity::Medium,
         tier: PatternTier::A,
         category: PatternCategory::Crypto,

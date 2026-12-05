@@ -3,29 +3,43 @@
 use crate::cfg::{
     java_call_uses_static_type, java_declared_type_refers_to, java_same_file_member_type_may_shadow,
 };
+use crate::patterns::Severity;
 use crate::utils::java_resources::JavaResources;
 use std::path::Path;
 use tree_sitter::Node;
 
-pub(super) fn matches(call: Node, code: &[u8], source: &Path, resources: &JavaResources) -> bool {
-    let Some(algorithm) = resource_algorithm(call, code, source, resources) else {
-        return false;
+pub(super) fn severity(
+    call: Node,
+    code: &[u8],
+    source: &Path,
+    resources: Option<&JavaResources>,
+) -> Option<Severity> {
+    let first = argument(call, 0)?;
+    let algorithm = if first.kind() == "string_literal" {
+        plain_literal(first, code)?
+    } else {
+        resource_algorithm(call, code, source, resources?)?
     };
     if is_jdk_factory(call, "java.security.MessageDigest", code) {
         return ["MD2", "MD4", "MD5", "SHA1", "SHA-1"]
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(algorithm));
+            .any(|name| name.eq_ignore_ascii_case(algorithm))
+            .then_some(Severity::Medium);
     }
     if is_jdk_factory(call, "javax.crypto.Cipher", code) {
         let (name, mode) = algorithm
             .split_once('/')
             .map_or((algorithm, None), |(name, mode)| (name, Some(mode)));
-        return (mode.is_some() && name.eq_ignore_ascii_case("DES"))
+        if name.eq_ignore_ascii_case("DESede") {
+            return Some(Severity::Low);
+        }
+        return ((mode.is_some() && name.eq_ignore_ascii_case("DES"))
             || ["RC2", "RC4", "Blowfish"]
                 .iter()
-                .any(|weak| weak.eq_ignore_ascii_case(name));
+                .any(|weak| weak.eq_ignore_ascii_case(name)))
+        .then_some(Severity::Medium);
     }
-    false
+    None
 }
 
 fn resource_algorithm<'a>(

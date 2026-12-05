@@ -136,16 +136,15 @@ impl ParsedSource<'_> {
         mut vuln_node: Option<tree_sitter::Node<'tree>>,
         cfg: &Config,
     ) -> Option<Diag> {
+        let mut severity = meta.severity;
         if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
             let call = cap_node.parent()?;
-            if !java_classpath_crypto::matches(
+            severity = java_classpath_crypto::severity(
                 call,
                 self.bytes,
                 self.path,
-                cfg.java_resources.as_deref()?,
-            ) {
-                return None;
-            }
+                cfg.java_resources.as_deref(),
+            )?;
             vuln_node = Some(call);
         }
 
@@ -202,11 +201,10 @@ impl ParsedSource<'_> {
         }
         // Layer A1c: Go `pkg.NewCipher(..)` reports only when `pkg` is an
         // import of a broken cipher package, not `aes` or a local named `des`.
-        if meta.id == crate::patterns::go_cipher::RULE_ID
-            && !vuln_node.is_some_and(|call| {
-                crate::patterns::go_cipher::is_broken_cipher_constructor(call, self.bytes)
-            })
-        {
+        if meta.id == crate::patterns::go_cipher::RULE_ID {
+            severity = crate::patterns::go_cipher::constructor_severity(vuln_node?, self.bytes)?;
+        }
+        if severity > cfg.scanner.min_severity {
             return None;
         }
         // Go JWT rules: the query finds the call shape only; the jwt package is
@@ -718,7 +716,7 @@ impl ParsedSource<'_> {
             path: self.path.to_string_lossy().into_owned(),
             line: point.row + 1,
             col: point.column + 1,
-            severity: meta.severity,
+            severity,
             id: meta.id.to_owned(),
             category: meta.reporting_category(),
             path_validated: false,
