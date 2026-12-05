@@ -462,22 +462,81 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
             .is_none_or(|params| self.parameter(params, name).is_some())
     }
 
-    /// A built-in operand cannot bring a C++ operator overload into scope.
-    fn builtin_operand(&self, expr: Node<'t>) -> bool {
+    /// C++ operator overload resolution requires a class or enum operand.
+    fn builtin_operand(
+        &self,
+        expr: Node<'t>,
+        root: Node<'t>,
+        lengths: &Lengths<'_, 't, 'c>,
+        depth: usize,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
         let expr = strip_parens(expr);
         match expr.kind() {
-            "number_literal" | "true" | "false" | "char_literal" | "string_literal" => true,
-            "identifier" => {
-                let name = self.text(expr);
-                let decl = self
-                    .lookup(name, expr)
-                    .or_else(|| self.parameter(self.parameters()?, name));
-                decl.is_some_and(|d| {
-                    d.decl.child_by_field_name("type").is_some_and(|ty| {
-                        matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
-                    })
+            "number_literal" | "true" | "false" | "char_literal" | "string_literal" | "null"
+            | "new_expression" | "sizeof_expression" | "alignof_expression" => true,
+            "identifier" | "subscript_expression" => {
+                let element = expr.kind() == "subscript_expression";
+                let id = if element {
+                    expr.child_by_field_name("argument").map(strip_parens)
+                } else {
+                    Some(expr)
+                };
+                let Some(id) = id.filter(|id| id.kind() == "identifier") else {
+                    return false;
+                };
+                let name = self.text(id);
+                let Some(d) = self
+                    .lookup(name, id)
+                    .or_else(|| self.parameter(self.parameters()?, name))
+                else {
+                    return false;
+                };
+                let declarator = if d.declarator.kind() == "init_declarator" {
+                    d.declarator
+                        .child_by_field_name("declarator")
+                        .unwrap_or(d.declarator)
+                } else {
+                    d.declarator
+                };
+                let array_or_pointer =
+                    matches!(declarator.kind(), "array_declarator" | "pointer_declarator");
+                if element && !array_or_pointer {
+                    return false;
+                }
+                if !element && array_or_pointer {
+                    return true;
+                }
+                d.decl.child_by_field_name("type").is_some_and(|ty| {
+                    matches!(ty.kind(), "primitive_type" | "sized_type_specifier")
+                        || (matches!(
+                            self.text(ty),
+                            "size_t"
+                                | "ptrdiff_t"
+                                | "int8_t"
+                                | "int16_t"
+                                | "int32_t"
+                                | "int64_t"
+                                | "uint8_t"
+                                | "uint16_t"
+                                | "uint32_t"
+                                | "uint64_t"
+                        ) && !lengths.declares_type(root, self.text(ty)))
                 })
             }
+            "binary_expression" => expr
+                .child_by_field_name("left")
+                .zip(expr.child_by_field_name("right"))
+                .is_some_and(|(left, right)| {
+                    self.builtin_operand(left, root, lengths, depth + 1)
+                        && self.builtin_operand(right, root, lengths, depth + 1)
+                }),
+            "call_expression" => callee_name(expr, self.code).is_some_and(|name| {
+                (allocator_size_args(name).is_some() || is_c_library_reader(name))
+                    && lengths.library_call(root, expr, name)
+            }),
             _ => false,
         }
     }
@@ -819,7 +878,13 @@ struct HiddenWrites<'t, 'c> {
 }
 
 impl<'t, 'c> HiddenWrites<'t, 'c> {
-    fn collect(body: Node<'t>, root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+    fn collect(
+        body: Node<'t>,
+        root: Node<'t>,
+        code: &'c [u8],
+        lang: Lang,
+        lengths: &Lengths<'_, 't, 'c>,
+    ) -> Self {
         let syn = FnSyntax { body, code };
         let text = |n: Node| n.utf8_text(code).unwrap_or("").to_string();
         let mut out = HiddenWrites {
@@ -891,9 +956,18 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                         .child_by_field_name("left")
                         .zip(n.child_by_field_name("right"))
                     {
+                        // Only plain assignment must be a member of the left operand.
+                        // Compound assignment can dispatch a free operator on either operand.
+                        let builtin_assignment = n
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == "=")
+                            && syn.builtin_operand(left, root, lengths, 0);
                         for (arg, other) in [(left, right), (right, left)] {
                             let arg = strip_parens(arg);
-                            if arg.kind() == "identifier" && !syn.builtin_operand(other) {
+                            if arg.kind() == "identifier"
+                                && !builtin_assignment
+                                && !syn.builtin_operand(other, root, lengths, 0)
+                            {
                                 // A class operand can dispatch an overload taking the
                                 // scalar operand by mutable reference.
                                 out.calls.push((n, "", vec![text(arg)]));
@@ -1193,6 +1267,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         let BufferFile {
             root, code, lang, ..
         } = *file;
+        let lengths = Lengths::new(fn_body, code, &file.names);
         BodyFacts {
             cfg: &body.graph,
             entry: body.entry,
@@ -1202,11 +1277,11 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 body: fn_body,
                 code,
             },
-            hidden: HiddenWrites::collect(fn_body, root, code, lang),
+            hidden: HiddenWrites::collect(fn_body, root, code, lang, &lengths),
             root,
             cache: HashMap::new(),
             seen_writes: std::cell::RefCell::new(HashMap::new()),
-            lengths: Lengths::new(fn_body, code, &file.names),
+            lengths,
         }
     }
 

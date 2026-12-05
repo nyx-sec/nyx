@@ -136,3 +136,26 @@ void converted_indices() {
     cells[static_cast<int>(3)] = 1; /* VULN */
     cells[int(4)] = 1; /* VULN */
 }
+
+struct Clear {};
+void operator+=(int &target, Clear) { target = 0; }
+void compound_overload() {
+    int cells[4], slot = 6;
+    Clear clear;
+    slot += clear;
+    cells[slot] = 1;
+}
+
+void builtin_assignment() {
+    int cells[4], slot = 6;
+    cells[0] = slot;
+    cells[slot] = 1; /* VULN */
+}
+
+struct Entry { void operator=(int &v) { v = 0; } };
+void element_overload() {
+    Entry values[1];
+    int cells[4], slot = 6;
+    values[0] = slot;
+    cells[slot] = 1;
+}

@@ -90,8 +90,14 @@ fn truth<'t>(facts: &BodyFacts<'_, 't, '_>, node: Node<'t>, budget: &mut usize) 
             let decisive = op == "||";
             // Either C++ operand can select an overloaded logical operator.
             if facts.hidden.lang == Lang::Cpp
-                && ((a.is_none() && !facts.syn.builtin_operand(left))
-                    || (b.is_none() && !facts.syn.builtin_operand(right)))
+                && ((a.is_none()
+                    && !facts
+                        .syn
+                        .builtin_operand(left, facts.root, &facts.lengths, 0))
+                    || (b.is_none()
+                        && !facts
+                            .syn
+                            .builtin_operand(right, facts.root, &facts.lengths, 0)))
             {
                 return None;
             }

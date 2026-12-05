@@ -2471,6 +2471,7 @@ fn c_string_length_overflow_and_safe_twins() {
         "wide_calls.cpp",
         "subscript.c",
         "subscript.cpp",
+        "copy_allocated.cpp",
     ] {
         assert_eq!(
             reported(name, &["cfg-buffer-overflow"]),
@@ -2480,6 +2481,10 @@ fn c_string_length_overflow_and_safe_twins() {
     }
     // `strcpy` and `strcat` are dropped only when the source length is
     // proven to fit; unterminated or possibly unset sources keep them.
+    assert_eq!(
+        reported("copy_allocated.cpp", &["cpp.memory.strcpy"]),
+        marked("copy_allocated.cpp", "KEEP")
+    );
     let copies = ["c.memory.strcpy", "c.memory.strcat"];
     assert!(reported("copy_fits.c", &copies).is_empty());
     assert_eq!(
