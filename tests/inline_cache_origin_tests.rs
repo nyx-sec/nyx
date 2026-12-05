@@ -186,3 +186,122 @@ fn inline_cache_reused_note_fires_on_second_call() {
          note is no longer being recorded on cache-hit apply."
     );
 }
+
+#[test]
+fn returned_record_reads_selected_field() {
+    for extension in ["js", "ts"] {
+        for (initial, write, expected) in [
+            ("{log: {}, route: req.query.color}", "", true),
+            (
+                "{log: {}, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, route: 'fixed'}",
+                "record.other = req.query.color;",
+                false,
+            ),
+            (
+                "{log: {}, route: 'fixed'}",
+                "const alias = record; alias.route = req.query.color;",
+                true,
+            ),
+            ("{log: {}, get route() {return req.query.color;}}", "", true),
+            ("{log: {}, ...req.query}", "", true),
+            ("{log: {}, ...req.query, route: 'fixed'}", "", false),
+            (
+                "{log: {}, get color() {return req.query.color;}, route: 'fixed'}",
+                "",
+                false,
+            ),
+            ("adapt(req.query.color)", "observe(record);", true),
+            (
+                "{log: {}, route: 'fixed'}",
+                "inspect(record, req.query.color);",
+                false,
+            ),
+            (
+                "{log: {}, route: 'fixed'}",
+                "observe(record, req.query.color);",
+                true,
+            ),
+            (
+                "{log: {}, route: 'fixed'}",
+                "observe(record, 'constant');",
+                false,
+            ),
+        ] {
+            let src = format!(
+                "const app=require('express')();\nfunction factory(req) {{\n const record = {initial};\n {write}\n record.log.level='warn';\n return record;\n}}\nfunction display(req,res) {{\n const item=factory(req);\n const result=item;\n res.redirect(result.route);\n}}\napp.get('/view',display);\nfunction inspect(value, unused) {{ return value; }}"
+            );
+            let lines = record_redirect_lines(extension, &src);
+            let reported = lines.contains(&11);
+            assert_eq!(reported, expected, "{extension}: {src}\n{lines:?}");
+        }
+    }
+}
+
+#[test]
+fn returned_record_uses_the_selected_parameter() {
+    let src = r#"const app = require('express')();
+function factory(value, unused) {
+    const record = {log:{}, route:value, color:'fixed'};
+    record.log.level='warn';
+    return record;
+}
+function display(req,res) {
+    const input = req.query.color;
+    const selected = factory(input, 'fixed');
+    res.redirect(selected.route);
+    const constant = factory('fixed', input);
+    res.redirect(constant.route);
+    const sibling = factory(input, 'fixed');
+    res.redirect(sibling.color);
+}
+app.get('/view',display);"#;
+    for extension in ["js", "ts"] {
+        assert_eq!(record_redirect_lines(extension, src), [10], "{extension}");
+    }
+}
+
+fn record_redirect_lines(extension: &str, src: &str) -> Vec<u64> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(format!("app.{extension}")), src).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nyx"))
+        .arg("scan")
+        .arg(dir.path())
+        .args([
+            "--engine-profile",
+            "deep",
+            "--index",
+            "off",
+            "--all",
+            "--no-verify",
+            "--quiet",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut lines: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| {
+            finding["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("taint-open-redirect"))
+        })
+        .filter_map(|finding| finding["line"].as_u64())
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}

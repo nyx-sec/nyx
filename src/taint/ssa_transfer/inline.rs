@@ -27,6 +27,9 @@ pub(crate) struct ArgTaintSig(pub(super) SmallVec<[(usize, u32); 4]>);
 #[derive(Clone, Debug)]
 pub(crate) struct InlineResult {
     pub(super) return_taint: Option<VarTaint>,
+    /// A proven own field replaces the whole return. An open field contributes
+    /// possible input alongside the ordinary summary.
+    pub(super) record_projection: Option<bool>,
     /// PathFact on the return value. Non-top when the callee body
     /// provably narrows it (e.g. a `sanitize_path` early-returning on
     /// `s.contains("..")`).

@@ -287,6 +287,14 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
     let intra_key = intra_key
         .filter(|k| !c_call || k.variadic_min_arity.is_none() || k.accepts_arity(positional()));
 
+    // Locally proven record reads refer to a body in this file. CFG function
+    // keys carry its raw path, while lowered bodies use the scan-relative path.
+    let intra_key = intra_key.map(|mut key| {
+        if cfg[call_inst.cfg_node].js_record_read.is_some() {
+            key.set_namespace(transfer.namespace);
+        }
+        key
+    });
     let intra_body = intra_key
         .as_ref()
         .and_then(|k| transfer.callee_bodies.and_then(|cb| cb.get(k)));
@@ -448,7 +456,74 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
     // when there are no callback bindings.  When bindings exist we bypass the
     // cache entirely (both lookup below and insert later) to avoid poisoning.
     let callback_bindings = compute_callback_bindings(&callee_body.ssa, args, transfer, caller_ssa);
-    let cacheable = callback_bindings.is_empty();
+    let projection = cfg[call_inst.cfg_node]
+        .js_record_read
+        .as_deref()
+        .filter(|read| {
+            xfile_source.is_none()
+                && callee_body.body_graph.as_ref().is_some_and(|g| {
+                    g.node_weights().any(|n| {
+                        n.kind == crate::cfg::StmtKind::Entry && n.ast.span.0 == read.factory_start
+                    })
+                })
+        });
+    let exact_projection = projection.is_some_and(|r| r.exact);
+    if projection.is_some_and(|read| read.exact && read.inputs.is_empty()) {
+        return Some(InlineResult {
+            return_taint: None,
+            record_projection: Some(true),
+            return_path_fact: crate::abstract_interp::PathFact::top(),
+        });
+    }
+    let mut projected_values = SmallVec::<[SsaValue; 4]>::new();
+    if let Some(projection) = projection {
+        let ssa = &callee_body.ssa;
+        for input in &projection.inputs {
+            match *input {
+                crate::cfg::JsRecordInput::Value(node) => {
+                    projected_values.extend(ssa.cfg_node_map.get(&node).copied());
+                }
+                crate::cfg::JsRecordInput::Binding(node, ref name) => {
+                    let Some(&v) = ssa.cfg_node_map.get(&node) else {
+                        continue;
+                    };
+                    if let Some(inst) = ssa.blocks[ssa.def_of(v).block.0 as usize]
+                        .body
+                        .iter()
+                        .find(|inst| inst.value == v)
+                    {
+                        projected_values.extend(
+                            inst_use_values(inst).into_iter().filter(|&u| {
+                                ssa.def_of(u).var_name.as_deref() == Some(name.as_ref())
+                            }),
+                        );
+                    }
+                }
+                crate::cfg::JsRecordInput::Arguments(node) => {
+                    let Some(&v) = ssa.cfg_node_map.get(&node) else {
+                        continue;
+                    };
+                    let block = ssa.def_of(v).block;
+                    if let Some(SsaInst {
+                        op: SsaOp::Call { args, .. },
+                        ..
+                    }) = ssa.blocks[block.0 as usize]
+                        .body
+                        .iter()
+                        .find(|inst| inst.value == v)
+                    {
+                        let count = callee_body
+                            .body_graph
+                            .as_ref()
+                            .map_or(0, |cfg| cfg[node].call.arg_uses.len());
+                        projected_values.extend(args.iter().take(count).flatten().copied());
+                    }
+                }
+            }
+        }
+    }
+    // A whole-return cache entry contains no field identity.
+    let cacheable = callback_bindings.is_empty() && projected_values.is_empty();
 
     // Check cache (keyed by FuncKey + arg signature).  The cached value
     // is a structural shape, re-attribute origins to the current call
@@ -765,6 +840,8 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         &callee_block_states,
         &callee_block_exit_states,
         &empty_induction,
+        &projected_values,
+        exact_projection,
     );
 
     // Cache the structural shape under the canonical FuncKey, then
@@ -781,13 +858,9 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         cache.insert((callee_key, sig), shape.clone());
     }
 
-    Some(apply_cached_shape(
-        &shape,
-        args,
-        receiver,
-        state,
-        call_inst.cfg_node,
-    ))
+    let mut result = apply_cached_shape(&shape, args, receiver, state, call_inst.cfg_node);
+    result.record_projection = (!projected_values.is_empty()).then_some(exact_projection);
+    Some(result)
 }
 
 /// Record that this analysis depends on where a cross-file callee body sits
@@ -858,6 +931,8 @@ fn extract_inline_return_taint(
     block_states: &[Option<SsaTaintState>],
     block_exit_states: &[Option<SsaTaintState>],
     induction_vars: &HashSet<SsaValue>,
+    projected_values: &[SsaValue],
+    exact_projection: bool,
 ) -> CachedInlineShape {
     let confinement = compute_confinement_gates(transfer);
     // Collect all param SSA values to separate from derived values
@@ -996,7 +1071,8 @@ fn extract_inline_return_taint(
 
     for (bid, block) in ssa.blocks.iter().enumerate() {
         let ret_val = match &block.terminator {
-            Terminator::Return(rv) => rv.as_ref().copied(),
+            Terminator::Return(rv) if exact_projection => projected_values.first().copied().or(*rv),
+            Terminator::Return(rv) => *rv,
             _ => continue,
         };
         if let Some(entry_state) = &block_states[bid] {
@@ -1012,8 +1088,15 @@ fn extract_inline_return_taint(
             );
 
             if let Some(rv) = ret_val {
-                // Explicit return value: use ONLY its taint.
-                if let Some(taint) = exit.get(rv) {
+                // Open records can retain inputs that a later sibling write
+                // did not replace. Their ordinary return also contributes.
+                for rv in std::iter::once(rv).chain(
+                    projected_values
+                        .iter()
+                        .copied()
+                        .filter(|_| !exact_projection),
+                ) {
+                    let Some(taint) = exit.get(rv) else { continue };
                     if param_values.contains(&rv) {
                         param_caps |= taint.caps;
                         for orig in &taint.origins {
@@ -1422,6 +1505,7 @@ pub(in crate::taint::ssa_transfer) fn apply_cached_shape(
     let Some(ret) = shape.0.as_ref() else {
         return InlineResult {
             return_taint: None,
+            record_projection: None,
             return_path_fact: crate::abstract_interp::PathFact::top(),
         };
     };
@@ -1503,6 +1587,7 @@ pub(in crate::taint::ssa_transfer) fn apply_cached_shape(
     };
     InlineResult {
         return_taint,
+        record_projection: None,
         return_path_fact: ret.return_path_fact.clone(),
     }
 }

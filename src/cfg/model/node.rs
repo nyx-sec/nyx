@@ -163,8 +163,28 @@ pub(crate) struct IfArms {
     pub unless: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsRecordInput {
+    Value(NodeIndex),
+    Binding(NodeIndex, Box<str>),
+    Arguments(NodeIndex),
+}
+
+/// A same-file call whose local result is consumed through one own data property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct JsRecordRead {
+    pub(crate) factory_start: usize,
+    /// A known literal has an empty, exact set of operands.
+    pub(crate) exact: bool,
+    pub(crate) inputs: Vec<JsRecordInput>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
+    #[serde(skip)]
+    pub(crate) js_record_read: Option<Box<JsRecordRead>>,
+    #[serde(skip)]
+    pub(crate) js_record_operand: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
