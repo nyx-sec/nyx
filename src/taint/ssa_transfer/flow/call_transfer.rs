@@ -1560,31 +1560,19 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
+                None if own_response_source => response_destination_taint(info, args, state, ssa),
                 None => collect_args_taint(args, receiver, state, &[]),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
-            } else if fresh_source_applied
-                && !use_caps.is_empty()
-                && only_remote_content_source(info)
-            {
-                // A response body is as controlled as the request that
-                // fetched it: `fetch(req.query.url)` returns whatever the
-                // caller's URL serves.  The arguments' taint stays on the
-                // result, ahead of the response origin, so the flow is
-                // reported from the attacker source.
-                if use_caps.contains(return_bits.difference(Cap::RESPONSE_ORIGIN)) {
+            } else if fresh_source_applied && own_response_source {
+                // An attacker-selected endpoint controls the returned bytes. A
+                // configured endpoint only contributes the fetched-body source.
+                if use_caps.contains(Cap::HTML_ESCAPE) {
                     return_bits = use_caps;
                     return_origins = use_origins;
                     fresh_source_applied = false;
-                } else {
-                    return_bits |= use_caps;
-                    let mut origins = use_origins;
-                    for o in return_origins.drain(..) {
-                        push_origin_bounded(&mut origins, o);
-                    }
-                    return_origins = origins;
                 }
             } else if fresh_source_applied
                 && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
@@ -1805,11 +1793,20 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
+                None if own_response_source => response_destination_taint(info, args, state, ssa),
                 None => collect_args_taint(args, receiver, state, &[]),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
+            } else if fresh_source_applied && own_response_source {
+                // An attacker-selected endpoint controls the returned bytes. A
+                // configured endpoint only contributes the fetched-body source.
+                if use_caps.contains(Cap::HTML_ESCAPE) {
+                    return_bits = use_caps;
+                    return_origins = use_origins;
+                    fresh_source_applied = false;
+                }
             } else if fresh_source_applied
                 && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
             {
@@ -2498,6 +2495,27 @@ pub(super) fn transfer_call(
     }
 
     ControlFlow::Continue(callee_return_abstract)
+}
+
+/// Only the destination selects the server supplying an HTTP response.
+/// Outbound headers and request bodies do not flow back by default.
+fn response_destination_taint(
+    info: &NodeInfo,
+    args: &[SmallVec<[SsaValue; 2]>],
+    state: &SsaTaintState,
+    ssa: &SsaBody,
+) -> (Cap, SmallVec<[TaintOrigin; 2]>) {
+    let names = info
+        .call
+        .gate_filters
+        .iter()
+        .find(|gate| gate.label_caps.contains(Cap::SSRF))
+        .and_then(|gate| gate.destination_uses.as_deref())
+        .or(info.call.destination_uses.as_deref());
+    match names {
+        Some(names) => collect_named_args_taint(args, state, ssa, &[0], names),
+        None => collect_args_taint(args, &None, state, &[0]),
+    }
 }
 
 /// Taint of the arguments at `positions` restricted to values whose variable

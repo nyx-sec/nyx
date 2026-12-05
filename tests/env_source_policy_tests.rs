@@ -16,6 +16,7 @@ mod common;
 
 use common::scan_fixture_dir;
 use nyx_scanner::commands::scan::Diag;
+use nyx_scanner::labels::SourceKind;
 use nyx_scanner::utils::analysis_options::{self, AnalysisOptions, EnvSourcePolicy};
 use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
@@ -62,9 +63,22 @@ fn flows_by_extension(diags: &[Diag], stem: &str, ext: &str) -> usize {
         .count()
 }
 
+/// Source attribution at the four DOM writes in response_config.js.
+fn response_origins(diags: &[Diag], line: usize) -> Vec<SourceKind> {
+    taint_flows(diags, "response_config")
+        .into_iter()
+        .filter(|diag| diag.line == line)
+        .filter_map(|diag| diag.evidence.as_ref()?.source_kind)
+        .collect()
+}
+
 #[test]
 fn attacker_policy_reports_every_environment_read() {
     let diags = scan_under(EnvSourcePolicy::Attacker);
+    assert!(response_origins(&diags, 5).contains(&SourceKind::EnvironmentConfig));
+    let mixed = response_origins(&diags, 12);
+    assert!(mixed.contains(&SourceKind::EnvironmentConfig));
+    assert!(mixed.contains(&SourceKind::RemoteContent));
     for ext in EXTENSIONS {
         assert!(
             flows_by_extension(&diags, "operator_read", ext) > 0,
@@ -81,6 +95,14 @@ fn attacker_policy_reports_every_environment_read() {
 #[test]
 fn operator_policy_reports_only_request_filled_reads() {
     let diags = scan_under(EnvSourcePolicy::Operator);
+    for line in [5, 12, 19] {
+        assert_eq!(
+            response_origins(&diags, line),
+            [SourceKind::RemoteContent],
+            "line {line}"
+        );
+    }
+    assert_eq!(response_origins(&diags, 26), [SourceKind::UserInput]);
     for ext in EXTENSIONS {
         assert_eq!(
             flows_by_extension(&diags, "operator_read", ext),

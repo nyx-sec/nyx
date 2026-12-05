@@ -479,6 +479,23 @@ pub fn ssa_events_to_findings(
             let effective_caps = event.sink_caps & *caps;
             let cap_specificity = effective_caps.bits().count_ones() as u8;
             for origin in origins {
+                // A joined value can carry capabilities introduced by different
+                // sources. Attribute a finding only to a source that can supply
+                // the sink capability when the source's label is known here.
+                if origin.source_kind == crate::labels::SourceKind::EnvironmentConfig
+                    && !effective_caps.intersects(Cap::OPERATOR_CONFIG)
+                    && cfg.node_weight(origin.node).is_some_and(|node| {
+                        let mut source = Cap::empty();
+                        for label in &node.taint.labels {
+                            if let crate::labels::DataLabel::Source(bits) = label {
+                                source |= *bits;
+                            }
+                        }
+                        source == Cap::OPERATOR_CONFIG
+                    })
+                {
+                    continue;
+                }
                 if seen.insert((
                     origin.node.index(),
                     event.sink_node.index(),

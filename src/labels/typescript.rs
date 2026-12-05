@@ -25,8 +25,9 @@ pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
     // The page's own origin components (`window.location.origin`, `.host`,
     // ...) name the site being served, not request text the visitor
-    // chose, so a redirect built from them stays same-origin.  They remain
-    // sources for every other cap (DOM XSS, SSRF).  `pathname`, `search`,
+    // chose, so a redirect built from them stays same-origin. Serialized
+    // URL components have no markup delimiters and cannot supply DOM HTML.
+    // They remain sources for other sinks such as SSRF. `pathname`, `search`,
     // `hash` and `href` stay full sources: `//evil.com` and `?next=` reach
     // the redirect through them.  This rule precedes the `window.location`
     // source below so the longer spelling wins.
@@ -43,7 +44,7 @@ pub static RULES: &[LabelRule] = &[
             "document.location.protocol",
             "document.location.port",
         ],
-        label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT)),
+        label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT.union(Cap::HTML_ESCAPE))),
         case_sensitive: false,
     },
     LabelRule {
