@@ -1,6 +1,9 @@
 //! Embedded credentials in connection literals. Match the entire connection
 //! value so text that merely describes a password field stays quiet.
 
+mod pem;
+pub(super) use pem::contains_private_key_material;
+
 /// Passwords may be weak, but placeholders and substitutions do not store one.
 fn literal_password(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();

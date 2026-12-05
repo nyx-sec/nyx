@@ -793,6 +793,74 @@ func nested(n string) {
 
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
+fn go_rsa_literal_requires_private_material() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Tiny, deliberately non-cryptographic integers isolate the DER fields.
+    let key = [
+        48, 27, 2, 1, 0, 2, 1, 15, 2, 1, 3, 2, 1, 7, 2, 1, 3, 2, 1, 5, 2, 1, 1, 2, 1, 3, 2, 1, 2,
+    ];
+    let scan = |source: &str, name: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            source.as_bytes(),
+            Path::new(name),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.secrets.hardcoded_key")
+    };
+    let with_material = |bytes: &[u8]| {
+        let body = STANDARD.encode(bytes);
+        let source = format!(
+            "package design\nconst example = `-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----`"
+        );
+        scan(&source, "structure.go")
+    };
+    let mut padded = key.to_vec();
+    padded[1] += 1;
+    padded[12] = 2;
+    padded.insert(13, 0);
+    assert!(!with_material(&padded));
+    assert!(!with_material(&padded[..16]));
+    let mut too_short = key[..14].to_vec();
+    too_short[1] = 13;
+    assert!(!with_material(&too_short));
+
+    let mut multiprime = key.to_vec();
+    multiprime[4] = 1;
+    let mut extra = vec![48, 11, 48, 9, 2, 1, 7, 2, 1, 5, 2, 1, 4];
+    multiprime[1] += extra.len() as u8;
+    multiprime.extend_from_slice(&extra);
+    assert!(with_material(&multiprime));
+    for (position, byte) in [(2, 4), (3, 8), (10, 3), (12, 0)] {
+        let saved = extra[position];
+        extra[position] = byte;
+        multiprime[key.len()..].copy_from_slice(&extra);
+        assert!(!with_material(&multiprime));
+        extra[position] = saved;
+    }
+    for (case, length, label, escaped, expected) in [
+        ("complete", key.len(), "RSA PRIVATE KEY", false, true),
+        ("fragment", 14, "RSA PRIVATE KEY", true, true),
+        ("public_only", 11, "RSA PRIVATE KEY", false, false),
+        ("empty_private", 13, "RSA PRIVATE KEY", true, false),
+        ("public_label", key.len(), "PUBLIC KEY", false, false),
+    ] {
+        let pem = format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----",
+            STANDARD.encode(&key[..length])
+        );
+        let literal = if escaped {
+            format!("{pem:?}")
+        } else {
+            format!("`{pem}`")
+        };
+        let source = format!("package design\nfunc read() {{ accept({literal}) }}");
+        assert_eq!(scan(&source, &format!("{case}.go")), expected, "{case}");
+    }
+}
+
+#[test]
 fn go_hardcoded_secret_binding_forms() {
     let reported = |src: &str| {
         nyx_scanner::ast::bench_run_ast_queries(
