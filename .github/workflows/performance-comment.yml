@@ -103,10 +103,10 @@ jobs:
             const body = require('fs').readFileSync('comment.md', 'utf8');
             const marker = body.split('\n')[0];
             const number = Number(process.env.PR);
-            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
-            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD) return;
             const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: number});
             const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body?.startsWith(marker));
             if (existing?.body === body) return;
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number});
+            if (pr.base.ref !== 'master' || pr.head.sha !== process.env.HEAD || (pr.state !== 'open' && !pr.merged)) return;
             if (existing) await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
             else await github.rest.issues.createComment({...context.repo, issue_number: number, body});

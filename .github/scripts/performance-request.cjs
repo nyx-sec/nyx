@@ -1,5 +1,28 @@
 const workflow = 'performance.yml';
 
+function matchesRunSource(pr, run) {
+  // A branch and SHA can be reused by a later PR. Match the original run's
+  // creation time, including for reruns started after the PR merged.
+  const created = Date.parse(run.created_at);
+  return run.event === 'pull_request' && pr.base.repo.id === run.repository.id &&
+    pr.head.repo && pr.head.repo.id === run.head_repository?.id && pr.head.ref === run.head_branch &&
+    Date.parse(pr.created_at) <= created && (!pr.closed_at || created <= Date.parse(pr.closed_at)) &&
+    (!run.pull_requests.length || run.pull_requests.some(link => link.number === pr.number));
+}
+
+function branchPulls(github, repo, source, branch) {
+  return github.paginate(github.rest.pulls.list, {
+    ...repo, state: 'all', head: `${source.owner.login}:${branch}`, per_page: 100,
+  });
+}
+
+// Fork runs can omit pull_requests. Check for ambiguous branch reuse before
+// filtering on the PR's current target, head, or state, which may have changed.
+function pullForRun(candidates, run) {
+  const matches = candidates.filter(pr => matchesRunSource(pr, run));
+  if (matches.length === 1) return matches[0];
+}
+
 // Keep builds in pull_request context. This dispatch job handles GitHub API
 // metadata only and exits as soon as the reviewed head has a benchmark attempt.
 async function request({github, context, core, prNumber, reviewedHead, pause}) {
@@ -21,12 +44,10 @@ async function request({github, context, core, prNumber, reviewedHead, pause}) {
   const {data} = await actions.listWorkflowRuns({
     ...repo, workflow_id: workflow, event: 'pull_request', head_sha: pr.head.sha, per_page: 100,
   });
-  // GitHub can omit pull_requests for forks. The workflow only targets master.
-  let run = data.workflow_runs.find(r =>
-    r.event === 'pull_request' && r.repository.id === pr.base.repo.id &&
-    r.head_repository?.id === pr.head.repo.id && r.head_branch === pr.head.ref &&
-    r.head_sha === pr.head.sha && (!r.pull_requests.length || r.pull_requests.some(p => p.number === prNumber))
-  );
+  const matchingRuns = data.workflow_runs.filter(r => matchesRunSource(pr, r) && r.head_sha === pr.head.sha);
+  const candidates = matchingRuns.some(r => !r.pull_requests.length)
+    ? await branchPulls(github, repo, pr.head.repo, pr.head.ref) : [pr];
+  let run = matchingRuns.find(r => pullForRun(candidates, r)?.number === prNumber);
   if (!run) throw new Error('No pull_request Performance run exists for this head. Reopen or update the PR to create one.');
   const target = {...repo, run_id: run.id};
   const accepted = async attempt => {
@@ -56,27 +77,24 @@ async function request({github, context, core, prNumber, reviewedHead, pause}) {
   }
 
   const current = await pull();
-  if (current.state !== 'open' || current.head.sha !== pr.head.sha) throw new Error('PR head changed after review.');
+  if (current.state !== 'open' || current.base.ref !== 'master' || current.head.sha !== run.head_sha ||
+      !matchesRunSource(current, run)) throw new Error('PR changed after review.');
   await actions.reRunWorkflow(target);
   await accepted(run.run_attempt + 1);
 }
 
 async function forkReport({github, context, core}) {
   const repo = context.repo;
-  const {actions, pulls, repos} = github.rest;
+  const {actions, repos} = github.rest;
   const {workflow_run: run, repository} = context.payload;
   const {data: expected} = await actions.getWorkflow({...repo, workflow_id: workflow});
   if (run.workflow_id !== expected.id || run.event !== 'pull_request' || run.repository.id !== repository.id ||
       run.status !== 'completed' || run.run_attempt < 2 || !run.head_repository ||
       run.head_repository.id === repository.id || run.conclusion === 'cancelled') return;
 
-  const {data: candidates} = await pulls.list({
-    ...repo, state: 'open', base: 'master', head: `${run.head_repository.owner.login}:${run.head_branch}`,
-  });
-  const pr = candidates.find(p => p.base.repo.id === repository.id && p.head.repo?.id === run.head_repository.id &&
-    p.head.ref === run.head_branch && p.head.sha === run.head_sha &&
-    (!run.pull_requests.length || run.pull_requests.some(link => link.number === p.number)));
-  if (!pr) return; // The head moved or the PR closed before the benchmark finished.
+  const candidates = await branchPulls(github, repo, run.head_repository, run.head_branch);
+  const pr = pullForRun(candidates, run);
+  if (!pr || pr.base.ref !== 'master' || pr.head.sha !== run.head_sha || (pr.state !== 'open' && !pr.merged_at)) return;
 
   // Select the immutable artifact ID inside this run and attempt. Only the
   // trusted renderer consumes report.json. The binaries never reach this job.
