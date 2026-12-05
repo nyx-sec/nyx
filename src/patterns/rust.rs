@@ -47,8 +47,9 @@ pub const PATTERNS: &[Pattern] = &[
         id: "rs.memory.raw_extent",
         description: "Raw slice length exceeds its backing array",
         query: r#"(call_expression
-                     function: (scoped_identifier name: (identifier) @method)
-                     arguments: (arguments (call_expression) [(integer_literal) (binary_expression)])
+                     function: [(scoped_identifier name: (identifier) @method)
+                                (generic_function function: (scoped_identifier name: (identifier) @method))]
+                     arguments: (arguments (call_expression) [(integer_literal) (binary_expression) (parenthesized_expression)])
                      (#any-of? @method "from_raw_parts" "from_raw_parts_mut" "r#from_raw_parts" "r#from_raw_parts_mut")) @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
@@ -233,6 +234,7 @@ enum StandardPath {
     MaybeUninit,
     Slice,
     Ptr,
+    Module,
     Primitive,
 }
 
@@ -243,6 +245,27 @@ impl StandardPath {
         let second = parts.next();
         parts.next().is_none()
             && match self {
+                Self::Module => {
+                    second.is_none()
+                        && matches!(
+                            first,
+                            Some(
+                                "slice"
+                                    | "ptr"
+                                    | "mem"
+                                    | "fmt"
+                                    | "cmp"
+                                    | "iter"
+                                    | "ops"
+                                    | "str"
+                                    | "array"
+                                    | "num"
+                                    | "option"
+                                    | "result"
+                                    | "marker"
+                            )
+                        )
+                }
                 Self::Ptr => first == Some("ptr") && second.is_none(),
                 Self::Slice => first == Some("slice") && second.is_none(),
                 Self::Mem => first == Some("mem") && second.is_none(),

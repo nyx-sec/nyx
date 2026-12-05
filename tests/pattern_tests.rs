@@ -1502,6 +1502,7 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
 #[test]
 fn rust_copy_requires_two_sufficient_disjoint_arrays() {
     let cases = [
+        ("parenthesized", "", "left.as_ptr()", "(3)", false),
         (
             "bounded",
             "let used = n.min(left.len()).min(right.len());",
@@ -1550,9 +1551,72 @@ fn rust_copy_requires_two_sufficient_disjoint_arrays() {
 }
 
 #[test]
+fn rust_copy_resolves_standard_modules_and_parameter_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, items, count, warn) in [
+        ("standard", "use std::fmt;", "requested.min(b.len())", false),
+        ("uncapped", "use std::fmt;", "requested.min(a.len())", true),
+        (
+            "local_trait",
+            "mod other {pub trait Extra {fn as_ptr(&self)->*const u8;} impl Extra for [u8;4] {fn as_ptr(&self)->*const u8 {core::ptr::null()}}} use other::Extra;",
+            "(3)",
+            true,
+        ),
+    ] {
+        let filename = format!("{name}.rs");
+        std::fs::write(dir.path().join(&filename),format!("{items}\nfn f(requested: usize) {{let a=[1u8;4]; let mut b=[0u8;3]; unsafe {{std::ptr::copy_nonoverlapping::<u8>(a.as_ptr(), b.as_mut_ptr(),{count});}}}}")).unwrap();
+        let result =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        assert_eq!(
+            result
+                .iter()
+                .any(|d| d.id == "rs.memory.copy_nonoverlapping" && d.path.ends_with(&filename)),
+            warn,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn rust_copy_checks_lengths_after_usize_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("width.rs");
+    std::fs::write(&file,"#![allow(overflowing_literals)]\nfn f(){let a=[0u8;0x1_0000_0000_0000_0001usize]; let mut b=[0u8;3]; unsafe {std::ptr::copy_nonoverlapping(a.as_ptr(),b.as_mut_ptr(),3);}}").unwrap();
+    assert!(
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full)
+            .iter()
+            .any(|f| f.id == "rs.memory.copy_nonoverlapping")
+    );
+}
+
+#[test]
 fn rust_raw_slice_checks_the_backing_array() {
     let root = tempfile::tempdir().unwrap();
     let cases = [
+        (
+            "truncated_count",
+            "#![allow(overflowing_literals)]",
+            "let a=[0u16;4]; unsafe {core::slice::from_raw_parts(a.as_ptr(),0x1_0000_0000_0000_0001usize);}",
+            false,
+        ),
+        (
+            "standard_import",
+            "use std::slice as segments;",
+            "let a=[0.5f64;2]; unsafe { segments::from_raw_parts::<f64>((a).as_ptr(), (3)); }",
+            true,
+        ),
+        (
+            "empty_storage",
+            "",
+            "let a:[u16;0]=[]; unsafe { core::slice::from_raw_parts(a.as_ptr(),1); }",
+            true,
+        ),
+        (
+            "empty_unit",
+            "",
+            "let a:[();0]=[]; unsafe { core::slice::from_raw_parts(a.as_ptr(),1); }",
+            false,
+        ),
         (
             "typed",
             "",

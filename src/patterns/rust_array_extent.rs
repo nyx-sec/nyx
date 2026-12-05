@@ -10,7 +10,31 @@ fn named(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
         .filter(|n| !n.is_extra())
 }
 
+fn unparen(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = named(node).next() else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+fn module_import(node: Node<'_>, src: &[u8], scope: CrateScope) -> bool {
+    let Some(arg) = node.child_by_field_name("argument") else {
+        return false;
+    };
+    let path = if arg.kind() == "use_as_clause" {
+        arg.child_by_field_name("path")
+    } else {
+        Some(arg)
+    };
+    path.and_then(|n| crate::rust_resolve::lexical_module_path(n, src))
+        .is_some_and(|path| resolves_to_std_path(node, src, path, StandardPath::Module, scope))
+}
+
 fn literal(node: Node<'_>, src: &[u8]) -> Option<u128> {
+    let node = unparen(node);
     if node.kind() != "integer_literal" {
         return None;
     }
@@ -27,7 +51,7 @@ fn array_len(array: Node<'_>, src: &[u8]) -> Option<u128> {
     for value in named(array).filter(|n| Some(*n) != len) {
         if !matches!(
             value.kind(),
-            "integer_literal" | "boolean_literal" | "char_literal"
+            "integer_literal" | "float_literal" | "boolean_literal" | "char_literal"
         ) {
             return None;
         }
@@ -51,22 +75,18 @@ fn previous(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn local_len(mut site: Node<'_>, name: &str, src: &[u8]) -> Option<u128> {
+fn local_len(mut site: Node<'_>, name: &str, src: &[u8], scope: CrateScope) -> Option<u128> {
     while let Some(parent) = site.parent() {
         match parent.kind() {
             "block" => {
                 if let Some(decl) = previous(site) {
                     if decl.kind() != "let_declaration"
                         || previous(decl).is_some_and(|p| p.kind() == "attribute_item")
-                        || decl.child_by_field_name("pattern")?.kind() != "identifier"
-                        || name_field(decl, "pattern", src)? != name
-                        || decl
-                            .child_by_field_name("type")
-                            .is_some_and(|ty| ty.kind() != "array_type")
                     {
                         return None;
                     }
-                    return array_len(decl.child_by_field_name("value")?, src);
+                    let (declared, bound) = array_storage(decl, src, scope)?;
+                    return (declared == name).then_some(bound);
                 }
                 if parent.parent()?.kind() != "unsafe_block" {
                     return None;
@@ -84,7 +104,12 @@ fn local_len(mut site: Node<'_>, name: &str, src: &[u8]) -> Option<u128> {
     None
 }
 
+// Integer literals are truncated to usize when overflowing_literals is allowed.
+// Require the same conclusion on each supported target pointer width.
+const USIZE_MASKS: [u128; 3] = [u16::MAX as u128, u32::MAX as u128, u64::MAX as u128];
+
 fn requested_len(size: Node<'_>, buffer: Node<'_>, bound: u128, src: &[u8]) -> Option<u128> {
+    let size = unparen(size);
     if let Some(value) = literal(size, src) {
         return Some(value);
     }
@@ -126,6 +151,7 @@ pub(crate) fn oversized_array_slice<'s>(
     bounds: &crate::patterns::rust_bounds::RustBounds<'s>,
 ) -> Option<bool> {
     let fun = call.child_by_field_name("function")?;
+    let fun = fun.child_by_field_name("function").unwrap_or(fun);
     if fun.kind() != "scoped_identifier" {
         return None;
     }
@@ -150,18 +176,22 @@ pub(crate) fn oversized_array_slice<'s>(
     {
         return None;
     }
-    let buffer = access.child_by_field_name("value")?;
+    let buffer = unparen(access.child_by_field_name("value")?);
     let bound = match buffer.kind() {
         "identifier" => local_len(
             call,
             buffer.utf8_text(src).ok()?.trim_start_matches("r#"),
             src,
+            scope,
         )?,
         "array_expression" => array_len(buffer, src)?,
         _ => return None,
     };
-    if requested_len(size, buffer, bound, src)? <= bound
-        || !bounds.array_methods_unambiguous(call, src)
+    let requested = requested_len(size, buffer, bound, src)?;
+    if !USIZE_MASKS
+        .iter()
+        .all(|mask| (requested & mask) > (bound & mask))
+        || !bounds.array_methods_unambiguous(call, src, |import| module_import(import, src, scope))
     {
         return Some(false);
     }
@@ -176,12 +206,14 @@ pub(crate) fn oversized_array_slice<'s>(
 }
 
 fn local_name<'s>(node: Node<'_>, src: &'s [u8]) -> Option<&'s str> {
+    let node = unparen(node);
     (node.kind() == "identifier")
         .then(|| node.utf8_text(src).ok())?
         .map(|name| name.trim_start_matches("r#"))
 }
 
 fn receiver<'s>(call: Node<'_>, method: &str, src: &'s [u8]) -> Option<&'s str> {
+    let call = unparen(call);
     let f = call.child_by_field_name("function")?;
     if name_field(f, "field", src)? != method
         || named(call.child_by_field_name("arguments")?)
@@ -200,17 +232,25 @@ fn preceding_local(node: Node<'_>) -> Option<Node<'_>> {
     .then_some(local)
 }
 
-fn array_storage<'s>(decl: Node<'_>, src: &'s [u8]) -> Option<(&'s str, u128)> {
+fn array_storage<'s>(decl: Node<'_>, src: &'s [u8], scope: CrateScope) -> Option<(&'s str, u128)> {
     if decl
         .child_by_field_name("type")
         .is_some_and(|ty| ty.kind() != "array_type")
     {
         return None;
     }
-    Some((
-        local_name(decl.child_by_field_name("pattern")?, src)?,
-        array_len(decl.child_by_field_name("value")?, src)?,
-    ))
+    let name = local_name(decl.child_by_field_name("pattern")?, src)?;
+    let value = decl.child_by_field_name("value")?;
+    let bound = array_len(value, src).or_else(|| {
+        if value.kind() != "array_expression" || named(value).next().is_some() {
+            return None;
+        }
+        let element = decl
+            .child_by_field_name("type")?
+            .child_by_field_name("element")?;
+        super::requires_initialized_bytes(element, src, scope).then_some(0)
+    })?;
+    Some((name, bound))
 }
 
 /// Bound a copy only across adjacent declarations of two distinct, initialized
@@ -223,10 +263,11 @@ pub(crate) fn bounded_array_copy<'s>(
     bounds: &crate::patterns::rust_bounds::RustBounds<'s>,
 ) -> Option<bool> {
     let f = call.child_by_field_name("function")?;
+    let f = f.child_by_field_name("function").unwrap_or(f);
     let path = crate::rust_resolve::lexical_module_path(f.child_by_field_name("path")?, src)?;
     if name_field(f, "name", src)? != "copy_nonoverlapping"
         || !resolves_to_std_path(call, src, path, StandardPath::Ptr, scope)
-        || !bounds.array_methods_unambiguous(call, src)
+        || !bounds.array_methods_unambiguous(call, src, |import| module_import(import, src, scope))
     {
         return None;
     }
@@ -266,22 +307,54 @@ pub(crate) fn bounded_array_copy<'s>(
     }
     let second = preceding_local(site)?;
     let first = preceding_local(second)?;
-    let storage = [array_storage(first, src)?, array_storage(second, src)?];
+    let storage = [
+        array_storage(first, src, scope)?,
+        array_storage(second, src, scope)?,
+    ];
     let len = |name| storage.iter().find(|(s, _)| *s == name).map(|(_, n)| *n);
-    let limit = len(from)?.min(len(to)?);
+    let (from_len, to_len) = (len(from)?, len(to)?);
+    let fits = |n: u128| {
+        USIZE_MASKS
+            .iter()
+            .all(|mask| (n & mask) <= (from_len & mask).min(to_len & mask))
+    };
     let mut upper = u128::MAX;
     loop {
         if let Some(value) = literal(count, src) {
-            return Some(upper.min(value) <= limit);
+            return Some(fits(upper.min(value)));
         }
         if let Some(array) = receiver(count, "len", src) {
-            return Some(upper.min(len(array)?) <= limit);
+            return Some(fits(upper.min(len(array)?)));
         }
         if let Some(name) = local_name(count, src) {
-            let decl = preceding_local(first)?;
-            let ty = decl.child_by_field_name("type")?;
+            let ty = if previous(first).is_some() {
+                let decl = preceding_local(first)?;
+                if local_name(decl.child_by_field_name("pattern")?, src)? != name {
+                    return None;
+                }
+                decl.child_by_field_name("type")?
+            } else {
+                let function = first.parent()?.parent()?;
+                if function.kind() != "function_item" {
+                    return None;
+                }
+                let params = function.child_by_field_name("parameters")?;
+                if named(params).any(|n| {
+                    n.kind() == "attribute_item"
+                        || named(n).any(|child| child.kind() == "attribute_item")
+                }) {
+                    return None;
+                }
+                named(params)
+                    .find(|p| {
+                        p.child_by_field_name("pattern")
+                            .and_then(|id| local_name(id, src))
+                            == Some(name)
+                    })?
+                    .child_by_field_name("type")?
+            };
             return Some(
-                local_name(decl.child_by_field_name("pattern")?, src)? == name
+                fits(upper)
                     && ty.kind() == "primitive_type"
                     && ty.utf8_text(src).ok()? == "usize"
                     && resolves_to_std_path(
@@ -290,15 +363,15 @@ pub(crate) fn bounded_array_copy<'s>(
                         "usize".to_owned(),
                         StandardPath::Primitive,
                         scope,
-                    )
-                    && upper <= limit,
+                    ),
             );
         }
-        let method = count.child_by_field_name("function")?;
+        let count_expr = unparen(count);
+        let method = count_expr.child_by_field_name("function")?;
         if name_field(method, "field", src)? != "min" {
             return None;
         }
-        let mut operands = named(count.child_by_field_name("arguments")?);
+        let mut operands = named(count_expr.child_by_field_name("arguments")?);
         let cap = operands.next()?;
         if operands.next().is_some() {
             return None;

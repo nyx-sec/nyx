@@ -168,6 +168,8 @@ fn lint_or_doc(attr: Option<&str>) -> bool {
 #[derive(Default)]
 struct Scope<'s> {
     ambiguous: bool,
+    imports: bool,
+    array_imports: Option<bool>,
     items: HashSet<&'s str>,
     locals: HashMap<&'s str, Vec<(usize, Binding)>>,
     first_unknown_pattern: Option<usize>,
@@ -191,8 +193,8 @@ impl<'s> Scope<'s> {
                     }
                     continue;
                 }
-                "trait_item" | "use_declaration" | "macro_invocation" | "foreign_mod_item"
-                | "ERROR" => {
+                "use_declaration" => facts.imports = true,
+                "trait_item" | "macro_invocation" | "foreign_mod_item" | "ERROR" => {
                     facts.ambiguous = true;
                     break;
                 }
@@ -266,7 +268,10 @@ impl<'s> RustBounds<'s> {
                 let scope = scopes
                     .entry(parent.id())
                     .or_insert_with(|| Scope::collect(parent, src));
-                if scope.ambiguous || targets.iter().any(|(name, _)| scope.items.contains(name)) {
+                if scope.ambiguous
+                    || scope.imports
+                    || targets.iter().any(|(name, _)| scope.items.contains(name))
+                {
                     return false;
                 }
                 if inside_function {
@@ -340,14 +345,26 @@ impl<'s> RustBounds<'s> {
 
     /// Array method calls can resolve to a trait before coercion to a slice.
     /// Use the same conservative scope information as the index proof.
-    pub(crate) fn array_methods_unambiguous(&self, mut node: Node<'_>, src: &'s [u8]) -> bool {
+    pub(crate) fn array_methods_unambiguous(
+        &self,
+        mut node: Node<'_>,
+        src: &'s [u8],
+        is_module: impl Fn(Node<'_>) -> bool,
+    ) -> bool {
         while let Some(parent) = node.parent() {
             if matches!(parent.kind(), "block" | "declaration_list" | "source_file") {
                 let mut scopes = self.0.borrow_mut();
-                if scopes
+                let scope = scopes
                     .entry(parent.id())
-                    .or_insert_with(|| Scope::collect(parent, src))
-                    .ambiguous
+                    .or_insert_with(|| Scope::collect(parent, src));
+                if scope.ambiguous
+                    || (scope.imports
+                        && !*scope.array_imports.get_or_insert_with(|| {
+                            parent
+                                .named_children(&mut parent.walk())
+                                .filter(|n| n.kind() == "use_declaration")
+                                .all(&is_module)
+                        }))
                 {
                     return false;
                 }
