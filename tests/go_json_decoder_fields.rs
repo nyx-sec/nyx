@@ -184,3 +184,113 @@ func (*Store) Show(w http.ResponseWriter, value string) { w.Header().Set("X-Note
         .collect();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn vendored_receivers_follow_the_importing_module_and_its_manifest() {
+    use nyx_scanner::{commands::scan::scan_with_index_parallel, database::index::Indexer};
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    let caller = r#"package api
+import ("encoding/json"; "net/http"; remote "library.test/records/service")
+type Store struct { remote *remote.Store }
+func (*Store) Show(w http.ResponseWriter, s string) {}
+func (*Store) Quiet(w http.ResponseWriter, s string) {}
+func (s *Store) First(w http.ResponseWriter, r *http.Request) {
+    var form struct{ Name string }
+    json.NewDecoder(r.Body).Decode(&form)
+    s.remote.Show(w, form.Name)
+}
+func (s *Store) Second(w http.ResponseWriter, r *http.Request) {
+    var form struct{ Name string }
+    json.NewDecoder(r.Body).Decode(&form)
+    s.remote.Quiet(w, form.Name)
+}
+"#;
+    let manifest =
+        "# library.test/records v1.0.0\n## explicit; go 1.22\nlibrary.test/records/service\n";
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let module = |name| {
+        format!("module company.test/{name}\n\ngo 1.22\n\nrequire library.test/records v1.0.0\n")
+    };
+    for (name, sink, safe) in [("first", "Show", "Quiet"), ("second", "Quiet", "Show")] {
+        let dir = root.join(name);
+        let dep = dir.join("vendor/library.test/records/service");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dir.join("go.mod"), module(name)).unwrap();
+        fs::write(dir.join("vendor/modules.txt"), manifest).unwrap();
+        fs::write(dir.join("handlers.go"), caller).unwrap();
+        fs::write(dep.join("store.go"), format!(
+            "package service\nimport \"net/http\"\ntype Store struct{{}}\nfunc (*Store) {sink}(w http.ResponseWriter, value string) {{ w.Header().Set(\"X-Name\", value) }}\nfunc (*Store) {safe}(w http.ResponseWriter, value string) {{}}\n"
+        )).unwrap();
+    }
+    let pool = Indexer::init(&temp.path().join("issues.sqlite")).unwrap();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let verify = |expected: &[(&str, usize)]| {
+        let expected: BTreeSet<_> = expected
+            .iter()
+            .map(|(name, line)| {
+                (
+                    format!("{name}/handlers.go"),
+                    *line,
+                    format!("{name}/vendor/library.test/records/service/store.go"),
+                    4,
+                )
+            })
+            .collect();
+        for findings in [
+            scan_no_index(&root, &config).unwrap(),
+            scan_with_index_parallel("vendor", pool.clone(), &config, false, &root).unwrap(),
+        ] {
+            let actual: BTreeSet<_> = findings
+                .into_iter()
+                .filter(|f| f.id.starts_with("taint-header-injection"))
+                .map(|f| {
+                    let source = f.evidence.unwrap().source.unwrap();
+                    let relative = |p: &str| {
+                        Path::new(p)
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    };
+                    (
+                        relative(&source.path),
+                        source.line as usize,
+                        relative(&f.path),
+                        f.line,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    };
+    let both = [("first", 8), ("second", 13)];
+    verify(&both);
+    let first_manifest = root.join("first/vendor/modules.txt");
+    fs::write(
+        &first_manifest,
+        "# library.test/other v1.0.0\nlibrary.test/records/service\n",
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+    fs::write(&first_manifest, manifest).unwrap();
+    verify(&both);
+    fs::write(
+        root.join("go.work"),
+        "go 1.22\nuse (\n ./first\n ./second\n)\n",
+    )
+    .unwrap();
+    verify(&[]);
+    fs::remove_file(root.join("go.work")).unwrap();
+    fs::write(root.join("second/go.mod"), module("first")).unwrap();
+    verify(&[]);
+    fs::write(root.join("second/go.mod"), module("second")).unwrap();
+    fs::write(
+        &first_manifest,
+        format!("{manifest}{}", "# comment\n".repeat(8192)),
+    )
+    .unwrap();
+    verify(&[("second", 13)]);
+}

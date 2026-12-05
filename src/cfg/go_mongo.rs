@@ -18,6 +18,9 @@ mod decode_fields;
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
+#[path = "go_vendor_imports.rs"]
+mod vendor_imports;
+
 const SESSIONS: &str = "github.com/gorilla/sessions";
 const DRIVER: &str = "go.mongodb.org/mongo-driver";
 fn driver_package(path: &str, package: &str) -> bool {
@@ -91,6 +94,8 @@ struct PackageBindings {
 pub struct MongoPackages {
     bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
     import_paths: BTreeMap<PathBuf, String>,
+    module_roots: BTreeSet<PathBuf>,
+    vendored: BTreeMap<PathBuf, BTreeMap<String, String>>,
 }
 
 // Within the source root, the closest go.mod owns a directory. Cache each
@@ -99,12 +104,14 @@ fn go_import_path(
     dir: &Path,
     root: &Path,
     cache: &mut BTreeMap<PathBuf, Option<String>>,
+    module_roots: &mut BTreeSet<PathBuf>,
 ) -> Option<String> {
     if let Some(path) = cache.get(dir) {
         return path.clone();
     }
     let manifest = dir.join("go.mod");
     let path = if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        module_roots.insert(dir.to_owned());
         crate::utils::project::read_bounded(&manifest).and_then(|text| {
             text.lines().find_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -115,7 +122,7 @@ fn go_import_path(
             })
         })
     } else if dir != root {
-        go_import_path(dir.parent()?, root, cache)
+        go_import_path(dir.parent()?, root, cache, module_roots)
             .and_then(|parent| Some(format!("{parent}/{}", dir.file_name()?.to_str()?)))
     } else {
         None
@@ -128,6 +135,7 @@ impl MongoPackages {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
+        let mut selected_vendored = BTreeSet::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
@@ -135,7 +143,13 @@ impl MongoPackages {
             if let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok())
                 && dir.starts_with(&root_dir)
             {
-                go_import_path(&dir, &root_dir, &mut import_paths);
+                go_import_path(&dir, &root_dir, &mut import_paths, &mut found.module_roots);
+                if dir
+                    .strip_prefix(&root_dir)
+                    .is_ok_and(|rel| rel.iter().any(|p| p == "vendor"))
+                {
+                    selected_vendored.insert(dir);
+                }
             }
             // A platform or build-tag declaration only exists in some builds.
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -195,15 +209,34 @@ impl MongoPackages {
             .into_iter()
             .filter_map(|(dir, path)| Some((dir, path?)))
             .collect();
+        found.vendored = vendor_imports::collect(
+            &root_dir,
+            &selected_vendored,
+            &found.module_roots,
+            &found.import_paths,
+        );
         (!found.bindings.is_empty() || !found.import_paths.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
-        crate::summary::deps::fp_value(&(&self.bindings, &self.import_paths))
+        crate::summary::deps::fp_value(&(
+            &self.bindings,
+            &self.import_paths,
+            &self.module_roots,
+            &self.vendored,
+        ))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
         self.import_paths
             .get(&path.parent()?.canonicalize().ok()?)
             .map(String::as_str)
+    }
+    fn vendored_imports(&self, path: &Path) -> Option<&BTreeMap<String, String>> {
+        if self.vendored.is_empty() {
+            return None;
+        }
+        let dir = path.parent()?.canonicalize().ok()?;
+        let owner = dir.ancestors().find(|p| self.module_roots.contains(*p))?;
+        self.vendored.get(owner)
     }
     fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
         self.bindings
@@ -577,6 +610,7 @@ impl<'a, 't> Model<'a, 't> {
         call: Node<'t>,
         local_package: &str,
         module_known: bool,
+        vendored: Option<&BTreeMap<String, String>>,
     ) -> Option<String> {
         let method = call.child_by_field_name("function")?;
         let operand = method.child_by_field_name("operand")?;
@@ -602,7 +636,10 @@ impl<'a, 't> Model<'a, 't> {
                     let path = self.pkg_of(ty.child_by_field_name("package")?)?;
                     let name = node_str(ty.child_by_field_name("name")?, self.code)?;
                     let package = if module_known {
-                        path.to_owned()
+                        vendored
+                            .and_then(|packages| packages.get(path))
+                            .cloned()
+                            .unwrap_or_else(|| path.to_owned())
                     } else {
                         super::imports::go_package_names(path).into_iter().next()?
                     };
@@ -1066,6 +1103,7 @@ pub(super) fn annotate(
     let im = imports(root, code);
     let import_path = packages.and_then(|packages| packages.import_path(path));
     let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
+    let vendored = packages.and_then(|p| p.vendored_imports(path));
     let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
     let mongo = globals.is_some_and(|g| !g.collections.is_empty())
         || im.values().any(|p| p.starts_with(DRIVER));
@@ -1136,8 +1174,12 @@ pub(super) fn annotate(
                     && method_names.contains(method)
                     && callee.rsplit('.').next() == Some(method)
                 {
-                    info.call.go_receiver_type =
-                        model.concrete_method_receiver(call, local_package, import_path.is_some());
+                    info.call.go_receiver_type = model.concrete_method_receiver(
+                        call,
+                        local_package,
+                        import_path.is_some(),
+                        vendored,
+                    );
                 }
                 if callee == "make"
                     && model.empty_slice(call)
