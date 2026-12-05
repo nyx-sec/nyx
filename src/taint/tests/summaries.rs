@@ -2169,3 +2169,14 @@ fn rust_opaque_macro_before_literal_tail_keeps_return_value() {
         );
     }
 }
+
+#[test]
+fn rust_repeated_literal_local_stays_independent() {
+    let source = br#"fn pick(input: &str) -> &str {
+        let shade = "green";
+        observe(input);
+        observe(shade);
+        shade
+    }"#;
+    assert!(return_edge_params(source, Lang::Rust, "pick").is_empty());
+}

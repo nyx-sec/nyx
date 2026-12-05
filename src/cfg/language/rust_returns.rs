@@ -133,7 +133,8 @@ pub(in crate::cfg) fn mark_tail_returns(
             && g[idx].call.callee.is_none()
             && !reads_only_stable_names(body, tail, code, params, &mut names)
         {
-            g[fn_exit].rust_unknown_tail_return = true;
+            g[fn_exit].rust_unknown_tail_return =
+                has_unmodeled_binding(body, &g[idx].taint.uses, code);
             return;
         }
         match mark {
@@ -222,6 +223,40 @@ fn reads_only_stable_names(
         stack.extend(n.named_children(&mut cursor));
     }
     true
+}
+
+/// An alternate spelling or destructured binding can leave SSA with an
+/// older value of a tail name. Other repeated reads can keep the ordinary
+/// fall-through value, for example after observing an immutable literal.
+fn has_unmodeled_binding(body: Node, uses: &[String], code: &[u8]) -> bool {
+    let owner = body.parent().unwrap_or(body);
+    let mut stack = vec![(owner, false)];
+    while let Some((node, in_pattern)) = stack.pop() {
+        if node != owner && node.kind() == "function_item" {
+            continue;
+        }
+        let in_pattern =
+            in_pattern || matches!(node.kind(), "match_pattern" | "closure_parameters");
+        if matches!(node.kind(), "identifier" | "shorthand_field_identifier")
+            && let Ok(spelling) = node.utf8_text(code)
+            && (in_pattern || spelling.starts_with("r#"))
+            && uses.iter().any(|name| {
+                spelling.strip_prefix("r#").unwrap_or(spelling)
+                    == name.strip_prefix("r#").unwrap_or(name)
+            })
+        {
+            return true;
+        }
+        let pattern = node
+            .child_by_field_name("pattern")
+            .filter(|p| p.kind() != "identifier");
+        let mut cursor = node.walk();
+        stack.extend(
+            node.named_children(&mut cursor)
+                .map(|child| (child, in_pattern || Some(child) == pattern)),
+        );
+    }
+    false
 }
 
 /// How the node `info` built for `tail` becomes a `Return`, or `None` when
