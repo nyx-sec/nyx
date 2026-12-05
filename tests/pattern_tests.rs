@@ -534,6 +534,56 @@ fn rust_unchecked_index_requires_a_matching_slice_bound() {
             expected.insert(file);
         }
     }
+    let custom =
+        "struct Bag; impl Bag { fn len(&self) -> usize {0} fn get_unchecked(&self, _: usize) {} }";
+    let access = "unsafe { data.get_unchecked(i); }";
+    let guard = "if i >= data.len() {return;}";
+    for (name, source) in [
+        (
+            "cfg_local",
+            format!(
+                "{custom} fn f(data: Bag, i: usize) {{ #[cfg(any())] let data = [1,2]; {guard} {access} }}"
+            ),
+        ),
+        (
+            "cfg_parameter",
+            format!(
+                "{custom} fn f(#[cfg(all())] data: Bag, #[cfg(any())] data: &[u8], i: usize) {{ {guard} {access} }}"
+            ),
+        ),
+        (
+            "raw_shadow",
+            format!(
+                "{custom} fn f(data: &[u8], i: usize) {{ let r#data = Bag; {guard} {access} }}"
+            ),
+        ),
+        (
+            "raw_type",
+            format!(
+                "type r#usize = core::primitive::usize; fn f(data: &[u8], i: usize) {{ {guard} {access} }}"
+            ),
+        ),
+        (
+            "hoisted_const",
+            format!("fn f(data: &[u8], i: usize) {{ {guard} {{ {access} const i: usize = 0; }} }}"),
+        ),
+        (
+            "let_else",
+            format!(
+                "fn f(data: &[u8], mut i: usize) {{ {guard} let Some(_) = ({{i += 1; None::<u8>}}) else {{ {access} return; }}; }}"
+            ),
+        ),
+        (
+            "hoisted_macro",
+            format!(
+                "macro_rules! items {{ () => {{trait Size {{fn len(&self) -> usize;}} impl Size for [u8;2] {{fn len(&self)->usize{{0}}}} }} }} fn f(data: [u8;2], i: usize) {{ {guard} {access} items!(); }}"
+            ),
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        expected.insert(file);
+    }
     let mut cfg = common::test_config(AnalysisMode::Ast);
     cfg.scanner.verify = false;
     let actual: std::collections::BTreeSet<_> = nyx_scanner::scan_no_index(dir.path(), &cfg)

@@ -1,4 +1,6 @@
 //! Local bounds checks on built-in slices and arrays.
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -15,6 +17,7 @@ fn identifier<'s>(node: Node<'_>, src: &'s [u8]) -> Option<&'s str> {
     (node.kind() == "identifier")
         .then(|| text(node, src))
         .flatten()
+        .map(|name| name.trim_start_matches("r#"))
 }
 
 fn previous(mut node: Node<'_>) -> Option<Node<'_>> {
@@ -109,9 +112,9 @@ fn has_guard(mut node: Node<'_>, index: &str, buffer: &str, src: &[u8]) -> bool 
                             .is_some_and(|n| comparison(n, index, buffer, "<", src));
                 }
             }
+            "let_declaration" if parent.child_by_field_name("value") == Some(node) => {}
             "unsafe_block"
             | "expression_statement"
-            | "let_declaration"
             | "parenthesized_expression"
             | "unary_expression"
             | "return_expression" => {}
@@ -146,118 +149,211 @@ fn binding_proves(decl: Node<'_>, slice: bool, src: &[u8]) -> bool {
     }
 }
 
-// Resolve only simple lexical bindings. A destructuring pattern, expanded
-// macro or binding in a match arm can introduce a different value.
-fn bindings_match(mut node: Node<'_>, index: &str, buffer: &str, src: &[u8]) -> bool {
-    let mut seen = [false; 2];
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "block" {
-            let mut prev = previous(node);
-            while let Some(stmt) = prev {
-                if stmt.kind() == "let_declaration" {
-                    let Some(name) = stmt
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Binding {
+    Index,
+    Buffer,
+    Other,
+}
+
+fn binding(decl: Node<'_>, src: &[u8]) -> Binding {
+    if binding_proves(decl, true, src) {
+        Binding::Buffer
+    } else if binding_proves(decl, false, src) {
+        Binding::Index
+    } else {
+        Binding::Other
+    }
+}
+
+#[derive(Default)]
+struct Scope<'s> {
+    ambiguous: bool,
+    items: HashSet<&'s str>,
+    locals: HashMap<&'s str, Vec<(usize, Binding)>>,
+    first_unknown_pattern: Option<usize>,
+}
+
+impl<'s> Scope<'s> {
+    fn collect(scope: Node<'_>, src: &'s [u8]) -> Self {
+        let mut facts = Self::default();
+        let mut attributed = false;
+        let mut cursor = scope.walk();
+        for stmt in scope.named_children(&mut cursor).filter(|n| !n.is_extra()) {
+            match stmt.kind() {
+                "attribute_item" | "inner_attribute_item" => {
+                    // Other attributes may expand to traits, imports or bindings.
+                    let attr = stmt.named_child(0).and_then(|n| n.named_child(0));
+                    if !matches!(
+                        attr.and_then(|n| text(n, src)),
+                        Some("cfg" | "allow" | "warn" | "deny" | "forbid" | "doc")
+                    ) {
+                        facts.ambiguous = true;
+                        break;
+                    }
+                    attributed = true;
+                    continue;
+                }
+                "trait_item" | "use_declaration" | "macro_invocation" | "foreign_mod_item"
+                | "ERROR" => {
+                    facts.ambiguous = true;
+                    break;
+                }
+                "expression_statement"
+                    if single(stmt).is_some_and(|n| n.kind() == "macro_invocation") =>
+                {
+                    facts.ambiguous = true;
+                    break;
+                }
+                "let_declaration" => {
+                    if let Some(name) = stmt
                         .child_by_field_name("pattern")
                         .and_then(|n| identifier(n, src))
-                    else {
+                        .filter(|s| s.is_ascii())
+                    {
+                        let ty = if attributed {
+                            Binding::Other
+                        } else {
+                            binding(stmt, src)
+                        };
+                        facts
+                            .locals
+                            .entry(name)
+                            .or_default()
+                            .push((stmt.end_byte(), ty));
+                    } else {
+                        facts.first_unknown_pattern.get_or_insert(stmt.end_byte());
+                    }
+                }
+                _ => {
+                    if let Some(name) = stmt.child_by_field_name("name").and_then(|n| text(n, src))
+                    {
+                        let name = name.trim_start_matches("r#");
+                        if name == "usize" || !name.is_ascii() {
+                            facts.ambiguous = true;
+                            break;
+                        }
+                        if scope.kind() == "block" {
+                            facts.items.insert(name);
+                        }
+                    }
+                }
+            }
+            attributed = false;
+        }
+        facts
+    }
+
+    fn local(&self, name: &str, before: usize) -> Option<Binding> {
+        let defs = self.locals.get(name)?;
+        let count = defs.partition_point(|(end, _)| *end <= before);
+        Some(defs.get(count.checked_sub(1)?)?.1)
+    }
+}
+
+// Collect item-wide names and ordered local bindings once per lexical scope.
+#[derive(Default)]
+pub(crate) struct RustBounds<'s>(RefCell<HashMap<usize, Scope<'s>>>);
+
+impl<'s> RustBounds<'s> {
+    fn bindings_match(&self, mut node: Node<'_>, index: &str, buffer: &str, src: &'s [u8]) -> bool {
+        let targets = [(index, Binding::Index), (buffer, Binding::Buffer)];
+        let mut seen = [false; 2];
+        let mut inside = true;
+        let mut scopes = self.0.borrow_mut();
+        while let Some(parent) = node.parent() {
+            if parent.child_by_field_name("type_parameters").is_some() {
+                return false;
+            }
+            if matches!(parent.kind(), "source_file" | "declaration_list" | "block") {
+                let scope = scopes
+                    .entry(parent.id())
+                    .or_insert_with(|| Scope::collect(parent, src));
+                if scope.ambiguous || targets.iter().any(|(name, _)| scope.items.contains(name)) {
+                    return false;
+                }
+                if inside {
+                    let before = node.start_byte();
+                    if scope.first_unknown_pattern.is_some_and(|end| end <= before) {
                         return false;
-                    };
-                    for (i, target) in [index, buffer].iter().enumerate() {
-                        if !seen[i] && name == *target {
-                            if !binding_proves(stmt, i == 1, src) {
+                    }
+                    for (i, (name, expected)) in targets.iter().enumerate() {
+                        if !seen[i]
+                            && let Some(ty) = scope.local(name, before)
+                        {
+                            if ty != *expected {
                                 return false;
                             }
                             seen[i] = true;
                         }
                     }
-                } else if matches!(stmt.kind(), "macro_invocation" | "macro_definition")
-                    || (stmt.kind() == "expression_statement"
-                        && single(stmt).is_some_and(|n| n.kind() == "macro_invocation"))
-                {
-                    return false;
                 }
-                prev = previous(stmt);
             }
-        }
-        if parent.kind() == "function_item" {
-            let Some(params) = parent.child_by_field_name("parameters") else {
-                return false;
-            };
-            for param in children(params) {
-                let Some(pat) = param.child_by_field_name("pattern") else {
-                    continue;
-                };
-                let Some(name) = identifier(pat, src) else {
-                    return false;
-                };
-                for (i, target) in [index, buffer].iter().enumerate() {
-                    if !seen[i] && name == *target {
-                        seen[i] = binding_proves(param, i == 1, src);
+            if inside {
+                match parent.kind() {
+                    "function_item" => {
+                        let Some(params) = parent.child_by_field_name("parameters") else {
+                            return false;
+                        };
+                        for param in children(params) {
+                            if param.kind() == "attribute_item" {
+                                return false;
+                            }
+                            let Some(pat) = param.child_by_field_name("pattern") else {
+                                continue;
+                            };
+                            let Some(name) = identifier(pat, src).filter(|s| s.is_ascii()) else {
+                                return false;
+                            };
+                            for (i, (target, expected)) in targets.iter().enumerate() {
+                                if !seen[i] && name == *target {
+                                    seen[i] = binding(param, src) == *expected;
+                                }
+                            }
+                        }
+                        if seen != [true, true] || parent.has_error() {
+                            return false;
+                        }
+                        inside = false;
                     }
+                    "if_expression"
+                        if parent
+                            .child_by_field_name("condition")
+                            .is_some_and(|c| matches!(c.kind(), "let_condition" | "let_chain")) =>
+                    {
+                        return false;
+                    }
+                    "block"
+                    | "if_expression"
+                    | "unsafe_block"
+                    | "expression_statement"
+                    | "let_declaration"
+                    | "return_expression"
+                    | "parenthesized_expression"
+                    | "unary_expression" => {}
+                    _ => return false,
                 }
             }
-            return seen == [true, true] && !parent.has_error();
+            node = parent;
         }
-        // A pattern in an enclosing condition can shadow a parameter.
-        if parent.kind() == "if_expression"
-            && parent
-                .child_by_field_name("condition")
-                .is_some_and(|c| matches!(c.kind(), "let_condition" | "let_chain"))
-        {
-            return false;
-        }
-        if !matches!(
-            parent.kind(),
-            "block"
-                | "if_expression"
-                | "unsafe_block"
-                | "expression_statement"
-                | "let_declaration"
-                | "return_expression"
-                | "parenthesized_expression"
-                | "unary_expression"
-        ) {
-            return false;
-        }
-        node = parent;
+        !inside
     }
-    false
-}
-
-// An extension trait can override a method on an array before Rust unsizes it.
-// Imported or macro-generated items also make method resolution ambiguous.
-fn builtin_scope(call: Node<'_>, src: &[u8]) -> bool {
-    for scope in std::iter::successors(Some(call), |n| n.parent()) {
-        if scope.child_by_field_name("type_parameters").is_some() {
+    pub(crate) fn unchecked_index_is_bounded(&self, call: Node<'_>, src: &'s [u8]) -> bool {
+        let Some((receiver, method, args)) = call_parts(call, src) else {
+            return false;
+        };
+        if !matches!(method, "get_unchecked" | "get_unchecked_mut") {
             return false;
         }
-        if matches!(scope.kind(), "source_file" | "declaration_list" | "block")
-            && children(scope).any(|item| {
-                matches!(
-                    item.kind(),
-                    "trait_item" | "use_declaration" | "macro_invocation"
-                ) || item.child_by_field_name("name").and_then(|n| text(n, src)) == Some("usize")
-            })
-        {
+        let (Some(buffer), Some(index)) = (
+            identifier(receiver, src),
+            single(args).and_then(|n| identifier(n, src)),
+        ) else {
             return false;
-        }
+        };
+        index.is_ascii()
+            && buffer.is_ascii()
+            && has_guard(call, index, buffer, src)
+            && self.bindings_match(call, index, buffer, src)
     }
-    true
-}
-
-pub(crate) fn unchecked_index_is_bounded(call: Node<'_>, src: &[u8]) -> bool {
-    let Some((receiver, method, args)) = call_parts(call, src) else {
-        return false;
-    };
-    if !matches!(method, "get_unchecked" | "get_unchecked_mut") {
-        return false;
-    }
-    let (Some(buffer), Some(index)) = (
-        identifier(receiver, src),
-        single(args).and_then(|n| identifier(n, src)),
-    ) else {
-        return false;
-    };
-    has_guard(call, index, buffer, src)
-        && bindings_match(call, index, buffer, src)
-        && builtin_scope(call, src)
 }
