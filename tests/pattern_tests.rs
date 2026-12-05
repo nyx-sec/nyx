@@ -354,6 +354,129 @@ fn go_exec_command_needs_the_exec_package_operand() {
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
 }
 
+#[test]
+fn go_hardcoded_connection_values() {
+    for (value, expected) in [
+        ("redis://:copper42@cache.internal/2", true),
+        ("redis://:north@pine7@cache.internal:6380/3", true),
+        ("https://visitor@local@store.internal/", false),
+        ("https://worker:silv%40pine@[::1]:8443/app", true),
+        (
+            "host=db.internal dbname=inventory password='violet quartz'",
+            true,
+        ),
+        ("Server=srv;UID=reader;PWD=pine7;Database=books", true),
+        ("https://reader@store.internal:8443/path", false),
+        ("redis://:password@cache.internal", false),
+        ("https://user:pass%77ord@store.internal", false),
+        ("https://example.org/r?next=reader:pines7@data", false),
+        ("redis://:%s@cache.internal", false),
+        ("postgres://reader:pine7@", false),
+        ("host=dsn.internal password=%s", false),
+        ("host=notes.internal password=%[1]s", false),
+        ("host=notes.internal password=%04s", false),
+        ("host=notes.internal password=%.*s", false),
+        ("host=notes.internal password=fern%2", true),
+        ("https://viewer[broken]:cobalt49@data.invalid", false),
+        ("host=dsn.internal password=${DB_PASSWORD}", false),
+        ("reset password=pine7 user=admin", false),
+        ("password=pine7", false),
+        ("host=unit.invalid pwd=REPLACE_ME", false),
+        ("https://unit%not:seed74@unit.invalid", false),
+        ("https://a%40b:seed74@unit.invalid", true),
+        ("host=unit.invalid pwd=%UNIT_PASSWORD%", false),
+        ("host=db password=pine7 password=''", false),
+    ] {
+        let src = format!("package record\nfunc connection() {{ connect(`{value}`) }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/adapter.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|diag| diag.id == "go.secrets.hardcoded_key")
+                .count(),
+            usize::from(expected),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_decodes_source_before_reading_fields() {
+    for (stmt, expected) in [
+        (r#"read("host=unit.invalid password=\"\"")"#, false),
+        (r#"read("host=unit.invalid password=\"password\"")"#, false),
+        (r#"read("host=unit.invalid password=\"seed 74\"")"#, true),
+        (r#"read("host=unit.invalid password=\x24RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\044RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\u0024RUNTIME")"#, false),
+        (
+            r#"read("host=unit.invalid password=\U00000024RUNTIME")"#,
+            false,
+        ),
+        (r#"read(`https://u:%20s@unit.invalid`)"#, true),
+        (
+            r#"fmt.Sprintf(`https://u:%20s@unit.invalid`, value)"#,
+            false,
+        ),
+        (
+            r#"fmt.Sprintf(`https://%s:seed74@unit.invalid`, value)"#,
+            true,
+        ),
+    ] {
+        let src = format!("package record\nimport \"fmt\"\nfunc f() {{ {stmt} }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/transport.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings.iter().any(|d| d.id == "go.secrets.hardcoded_key"),
+            expected,
+            "{stmt}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_only_treats_std_fmt_format_slots_as_templates() {
+    let src = r#"package transport
+import render "fmt"
+type archive struct{}
+func (archive) Sprintf(raw string, n string) string { return raw }
+func format(n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func method(v archive, n string) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func shadow(render archive, n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
+type literal string
+func (s literal) Sprintf(n string) string { return string(s) }
+func methodExpression(n string) string { type render = literal; return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func nested(n string) {
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    {
+        render := archive{}
+        _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    }
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+}
+"#;
+    let findings = nyx_scanner::ast::bench_run_ast_queries(
+        src.as_bytes(),
+        Path::new("src/transport.go"),
+        &nyx_scanner::utils::config::Config::default(),
+    );
+    let mut lines: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id == "go.secrets.hardcoded_key")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [6, 7, 8, 11, 16]);
+}
+
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
 fn go_hardcoded_secret_binding_forms() {
