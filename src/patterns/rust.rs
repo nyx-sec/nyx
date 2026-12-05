@@ -11,14 +11,20 @@ pub const PATTERNS: &[Pattern] = &[
     // ── Tier A: Memory Safety (unsafe) ─────────────────────────────────
     Pattern {
         id: "rs.memory.transmute",
-        description: "std::mem::transmute performs unchecked type reinterpretation",
-        // `mem::`, `std::mem::`, `core::mem::` and the turbofish form.  A bare
-        // `transmute(..)` is not matched: without import resolution it cannot
-        // be told apart from a user-defined helper of the same name.
+        description: "Rust memory transmutation requires a valid destination representation",
+        // Keep transmute's established qualified spellings. Resolve the module
+        // of a transmute_copy call before reporting it, including renamed imports.
         query: r#"(call_expression
                      function: (_) @fn
                      (#match? @fn "(?s)^((::)?(std|core)::)?mem::transmute(::\\s*<.*>)?$"))
-                   @vuln"#,
+                   @vuln
+                   (call_expression
+                     function: (scoped_identifier name: (identifier) @leaf) @fn
+                     (#any-of? @leaf "transmute_copy" "r#transmute_copy")) @vuln
+                   (call_expression
+                     function: (generic_function
+                       function: (scoped_identifier name: (identifier) @leaf)) @fn
+                     (#any-of? @leaf "transmute_copy" "r#transmute_copy")) @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
         category: PatternCategory::MemorySafety,
@@ -166,3 +172,155 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
 ];
+
+/// Check the namespace of the qualified copy primitive at its call site.
+pub(crate) fn standard_transmute_path(call: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let Some(function) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let function = function.child_by_field_name("function").unwrap_or(function);
+    if name_field(function, "name", bytes) == Some("transmute") {
+        return true;
+    }
+    let Some(module) = function
+        .child_by_field_name("path")
+        .and_then(|node| crate::rust_resolve::lexical_module_path(node, bytes))
+    else {
+        return false;
+    };
+    resolves_to_mem(call, bytes, module)
+}
+
+fn name_field<'a>(node: tree_sitter::Node<'_>, field: &str, bytes: &'a [u8]) -> Option<&'a str> {
+    node.child_by_field_name(field)?
+        .utf8_text(bytes)
+        .ok()
+        .map(|name| name.trim_start_matches("r#"))
+}
+
+fn resolves_to_mem(mut node: tree_sitter::Node<'_>, bytes: &[u8], mut path: String) -> bool {
+    // Follow each alias from its declaration scope. A name shadowing std at
+    // the call site cannot change the origin of an outer import.
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let absolute = path.starts_with("::");
+        let relative = path.trim_start_matches("::");
+        let (head, tail) = relative.split_once("::").unwrap_or((relative, ""));
+        let head = head.trim_start_matches("r#");
+        if !tail.is_empty() && tail.trim_start_matches("r#") != "mem" {
+            return false;
+        }
+        if absolute {
+            return external_mem(node, bytes, head, tail);
+        }
+        if node
+            .child_by_field_name("type_parameters")
+            .and_then(|params| namespace_item(params, bytes, head))
+            .is_some()
+        {
+            return false;
+        }
+        if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
+            if let Some(item) = namespace_item(node, bytes, head) {
+                return item.kind() == "extern_crate_declaration"
+                    && standard_extern(item, bytes, tail);
+            }
+            let mut conditional = std::collections::BTreeSet::new();
+            let imports = crate::rust_resolve::lexical_scope_uses(bytes, node, &mut conditional);
+            if conditional
+                .iter()
+                .any(|n| n.trim_start_matches("r#") == head)
+            {
+                return false;
+            }
+            if let Some((_, import)) = imports
+                .aliases
+                .iter()
+                .find(|(n, _)| n.trim_start_matches("r#") == head)
+            {
+                if !seen.insert((node.id(), head.to_owned())) {
+                    return false;
+                }
+                path = if tail.is_empty() {
+                    import.clone()
+                } else {
+                    format!("{import}::{tail}")
+                };
+                continue;
+            }
+            if !imports.wildcards.is_empty() {
+                return false;
+            }
+            if node.kind() == "declaration_list"
+                && node.parent().is_some_and(|p| p.kind() == "mod_item")
+            {
+                return external_mem(node, bytes, head, tail);
+            }
+        }
+        let Some(parent) = node.parent() else {
+            return external_mem(node, bytes, head, tail);
+        };
+        node = parent;
+    }
+}
+
+fn namespace_item<'tree>(
+    scope: tree_sitter::Node<'tree>,
+    bytes: &[u8],
+    name: &str,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut cursor = scope.walk();
+    scope.named_children(&mut cursor).find(|item| {
+        matches!(
+            item.kind(),
+            "mod_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "trait_item"
+                | "type_item"
+                | "type_parameter"
+                | "extern_crate_declaration"
+        ) && name_field(*item, "alias", bytes).or_else(|| name_field(*item, "name", bytes))
+            == Some(name)
+    })
+}
+
+fn standard_extern(item: tree_sitter::Node<'_>, bytes: &[u8], tail: &str) -> bool {
+    if tail.trim_start_matches("r#") != "mem"
+        || !matches!(name_field(item, "name", bytes), Some("std" | "core"))
+    {
+        return false;
+    }
+    // A different crate may provide the same alias in another configuration.
+    let mut preceding = item.prev_named_sibling();
+    while let Some(node) = preceding {
+        if !node.is_extra() && node.kind() != "attribute_item" {
+            break;
+        }
+        if node.kind() == "attribute_item" && crate::rust_resolve::is_cfg_attribute(node, bytes) {
+            return false;
+        }
+        preceding = node.prev_named_sibling();
+    }
+    true
+}
+
+/// Crate-root extern declarations also enter the external prelude.
+fn external_mem(mut site: tree_sitter::Node<'_>, bytes: &[u8], head: &str, tail: &str) -> bool {
+    while let Some(parent) = site.parent() {
+        site = parent;
+    }
+    let mut cursor = site.walk();
+    for item in site
+        .named_children(&mut cursor)
+        .filter(|item| item.kind() == "extern_crate_declaration")
+    {
+        if name_field(item, "alias", bytes).or_else(|| name_field(item, "name", bytes))
+            == Some(head)
+        {
+            return standard_extern(item, bytes, tail);
+        }
+    }
+    matches!(head, "std" | "core") && tail.trim_start_matches("r#") == "mem"
+}
