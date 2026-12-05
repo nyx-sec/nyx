@@ -155,7 +155,15 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "go" {
         // Go label rules read import aliases while the nodes are built.
-        with_go_imports(go_imports(tree.root_node(), code), build_top_level)
+        let package = packages
+            .and_then(|p| p.import_path(std::path::Path::new(file_path)))
+            .or_else(|| go_mongo::pkg(tree.root_node(), code))
+            .unwrap_or_default();
+        super::imports::with_go_file_imports(
+            go_imports(tree.root_node(), code),
+            package,
+            build_top_level,
+        )
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
             if js_imports
@@ -370,6 +378,8 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     }
 
     if lang == "go" {
+        language::go::mark_fixed_return_calls(&mut bodies, tree.root_node(), code);
+        go_text_template::mark(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
             &mut summaries,

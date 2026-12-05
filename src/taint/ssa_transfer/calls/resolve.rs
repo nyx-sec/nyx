@@ -205,6 +205,7 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_hinted(
 /// class so lookup distinguishes calls on another object from calls on the
 /// caller. Declared-type dispatch is reserved for sink detection so unresolved
 /// calls retain their default taint propagation.
+#[cfg(not(feature = "dynamic"))]
 pub(in crate::taint::ssa_transfer) fn resolve_callee_typed(
     transfer: &SsaTaintTransfer,
     callee: &str,

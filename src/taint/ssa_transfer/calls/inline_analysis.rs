@@ -238,11 +238,11 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
     // pick the wrong same-name sibling (e.g. `A::process/1` vs `B::process/1`).
     let normalized = callee_leaf_name(callee);
     let container_raw = callee_container_hint(callee);
-    let container_hint = if container_raw.is_empty() {
-        None
-    } else {
-        Some(container_raw)
-    };
+    let go_receiver = cfg
+        .node_weight(call_inst.cfg_node)
+        .and_then(|info| info.call.go_receiver_type.as_deref());
+    let container_hint =
+        go_receiver.or_else(|| (!container_raw.is_empty()).then_some(container_raw));
 
     #[cfg(feature = "dynamic")]
     let intra_key = transfer.callee_bodies.and_then(|_| {
@@ -278,6 +278,7 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
         })
         .filter(|k| method_target_ok(k));
 
+    let intra_key = intra_key.filter(|k| go_receiver.is_none_or(|ty| k.container == ty));
     let c_call = matches!(transfer.lang, Lang::C | Lang::Cpp);
     let positional = || {
         cfg.node_weight(call_inst.cfg_node).and_then(|info| {
@@ -314,7 +315,7 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
             .unwrap_or("");
         let caller_container_opt = caller_container_for(transfer, caller_func);
         let caller_container: Option<&str> = caller_container_opt.as_deref();
-        let receiver_type = receiver_type_prefix(transfer, *receiver);
+        let receiver_type = go_receiver.or_else(|| receiver_type_prefix(transfer, *receiver));
         #[cfg(feature = "dynamic")]
         let arity_hint = if c_call {
             positional()
