@@ -190,16 +190,29 @@ impl FixedIvs {
                 };
                 size
             };
-            if size != Some(0)
-                && !size
-                    .zip(block_size(block))
-                    .is_some_and(|(iv, block)| iv != block)
-            {
+            let required = block_size(block);
+            let fits = match size {
+                IvSize::Bytes(n) => n > 0 && required.is_none_or(|size| size == n),
+                IvSize::Block(receiver) => {
+                    facts
+                        .binding(receiver)
+                        .is_some_and(|id| Some(id) == facts.binding(block))
+                        || block_size(receiver)
+                            .is_some_and(|n| required.is_none_or(|size| size == n))
+                }
+            };
+            if fits {
                 result.0.insert(selector.id());
             }
         }
         result
     }
+}
+
+#[derive(Clone, Copy)]
+enum IvSize<'t> {
+    Bytes(usize),
+    Block(Node<'t>),
 }
 
 struct Facts<'t, 'c> {
@@ -295,8 +308,7 @@ impl<'t, 'c> Facts<'t, 'c> {
         ))
     }
 
-    // An unknown length still gives an all-zero IV if the constructor succeeds.
-    fn iv_size(&self, value: Node<'t>) -> Option<Option<usize>> {
+    fn iv_size(&self, value: Node<'t>) -> Option<IvSize<'t>> {
         let value = unparen(value)?;
         let is_bytes = |ty: Node| {
             ty.kind() == "slice_type"
@@ -307,7 +319,7 @@ impl<'t, 'c> Facts<'t, 'c> {
         match value.kind() {
             "type_conversion_expression" if is_bytes(value.child_by_field_name("type")?) => {
                 let literal = unparen(value.child_by_field_name("operand")?)?;
-                Some(Some(string_size(literal, self.code)?))
+                Some(IvSize::Bytes(string_size(literal, self.code)?))
             }
             "composite_literal" if is_bytes(value.child_by_field_name("type")?) => {
                 let body = value.child_by_field_name("body")?;
@@ -323,7 +335,7 @@ impl<'t, 'c> Facts<'t, 'c> {
                     }
                     size += 1;
                 }
-                Some(Some(size))
+                Some(IvSize::Bytes(size))
             }
             "call_expression" => {
                 let fun = unparen(value.child_by_field_name("function")?)?;
@@ -346,14 +358,26 @@ impl<'t, 'c> Facts<'t, 'c> {
                 if args.next().is_some() {
                     return None;
                 }
-                let size = self.length(len);
-                if size
-                    .zip(capacity.and_then(|n| self.length(n)))
-                    .is_some_and(|(n, c)| c < n)
-                {
-                    return None;
+                if let Some(size) = self.length(len) {
+                    if capacity
+                        .and_then(|n| self.length(n))
+                        .is_some_and(|c| c < size)
+                    {
+                        return None;
+                    }
+                    return Some(IvSize::Bytes(size));
                 }
-                Some(size)
+                let callee = unparen(len.child_by_field_name("function")?)?;
+                let receiver = unparen(callee.child_by_field_name("operand")?)?;
+                let args = len.child_by_field_name("arguments")?;
+                (len.kind() == "call_expression"
+                    && callee.kind() == "selector_expression"
+                    && receiver.kind() == "identifier"
+                    && callee.child_by_field_name("field")?.utf8_text(self.code) == Ok("BlockSize")
+                    && args
+                        .named_children(&mut args.walk())
+                        .all(|n| n.kind() == "comment"))
+                .then_some(IvSize::Block(receiver))
             }
             _ => None,
         }

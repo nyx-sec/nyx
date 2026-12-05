@@ -68,6 +68,12 @@ func size(key []byte) {
     block, _ := aes.NewCipher(key)
     c.NewCBCEncrypter(block, []byte("short"))
     c.NewCBCEncrypter(block, make([]byte,8))
+    c.NewCBCEncrypter(block, make([]byte, 4+4))
+    const short = 8
+    c.NewCBCEncrypter(block, make([]byte, short))
+    other, _ := des.NewCipher(key)
+    c.NewCBCEncrypter(block, make([]byte, other.BlockSize()))
+    c.NewCBCEncrypter(other, make([]byte, other.BlockSize())) // report
     c.NewCBCEncrypter(block, []byte("abcdefghabcdefgh")) // report
 }
 func mutation(block c.Block) {
