@@ -1122,6 +1122,13 @@ fn error_fallthrough(
         }
         let mut visited = HashSet::new();
         let mut recovered = HashSet::new();
+        let error_names: HashSet<&str> = cfg[idx]
+            .condition_vars
+            .iter()
+            .filter(|name| is_error_var_ident(name))
+            .map(String::as_str)
+            .collect();
+        let mut retested_error = false;
         let mut cut = false;
         while let Some(n) = visit.pop() {
             if !visited.insert(n) {
@@ -1136,6 +1143,17 @@ fn error_fallthrough(
             {
                 continue;
             }
+            retested_error |= (info.kind == StmtKind::If
+                && info
+                    .condition_vars
+                    .iter()
+                    .any(|v| error_names.contains(v.as_str())))
+                || info
+                    .taint
+                    .defines
+                    .iter()
+                    .chain(&info.taint.extra_defines)
+                    .any(|v| error_names.contains(v.as_str()));
             recovered.extend(
                 info.taint
                     .defines
@@ -1161,31 +1179,49 @@ fn error_fallthrough(
                 }
             }
         }
+        if after.is_empty() && !cut {
+            return None;
+        }
+
+        // An unconditional continuation can be the only path left when the
+        // success arm returned. Beyond that first operation, require a
+        // common continuation with the non-error path. A separate test of
+        // the error inside its arm may have accepted a recoverable case.
+        let join = join();
+        let common: HashSet<_> = joined_error_calls(cfg, idx, error_edge, join, calls)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let immediate: HashSet<_> = if retested_error {
+            HashSet::new()
+        } else {
+            after.iter().copied().collect()
+        };
+        let mut sinks = collect_calls_from(cfg, after);
+        sinks.retain(|node| immediate.contains(node) || common.contains(node));
         if cut {
             // A returning local call cut by name has no outgoing CFG edge.
-            // Recover post-if calls from the other path, excluding its body.
-            let success = cfg
-                .edges(idx)
-                .filter(|edge| {
-                    *edge.weight() != error_edge
-                        && !matches!(edge.weight(), EdgeKind::Back | EdgeKind::Exception)
-                })
-                .map(|edge| edge.target())
-                .collect();
-            let mut sinks = collect_calls_from(cfg, after);
-            sinks.extend(
-                collect_calls_from(cfg, success)
-                    .into_iter()
-                    .filter(|n| n.index() >= end),
-            );
+            sinks.extend(common.into_iter().filter(|n| n.index() >= end));
             sinks.sort_unstable();
             sinks.dedup();
-            return Some((sinks, recovered));
         }
-        return (!after.is_empty()).then(|| (collect_calls_from(cfg, after), recovered));
+        return Some((sinks, recovered));
     }
-    // Synthetic condition nodes and hand-built graphs have no statement arms.
+    // Synthetic condition nodes and older stored graphs have no arm ranges.
     let join = join();
+    Some((
+        joined_error_calls(cfg, idx, error_edge, join, calls)?,
+        collect_error_branch_defines(cfg, idx, error_edge, join),
+    ))
+}
+
+fn joined_error_calls(
+    cfg: &crate::cfg::Cfg,
+    idx: NodeIndex,
+    error_edge: EdgeKind,
+    join: Option<NodeIndex>,
+    calls: &LocalCalls,
+) -> Option<Vec<NodeIndex>> {
     #[cfg(feature = "dynamic")]
     let post = {
         if error_branch_terminates(cfg, idx, error_edge, join, calls) {
@@ -1205,10 +1241,7 @@ fn error_fallthrough(
         }
         find_post_if_sinks(cfg, idx, error_edge, end)
     };
-    Some((
-        post,
-        collect_error_branch_defines(cfg, idx, error_edge, join),
-    ))
+    Some(post)
 }
 
 /// Sink and call nodes reachable from `seeds`, not following loop back
