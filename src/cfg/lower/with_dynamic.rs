@@ -1723,7 +1723,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             let tail = if never_returns {
                 node
             } else {
-                split_rmw_call(g, node, ast, lang, code)
+                split_rmw_call(g, node, ast, lang, code, analysis_rules)
             };
 
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
@@ -1944,7 +1944,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             apply_arg_source_bindings(g, n, &[], &rhs_sources);
             connect_all(g, &effective_preds, n, EdgeKind::Seq);
             // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
-            let n = split_rmw_call(g, n, ast, lang, code);
+            let n = split_rmw_call(g, n, ast, lang, code, analysis_rules);
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
             // (Phase 06): chained after the assignment for shapes like
             // `const el = <div .../>`. No-op when no matching JSX descendant

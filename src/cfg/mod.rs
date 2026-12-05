@@ -105,6 +105,7 @@ pub(crate) mod rust_returned_text;
 mod rust_shell_words;
 pub(crate) mod rust_spawn;
 mod rust_std_names;
+mod rust_string_mutation;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
