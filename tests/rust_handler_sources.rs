@@ -286,3 +286,179 @@ fn inline_modules_resolve_their_own_request_aliases() {
     assert!(!findings.is_empty());
     assert!(findings.iter().all(|d| d.path.ends_with("service.rs")));
 }
+
+#[test]
+fn returned_sql_text_uses_the_request_operand() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("wire.rs"),
+        r#"
+        pub struct Presets;
+        impl Presets { fn get(&self, _: &str) -> Option<&String> { None } }
+        pub struct NoteRequest { pub term: String, tags: std::collections::HashMap<String, String>, presets: Presets }
+        impl NoteRequest {
+            pub fn param(&self, _: &str) -> String { self.term.clone() }
+            pub fn cookie(&self, key: &str) -> String { self.tags.get(key).cloned().unwrap_or_default() }
+            pub fn body_string(&self) -> String { self.term.len().to_string() }
+            pub fn uri(&self, key: &str) -> String { self.presets.get(key).cloned().unwrap_or_default() }
+            pub fn header(&self, _: &str) -> String { "sample".to_owned() }
+            pub fn Param(&self, _: &str) -> String { String::new() }
+        }
+        pub struct NoteReply(String);
+        impl NoteReply {
+            pub fn new(body: &str) -> Self { Self(body.len().to_string()) }
+            pub fn from(_: &str) -> Self { Self(String::new()) }
+            pub fn ok(body: &str) -> Self { Self(body.to_owned()) }
+        }
+    "#,
+    )
+    .unwrap();
+    let signature = "fn render(req: &super::wire::NoteRequest) -> super::wire::NoteReply";
+    let read = r#"let needle = req.param("q");"#;
+    let text = r#"let preview = format!("select title from notes where tag = '{}'", needle);"#;
+    let reply = "super::wire::NoteReply::ok(&preview)";
+    let cases = [
+        (
+            "project_getter",
+            format!("let needle = req.uri(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_lookup",
+            format!("let needle = req.cookie(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_length",
+            format!("let needle = req.body_string();\n{text}\n{reply}"),
+        ),
+        (
+            "response_length",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::new(&preview)"),
+        ),
+        (
+            "discarded",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::from(&preview)"),
+        ),
+        (
+            "constant_accessor",
+            format!("let needle: String = req.header(\"q\");\n{text}\n{reply}"),
+        ),
+        (
+            "nested_alias",
+            format!(
+                "{read}\nlet preview = format!(\"INSERT INTO archive (num) VALUES ((SELECT 1 AS {{}}))\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "capture",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE owner = ? AND tag = '{{needle}}';\");\n{reply}"
+            ),
+        ),
+        (
+            "inline",
+            format!(
+                "{read}\nreturn super::wire::NoteReply::ok(&format!(\"SELECT title FROM notes WHERE tag = '{{}}' /* selected */\", needle));"
+            ),
+        ),
+        ("plain", format!("{read}\n{text}\n{reply}")),
+        (
+            "wrapped",
+            format!(
+                "{read}\n{text}\nsuper::wire::NoteReply::ok(&format!(\"Showing {{}}\", preview))"
+            ),
+        ),
+        (
+            "log",
+            format!(
+                "{read}\n{text}\nprintln!(\"{{}}\", preview); super::wire::NoteReply::ok(\"ok\")"
+            ),
+        ),
+        (
+            "executed",
+            format!("{read}\n{text}\nsqlx::query(&preview); {reply}"),
+        ),
+        (
+            "bound",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE tag = ? [bound {{}}]\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "comment",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE id = 1 /* tag = {{}} */\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "typed",
+            format!("let needle = req.param(\"q\").parse::<u32>().unwrap();\n{text}\n{reply}"),
+        ),
+        (
+            "allowed",
+            format!(
+                "{read}\nif ![\"one\", \"two\"].contains(&needle.as_str()) {{ return super::wire::NoteReply::ok(\"\"); }}\n{text}\n{reply}"
+            ),
+        ),
+        (
+            "case",
+            format!("let needle: String = req.Param(\"q\");\n{text}\n{reply}"),
+        ),
+        ("fixed", format!("let needle = \"safe\";\n{text}\n{reply}")),
+        (
+            "argument",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE tag = '{{}}'\", needle.len());\n{reply}"
+            ),
+        ),
+        ("shadow", format!("{read}\n{text}\n{reply}")),
+        ("unrelated", format!("{read}\n{text}\n{reply}")),
+    ];
+    for (name, body) in cases {
+        let file = match name {
+            "shadow" => format!(
+                "macro_rules! format {{ ($($t:tt)*) => {{ String::new() }} }}\n{signature} {{\n{body}\n}}"
+            ),
+            "unrelated" => {
+                format!("fn render(req: &Other) -> super::wire::NoteReply {{\n{body}\n}}")
+            }
+            _ => format!("{signature} {{\n{body}\n}}"),
+        };
+        std::fs::write(root.join(format!("{name}.rs")), file).unwrap();
+    }
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut found = Vec::new();
+    for d in &diagnostics {
+        if d.id != "rs.sql.request_text" {
+            continue;
+        }
+        let evidence = d.evidence.as_ref().unwrap();
+        assert_eq!(d.line, 3);
+        assert_eq!(evidence.source.as_ref().unwrap().line, 2);
+        assert_eq!(evidence.sink.as_ref().unwrap().kind, "construction");
+        assert_eq!(evidence.sink_caps, 0);
+        #[cfg(feature = "dynamic")]
+        assert!(nyx_scanner::dynamic::spec::HarnessSpec::from_finding_opts(d, true).is_err());
+        found.push(
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+    }
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        ["capture", "field_lookup", "inline", "plain", "wrapped"]
+    );
+    assert!(diagnostics.iter().any(|d| {
+        d.path.ends_with("executed.rs")
+            && d.id.starts_with("taint-unsanitised-flow")
+            && d.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::SQL_QUERY.bits() != 0)
+    }));
+}

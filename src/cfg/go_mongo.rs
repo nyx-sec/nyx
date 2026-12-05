@@ -975,7 +975,7 @@ pub(super) fn annotate(
             let Some(n) = root.descendant_for_byte_range(a, b) else {
                 continue;
             };
-            if sessions && let Some(store) = model.session_key_store(n, info) {
+            if sessions && let Some(store) = model.session_store(n, info) {
                 key_stores.push((NodeIndex::new(index), store));
             }
             if let Some(tree) = info.call.nested_calls.as_deref_mut() {

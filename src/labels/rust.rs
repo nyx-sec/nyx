@@ -28,6 +28,17 @@ pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
     ],
 };
 
+/// A member modeled on the inbound request receiver. Rust method names are
+/// case-sensitive, and a source with the same leaf on another type is unrelated.
+pub(crate) fn request_text_source(member: &str) -> bool {
+    RULES.iter().any(|r| {
+        matches!(r.label, DataLabel::Source(c) if c.contains(Cap::SQL_QUERY))
+            && r.matchers
+                .iter()
+                .any(|m| m.strip_prefix("Request.") == Some(member))
+    })
+}
+
 pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
     LabelRule {

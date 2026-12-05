@@ -413,6 +413,9 @@ pub struct NodeInfo {
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,
+    /// An inherent Rust method returns request field text or stores its text argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_forwards_text: bool,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by

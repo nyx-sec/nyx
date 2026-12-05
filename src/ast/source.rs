@@ -156,6 +156,7 @@ pub(super) struct ParsedSource<'a> {
     /// Go `math/rand` calls whose value reaches a secret, built on the first
     /// match of the Go insecure random rule.
     pub(super) go_rand: std::cell::OnceCell<crate::patterns::go_rand::GoRandIndex>,
+    pub(super) go_fixed_ivs: std::cell::OnceCell<crate::patterns::go_cipher::FixedIvs>,
     pub(super) go_imports_testing: std::cell::OnceCell<bool>,
     pub(super) go_fmt_receivers: crate::patterns::go_secrets::FmtReceivers,
     python_bindings: std::cell::OnceCell<crate::cfg::python_bindings::PythonBindings>,
@@ -266,6 +267,7 @@ impl<'a> ParsedSource<'a> {
             crypto_names: std::cell::OnceCell::new(),
             python_bindings: std::cell::OnceCell::new(),
             go_rand: std::cell::OnceCell::new(),
+            go_fixed_ivs: std::cell::OnceCell::new(),
             go_imports_testing: std::cell::OnceCell::new(),
             go_fmt_receivers: Default::default(),
             #[cfg(not(feature = "dynamic"))]
