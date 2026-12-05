@@ -260,6 +260,18 @@ export function send() {
             true,
         ),
         (
+            "import {'getBuiltinModule' as api} from 'node:process'; const key = 'createRequire'; const load = api('node:module')[key](import.meta.url); const r = load('./config'); r.settings.local.token = process.env.CLIENT_SECRET; r.send();",
+            true,
+        ),
+        (
+            "const get = 'getBuiltinModule'; const key = 'createRequire'; const load = globalThis.process[get]('node:module')[key](import.meta.url); const r = load('./config'); r.settings.local.token = process.env.CLIENT_SECRET; r.send();",
+            true,
+        ),
+        (
+            "import {send} from './config'; const label = globalThis.process.env.USER; send();",
+            false,
+        ),
+        (
             "import {isBuiltin} from 'node:module'; import {send} from './config'; isBuiltin('fs'); send();",
             false,
         ),

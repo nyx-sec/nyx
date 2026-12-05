@@ -548,7 +548,9 @@ pub(crate) fn collect_contracts(
                         continue;
                     }
                     unknown_client();
-                } else if import.source_spec == "node:process" && name.is_empty() {
+                } else if import.source_spec == "node:process"
+                    && matches!(name, "" | "getBuiltinModule" | "mainModule")
+                {
                     unknown_client();
                 }
                 let Some(target) = resolve(path, &import.source_spec) else {

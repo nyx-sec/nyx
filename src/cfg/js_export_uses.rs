@@ -62,10 +62,20 @@ pub(super) fn opaque_loader(node: Node<'_>, bytes: &[u8]) -> bool {
     if node.kind() != "property_identifier" && matches!(name, "process" | "globalThis" | "global") {
         // A computed access or an alias of an ambient object can retrieve
         // the module loader. A normal static read such as process.env cannot.
-        return !node.parent().is_some_and(|parent| {
+        let mut value = node;
+        while let Some(member) = value.parent().filter(|parent| {
             parent.kind() == "member_expression"
-                && parent.child_by_field_name("object") == Some(node)
-        });
+                && parent.child_by_field_name("object") == Some(value)
+        }) {
+            let property = member
+                .child_by_field_name("property")
+                .and_then(|key| key.utf8_text(bytes).ok());
+            if !matches!(property, Some("process" | "globalThis" | "global")) {
+                return false;
+            }
+            value = member;
+        }
+        return true;
     }
     if name.contains('\\')
         || matches!(
