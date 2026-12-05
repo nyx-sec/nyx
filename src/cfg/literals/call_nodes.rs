@@ -151,6 +151,8 @@ pub(in crate::cfg) fn classify_gates_at_call(
     );
     if lang == "go" {
         matches.extend(crate::cfg::imports::go_websocket_gate(call));
+    } else if matches!(lang, "javascript" | "typescript" | "tsx") {
+        matches.extend(crate::cfg::js_template_compilers::gate(call));
     }
     matches
 }

@@ -577,3 +577,68 @@ func render(w http.ResponseWriter, r *http.Request) {
         assert_eq!(hits, usize::from(expected), "{label}: {findings:?}");
     }
 }
+
+#[test]
+fn dot_compiles_source_text_from_the_imported_namespace() {
+    let cases = [
+        (
+            "const views = require('dot');",
+            "views.template(text)({})",
+            true,
+        ),
+        (
+            "import views = require('dot');",
+            "views.compile(text)({})",
+            true,
+        ),
+        (
+            "import * as views from 'dot';",
+            "views.template(text)",
+            true,
+        ),
+        (
+            "import views from 'dot';",
+            "views.compile('fixed')({name:text})",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "views.template('fixed', {name:text})",
+            false,
+        ),
+        ("import views from './views';", "views.compile(text)", false),
+        (
+            "import type views from 'dot';",
+            "views.compile(text)",
+            false,
+        ),
+        (
+            "const views = require('dot'); views.template = value => value;",
+            "views.template(text)",
+            false,
+        ),
+        (
+            "import views from 'dot';",
+            "((views) => views.compile(text))(local)",
+            false,
+        ),
+    ];
+    for (binding, expression, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "{binding}\nexport function handler(req, res) {{\n const text = req.body.message;\n return {expression};\n}}"
+        );
+        std::fs::write(dir.path().join("view.ts"), source).unwrap();
+        let findings = scan_dir(dir.path());
+        let hits: Vec<_> = findings
+            .iter()
+            .filter(|d| d.id.starts_with(RULE_PREFIX))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            usize::from(expected),
+            "{binding} {expression}: {findings:?}"
+        );
+        assert!(hits.iter().all(|d| d.line == 4));
+    }
+}
