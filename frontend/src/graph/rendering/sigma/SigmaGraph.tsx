@@ -1,10 +1,12 @@
 import type { MutableRefObject, ReactNode } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import Sigma from 'sigma';
+import SigmaWebGL1 from 'sigma-webgl1';
+import { createNormalizationFunction, graphExtent } from 'sigma-webgl1/utils';
+import type { GraphRenderer } from './renderer';
 import { GraphToolbar } from '../../components/GraphToolbar';
 import { readGraphPalette } from '../../styles';
 import type {
-  GraphThemePalette,
   GraphViewKind,
   SigmaEdgeAttributes,
   SigmaNodeAttributes,
@@ -25,35 +27,38 @@ interface SigmaGraphProps {
 
 const EMPTY_MATCHES = new Set<string>();
 const MIN_CAMERA_RATIO = 0.001;
-const NOOP_NODE_HOVER = () => {};
+const MAX_CAMERA_RATIO = 4;
 
-function zoomPercentage(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes> | null,
-): number {
+let supportsModernContext: boolean | undefined;
+
+function supportsWebGL2(): boolean {
+  if (supportsModernContext === undefined) {
+    const context = document.createElement('canvas').getContext('webgl2');
+    supportsModernContext = context !== null;
+    context?.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+  return supportsModernContext;
+}
+
+function zoomPercentage(renderer: GraphRenderer | null): number {
   if (!renderer) return 100;
   const ratio = renderer.getCamera().getState().ratio;
   return Math.max(10, Math.round(100 / ratio));
 }
 
-function clampCameraRatio(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
-  ratio: number,
-): number {
-  const minCameraRatio = renderer.getSetting('minCameraRatio') ?? 0;
-  const maxCameraRatio =
-    renderer.getSetting('maxCameraRatio') ?? Number.POSITIVE_INFINITY;
-
-  return Math.min(maxCameraRatio, Math.max(minCameraRatio, ratio));
+function clampCameraRatio(ratio: number): number {
+  return Math.min(MAX_CAMERA_RATIO, Math.max(MIN_CAMERA_RATIO, ratio));
 }
 
-function getReadableFocusRatio(
-  renderer: Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>,
+function focusNode(
+  renderer: GraphRenderer,
   graph: LayoutGraphModel,
   nodeKey: string,
-): number {
+  normalize: ReturnType<typeof createNormalizationFunction>,
+): void {
   const currentRatio = renderer.getCamera().getState().ratio;
   const node = graph.nodes.find((entry) => entry.key === nodeKey);
-  if (!node) return currentRatio;
+  if (!node) return;
 
   const center = renderer.graphToViewport({ x: node.x, y: node.y });
   const rightEdge = renderer.graphToViewport({
@@ -89,13 +94,19 @@ function getReadableFocusRatio(
   const heightRatio = currentRatio * (renderedHeight / desiredHeight);
   const targetRatio = Math.min(widthRatio, heightRatio, currentRatio);
 
-  return clampCameraRatio(renderer, Math.max(MIN_CAMERA_RATIO, targetRatio));
+  void renderer.getCamera().animate(
+    {
+      ...normalize(node),
+      ratio: clampCameraRatio(targetRatio),
+    },
+    { duration: 240 },
+  );
 }
 
 function createNodeReducer(
   interactionRef: MutableRefObject<ReturnType<typeof buildInteractionState>>,
 ) {
-  return (nodeKey: string, data: SigmaNodeAttributes) => {
+  return (nodeKey: string) => {
     const interaction = interactionRef.current;
     const isFocused =
       interaction.selectedNodeKey === nodeKey ||
@@ -104,11 +115,6 @@ function createNodeReducer(
       interaction.searchMatchKeys.has(nodeKey);
 
     return {
-      ...data,
-      color: 'rgba(0, 0, 0, 0)',
-      size: data.size,
-      highlighted: false,
-      forceLabel: false,
       zIndex: isFocused ? 2 : 1,
     };
   };
@@ -124,17 +130,21 @@ export function SigmaGraph({
   loading = false,
 }: SigmaGraphProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const rendererRef = useRef<Sigma<
-    SigmaNodeAttributes,
-    SigmaEdgeAttributes
-  > | null>(null);
+  const rendererRef = useRef<GraphRenderer | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
+  const notifyNodeClick = useEffectEvent((node: string) => onNodeClick?.(node));
   const palette = useMemo(() => readGraphPalette(), []);
   const renderGraph = useMemo(
     () => buildSigmaGraph(graph, palette, false),
     [graph, palette],
+  );
+  // A scheduled Sigma 3 refresh temporarily clears its display coordinates.
+  // Keep the camera transform tied to the immutable layout instead.
+  const normalize = useMemo(
+    () => createNormalizationFunction(graphExtent(renderGraph)),
+    [renderGraph],
   );
   const overlayGraph = useMemo(
     () => buildSigmaGraph(graph, palette, true),
@@ -160,37 +170,62 @@ export function SigmaGraph({
     const container = containerRef.current;
     if (!container) return;
 
-    const renderer = new Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>(
-      renderGraph,
-      container,
-      {
-        allowInvalidContainer: true,
-        autoCenter: true,
-        autoRescale: true,
-        defaultEdgeType: 'arrow',
-        defaultDrawNodeHover: NOOP_NODE_HOVER,
-        enableEdgeEvents: false,
-        renderEdgeLabels: false,
-        renderLabels: false,
-        hideLabelsOnMove: true,
-        labelDensity: viewKind === 'callgraph' ? 0.85 : 0.95,
-        labelRenderedSizeThreshold: viewKind === 'callgraph' ? 10 : 8,
-        minCameraRatio: MIN_CAMERA_RATIO,
-        maxCameraRatio: 4,
-        nodeReducer: createNodeReducer(interactionRef),
-        edgeReducer: () => ({
-          hidden: true,
-        }),
-        stagePadding: 24,
-        zIndex: true,
-      },
-    );
+    const renderer: GraphRenderer = supportsWebGL2()
+      ? new Sigma<SigmaNodeAttributes, SigmaEdgeAttributes>(
+          renderGraph,
+          container,
+          {
+            settings: {
+              allowInvalidContainer: true,
+              autoRescale: true,
+              itemSizesReference: 'screen',
+              enableEdgeEvents: false,
+              renderEdgeLabels: false,
+              renderLabels: false,
+              minCameraRatio: MIN_CAMERA_RATIO,
+              maxCameraRatio: MAX_CAMERA_RATIO,
+              stagePadding: 24,
+            },
+            styles: {
+              nodes: {
+                size: { attribute: 'size' },
+                color: 'rgba(0, 0, 0, 0)',
+                backdropVisibility: 'hidden',
+                labelVisibility: 'hidden',
+              },
+              edges: { visibility: 'hidden' },
+            },
+            nodeReducer: createNodeReducer(interactionRef),
+          },
+        )
+      : new SigmaWebGL1<SigmaNodeAttributes, SigmaEdgeAttributes>(
+          renderGraph,
+          container,
+          {
+            allowInvalidContainer: true,
+            itemSizesReference: 'screen',
+            enableEdgeEvents: false,
+            renderLabels: false,
+            renderEdgeLabels: false,
+            defaultDrawNodeHover: () => {},
+            minCameraRatio: MIN_CAMERA_RATIO,
+            maxCameraRatio: MAX_CAMERA_RATIO,
+            stagePadding: 24,
+            zIndex: true,
+            nodeReducer: (key, data) => ({
+              ...data,
+              color: 'rgba(0, 0, 0, 0)',
+              ...createNodeReducer(interactionRef)(key),
+            }),
+            edgeReducer: () => ({ hidden: true }),
+          },
+        );
 
     rendererRef.current = renderer;
     setZoom(zoomPercentage(renderer));
 
     const overlayCanvas = renderer.createCanvas('graphOverlay', {
-      afterLayer: 'edges',
+      afterLayer: renderer instanceof SigmaWebGL1 ? 'edges' : 'stage',
       style: {
         pointerEvents: 'none',
       },
@@ -210,20 +245,8 @@ export function SigmaGraph({
     };
 
     const handleClickNode = ({ node }: { node: string }) => {
-      onNodeClick?.(node);
-      const nodeDisplay = renderer.getNodeDisplayData(node);
-      if (!nodeDisplay) return;
-
-      const camera = renderer.getCamera();
-      const targetRatio = getReadableFocusRatio(renderer, graph, node);
-      void camera.animate(
-        {
-          x: nodeDisplay.x,
-          y: nodeDisplay.y,
-          ratio: targetRatio,
-        },
-        { duration: 240 },
-      );
+      notifyNodeClick(node);
+      focusNode(renderer, graph, node, normalize);
     };
 
     const handleEnterNode = ({ node }: { node: string }) => {
@@ -239,10 +262,30 @@ export function SigmaGraph({
       redraw();
     };
 
-    renderer.on('clickNode', handleClickNode);
-    renderer.on('enterNode', handleEnterNode);
-    renderer.on('leaveNode', handleLeaveNode);
-    renderer.on('afterRender', handleAfterRender);
+    const listen = (active: {
+      on(
+        event: 'clickNode' | 'enterNode',
+        listener: (data: { node: string }) => void,
+      ): unknown;
+      on(event: 'leaveNode' | 'afterRender', listener: () => void): unknown;
+      off(
+        event: 'clickNode' | 'enterNode',
+        listener: (data: { node: string }) => void,
+      ): unknown;
+      off(event: 'leaveNode' | 'afterRender', listener: () => void): unknown;
+    }) => {
+      active.on('clickNode', handleClickNode);
+      active.on('enterNode', handleEnterNode);
+      active.on('leaveNode', handleLeaveNode);
+      active.on('afterRender', handleAfterRender);
+      return () => {
+        active.off('clickNode', handleClickNode);
+        active.off('enterNode', handleEnterNode);
+        active.off('leaveNode', handleLeaveNode);
+        active.off('afterRender', handleAfterRender);
+      };
+    };
+    const unsubscribe = listen(renderer);
 
     const resizeObserver =
       typeof ResizeObserver === 'undefined'
@@ -257,10 +300,7 @@ export function SigmaGraph({
 
     return () => {
       resizeObserver?.disconnect();
-      renderer.off('clickNode', handleClickNode);
-      renderer.off('enterNode', handleEnterNode);
-      renderer.off('leaveNode', handleLeaveNode);
-      renderer.off('afterRender', handleAfterRender);
+      unsubscribe();
       if (overlayCanvasRef.current) {
         renderer.killLayer('graphOverlay');
         overlayCanvasRef.current = null;
@@ -268,7 +308,7 @@ export function SigmaGraph({
       renderer.kill();
       rendererRef.current = null;
     };
-  }, [graph, onNodeClick, overlayGraph, palette, renderGraph, viewKind]);
+  }, [graph, normalize, overlayGraph, palette, renderGraph, viewKind]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -277,29 +317,31 @@ export function SigmaGraph({
   }, [hoveredNodeKey, overlayGraph, searchMatchKeys, selectedNodeKey]);
 
   const handleZoomIn = () => {
-    void rendererRef.current?.getCamera().animatedZoom();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedZoom();
+    else void renderer?.getCamera().zoomIn();
   };
 
   const handleZoomOut = () => {
-    void rendererRef.current?.getCamera().animatedUnzoom();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedUnzoom();
+    else void renderer?.getCamera().zoomOut();
   };
 
   const handleFitGraph = () => {
-    void rendererRef.current?.getCamera().animatedReset();
+    const renderer = rendererRef.current;
+    if (renderer instanceof SigmaWebGL1)
+      void renderer.getCamera().animatedReset();
+    else void renderer?.getCamera().reset();
   };
 
   const handleFocusSelection = () => {
     if (!selectedNodeKey) return;
     const renderer = rendererRef.current;
     if (!renderer) return;
-    const nodeDisplay = renderer.getNodeDisplayData(selectedNodeKey);
-    if (!nodeDisplay) return;
-    const camera = renderer.getCamera();
-    const targetRatio = getReadableFocusRatio(renderer, graph, selectedNodeKey);
-    void camera.animate(
-      { x: nodeDisplay.x, y: nodeDisplay.y, ratio: targetRatio },
-      { duration: 240 },
-    );
+    focusNode(renderer, graph, selectedNodeKey, normalize);
   };
 
   return (
@@ -322,11 +364,10 @@ export function SigmaGraph({
           )
         }
       />
-      <div className="graph-surface" ref={containerRef}>
-        {loading ? (
-          <div className="graph-loading-overlay">Computing ELK layout…</div>
-        ) : null}
-      </div>
+      <div className="graph-surface" ref={containerRef} />
+      {loading ? (
+        <div className="graph-loading-overlay">Computing ELK layout…</div>
+      ) : null}
     </div>
   );
 }
