@@ -5012,6 +5012,9 @@ impl CfgAnalysis for UnguardedSink {
                     acc
                 }
             });
+            // Logging needs evidence that outside input reaches the record.
+            // A missing guard on its own is ordinary logging.
+            let sink_caps = sink_caps.difference(Cap::LOG_INJECTION);
             if sink_caps.is_empty() {
                 continue;
             }

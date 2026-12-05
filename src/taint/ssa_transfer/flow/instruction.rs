@@ -477,8 +477,11 @@ fn transfer_inst_value(
             // Apply sanitizer
             combined_caps &= !sanitizer_bits;
 
-            // Alias-aware sanitization: propagate through must-aliased field paths
-            if !sanitizer_bits.is_empty() {
+            // Only the primary field owns the sanitizer. Its synthetic
+            // parent represents the whole object and cannot clean aliases.
+            let parent_update =
+                info.call.go_log_clean_result && ssa.field_writes.contains_key(&inst.value);
+            if !sanitizer_bits.is_empty() && !parent_update {
                 if let Some(aliases) = transfer.base_aliases {
                     if !aliases.is_empty() {
                         propagate_sanitization_to_aliases(
@@ -638,6 +641,9 @@ fn transfer_inst_value(
                         }
                     }
                 }
+            }
+            if info.call.go_log_clean_result {
+                restore_sibling_fields(inst.value, sanitizer_bits, state, ssa);
             }
         }
 
@@ -1303,5 +1309,37 @@ pub(in crate::taint::ssa_transfer) fn inst_use_values(inst: &SsaInst) -> Vec<Ssa
         | SsaOp::CatchParam
         | SsaOp::Nop
         | SsaOp::Undef => Vec::new(),
+    }
+}
+
+/// Rebuilding a struct after a sanitized field write preserves the other
+/// fields. Replay only their most recent explicit writes so overwriting the
+/// last raw field also cleans the aggregate. The stored field itself is
+/// already transferred separately and receives no sibling taint.
+fn restore_sibling_fields(target: SsaValue, masks: Cap, state: &mut SsaTaintState, ssa: &SsaBody) {
+    let Some(&(mut prior, written)) = ssa.field_writes.get(&target) else {
+        return;
+    };
+    if masks.is_empty() || !state.get(prior).is_some_and(|t| t.caps.intersects(masks)) {
+        return;
+    }
+    let mut seen: SmallVec<[_; 4]> = smallvec::smallvec![written];
+    for _ in 0..32 {
+        let Some(&(previous, field)) = ssa.field_writes.get(&prior) else {
+            break;
+        };
+        if !seen.contains(&field) {
+            seen.push(field);
+            if let Some(SsaOp::Assign(values)) = op_for_value(ssa, prior)
+                && let [value] = values.as_slice()
+                && let Some(taint) = state.get(*value).cloned()
+            {
+                let caps = masks & taint.caps;
+                if !caps.is_empty() {
+                    super::containers::merge_taint_into(state, target, caps, &taint.origins);
+                }
+            }
+        }
+        prior = previous;
     }
 }

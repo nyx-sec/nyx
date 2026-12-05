@@ -420,6 +420,23 @@ pub(in crate::cfg) fn push_node<'a>(
         text = inner_text;
         inner_callee_span = Some((inner_node.start_byte(), inner_node.end_byte()));
     }
+    let go_log_clean_result =
+        lang == "go" && scope.is_some_and(|stmt| crate::cfg::go_log::clean_definition(stmt, code));
+    if go_log_clean_result {
+        labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
+    }
+    let go_log_positions = if lang == "go" {
+        scope
+            .and_then(|stmt| find_call_node(stmt, lang))
+            .and_then(|call| crate::cfg::go_log::payload(call, code))
+            .filter(|positions| !positions.is_empty())
+    } else {
+        None
+    };
+    let go_log_record = go_log_positions.is_some();
+    if go_log_record {
+        labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
+    }
     // Go template chains (`template.New(n).Funcs(fm).Parse(src)`,
     // `template.Must(template.ParseFiles(p))`): the callee text cannot say
     // which package the chain starts at or which links take template text,
@@ -1082,14 +1099,16 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload.or_else(|| {
-        (java_batch_sink
-            || java_xpath_call.is_some()
-            || express_end_html_sink
-            || sqlite_prepare_sink.is_some())
-        .then(|| vec![0])
-        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
-    });
+    let mut sink_payload_args = go_log_positions
+        .or(java_response_format_payload)
+        .or_else(|| {
+            (java_batch_sink
+                || java_xpath_call.is_some()
+                || express_end_html_sink
+                || sqlite_prepare_sink.is_some())
+            .then(|| vec![0])
+            .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
+        });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();
     let mut xpath_keyword_arg = None;
@@ -2308,6 +2327,17 @@ pub(in crate::cfg) fn push_node<'a>(
     // text, template prefix, member-field type, `.length` Int) do not
     // describe the result.
     let rmw = rmw_statement(ast, lang);
+    let index_read_key = rmw
+        .is_none()
+        .then(|| plain_index_read_key(ast, code))
+        .flatten();
+    if lang == "go"
+        && let Some(key) = index_read_key.as_deref()
+    {
+        // Summaries and local SSA must agree that only the container supplies
+        // the data in a lookup result. An index supplies a selection.
+        uses.retain(|v| v != key);
+    }
 
     // `$n = (int) $_GET['n']`: the stored value is a number, so a source read
     // on the right-hand side does not label the node as a source.
@@ -3157,6 +3187,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let go_file_function = if lang == "go" && !arg_uses.is_empty() {
+        call_ast
+            .and_then(|call| call.child_by_field_name("function"))
+            .filter(|f| f.kind() == "identifier" && f.utf8_text(code).ok() == callee.as_deref())
+            .and_then(|f| crate::labels::go_file_function(f, code))
+            .map(|decl| {
+                crate::cfg::context::fn_dfs_index(decl.start_byte())
+                    .unwrap_or(decl.start_byte() as u32)
+            })
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
@@ -3201,6 +3243,9 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_file_function,
+            go_log_record,
+            go_log_clean_result,
         },
         taint: TaintMeta {
             labels,
@@ -3298,11 +3343,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         match_guard_alias: None,
         is_ternary_condition: false,
-        index_read_key: if rmw.is_none() {
-            plain_index_read_key(ast, code)
-        } else {
-            None
-        },
+        index_read_key,
         elem_reads,
         elem_base_unstable: false,
         map_stores,
@@ -3355,6 +3396,9 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_file_function,
+            go_log_record,
+            go_log_clean_result,
             receiver_decl_class,
         },
         taint: TaintMeta {
@@ -3456,11 +3500,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         match_guard_alias: None,
         is_ternary_condition: false,
-        index_read_key: if rmw.is_none() {
-            plain_index_read_key(ast, code)
-        } else {
-            None
-        },
+        index_read_key,
         elem_reads,
         elem_base_unstable: false,
         map_stores,

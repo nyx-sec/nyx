@@ -10,6 +10,28 @@ use crate::cfg::*;
 /// [`NodeInfo::index_read_key`]).  The kind check comes first so ordinary
 /// nodes pay one string match.
 pub(in crate::cfg) fn plain_index_read_key(ast: Node, code: &[u8]) -> Option<Box<str>> {
+    if matches!(
+        ast.fkind(),
+        "short_var_declaration" | "assignment_statement"
+    ) {
+        // A comma-ok lookup also binds a predicate about the key. Keep its
+        // operands available to the membership and allowlist analysis.
+        let left = ast.child_by_field_name("left")?;
+        if left.named_child_count() != 1 || left.named_child(0)?.fkind() != "identifier" {
+            return None;
+        }
+        let rhs = ast.child_by_field_name("right")?;
+        let expr = rhs.named_child(0)?;
+        if rhs.named_child_count() != 1 || expr.fkind() != "index_expression" {
+            return None;
+        }
+        let key = expr.child_by_field_name("index")?;
+        if key.fkind() != "identifier" {
+            return None;
+        }
+        let (base, key) = subscript_components(expr, code)?;
+        return (base != key).then(|| key.into_boxed_str());
+    }
     let assign = match ast.fkind() {
         "variable_declarator"
         | "assignment_expression"

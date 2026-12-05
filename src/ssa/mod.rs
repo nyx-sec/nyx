@@ -80,6 +80,29 @@ pub struct OptimizeResult {
     pub dead_defs_removed: usize,
 }
 
+/// A field-sanitizing assignment observes the previous aggregate's sibling
+/// fields. Preserve that chain of structural writes through copy propagation
+/// and dead-code elimination; the scalar RHS is not an alias of the object.
+fn retained_field_updates(
+    body: &ir::SsaBody,
+    cfg: &crate::cfg::Cfg,
+) -> rustc_hash::FxHashSet<ir::SsaValue> {
+    let mut retained = rustc_hash::FxHashSet::default();
+    for &write in body.field_writes.keys() {
+        if !cfg[body.def_of(write).cfg_node].call.go_log_clean_result {
+            continue;
+        }
+        let mut current = write;
+        while let Some(&(prior, _)) = body.field_writes.get(&current) {
+            if !retained.insert(current) {
+                break;
+            }
+            current = prior;
+        }
+    }
+    retained
+}
+
 /// Run all SSA optimization passes on a body.
 ///
 /// Pipeline: const propagation → branch pruning → copy propagation → DCE → type facts.

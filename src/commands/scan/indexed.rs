@@ -146,6 +146,8 @@ pub fn scan_with_index_parallel_observer(
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
     let owned_cfg_with_routes = super::with_source_contracts(scan_root, &files, cfg);
     let cfg = owned_cfg_with_routes.as_ref().unwrap_or(cfg);
+    let owned_builtins = super::with_go_builtins(&files, cfg);
+    let cfg = owned_builtins.as_ref().unwrap_or(cfg);
     let owned_cfg_with_resources = super::with_java_resources(&files, cfg);
     let cfg = owned_cfg_with_resources.as_ref().unwrap_or(cfg);
     let ui_sources = cfg

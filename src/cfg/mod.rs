@@ -44,8 +44,11 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+pub(crate) mod go_builtins;
+pub use go_builtins::GoBuiltins;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+mod go_log;
 mod go_mongo;
 pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
@@ -242,9 +245,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore, MatchGuardBindings,
-    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore,
+    MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
+    PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;

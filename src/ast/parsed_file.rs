@@ -106,6 +106,9 @@ impl<'a> ParsedFile<'a> {
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
+        let _go_builtins = (source.lang_slug == "go").then(|| {
+            crate::cfg::go_builtins::Scope::enter(cfg.go_builtins.as_deref(), source.path)
+        });
         let mut file_cfg = build_cfg_with_mongo(
             &source.tree,
             source.bytes,

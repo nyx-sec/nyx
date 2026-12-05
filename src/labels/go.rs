@@ -197,14 +197,14 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
-    // Type conversion sanitizers
+    // A parsed integer still controls the code point emitted by fmt's %c.
     LabelRule {
-        matchers: &[
-            "strconv.Atoi",
-            "strconv.ParseInt",
-            "strconv.ParseFloat",
-            "strconv.ParseBool",
-        ],
+        matchers: &["strconv.Atoi", "strconv.ParseInt"],
+        label: DataLabel::Sanitizer(Cap::all().difference(Cap::LOG_INJECTION)),
+        case_sensitive: false,
+    },
+    LabelRule {
+        matchers: &["strconv.ParseFloat", "strconv.ParseBool"],
         label: DataLabel::Sanitizer(Cap::all()),
         case_sensitive: false,
     },
@@ -2099,6 +2099,118 @@ pub fn name_bound_locally(at: tree_sitter::Node, name: &str, code: &[u8]) -> boo
     local_binding(at, name, code).is_some()
 }
 
+#[derive(Clone, Copy)]
+struct LocalDecl {
+    visible_from: usize,
+    span: (usize, usize),
+}
+
+type LocalDecls = std::collections::HashMap<usize, std::collections::HashMap<String, LocalDecl>>;
+
+thread_local! {
+    static STATEMENT_DECLS: std::cell::RefCell<Option<LocalDecls>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Index declarations in statement lists once per Go file. Point lookups in a
+/// function with many uses should not rescan its preceding statements.
+pub(crate) fn with_local_declarations<R>(
+    root: tree_sitter::Node,
+    code: &[u8],
+    run: impl FnOnce() -> R,
+) -> R {
+    let mut decls = LocalDecls::new();
+    let mut functions = std::collections::HashMap::new();
+    for decl in root
+        .named_children(&mut root.walk())
+        .filter(|n| n.kind() == "function_declaration")
+    {
+        if let Some(name) = decl
+            .child_by_field_name("name")
+            .and_then(|id| id.utf8_text(code).ok())
+        {
+            functions.insert(
+                name.to_owned(),
+                LocalDecl {
+                    visible_from: 0,
+                    span: (decl.start_byte(), decl.end_byte()),
+                },
+            );
+        }
+    }
+    decls.insert(root.id(), functions);
+    let mut nodes = vec![root];
+    while let Some(n) = nodes.pop() {
+        if n.kind() == "statement_list" {
+            let mut names = std::collections::HashMap::new();
+            for stmt in n.named_children(&mut n.walk()) {
+                let mut work = vec![stmt];
+                while let Some(decl) = work.pop() {
+                    let mut record = |id: tree_sitter::Node<'_>| {
+                        if let Ok(name) = id.utf8_text(code) {
+                            names.entry(name.to_owned()).or_insert(LocalDecl {
+                                visible_from: stmt.end_byte(),
+                                span: (id.start_byte(), id.end_byte()),
+                            });
+                        }
+                    };
+                    match decl.kind() {
+                        "short_var_declaration" => {
+                            if let Some(left) = decl.child_by_field_name("left") {
+                                for id in left
+                                    .named_children(&mut left.walk())
+                                    .filter(|n| n.kind() == "identifier")
+                                {
+                                    record(id);
+                                }
+                            }
+                        }
+                        "var_declaration" | "var_spec_list" | "const_declaration"
+                        | "type_declaration" => {
+                            work.extend(decl.named_children(&mut decl.walk()));
+                        }
+                        "var_spec" | "const_spec" | "type_spec" | "type_alias" => {
+                            for id in decl.children_by_field_name("name", &mut decl.walk()) {
+                                record(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !names.is_empty() {
+                decls.insert(n.id(), names);
+            }
+        }
+        nodes.extend(n.named_children(&mut n.walk()));
+    }
+    struct Restore(Option<LocalDecls>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATEMENT_DECLS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(STATEMENT_DECLS.replace(Some(decls)));
+    run()
+}
+
+/// A direct call of an unshadowed function declared in the current file.
+pub(crate) fn file_function<'t>(
+    callee: tree_sitter::Node<'t>,
+    code: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    let name = callee.utf8_text(code).ok()?;
+    if callee.kind() != "identifier" || name_bound_locally(callee, name, code) {
+        return None;
+    }
+    let mut root = callee;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let span =
+        STATEMENT_DECLS.with(|v| Some(v.borrow().as_ref()?.get(&root.id())?.get(name)?.span))?;
+    root.named_descendant_for_byte_range(span.0, span.1)
+}
+
 /// The declared identifier of the innermost local binding of `name` in scope
 /// at `at` (see [`name_bound_locally`]), or `None` when only a package-level
 /// declaration or an import can bind it.
@@ -2120,13 +2232,19 @@ pub fn local_binding<'t>(
                             .and_then(|list| parameters_binding(list, name, code))
                     })
             }
-            "statement_list" => {
+            "statement_list" => STATEMENT_DECLS.with_borrow(|index| {
+                if let Some(index) = index {
+                    let decl = index.get(&parent.id())?.get(name)?;
+                    return (decl.visible_from <= child.start_byte())
+                        .then(|| parent.descendant_for_byte_range(decl.span.0, decl.span.1))
+                        .flatten();
+                }
                 let mut cursor = parent.walk();
                 parent
                     .named_children(&mut cursor)
                     .take_while(|s| before(*s))
                     .find_map(|s| declaration_binding(s, name, code))
-            }
+            }),
             "if_statement"
             | "expression_switch_statement"
             | "type_switch_statement"

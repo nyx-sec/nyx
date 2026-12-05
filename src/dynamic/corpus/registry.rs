@@ -47,6 +47,7 @@ use crate::symbol::Lang;
 pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
+    | Cap::LOG_INJECTION.bits()
     | Cap::TRUST_BOUNDARY.bits()
     | Cap::NOSQL_QUERY.bits();
 
@@ -62,6 +63,7 @@ pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
 pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
+    | Cap::LOG_INJECTION.bits()
     | Cap::TRUST_BOUNDARY.bits();
 
 /// Human-actionable hint for [`CORPUS_SOUND_ORACLE_UNAVAILABLE`]

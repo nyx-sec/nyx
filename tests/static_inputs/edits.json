@@ -3253,14 +3253,14 @@
     ]
   },
   "benchmark/ground_truth.json": {
-    "before": "635239993dfd9411",
-    "after": "786423e2636165d4",
+    "before": "057aa82eee926a0c",
+    "after": "a27d87235b5fccc9",
     "hunks": [
       {
         "start": 5,
         "removed": 1,
         "insert": [
-          "    \"corpus_size\": 1572\n"
+          "    \"corpus_size\": 1595\n"
         ]
       },
       {

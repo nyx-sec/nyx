@@ -2417,6 +2417,12 @@ pub(super) fn transfer_call(
         }
     }
 
+    // Nested calls and their arguments can carry additional capabilities.
+    // This proof belongs to the complete assigned result alone.
+    if info.call.go_log_clean_result {
+        return_bits &= !Cap::LOG_INJECTION;
+    }
+
     // Write result
     if return_bits.is_empty() || binder_error_return {
         state.remove(inst.value);

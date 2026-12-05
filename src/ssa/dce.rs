@@ -16,6 +16,7 @@ use crate::labels::DataLabel;
 /// Returns the number of instructions removed.
 pub fn eliminate_dead_defs(body: &mut SsaBody, cfg: &Cfg) -> usize {
     let mut total_removed = 0;
+    let retained = super::retained_field_updates(body, cfg);
 
     // Iterate until no more removals (removing a def may make its operands dead)
     loop {
@@ -25,7 +26,9 @@ pub fn eliminate_dead_defs(body: &mut SsaBody, cfg: &Cfg) -> usize {
         for block in &mut body.blocks {
             // Remove dead body instructions
             let before = block.body.len();
-            block.body.retain(|inst| !is_dead(inst, &use_counts, cfg));
+            block
+                .body
+                .retain(|inst| retained.contains(&inst.value) || !is_dead(inst, &use_counts, cfg));
             removed_this_pass += before - block.body.len();
 
             // Remove dead phi instructions
