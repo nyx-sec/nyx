@@ -52,3 +52,19 @@ func interfaceTemplate(w io.Writer, r *http.Request) {
 		log.Print(err) // record
 	}
 }
+
+func inlineBufferTemplate(r *http.Request) {
+	row := &struct{ Name string }{}
+	row.Name = r.FormValue("name")
+	if err := template.Must(template.New("label").Parse("{{.Name}}")).ExecuteTemplate(new(bytes.Buffer), "label", row); err != nil {
+		log.Print(err)
+	}
+}
+
+func inlineCustomWriter(r *http.Request) {
+	row := &struct{ Name string }{}
+	row.Name = r.FormValue("name")
+	if err := template.Must(template.New("label").Parse("{{.Name}}")).ExecuteTemplate(detailWriter{}, "label", row); err != nil {
+		log.Print(err) // record
+	}
+}

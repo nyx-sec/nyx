@@ -420,7 +420,9 @@ pub(in crate::cfg) fn push_node<'a>(
         text = inner_text;
         inner_callee_span = Some((inner_node.start_byte(), inner_node.end_byte()));
     }
-    if lang == "go" && scope.is_some_and(|stmt| crate::cfg::go_log::clean_definition(stmt, code)) {
+    let go_log_clean_result =
+        lang == "go" && scope.is_some_and(|stmt| crate::cfg::go_log::clean_definition(stmt, code));
+    if go_log_clean_result {
         labels.push(DataLabel::Sanitizer(Cap::LOG_INJECTION));
     }
     let go_log_positions = if lang == "go" {
@@ -3243,6 +3245,7 @@ pub(in crate::cfg) fn push_node<'a>(
             go_decode_target: go_decode_sink.map(|d| d.target),
             go_file_function,
             go_log_record,
+            go_log_clean_result,
         },
         taint: TaintMeta {
             labels,
@@ -3389,6 +3392,7 @@ pub(in crate::cfg) fn push_node<'a>(
             go_decode_target: go_decode_sink.map(|d| d.target),
             go_file_function,
             go_log_record,
+            go_log_clean_result,
             receiver_decl_class,
         },
         taint: TaintMeta {
