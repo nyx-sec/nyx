@@ -331,6 +331,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // each call's leading identifier in the view to decide whether the
     // ImportedFromModule gate fires.
     let local_imports = if matches!(lang, "javascript" | "typescript" | "tsx") {
+        js_returned_records::mark(&mut bodies, tree.root_node(), code);
         let local_imports = extract_local_import_view(tree, code);
         if !local_imports.is_empty() {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);

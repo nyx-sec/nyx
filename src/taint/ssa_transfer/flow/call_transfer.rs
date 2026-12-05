@@ -757,8 +757,9 @@ pub(super) fn transfer_call(
         if let Some(result) =
             inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
         {
+            resolved_callee |= result.record_projection == Some(true);
             if let Some(ref ret) = result.return_taint {
-                resolved_callee = true;
+                resolved_callee |= result.record_projection != Some(false);
                 return_bits |= ret.caps;
                 for orig in &ret.origins {
                     push_origin_bounded(&mut return_origins, *orig);
