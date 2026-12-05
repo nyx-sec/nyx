@@ -158,6 +158,26 @@ fn go_typed_formals_alias_to_type_qualified_rules() {
 }
 
 #[test]
+fn go_sqlx_type_proof_does_not_introduce_a_generic_db_receiver() {
+    let prefix = crate::ssa::type_facts::TypeKind::SqlxDb
+        .label_prefix()
+        .unwrap();
+    let _frame = push_receiver_aliases(vec![("handle".into(), Some(prefix))]);
+    let sql = DataLabel::Sink(Cap::SQL_QUERY);
+    let query_positions = |call| {
+        classify_gated_sink("go", call, |_| None, |_| None, |_| false)
+            .into_iter()
+            .find(|gate| gate.label == sql)
+            .map(|gate| gate.payload_args)
+    };
+    assert!(classify_all("go", "handle.QueryxContext", None).contains(&sql));
+    assert_eq!(query_positions("handle.QueryxContext"), Some(&[1][..]));
+    assert!(!classify_all("go", "handle.QueryContext", None).contains(&sql));
+    assert_eq!(query_positions("handle.QueryContext"), None);
+    assert_eq!(query_positions("db.QueryContext"), Some(&[1][..]));
+}
+
+#[test]
 fn classify_javascript_koa_runtime_rules() {
     use crate::utils::project::{DetectedFramework, FrameworkContext};
 

@@ -51,6 +51,125 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             true,
         ),
         (
+            "stdlib_context_query",
+            "database/sql",
+            "*store.DB",
+            "handle.QueryContext(r.Context(), value)",
+            true,
+        ),
+        (
+            "stdlib_context_bound",
+            "database/sql",
+            "*store.DB",
+            "handle.QueryContext(r.Context(), \"SELECT ?\", value)",
+            false,
+        ),
+        (
+            "sqlx_rows",
+            "github.com/jmoiron/sqlx",
+            "*store.DB",
+            "handle.QueryxContext(r.Context(), value)",
+            true,
+        ),
+        (
+            "sqlx_bound",
+            "github.com/jmoiron/sqlx",
+            "*store.Tx",
+            "handle.QueryRowx(\"SELECT ?\", value)",
+            false,
+        ),
+        (
+            "sqlx_query",
+            "github.com/jmoiron/sqlx",
+            "*store.Tx",
+            "handle.QueryRowx(value)",
+            true,
+        ),
+        (
+            "sqlx_context_dest",
+            "github.com/jmoiron/sqlx",
+            "*store.Tx",
+            "handle.GetContext(r.Context(), &value, \"SELECT title\")",
+            false,
+        ),
+        (
+            "sqlx_context_query",
+            "github.com/jmoiron/sqlx",
+            "*store.DB",
+            "handle.SelectContext(r.Context(), &row, value)",
+            true,
+        ),
+        (
+            "sqlx_context_bound",
+            "github.com/jmoiron/sqlx",
+            "*store.DB",
+            "handle.NamedQueryContext(r.Context(), \"SELECT :x\", value)",
+            false,
+        ),
+        (
+            "sqlx_prepared",
+            "github.com/jmoiron/sqlx",
+            "*store.NamedStmt",
+            "handle.QueryxContext(r.Context(), value)",
+            false,
+        ),
+        (
+            "sqlx_foreign",
+            "example.org/other/sqlx",
+            "*store.DB",
+            "handle.QueryxContext(r.Context(), value)",
+            false,
+        ),
+        (
+            "sqlx_real_constructor",
+            "github.com/jmoiron/sqlx",
+            "any",
+            "db, _ := store.Open(\"postgres\", \"config\"); db.QueryxContext(r.Context(), value)",
+            true,
+        ),
+        (
+            "sqlx_discarded_handle",
+            "github.com/jmoiron/sqlx",
+            "any",
+            "_, err := store.Open(\"driver\", \"config\"); if other, ok := err.(runner); ok {other.QueryxContext(r.Context(), value)}",
+            false,
+        ),
+        (
+            "sqlx_separate_error",
+            "github.com/jmoiron/sqlx",
+            "any",
+            "db, err := store.Open(\"driver\", \"config\"); _ = db; if other, ok := err.(runner); ok {other.QueryxContext(r.Context(), value)}",
+            false,
+        ),
+        (
+            "sqlx_prepared_spelling",
+            "github.com/jmoiron/sqlx",
+            "*store.NamedStmt",
+            "SqlxDb := handle; SqlxDb.QueryxContext(r.Context(), value)",
+            false,
+        ),
+        (
+            "sqlx_real_spelling",
+            "github.com/jmoiron/sqlx",
+            "*store.DB",
+            "SqlxDb := handle; SqlxDb.QueryxContext(r.Context(), value)",
+            true,
+        ),
+        (
+            "sqlx_shadowed_constructor",
+            "github.com/jmoiron/sqlx",
+            "factory",
+            "store := handle; db, _ := store.Open(\"local\", \"config\"); db.QueryxContext(r.Context(), value)",
+            false,
+        ),
+        (
+            "sqlx_constructor_lookalike",
+            "example.org/other/sqlx",
+            "any",
+            "sqlx := handle; db, _ := sqlx.Open(\"local\", \"config\"); db.QueryxContext(r.Context(), value)",
+            false,
+        ),
+        (
             "bound",
             "database/sql",
             "*store.DB",
@@ -274,6 +393,26 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             expected.insert(file.to_owned());
         }
     }
+    // The request value is a driver argument. The typed sqlx receiver must
+    // not turn its package's DB type name into a generic source-level db selector.
+    std::fs::write(
+        dir.path().join("wrapped_bound_value.go"),
+        r#"package catalog
+import ("context"; "net/http"; sx "github.com/jmoiron/sqlx")
+type filter struct { values []interface{} }
+func lookupBound(r *http.Request, handle *sx.DB) {
+    req := filter{values: []interface{}{r.FormValue("id")}}
+    query, args := boundQuery(req)
+    executeFilter(r.Context(), handle, query, args)
+}
+func boundQuery(req filter) (string, []interface{}) {
+    return "SELECT id FROM records WHERE id = ?", req.values
+}
+func executeFilter(ctx context.Context, handle *sx.DB, query string, args []interface{}) {
+    handle.QueryContext(ctx, handle.Rebind(query), args...)
+}"#,
+    )
+    .unwrap();
     let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
         .into_iter()
         .filter(|d| {

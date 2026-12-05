@@ -261,7 +261,7 @@ pub static RULES: &[LabelRule] = &[
     // `Exec(sql)` as raw-SQL passthrough; the type-qualified resolver
     // rewrites `db.Raw(...)` → `GormDb.Raw`.  `*sqlx.DB` likewise gets
     // `NamedExec` / `NamedQuery` / `Select` / `Get` rewriting via
-    // `SqlxDb.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
+    // `github.com/jmoiron/sqlx#DB.<verb>`.  `DatabaseConnection.<verb>` covers the stdlib
     // `*sql.DB` / `*sql.Tx` receivers tagged by the existing
     // `sql.Open` / `sql.OpenDB` constructor mapping — currently the
     // chained QueryContext shape suffix-matches `db.QueryContext` above,
@@ -271,11 +271,20 @@ pub static RULES: &[LabelRule] = &[
         matchers: &[
             "GormDb.Raw",
             "GormDb.Exec",
-            "SqlxDb.NamedExec",
-            "SqlxDb.NamedQuery",
-            "SqlxDb.Select",
-            "SqlxDb.Get",
-            "SqlxDb.MustExec",
+            "github.com/jmoiron/sqlx#DB.Queryx",
+            "github.com/jmoiron/sqlx#DB.QueryRowx",
+            "github.com/jmoiron/sqlx#DB.NamedExec",
+            "github.com/jmoiron/sqlx#DB.NamedQuery",
+            "github.com/jmoiron/sqlx#DB.MustExec",
+            "github.com/jmoiron/sqlx#DB.Select",
+            "github.com/jmoiron/sqlx#DB.Get",
+            "github.com/jmoiron/sqlx#DB.QueryxContext",
+            "github.com/jmoiron/sqlx#DB.QueryRowxContext",
+            "github.com/jmoiron/sqlx#DB.NamedExecContext",
+            "github.com/jmoiron/sqlx#DB.NamedQueryContext",
+            "github.com/jmoiron/sqlx#DB.MustExecContext",
+            "github.com/jmoiron/sqlx#DB.SelectContext",
+            "github.com/jmoiron/sqlx#DB.GetContext",
             "DatabaseConnection.QueryContext",
             "DatabaseConnection.ExecContext",
             "DatabaseConnection.QueryRowContext",
@@ -1523,76 +1532,20 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
-    SinkGate {
-        callee_matcher: "SqlxDb.NamedExec",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.NamedQuery",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.Select",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.Get",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "SqlxDb.MustExec",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::SQL_QUERY),
-        case_sensitive: true,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Queryx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowx", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQuery", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExec", &[0]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Select", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.Get", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.QueryRowxContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.NamedQueryContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.MustExecContext", &[1]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.SelectContext", &[2]),
+    sqlx_query_gate("github.com/jmoiron/sqlx#DB.GetContext", &[2]),
     SinkGate {
         callee_matcher: "DatabaseConnection.Query",
         arg_index: 0,
@@ -1934,6 +1887,24 @@ pub static KINDS: Map<&'static str, Kind> = phf_map! {
     "package_clause"           => Kind::Trivia,
 };
 
+/// sqlx passes the words after the query to the driver as bound parameters.
+const fn sqlx_query_gate(matcher: &'static str, query: &'static [usize; 1]) -> SinkGate {
+    SinkGate {
+        callee_matcher: matcher,
+        arg_index: query[0],
+        payload_args: query,
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &[],
+        },
+    }
+}
+
 /// Methods with a query-text gate on a concrete database receiver.
 pub(crate) fn database_method(method: &str) -> bool {
     static METHODS: std::sync::LazyLock<std::collections::HashSet<&str>> =
@@ -1941,8 +1912,12 @@ pub(crate) fn database_method(method: &str) -> bool {
             GATED_SINKS
                 .iter()
                 .filter_map(|gate| {
-                    let (owner, method) = gate.callee_matcher.split_once('.')?;
-                    matches!(owner, "DatabaseConnection" | "GormDb" | "SqlxDb").then_some(method)
+                    let (owner, method) = gate.callee_matcher.rsplit_once('.')?;
+                    matches!(
+                        owner,
+                        "DatabaseConnection" | "GormDb" | "github.com/jmoiron/sqlx#DB"
+                    )
+                    .then_some(method)
                 })
                 .collect()
         });

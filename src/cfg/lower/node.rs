@@ -3222,7 +3222,13 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let decl_type = path_binding_type.or_else(|| extract_decl_type(ast, lang, code));
+    let decl_type = path_binding_type
+        .or_else(|| {
+            (lang == "go")
+                .then(|| params::go_sqlx_result(ast, defines.as_deref(), code))
+                .flatten()
+        })
+        .or_else(|| extract_decl_type(ast, lang, code));
     // `let p = format!("/srv/{}", name);`, `let q = &p;`: the argv-word
     // facts of an immutable Rust binding (see `rust_spawn`).
     let (rust_dash_free_binding, rust_copy_binding) = if lang == "rust" {
