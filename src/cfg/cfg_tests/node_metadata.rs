@@ -711,6 +711,32 @@ fn rust_direct_echo_only_affects_output() {
 }
 
 #[test]
+fn rust_quoted_shell_words_require_the_active_binding() {
+    let has_shell_sink = |bindings: &str| {
+        let body = format!(
+            r#"fn quote(s: &str) -> String {{ format!("'{{}}'", s.replace('\'', "'\\''")) }}
+            {bindings}
+            let script = format!("ls -- {{}}", word);
+            let _ = Command::new("sh").arg("-c").arg(script).output();"#
+        );
+        rust_body_nodes(&body)
+            .iter()
+            .any(|node| has_sink(node, Cap::SHELL_ESCAPE))
+    };
+    assert!(!has_shell_sink("let word = quote(&raw);"));
+    for bindings in [
+        "let word = quote(&raw); let r#word = raw;",
+        "let word = raw.clone(); #[cfg(any())] let word = quote(&raw);",
+        "let r#quote = |s: &str| s.to_owned(); let word = quote(&raw);",
+        "struct Inputs { quote: fn(&str) -> String } let Inputs { quote } = Inputs { quote: |s| s.to_owned() }; let word = quote(&raw);",
+        "macro_rules! r#format { ($fmt:literal, $x:expr) => { $x.to_string() } } let word = quote(&raw);",
+        "let word = quote(&raw); macro_rules! pick { ($x:ident, $y:expr) => { let $x = $y; } } pick!(word, raw);",
+    ] {
+        assert!(has_shell_sink(bindings), "{bindings}");
+    }
+}
+
+#[test]
 fn rust_runner_or_open_spawn_is_not_argv_only() {
     for body in [
         // Shells and interpreters run their argument as code.

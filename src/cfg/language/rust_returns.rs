@@ -212,7 +212,8 @@ pub(in crate::cfg) fn resolved_functions(
             let Some(name) = f.child_by_field_name("name") else {
                 continue;
             };
-            candidates.insert(&code[name.byte_range()], f);
+            let spelling = &code[name.byte_range()];
+            candidates.insert(spelling.strip_prefix(b"r#").unwrap_or(spelling), f);
         }
     }
     if candidates.is_empty() {
@@ -224,13 +225,14 @@ pub(in crate::cfg) fn resolved_functions(
     while let Some(n) = stack.pop() {
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
-        // Value names are identifiers wherever they occur, macro token
-        // trees included.  A type or a field of the same name is another
-        // namespace.
-        if n.kind() != "identifier" {
+        // A shorthand struct pattern binds the field name in the value
+        // namespace, just like an ordinary identifier pattern.
+        if !matches!(n.kind(), "identifier" | "shorthand_field_identifier") {
             continue;
         }
-        let text = &code[n.byte_range()];
+        // A raw identifier and its plain spelling name the same value.
+        let spelling = &code[n.byte_range()];
+        let text = spelling.strip_prefix(b"r#").unwrap_or(spelling);
         let Some(&func) = candidates.get(text) else {
             continue;
         };
@@ -239,9 +241,9 @@ pub(in crate::cfg) fn resolved_functions(
         }
     }
     candidates
-        .into_keys()
-        .filter(|name| !rejected.contains(name))
-        .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_string))
+        .into_iter()
+        .filter(|(name, _)| !rejected.contains(name))
+        .filter_map(|(_, f)| text_of(f.child_by_field_name("name")?, code))
         .collect()
 }
 
