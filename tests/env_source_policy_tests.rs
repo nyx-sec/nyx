@@ -81,7 +81,7 @@ fn assert_response_urls(diags: &[Diag]) {
             .filter_map(|d| d.evidence.as_ref()?.source_kind)
             .collect::<Vec<_>>()
     };
-    for site in [8, 13, 18, 40] {
+    for site in [8, 13, 18, 40, 63] {
         assert!(
             sources(site).is_empty(),
             "unexpected source at line {site}: {:?}",
@@ -89,7 +89,8 @@ fn assert_response_urls(diags: &[Diag]) {
         );
     }
     assert_eq!(sources(45), [SourceKind::UserInput]);
-    for site in [23, 30] {
+    assert!(sources(57).contains(&SourceKind::UserInput));
+    for site in [23, 30, 51] {
         assert_eq!(sources(site), [SourceKind::RemoteContent], "line {site}");
     }
 }

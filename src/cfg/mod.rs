@@ -232,8 +232,9 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, JsResponseCall, PythonConfigAccess,
-    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
+    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, JsResponseCall, JsResponseQuery,
+    PythonConfigAccess, PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod,
+    RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;

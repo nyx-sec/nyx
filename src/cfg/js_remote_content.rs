@@ -114,7 +114,8 @@ pub(super) fn drop_same_origin_response_sources(
             }
             if info.call.callee_nesting == super::CalleeNesting::Own
                 && let Some(name) = info.call.callee.as_deref()
-                && (returns.local.contains_key(name)
+                && ((stable_fetch && name == "fetch")
+                    || returns.local.contains_key(name)
                     || named_imports.iter().any(|import| import.local == name))
                 && !bindings.shadowed(name, info.ast.span.0)
                 && let Some(call) = root
@@ -140,9 +141,11 @@ pub(super) fn drop_same_origin_response_sources(
                         own_args |= 1 << i;
                     }
                 }
-                if own_args != 0 {
-                    let proof = if let Some(&idx) = returns.local.get(name) {
-                        (idx < 32 && own_args & (1u32 << idx) != 0)
+                let proof_for = |arg_mask: u32| {
+                    if stable_fetch && name == "fetch" && arg_mask & 1 != 0 {
+                        Some(super::JsResponseCall::Local)
+                    } else if let Some(&idx) = returns.local.get(name) {
+                        (idx < 32 && arg_mask & (1u32 << idx) != 0)
                             .then_some(super::JsResponseCall::Local)
                     } else {
                         super::js_host_guard::module_function(call, &named_imports, code).and_then(
@@ -150,12 +153,26 @@ pub(super) fn drop_same_origin_response_sources(
                                 member.is_none().then(|| super::JsResponseCall::Imported {
                                     module: module.to_owned(),
                                     export: export.to_owned(),
-                                    own_args,
+                                    arg_mask,
                                 })
                             },
                         )
-                    };
-                    info.call.js_response_call = proof.map(Box::new);
+                    }
+                };
+                if own_args != 0 && name != "fetch" {
+                    info.call.js_response_call = proof_for(own_args).map(Box::new);
+                }
+                if args.named_child_count() == 1
+                    && let Some((prefix, suffix)) = args
+                        .named_child(0)
+                        .and_then(|url| query_only_names(url, code))
+                    && let Some(fetch) = proof_for(1)
+                {
+                    info.call.js_response_query = Some(Box::new(super::JsResponseQuery {
+                        fetch,
+                        prefix,
+                        suffix,
+                    }));
                 }
             }
             if info.taint.defines.is_some()
@@ -482,6 +499,52 @@ impl Reads<'_> {
         arg_prefix_of_expression(url, self.lang, self.code)
             .is_some_and(|p| prefix_is_host_preserving_reference(&p))
     }
+}
+
+/// A literal `?` or `#` ends the URL authority even when its prefix is unknown.
+/// Reject an interpolation we cannot map back to an SSA identifier, and retain
+/// names that appear on both sides as possible destination inputs.
+fn query_only_names(template: Node, code: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    if template.kind() != "template_string" {
+        return None;
+    }
+    let mut suffix = false;
+    let mut prefix_names = HashSet::new();
+    let mut names = Vec::new();
+    for part in template.named_children(&mut template.walk()) {
+        match part.kind() {
+            "string_fragment" => suffix |= node_str(part, code)?.contains(['?', '#']),
+            "template_substitution" => {
+                let value = part.named_child(0)?;
+                let name = if value.kind() == "identifier" {
+                    node_str(value, code)?
+                } else if suffix && value.kind() == "call_expression" {
+                    let member = value.child_by_field_name("function")?;
+                    let obj = member.child_by_field_name("object")?;
+                    if obj.kind() != "identifier"
+                        || node_str(member.child_by_field_name("property")?, code)? != "toString"
+                        || value.child_by_field_name("arguments")?.named_child_count() != 0
+                    {
+                        return None;
+                    }
+                    node_str(obj, code)?
+                } else {
+                    return None;
+                };
+                if suffix {
+                    if !prefix_names.contains(name) && !names.iter().any(|s| s == name) {
+                        names.push(name.to_owned());
+                    }
+                } else {
+                    prefix_names.insert(name);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut prefix: Vec<_> = prefix_names.into_iter().map(str::to_owned).collect();
+    prefix.sort_unstable();
+    (!names.is_empty()).then_some((prefix, names))
 }
 
 fn bound_call(node: Node) -> Option<Node> {

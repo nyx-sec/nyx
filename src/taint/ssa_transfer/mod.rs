@@ -21,6 +21,7 @@ mod events;
 #[cfg(not(feature = "dynamic"))]
 mod field_flow;
 mod inline;
+mod js_response;
 mod object_root;
 mod operands;
 #[cfg(not(feature = "dynamic"))]

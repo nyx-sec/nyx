@@ -358,4 +358,10 @@ pub(super) const SCHEMA: &str = r#"
 /// * `12` (`11` in dynamic builds), JavaScript fetch wrappers record which URL
 ///   formal determines the response. Re-extract unchanged functions so callers
 ///   receive the same origin information on an upgraded and a fresh index.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "11" } else { "12" };
+/// * `14` (`13` in dynamic builds), HTTP response callers retain URL operands
+///   that appear exclusively in a query or fragment after the authority.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
+    "13"
+} else {
+    "14"
+};

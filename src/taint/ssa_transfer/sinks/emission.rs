@@ -1169,6 +1169,14 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                 continue;
             }
 
+            if filter_caps == Cap::SSRF
+                && crate::taint::ssa_transfer::js_response::only_query_tainted(
+                    info, inst, ssa, &state, transfer,
+                )
+            {
+                continue;
+            }
+
             // Collect tainted SSA values that flow into this sink
             let mut tainted = collect_tainted_sink_values(
                 inst,

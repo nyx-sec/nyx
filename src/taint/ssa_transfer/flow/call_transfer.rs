@@ -2434,10 +2434,36 @@ pub(super) fn transfer_call(
             )
         })
         && let Some(call) = &info.call.js_response_call
-        && own_origin_wrapper_return(transfer, call)
+        && js_response::matches_parameter(transfer, call)
     {
         return_bits = Cap::empty();
         return_origins.clear();
+    }
+
+    // A URL query may determine what an endpoint returns. Those bytes never
+    // choose its host or become the response body directly.
+    if !return_bits.is_empty() && js_response::only_query_tainted(info, inst, ssa, state, transfer)
+    {
+        return_origins.retain(|origin| origin.source_kind == SourceKind::RemoteContent);
+        if info
+            .call
+            .js_response_call
+            .as_ref()
+            .is_some_and(|call| js_response::matches_parameter(transfer, call))
+            || info.call.raw_fetch_response && !only_remote_content_source(info)
+        {
+            return_bits = Cap::empty();
+            return_origins.clear();
+        } else {
+            return_bits = Cap::REMOTE_CONTENT;
+            if return_origins.is_empty() {
+                return_origins.push(TaintOrigin {
+                    node: inst.cfg_node,
+                    source_kind: SourceKind::RemoteContent,
+                    source_span: None,
+                });
+            }
+        }
     }
 
     // Sibling operands flow into the expression value directly; none
@@ -3083,54 +3109,6 @@ fn apply_call_field_flow(
             push_origin_bounded(return_origins, *o);
         }
     }
-}
-
-/// Resolve the actual named export before applying a return proof. An
-/// unrelated same-name function cannot discharge a remote response.
-fn own_origin_wrapper_return(
-    transfer: &SsaTaintTransfer,
-    call: &crate::cfg::JsResponseCall,
-) -> bool {
-    let crate::cfg::JsResponseCall::Imported {
-        module: spec,
-        export,
-        own_args,
-    } = call
-    else {
-        return true;
-    };
-    use std::path::Path;
-    let Some(global) = transfer.global_summaries else {
-        return false;
-    };
-    let Some(parent) = Path::new(transfer.namespace).parent() else {
-        return false;
-    };
-    let mut module = parent.to_path_buf();
-    for part in Path::new(spec).components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::Normal(name) => module.push(name),
-            std::path::Component::ParentDir if module.pop() => {}
-            _ => return false,
-        }
-    }
-    let Some(path) = module.to_str() else {
-        return false;
-    };
-    let lang = match module.extension().and_then(|e| e.to_str()) {
-        Some("js" | "mjs" | "cjs" | "jsx") => Lang::JavaScript,
-        Some("ts" | "tsx" | "mts" | "cts") => Lang::TypeScript,
-        _ => return false,
-    };
-    let [key] = global.ssa_keys_by_qualified(lang, path, export) else {
-        return false;
-    };
-    key.container.is_empty()
-        && global
-            .get_ssa(key)
-            .and_then(|s| s.returned_fetch_parameter)
-            .is_some_and(|p| p < 32 && *own_args & (1u32 << p) != 0)
 }
 
 /// True when the node's only Source labels mark a fetched response

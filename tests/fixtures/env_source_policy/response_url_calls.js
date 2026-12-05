@@ -44,3 +44,21 @@ export async function independentSource(req, el) {
   const value = await pageText('/internal');
   el.innerHTML = req.query.title + value;
 }
+
+export async function selectedQuery(req, el, prefix) {
+  const term = req.query.term;
+  const value = await pageText(`${prefix}/news?q=${term}`);
+  el.innerHTML = value;
+}
+
+export async function selectedAuthority(req, el) {
+  const choice = req.query.url;
+  const value = await pageText(`${choice}/news?q=${choice}`);
+  el.innerHTML = value;
+}
+
+export async function selectedLocalQuery(req, el) {
+  const term = req.query.term;
+  const value = await pageText(`/news?q=${term}`);
+  el.innerHTML = value;
+}
