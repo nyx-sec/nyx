@@ -596,26 +596,6 @@ fn is_path_safe_for_sink(
     safe
 }
 
-/// A fixed origin proven by the inline URL prefix or by the URL operand's value.
-pub(in crate::taint::ssa_transfer) fn url_argument_locks_origin(
-    node_info: &NodeInfo,
-    argument: Option<&SmallVec<[SsaValue; 2]>>,
-    abs: &AbstractState,
-) -> bool {
-    let callee = node_info.call.callee.as_deref();
-    node_info.string_prefix.as_deref().is_some_and(|prefix| {
-        is_string_safe_for_ssrf(
-            &crate::abstract_interp::StringFact::from_prefix(prefix),
-            callee,
-        )
-    }) || argument.is_some_and(|values| {
-        !values.is_empty()
-            && values
-                .iter()
-                .all(|v| is_string_safe_for_ssrf(&abs.get(*v).string, callee))
-    })
-}
-
 /// Check if call arguments prove a sink is safe via abstract domain.
 pub(in crate::taint::ssa_transfer) fn is_call_abstract_safe(
     inst: &SsaInst,
@@ -632,8 +612,25 @@ pub(in crate::taint::ssa_transfer) fn is_call_abstract_safe(
     // SSRF / open redirect, check if the URL argument (first arg) has a
     // prefix that locks the origin.
     if sink_caps.intersects(Cap::SSRF | Cap::OPEN_REDIRECT) {
-        if url_argument_locks_origin(&cfg[inst.cfg_node], args.first(), abs) {
-            return true;
+        // Inline template-literal prefix from the call AST itself
+        // (e.g. `axios.get(\`https://host/…${x}\`)` has no intermediate Assign
+        // to seed a StringFact, check the node-attached prefix directly).
+        let node_info = &cfg[inst.cfg_node];
+        let callee = node_info.call.callee.as_deref();
+        if let Some(prefix) = node_info.string_prefix.as_deref() {
+            let synthetic = crate::abstract_interp::StringFact::from_prefix(prefix);
+            if is_string_safe_for_ssrf(&synthetic, callee) {
+                return true;
+            }
+        }
+        if let Some(first_arg) = args.first() {
+            if !first_arg.is_empty()
+                && first_arg
+                    .iter()
+                    .all(|v| is_string_safe_for_ssrf(&abs.get(*v).string, callee))
+            {
+                return true;
+            }
         }
     }
 

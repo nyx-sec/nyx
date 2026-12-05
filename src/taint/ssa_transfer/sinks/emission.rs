@@ -982,32 +982,34 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             }
         }
 
-        // A Location value can still carry header taint when its URL is
-        // confined to one origin. Check the redirect gate's own argument
-        // before asking whether abstract facts suppress the whole sink.
-        if transfer.lang == Lang::Go
-            && sink_caps.contains(Cap::OPEN_REDIRECT | Cap::HEADER_INJECTION)
-            && let Some(position) =
-                info.call
-                    .gate_filters
-                    .iter()
-                    .find_map(|g| match g.payload_args.as_slice() {
-                        [p] if g.label_caps == Cap::OPEN_REDIRECT => Some(*p),
-                        _ => None,
-                    })
-            && let SsaOp::Call { args, .. } = &inst.op
-            && let Some(abs) = state.abstract_state.as_ref()
-            && super::safety::url_argument_locks_origin(info, args.get(position), abs)
-        {
-            sink_caps.remove(Cap::OPEN_REDIRECT);
-        }
-
-        // Abstract-domain-aware sink suppression.
-        // Includes SSRF prefix locking and dual-gate (type + interval) for SQL/FILE_IO.
+        // A fixed Location origin clears only the redirect capability. Read
+        // the value argument itself: the key passed to FormValue, for example,
+        // says nothing about the URL that FormValue returns.
         if let Some(ref abs) = state.abstract_state {
+            let mut aggregate_caps = sink_caps;
+            if transfer.lang == Lang::Go
+                && sink_caps.contains(Cap::OPEN_REDIRECT | Cap::HEADER_INJECTION)
+                && let Some(position) =
+                    info.call
+                        .gate_filters
+                        .iter()
+                        .find_map(|g| match g.payload_args.as_slice() {
+                            [p] if g.label_caps == Cap::OPEN_REDIRECT => Some(*p),
+                            _ => None,
+                        })
+                && let SsaOp::Call { callee, args, .. } = &inst.op
+            {
+                let fact = crate::taint::ssa_transfer::flow::abstract_values::url_argument_fact(
+                    info, callee, args, abs, position,
+                );
+                if super::safety::is_string_safe_for_ssrf(&fact, Some(callee)) {
+                    sink_caps.remove(Cap::OPEN_REDIRECT);
+                }
+                aggregate_caps.remove(Cap::OPEN_REDIRECT);
+            }
             if is_abstract_safe_for_sink(
                 inst,
-                sink_caps,
+                aggregate_caps,
                 abs,
                 transfer.type_facts,
                 transfer.static_map,
@@ -1018,14 +1020,11 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
             ) {
                 continue;
             }
-        }
-        // Call-site abstract suppression.
-        if let SsaOp::Call { ref args, .. } = inst.op {
-            if let Some(ref abs) = state.abstract_state {
-                if is_call_abstract_safe(
+            if let SsaOp::Call { ref args, .. } = inst.op
+                && is_call_abstract_safe(
                     inst,
                     args,
-                    sink_caps,
+                    aggregate_caps,
                     abs,
                     transfer.type_facts,
                     transfer.static_map,
@@ -1033,9 +1032,9 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
                     ssa,
                     cfg,
                     transfer.lang,
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
         }
 
