@@ -2205,13 +2205,15 @@ fn check_loop<'t>(
                 .lengths
                 .macro_can_precede(facts.root, facts.syn.body, assign)
         {
+            let distance = first.unsigned_abs();
+            let unit = if distance == 1 { "element" } else { "elements" };
             out.push(CfgFinding {
                 rule_id: "cfg-buffer-underwrite".into(),
                 ..finding(
                     (assign.start_byte(), assign.end_byte()),
                     node,
                     Confidence::High,
-                    format!("The first indexed write through `{dest}` is at least {} elements before its array", first.unsigned_abs()),
+                    format!("The first indexed write through `{dest}` is at least {distance} {unit} before its array"),
                 )
             });
             continue;

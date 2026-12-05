@@ -87,7 +87,7 @@ void counted(void) {
 }
 void local_bound(void) {
     char origin[16];
-    char *p = (char *)(origin - 2);
+    char *p = (char *)(origin - 1);
     int end = 3;
     for (int i = 0; i < end; ++i) p[i] = 1;
 }
@@ -114,12 +114,18 @@ void changed_units(void) {
                     .unwrap()
                     .to_owned(),
                 f.line,
+                f.message.clone(),
             )
         })
         .collect();
     let expected: BTreeSet<_> = ["c", "cpp"]
         .into_iter()
-        .flat_map(|ext| [24, 29, 35].map(|n| (std::ffi::OsString::from(ext), n)))
+        .flat_map(|ext| {
+            [(24, "2 elements"), (29, "2 elements"), (35, "1 element")].map(|(line, distance)| {
+                (std::ffi::OsString::from(ext), line,
+                 format!("The first indexed write through `p` is at least {distance} before its array"))
+            })
+        })
         .collect();
     assert_eq!(actual, expected);
 }
