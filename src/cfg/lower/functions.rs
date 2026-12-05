@@ -245,7 +245,14 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         mark_implicit_return(&mut fn_graph, returned, &body_exits, lang, code);
     }
     if lang == "rust" {
-        mark_tail_returns(&mut fn_graph, body_ast, &body_exits, &param_names, code);
+        mark_tail_returns(
+            &mut fn_graph,
+            fn_exit,
+            body_ast,
+            &body_exits,
+            &param_names,
+            code,
+        );
     }
 
     // ── 3) Wire exits to Exit node ────────────────────────────────────

@@ -286,6 +286,11 @@ pub struct NodeInfo {
     /// node's single CFG predecessor (the call node).
     #[serde(default)]
     pub rmw_rhs_from_pred: bool,
+    /// On a Rust function exit, fall-through can return an unmodeled value
+    /// from an opaque macro, error propagation, or a shadowed tail binding.
+    /// Keep this exit in its own SSA block so its implicit return is unknown.
+    #[serde(default)]
+    pub rust_unknown_tail_return: bool,
     /// Return node that leaves its function through the `finally` / `ensure`
     /// clause of an enclosing try.  It keeps one Seq edge into the clause's
     /// early-exit copy instead of the usual edge to the function exit, and

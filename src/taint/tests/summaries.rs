@@ -2134,3 +2134,38 @@ fn rust_unwrapped_read_fills_returned_buffer() {
         );
     }
 }
+
+#[test]
+fn rust_raw_binding_keeps_shadowed_return_value() {
+    for source in [
+        r#"fn pick(input: &str) -> &str {
+            let shade = "green";
+            { let r#shade = input; shade }
+        }"#,
+        r#"struct Color<'a> { shade: &'a str }
+        fn pick(input: Color) -> &str {
+            let shade = "green";
+            let Color { shade } = input;
+            shade
+        }"#,
+    ] {
+        assert!(
+            return_edge_params(source.as_bytes(), Lang::Rust, "pick").contains(&0),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn rust_opaque_macro_before_literal_tail_keeps_return_value() {
+    for next in ["", "observe();"] {
+        let source = format!(
+            r#"macro_rules! keep {{ ($v:expr) => {{ if !$v.is_empty() {{ return $v; }} }}; }}
+            fn pick(input: &str) -> &str {{ keep!(input); {next} "green" }}"#
+        );
+        assert!(
+            return_edge_params(source.as_bytes(), Lang::Rust, "pick").contains(&0),
+            "{source}"
+        );
+    }
+}

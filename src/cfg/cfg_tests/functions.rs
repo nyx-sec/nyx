@@ -200,3 +200,20 @@ class Foo {
     );
     crate::cfg::LOCAL_RECEIVER_TYPES.with(|cell| cell.borrow_mut().clear());
 }
+
+#[test]
+fn rust_raw_binding_shadows_constant_helper() {
+    for (binding, marked) in [("", true), ("let r#choose = |v| v;", false)] {
+        let source = format!(
+            r#"fn caller(input: &str) {{ {binding} observe(choose(input)); }}
+            fn choose(v: &str) -> &str {{ if v.is_empty() {{ "blue" }} else {{ "green" }} }}"#
+        );
+        let file = parse_to_file_cfg(source.as_bytes(), "rust", tree_sitter_rust::LANGUAGE.into());
+        let input_excluded = file
+            .bodies
+            .iter()
+            .flat_map(|b| b.graph.node_weights())
+            .any(|n| n.call.constant_call_uses.iter().any(|name| name == "input"));
+        assert_eq!(input_excluded, marked, "{binding}");
+    }
+}

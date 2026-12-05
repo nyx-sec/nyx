@@ -88,6 +88,7 @@ enum TailReturn {
 /// gives no value and does not stop the others.
 pub(in crate::cfg) fn mark_tail_returns(
     g: &mut Cfg,
+    fn_exit: NodeIndex,
     body: Node,
     exits: &[NodeIndex],
     params: &[String],
@@ -104,7 +105,15 @@ pub(in crate::cfg) fn mark_tail_returns(
         return;
     }
     let string_result = string_conversion_result(body, code);
-    if literal_tail(body, code).is_none() && !visible_returns(body, code, |_| true) {
+    if !visible_returns(body, code, |_| true) {
+        // An opaque early return can bypass a literal or a name at the tail.
+        // SSA must not use an unrelated instruction before that tail.
+        if tails
+            .iter()
+            .any(|&tail| only_reads_names(tail) || is_constant_value(tail, code, string_result))
+        {
+            g[fn_exit].rust_unknown_tail_return = true;
+        }
         return;
     }
     let by_span: HashMap<_, _> = exits.iter().map(|&idx| (g[idx].ast.span, idx)).collect();
@@ -119,12 +128,14 @@ pub(in crate::cfg) fn mark_tail_returns(
         let mark = by_span
             .get(&span)
             .copied()
-            .and_then(|idx| tail_return(&g[idx], tail, code, own, string_result).map(|m| (idx, m)))
-            .filter(|(idx, m)| {
-                !matches!(m, TailReturn::Value)
-                    || g[*idx].call.callee.is_some()
-                    || reads_only_stable_names(body, tail, code, params, &mut names)
-            });
+            .and_then(|idx| tail_return(&g[idx], tail, code, own, string_result).map(|m| (idx, m)));
+        if let Some((idx, TailReturn::Value)) = mark
+            && g[idx].call.callee.is_none()
+            && !reads_only_stable_names(body, tail, code, params, &mut names)
+        {
+            g[fn_exit].rust_unknown_tail_return = true;
+            return;
+        }
         match mark {
             Some(m) => marks.push(m),
             None if own => {}
@@ -162,8 +173,9 @@ fn stable_names(body: Node, code: &[u8], params: &[String]) -> HashSet<String> {
         match n.kind() {
             "closure_expression" if n != owner => return HashSet::new(),
             "mutable_specifier" => return HashSet::new(),
-            "identifier" => {
-                if let Ok(name) = n.utf8_text(code) {
+            "identifier" | "shorthand_field_identifier" => {
+                if let Ok(spelling) = n.utf8_text(code) {
+                    let name = spelling.strip_prefix("r#").unwrap_or(spelling);
                     *occurrences.entry(name).or_default() += 1;
                 }
             }
@@ -183,7 +195,10 @@ fn stable_names(body: Node, code: &[u8], params: &[String]) -> HashSet<String> {
         let mut cursor = n.walk();
         stack.extend(n.named_children(&mut cursor));
     }
-    candidates.retain(|name| occurrences.get(name.as_str()) == Some(&2));
+    candidates.retain(|name| {
+        let canonical = name.strip_prefix("r#").unwrap_or(name);
+        occurrences.get(canonical) == Some(&2)
+    });
     candidates
 }
 
