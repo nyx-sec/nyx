@@ -2,6 +2,7 @@ import type { MutableRefObject, ReactNode } from 'react';
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import Sigma from 'sigma';
 import SigmaWebGL1 from 'sigma-webgl1';
+import { createNormalizationFunction, graphExtent } from 'sigma-webgl1/utils';
 import type { GraphRenderer } from './renderer';
 import { GraphToolbar } from '../../components/GraphToolbar';
 import { readGraphPalette } from '../../styles';
@@ -49,14 +50,15 @@ function clampCameraRatio(ratio: number): number {
   return Math.min(MAX_CAMERA_RATIO, Math.max(MIN_CAMERA_RATIO, ratio));
 }
 
-function getReadableFocusRatio(
+function focusNode(
   renderer: GraphRenderer,
   graph: LayoutGraphModel,
   nodeKey: string,
-): number {
+  normalize: ReturnType<typeof createNormalizationFunction>,
+): void {
   const currentRatio = renderer.getCamera().getState().ratio;
   const node = graph.nodes.find((entry) => entry.key === nodeKey);
-  if (!node) return currentRatio;
+  if (!node) return;
 
   const center = renderer.graphToViewport({ x: node.x, y: node.y });
   const rightEdge = renderer.graphToViewport({
@@ -92,7 +94,13 @@ function getReadableFocusRatio(
   const heightRatio = currentRatio * (renderedHeight / desiredHeight);
   const targetRatio = Math.min(widthRatio, heightRatio, currentRatio);
 
-  return clampCameraRatio(Math.max(MIN_CAMERA_RATIO, targetRatio));
+  void renderer.getCamera().animate(
+    {
+      ...normalize(node),
+      ratio: clampCameraRatio(targetRatio),
+    },
+    { duration: 240 },
+  );
 }
 
 function createNodeReducer(
@@ -131,6 +139,12 @@ export function SigmaGraph({
   const renderGraph = useMemo(
     () => buildSigmaGraph(graph, palette, false),
     [graph, palette],
+  );
+  // A scheduled Sigma 3 refresh temporarily clears its display coordinates.
+  // Keep the camera transform tied to the immutable layout instead.
+  const normalize = useMemo(
+    () => createNormalizationFunction(graphExtent(renderGraph)),
+    [renderGraph],
   );
   const overlayGraph = useMemo(
     () => buildSigmaGraph(graph, palette, true),
@@ -232,19 +246,7 @@ export function SigmaGraph({
 
     const handleClickNode = ({ node }: { node: string }) => {
       notifyNodeClick(node);
-      const nodeDisplay = renderer.getNodeDisplayData(node);
-      if (!nodeDisplay) return;
-
-      const camera = renderer.getCamera();
-      const targetRatio = getReadableFocusRatio(renderer, graph, node);
-      void camera.animate(
-        {
-          x: nodeDisplay.x,
-          y: nodeDisplay.y,
-          ratio: targetRatio,
-        },
-        { duration: 240 },
-      );
+      focusNode(renderer, graph, node, normalize);
     };
 
     const handleEnterNode = ({ node }: { node: string }) => {
@@ -306,7 +308,7 @@ export function SigmaGraph({
       renderer.kill();
       rendererRef.current = null;
     };
-  }, [graph, overlayGraph, palette, renderGraph, viewKind]);
+  }, [graph, normalize, overlayGraph, palette, renderGraph, viewKind]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -339,14 +341,7 @@ export function SigmaGraph({
     if (!selectedNodeKey) return;
     const renderer = rendererRef.current;
     if (!renderer) return;
-    const nodeDisplay = renderer.getNodeDisplayData(selectedNodeKey);
-    if (!nodeDisplay) return;
-    const camera = renderer.getCamera();
-    const targetRatio = getReadableFocusRatio(renderer, graph, selectedNodeKey);
-    void camera.animate(
-      { x: nodeDisplay.x, y: nodeDisplay.y, ratio: targetRatio },
-      { duration: 240 },
-    );
+    focusNode(renderer, graph, selectedNodeKey, normalize);
   };
 
   return (
