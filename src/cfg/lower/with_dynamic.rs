@@ -712,6 +712,9 @@ pub(in crate::cfg) fn build_sub<'a>(
                     0,
                     analysis_rules,
                 );
+                if lang == "go" {
+                    crate::cfg::language::go::bind_returned_call(ast, g, call_idx, ret, code);
+                }
                 connect_all(g, &post_jsx, ret, EdgeKind::Seq);
 
                 // Recurse into any function expressions nested inside the

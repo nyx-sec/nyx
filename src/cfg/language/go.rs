@@ -385,3 +385,55 @@ fn go_call_args(args: Option<Node>) -> SmallVec<[Node; 2]> {
     }
     out
 }
+
+/// `return f(x)` yields the call result. The argument can be unrelated to
+/// that result, including when the callee produces a fixed local value.
+pub(in crate::cfg) fn bind_returned_call(
+    ast: Node,
+    g: &mut Cfg,
+    call: NodeIndex,
+    ret: NodeIndex,
+    code: &[u8],
+) {
+    let Some(list) = ast.named_children(&mut ast.walk()).find(|n| !n.is_extra()) else {
+        return;
+    };
+    if list.fkind() != "expression_list" {
+        return;
+    }
+    let mut cursor = list.walk();
+    let mut exprs = list.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let Some(mut value) = exprs.next() else {
+        return;
+    };
+    if exprs.next().is_some() {
+        return;
+    }
+    while value.fkind() == "parenthesized_expression" {
+        let Some(inner) = value
+            .named_children(&mut value.walk())
+            .find(|n| !n.is_extra())
+        else {
+            return;
+        };
+        value = inner;
+    }
+    let info = &g[call];
+    if value.fkind() != "call_expression"
+        || info.taint.defines.is_some()
+        || !g[ret].taint.labels.is_empty()
+    {
+        return;
+    }
+    let Some(function) = value.child_by_field_name("function") else {
+        return;
+    };
+    // The classifier can select a labeled call inside an argument instead.
+    // Only its outermost call is the value returned by this statement.
+    if info.call.outer_callee.is_some() || info.call.callee.as_deref() != node_str(function, code) {
+        return;
+    }
+    let result = format!("$go_return_{}", call.index());
+    g[call].taint.defines = Some(result.clone());
+    g[ret].taint.uses = vec![result];
+}

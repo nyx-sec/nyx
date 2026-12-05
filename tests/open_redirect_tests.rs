@@ -778,3 +778,36 @@ func route_{name}(w http.ResponseWriter, r *http.Request) {{
         }
     }
 }
+
+#[test]
+fn go_forwarded_returns_use_the_callees_value() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("routes.go"),
+        r#"package site
+import "net/http"
+func fixed(input string) string { return "/help" }
+func echo(input string) string { return input }
+func forwardFixed(input string) string { return fixed(input) }
+func forwardEcho(input string) string { return (echo(input)) }
+func compound(input string) string { return fixed(input) + input }
+func page(w http.ResponseWriter,r *http.Request) {
+    user:=r.URL.Query().Get("target")
+    a:=forwardFixed(user)
+    http.Redirect(w,r,a,http.StatusFound)
+    b:=forwardEcho(user)
+    http.Redirect(w,r,b,http.StatusFound)
+    c:=compound(user)
+    http.Redirect(w,r,c,http.StatusFound)
+}
+"#,
+    )
+    .unwrap();
+    let found =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full)
+            .into_iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.line)
+            .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(found, [13, 15].into_iter().collect());
+}
