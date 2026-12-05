@@ -337,3 +337,71 @@ fn registration_aliases_and_prior_routes_preserve_only_the_matching_writer() {
         assert_eq!(sources.as_slice(), want.as_slice(), "{name}");
     }
 }
+
+#[test]
+fn early_next_only_replaces_session_values_for_matching_methods() {
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let cases = [
+        ("get", "!==", "value", "get", false, Some(5)),
+        ("post", "!==", "value", "post", false, None),
+        ("previous", "!==", "value", "post", true, Some(4)),
+        ("clear_get", "!==", "'/home'", "get", true, Some(4)),
+        ("clear_post", "===", "'/home'", "post", true, None),
+        ("all", "!==", "value", "all", false, Some(5)),
+        ("head", "===", "value", "head", false, Some(5)),
+    ];
+    for (name, operator, stored, method, prior, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let prior = if prior { "r.query.first" } else { "'/home'" };
+        let code = format!(
+            "const express = require('express');\nconst session = require('express-session');\nconst app = express(); app.use(session({{secret:'test'}}));\napp.use((r,s,n) => {{ r.session.choice = {prior}; n(); }});\napp.use((r,s,n) => {{ if (r.method {operator} 'GET') {{ return n(); }} const value = r.originalUrl; r.session.choice = {stored}; n(); }});\napp.{method}('/read', (r,s) => {{ s.redirect(r.session.choice); }});\n"
+        );
+        let file = format!("{name}.js");
+        std::fs::write(dir.path().join(&file), code).unwrap();
+        let found = scan_no_index(dir.path(), &config)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.line == 6 && d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.evidence.unwrap().source.unwrap().line)
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[test]
+fn method_guard_requires_the_registered_callback_and_response() {
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for (guarded_exit, sink, expected) in [
+        ("return go()", "reply.redirect(req.session.note)", true),
+        ("return go()", "elsewhere.redirect(req.session.note)", false),
+        ("return go()", "reply.redirect(req.session.other)", false),
+        ("return go()", "reply.send(req.session.note)", false),
+        ("return again()", "reply.redirect(req.session.note)", false),
+        (
+            "return go('route')",
+            "reply.redirect(req.session.note)",
+            false,
+        ),
+        ("go()", "reply.redirect(req.session.note)", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "const express = require('express');\nconst store = require('express-session');\nconst app = express(); app.use(store({{secret:'demo'}}));\napp.use((req, reply, go) => {{ if ('POST' !== req.method) {{ {guarded_exit}; }} req.session.note = req.query.next; go(); }});\napp.post('/show', (req, reply) => {{ {sink}; }});"
+        );
+        std::fs::write(dir.path().join("routes.js"), source).unwrap();
+        let findings = scan_no_index(dir.path(), &config).unwrap();
+        let sources: Vec<_> = findings
+            .iter()
+            .filter(|d| d.line == 5 && d.id.starts_with("taint-open-redirect"))
+            .filter_map(|d| d.evidence.as_ref()?.source.as_ref())
+            .map(|s| s.line)
+            .collect();
+        assert_eq!(
+            sources,
+            if expected { vec![4] } else { vec![] },
+            "{guarded_exit}: {sink}"
+        );
+    }
+}

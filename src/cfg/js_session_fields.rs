@@ -28,6 +28,15 @@ pub(in crate::cfg) fn source_for(argument: Node) -> Option<Span> {
     READS.with_borrow(|reads| reads.get(&span(argument)).copied())
 }
 
+/// The collected argument belongs to a terminal call on the registered
+/// handler's response parameter. Its local name may differ from `res`.
+pub(in crate::cfg) fn is_session_redirect(call: Node, code: &[u8]) -> bool {
+    let Some((_, "redirect", args)) = method_call(call, code) else {
+        return false;
+    };
+    matches!(args.as_slice(), [value] if source_for(*value).is_some())
+}
+
 fn span(node: Node) -> Span {
     (node.start_byte(), node.end_byte())
 }
@@ -38,7 +47,7 @@ struct Pipeline<'t, 'c> {
     cookie_path: Option<&'c str>,
     blocked: bool,
     stable: bool,
-    fields: HashMap<&'c str, FieldWrite<'c>>,
+    fields: HashMap<&'c str, RouteSources>,
     reads: Reads,
 }
 
@@ -126,7 +135,12 @@ fn collect(root: Node, code: &[u8]) -> Reads {
                 let store =
                     local_handler(&scope, *middleware).and_then(|handler| writer(handler, code));
                 if let Some(writes) = store {
-                    app.fields.extend(writes);
+                    for (key, write) in writes.fields {
+                        app.fields
+                            .entry(key)
+                            .or_default()
+                            .apply(write, writes.guard);
+                    }
                 } else if !passive(&scope, *middleware) {
                     app.blocked = true;
                 }
@@ -435,31 +449,73 @@ enum FieldWrite<'c> {
 }
 
 impl FieldWrite<'_> {
-    fn source(&self, route: &str) -> Option<Span> {
+    fn preferred_source(&self) -> Option<Span> {
         match *self {
             Self::Unconditional(source) => source,
-            Self::ByMethod {
-                method,
-                equal,
-                other,
-            } => {
-                // Each finding carries one reachable source. For a GET route,
-                // prefer its GET request before falling back to HEAD.
-                if route == "all" || (route == "get" && method == "GET") {
-                    equal.or(other)
-                } else if route == "get" && method == "HEAD" {
-                    other.or(equal)
-                } else if method.eq_ignore_ascii_case(route) {
-                    equal
-                } else {
-                    other
-                }
-            }
+            Self::ByMethod { equal, other, .. } => equal.or(other),
         }
     }
 }
 
-type Writes<'c> = SmallVec<[(&'c str, FieldWrite<'c>); 2]>;
+#[derive(Default)]
+struct RouteSources {
+    // The "all" slot represents a request with an unlisted method.
+    by_method: [Option<Span>; METHODS.len()],
+    preferred: Option<Span>,
+}
+
+impl RouteSources {
+    fn apply(&mut self, write: FieldWrite, guard: Option<MethodGuard>) {
+        for (slot, method) in self.by_method.iter_mut().zip(METHODS) {
+            if guard.is_none_or(|guard| guard.matches(method)) {
+                *slot = match write {
+                    FieldWrite::Unconditional(value) => value,
+                    FieldWrite::ByMethod {
+                        method: checked,
+                        equal,
+                        ..
+                    } if checked.eq_ignore_ascii_case(method) => equal,
+                    FieldWrite::ByMethod { other, .. } => other,
+                };
+            }
+        }
+        self.preferred = write
+            .preferred_source()
+            .filter(|s| self.by_method.contains(&Some(*s)))
+            .or_else(|| self.by_method.iter().copied().flatten().next());
+    }
+
+    fn source(&self, route: &str) -> Option<Span> {
+        let for_method = |name| {
+            METHODS
+                .iter()
+                .position(|m| *m == name)
+                .and_then(|i| self.by_method[i])
+        };
+        match route {
+            "all" => self.preferred,
+            "get" => for_method("get").or_else(|| for_method("head")),
+            method => for_method(method),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MethodGuard<'c> {
+    method: &'c str,
+    equal: bool,
+}
+
+impl MethodGuard<'_> {
+    fn matches(self, method: &str) -> bool {
+        self.equal == self.method.eq_ignore_ascii_case(method)
+    }
+}
+
+struct Writes<'c> {
+    fields: SmallVec<[(&'c str, FieldWrite<'c>); 2]>,
+    guard: Option<MethodGuard<'c>>,
+}
 
 fn assignment<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, Option<Span>)> {
     let assign = unwrap_ts_expression_wrappers(expression_from_body(statement)?);
@@ -482,7 +538,7 @@ fn assignment<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, Op
     Some((key, source))
 }
 
-fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, FieldWrite<'c>)> {
+fn method_condition<'c>(statement: Node, handler: &Handler<'c>) -> Option<MethodGuard<'c>> {
     let condition = unwrap_ts_expression_wrappers(statement.child_by_field_name("condition")?);
     if condition.kind() != "binary_expression" {
         return None;
@@ -503,6 +559,54 @@ fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, 
     {
         return None;
     }
+    let equal = match op {
+        "===" => true,
+        "!==" => false,
+        _ => return None,
+    };
+    Some(MethodGuard { method, equal })
+}
+
+fn early_next<'c>(statement: Node, handler: &Handler<'c>) -> Option<MethodGuard<'c>> {
+    if statement.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let test = method_condition(statement, handler)?;
+    let mut arm = statement.child_by_field_name("consequence")?;
+    if arm.kind() == "statement_block" {
+        let statements = children(arm);
+        let &[only] = statements.as_slice() else {
+            return None;
+        };
+        arm = only;
+    }
+    if arm.kind() != "return_statement" {
+        return None;
+    }
+    let exprs = children(arm);
+    let &[value] = exprs.as_slice() else {
+        return None;
+    };
+    let call = unwrap_ts_expression_wrappers(value);
+    if call.kind() != "call_expression"
+        || call.child_by_field_name("optional_chain").is_some()
+        || !arguments(call)?.is_empty()
+        || !matches!(
+            handler.value(call.child_by_field_name("function")?)?,
+            Value::Next
+        )
+    {
+        return None;
+    }
+    // The remaining statements execute when the early return is not taken.
+    Some(MethodGuard {
+        method: test.method,
+        equal: !test.equal,
+    })
+}
+
+fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, FieldWrite<'c>)> {
+    let test = method_condition(statement, handler)?;
     let (key, yes) = assignment(statement.child_by_field_name("consequence")?, handler)?;
     let alternative = children(statement.child_by_field_name("alternative")?);
     let [other] = alternative.as_slice() else {
@@ -512,15 +616,11 @@ fn method_write<'c>(statement: Node, handler: &Handler<'c>) -> Option<(&'c str, 
     if key != other_key {
         return None;
     }
-    let (equal, other) = match op {
-        "===" => (yes, no),
-        "!==" => (no, yes),
-        _ => return None,
-    };
+    let (equal, other) = if test.equal { (yes, no) } else { (no, yes) };
     Some((
         key,
         FieldWrite::ByMethod {
-            method,
+            method: test.method,
             equal,
             other,
         },
@@ -535,17 +635,27 @@ fn writer<'c>(function: Node, code: &'c [u8]) -> Option<Writes<'c>> {
     )?;
     let statements = children(function.child_by_field_name("body")?);
     let (advance, prefix) = statements.split_last()?;
-    let mut writes = Writes::new();
+    let mut writes = Writes {
+        fields: SmallVec::new(),
+        guard: None,
+    };
     for &statement in prefix {
         if statement.kind() == "lexical_declaration" {
             handler.bind(statement)?;
             continue;
         }
         if statement.kind() == "if_statement" {
-            writes.push(method_write(statement, &handler)?);
+            if writes.fields.is_empty()
+                && writes.guard.is_none()
+                && let Some(guard) = early_next(statement, &handler)
+            {
+                writes.guard = Some(guard);
+            } else {
+                writes.fields.push(method_write(statement, &handler)?);
+            }
         } else {
             let (key, source) = assignment(statement, &handler)?;
-            writes.push((key, FieldWrite::Unconditional(source)));
+            writes.fields.push((key, FieldWrite::Unconditional(source)));
         }
     }
     let call = terminal(*advance)?;
