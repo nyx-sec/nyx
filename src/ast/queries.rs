@@ -41,8 +41,26 @@ use ruby::{is_ruby_eval_string_arg, is_ruby_send_closed_set_arg};
 
 impl ParsedSource<'_> {
     /// Run AST pattern queries and return diagnostics.
-    pub(super) fn run_ast_queries(&self, cfg: &Config) -> Vec<Diag> {
+    pub(super) fn run_ast_queries(
+        &self,
+        cfg: &Config,
+        globals: Option<&crate::summary::GlobalSummaries>,
+        scan_root: Option<&std::path::Path>,
+    ) -> Vec<Diag> {
         let root = self.tree.root_node();
+        let namespace = std::cell::LazyCell::new(|| {
+            let root = scan_root.map(|p| p.to_string_lossy());
+            crate::symbol::namespace_with_package(
+                &self.file_path_str,
+                root.as_deref(),
+                cfg.module_graph.as_deref(),
+            )
+        });
+        let getter = |accessor: &crate::cfg::rust_format_dirs::StringAccessor| {
+            globals.is_some_and(|g| {
+                crate::cfg::rust_format_dirs::accessor_forwards_string(accessor, g, &namespace)
+            })
+        };
         let mut cursor = QueryCursor::new();
         let mut out = Vec::new();
         let in_test_file = is_test_file(self.rel_path) || is_test_support_path(self.rel_path);
@@ -79,7 +97,8 @@ impl ParsedSource<'_> {
                     .captures
                     .iter()
                     .find(|c| c.index == slot.primary_capture_index)
-                    && let Some(diag) = self.ast_query_diag(&slot.meta, cap.node, vuln, cfg)
+                    && let Some(diag) =
+                        self.ast_query_diag(&slot.meta, cap.node, vuln, cfg, &getter)
                 {
                     out.push(diag);
                 }
@@ -107,7 +126,7 @@ impl ParsedSource<'_> {
                     .find(|c| Some(c.index) == vuln_idx)
                     .map(|c| c.node);
                 if let Some(cap) = m.captures.iter().find(|c| c.index == 0)
-                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln, cfg)
+                    && let Some(diag) = self.ast_query_diag(&cq.meta, cap.node, vuln, cfg, &getter)
                 {
                     out.push(diag);
                 }
@@ -135,6 +154,7 @@ impl ParsedSource<'_> {
         cap_node: tree_sitter::Node<'tree>,
         mut vuln_node: Option<tree_sitter::Node<'tree>>,
         cfg: &Config,
+        getter: &impl Fn(&crate::cfg::rust_format_dirs::StringAccessor) -> bool,
     ) -> Option<Diag> {
         let mut severity = meta.severity;
         let mut resolved_cipher = false;
@@ -178,6 +198,8 @@ impl ParsedSource<'_> {
                     | PatternCategory::InsecureConfig
                     | PatternCategory::InsecureTransport
             )
+            // The raw pointer receiver supplies the address even when a write's value is literal.
+            && meta.id != "rs.memory.int_to_ptr"
             && is_call_all_args_literal(layer_a_node, self.bytes, self.lang_slug)
         {
             return None;
@@ -612,15 +634,20 @@ impl ParsedSource<'_> {
             return None;
         }
         if meta.id == "rs.memory.int_to_ptr"
-            && !vuln_node.is_some_and(|cast| {
-                self.rust_parsed_addresses.matches(
-                    cast,
-                    self.bytes,
-                    cfg.rust_crate_scopes
-                        .as_deref()
-                        .map(|scopes| (scopes, self.path)),
-                )
-            })
+            && !(cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(self.path))
+                && vuln_node.is_some_and(|cast| {
+                    self.rust_parsed_addresses.matches(
+                        cast,
+                        self.bytes,
+                        cfg.rust_crate_scopes
+                            .as_deref()
+                            .map(|scopes| (scopes, self.path)),
+                        getter,
+                    )
+                }))
         {
             return None;
         }

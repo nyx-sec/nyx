@@ -228,6 +228,9 @@ pub(crate) fn name_field<'a>(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StandardPath {
+    Library,
+    Str,
+    String,
     Pointer,
     Slice,
     Box,
@@ -241,15 +244,18 @@ impl StandardPath {
         let mut parts = tail.split("::").map(|part| part.trim_start_matches("r#"));
         let first = parts.next();
         let second = parts.next();
-        parts.next().is_none()
-            && match self {
-                Self::Pointer => first == Some("ptr") && second.is_none(),
-                Self::Slice => first == Some("slice") && second.is_none(),
-                Self::Box => first == Some("boxed") && second == Some("Box"),
-                Self::Mem => first == Some("mem") && second.is_none(),
-                Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
-                Self::Primitive => first == Some("primitive") && second.is_some_and(is_scalar),
-            }
+        match self {
+            Self::Library => true,
+            _ if parts.next().is_some() => false,
+            Self::Str => first == Some("primitive") && second == Some("str"),
+            Self::String => first == Some("string") && second == Some("String"),
+            Self::Pointer => first == Some("ptr") && second.is_none(),
+            Self::Slice => first == Some("slice") && second.is_none(),
+            Self::Box => first == Some("boxed") && second == Some("Box"),
+            Self::Mem => first == Some("mem") && second.is_none(),
+            Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
+            Self::Primitive => first == Some("primitive") && second.is_some_and(is_scalar),
+        }
     }
 }
 
@@ -378,9 +384,11 @@ fn resolves_to_std_path(
             }
             if module_scope(node) {
                 return (target == StandardPath::Primitive && tail.is_empty() && is_scalar(head))
-                    || (target == StandardPath::Box
-                        && tail.is_empty()
-                        && head == "Box"
+                    || (target == StandardPath::Str && tail.is_empty() && head == "str")
+                    || (matches!(
+                        (target, head),
+                        (StandardPath::Box, "Box") | (StandardPath::String, "String")
+                    ) && tail.is_empty()
                         && !bytes.windows(19).any(|s| s == b"no_implicit_prelude"))
                     || external_std_path(node, bytes, head, tail, target, scope);
             }

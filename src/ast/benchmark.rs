@@ -36,7 +36,7 @@ pub fn build_cfg(bytes: &[u8], path: &Path, cfg: &Config) -> Duration {
 
 pub fn ast_queries(bytes: &[u8], path: &Path, cfg: &Config) -> Duration {
     let parsed = source(bytes, path);
-    elapsed(|| parsed.run_ast_queries(cfg))
+    elapsed(|| parsed.run_ast_queries(cfg, None, None))
 }
 
 /// Fused analysis stage durations, followed by the lowering profiler's µs counters.
@@ -77,7 +77,9 @@ pub fn fused_stages(
     let t_eligible = s_eligible.elapsed();
 
     let s_ast = Instant::now();
-    let ast_findings = parsed.source.run_ast_queries(cfg);
+    let ast_findings = parsed
+        .source
+        .run_ast_queries(cfg, global_summaries, scan_root);
     let t_ast = s_ast.elapsed();
 
     let s_suppr = Instant::now();
@@ -120,7 +122,7 @@ pub fn fused_stages(
 #[doc(hidden)]
 pub fn bench_run_ast_queries(bytes: &[u8], path: &Path, cfg: &Config) -> Vec<Diag> {
     match ParsedSource::try_new(bytes, path, None) {
-        Ok(Some(source)) => source.run_ast_queries(cfg),
+        Ok(Some(source)) => source.run_ast_queries(cfg, None, None),
         _ => Vec::new(),
     }
 }
@@ -203,7 +205,9 @@ pub fn perf_stage_breakdown(
     let t_suppr = s_suppr.elapsed().as_micros();
 
     let s_ast = Instant::now();
-    let _ast_findings = parsed.source.run_ast_queries(cfg);
+    let _ast_findings = parsed
+        .source
+        .run_ast_queries(cfg, global_summaries, scan_root);
     let t_ast = s_ast.elapsed().as_micros();
 
     let s_auth = Instant::now();

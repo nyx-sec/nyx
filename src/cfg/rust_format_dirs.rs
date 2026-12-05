@@ -283,6 +283,25 @@ pub(crate) fn accessor_returns_string(
         .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
 }
 
+pub(crate) fn accessor_forwards_string(
+    accessor: &StringAccessor,
+    globals: &crate::summary::GlobalSummaries,
+    namespace: &str,
+) -> bool {
+    method_key(accessor, globals, namespace).is_some_and(|key| {
+        globals
+            .get(key)
+            .is_some_and(|s| s.param_names.first().is_some_and(|p| p == "self"))
+            && globals
+                .get_ssa(key)
+                .is_some_and(|s| s.return_type == Some(crate::ssa::type_facts::TypeKind::String))
+            && globals
+                .get_body_shape(key)
+                .and_then(|body| body.node_meta.get(&0))
+                .is_some_and(|entry| entry.info.rust_forwards_text)
+    })
+}
+
 pub(super) fn method_key<'a>(
     accessor: &StringAccessor,
     global: &'a crate::summary::GlobalSummaries,
