@@ -1,0 +1,82 @@
+{
+  "description": "A line read from stdin used as the format of snprintf, wprintf, fwprintf, swprintf, dprintf and the bounded _snprintf_s is a format-string flow.",
+  "tags": [
+    "taint",
+    "fmt",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the snprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        17,
+        17
+      ],
+      "evidence_contains": [],
+      "notes": "wide line is the wprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        24,
+        24
+      ],
+      "evidence_contains": [],
+      "notes": "wide line is the fwprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        32,
+        32
+      ],
+      "evidence_contains": [],
+      "notes": "wide line is the swprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        40,
+        40
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the dprintf format"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        48,
+        48
+      ],
+      "evidence_contains": [],
+      "notes": "stdin line is the _snprintf_s format after size and count"
+    }
+  ]
+}
