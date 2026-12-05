@@ -1223,6 +1223,17 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
+            if lang == "go"
+                && let Some(header) = matches
+                    .iter()
+                    .find(|g| g.label == DataLabel::Sink(Cap::HEADER_INJECTION))
+                && go_http::redirects_response(cn, code).is_some()
+            {
+                matches.push(crate::labels::GateMatch {
+                    label: DataLabel::Sink(Cap::OPEN_REDIRECT),
+                    ..*header
+                });
+            }
             if lang == "python" {
                 matches.extend(python_shapes::elementpath_selector_gate(cn, code));
                 if gate_callee_text.rsplit('.').next() == Some("xpath")

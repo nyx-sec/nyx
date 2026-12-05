@@ -530,3 +530,134 @@ fn rust_actix_content_type_header_clean() {
 fn rust_actix_location_header_chained_finish_fires() {
     assert_unsafe("rust", "unsafe_actix_location_chained.rs");
 }
+
+#[test]
+fn go_location_response_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "found",
+            r#"w.Header().Set("Location", value); w.WriteHeader(web.StatusFound)"#,
+            true,
+            true,
+        ),
+        (
+            "alias",
+            r#"out := w; status := web.StatusTemporaryRedirect; out.Header().Add(`lOcAtIoN`, value); w.WriteHeader(status)"#,
+            true,
+            true,
+        ),
+        (
+            "guard",
+            r#"if value == "" { web.Error(w, "missing", 400); return }; w.Header().Set("Location", value); w.WriteHeader(303)"#,
+            true,
+            true,
+        ),
+        (
+            "created",
+            r#"w.Header().Set("Location", value); w.WriteHeader(web.StatusCreated)"#,
+            false,
+            true,
+        ),
+        (
+            "ok",
+            r#"w.Header().Set("Location", value); w.WriteHeader(200)"#,
+            false,
+            true,
+        ),
+        (
+            "cache",
+            r#"w.Header().Set("Location", value); w.WriteHeader(304)"#,
+            false,
+            true,
+        ),
+        (
+            "late",
+            r#"w.WriteHeader(200); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "written",
+            r#"out := w; out.Write(nil); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "closure",
+            r#"func() { if value != "" { w.WriteHeader(201); return } }(); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "mutated",
+            r#"code := 303; code++; w.Header().Set("Location", value); w.WriteHeader(code)"#,
+            false,
+            true,
+        ),
+        (
+            "request",
+            r#"r.Header.Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            false,
+        ),
+        (
+            "other",
+            r#"w.Header().Set("X-Bookmark", value); w.WriteHeader(301)"#,
+            false,
+            true,
+        ),
+        (
+            "key",
+            r#"w.Header().Set(value, "/home"); w.WriteHeader(301)"#,
+            false,
+            false,
+        ),
+        (
+            "custom",
+            r#"custom.Header().Set("Location", value); custom.WriteHeader(307)"#,
+            false,
+            true,
+        ),
+        (
+            "different",
+            r#"w.Header().Set("Location", value); other.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "fixed",
+            r#"w.Header().Set("Location", "/articles/"+value); w.WriteHeader(308)"#,
+            false,
+            true,
+        ),
+        (
+            "local",
+            r#"dest := "https://example.org/items/"+value; w.Header().Set("Location", dest); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+    ];
+    for (name, body, _, _) in &cases {
+        let src = format!(
+            r#"package handlers
+import web "net/http"
+func route_{name}(w web.ResponseWriter, r *web.Request, other web.ResponseWriter, custom interface {{ Header() web.Header; WriteHeader(int) }}) {{
+    value := r.FormValue("bookmark")
+    {body}
+}}
+"#
+        );
+        std::fs::write(dir.path().join(format!("{name}.go")), src).unwrap();
+    }
+    let findings = scan_dir(dir.path());
+    for (name, _, redirect, header) in cases {
+        let file = format!("{name}.go");
+        for (prefix, expected) in [(RULE_PREFIX, redirect), ("taint-header-injection", header)] {
+            let reported = findings
+                .iter()
+                .any(|d| Path::new(&d.path).ends_with(&file) && d.id.starts_with(prefix));
+            assert_eq!(reported, expected, "{file} {prefix}");
+        }
+    }
+}
