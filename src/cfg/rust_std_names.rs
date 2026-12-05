@@ -13,6 +13,8 @@ struct Names {
     format_rebound: bool,
     quote_names_ambiguous: bool,
     scalar_rebound: bool,
+    match_methods_ambiguous: bool,
+    match_glob_import: bool,
 }
 
 thread_local! {
@@ -28,6 +30,7 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
     }
     let mut names = Names {
         paths: std_path_names(root, code),
+        match_methods_ambiguous: code.windows(9).any(|w| w == b"macro_use"),
         ..Names::default()
     };
     let mut command_rebound = false;
@@ -45,6 +48,11 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                     let name = name.strip_prefix("r#").unwrap_or(&name);
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
+                    names.match_glob_import |= name == "*";
+                    names.match_methods_ambiguous |= !super::rust_request::known_match_import(path)
+                        || matches!(name, "str" | "char" | "std" | "alloc")
+                        || (name == "String"
+                            && !matches!(path, "std::string::String" | "alloc::string::String"));
                     match name {
                         "Command"
                             if matches!(
@@ -68,13 +76,19 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 }
                 continue;
             }
+            "extern_crate_declaration" => names.match_methods_ambiguous = true,
             "struct_item" | "enum_item" | "type_item" | "mod_item" | "trait_item"
-            | "union_item" | "type_parameter" | "macro_definition" => {
+            | "union_item" | "type_parameter" | "associated_type" | "macro_definition" => {
                 if let Some(name) = n
                     .child_by_field_name("name")
                     .and_then(|n| node_str(n, code))
                 {
                     let name = name.strip_prefix("r#").unwrap_or(name);
+                    // A trait method taking self can win over an inherent method
+                    // taking &self, even on a standard String.
+                    names.match_methods_ambiguous |=
+                        matches!(n.fkind(), "trait_item" | "macro_definition")
+                            || matches!(name, "String" | "str" | "char" | "std" | "alloc");
                     command_rebound |= name == "Command";
                     fs_rebound |= name == "fs";
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc");
@@ -98,6 +112,14 @@ fn primitive(s: &str) -> bool {
         super::params::rust_primitive_to_kind(s),
         Some(crate::ssa::type_facts::TypeKind::Int | crate::ssa::type_facts::TypeKind::Bool)
     )
+}
+
+pub(super) fn match_methods_available() -> bool {
+    !NAMES.get().match_methods_ambiguous
+}
+
+pub(super) fn match_format_available() -> bool {
+    !NAMES.get().match_glob_import && format_macro("format")
 }
 
 pub(super) fn quote_names_ambiguous() -> bool {

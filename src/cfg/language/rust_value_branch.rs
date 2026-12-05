@@ -14,7 +14,7 @@
 
 use crate::cfg::fast_kind::{FastKind, lookup_node};
 use crate::cfg::literals::is_syntactic_literal;
-use crate::cfg::{Cfg, NodeIndex, text_of};
+use crate::cfg::{Cfg, LiteralArmValue, NodeIndex, text_of};
 use crate::labels::Kind;
 use tree_sitter::Node;
 
@@ -30,6 +30,7 @@ pub(in crate::cfg) struct ValueBranch<'a> {
     pub(in crate::cfg) name: String,
     pub(in crate::cfg) expr: Node<'a>,
     tails: Vec<Node<'a>>,
+    immutable_local: bool,
     /// The type a `let` declares (`let id: u64 = match ..`), which every
     /// arm value has.
     decl_type: Option<crate::ssa::type_facts::TypeKind>,
@@ -101,6 +102,10 @@ pub(in crate::cfg) fn value_branch_binding<'a>(
         name,
         expr: value,
         tails,
+        immutable_local: ast.fkind() == "let_declaration"
+            && !ast
+                .children(&mut ast.walk())
+                .any(|n| n.fkind() == "mutable_specifier"),
         decl_type,
         dash_free,
         dash_free_patterns,
@@ -245,6 +250,9 @@ pub(in crate::cfg) fn define_value_arm_tails(
         }
         info.taint.defines = Some(value.name.clone());
         info.value_arm = true;
+        if value.immutable_local {
+            info.literal_arm_value = literal_arm_value(*tail, code);
+        }
         if info.decl_type.is_none() {
             info.decl_type = value.decl_type.clone();
         }
@@ -264,6 +272,130 @@ pub(in crate::cfg) fn define_value_arm_tails(
             && value.dash_free_patterns.contains(&info.ast.span)
         {
             info.call.rust_dash_free_binding = true;
+        }
+    }
+}
+
+/// Read only a direct arm result. A statement between the test and the read
+/// can rebind the local or mutate it through a borrow or a closure.
+fn literal_arm_value(tail: Node, code: &[u8]) -> Option<LiteralArmValue> {
+    let mut value = tail;
+    while let Some(parent) = value.parent() {
+        if parent.fkind() == "block" {
+            let mut cursor = parent.walk();
+            let mut expressions = parent.named_children(&mut cursor).filter(|n| !n.is_extra());
+            if expressions.next() != Some(value) || expressions.next().is_some() {
+                return None;
+            }
+            value = parent;
+        } else {
+            break;
+        }
+    }
+    let arm = value.parent()?;
+    if arm.fkind() != "match_arm" || arm.child_by_field_name("value")? != value {
+        return None;
+    }
+    // Constructing the fallback from a literal identifier preserves its
+    // exact value on the standard String type.
+    if tail.fkind() == "call_expression"
+        && tail
+            .child_by_field_name("function")
+            .and_then(|n| n.utf8_text(code).ok())
+            == Some("String::from")
+        && crate::cfg::rust_std_names::match_methods_available()
+        && let Some(args) = tail.child_by_field_name("arguments")
+        && args.named_child_count() == 1
+        && let Some(arg) = args.named_child(0)
+        && arg.fkind() == "string_literal"
+        && literal_pattern(arg, code) == Some(true)
+    {
+        return Some(LiteralArmValue::Scalar);
+    }
+    let pattern = arm.child_by_field_name("pattern")?;
+    let strings = literal_pattern(pattern, code)?;
+    let scrutinee = arm.parent()?.parent()?.child_by_field_name("value")?;
+    let (subject, via_method) = matched_local(scrutinee, code, strings)?;
+    let (output, projected_output) = matched_local(tail, code, strings)?;
+    if subject != output {
+        return None;
+    }
+    if (via_method || projected_output) && !crate::cfg::rust_std_names::match_methods_available() {
+        return None;
+    }
+    Some(if via_method {
+        LiteralArmValue::StringReceiver
+    } else {
+        LiteralArmValue::Scalar
+    })
+}
+
+/// Return whether this finite set contains strings (otherwise, integers).
+fn literal_pattern(pattern: Node, code: &[u8]) -> Option<bool> {
+    // Use all children: the wildcard is anonymous in tree-sitter Rust.
+    let mut stack = vec![pattern];
+    let mut strings = None;
+    while let Some(node) = stack.pop() {
+        if node.is_extra() {
+            continue;
+        }
+        match node.fkind() {
+            "match_pattern" | "or_pattern" | "negative_literal" => {
+                let mut cursor = node.walk();
+                stack.extend(node.children(&mut cursor));
+            }
+            "integer_literal" if strings != Some(true) => strings = Some(false),
+            "string_literal" | "raw_string_literal" if strings != Some(false) => {
+                // A selectable token containing punctuation could still change
+                // the syntax at a sink. Escapes and byte strings stay unknown.
+                let text = node.utf8_text(code).ok()?;
+                if !text.starts_with(['"', 'r']) {
+                    return None;
+                }
+                let (_, quoted) = text.split_once('"')?;
+                let (token, _) = quoted.rsplit_once('"')?;
+                if !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return None;
+                }
+                strings = Some(true);
+            }
+            "|" | "-" => {}
+            _ => return None,
+        }
+    }
+    strings
+}
+
+/// A bare local or a sequence of zero-argument value-preserving methods.
+/// A method on the scrutinee also requires SSA evidence of a string receiver.
+fn matched_local<'a>(mut value: Node, code: &'a [u8], strings: bool) -> Option<(&'a str, bool)> {
+    let mut via_method = false;
+    loop {
+        match value.fkind() {
+            "identifier" => return Some((value.utf8_text(code).ok()?, via_method)),
+            "parenthesized_expression" => value = value.named_child(0)?,
+            "call_expression" => {
+                let args = value.child_by_field_name("arguments")?;
+                if args.named_child_count() != 0 {
+                    return None;
+                }
+                let function = value.child_by_field_name("function")?;
+                let method = function
+                    .child_by_field_name("field")?
+                    .utf8_text(code)
+                    .ok()?;
+                // AsRef's target comes from the use context. The scrutinee
+                // and an arm result can select different implementations.
+                if !(matches!(method, "clone" | "to_string") || strings && method == "as_str") {
+                    return None;
+                }
+                via_method = true;
+                value = function.child_by_field_name("value")?;
+            }
+            _ => return None,
         }
     }
 }

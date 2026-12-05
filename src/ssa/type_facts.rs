@@ -463,6 +463,39 @@ pub struct TypeFactResult {
     pub facts: HashMap<SsaValue, TypeFact>,
 }
 
+impl crate::cfg::LiteralArmValue {
+    /// A call-based arm projection is value preserving only on a known
+    /// string. A source with no declared type can also be a custom receiver.
+    pub(crate) fn supported_at(
+        self,
+        inst: &SsaInst,
+        ssa: &SsaBody,
+        cfg: &Cfg,
+        types: Option<&TypeFactResult>,
+    ) -> bool {
+        match self {
+            Self::Scalar => true,
+            Self::StringReceiver => {
+                // The AST proved that the arm has no call arguments. The
+                // implicit SSA argument group can include unrelated names.
+                let subject = match &inst.op {
+                    SsaOp::Call { receiver, .. } => *receiver,
+                    SsaOp::Assign(uses) if uses.len() == 1 => Some(uses[0]),
+                    _ => None,
+                };
+                subject.is_some_and(|v| {
+                    let ty = TypeKind::String;
+                    let source = &cfg[ssa.def_of(v).cfg_node];
+                    // An inferred String also describes unknown source returns.
+                    // Only a declared receiver establishes standard method semantics.
+                    source.decl_type.as_ref() == Some(&ty)
+                        && types.is_some_and(|facts| facts.is_type(v, &ty))
+                })
+            }
+        }
+    }
+}
+
 impl TypeFactResult {
     /// Check if an SSA value is known to be an integer type.
     /// Useful for suppressing SQL injection findings on integer-typed values.

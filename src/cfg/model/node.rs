@@ -35,6 +35,13 @@ pub struct AstMeta {
     pub enclosing_func: Option<String>,
 }
 
+/// Whether the match pattern tests the local itself or a standard string method on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LiteralArmValue {
+    Scalar,
+    StringReceiver,
+}
+
 /// What a C / C++ assignment's value is, for the resource passes: whether it
 /// copies a whole handle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -249,6 +256,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
+    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
     /// integer-arithmetic + comparison expression tree, when the whole
     /// condition is built only from integer literals, identifiers, arithmetic
@@ -513,6 +523,9 @@ pub struct NodeInfo {
     /// a Rust format-macro sink, so non-format nodes are unperturbed.
     #[serde(default)]
     pub format_macro_method_idents: Vec<String>,
+    /// Direct standard format macro with a plain placeholder and one named operand.
+    #[serde(default)]
+    pub plain_rust_format_macro: bool,
 
     /// Go map-membership lookup bound to a boolean result: `_, ok := m[k]`,
     /// `v, ok := m[k]`, or `ok := m[k]` on a `map[K]bool`.  Lets the taint
