@@ -945,6 +945,7 @@ pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
 /// import names it rebinds somewhere.
 #[derive(Default)]
 struct GoImportState {
+    package: String,
     imports: Vec<GoImport>,
     function: Option<(usize, usize, Vec<String>)>,
 }
@@ -954,9 +955,21 @@ thread_local! {
         std::cell::RefCell::new(GoImportState::default());
 }
 
-/// Run `f` with the Go file's imports published to label classification.
-/// The previous state comes back on drop, so a nested build composes.
+/// The Go package and named type together identify a method receiver.
+pub(super) fn go_method_container(name: &str) -> String {
+    GO_IMPORT_VIEW.with(|v| format!("{}::{name}", v.borrow().package))
+}
+
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
+    with_go_file_imports(imports, "", f)
+}
+
+/// Publish the file's imports and package identity for the duration of a CFG build.
+pub(super) fn with_go_file_imports<R>(
+    imports: Vec<GoImport>,
+    package: &str,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore(Option<GoImportState>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -970,6 +983,7 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
             &mut *v.borrow_mut(),
             GoImportState {
                 imports,
+                package: package.to_owned(),
                 function: None,
             },
         )

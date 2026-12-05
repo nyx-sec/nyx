@@ -3736,16 +3736,13 @@ fn collect_typed_call_receivers(
             let SsaOp::Call { receiver, .. } = &inst.op else {
                 continue;
             };
-            let Some(receiver_val) = receiver else {
-                continue; // free-function call, no devirtualisation possible
-            };
-            let Some(kind) = type_facts.get_type(*receiver_val) else {
-                continue; // type unknown, fall back to name-only resolution
-            };
-            let Some(container) = kind.container_name() else {
-                continue; // scalar/unknown type, no useful container
-            };
             let Some(node_info) = cfg.node_weight(inst.cfg_node) else {
+                continue;
+            };
+            let Some(container) = node_info.call.go_receiver_type.clone().or_else(|| {
+                let kind = type_facts.get_type((*receiver)?)?;
+                kind.container_name()
+            }) else {
                 continue;
             };
             let ordinal = node_info.call.call_ordinal;

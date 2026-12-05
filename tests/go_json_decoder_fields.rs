@@ -89,3 +89,98 @@ func other() {
         .collect();
     assert_eq!(lines, expected);
 }
+
+#[test]
+fn decoded_fields_reach_only_the_matching_method_and_slice_contents() {
+    let sources = r#"package inbox
+import ("encoding/json"; "net/http"; "os"; "strings"; desk "example.test/desk")
+type Store struct { service *desk.Store }
+func (*Store) Note(w http.ResponseWriter, value string) { w.Header().Set("X-Note", value) }
+func (*Store) Show(w http.ResponseWriter, value string) {}
+func (h *Store) Quiet(w http.ResponseWriter, r *http.Request) {
+    var p struct { Value string }
+    json.NewDecoder(r.Body).Decode(&p)
+    h.service.Note(w, p.Value)
+    writeJSON(w, p.Value)
+}
+func (h *Store) Direct(w http.ResponseWriter, r *http.Request) {
+    var p struct { Value string }
+    json.NewDecoder(r.Body).Decode(&p) // header
+    h.Note(w, p.Value)
+}
+func (h *Store) Cross(w http.ResponseWriter, r *http.Request) {
+    var p struct { Value string }
+    json.NewDecoder(r.Body).Decode(&p) // header
+    h.service.Show(w, p.Value)
+}
+func Empty(r *http.Request) {
+    var p struct { Value string }
+    json.NewDecoder(r.Body).Decode(&p)
+    items := make([]string, 0, len(p.Value))
+    os.Open(strings.Join(items, ""))
+}
+func Filled(r *http.Request) {
+    var p struct { Value string }
+    json.NewDecoder(r.Body).Decode(&p) // file
+    items := make([]string, 0, len(p.Value))
+    items = append(items, p.Value)
+    os.Open(items[0])
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("desk")).unwrap();
+    std::fs::write(root.join("go.mod"), "module example.test\n").unwrap();
+    std::fs::write(root.join("handlers.go"), sources).unwrap();
+    std::fs::write(
+        root.join("headers.go"),
+        r#"package inbox
+import ("net/http"; "encoding/json")
+func writeJSON(w http.ResponseWriter, body string) {
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(body)
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("desk/service.go"),
+        r#"package inbox
+import "net/http"
+type Store struct{}
+func (*Store) Note(w http.ResponseWriter, value string) {}
+func (*Store) Show(w http.ResponseWriter, value string) { w.Header().Set("X-Note",value) }
+"#,
+    )
+    .unwrap();
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let mut actual: Vec<_> = scan_no_index(root, &cfg)
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.id.starts_with("taint-"))
+        .map(|f| {
+            let source = f.evidence.unwrap().source.unwrap();
+            assert!(source.path.ends_with("handlers.go"));
+            (
+                source.line as usize,
+                f.id.split_whitespace().next().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    let expected: Vec<_> = sources
+        .lines()
+        .enumerate()
+        .filter_map(|(i, text)| {
+            let id = if text.ends_with("// header") {
+                "taint-header-injection"
+            } else if text.ends_with("// file") {
+                "taint-unsanitised-flow"
+            } else {
+                return None;
+            };
+            Some((i + 1, id.to_owned()))
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}

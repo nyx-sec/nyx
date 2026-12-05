@@ -209,7 +209,7 @@ impl FrameworkContext {
 const MANIFEST_READ_LIMIT: usize = 64 * 1024;
 
 /// Read up to `MANIFEST_READ_LIMIT` bytes from a file.
-fn read_bounded(path: &Path) -> Option<String> {
+pub(crate) fn read_bounded(path: &Path) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file).take(MANIFEST_READ_LIMIT as u64);
     let mut out = String::new();

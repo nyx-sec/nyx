@@ -516,6 +516,30 @@ pub(super) fn compute_container_and_kind(
 ) -> (String, crate::symbol::FuncKind) {
     use crate::symbol::FuncKind;
 
+    // Go methods are top level. Their receiver declaration owns the method.
+    if ast_kind == "method_declaration"
+        && let Some(receiver) = func_node.child_by_field_name("receiver")
+        && let Some(mut ty) = receiver
+            .named_child(0)
+            .and_then(|p| p.child_by_field_name("type"))
+    {
+        if ty.kind() == "pointer_type"
+            && let Some(base) = ty.named_child(0)
+        {
+            ty = base;
+        }
+        if ty.kind() == "generic_type"
+            && let Some(base) = ty.child_by_field_name("type")
+        {
+            ty = base;
+        }
+        if ty.kind() == "type_identifier"
+            && let Some(name) = text_of(ty, code)
+        {
+            return (super::imports::go_method_container(&name), FuncKind::Method);
+        }
+    }
+
     // Lambda / arrow / anonymous function ⇒ Closure regardless of context.
     let mut kind = if ast_kind == "lambda_expression"
         || ast_kind == "arrow_function"
