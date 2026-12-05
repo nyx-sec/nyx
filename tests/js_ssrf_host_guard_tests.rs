@@ -387,3 +387,64 @@ fn h3_query_requires_the_exported_handler_event() {
         );
     }
 }
+
+#[test]
+fn h3_query_preserves_lexical_bindings_and_event_order() {
+    assert_requests_in_file(
+        "route.ts",
+        r#"
+import type { H3Event } from 'h3';
+import { defineEventHandler as handler } from 'h3';
+import { getQuery } from 'h3';
+const read = getQuery;
+const marker = Symbol('h3');
+function separate(read: () => string) { return read(); }
+export default handler((event: H3Event) => {
+    const method = event.method;
+    const current = event;
+    const {page} = read(current);
+    fetch(page); // report
+    {
+        const event = fixed;
+        fetch(read(event).page); // clean
+    }
+    event = fixed;
+    fetch(read(event).page); // clean
+});
+"#,
+    );
+}
+
+#[test]
+fn h3_query_projects_the_selected_value() {
+    assert_requests(
+        r#"
+import * as api from 'h3';
+export default api['defineEventHandler'](event => {
+    const row = {input: api['getQuery'](event).page, fixed: 'fixed'};
+    fetch(row.input); // report
+    fetch(row.fixed); // clean
+    const result = api['getQuery'](event) ? 'first' : 'second';
+    fetch(result); // clean
+});
+"#,
+    );
+}
+
+#[test]
+fn h3_query_reports_the_accessor_as_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "import {defineEventHandler, getQuery as read} from 'h3';\nexport default defineEventHandler(event => {\nconst page = read(event).page;\nreturn fetch(page);\n});";
+    std::fs::write(dir.path().join("route.js"), source).unwrap();
+    let ds = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+    let evidence = ds
+        .iter()
+        .find(|d| d.line == 4 && d.id.starts_with("taint-"))
+        .and_then(|d| d.evidence.as_ref())
+        .unwrap();
+    assert_eq!(
+        evidence.source_kind,
+        Some(nyx_scanner::labels::SourceKind::UserInput)
+    );
+    assert_eq!(evidence.source.as_ref().unwrap().line, 3);
+}
