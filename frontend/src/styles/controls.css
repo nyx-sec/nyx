@@ -1,0 +1,316 @@
+/* ── Bulk Action Bar ──────────────────────────────────────────────── */
+.bulk-action-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  margin-bottom: var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  opacity: 0;
+  transform: translateY(-4px);
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  margin-bottom: 0;
+  border-width: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    opacity 120ms ease-out,
+    transform 120ms ease-out,
+    max-height 160ms ease-out,
+    padding 160ms ease-out,
+    margin-bottom 160ms ease-out,
+    border-width 160ms ease-out;
+}
+.bulk-action-bar.visible {
+  opacity: 1;
+  transform: translateY(0);
+  max-height: 80px;
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+  margin-bottom: var(--space-3);
+  border-width: 1px;
+  pointer-events: auto;
+  overflow: visible;
+}
+.bulk-action-bar .bulk-count {
+  flex: 1;
+}
+.bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.bulk-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.bulk-menu-btn--warning {
+  color: var(--sev-high);
+  border-color: var(--sev-high);
+}
+.bulk-menu-btn--warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sev-high) 8%, transparent);
+  border-color: var(--sev-high);
+}
+.bulk-caret {
+  display: inline-block;
+  font-size: 0.7rem;
+  line-height: 1;
+  transition: transform 120ms ease-out;
+}
+.bulk-caret--open {
+  transform: rotate(-180deg);
+}
+.bulk-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 0 var(--space-1);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.bulk-copy-btn {
+  color: var(--text-secondary);
+  border-color: transparent;
+  background: transparent;
+}
+.bulk-copy-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-secondary);
+  border-color: var(--border);
+}
+
+/* ── Dropdown ─────────────────────────────────────────────────────── */
+.dropdown {
+  position: relative;
+  display: inline-block;
+}
+.dropdown-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  min-width: 220px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+}
+.dropdown-menu--left {
+  left: 0;
+}
+.dropdown-menu--right {
+  right: 0;
+}
+.dropdown-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  font-weight: 400;
+}
+.dropdown-item:hover {
+  background: var(--bg-secondary);
+}
+.dropdown-item--warning {
+  color: var(--sev-high);
+}
+.dropdown-item--warning:hover {
+  background: color-mix(in srgb, var(--sev-high) 8%, transparent);
+}
+.dropdown-item-check {
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 0.85rem;
+  text-align: center;
+}
+.dropdown-item-label {
+  flex: 1;
+}
+.dropdown-item-hint {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-style: italic;
+}
+
+/* ── Copy button ────────────────────────────────────────────────── */
+.copy-btn--copied {
+  background: var(--success);
+  color: var(--bg);
+  border-color: var(--success);
+}
+.copy-btn--failed {
+  background: var(--sev-high);
+  color: var(--bg);
+  border-color: var(--sev-high);
+}
+
+/* Icon-only variant */
+.copy-btn--icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  line-height: 1;
+}
+.copy-btn--icon svg {
+  display: block;
+}
+.copy-btn--icon:hover:not(:disabled) {
+  background: transparent;
+  border-color: var(--border);
+}
+
+/* Finding detail header: title + copy button on one row */
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+.detail-title-row h2 {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── Enhanced Pagination ──────────────────────────────────────────── */
+.pagination {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 16px;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.pagination-left,
+.pagination-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.pagination-center {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.pagination select {
+  width: auto;
+  min-width: 60px;
+  padding: 4px 8px;
+  font-size: var(--text-sm);
+}
+
+/* ── Cell Styles ──────────────────────────────────────────────────── */
+.cell-path {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Filter Bar Enhancements ──────────────────────────────────────── */
+.filter-bar .filter-count {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.filter-bar .btn-clear {
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+/* ── Responsive ────────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+  .sidebar {
+    width: 100%;
+    position: static;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .sidebar-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 16px;
+  }
+  .nav-list {
+    display: flex;
+    gap: 4px;
+    padding: 4px 8px;
+    overflow-x: auto;
+  }
+  .nav-link {
+    font-size: var(--text-sm);
+    padding: 6px 10px;
+    white-space: nowrap;
+  }
+  .nav-link span:not(.nav-icon) {
+    display: none;
+  }
+  .nav-icon {
+    margin: 0;
+  }
+  .nav-separator {
+    display: none;
+  }
+  .sidebar-meta {
+    display: none;
+  }
+  .sidebar-footer {
+    border-top: none;
+    padding: 0;
+  }
+  .sidebar-footer .nav-list {
+    padding: 0 8px 4px;
+  }
+  .main-panel {
+    margin-left: 0;
+  }
+  .content {
+    padding: 16px;
+  }
+  .header-search-input {
+    display: none;
+  }
+  #app {
+    flex-direction: column;
+  }
+  .card-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* ── Add Rule Form ─────────────────────────────────────────────────── */
+.inline-form {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.inline-form .form-group {
+  margin-bottom: 0;
+}
+.inline-form input,
+.inline-form select {
+  min-width: 120px;
+}

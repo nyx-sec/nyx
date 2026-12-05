@@ -1,0 +1,25 @@
+{
+  "description": "A bound chars().all flag whose matches! set admits a space and ';' does not guard the sh -c string.",
+  "tags": [
+    "taint",
+    "positive",
+    "cmdi",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        17,
+        17
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+/* ── Dark Theme ────────────────────────────────────────────────────── */
+[data-theme='dark'] {
+  --bg: #15130f;
+  --bg-secondary: #1f1c16;
+  --bg-tertiary: #2a251d;
+  --bg-soft: #1f1c16;
+  --surface: #201d18;
+  --bg-hover: #2a251d;
+  --text: #f4f2eb;
+  --text-secondary: #d4cec3;
+  --text-tertiary: #a49b8c;
+  --muted: #a49b8c;
+  --subtle: #7c7468;
+  --border: #3b352a;
+  --border-light: #2f2a22;
+  --line: #3b352a;
+  --line-strong: #5a5042;
+  --accent: #98b8a3;
+  --accent-hover: #b4cdbb;
+  --accent-light: #223228;
+  --accent-contrast: #0d0c0a;
+  --sev-high: #dc7c72;
+  --sev-high-bg: #351d1a;
+  --sev-medium: #d2ad61;
+  --sev-medium-bg: #322719;
+  --sev-low: #98b8a3;
+  --sev-low-bg: #223228;
+  --success: #98b8a3;
+  --success-bg: #223228;
+  --conf-high: #98b8a3;
+  --conf-high-bg: #223228;
+  --conf-medium: #d2ad61;
+  --conf-medium-bg: #322719;
+  --conf-low: #a49b8c;
+  --conf-low-bg: #2a251d;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.45);
+  --shadow-xl: 0 20px 56px rgba(0, 0, 0, 0.5);
+  --header-bg: rgba(21, 19, 15, 0.84);
+  color-scheme: dark;
+}
+
+[data-theme='dark'] body {
+  background: var(--bg);
+}
+
+[data-theme='dark'] .sidebar-logo-img,
+[data-theme='hc-dark'] .sidebar-logo-img {
+  filter: invert(1);
+}
+
+/* ── High-Contrast Light Theme ─────────────────────────────────────── */
+[data-theme='hc-light'] {
+  --bg: #ffffff;
+  --bg-secondary: #f2f2f2;
+  --bg-tertiary: #e2e2e2;
+  --text: #000000;
+  --text-secondary: #1a1a1a;
+  --text-tertiary: #2b2b2b;
+  --border: #000000;
+  --border-light: #4a4a4a;
+  --accent: #0000c8;
+  --accent-light: #d8d8ff;
+  --accent-contrast: #ffffff;
+  --sev-high: #b30000;
+  --sev-high-bg: #ffe0e0;
+  --sev-medium: #8a3b00;
+  --sev-medium-bg: #ffe7d2;
+  --sev-low: #00408a;
+  --sev-low-bg: #d6e8ff;
+  --success: #006e2e;
+  --success-bg: #d6f5dc;
+  --conf-high: #006e2e;
+  --conf-high-bg: #d6f5dc;
+  --conf-medium: #8a3b00;
+  --conf-medium-bg: #ffe7d2;
+  --conf-low: #2b2b2b;
+  --conf-low-bg: #e2e2e2;
+  --bg-soft: #f2f2f2;
+  --surface: #ffffff;
+  --bg-hover: #e2e2e2;
+  --muted: #2b2b2b;
+  --subtle: #4a4a4a;
+  --line: #000000;
+  --line-strong: #4a4a4a;
+  --accent-hover: #0000a0;
+  --green: #006e2e;
+  --amber: #8a3b00;
+  --red: #b30000;
+  --shadow: 0 0 0 1px #000000;
+  --shadow-sm: 0 0 0 1px #000000;
+  --shadow-md: 0 0 0 1px #000000;
+  --shadow-lg: 0 0 0 2px #000000;
+  --shadow-xl: 0 0 0 2px #000000;
+  --header-bg: rgba(255, 255, 255, 0.92);
+  color-scheme: light;
+}
+
+[data-theme='hc-light'] body {
+  background: var(--bg);
+}
+
+/* ── High-Contrast Dark Theme ──────────────────────────────────────── */
+[data-theme='hc-dark'] {
+  --bg: #000000;
+  --bg-secondary: #0d0d0d;
+  --bg-tertiary: #1a1a1a;
+  --text: #ffffff;
+  --text-secondary: #ededed;
+  --text-tertiary: #d4d4d4;
+  --border: #ffffff;
+  --border-light: #b8b8b8;
+  --accent: #8ab4ff;
+  --accent-light: #1a2540;
+  --accent-contrast: #000000;
+  --sev-high: #ff8a80;
+  --sev-high-bg: #3a0000;
+  --sev-medium: #ffc266;
+  --sev-medium-bg: #3a2200;
+  --sev-low: #82c8ff;
+  --sev-low-bg: #00263d;
+  --success: #7cf09a;
+  --success-bg: #002e15;
+  --conf-high: #7cf09a;
+  --conf-high-bg: #002e15;
+  --conf-medium: #ffc266;
+  --conf-medium-bg: #3a2200;
+  --conf-low: #d4d4d4;
+  --conf-low-bg: #1a1a1a;
+  --bg-soft: #0d0d0d;
+  --surface: #0d0d0d;
+  --bg-hover: #1a1a1a;
+  --muted: #d4d4d4;
+  --subtle: #b8b8b8;
+  --line: #ffffff;
+  --line-strong: #b8b8b8;
+  --accent-hover: #b8d4ff;
+  --green: #7cf09a;
+  --amber: #ffc266;
+  --red: #ff8a80;
+  --shadow: 0 0 0 1px #ffffff;
+  --shadow-sm: 0 0 0 1px #ffffff;
+  --shadow-md: 0 0 0 1px #ffffff;
+  --shadow-lg: 0 0 0 2px #ffffff;
+  --shadow-xl: 0 0 0 2px #ffffff;
+  --header-bg: rgba(0, 0, 0, 0.92);
+  color-scheme: dark;
+}
+
+[data-theme='hc-dark'] body {
+  background: var(--bg);
+}
+
+/* High-contrast: bolder borders and focus rings on common surfaces. */
+[data-theme='hc-light'] .btn,
+[data-theme='hc-dark'] .btn,
+[data-theme='hc-light'] input,
+[data-theme='hc-dark'] input,
+[data-theme='hc-light'] select,
+[data-theme='hc-dark'] select,
+[data-theme='hc-light'] textarea,
+[data-theme='hc-dark'] textarea {
+  border-width: 2px;
+}
+[data-theme='hc-light'] :focus-visible,
+[data-theme='hc-dark'] :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

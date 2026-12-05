@@ -265,7 +265,6 @@ def main():
         config = (capture_home / "Library/Application Support/nyx" if sys.platform == "darwin"
                   else tmp / "config/nyx")
         config.mkdir(parents=True)
-        (config / "nyx.local").write_text("[runs]\npersist=true\n[scanner]\nverify=false\n")
         project = tmp / "ledger-service"
         project.mkdir()
         env = {key: value for key, value in os.environ.items() if not key.startswith("NYX_")}
@@ -275,10 +274,13 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
+        (config / "nyx.local").write_text(
+            "[runs]\npersist=true\n[scanner]\nverify=false\n"
+            f'[server]\nhost="127.0.0.1"\nport={port}\nopen_browser=false\n'
+        )
         origin = f"http://127.0.0.1:{port}"
         api = partial(request, origin)
-        with subprocess.Popen([binary, "serve", str(project), "--no-browser", "--host", "127.0.0.1",
-                               "--port", str(port)], env=env, cwd=tmp) as process:
+        with subprocess.Popen([binary, "serve"], env=env, cwd=project) as process:
             try:
                 database = capture_database(api, process, project)
                 runs = seed_scans(api, project, marketing=bool(args.run_command))

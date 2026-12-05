@@ -1,0 +1,16 @@
+{
+  "description": "A size or count read from input bounds a strcpy_s or _snprintf_s copy of a literal, so the command stays clean.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

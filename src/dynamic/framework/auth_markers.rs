@@ -1,6 +1,6 @@
 //! Auth + sanitization middleware registry.
 //!
-//! Framework adapters across `src/dynamic/framework/adapters/*` record
+//! Framework adapters under `src/dynamic/framework/adapters/` record
 //! middleware names on [`super::FrameworkBinding::middleware`] without
 //! interpreting them.  This module gives downstream consumers (a future
 //! verifier-side oracle pass) a single answer to "is this middleware

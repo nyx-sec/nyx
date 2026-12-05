@@ -1,0 +1,49 @@
+{
+  "description": "A restart variable the SSA form cannot follow, written from a closure, through a pointer or shadowed by an if initializer, still reports the spawn",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        15,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "the closure assigns the prog parameter to self"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        25,
+        25
+      ],
+      "evidence_contains": [],
+      "notes": "the pointer write assigns the prog parameter to self"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        35,
+        35
+      ],
+      "evidence_contains": [],
+      "notes": "the if initializer declares a new self; the spawn reads the outer one, which holds prog"
+    }
+  ]
+}

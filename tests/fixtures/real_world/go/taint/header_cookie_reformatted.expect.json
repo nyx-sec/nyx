@@ -1,0 +1,23 @@
+{
+  "description": "A quoted Go representation of a cookie string is not its Set-Cookie serialization.",
+  "tags": [
+    "taint",
+    "go",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        10,
+        10
+      ],
+      "must_match": true
+    }
+  ]
+}

@@ -1,0 +1,480 @@
+/* ── Tabs Base ─────────────────────────────────────────────────────── */
+.tabs {
+  display: flex;
+  gap: 0;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: var(--space-4);
+}
+.tab {
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition:
+    color var(--transition-base),
+    border-color var(--transition-base);
+  background: none;
+  border-top: none;
+  border-left: none;
+  border-right: none;
+  font-family: var(--font);
+}
+.tab:hover {
+  color: var(--text);
+}
+
+/* ── Cards ─────────────────────────────────────────────────────────── */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  box-shadow: var(--shadow-sm);
+}
+.card-header {
+  font-weight: 600;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin-bottom: 8px;
+}
+.card-value {
+  font-size: 2.25rem;
+  font-weight: 700;
+  font-family: var(--font);
+}
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+/* ── Badges ────────────────────────────────────────────────────────── */
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid currentColor;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  line-height: 1.4;
+}
+
+/* ── Tables ────────────────────────────────────────────────────────── */
+.table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th {
+  text-align: left;
+  padding: 11px 16px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+}
+td {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border-light);
+  font-size: 0.9rem;
+}
+tr:last-child td {
+  border-bottom: none;
+}
+tr:hover td {
+  background: var(--bg-secondary);
+}
+.clickable {
+  cursor: pointer;
+}
+
+/* ── Buttons ───────────────────────────────────────────────────────── */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition:
+    background var(--transition-base),
+    border-color var(--transition-base);
+}
+.btn:hover {
+  background: var(--bg-secondary);
+  border-color: var(--line-strong);
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn:disabled:hover {
+  background: var(--bg);
+  border-color: var(--border);
+}
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  border-color: var(--accent);
+}
+.btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.btn-primary:disabled:hover {
+  opacity: 0.5;
+  background: var(--accent);
+}
+.btn-danger {
+  color: var(--sev-high);
+  border-color: var(--sev-high);
+}
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 0.8rem;
+}
+
+/* ── Forms ─────────────────────────────────────────────────────────── */
+.form-group {
+  margin-bottom: 16px;
+}
+.form-group label {
+  display: block;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+input,
+select {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 0.9rem;
+}
+input:focus,
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-light);
+}
+input.input-error,
+select.input-error {
+  border-color: var(--sev-high);
+  box-shadow: 0 0 0 2px var(--sev-high-bg);
+}
+.search-input {
+  max-width: 320px;
+}
+
+/* ── Filter Bar ────────────────────────────────────────────────────── */
+.filter-bar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.filter-bar select,
+.filter-bar input {
+  width: auto;
+  min-width: 140px;
+}
+
+/* ── Code Context ──────────────────────────────────────────────────── */
+.code-block {
+  border: 1px solid var(--terminal-line);
+  border-radius: var(--radius);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  line-height: 1.6;
+}
+.code-line {
+  display: flex;
+  padding: 0 16px;
+}
+.code-line.highlight {
+  background: rgba(140, 99, 16, 0.26);
+}
+.line-number {
+  color: var(--terminal-muted);
+  min-width: 40px;
+  text-align: right;
+  padding-right: 16px;
+  user-select: none;
+}
+.line-content {
+  white-space: pre;
+}
+
+/* ── Finding Detail ────────────────────────────────────────────────── */
+.detail-header {
+  margin-bottom: 24px;
+}
+.detail-header h2 {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin-bottom: 4px;
+  font-family: var(--font);
+}
+.detail-meta {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.detail-section {
+  margin-bottom: 24px;
+}
+.detail-section h3 {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  letter-spacing: 0.3px;
+  margin-bottom: 8px;
+}
+.label-list {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.label-item {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  font-size: 0.82rem;
+}
+.label-key {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.label-value {
+  color: var(--text);
+}
+
+/* ── Page Header ───────────────────────────────────────────────────── */
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 24px;
+  gap: var(--space-4);
+}
+.page-header h2 {
+  font-family: var(--font);
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* ── Empty/Loading/Error States ────────────────────────────────────── */
+.loading,
+.empty-state,
+.error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 60px 20px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+.empty-state h3 {
+  font-size: 1.1rem;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+.error-state {
+  color: var(--sev-high);
+}
+
+/* ── Status Indicator ──────────────────────────────────────────────── */
+.status-dot {
+  display: inline-block;
+  margin-right: 6px;
+}
+.status-dot.running {
+  animation: pulse 1.5s infinite;
+}
+.status-dot.failed {
+  background: var(--sev-high);
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* ── Sortable Headers ──────────────────────────────────────────────── */
+th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--transition-base);
+}
+th.sortable:hover {
+  color: var(--accent);
+}
+th.sortable.active {
+  color: var(--accent);
+}
+th.sortable .sort-arrow {
+  margin-left: 4px;
+  font-size: var(--text-xs);
+}
+
+/* ── Alternating Rows ─────────────────────────────────────────────── */
+tbody tr:nth-child(even) td {
+  background: var(--bg-secondary);
+}
+tbody tr:hover td {
+  background: var(--bg-tertiary);
+}
+
+/* ── Checkbox Column ──────────────────────────────────────────────── */
+.col-checkbox {
+  width: 40px;
+  text-align: center;
+}
+.col-checkbox input[type='checkbox'] {
+  width: auto;
+  min-width: auto;
+  cursor: pointer;
+}
+
+/* ── Confidence Badges ────────────────────────────────────────────── */
+.badge-conf-high {
+  background: var(--conf-high-bg);
+  color: var(--conf-high);
+}
+.badge-conf-medium {
+  background: var(--conf-medium-bg);
+  color: var(--conf-medium);
+}
+.badge-conf-low {
+  background: var(--conf-low-bg);
+  color: var(--conf-low);
+}
+
+/* ── Status Badges ────────────────────────────────────────────────── */
+.badge-status-validated {
+  background: var(--conf-high-bg);
+  color: var(--conf-high);
+}
+.badge-status-suppressed {
+  background: var(--conf-low-bg);
+  color: var(--conf-low);
+}
+
+/* ── Triage State Badges ─────────────────────────────────────────── */
+.badge-triage-accepted_risk {
+  background: var(--sev-medium-bg);
+  color: var(--sev-medium);
+}
+.badge-triage-suppressed {
+  background: var(--conf-low-bg);
+  color: var(--conf-low);
+}
+
+/* ── Triage Actions Panel (Finding Detail) ───────────────────────── */
+.triage-actions {
+  margin: var(--space-4) 0;
+  padding: var(--space-4);
+  background: var(--bg-secondary);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+}
+.triage-current-note {
+  margin-bottom: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.triage-buttons {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.btn-triage {
+  text-transform: capitalize;
+  font-size: var(--text-xs);
+}
+.btn-triage-investigating {
+  border-color: var(--sev-medium);
+  color: var(--sev-medium);
+}
+.btn-triage-false_positive {
+  border-color: var(--line-strong);
+  color: var(--muted);
+}
+.btn-triage-accepted_risk {
+  border-color: var(--sev-medium);
+  color: var(--sev-medium);
+}
+.btn-triage-suppressed {
+  border-color: var(--conf-low);
+  color: var(--conf-low);
+}
+.btn-triage-fixed {
+  border-color: var(--success);
+  color: var(--success);
+}
+.btn-triage-open {
+  border-color: var(--sev-high);
+  color: var(--sev-high);
+}
+.triage-note-input {
+  margin-top: var(--space-3);
+}
+.triage-note-input textarea {
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  resize: vertical;
+  background: var(--bg);
+  color: var(--text);
+}
+.triage-note-input textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-light);
+}
+.triage-note-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}

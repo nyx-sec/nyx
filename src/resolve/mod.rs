@@ -71,6 +71,8 @@ pub struct GlobPattern {
 pub struct TsConfigPaths {
     pub base_url: PathBuf,
     pub paths: Vec<(GlobPattern, Vec<PathBuf>)>,
+    #[serde(default)]
+    emits_decorator_metadata: bool,
 }
 
 /// One per-file resolved import binding.
@@ -244,6 +246,20 @@ impl ModuleGraph {
     /// All discovered tsconfig `paths` mappings.
     pub fn tsconfigs(&self) -> &[(PathBuf, TsConfigPaths)] {
         &self.tsconfigs
+    }
+
+    /// Check the nearest TypeScript configuration for explicit legacy
+    /// decorator metadata emission, which Nest needs to resolve DTO classes.
+    pub(crate) fn emits_decorator_metadata(&self, importer: &Path) -> bool {
+        let importer = self.canon.canonical(importer);
+        self.tsconfigs
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name().is_some_and(|name| name == "tsconfig.json")
+                    && path.parent().is_some_and(|dir| importer.starts_with(dir))
+            })
+            .max_by_key(|(path, _)| path.components().count())
+            .is_some_and(|(_, config)| config.emits_decorator_metadata)
     }
 
     /// Package metadata and aliases affect persisted imports and namespaces.
@@ -510,8 +526,11 @@ pub struct RawJsImport {
 /// [`ModuleGraph`], so it can run at CFG-build time before the resolver
 /// has populated its tables.
 pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<RawJsImport> {
+    walk_js_root_imports(tree.root_node(), code)
+}
+
+pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
     let mut out = Vec::new();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
@@ -995,6 +1014,10 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
     Some(TsConfigPaths {
         base_url,
         paths: paths_out,
+        emits_decorator_metadata: path.file_name().is_some_and(|name| name == "tsconfig.json")
+            && ["experimentalDecorators", "emitDecoratorMetadata"]
+                .into_iter()
+                .all(|key| opts.get(key).and_then(|value| value.as_bool()) == Some(true)),
     })
 }
 

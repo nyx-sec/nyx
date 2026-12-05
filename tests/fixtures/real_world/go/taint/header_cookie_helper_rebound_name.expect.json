@@ -1,0 +1,23 @@
+{
+  "description": "The helper copies the request-controlled value into the cookie name.",
+  "tags": [
+    "taint",
+    "go",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        21,
+        21
+      ],
+      "must_match": true
+    }
+  ]
+}

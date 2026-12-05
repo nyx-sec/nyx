@@ -11,88 +11,99 @@ use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-pub fn handle(
-    action: IndexAction,
-    database_dir: &std::path::Path,
-    config: &Config,
-) -> NyxResult<()> {
+pub fn handle(action: IndexAction, database_dir: &Path, config: &Config) -> NyxResult<()> {
+    let path = match &action {
+        IndexAction::Build { path, .. } | IndexAction::Status { path } => path,
+    };
+    let project_path = Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve project path {path:?} ({error})"))?;
+    let (project_name, db_path) = get_project_info(&project_path, database_dir)
+        .map_err(|error| format!("Could not identify project at {path:?} ({error})"))?;
+
     match action {
-        IndexAction::Build { path, force } => {
-            let build_path = std::path::Path::new(&path).canonicalize()?;
-            let (project_name, db_path) = get_project_info(&build_path, database_dir)?;
+        IndexAction::Build { force, .. } => {
             let _ = crate::utils::targets::remember_target(
                 database_dir,
-                &build_path,
+                &project_path,
                 crate::utils::targets::TargetTouch::Seen,
             );
 
-            if force || !db_path.exists() {
+            let exists = db_path.exists();
+            if force || !exists {
                 build_index(
                     &project_name,
-                    &build_path,
+                    &project_path,
                     &db_path,
                     config,
                     !config.output.quiet,
-                )?;
-                println!(
-                    "✔ {} {}",
-                    style("Index built:").green(),
-                    style(db_path.display()).white().bold()
-                );
-                exit(0);
+                )
+                .map_err(|error| {
+                    format!(
+                        "Could not build index for {project_name} at {} ({error})",
+                        db_path.display()
+                    )
+                })?;
+                let status = if exists {
+                    "Index rebuilt"
+                } else {
+                    "Index built"
+                };
+                println!("{} for {project_name}", style(status).green().bold());
             } else {
                 println!(
-                    "{} {}",
-                    style("↩ Index already exists").yellow(),
-                    style("(use --force to rebuild)").dim()
+                    "{} for {project_name}",
+                    style("Index already exists").bold()
                 );
-                exit(0);
+            }
+            println!("  Database  {}", db_path.display());
+            if exists && !force {
+                println!("  Use --force to rebuild.");
             }
         }
-        IndexAction::Status { path } => {
-            let status_path = std::path::Path::new(&path).canonicalize()?;
-            let (project_name, db_path) = get_project_info(&status_path, database_dir)?;
+        IndexAction::Status { .. } => {
+            let metadata = match fs::metadata(&db_path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(
+                        format!("Could not read index {} ({error})", db_path.display()).into(),
+                    );
+                }
+            };
+            let status = if metadata.is_some() {
+                style("Indexed").green().bold()
+            } else {
+                style("Not indexed").bold()
+            };
 
             println!("{}", style("Index status").bold());
-            println!(
-                "  {:10} {}",
-                style("Project").dim(),
-                style(&project_name).white().bold()
-            );
-            println!(
-                "  {:10} {}",
-                style("Path").dim(),
-                style(db_path.display()).underlined()
-            );
-
-            if db_path.exists() {
-                let meta = fs::metadata(&db_path)?;
-                let size = ByteSize::b(meta.len());
-                let mtime = crate::utils::time::local_datetime(meta.modified()?);
-                println!(
-                    "  {:10} {} {}",
-                    style("Indexed").dim(),
-                    style("✔").green().bold(),
-                    style(mtime).dim()
-                );
-                println!("  {:10} {}", style("Size").dim(), size);
+            println!("  Project   {project_name}");
+            println!("  Status    {status}");
+            println!("  Database  {}", db_path.display());
+            if let Some(metadata) = metadata {
+                let size = ByteSize::b(metadata.len());
+                let modified = metadata.modified().map_err(|error| {
+                    format!(
+                        "Could not read modification time for {} ({error})",
+                        db_path.display()
+                    )
+                })?;
+                let updated = crate::utils::time::local_datetime(modified);
+                println!("  {}", style(format!("Updated   {updated}")).dim());
+                println!("  {}", style(format!("Size      {size}")).dim());
             } else {
-                println!(
-                    "  {:10} {} {}",
-                    style("Indexed").dim(),
-                    style("✖").red().bold(),
-                    style("(run `nyx index build` to create)").dim()
-                );
+                println!("  Create it with `nyx index build <PATH>`.");
             }
-
-            exit(0);
         }
     }
+    exit(0);
 }
 
 /// Run `f` with optional panic recovery, mirroring
@@ -187,16 +198,6 @@ pub fn build_index_with_observer(
     let owned_cfg_with_graph = crate::commands::scan::ensure_module_graph(project_path, config);
     let config = owned_cfg_with_graph.as_ref().unwrap_or(config);
 
-    tracing::debug!("Building index for: {}", project_name);
-    let pool = Indexer::init(db_path)?;
-    {
-        let idx = Indexer::from_pool(project_name, &pool)?;
-        idx.clear()?;
-        idx.reconcile_analysis_cache_key(&config.analysis_cache_key())?;
-    }
-
-    tracing::debug!("Cleaned index for: {}", project_name);
-
     if let Some(p) = progress {
         p.set_stage(ScanStage::Discovering);
     }
@@ -237,6 +238,22 @@ pub fn build_index_with_observer(
             None,
         );
     }
+
+    let owned_cfg_with_routes =
+        crate::commands::scan::with_js_http_contracts(project_path, &paths, config);
+    let config = owned_cfg_with_routes.as_ref().unwrap_or(config);
+    let owned_cfg_with_resources = crate::commands::scan::with_java_resources(&paths, config);
+    let config = owned_cfg_with_resources.as_ref().unwrap_or(config);
+
+    tracing::debug!("Building index for: {}", project_name);
+    let pool = Indexer::init(db_path)?;
+    {
+        let idx = Indexer::from_pool(project_name, &pool)?;
+        idx.clear()?;
+        idx.reconcile_analysis_cache_key(&config.analysis_cache_key())?;
+    }
+
+    tracing::debug!("Cleaned index for: {}", project_name);
 
     let pb = if show_progress {
         let pb = ProgressBar::new(paths.len() as u64);

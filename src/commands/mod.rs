@@ -511,8 +511,6 @@ fn handle_verify_feedback(
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    let _ = upload; // Upload not yet implemented (reserved).
-
     let feedback_kind = if let Some(reason) = wrong {
         format!("wrong:{reason}")
     } else if right {
@@ -530,21 +528,30 @@ fn handle_verify_feedback(
         "feedback": feedback_kind,
     });
 
-    // Append to the telemetry log.
-    if let Some(log_path) = crate::dynamic::telemetry::log_path() {
+    let log_path = crate::dynamic::telemetry::log_path()
+        .ok_or("could not determine where to save verification feedback")?;
+    let save = || -> std::io::Result<()> {
         if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "{}", serde_json::to_string(&record).unwrap_or_default());
-        }
-        eprintln!(
-            "Feedback recorded for finding {}. Log: {}",
-            finding_id,
-            log_path.display()
-        );
-    } else {
-        eprintln!("Feedback recorded (in-memory only; cannot determine cache path).");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        file.write_all(format!("{record}\n").as_bytes())
+    };
+    save().map_err(|err| format!("could not save feedback to {}: {err}", log_path.display()))?;
+
+    eprintln!(
+        "{} {finding_id}\n  Log: {}",
+        console::style("Feedback saved for")
+            .green()
+            .bold()
+            .for_stderr(),
+        log_path.display()
+    );
+    if upload {
+        eprintln!("  Upload is unavailable. Feedback was saved locally.");
     }
 
     Ok(())
@@ -557,14 +564,14 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     use console::style;
 
     // Plain-text on/off, padded to 3 chars so the trailing column aligns
-    // regardless of which value is rendered.  Colour is layered on top ,
+    // regardless of which value is rendered. Colour is layered on top,
     // the visible width stays 3 characters because `console::style` emits
     // zero-width ANSI codes (and nothing at all when NO_COLOR is set).
     fn onoff(b: bool) -> String {
         if b {
             style("on ").green().to_string()
         } else {
-            style("off").red().dim().to_string()
+            style("off").red().to_string()
         }
     }
 
@@ -572,42 +579,33 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     let scanner = &config.scanner;
     let profile_label = engine_profile
         .map(|p| p.to_string())
-        .unwrap_or_else(|| "(none, using config defaults)".to_string());
+        .unwrap_or_else(|| "none".to_string());
     let smt_compiled = cfg!(feature = "smt-system-z3");
     let pipeline_on = matches!(
-        config.scanner.mode,
+        scanner.mode,
         AnalysisMode::Full | AnalysisMode::Cfg | AnalysisMode::Taint
     );
+    let ast_patterns_on = matches!(scanner.mode, AnalysisMode::Full | AnalysisMode::Ast);
 
     // Layout: 2sp + label (left-aligned, 24w) + space + value + 3sp + flag info.
     // Label width 24 fits the longest entry ("Abstract interpretation:") with
     // a single trailing space before the value column.  Numeric rows reuse
     // the same alignment so the value column is consistent across sections.
     let row_flag = |label: &str, on: bool, flags: &str| {
-        println!(
-            "    {:<24} {}   {}",
-            format!("{label}:"),
-            onoff(on),
-            style(flags).dim()
-        );
+        println!("    {:<24} {}   {}", format!("{label}:"), onoff(on), flags);
     };
     let row_plain = |label: &str, value: &str| {
         println!("    {:<24} {}", format!("{label}:"), value);
     };
     let row_num = |label: &str, value: String, flags: &str| {
-        println!(
-            "    {:<24} {:<10} {}",
-            format!("{label}:"),
-            value,
-            style(flags).dim()
-        );
+        println!("    {:<24} {:<10} {}", format!("{label}:"), value, flags);
     };
     let section = |title: &str| {
         println!();
         println!("  {}", style(title).cyan().bold());
     };
 
-    println!("{}", style("Effective engine configuration").white().bold());
+    println!("{}", style("Effective engine configuration").bold());
     println!(
         "    {:<24} {}",
         "Engine profile:",
@@ -615,7 +613,7 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
     );
 
     section("Pipeline");
-    row_plain("AST patterns", &onoff(true));
+    row_plain("AST patterns", &onoff(ast_patterns_on));
     row_plain("CFG construction", &onoff(pipeline_on));
     row_plain("CFG analysis", &onoff(pipeline_on));
     row_plain("Taint (SSA)", &onoff(pipeline_on));

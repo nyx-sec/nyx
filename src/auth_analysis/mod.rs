@@ -1186,6 +1186,7 @@ mod tests {
             span: (0, 0),
             line: 1,
             text: callee.to_string(),
+            sql: None,
         }
     }
 
@@ -1222,6 +1223,8 @@ mod tests {
             request_roots: HashSet::new(),
             request_scope_roots: HashSet::new(),
             authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
         }
     }
 
@@ -1347,6 +1350,8 @@ mod tests {
             request_roots: HashSet::new(),
             request_scope_roots: HashSet::new(),
             authorization_scoped_vars: HashSet::new(),
+            admin_gated_spans: Vec::new(),
+            closure_args: Vec::new(),
         }
     }
 
