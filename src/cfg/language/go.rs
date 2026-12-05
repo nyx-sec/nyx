@@ -1,5 +1,8 @@
 use crate::cfg::*;
 
+#[path = "go_tuple_slots.rs"]
+pub(in crate::cfg) mod tuple_slots;
+
 /// True when the writer argument (arg 0) of a Go `fmt.Fprint*` /
 /// `io.WriteString` call is never an `http.ResponseWriter`: a stdlib stream
 /// such as `os.Stderr` ([`crate::ssa::type_facts::is_go_non_response_writer`]),

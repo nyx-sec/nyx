@@ -263,3 +263,21 @@ impl FileCfg {
         self.bodies.iter().map(|b| b.graph.node_count()).sum()
     }
 }
+
+impl BodyCfg {
+    /// Insert a synthetic definition before continuing along the original outgoing edges.
+    pub(in crate::cfg) fn insert_after(&mut self, after: NodeIndex, store: NodeInfo) {
+        use petgraph::visit::EdgeRef;
+        let store = self.graph.add_node(store);
+        while let Some((edge, next, kind)) = self
+            .graph
+            .edges(after)
+            .next()
+            .map(|e| (e.id(), e.target(), *e.weight()))
+        {
+            self.graph.remove_edge(edge);
+            self.graph.add_edge(store, next, kind);
+        }
+        self.graph.add_edge(after, store, EdgeKind::Seq);
+    }
+}

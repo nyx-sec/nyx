@@ -1605,6 +1605,7 @@ fn rust_canonical_read_findings(binding: &str, check: &str) -> Vec<Finding> {
 
 #[test]
 fn rust_prefix_guard_on_a_copy_of_a_canonical_path_holds() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // The guard tests the bound name that the sink reads, so the
     // canonicalized and prefix-checked value is safe even though the arm
     // value it was copied from was never checked.

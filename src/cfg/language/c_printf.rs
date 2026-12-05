@@ -33,7 +33,7 @@ pub(in crate::cfg) fn printf_format_arg(
     let leaf = callee.rsplit([':', '.', '>']).next()?;
     let gate = crate::labels::va_format_gate(leaf);
     let position = if let Some(gate) = gate {
-        if !library_format_callee(call, leaf, code) {
+        if !c_library_callee(call, leaf, code) {
             return None;
         }
         crate::labels::va_format_position(gate, args.len())?
@@ -62,38 +62,56 @@ pub(in crate::cfg) fn printf_format_arg(
     })
 }
 
-/// Recognize library calls before suffix matching can discard the scope or receiver.
-fn library_format_callee(call: Node, expected: &str, code: &[u8]) -> bool {
-    let Some(func) = call.child_by_field_name("function") else {
-        return false;
-    };
-    let (ident, qualified) = match func.fkind() {
-        "identifier" => (func, false),
+/// The identifier of a plain, global or standard namespace C library spelling.
+pub(crate) fn c_library_identifier<'t>(call: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let func = call.child_by_field_name("function")?;
+    match func.fkind() {
+        "identifier" => Some(func),
         "qualified_identifier" => {
-            let Some(mut ident) = func.child_by_field_name("name") else {
-                return false;
-            };
+            let mut ident = func.child_by_field_name("name")?;
             let mut scope = func.child_by_field_name("scope");
             // ::std::name is a global qualifier around std::name.
             if ident.fkind() == "qualified_identifier" && scope.is_none() {
                 scope = ident.child_by_field_name("scope");
-                let Some(name) = ident.child_by_field_name("name") else {
-                    return false;
-                };
-                ident = name;
+                ident = ident.child_by_field_name("name")?;
             }
-            if scope.is_some_and(|scope| scope.utf8_text(code) != Ok("std")) {
-                return false;
-            }
-            (ident, true)
+            (ident.fkind() == "identifier" && scope.is_none_or(|s| s.utf8_text(code) == Ok("std")))
+                .then_some(ident)
         }
-        _ => return false,
+        _ => None,
+    }
+}
+
+/// Recognize library calls before suffix matching can discard the scope or receiver.
+pub(crate) fn c_library_callee(call: Node, expected: &str, code: &[u8]) -> bool {
+    let Some(ident) = c_library_identifier(call, code) else {
+        return false;
     };
-    ident
-        .utf8_text(code)
-        .is_ok_and(|name| name.eq_ignore_ascii_case(expected))
-        && (qualified
-            || !nearest_declaration(ident, code).is_some_and(|decl| decl.shadows_function))
+    let Ok(name) = ident.utf8_text(code) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(expected) {
+        return false;
+    }
+    let binding = match ident.parent() {
+        Some(p) if p.fkind() == "qualified_identifier" => {
+            if let Some(scope) = p.child_by_field_name("scope") {
+                let global_std = p
+                    .parent()
+                    .is_some_and(|parent| parent.fkind() == "qualified_identifier");
+                return global_std
+                    || !nearest_declaration(scope, code).is_some_and(|d| d.shadows_function);
+            }
+            // ::name bypasses local bindings, but can still name a file definition.
+            let mut root = p;
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            declared_among(root, name, code, ident.start_byte())
+        }
+        _ => nearest_declaration(ident, code),
+    };
+    !binding.is_some_and(|decl| decl.shadows_function)
 }
 
 /// Plain text and escaped percent signs consume no va_list argument.
@@ -214,6 +232,14 @@ struct Declared {
     shadows_function: bool,
 }
 
+impl Declared {
+    const SHADOW: Self = Self {
+        text: false,
+        literal_table: false,
+        shadows_function: true,
+    };
+}
+
 /// The declaration of the identifier `ident` that is nearest to it: a local
 /// of an enclosing block, a parameter of the enclosing function, a member of
 /// the enclosing class, or a declaration or macro of the file.  `None` when
@@ -224,7 +250,11 @@ fn nearest_declaration(ident: Node, code: &[u8]) -> Option<Declared> {
     let mut scope = ident.parent();
     while let Some(node) = scope {
         let found = match node.fkind() {
-            "function_definition" => function_parameter(node, name, code),
+            "function_definition" => function_parameter(node, name, code)
+                .or_else(|| out_of_line_member(node, name, code)),
+            "catch_clause" => node
+                .child_by_field_name("parameters")
+                .and_then(|params| parameter_named(params, name, code)),
             // Inside a C++ class all members are visible. Ordinary block and
             // namespace declarations are visible only after their declaration.
             "field_declaration_list" => declared_among(node, name, code, usize::MAX),
@@ -247,7 +277,10 @@ fn function_parameter(function: Node, name: &str, code: &[u8]) -> Option<Declare
     while declarator.fkind() != "function_declarator" {
         declarator = declarator.child_by_field_name("declarator")?;
     }
-    let params = declarator.child_by_field_name("parameters")?;
+    parameter_named(declarator.child_by_field_name("parameters")?, name, code)
+}
+
+fn parameter_named(params: Node, name: &str, code: &[u8]) -> Option<Declared> {
     let mut cursor = params.walk();
     params
         .named_children(&mut cursor)
@@ -258,6 +291,83 @@ fn function_parameter(function: Node, name: &str, code: &[u8]) -> Option<Declare
             )
         })
         .find_map(|param| declaration_of(param, name, code))
+}
+
+/// A member used by an out-of-line C++ method is visible from its class body.
+fn out_of_line_member(function: Node, name: &str, code: &[u8]) -> Option<Declared> {
+    let mut declarator = function.child_by_field_name("declarator")?;
+    while declarator.fkind() != "function_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    let mut method = declarator.child_by_field_name("declarator")?;
+    let mut owners = Vec::new();
+    let absolute =
+        method.fkind() == "qualified_identifier" && method.child_by_field_name("scope").is_none();
+    while method.fkind() == "qualified_identifier" {
+        if let Some(scope) = method.child_by_field_name("scope") {
+            owners.push(scope.utf8_text(code).ok()?);
+        }
+        method = method.child_by_field_name("name")?;
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    let mut enclosing = function.parent();
+    while let Some(scope) = enclosing {
+        enclosing = scope.parent();
+        if scope.fkind() != "translation_unit" && (absolute || scope.fkind() != "declaration_list")
+        {
+            continue;
+        }
+        let mut stack = vec![(scope, owners.as_slice())];
+        while let Some((node, path)) = stack.pop() {
+            let remaining = match node.fkind() {
+                "class_specifier" | "struct_specifier" | "namespace_definition" => {
+                    let (first, rest) = path.split_first()?;
+                    if node
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(code).ok())
+                        != Some(*first)
+                    {
+                        continue;
+                    }
+                    let Some(body) = node.child_by_field_name("body") else {
+                        continue;
+                    };
+                    if rest.is_empty() {
+                        // Class members are visible throughout the class. A namespace
+                        // can be reopened, so keep looking through its other blocks.
+                        if let Some(member) =
+                            declared_among(body, name, code, function.start_byte())
+                        {
+                            return Some(member);
+                        }
+                        if node.fkind() != "namespace_definition" {
+                            return None;
+                        }
+                        continue;
+                    }
+                    stack.push((body, rest));
+                    continue;
+                }
+                "translation_unit"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "declaration"
+                | "field_declaration"
+                | "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_else"
+                | "preproc_elif" => path,
+                _ => continue,
+            };
+            stack.extend(
+                node.named_children(&mut node.walk())
+                    .map(|n| (n, remaining)),
+            );
+        }
+    }
+    None
 }
 
 /// Look only at declarations visible at the use. A conditional declaration
@@ -276,11 +386,30 @@ fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Op
     }
     let mut cursor = scope.walk();
     let mut visible = None;
+    let mut macro_binding = None;
     for child in scope.named_children(&mut cursor) {
         if child.start_byte() >= use_offset {
             break;
         }
         let found = match child.fkind() {
+            "namespace_alias_definition"
+            | "alias_declaration"
+            | "class_specifier"
+            | "struct_specifier"
+                if child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.utf8_text(code) == Ok(name)) =>
+            {
+                Some(Declared::SHADOW)
+            }
+            "namespace_definition"
+                if scope.fkind() != "translation_unit"
+                    && child
+                        .child_by_field_name("name")
+                        .is_some_and(|n| n.utf8_text(code) == Ok(name)) =>
+            {
+                Some(Declared::SHADOW)
+            }
             "declaration" | "field_declaration" | "function_definition" => {
                 declaration_of(child, name, code)
             }
@@ -303,15 +432,27 @@ fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Op
                             .is_some_and(|scope| scope.utf8_text(code) != Ok("std")),
                     })
             }
-            "preproc_def" => macro_definition(child, name, code),
-            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
-                if child.end_byte() < use_offset && conditional_declares(child, name, code, 4) =>
+            "preproc_def" => {
+                if let Some(found) = macro_definition(child, name, code) {
+                    macro_binding = Some(found);
+                }
+                None
+            }
+            "preproc_call"
+                if child
+                    .child_by_field_name("directive")
+                    .is_some_and(|n| n.utf8_text(code) == Ok("#undef"))
+                    && child
+                        .child_by_field_name("argument")
+                        .is_some_and(|n| n.utf8_text(code).is_ok_and(|s| s.trim() == name)) =>
             {
-                Some(Declared {
-                    text: false,
-                    literal_table: false,
-                    shadows_function: false,
-                })
+                macro_binding = None;
+                None
+            }
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+                if child.end_byte() < use_offset =>
+            {
+                conditional_declaration(child, name, code, 4)
             }
             _ => None,
         };
@@ -319,24 +460,38 @@ fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Op
             visible = found;
         }
     }
-    visible
+    macro_binding.or(visible)
 }
 
-fn conditional_declares(scope: Node, name: &str, code: &[u8], depth: u8) -> bool {
+fn conditional_declaration(scope: Node, name: &str, code: &[u8], depth: u8) -> Option<Declared> {
     let Some(depth) = depth.checked_sub(1) else {
-        return true;
+        return Some(Declared::SHADOW);
     };
     let mut cursor = scope.walk();
-    scope
-        .named_children(&mut cursor)
-        .any(|child| match child.fkind() {
-            "declaration" | "field_declaration" => declaration_of(child, name, code).is_some(),
-            "preproc_def" => macro_definition(child, name, code).is_some(),
-            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
-                conditional_declares(child, name, code, depth)
+    let mut found = None;
+    for child in scope.named_children(&mut cursor) {
+        let binding = match child.fkind() {
+            "declaration" | "field_declaration" | "function_definition" => {
+                declaration_of(child, name, code)
             }
-            _ => false,
-        })
+            "preproc_def" => macro_definition(child, name, code),
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
+                conditional_declaration(child, name, code, depth)
+            }
+            _ => None,
+        };
+        if let Some(decl) = binding {
+            if decl.shadows_function {
+                return Some(Declared::SHADOW);
+            }
+            found = Some(Declared {
+                text: false,
+                literal_table: false,
+                shadows_function: false,
+            });
+        }
+    }
+    found
 }
 
 /// `#define name value`: text when the value starts with a string literal,
