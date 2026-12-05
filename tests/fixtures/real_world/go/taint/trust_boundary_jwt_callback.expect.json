@@ -1,0 +1,49 @@
+{
+  "description": "A key callback may replace its named result, the parsed token claims, or the shared claims map.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        22,
+        22
+      ],
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        36,
+        36
+      ],
+      "must_match": true
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        55,
+        55
+      ],
+      "must_match": false
+    },
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        70,
+        70
+      ],
+      "must_match": true
+    }
+  ]
+}

@@ -55,6 +55,8 @@ fn checked_token(stmt: Node, code: &[u8]) -> Option<()> {
         .get(key_pos)
         .copied()
         .filter(|n| n.kind() == "func_literal")?;
+    let claims = (key_pos == 2).then(|| args[1]);
+    callback_preserves_token(keyfunc, claims, code)?;
     let mut saw_key = false;
     for ret in
         descendants(keyfunc.child_by_field_name("body")?).filter(|n| n.kind() == "return_statement")
@@ -157,6 +159,81 @@ fn checked_token(stmt: Node, code: &[u8]) -> Option<()> {
         }
         _ => None,
     }
+}
+
+/// A key callback runs before the parser returns. It may change the token or
+/// shared claims, and a deferred closure can replace a named return value.
+fn callback_preserves_token(keyfunc: Node, claims: Option<Node>, code: &[u8]) -> Option<()> {
+    let parameter = keyfunc.child_by_field_name("parameters")?.named_child(0)?;
+    let token = parameter
+        .child_by_field_name("name")
+        .and_then(|name| name.utf8_text(code).ok());
+    let claims = claims
+        .filter(|n| n.kind() == "identifier")
+        .and_then(|n| n.utf8_text(code).ok());
+    let results = keyfunc.child_by_field_name("result")?;
+    let mut protected: SmallVec<[&str; 3]> = SmallVec::new();
+    protected.extend(claims);
+    for decl in results.named_children(&mut results.walk()) {
+        for name in decl.children_by_field_name("name", &mut decl.walk()) {
+            protected.push(name.utf8_text(code).ok()?);
+        }
+    }
+    for usage in
+        descendants(keyfunc.child_by_field_name("body")?).filter(|n| n.kind() == "identifier")
+    {
+        let name = usage.utf8_text(code).ok()?;
+        if name == "_" {
+            continue;
+        }
+        if (protected.contains(&name) || token == Some(name)) && !read_only_key_use(usage, code) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Comparing a value or discarding the first result of a type assertion
+/// cannot expose the token, its claims, or a reference to a named result.
+fn read_only_key_use(mut value: Node, code: &[u8]) -> bool {
+    let assertion = loop {
+        let Some(parent) = value.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "selector_expression" | "index_expression" | "parenthesized_expression"
+                if parent.named_child(0) == Some(value) =>
+            {
+                value = parent
+            }
+            "binary_expression" => {
+                return parent
+                    .child_by_field_name("operator")
+                    .and_then(|op| op.utf8_text(code).ok())
+                    .is_some_and(|op| matches!(op, "==" | "!="));
+            }
+            "type_assertion_expression" if parent.child_by_field_name("operand") == Some(value) => {
+                break parent;
+            }
+            _ => return false,
+        }
+    };
+    let Some(list) = assertion
+        .parent()
+        .filter(|n| n.kind() == "expression_list" && n.named_child_count() == 1)
+    else {
+        return false;
+    };
+    list.parent().is_some_and(|decl| {
+        decl.kind() == "short_var_declaration"
+            && decl.child_by_field_name("right") == Some(list)
+            && decl.child_by_field_name("left").is_some_and(|left| {
+                left.named_child_count() == 2
+                    && left
+                        .named_child(0)
+                        .is_some_and(|n| n.utf8_text(code) == Ok("_"))
+            })
+    })
 }
 
 /// Custom or pre-filled claims can carry data independent of this token.
