@@ -31,6 +31,8 @@ Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating.
 - Git
 - Node.js and npm to build and test the browser UI under `frontend/`. CI uses Node 24. Use 24.15.0 or newer in that release line. The full supported range is in `frontend/package.json`.
 
+Run `npm run typecheck` in `frontend/` for TypeScript 7. The `frontend/lint/` workspace supplies the TypeScript 6 API that ESLint’s parser requires.
+
 ### Building
 
 ```bash
