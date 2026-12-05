@@ -1013,7 +1013,12 @@ pub(super) enum GoDatabaseHandle {
 
 /// The direct value of an import-resolved sqlx database constructor. The
 /// package name alone is insufficient because a local can shadow the import.
-pub(in crate::cfg) fn go_sqlx_result(mut node: Node, code: &[u8]) -> Option<TypeKind> {
+pub(in crate::cfg) fn go_sqlx_result(
+    mut node: Node,
+    defines: Option<&str>,
+    code: &[u8],
+) -> Option<TypeKind> {
+    let name = defines.filter(|name| *name != "_")?;
     if !super::imports::go_imports_database_driver() {
         return None;
     }
@@ -1039,6 +1044,22 @@ pub(in crate::cfg) fn go_sqlx_result(mut node: Node, code: &[u8]) -> Option<Type
             "Connect" | "MustConnect" | "Open" | "MustOpen" | "NewDb" | "ConnectContext"
         )
     {
+        return None;
+    }
+    // The error returned by Open, Connect or ConnectContext is a separate
+    // Go value. Only the local which receives position zero is a database.
+    let mut bound = node;
+    while let Some(parent) = bound.parent() {
+        if !matches!(
+            parent.fkind(),
+            "expression_list" | "parenthesized_expression"
+        ) {
+            break;
+        }
+        bound = parent;
+    }
+    let (_, result) = crate::labels::go_bound_expression(bound.parent()?, name, code)?;
+    if result.is_some_and(|index| index != 0) {
         return None;
     }
     let name = node_str(package, code)?;

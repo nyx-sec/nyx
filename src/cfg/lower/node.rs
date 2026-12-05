@@ -3238,7 +3238,7 @@ pub(in crate::cfg) fn push_node<'a>(
     let decl_type = path_binding_type
         .or_else(|| {
             (lang == "go")
-                .then(|| params::go_sqlx_result(ast, code))
+                .then(|| params::go_sqlx_result(ast, defines.as_deref(), code))
                 .flatten()
         })
         .or_else(|| extract_decl_type(ast, lang, code));

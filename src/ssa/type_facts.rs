@@ -384,7 +384,8 @@ impl TypeKind {
             Self::DjangoQuerySet => Some("DjangoQuerySet"),
             Self::ActiveRecordRelation => Some("ActiveRecordRelation"),
             Self::GormDb => Some("GormDb"),
-            Self::SqlxDb => Some("SqlxDb"),
+            // The package-qualified prefix cannot name a source-level Go receiver.
+            Self::SqlxDb => Some("github.com/jmoiron/sqlx.DB"),
             Self::HibernateSession => Some("HibernateSession"),
             Self::ProcessBuilder => Some("ProcessBuilder"),
             Self::Runtime => Some("Runtime"),
@@ -2010,6 +2011,16 @@ fn operand_beside_numeric_call(
     })
 }
 
+/// A Go multi-result binding can emit one SSA instruction for each name at
+/// the same CFG node. The SQLx constructor proof belongs to its first result.
+fn instruction_decl_type(inst: &SsaInst, cfg: &Cfg) -> Option<TypeKind> {
+    let node = cfg.node_weight(inst.cfg_node)?;
+    if node.decl_type == Some(TypeKind::SqlxDb) && inst.var_name != node.taint.defines {
+        return None;
+    }
+    node.decl_type.clone()
+}
+
 /// Declared type of a Go binding that does not lower to a call:
 /// `var sb strings.Builder` (a `Nop`), `c := http.Client{}` (a `Const`),
 /// `c := &http.Client{Timeout: t}` (an `Assign` over the field values).
@@ -2024,7 +2035,7 @@ fn go_binding_decl_type(inst: &SsaInst, cfg: &Cfg, lang: Option<Lang>) -> Option
     {
         return None;
     }
-    cfg.node_weight(inst.cfg_node)?.decl_type.clone()
+    instruction_decl_type(inst, cfg)
 }
 
 /// Whether `inst` binds a Rust `let x: T = ...` whose annotation `T`, or a
@@ -2435,10 +2446,7 @@ pub fn analyze_types_with_param_types(
                         lang.and_then(|l| arg_aware_call_type(l, callee, args, consts))
                     {
                         TypeFact::from_kind(ty)
-                    } else if let Some(dt) = cfg
-                        .node_weight(inst.cfg_node)
-                        .and_then(|ni| ni.decl_type.clone())
-                    {
+                    } else if let Some(dt) = instruction_decl_type(inst, cfg) {
                         // A declared `let x: T = …` binding annotation is
                         // ground truth for the bound value's type — strictly
                         // more authoritative than the bare-`parse` → `Int`
