@@ -46,6 +46,23 @@ fn plain_keys(n: Node) -> bool {
         })
 }
 
+fn getter_name<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
+    if node.fkind() != "method_definition" || node.child(0)?.fkind() != "get" {
+        return None;
+    }
+    let mut statements = children(node.child_by_field_name("body")?);
+    let ret = statements.next()?;
+    if statements.next().is_some() || ret.fkind() != "return_statement" {
+        return None;
+    }
+    let value = children(ret).next()?;
+    if !literal(value) && field_path(value, code).is_none() {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    (name.fkind() == "property_identifier").then(|| node_str(name, code))?
+}
+
 fn static_data(value: Node) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -90,18 +107,47 @@ fn initial_fields<'c>(
     fields: &mut HashMap<String, Option<JsRecordInput>>,
     objects: &mut HashSet<&'c str>,
 ) -> bool {
-    if !plain_keys(object) {
+    if object.fkind() != "object" {
         return false;
     }
     let mut dynamic = Vec::new();
+    let mut aggregate_has_other_inputs = false;
     for pair in children(object) {
+        if pair.fkind() == "spread_element" {
+            let Some(value) = children(pair).next() else {
+                return false;
+            };
+            if value.fkind() != "identifier" && field_path(value, code).is_none() {
+                return false;
+            }
+            // Later own data properties override copied properties. Earlier
+            // values and reads from the aggregate have lost their identity.
+            fields.clear();
+            dynamic.clear();
+            // A nested write through an earlier own property still cannot
+            // change a distinct top-level field of this newly created object.
+            // Its value may be replaced by the spread. Calls which could
+            // publish the new object disable this projection in `factory`.
+            aggregate_has_other_inputs = true;
+            continue;
+        }
+        if let Some(name) = getter_name(pair, code) {
+            aggregate_has_other_inputs = true;
+            fields.remove(name);
+            objects.remove(name);
+            continue;
+        }
         let (Some(key), Some(value)) = (
             pair.child_by_field_name("key")
+                .filter(|k| k.fkind() == "property_identifier")
                 .and_then(|k| node_str(k, code)),
             pair.child_by_field_name("value"),
         ) else {
             return false;
         };
+        if pair.fkind() != "pair" || key == "__proto__" {
+            return false;
+        }
         fields.remove(key);
         objects.remove(key);
         if literal(value) {
@@ -125,7 +171,8 @@ fn initial_fields<'c>(
             return false;
         }
     }
-    if let [(key, value)] = dynamic.as_slice()
+    if !aggregate_has_other_inputs
+        && let [(key, value)] = dynamic.as_slice()
         && value.fkind() == "member_expression"
         && !fields.contains_key(*key)
         && !objects.contains(key)
@@ -179,6 +226,10 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         written: HashMap::new(),
         callbacks: Vec::new(),
     };
+    let getters: HashSet<_> = children(object)
+        .filter_map(|pair| getter_name(pair, code))
+        .collect();
+    let has_spread = children(object).any(|pair| pair.fkind() == "spread_element");
     let mut aliases = HashSet::from([record]);
     for &statement in middle {
         if let Some((binding, value)) = const_binding(statement) {
@@ -194,6 +245,9 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
         let expr = children(statement).next()?;
         let node = *nodes.get(&span(statement))?;
         if expr.fkind() == "call_expression" {
+            if has_spread || !getters.is_empty() {
+                known = false;
+            }
             let mut record_args = Vec::new();
             for (index, arg) in children(expr.child_by_field_name("arguments")?).enumerate() {
                 if arg.fkind() == "spread_element" {
@@ -223,6 +277,9 @@ fn factory<'t>(body: &BodyCfg, idx: usize, root: Node<'t>, code: &[u8]) -> Optio
                 != super::helpers::member_expr_text(left, code).as_deref()
         {
             return None;
+        }
+        if getters.contains(path[0]) {
+            known = false;
         }
         possible
             .written

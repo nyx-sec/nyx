@@ -210,6 +210,22 @@ fn returned_record_reads_selected_field() {
             ("{log: {}, get route() {return req.query.color;}}", "", true),
             ("{log: {}, ...req.query}", "", true),
             ("{log: {}, ...req.query, route: 'fixed'}", "", false),
+            ("{log: {}, route: 'fixed', ...req.query}", "", true),
+            (
+                "{log: {}, ...req.query, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, get route() {return req.query.color;}, route: 'fixed'}",
+                "",
+                false,
+            ),
+            (
+                "{log: {}, get shade() {return req.query.color;}, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
             (
                 "{log: {}, get color() {return req.query.color;}, route: 'fixed'}",
                 "",
