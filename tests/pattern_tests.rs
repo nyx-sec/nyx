@@ -1516,6 +1516,36 @@ fn go_rsa_literal_requires_private_material() {
         .iter()
         .any(|diag| diag.id == "go.secrets.hardcoded_key")
     };
+    let with_material = |bytes: &[u8]| {
+        let body = STANDARD.encode(bytes);
+        let source = format!(
+            "package design\nconst example = `-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----`"
+        );
+        scan(&source, "structure.go")
+    };
+    let mut padded = key.to_vec();
+    padded[1] += 1;
+    padded[12] = 2;
+    padded.insert(13, 0);
+    assert!(!with_material(&padded));
+    assert!(!with_material(&padded[..16]));
+    let mut too_short = key[..14].to_vec();
+    too_short[1] = 13;
+    assert!(!with_material(&too_short));
+
+    let mut multiprime = key.to_vec();
+    multiprime[4] = 1;
+    let mut extra = vec![48, 11, 48, 9, 2, 1, 7, 2, 1, 5, 2, 1, 4];
+    multiprime[1] += extra.len() as u8;
+    multiprime.extend_from_slice(&extra);
+    assert!(with_material(&multiprime));
+    for (position, byte) in [(2, 4), (3, 8), (10, 3), (12, 0)] {
+        let saved = extra[position];
+        extra[position] = byte;
+        multiprime[key.len()..].copy_from_slice(&extra);
+        assert!(!with_material(&multiprime));
+        extra[position] = saved;
+    }
     for (case, length, label, escaped, expected) in [
         ("complete", key.len(), "RSA PRIVATE KEY", false, true),
         ("fragment", 14, "RSA PRIVATE KEY", true, true),

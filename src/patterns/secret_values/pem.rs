@@ -50,10 +50,36 @@ fn integer<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
     let len = header(data, 2)?;
     let (number, tail) = data.split_at_checked(len)?;
     *data = tail;
-    if number.first().copied()? >= 128 || (number.len() > 1 && number[0] == 0 && number[1] < 128) {
+    if !unsigned_prefix(number) {
         return None;
     }
     Some(number)
+}
+
+/// The leading zero in a nonnegative DER integer is only needed to mask a sign bit.
+fn unsigned_prefix(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| *b < 128) && !matches!(bytes, [0, 0..=127, ..])
+}
+
+fn other_prime_infos(mut data: &[u8]) -> Option<bool> {
+    let len = header(&mut data, 0x30)?;
+    if len != data.len() || data.is_empty() {
+        return None;
+    }
+    while !data.is_empty() {
+        let len = header(&mut data, 0x30)?;
+        let (mut prime, rest) = data.split_at_checked(len)?;
+        for _ in 0..3 {
+            if integer(&mut prime)? == [0] {
+                return None;
+            }
+        }
+        if !prime.is_empty() {
+            return None;
+        }
+        data = rest;
+    }
+    Some(true)
 }
 
 fn rsa_private_material(mut data: &[u8]) -> Option<bool> {
@@ -76,11 +102,15 @@ fn rsa_private_material(mut data: &[u8]) -> Option<bool> {
         return None;
     }
     let private_length = header(&mut data, 2)?;
-    if private_length == 0 || private_length > declared.checked_sub(available - data.len())? {
+    // Five nonzero integers must follow the exponent. A multiprime key also
+    // needs a sequence containing at least one sequence of three integers.
+    let minimum_tail = 5 * 3 + if version == [1] { 2 + 2 + 3 * 3 } else { 0 };
+    let after_header = declared.checked_sub(available - data.len())?;
+    if private_length == 0 || private_length > after_header.checked_sub(minimum_tail)? {
         return None;
     }
     let accessible = &data[..private_length.min(data.len())];
-    if accessible.first().copied()? >= 128 || !accessible.iter().any(|&byte| byte != 0) {
+    if !unsigned_prefix(accessible) || !accessible.iter().any(|&byte| byte != 0) {
         return None;
     }
     if available < declared {
@@ -93,9 +123,9 @@ fn rsa_private_material(mut data: &[u8]) -> Option<bool> {
             return None;
         }
     }
-    Some(if version == [0] {
-        data.is_empty()
+    if version == [0] {
+        Some(data.is_empty())
     } else {
-        header(&mut data, 0x30)? == data.len() && !data.is_empty()
-    })
+        other_prime_infos(data)
+    }
 }
