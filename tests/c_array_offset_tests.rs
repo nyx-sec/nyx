@@ -114,7 +114,7 @@ void changed_units(void) {
                     .unwrap()
                     .to_owned(),
                 f.line,
-                f.message.clone(),
+                f.message.clone().expect("underwrite finding has a message"),
             )
         })
         .collect();
