@@ -13,6 +13,31 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// Distinct named environment variables cannot overwrite one another. Walk
+/// back only across known sibling stores. A write to the same key, a whole
+/// object replacement, a computed write, or a control-flow join ends the walk.
+fn env_before_sibling_writes(
+    mut root: SsaValue,
+    read: &str,
+    writes: &FxHashMap<SsaValue, (SsaValue, FieldId)>,
+    defs: &[ValueDef],
+    cfg: &Cfg,
+) -> SsaValue {
+    while let Some(&(prior, _)) = writes.get(&root) {
+        let Some(target) = cfg[defs[root.0 as usize].cfg_node].taint.defines.as_deref() else {
+            break;
+        };
+        let Some(key) = target.strip_prefix("process.env.") else {
+            break;
+        };
+        if target == read || key.is_empty() || key.contains('.') {
+            break;
+        }
+        root = prior;
+    }
+    root
+}
+
 /// Rename variables: dominator tree preorder walk with per-variable stacks.
 ///
 /// Returns (ssa_blocks, value_defs, cfg_node_map).
@@ -173,10 +198,34 @@ pub(super) fn rename_variables(
                         .arg_uses
                         .iter()
                         .map(|arg_idents| {
+                            // The root is also an operand of the property read.
+                            // It may be rebased only when this occurrence accounts
+                            // for the argument's sole use of `process`.
+                            let env_read = info.call.callee.as_deref().filter(|read| {
+                                info.call.global_env_read
+                                    && arg_idents.iter().any(|name| name == read)
+                                    && arg_idents
+                                        .iter()
+                                        .filter(|name| name.as_str() == "process")
+                                        .count()
+                                        == 1
+                            });
                             arg_idents
                                 .iter()
                                 .filter_map(|ident| {
-                                    var_stacks.get(ident).and_then(|s| s.last().copied())
+                                    let value = var_stacks.get(ident)?.last().copied()?;
+                                    if ident == "process"
+                                        && let Some(read) = env_read
+                                    {
+                                        return Some(env_before_sibling_writes(
+                                            value,
+                                            read,
+                                            field_writes,
+                                            value_defs,
+                                            cfg,
+                                        ));
+                                    }
+                                    Some(value)
                                 })
                                 .collect()
                         })

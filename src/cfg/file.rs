@@ -354,6 +354,10 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         python_imports
     };
 
+    if is_js_ts_lang(lang) && code.windows(b"process".len()).any(|w| w == b"process") {
+        mark_global_env_reads(&mut bodies);
+    }
+
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
     // Only the operator policy labels environment reads as operator config
     // and needs each read's name checked.
@@ -618,5 +622,37 @@ fn retain_sound_const_collections(bodies: &mut [BodyCfg], root: Node, lang: &str
                 info.taint.const_collection = false;
             }
         }
+    }
+}
+
+/// A local or reassigned `process` can implement arbitrary getters. Leave its
+/// argument data flow intact when there is any such binding in the file.
+fn mark_global_env_reads(bodies: &mut [BodyCfg]) {
+    if bodies.iter().any(|body| {
+        body.meta
+            .declared_names
+            .iter()
+            .any(|name| name == "process")
+            || body
+                .graph
+                .node_weights()
+                .any(|node| node.taint.defines.as_deref() == Some("process"))
+    }) {
+        return;
+    }
+    for node in bodies
+        .iter_mut()
+        .flat_map(|body| body.graph.node_weights_mut())
+    {
+        node.call.global_env_read = node.call.callee_nesting == CalleeNesting::Hoisted
+            && node.taint.labels.iter().any(
+                |label| matches!(label, DataLabel::Source(caps) if caps.contains(Cap::ENV_VAR)),
+            )
+            && node
+                .call
+                .callee
+                .as_deref()
+                .and_then(|name| name.strip_prefix("process.env."))
+                .is_some_and(|key| !key.is_empty() && !key.contains('.'));
     }
 }
