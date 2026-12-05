@@ -1247,7 +1247,7 @@ fn identifier<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
         .flatten()
 }
 
-fn string_literal<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
+pub(super) fn string_literal<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> {
     let text = node_str(node, code)?;
     (node.fkind() == "string" && !text.contains('\\')).then(|| &text[1..text.len() - 1])
 }
