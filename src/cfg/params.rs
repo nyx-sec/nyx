@@ -893,30 +893,65 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
         return None;
     }
     let type_node = param.child_by_field_name("type")?;
-    if param.fkind() == "parameter_declaration"
-        && let Some(handle) = go_database_handle_type(type_node, code)
-    {
-        return Some(handle);
-    }
     let type_text = text_of(type_node, code)?;
     go_decl_type_to_kind(&type_text)
 }
 
-/// Concrete Go database handles import their query and bind argument positions
-/// from the type-qualified SQL rules. Prepared statements take bind values.
-pub(in crate::cfg) fn go_database_handle_type(mut ty: Node, code: &[u8]) -> Option<TypeKind> {
-    if ty.fkind() == "pointer_type" {
-        ty = ty.named_child(0)?;
-    }
-    if ty.fkind() != "qualified_type" {
+/// A concrete SQL handle bound at the receiver, including a local copy whose
+/// initializer has that same concrete type.
+pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<TypeKind> {
+    if !super::imports::go_imports_database_driver() {
         return None;
     }
-    let name = ty.child_by_field_name("name")?.utf8_text(code).ok()?;
-    if !matches!(name, "DB" | "Tx" | "Conn") {
+    let selector = call.child_by_field_name("function")?;
+    let method = node_str(selector.child_by_field_name("field")?, code)?;
+    if !crate::labels::go_database_method(method) {
         return None;
     }
-    let package = super::go_import_at(ty.child_by_field_name("package")?, code)?;
-    database_handle_kind(&package.path, name)
+    let mut receiver = selector.child_by_field_name("operand")?;
+    for _ in 0..16 {
+        if receiver.fkind() != "identifier" {
+            return None;
+        }
+        let name = node_str(receiver, code)?;
+        let ident = super::imports::go_database_local_binding(receiver, name, code)?;
+        let mut decl = ident.parent()?;
+        if decl.fkind() == "expression_list" {
+            decl = decl.parent()?;
+            if decl.fkind() == "short_var_declaration"
+                && let Some(formal) = crate::labels::go_redeclared_parameter(decl, name, code)
+            {
+                decl = formal.parent()?;
+            }
+        }
+        match decl.fkind() {
+            "parameter_declaration" | "var_spec" => {
+                if let Some(mut ty) = decl.child_by_field_name("type") {
+                    if ty.fkind() == "pointer_type" {
+                        ty = ty.named_child(0)?;
+                    }
+                    if ty.fkind() != "qualified_type" {
+                        return None;
+                    }
+                    let qualifier = ty.child_by_field_name("package")?;
+                    let package = node_str(qualifier, code)?;
+                    let name = node_str(ty.child_by_field_name("name")?, code)?;
+                    let handle = super::imports::go_database_type(package, name)?;
+                    return super::imports::go_database_local_binding(qualifier, package, code)
+                        .is_none()
+                        .then_some(handle);
+                }
+            }
+            "short_var_declaration" => {}
+            _ => return None,
+        }
+        let (value, result) = crate::labels::go_bound_expression(decl, name, code)?;
+        if result.is_some() {
+            return None;
+        }
+        receiver = value;
+    }
+    None
 }
 
 pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<TypeKind> {
@@ -926,41 +961,6 @@ pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<TypeKind
         ("github.com/jmoiron/sqlx", "DB" | "Tx") => Some(TypeKind::SqlxDb),
         _ => None,
     }
-}
-
-/// Qualified Go selectors can lower without a separate SSA receiver operand.
-/// For those calls, use the formal's type only while its binding is in scope.
-pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<TypeKind> {
-    if !super::imports::go_imports_database_driver() {
-        return None;
-    }
-    let selector = call.child_by_field_name("function")?;
-    let receiver = selector
-        .child_by_field_name("operand")
-        .filter(|n| n.fkind() == "identifier")?;
-    let name = node_str(receiver, code)?;
-    let function = std::iter::successors(call.parent(), |n| n.parent()).find(|n| {
-        matches!(
-            n.fkind(),
-            "function_declaration" | "method_declaration" | "func_literal"
-        )
-    })?;
-    let params = function.child_by_field_name("parameters")?;
-    for param in params.named_children(&mut params.walk()) {
-        if param.fkind() != "parameter_declaration"
-            || !param
-                .children_by_field_name("name", &mut param.walk())
-                .any(|n| node_str(n, code) == Some(name))
-        {
-            continue;
-        }
-        let ty = param.child_by_field_name("type")?;
-        let handle = go_database_handle_type(ty, code)?;
-        return matches!(crate::patterns::go_jwt::sole_local_binding(receiver, name, code),
-            Some(crate::patterns::go_jwt::Binding::Param(bound)) if bound == ty)
-        .then_some(handle);
-    }
-    None
 }
 
 /// Formal names bound by one Go `parameter_declaration` or

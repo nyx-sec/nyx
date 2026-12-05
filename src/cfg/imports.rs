@@ -940,6 +940,13 @@ pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
     (!crate::labels::go_name_bound_locally(ident, &name, code)).then_some(import)
 }
 
+#[derive(Clone, Copy)]
+struct GoDeclaration {
+    visible: usize,
+    start: usize,
+    end: usize,
+}
+
 /// Per-thread state of the Go view while a file's CFG is built: the file's
 /// imports, and the byte span of the top-level function being built with the
 /// import names it rebinds somewhere.
@@ -947,6 +954,8 @@ pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
 struct GoImportState {
     imports: Vec<GoImport>,
     has_database_driver: bool,
+    // First declaration in each statement list, cached by receiver name.
+    declarations: HashMap<usize, HashMap<String, Option<GoDeclaration>>>,
     function: Option<(usize, usize, Vec<String>)>,
 }
 
@@ -957,6 +966,53 @@ thread_local! {
 
 pub(super) fn go_imports_database_driver() -> bool {
     GO_IMPORT_VIEW.with_borrow(|view| view.has_database_driver)
+}
+
+pub(super) fn go_database_type(
+    qualifier: &str,
+    name: &str,
+) -> Option<crate::ssa::type_facts::TypeKind> {
+    GO_IMPORT_VIEW.with_borrow(|view| {
+        // The driver's default name is known. Candidate names guessed from a
+        // different import path do not override it. Conflicting owners do.
+        let mut owners = view.imports.iter().filter(|i| {
+            i.name == qualifier
+                && (i.aliased || super::params::database_handle_kind(&i.path, "DB").is_some())
+        });
+        let owner = owners.next()?;
+        if owners.any(|i| i.path != owner.path) {
+            return None;
+        }
+        super::params::database_handle_kind(&owner.path, name)
+    })
+}
+
+pub(super) fn go_database_local_binding<'t>(
+    at: Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<Node<'t>> {
+    crate::labels::go_local_binding_with(at, name, code, |list, before| {
+        let decl = GO_IMPORT_VIEW.with_borrow_mut(|view| {
+            let scope = view.declarations.entry(list.id()).or_default();
+            if let Some(span) = scope.get(name) {
+                return *span;
+            }
+            let found = list.named_children(&mut list.walk()).find_map(|stmt| {
+                let ident = crate::labels::go_declaration_binding(stmt, name, code)?;
+                Some(GoDeclaration {
+                    visible: stmt.end_byte(),
+                    start: ident.start_byte(),
+                    end: ident.end_byte(),
+                })
+            });
+            scope.insert(name.to_owned(), found);
+            found
+        })?;
+        (decl.visible <= before)
+            .then(|| list.descendant_for_byte_range(decl.start, decl.end))
+            .flatten()
+    })
 }
 
 /// Run `f` with the Go file's imports published to label classification.
@@ -978,7 +1034,7 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
                     .iter()
                     .any(|i| super::params::database_handle_kind(&i.path, "DB").is_some()),
                 imports,
-                function: None,
+                ..GoImportState::default()
             },
         )
     });

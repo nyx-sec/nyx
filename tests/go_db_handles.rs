@@ -1,6 +1,7 @@
 mod common;
 
 use common::scan_fixture_dir;
+use nyx_scanner::labels::Cap;
 use nyx_scanner::utils::config::AnalysisMode;
 use std::collections::BTreeSet;
 
@@ -78,6 +79,76 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             false,
         ),
         (
+            "local_inner",
+            "database/sql",
+            "*store.DB",
+            "var h *store.DB = handle; { var h local; h.Query(value) }",
+            false,
+        ),
+        (
+            "outer_after",
+            "database/sql",
+            "*store.DB",
+            "{ handle := local{}; _ = handle }; handle.Query(value)",
+            true,
+        ),
+        (
+            "outer_before",
+            "database/sql",
+            "*store.DB",
+            "handle.Query(value); { handle := local{}; _ = handle }",
+            true,
+        ),
+        (
+            "copy",
+            "database/sql",
+            "*store.DB",
+            "var h *store.DB = handle; inner := h; inner.Query(value)",
+            true,
+        ),
+        (
+            "assigned",
+            "database/sql",
+            "*store.DB",
+            "handle = other(); handle.Exec(value)",
+            true,
+        ),
+        (
+            "grouped",
+            "database/sql",
+            "*store.DB",
+            "var (h *store.DB = handle; prepared *store.Stmt); h.Query(value); _ = prepared",
+            true,
+        ),
+        (
+            "dest",
+            "github.com/jmoiron/sqlx",
+            "*store.Tx",
+            "handle.Select(&value, \"SELECT title\")",
+            false,
+        ),
+        (
+            "statement_chain",
+            "database/sql",
+            "*store.Tx",
+            "handle.Stmt(prepared).Query(value)",
+            false,
+        ),
+        (
+            "redeclared",
+            "database/sql",
+            "*store.DB",
+            "handle, err := load(); _ = err; handle.Exec(value)",
+            true,
+        ),
+        (
+            "labeled_shadow",
+            "database/sql",
+            "*store.DB",
+            "{ again: var handle local; handle.Query(value); goto again }",
+            false,
+        ),
+        (
             "expanded",
             "database/sql",
             "...*store.DB",
@@ -111,9 +182,47 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             expected.insert(file);
         }
     }
+    for (file, imports, params, found) in [
+        (
+            "signature.go",
+            "store \"database/sql\"",
+            "store *http.Request, handle *store.DB",
+            true,
+        ),
+        (
+            "ambiguous.go",
+            "store \"database/sql\"; store \"example.org/other\"",
+            "handle *store.DB",
+            false,
+        ),
+        (
+            "otherfirst.go",
+            "store \"example.org/other\"; store \"database/sql\"",
+            "handle *store.DB",
+            false,
+        ),
+        (
+            "defaultname.go",
+            "\"database/sql\"; \"example.org/go-sql\"",
+            "handle *sql.DB",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "package catalog\nimport ({imports}; \"net/http\")\nfunc lookup(r *http.Request, {params}) {{\nvalue := r.FormValue(\"query\")\nhandle.Query(value)\n}}"
+        );
+        std::fs::write(dir.path().join(file), source).unwrap();
+        if found {
+            expected.insert(file.to_owned());
+        }
+    }
     let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
         .into_iter()
-        .filter(|d| d.id.starts_with("taint-"))
+        .filter(|d| {
+            d.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
         .map(|d| {
             std::path::Path::new(&d.path)
                 .file_name()
