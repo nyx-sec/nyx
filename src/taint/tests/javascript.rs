@@ -24,6 +24,25 @@ fn js_cross_function_global_taint() {
 }
 
 #[test]
+fn js_member_store_keeps_lexical_names_distinct() {
+    let source = r#"const express = require('express');
+const app = express();
+const navigation = '/inbox';
+function remember(req, res) {
+    req.session.navigation = req.query.destination;
+    res.redirect(req.session.navigation);
+}
+function show(req, res) {
+    res.redirect(navigation);
+}
+app.get('/remember', remember);
+app.get('/inbox', show);"#;
+    for lang in ["javascript", "typescript"] {
+        assert_eq!(lang_taint_sink_lines(source, lang), vec![6], "{lang}");
+    }
+}
+
+#[test]
 fn js_two_level_converges_no_mutation() {
     let src = b"let x = document.location();\nfunction f() { eval(x); }\nf();\n";
     let lang = tree_sitter::Language::from(tree_sitter_javascript::LANGUAGE);

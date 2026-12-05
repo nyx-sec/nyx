@@ -204,6 +204,13 @@ pub(in crate::cfg) fn def_use(
                                     extra_defs.push(name);
                                     pattern_indices.push(idx);
                                 }
+                            } else if is_assign
+                                && matches!(lang, "javascript" | "typescript" | "tsx")
+                                && name_node.fkind() == "member_expression"
+                            {
+                                // A property write defines the member path. Its individual
+                                // property names do not bind variables in this scope.
+                                defs = crate::cfg::helpers::member_expr_text(name_node, code);
                             } else if java_or_php {
                                 let (d, extra) = assign_targets(name_node, code);
                                 defs = d;
