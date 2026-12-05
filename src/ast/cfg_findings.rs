@@ -278,6 +278,9 @@ impl ParsedFile<'_> {
             cross_package_imports_ref,
         );
         if caller_lang == Lang::Rust {
+            let inherited_format = std::cell::LazyCell::new(|| {
+                super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
             let consumed = std::cell::LazyCell::new(|| {
                 let mut sites = std::collections::HashSet::new();
                 for finding in &taint_results {
@@ -307,6 +310,8 @@ impl ParsedFile<'_> {
                     candidate.source,
                     candidate.kind.capability().bits(),
                 )) || !candidate.confirmed(global_summaries, &namespace)
+                    || (candidate.kind == crate::cfg::rust_returned_text::TemplateKind::Markup
+                        && *inherited_format)
                 {
                     continue;
                 }

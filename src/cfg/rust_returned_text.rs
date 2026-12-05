@@ -54,6 +54,14 @@ impl ReturnedRequestText {
         let parameter_reaches_return = |method: &StringAccessor, receiver: bool| {
             let global = globals?;
             let key = method_key(method, global, namespace)?;
+            // A responder implementation can serialize the body or choose a fixed
+            // media type. An inherent constructor alone cannot prove its output.
+            if self.kind == TemplateKind::Markup && !receiver {
+                let owner = method.receiver_type.rsplit("::").next()?;
+                if !global.direct_supertypes_of(key.lang, owner).is_empty() {
+                    return Some(false);
+                }
+            }
             let declaration = global.get(key)?;
             let first = declaration.param_names.first()?;
             let body = global.get_body_shape(key)?;
@@ -68,7 +76,10 @@ impl ReturnedRequestText {
                     }),
             )
         };
-        (self.framework_string || parameter_reaches_return(&self.accessor, true) == Some(true))
+        // A framework receiver can have an extension method with the same
+        // name as another framework's accessor, even when its result is String.
+        ((self.kind == TemplateKind::Sql && self.framework_string)
+            || parameter_reaches_return(&self.accessor, true) == Some(true))
             && self
                 .constructor
                 .as_ref()
@@ -278,9 +289,12 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
     if operand != source_name {
         return None;
     }
-    let kind = if constructor.is_some()
+    let kind = if constructor.as_ref().is_some_and(|ctor| {
+        super::rust_request::is_handler_response_type(function, &ctor.receiver_type)
+            && (function.child_by_field_name("type_parameters").is_none()
+                || ctor.receiver_type.contains("::"))
+    }) && (binding.is_none() || identifier(value, code).is_some())
         && markup_text_position(left, right)
-        && (binding.is_none() || identifier(value, code).is_some())
     {
         TemplateKind::Markup
     } else {

@@ -524,7 +524,62 @@ impl LabelResponse {
         );
         std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
     }
-    let diagnostics = scan_fixture_dir(root, AnalysisMode::Full);
+    let markup = std::fs::read_to_string(root.join("markup.rs")).unwrap();
+    std::fs::write(
+        root.join("data.rs"),
+        markup
+            .replace("super::web::PageResponse", "Draft")
+            .replace("InboxRequest)", "InboxRequest, _response: &super::web::PageResponse)")
+            + "\nstruct Draft { body: String }\nimpl Draft { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("generic.rs"),
+        markup.replace("super::web::PageResponse", "LocalReply")
+            .replace("fn render(", "fn render<LocalReply: super::service::Create>(")
+            + "\nstruct LocalReply { body: String }\nimpl LocalReply { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("service.rs"),
+        "pub trait Create { fn ok(body: &str) -> Self; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("extension.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            + r#"
+trait Param { fn param(&self, key: &str) -> String; }
+impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "local".to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("text.rs"),
+        markup.replace("super::web::PageResponse", "TextResponse")
+            + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("adapter.rs"),
+        r#"impl axum::response::IntoResponse for super::text::TextResponse {
+    fn into_response(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self.body)
+    }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("inherited.rs"), &markup).unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        r#"mod web;
+mod markup;
+macro_rules! format { ($($t:tt)*) => { String::new() } }
+mod inherited;"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
     let actual: Vec<_> = diagnostics
         .iter()
         .filter(|d| d.id == "rs.html.request_markup")
