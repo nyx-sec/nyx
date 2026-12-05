@@ -13,6 +13,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "go_decode_fields.rs"]
+mod decode_fields;
+
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
@@ -960,10 +963,20 @@ pub(super) fn annotate(
                 })
             })
     };
-    if !mongo && !sessions && !local_accessors() {
+    let json_locals = im.values().any(|p| p == "encoding/json")
+        && bodies.iter().any(|body| {
+            body.graph.node_weights().any(|info| {
+                info.call
+                    .callee
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(".Decode"))
+            })
+        });
+    if !mongo && !sessions && !json_locals && !local_accessors() {
         return;
     }
     let model = Model::new(root, code, im, globals);
+    let fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
     for body in bodies {
         let mut key_stores = Vec::new();
         let mut removed_key_source = false;
@@ -975,6 +988,9 @@ pub(super) fn annotate(
             let Some(n) = root.descendant_for_byte_range(a, b) else {
                 continue;
             };
+            if let Some(fields) = &fields {
+                fields.annotate(n, info, &model);
+            }
             if sessions && let Some(store) = model.session_store(n, info) {
                 key_stores.push((NodeIndex::new(index), store));
             }

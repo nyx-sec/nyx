@@ -445,3 +445,30 @@ func h(r *http.Request) {
     assert!(!reaching.iter().any(|u| u.starts_with("__nyx_argsrc_")));
     assert!(!reaching.iter().any(|u| u == "v"));
 }
+
+#[test]
+fn anonymous_struct_declarations_bind_their_decodable_fields() {
+    let cfg = go_cfg(
+        r#"package desk
+import "encoding/json"
+func form(dec *json.Decoder) {
+    var first, second struct { Title string; secret string; Ignore string `json:"-"` }
+    dec.Decode(&first)
+    dec.Decode(&second)
+}"#,
+    );
+    let calls = decode_nodes(&cfg, "Decode");
+    assert_eq!(calls.len(), 2);
+    for (call, name) in calls.iter().zip(["first", "second"]) {
+        let slots = &call.call.arg_uses[0];
+        assert!(
+            slots.iter().any(|s| s.ends_with(&format!(".{name}.Title"))),
+            "{slots:?}"
+        );
+        assert!(
+            !slots
+                .iter()
+                .any(|s| s.ends_with(".secret") || s.ends_with(".Ignore"))
+        );
+    }
+}
