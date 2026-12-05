@@ -345,6 +345,29 @@ import { Redirect as Other } from './other';
     @Get() @Move('/home') async override(@Input('url') url: string) {
         return await ({ url }); // redirect sink
     }
+    @Get() @Move('/local', 200) @Redirect() outerDisabled(@Input('url') url: string) {
+        return {url};
+    }
+    @Get() @Move() @Redirect('/local', 200) outerEnabled(@Input('url') url: string) {
+        return {url}; // redirect sink
+    }
+    @Get() @Move('/local', 200) overrideStatus(@Input('url') url: string) {
+        return {url, statusCode: 307}; // redirect sink
+    }
+    @Get() @Move() pathChoice(@Input('url') url: string, @Input('mode') mode: string) {
+        return {url: (mode === 'one' ? '/recent/' : '/archive/') + url};
+    }
+    @Get() @Move() openChoice(@Input('url') url: string, @Input('mode') mode: string) {
+        return {url: (mode === 'one' ? '/recent/' : url) + '/details'}; // redirect sink
+    }
+    @Get() @Move() finalFields(@Input('url') url: string, @Input('rest') rest: any) {
+        return {...rest, url, statusCode: 302}; // redirect sink
+    }
+    @Get() @Move() fallbackCode(@Input('url') url: string) {
+        return {url, statusCode: 0}; // redirect sink
+    }
+    @Get() @Move() static absent(@Input('url') url: string) { return {url}; }
+    @Get() @Move() *iterator(@Input('url') url: string) { return {url}; }
     @Get() @Move() fixed(@Input('label') label: string) {
         return { url: '/home/' + label };
     }
@@ -382,12 +405,21 @@ class Separate {
 }
 "#;
     assert_nest_sink_lines(source, Cap::OPEN_REDIRECT, "// redirect sink");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pages.ts"), source).unwrap();
+    std::fs::write(
+        dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@nestjs/common":["./local"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("local.ts"), "export const Get = () => () => {}; export {Get as Redirect, Get as Render, Get as Query, Get as Controller};").unwrap();
+    assert_nest_project(dir.path(), source, Cap::OPEN_REDIRECT, "// none");
 }
 
 #[test]
 fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
     let source = r#"import { Controller as Routes, Get as Read, Header, Head, Query as Input, Redirect, Render, Res, Req, Next, HttpCode, UseInterceptors } from '@nestjs/common';
-@Routes() class Pages {
+@Routes() export class Pages {
     @Read() greeting(@Input('label') label: string) {
         return `Page ${label}`; // html sink
     }
@@ -397,6 +429,17 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
     @Read() join(@Input('label') label: string) {
         return 'Page ' + label; // html sink
     }
+    @Read() conditional(@Input('label') label: string) {
+        return label === 'other' ? 'Hello ' + label : 'Hi'; // html sink
+    }
+    @Read() @Head() outerRead(@Input('label') label: string) {
+        return 'Hi ' + label; // html sink
+    }
+    @Read() @HttpCode(200) @HttpCode(204) outerResponse(@Input('label') label: string) {
+        return 'Hi ' + label; // html sink
+    }
+    @Read() static absent(@Input('label') label: string) { return 'Hi ' + label; }
+    @Read() *iterator(@Input('label') label: string) { return 'Hi ' + label; }
     @Read() objectText(@Input('label') label: string) { return `${{ label }}`; }
     @Read() requestType(@Input('label') label: string, @Req() req: any) { req.res.type('text/plain'); return `${label}`; }
     @Read() @UseInterceptors(custom) wrapped(@Input('label') label: string) { return `${label}`; }
@@ -415,7 +458,10 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
     @Read() pass(@Input('label') label: string, @Res({passthrough: true}) res: any) { res.type('text/plain'); return `${label}`; }
     @Read() nested(@Input('label') label: string) { function helper() { return `${label}`; } return 'done'; }
 }
-@UseInterceptors(custom) @Routes() class Wrapped {
+@Routes() export class Unregistered {
+    @Read() oldPage(@Input('label') label: string) { return 'Draft ' + label; }
+}
+@UseInterceptors(custom) @Routes() export class Wrapped {
     @Read() page(@Input('label') label: string) { return `${label}`; }
 }
 "#;
@@ -435,16 +481,36 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
         (
             r#""@nestjs/platform-express":"^11""#,
             "F.create(App); F.create(Other, adapter)",
-            "// none",
+            "// html sink",
         ),
         (
             r#""@nestjs/platform-express":"^11","@nestjs/platform-fastify":"^11""#,
             "F.create(App)",
-            "// none",
+            "// html sink",
         ),
         (
             r#""@nestjs/platform-fastify":"^11""#,
             "F.create(App)",
+            "// none",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App, { logger: false })",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "F.create(App, new E())",
+            "// html sink",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "function unused() { F.create(App); } F.create(App, adapter)",
+            "// none",
+        ),
+        (
+            r#""@nestjs/platform-express":"^11""#,
+            "function start(E:any) { F.create(App,new E()); } start(OtherAdapter)",
             "// none",
         ),
         ("", "F.create(App)", "// none"),
@@ -456,7 +522,7 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
         .unwrap();
         std::fs::write(
             dir.path().join("main.ts"),
-            format!("import {{ NestFactory as F }} from '@nestjs/core';\n{bootstrap};"),
+            format!("import {{ NestFactory as F }} from '@nestjs/core';\nimport {{ ExpressAdapter as E }} from '@nestjs/platform-express';\nimport {{ Module }} from '@nestjs/common';\nimport {{ Pages, Wrapped, Unregistered }} from './pages';\n@Module({{controllers:[Pages,Wrapped]}}) class Feature {{}}\n@Module({{imports:[Feature]}}) class App {{}}\n@Module({{controllers:[Unregistered]}}) class Other {{}}\n{bootstrap};"),
         )
         .unwrap();
         assert_nest_project(dir.path(), source, Cap::HTML_ESCAPE, marker);

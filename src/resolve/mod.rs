@@ -863,15 +863,7 @@ fn parse_package_json(path: &Path) -> Option<PackageEntry> {
         exports,
         nest_express_dependency: json["dependencies"]["@nestjs/platform-express"]
             .as_str()
-            .is_some_and(|version| !version.is_empty() && !version.contains([':', '/']))
-            && [
-                "dependencies",
-                "devDependencies",
-                "optionalDependencies",
-                "peerDependencies",
-            ]
-            .iter()
-            .all(|section| json[*section].get("@nestjs/platform-fastify").is_none()),
+            .is_some_and(|version| !version.is_empty() && !version.contains([':', '/'])),
     })
 }
 
