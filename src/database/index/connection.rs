@@ -257,7 +257,7 @@ impl Indexer {
             // incompatible way, independently of the engine version.
             // Runs before `check_engine_version` so the engine-version
             // branch below does not race with a stale schema.
-            Self::check_schema_version(&conn)?;
+            Self::check_schema_version(&mut conn)?;
 
             // Engine version check: invalidate all caches when the scanner
             // version changes so stale serialized data cannot be loaded.
@@ -334,7 +334,9 @@ impl Indexer {
     /// rehydrated against the current engine.  Intentionally does
     /// not drop `files`, `scans`, or triage data: those are not
     /// layout-sensitive across this bump.
-    fn check_schema_version(conn: &Connection) -> NyxResult<()> {
+    fn check_schema_version(connection: &mut Connection) -> NyxResult<()> {
+        let conn =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM nyx_metadata WHERE key = 'schema_version'",
@@ -373,6 +375,7 @@ impl Indexer {
                 )?;
             }
         }
+        conn.commit()?;
         Ok(())
     }
 

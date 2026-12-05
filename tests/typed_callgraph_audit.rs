@@ -240,7 +240,7 @@ fn audit_a24_typed_call_receivers_sqlite_round_trip() {
         "Caller".to_string(),
         None,
         nyx_scanner::symbol::FuncKind::Function,
-        false,
+        None,
         summary,
     );
 
@@ -249,7 +249,7 @@ fn audit_a24_typed_call_receivers_sqlite_round_trip() {
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
     assert_eq!(loaded.len(), 1, "exactly one row should survive round-trip");
-    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic, summary)
+    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, summary)
     let (_, name, _, _, _ns, container, _, _, _, sum) = &loaded[0];
     assert_eq!(name, "doWork");
     assert_eq!(container, "Caller");
@@ -285,7 +285,7 @@ fn audit_a24_empty_typed_call_receivers_round_trips_as_empty() {
         String::new(),
         None,
         nyx_scanner::symbol::FuncKind::Function,
-        false,
+        None,
         summary,
     );
 
@@ -293,7 +293,7 @@ fn audit_a24_empty_typed_call_receivers_round_trips_as_empty() {
         .unwrap();
 
     let loaded = idx.load_all_ssa_summaries().unwrap();
-    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic, summary)
+    // Output tuple positions: (file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, summary)
     let (_, _, _, _, _, _, _, _, _, sum) = &loaded[0];
     assert!(
         sum.typed_call_receivers.is_empty(),

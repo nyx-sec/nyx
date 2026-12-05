@@ -46,3 +46,132 @@ void report(const char *path, ...) {
         }
     }
 }
+
+#[test]
+fn c_variadic_preprocessor_definitions_keep_both_possible_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("reader.c"),
+        r#"#include <stdio.h>
+#ifdef EXTENDED
+static void inspect(char *path, ...) {
+    FILE *stream = fopen(path, "r");
+    if (stream) fclose(stream);
+}
+#else
+static void inspect(char *path) { (void)path; }
+#endif
+void read_record(FILE *input) {
+    char line[64];
+    if (fgets(line, sizeof line, input))
+        inspect(line);
+}
+"#,
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.scanner.verify = false;
+    let findings = scan_no_index(dir.path(), &cfg).unwrap();
+    assert!(findings.iter().any(|f| {
+        f.id.starts_with("taint-")
+            && f.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & Cap::FILE_IO.bits() != 0)
+    }));
+}
+
+#[test]
+fn c_variadic_indexed_graph_survives_a_cache_upgrade_and_reopen() {
+    use nyx_scanner::{
+        callgraph::build_call_graph, commands::index::build_index,
+        commands::scan::scan_with_index_parallel, database::index::Indexer,
+        summary::merge_summaries, symbol::Lang,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sources");
+    fs::create_dir(&root).unwrap();
+    for (file, code) in [
+        (
+            "reader.c",
+            "int record(int, const char *, ...);\nint read_c(void) { return record(2, \"line\", 4, 5); }",
+        ),
+        (
+            "record.c",
+            "int record(int, const char *text, ...) { return text[0]; }",
+        ),
+        (
+            "reader.cpp",
+            "int record(double);\nint record(int, const char *, ...);\nint read_fixed() { return record(0.5); }\nint read_cpp() { return record(3, \"entry\", 7); }\nint defaulted(const char *, int = 0, ...);\nint read_default() { return defaulted(\"entry\"); }",
+        ),
+        (
+            "record.cpp",
+            "int defaulted(const char *text, int level = 0, ...) { return text[level]; }\nint record(double sample) { return (int)sample; }\nint record(int, const char *text, ...) { return text[0]; }",
+        ),
+        (
+            "overloads.cpp",
+            r#"int choose(int first, int second) { return first + second; }
+int choose(const char *text, ...) { return text[0]; }
+int read_overload() { return choose("entry", 1); }"#,
+        ),
+    ] {
+        fs::write(root.join(file), code).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.scanner.verify = false;
+    let database = dir.path().join("graph.sqlite");
+    build_index("readers", &root, &database, &cfg, false).unwrap();
+    // Start the next scan with the preceding cache layout and unchanged sources.
+    {
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        for table in [
+            "function_summaries",
+            "ssa_function_summaries",
+            "ssa_function_bodies",
+            "auth_check_summaries",
+        ] {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} RENAME COLUMN variadic_min_arity TO old_signature"
+            ))
+            .unwrap();
+        }
+        conn.execute("UPDATE nyx_metadata SET value = CAST(value AS INTEGER) - 1 WHERE key = 'schema_version'", []).unwrap();
+    }
+    for _ in 0..2 {
+        let pool = Indexer::init(&database).unwrap();
+        scan_with_index_parallel("readers", pool.clone(), &cfg, false, &root).unwrap();
+        let idx = Indexer::from_pool("readers", &pool).unwrap();
+        let summaries = merge_summaries(idx.load_all_summaries().unwrap(), root.to_str());
+        let call_graph = build_call_graph(&summaries, &[]);
+        let choice = call_graph
+            .unresolved_ambiguous
+            .iter()
+            .find(|call| call.caller.name == "read_overload" && call.callee_name == "choose")
+            .expect("arity alone cannot select this overload");
+        assert_eq!(choice.candidates.len(), 2);
+        let graph = call_graph.graph;
+        for (caller, target, lang, arity, minimum) in [
+            ("read_c", "record", Lang::C, 2, Some(2)),
+            ("read_cpp", "record", Lang::Cpp, 2, Some(2)),
+            ("read_fixed", "record", Lang::Cpp, 1, None),
+            ("read_default", "defaulted", Lang::Cpp, 2, Some(1)),
+        ] {
+            let from = graph
+                .node_indices()
+                .find(|n| graph[*n].name == caller)
+                .unwrap();
+            let targets: Vec<_> = graph.neighbors(from).map(|n| &graph[n]).collect();
+            assert_eq!(targets.len(), 1, "{caller} -> {targets:?}");
+            let key = targets[0];
+            assert_eq!(
+                (
+                    key.name.as_str(),
+                    key.lang,
+                    key.arity,
+                    key.variadic_min_arity
+                ),
+                (target, lang, Some(arity), minimum)
+            );
+        }
+    }
+}

@@ -33,7 +33,7 @@ fn ssa_summaries_round_trip() {
             String::new(),
             None,
             crate::symbol::FuncKind::Function,
-            false,
+            None,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::Identity)],
                 ..Default::default()
@@ -47,7 +47,7 @@ fn ssa_summaries_round_trip() {
             String::new(),
             None,
             crate::symbol::FuncKind::Function,
-            false,
+            None,
             SsaFuncSummary {
                 param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
                 param_to_sink: vec![(
@@ -147,7 +147,7 @@ fn ssa_summaries_round_trip_preserves_return_path_facts() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         summary,
     );
 
@@ -208,7 +208,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -228,7 +228,7 @@ fn ssa_summaries_hash_rescan_replaces_stale() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::StripBits(Cap::SHELL_ESCAPE))],
             ..Default::default()
@@ -273,7 +273,7 @@ fn replace_all_for_file_clears_stale_ssa_rows_when_emptied() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -363,7 +363,7 @@ fn clear_drops_ssa_summaries_table() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         SsaFuncSummary {
             param_to_return: vec![(0, TaintTransform::Identity)],
             ..Default::default()
@@ -440,7 +440,7 @@ fn partial_failure_does_not_drop_valid_rows() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         make_test_ssa_summary(),
     )];
     idx.replace_ssa_summaries_for_file(&f, &hash, &sums)
@@ -507,7 +507,7 @@ fn ssa_summaries_round_trip_preserves_field_points_to() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
-        false,
+        None,
         summary,
     );
     idx.replace_ssa_summaries_for_file(&f, &hash, &[row])
@@ -641,16 +641,16 @@ fn c_variadic_index_retains_fixed_and_variadic_overloads() {
     let path = source.to_string_lossy().into_owned();
     let pool = index::Indexer::init(&db).unwrap();
     let mut idx = index::Indexer::from_pool("example", &pool).unwrap();
-    let summaries = [false, true].map(|variadic| FuncSummary {
+    let summaries = [None, Some(1)].map(|variadic_min_arity| FuncSummary {
         name: "report".into(),
         file_path: path.clone(),
         lang: "cpp".into(),
         param_count: 1,
         disambig: Some(4),
-        variadic,
+        variadic_min_arity,
         ..Default::default()
     });
-    let ssa = [false, true].map(|variadic| {
+    let ssa = [None, Some(1)].map(|variadic_min_arity| {
         (
             "report".into(),
             1,
@@ -659,7 +659,7 @@ fn c_variadic_index_retains_fixed_and_variadic_overloads() {
             String::new(),
             Some(4),
             FuncKind::Function,
-            variadic,
+            variadic_min_arity,
             make_test_ssa_summary(),
         )
     });
@@ -671,11 +671,25 @@ fn c_variadic_index_retains_fixed_and_variadic_overloads() {
     drop(pool);
     let pool = index::Indexer::init(&db).unwrap();
     let idx = index::Indexer::from_pool("example", &pool).unwrap();
-    let mut coarse: Vec<_> = idx
-        .load_all_summaries()
-        .unwrap()
+    let mut summaries = idx.load_all_summaries().unwrap();
+    for _ in 0..2 {
+        let gs = crate::summary::merge_summaries(summaries.clone(), None);
+        let lang = crate::symbol::Lang::Cpp;
+        let crate::summary::CalleeResolution::Ambiguous(keys) =
+            gs.resolve_callee_key("report", lang, "", Some(1))
+        else {
+            panic!("both signatures take one argument");
+        };
+        assert_eq!(keys.len(), 2);
+        let key = gs
+            .resolve_callee_key_unique("report", lang, "", Some(3))
+            .unwrap();
+        assert_eq!(key.variadic_min_arity, Some(1));
+        summaries.reverse();
+    }
+    let mut coarse: Vec<_> = summaries
         .iter()
-        .map(|s| s.func_key(None).variadic)
+        .map(|s| s.func_key(None).variadic_min_arity)
         .collect();
     let mut ssa: Vec<_> = idx
         .load_all_ssa_summaries()
@@ -685,6 +699,6 @@ fn c_variadic_index_retains_fixed_and_variadic_overloads() {
         .collect();
     coarse.sort();
     ssa.sort();
-    assert_eq!(coarse, [false, true]);
-    assert_eq!(ssa, [false, true]);
+    assert_eq!(coarse, [None, Some(1)]);
+    assert_eq!(ssa, [None, Some(1)]);
 }

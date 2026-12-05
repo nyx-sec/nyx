@@ -271,8 +271,7 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
         && !all.iter().any(|k| k.accepts_arity(q.arity));
     let pick_scope = |in_scope: &dyn Fn(&FuncKey) -> bool| {
         let scope = all.iter().copied().filter(|k| in_scope(k));
-        let fits = crate::symbol::preferred_arity(q.arity, scope.clone(), widened);
-        let mut matching = scope.filter(|k| fits(k));
+        let mut matching = scope.filter(|k| k.accepts_arity_with_defaults(q.arity, widened));
         let first = matching.next()?;
         matching.next().is_none().then(|| first.clone())
     };
@@ -294,6 +293,9 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
     if let Some(nq) = q.namespace_qualifier {
         if let Some(k) = pick_with_container(nq) {
             return Some(k);
+        }
+        if q.caller_lang == Lang::Cpp && all.iter().any(|k| k.container == nq) {
+            return None;
         }
         // A `::`-qualified callee (`Type::method` / `module::func`) names a
         // concrete type or module.  When no local definition has
@@ -364,9 +366,11 @@ pub(in crate::taint::ssa_transfer) fn c_preproc_alternatives(
     arity: Option<usize>,
 ) -> Vec<FuncKey> {
     let select = |keys: &[&FuncKey]| {
-        let free = keys.iter().copied().filter(|k| k.container.is_empty());
-        let fits = crate::symbol::preferred_arity(arity, free.clone(), false);
-        free.filter(|k| fits(k)).cloned().collect()
+        keys.iter()
+            .copied()
+            .filter(|k| k.container.is_empty() && k.accepts_arity(arity))
+            .cloned()
+            .collect()
     };
     if let Some(res) = with_indexed_local_candidates(name, Lang::C, select) {
         return res;

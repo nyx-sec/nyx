@@ -54,7 +54,7 @@ pub(super) fn c_function_declarator(func_node: Node<'_>) -> Option<Node<'_>> {
 
 /// Only the last direct parameter may mark the function as variadic. Nested
 /// callback declarators and C++ template packs have their own parameter lists.
-pub(super) fn c_variadic_params<'a>(node: Node<'a>, lang: &str) -> Option<Node<'a>> {
+fn c_variadic_params<'a>(node: Node<'a>, lang: &str) -> Option<(Node<'a>, u32)> {
     if !matches!(lang, "c" | "cpp") {
         return None;
     }
@@ -64,8 +64,12 @@ pub(super) fn c_variadic_params<'a>(node: Node<'a>, lang: &str) -> Option<Node<'
         c_function_declarator(node)?
     };
     let params = decl.child_by_field_name("parameters")?;
+    if params.has_error() {
+        return None;
+    }
     let mut cursor = params.walk();
     let mut terminal_ellipsis = false;
+    let mut required = 0;
     for child in params
         .children(&mut cursor)
         .filter(|n| !n.is_extra() && n.fkind() != ")")
@@ -74,9 +78,24 @@ pub(super) fn c_variadic_params<'a>(node: Node<'a>, lang: &str) -> Option<Node<'
         if child.fkind() == "variadic_parameter_declaration" {
             return None;
         }
+        required += u32::from(child.fkind() == "parameter_declaration");
         terminal_ellipsis = matches!(child.fkind(), "variadic_parameter" | "...");
     }
-    terminal_ellipsis.then_some(params)
+    terminal_ellipsis.then_some((params, required))
+}
+
+type ParamMeta = (String, Option<TypeKind>, Vec<String>);
+
+pub(super) fn function_signature(
+    node: Node<'_>,
+    lang: &str,
+    code: &[u8],
+) -> (Vec<ParamMeta>, Option<u32>) {
+    if let Some((params, required)) = c_variadic_params(node, lang) {
+        (c_fixed_params(params, lang, code), Some(required))
+    } else {
+        (extract_param_meta(node, lang, code), None)
+    }
 }
 
 fn c_fixed_params(
@@ -172,9 +191,6 @@ pub(super) fn extract_param_meta<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<TypeKind>, Vec<String>)> {
-    if let Some(params) = c_variadic_params(func_node, lang) {
-        return c_fixed_params(params, lang, code);
-    }
     let cfg = param_config(lang);
     let mut out: Vec<(String, Option<TypeKind>, Vec<String>)> = Vec::new();
     // A FastAPI route binds its plain annotated formals from the request, so
@@ -355,9 +371,6 @@ pub(super) fn extract_param_meta<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<TypeKind>, Vec<String>)> {
-    if let Some(params) = c_variadic_params(func_node, lang) {
-        return c_fixed_params(params, lang, code);
-    }
     let cfg = param_config(lang);
     let mut out: Vec<(String, Option<TypeKind>, Vec<String>)> = Vec::new();
     // A FastAPI route binds its plain annotated formals from the request, so

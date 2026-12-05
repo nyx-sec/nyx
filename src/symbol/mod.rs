@@ -275,8 +275,9 @@ pub struct FuncKey {
     pub container: String,
     pub name: String,
     pub arity: Option<usize>,
-    /// A C-style ellipsis follows the fixed parameters counted by `arity`.
-    pub variadic: bool,
+    /// Minimum arguments for a C-style ellipsis. `arity` counts all fixed slots,
+    /// including trailing C++ parameters with defaults.
+    pub variadic_min_arity: Option<u32>,
     /// Numeric discriminator for same-name siblings (closures, duplicate defs).
     /// Typically the function node's start byte offset.
     pub disambig: Option<u32>,
@@ -303,8 +304,8 @@ struct FuncKeyData {
     container: String,
     name: String,
     arity: Option<usize>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    variadic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    variadic_min_arity: Option<u32>,
     #[serde(default)]
     disambig: Option<u32>,
     #[serde(default)]
@@ -322,7 +323,7 @@ impl From<FuncKeyData> for FuncKey {
             d.disambig,
             d.kind,
         )
-        .with_variadic(d.variadic)
+        .with_variadic_min_arity(d.variadic_min_arity)
     }
 }
 
@@ -334,7 +335,7 @@ impl From<FuncKey> for FuncKeyData {
             container: k.container,
             name: k.name,
             arity: k.arity,
-            variadic: k.variadic,
+            variadic_min_arity: k.variadic_min_arity,
             disambig: k.disambig,
             kind: k.kind,
         }
@@ -369,7 +370,7 @@ impl PartialEq for FuncKey {
         self.hash == other.hash
             && self.lang == other.lang
             && self.arity == other.arity
-            && self.variadic == other.variadic
+            && self.variadic_min_arity == other.variadic_min_arity
             && self.disambig == other.disambig
             && self.kind == other.kind
             && self.name == other.name
@@ -410,8 +411,8 @@ impl FuncKey {
         self.container.hash(&mut h);
         self.name.hash(&mut h);
         self.arity.hash(&mut h);
-        if self.variadic {
-            true.hash(&mut h);
+        if let Some(minimum) = self.variadic_min_arity {
+            minimum.hash(&mut h);
         }
         self.disambig.hash(&mut h);
         self.kind.hash(&mut h);
@@ -438,7 +439,7 @@ impl FuncKey {
             container: container.into(),
             name: name.into(),
             arity,
-            variadic: false,
+            variadic_min_arity: None,
             disambig,
             kind,
             hash: 0,
@@ -456,10 +457,11 @@ impl FuncKey {
     }
 
     /// Set the C-style variadic signature while preserving the cached hash.
-    pub fn with_variadic(mut self, variadic: bool) -> Self {
-        let variadic = variadic && matches!(self.lang, Lang::C | Lang::Cpp);
-        if self.variadic != variadic {
-            self.variadic = variadic;
+    pub fn with_variadic_min_arity(mut self, variadic_min_arity: Option<u32>) -> Self {
+        let variadic_min_arity =
+            variadic_min_arity.filter(|_| matches!(self.lang, Lang::C | Lang::Cpp));
+        if self.variadic_min_arity != variadic_min_arity {
+            self.variadic_min_arity = variadic_min_arity;
             self.recompute_hash();
         }
         self
@@ -468,9 +470,17 @@ impl FuncKey {
     /// Whether this signature accepts the positional arguments at a call.
     pub(crate) fn accepts_arity(&self, supplied: Option<usize>) -> bool {
         supplied.is_none_or(|n| {
-            self.arity
-                .is_some_and(|p| p == n || (self.variadic && p < n))
+            self.arity == Some(n) || self.variadic_min_arity.is_some_and(|min| min as usize <= n)
         })
+    }
+
+    pub(crate) fn accepts_arity_with_defaults(&self, supplied: Option<usize>, widen: bool) -> bool {
+        self.accepts_arity(supplied)
+            || (widen
+                && self.variadic_min_arity.is_none()
+                && supplied
+                    .zip(self.arity)
+                    .is_some_and(|(given, total)| given < total))
     }
 
     /// Set `namespace`, keeping the cached hash consistent.
@@ -525,31 +535,6 @@ impl FuncKey {
     }
 }
 
-/// Within one lookup scope, prefer a fixed overload that takes exactly this
-/// many arguments. C-style ellipses consume only arguments past the fixed slots.
-pub(crate) fn preferred_arity<'a>(
-    arity: Option<usize>,
-    scope: impl Iterator<Item = &'a FuncKey> + Clone,
-    allow_defaults: bool,
-) -> impl Fn(&FuncKey) -> bool {
-    move |key| {
-        if key.variadic
-            && arity.is_some()
-            && scope.clone().any(|other| {
-                !other.variadic && other.container == key.container && other.arity == arity
-            })
-        {
-            return false;
-        }
-        key.accepts_arity(arity)
-            || (allow_defaults
-                && !key.variadic
-                && arity
-                    .zip(key.arity)
-                    .is_some_and(|(given, declared)| given < declared))
-    }
-}
-
 impl fmt::Display for FuncKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}::{}::", self.lang, self.namespace)?;
@@ -559,7 +544,7 @@ impl fmt::Display for FuncKey {
         write!(f, "{}", self.name)?;
         if let Some(a) = self.arity {
             write!(f, "/{a}")?;
-            if self.variadic {
+            if self.variadic_min_arity.is_some() {
                 f.write_str("+")?;
             }
         }

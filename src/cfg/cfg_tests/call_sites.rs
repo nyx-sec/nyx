@@ -655,11 +655,11 @@ void fixed(void (*callback)(int, ...)) {}";
             .iter()
             .find(|(k, _)| k.name == "report")
             .unwrap();
-        assert!(key.variadic);
+        assert_eq!(key.variadic_min_arity, Some(2));
         assert_eq!(key.arity, Some(2));
         assert_eq!(summary.param_names[1], "line");
         let fixed = cfg.summaries.keys().find(|k| k.name == "fixed").unwrap();
-        assert!(!fixed.variadic);
+        assert!(fixed.variadic_min_arity.is_none());
     }
 }
 
@@ -670,11 +670,11 @@ fn c_variadic_cpp_template_pack_is_not_a_c_ellipsis() {
                  auto reader = [](int choice, ...) { return choice; };";
     let cfg = parse_to_file_cfg(src, "cpp", tree_sitter_cpp::LANGUAGE.into());
     let key = |name| cfg.summaries.iter().find(|(k, _)| k.name == name).unwrap();
-    assert!(!key("collect").0.variadic);
+    assert!(key("collect").0.variadic_min_arity.is_none());
     assert_eq!(key("passing").1.param_names, ["number"]);
     assert!(
         cfg.summaries
             .iter()
-            .any(|(k, s)| k.variadic && s.param_names == ["choice"])
+            .any(|(k, s)| k.variadic_min_arity == Some(1) && s.param_names == ["choice"])
     );
 }

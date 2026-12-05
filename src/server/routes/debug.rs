@@ -345,7 +345,7 @@ fn load_global_summaries_from_pool(
         container,
         disambig,
         kind,
-        variadic,
+        variadic_min_arity,
         summary,
     ) in ssa_rows
     {
@@ -367,7 +367,7 @@ fn load_global_summaries_from_pool(
             disambig,
             kind,
         )
-        .with_variadic(variadic);
+        .with_variadic_min_arity(variadic_min_arity);
         global.insert_ssa(key, summary);
     }
 
@@ -435,7 +435,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
-                    false,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],
@@ -484,7 +484,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
-                    false,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],
@@ -729,7 +729,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
-                    false,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],
@@ -778,7 +778,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
-                    false,
+                    None,
                     SsaFuncSummary {
                         param_to_return: vec![],
                         param_to_sink: vec![],

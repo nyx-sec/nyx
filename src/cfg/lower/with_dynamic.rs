@@ -1118,7 +1118,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
 
             let is_anon = is_anon_fn_name(&fn_name);
-            let param_meta = extract_param_meta(ast, lang, code);
+            let (param_meta, variadic_min_arity) = params::function_signature(ast, lang, code);
             let param_count = param_meta.len();
             let param_names: Vec<String> = param_meta.iter().map(|(n, _, _)| n.clone()).collect();
             let param_types: Vec<Option<crate::ssa::type_facts::TypeKind>> =
@@ -1403,7 +1403,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                 fn_disambig,
                 fn_kind,
             )
-            .with_variadic(params::c_variadic_params(ast, lang).is_some());
+            .with_variadic_min_arity(variadic_min_arity);
             let body_func_key = key.clone();
             summaries.insert(
                 key,

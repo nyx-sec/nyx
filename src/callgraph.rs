@@ -630,7 +630,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     Some(container),
                     leaf,
                 );
-                let fits = crate::symbol::preferred_arity(arity_hint, widened.iter(), false);
+                let fits = |k: &FuncKey| k.accepts_arity(arity_hint);
                 let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
@@ -931,7 +931,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     Some(container),
                     leaf,
                 );
-                let fits = crate::symbol::preferred_arity(arity_hint, widened.iter(), false);
+                let fits = |k: &FuncKey| k.accepts_arity(arity_hint);
                 let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {

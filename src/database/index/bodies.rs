@@ -2,7 +2,7 @@ use super::Indexer;
 use crate::errors::{NyxError, NyxResult};
 
 /// One `ssa_function_bodies` row as the write paths take it:
-/// `(name, arity, lang, namespace, container, disambig, kind, variadic, body)`.
+/// `(name, arity, lang, namespace, container, disambig, kind, variadic_min_arity, body)`.
 pub type SsaBodyRow = (
     String,
     usize,
@@ -11,7 +11,7 @@ pub type SsaBodyRow = (
     String,
     Option<u32>,
     crate::symbol::FuncKind,
-    bool,
+    Option<u32>,
     crate::summary::EncodedBody,
 );
 
@@ -39,7 +39,7 @@ pub fn encode_ssa_body_rows(
                 key.container,
                 key.disambig,
                 key.kind,
-                key.variadic,
+                key.variadic_min_arity,
                 encoded,
             ))
         })
@@ -47,7 +47,7 @@ pub fn encode_ssa_body_rows(
 }
 
 /// A loaded `ssa_function_bodies` row:
-/// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic, body)`.
+/// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, body)`.
 pub type SsaBodyLoadRow<B> = (
     String,
     String,
@@ -57,7 +57,7 @@ pub type SsaBodyLoadRow<B> = (
     String,
     Option<u32>,
     crate::symbol::FuncKind,
-    bool,
+    Option<u32>,
     B,
 );
 
@@ -65,7 +65,7 @@ impl Indexer {
     /// Load every SSA callee body for this project, decoded.
     ///
     /// Returns rows with full metadata for `FuncKey` reconstruction:
-    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic, CalleeSsaBody)`.
+    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic_min_arity, CalleeSsaBody)`.
     /// Rows whose body does not decode are skipped with a warning.
     pub fn load_all_ssa_bodies(
         &self,
@@ -75,13 +75,33 @@ impl Indexer {
         Ok(rows
             .into_par_iter()
             .filter_map(
-                |(fp, name, lang, arity, ns, container, disambig, kind, variadic, body)| {
+                |(
+                    fp,
+                    name,
+                    lang,
+                    arity,
+                    ns,
+                    container,
+                    disambig,
+                    kind,
+                    variadic_min_arity,
+                    body,
+                )| {
                     body.decode()
                         .map_err(|e| tracing::warn!("failed to deserialize SSA body: {e}"))
                         .ok()
                         .map(|b| {
                             (
-                                fp, name, lang, arity, ns, container, disambig, kind, variadic, b,
+                                fp,
+                                name,
+                                lang,
+                                arity,
+                                ns,
+                                container,
+                                disambig,
+                                kind,
+                                variadic_min_arity,
+                                b,
                             )
                         })
                 },
@@ -97,7 +117,7 @@ impl Indexer {
     ) -> NyxResult<Vec<SsaBodyLoadRow<crate::summary::EncodedBody>>> {
         let mut stmt = self.c().prepare(
             "SELECT file_path, name, lang, arity, namespace, container, disambig,
-                    kind, body, param_count, block_count, body_fp, shape_fp, variadic
+                    kind, body, param_count, block_count, body_fp, shape_fp, NULLIF(variadic_min_arity, -1)
              FROM ssa_function_bodies WHERE project = ?1",
         )?;
         let rows = stmt
@@ -111,7 +131,7 @@ impl Indexer {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<i64>>(6)?.map(|d| d as u32),
                     crate::symbol::FuncKind::from_slug(&row.get::<_, String>(7)?),
-                    row.get::<_, bool>(13)?,
+                    row.get::<_, Option<u32>>(13)?,
                     crate::summary::EncodedBody {
                         bytes: row.get::<_, Vec<u8>>(8)?,
                         param_count: row.get::<_, i64>(9)? as usize,

@@ -13,7 +13,7 @@ type SummaryRow<S> = (
     String,
     Option<u32>,
     crate::symbol::FuncKind,
-    bool,
+    Option<u32>,
     S,
 );
 
@@ -35,8 +35,8 @@ impl FileCacheWrite<'_> {
         let mut stmt = self.tx.prepare(
             "INSERT OR REPLACE INTO function_summaries
                 (project, file_path, file_hash, name, arity, lang,
-                 container, disambig, kind, summary, entry_kind, updated_at, variadic)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 container, disambig, kind, summary, entry_kind, updated_at, variadic_min_arity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE(?13, -1))",
         )?;
 
         for s in summaries {
@@ -61,7 +61,7 @@ impl FileCacheWrite<'_> {
                 json,
                 entry_kind_sql,
                 self.now,
-                s.variadic
+                s.variadic_min_arity
             ])?;
         }
         Ok(())
@@ -79,12 +79,21 @@ impl FileCacheWrite<'_> {
             let mut stmt = self.tx.prepare(
                 "INSERT OR REPLACE INTO ssa_function_summaries
                     (project, file_path, file_hash, name, arity, lang, namespace,
-                     container, disambig, kind, summary, entry_kind, updated_at, variadic)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     container, disambig, kind, summary, entry_kind, updated_at, variadic_min_arity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, COALESCE(?14, -1))",
             )?;
 
-            for (name, arity, lang, namespace, container, disambig, kind, variadic, summary) in
-                summaries
+            for (
+                name,
+                arity,
+                lang,
+                namespace,
+                container,
+                disambig,
+                kind,
+                variadic_min_arity,
+                summary,
+            ) in summaries
             {
                 let json = serde_json::to_string(summary)
                     .map_err(|e| NyxError::Msg(format!("SSA summary serialise: {e}")))?;
@@ -108,7 +117,7 @@ impl FileCacheWrite<'_> {
                     json,
                     entry_kind_sql,
                     self.now,
-                    variadic
+                    variadic_min_arity
                 ])?;
             }
         }
@@ -125,12 +134,22 @@ impl FileCacheWrite<'_> {
                 "INSERT OR REPLACE INTO ssa_function_bodies
                     (project, file_path, file_hash, name, arity, lang, namespace,
                      container, disambig, kind, body, param_count, block_count,
-                     body_fp, shape_fp, updated_at, variadic)
+                     body_fp, shape_fp, updated_at, variadic_min_arity)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                         ?14, ?15, ?16, ?17)",
+                         ?14, ?15, ?16, COALESCE(?17, -1))",
             )?;
 
-            for (name, arity, lang, namespace, container, disambig, kind, variadic, body) in bodies
+            for (
+                name,
+                arity,
+                lang,
+                namespace,
+                container,
+                disambig,
+                kind,
+                variadic_min_arity,
+                body,
+            ) in bodies
             {
                 stmt.execute(params![
                     self.project,
@@ -149,7 +168,7 @@ impl FileCacheWrite<'_> {
                     body.fp as i64,
                     body.shape_fp as i64,
                     self.now,
-                    variadic
+                    variadic_min_arity
                 ])?;
             }
         }
@@ -168,12 +187,21 @@ impl FileCacheWrite<'_> {
         let mut stmt = self.tx.prepare(
             "INSERT OR REPLACE INTO auth_check_summaries
                 (project, file_path, file_hash, name, arity, lang, namespace,
-                 container, disambig, kind, summary, updated_at, variadic)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 container, disambig, kind, summary, updated_at, variadic_min_arity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, COALESCE(?13, -1))",
         )?;
 
-        for (name, arity, lang, namespace, container, disambig, kind, variadic, summary) in
-            summaries
+        for (
+            name,
+            arity,
+            lang,
+            namespace,
+            container,
+            disambig,
+            kind,
+            variadic_min_arity,
+            summary,
+        ) in summaries
         {
             let json = serde_json::to_string(summary)
                 .map_err(|e| NyxError::Msg(format!("auth summary serialise: {e}")))?;
@@ -191,7 +219,7 @@ impl FileCacheWrite<'_> {
                 kind.as_str(),
                 json,
                 self.now,
-                variadic
+                variadic_min_arity
             ])?;
         }
         Ok(())
@@ -235,7 +263,7 @@ impl Indexer {
     /// Atomically replace all SSA function summaries for a single file.
     ///
     /// The input tuple is
-    /// `(name, arity, lang, namespace, container, disambig, kind, variadic, summary)`, matching the fields required to reconstruct a full [`crate::symbol::FuncKey`]
+    /// `(name, arity, lang, namespace, container, disambig, kind, variadic_min_arity, summary)`, matching the fields required to reconstruct a full [`crate::symbol::FuncKey`]
     /// on load.
     pub fn replace_ssa_summaries_for_file(
         &mut self,
@@ -249,7 +277,7 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
-            bool,
+            Option<u32>,
             crate::summary::ssa_summary::SsaFuncSummary,
         )],
     ) -> NyxResult<()> {
@@ -266,7 +294,7 @@ impl Indexer {
     /// large SSA structures, and bincode's positional format trips
     /// over the `#[serde(skip_serializing_if = ...)]` attributes
     /// scattered through `OptimizeResult` and friends.
-    /// Input tuple: `(name, arity, lang, namespace, container, disambig, kind, variadic, body)`.
+    /// Input tuple: `(name, arity, lang, namespace, container, disambig, kind, variadic_min_arity, body)`.
     pub fn replace_ssa_bodies_for_file(
         &mut self,
         file_path: &Path,
@@ -281,7 +309,7 @@ impl Indexer {
     /// Atomically replace all `AuthCheckSummary` rows for a single file.
     ///
     /// Mirrors [`Self::replace_ssa_summaries_for_file`].  Each input tuple
-    /// is `(name, arity, lang, namespace, container, disambig, kind, variadic, summary)`,
+    /// is `(name, arity, lang, namespace, container, disambig, kind, variadic_min_arity, summary)`,
     /// the full identity needed to reconstruct the callee's
     /// [`crate::symbol::FuncKey`] on load.
     pub fn replace_auth_summaries_for_file(
@@ -296,7 +324,7 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
-            bool,
+            Option<u32>,
             crate::auth_analysis::model::AuthCheckSummary,
         )],
     ) -> NyxResult<()> {
@@ -323,7 +351,7 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
-            bool,
+            Option<u32>,
             crate::summary::ssa_summary::SsaFuncSummary,
         )],
         ssa_bodies: &[SsaBodyRow],
@@ -335,7 +363,7 @@ impl Indexer {
             String,
             Option<u32>,
             crate::symbol::FuncKind,
-            bool,
+            Option<u32>,
             crate::auth_analysis::model::AuthCheckSummary,
         )],
         cross_package_imports: Option<(

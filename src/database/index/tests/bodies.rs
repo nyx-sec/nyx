@@ -91,7 +91,7 @@ pub(super) fn encoded_body_rows(rows: &[DecodedBodyRow]) -> Vec<index::SsaBodyRo
                 c.clone(),
                 *d,
                 *k,
-                false,
+                None,
                 crate::summary::EncodedBody::encode(body).unwrap(),
             )
         })

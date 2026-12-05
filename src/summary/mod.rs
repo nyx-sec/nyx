@@ -323,8 +323,9 @@ pub struct FuncSummary {
     /// Total number of parameters (including `self`/`&self` for methods).
     pub param_count: usize,
 
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub variadic: bool,
+    /// Minimum supplied arguments for a C-style variadic declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variadic_min_arity: Option<u32>,
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
@@ -503,8 +504,9 @@ pub struct FuncSummary {
     /// Total number of parameters (including `self`/`&self` for methods).
     pub param_count: usize,
 
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub variadic: bool,
+    /// Minimum supplied arguments for a C-style variadic declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variadic_min_arity: Option<u32>,
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
@@ -708,7 +710,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
-        .with_variadic(self.variadic)
+        .with_variadic_min_arity(self.variadic_min_arity)
     }
 
     /// Phase-04 [`FuncKey`] builder that consults a project-wide
@@ -734,7 +736,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
-        .with_variadic(self.variadic)
+        .with_variadic_min_arity(self.variadic_min_arity)
     }
 }
 
@@ -1248,6 +1250,7 @@ fn canonical_key_order(a: &FuncKey, b: &FuncKey) -> std::cmp::Ordering {
         &'k str,
         Option<usize>,
         Option<u32>,
+        Option<u32>,
         u8,
         u8,
     );
@@ -1257,6 +1260,7 @@ fn canonical_key_order(a: &FuncKey, b: &FuncKey) -> std::cmp::Ordering {
             k.container.as_str(),
             k.name.as_str(),
             k.arity,
+            k.variadic_min_arity,
             k.disambig,
             k.kind as u8,
             k.lang as u8,
@@ -1828,7 +1832,7 @@ impl GlobalSummaries {
                 && k.container == key.container
                 && k.name == key.name
                 && k.arity == key.arity
-                && k.variadic == key.variadic
+                && k.variadic_min_arity == key.variadic_min_arity
                 && k.kind == key.kind
         });
         let first = matches.next()?;
@@ -2596,13 +2600,13 @@ impl GlobalSummaries {
                         &key.namespace,
                         &key.container,
                         &key.arity,
-                        &key.variadic,
+                        &key.variadic_min_arity,
                         &key.disambig,
                     ) < (
                         &bk.namespace,
                         &bk.container,
                         &bk.arity,
-                        &bk.variadic,
+                        &bk.variadic_min_arity,
                         &bk.disambig,
                     )
                 }
@@ -3075,6 +3079,19 @@ impl GlobalSummaries {
             if let Some(key) = self.qualified_unique(q, nq) {
                 return Resolved(key);
             }
+            // An unresolved C++ overload set in this class cannot name a
+            // free function outside it. Arity alone cannot rank conversions.
+            if lang == Lang::Cpp {
+                let qualified = self.keys_qualified(lang, &format!("{nq}::{}", q.name));
+                if !qualified.is_empty() {
+                    let fits = |k: &FuncKey| k.accepts_arity(q.arity);
+                    return if tally(qualified, fits).0 == 0 {
+                        NotFound
+                    } else {
+                        Ambiguous(gather(qualified, &fits))
+                    };
+                }
+            }
             // A `::`-qualified callee names a concrete type or module.  With
             // no summary in that container it is an external associated
             // function (stdlib / third-party crate) or a module-path free
@@ -3088,12 +3105,7 @@ impl GlobalSummaries {
             // to the caller-container step below.
             if !matches!(nq, "Self" | "self") {
                 let leaf = self.keys_same_lang(lang, q.name);
-                let free_arity = crate::symbol::preferred_arity(
-                    q.arity,
-                    leaf.iter().filter(|k| k.container.is_empty()),
-                    false,
-                );
-                let is_free = |k: &FuncKey| k.container.is_empty() && free_arity(k);
+                let is_free = |k: &FuncKey| k.container.is_empty() && k.accepts_arity(q.arity);
                 let (free, first) = tally(leaf, is_free);
                 return match (free, first) {
                     (1, Some(only)) => Resolved(only),
@@ -3167,21 +3179,17 @@ impl GlobalSummaries {
             |keys, keep: &dyn Fn(&FuncKey) -> bool| gather_candidates(want_candidates, keys, keep);
 
         // ── Step 4: same-namespace unique leaf ──────────────────────
-        let allow_defaults = q.arity.is_some()
-            && q.caller_lang.allows_under_application()
-            && !all.iter().any(|k| k.accepts_arity(q.arity));
-        let in_arity = crate::symbol::preferred_arity(q.arity, all.iter(), allow_defaults);
-        let (arity_n, arity_first) = tally(all, &in_arity);
+        let (mut arity_n, mut arity_first) = tally(all, |k| k.accepts_arity(q.arity));
+        let allow_defaults =
+            arity_n == 0 && q.arity.is_some() && q.caller_lang.allows_under_application();
+        let in_arity = |k: &FuncKey| k.accepts_arity_with_defaults(q.arity, allow_defaults);
+        if allow_defaults {
+            (arity_n, arity_first) = tally(all, in_arity);
+        }
         if arity_n == 0 {
             return NotFound;
         }
-        let same_namespace = |k: &FuncKey| k.namespace == q.caller_namespace;
-        let local_arity = crate::symbol::preferred_arity(
-            q.arity,
-            all.iter().filter(|k| same_namespace(k)),
-            allow_defaults,
-        );
-        let in_caller_ns = |k: &FuncKey| same_namespace(k) && local_arity(k);
+        let in_caller_ns = |k: &FuncKey| k.namespace == q.caller_namespace && in_arity(k);
         let (same_ns_n, same_ns_first) = tally(all, in_caller_ns);
         if same_ns_n == 1
             && let Some(only) = same_ns_first
@@ -3252,8 +3260,8 @@ impl GlobalSummaries {
         }
         let qual = format!("{container}::{}", q.name);
         let keys = self.keys_qualified(q.caller_lang, &qual);
-        let fits = crate::symbol::preferred_arity(q.arity, keys.iter(), false);
-        match tally(keys, &fits) {
+        let fits = |k: &FuncKey| k.accepts_arity(q.arity);
+        match tally(keys, fits) {
             (0, _) => None,
             (1, first) => first,
             _ => match tally(keys, |k| fits(k) && k.namespace == q.caller_namespace) {
@@ -3271,7 +3279,9 @@ impl GlobalSummaries {
             let a = q.arity?;
             let qual = format!("{sup}::{}", q.name);
             let keys = self.keys_qualified(q.caller_lang, &qual);
-            match tally(keys, |k| !k.variadic && matches!(k.arity, Some(p) if p > a)) {
+            match tally(keys, |k| {
+                k.variadic_min_arity.is_none() && matches!(k.arity, Some(p) if p > a)
+            }) {
                 (1, only) => only,
                 _ => None,
             }
@@ -3613,9 +3623,8 @@ impl GlobalSummaries {
         let qualified_lookup = |container: &str| -> Vec<FuncKey> {
             let qual = format!("{container}::{}", q.name);
             let keys = self.keys_qualified(q.caller_lang, &qual);
-            let arity_matches = crate::symbol::preferred_arity(q.arity, keys.iter(), false);
             keys.iter()
-                .filter(|k| self.by_key.contains_key(*k) && arity_matches(k))
+                .filter(|k| self.by_key.contains_key(*k) && k.accepts_arity(q.arity))
                 .cloned()
                 .collect()
         };
@@ -4149,16 +4158,16 @@ mod arity_leniency_tests {
     }
 
     #[test]
-    fn c_variadic_resolution_respects_scope_and_overload_rank() {
+    fn c_variadic_resolution_respects_scope_and_overload_ambiguity() {
         let mut gs = GlobalSummaries::new();
-        let mut add = |owner: &str, fixed: usize, variadic: bool| {
+        let mut add = |owner: &str, fixed: usize, is_variadic: bool| {
             let s = FuncSummary {
                 name: "report".into(),
                 file_path: "reports.cpp".into(),
                 lang: "cpp".into(),
                 container: owner.into(),
                 param_count: fixed,
-                variadic,
+                variadic_min_arity: is_variadic.then_some(fixed as u32),
                 ..Default::default()
             };
             let key = s.func_key(None);
@@ -4166,7 +4175,7 @@ mod arity_leniency_tests {
             key
         };
         let variadic = add("Report", 1, true);
-        let fixed = add("Report", 2, false);
+        add("Report", 2, false);
         let other = add("Other", 3, false);
         let free = add("", 1, true);
         assert_eq!(
@@ -4189,7 +4198,7 @@ mod arity_leniency_tests {
                 receiver_class: None,
             })
         };
-        assert_eq!(query("Report", 2), Some(fixed));
+        assert_eq!(query("Report", 2), None);
         assert_eq!(query("Report", 3), Some(variadic.clone()));
         assert_eq!(query("Report", 1), Some(variadic));
         assert_eq!(query("Report", 0), None);

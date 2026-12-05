@@ -285,7 +285,7 @@ pub fn scan_with_index_parallel_observer(
                                             key.container,
                                             key.disambig,
                                             key.kind,
-                                            key.variadic,
+                                            key.variadic_min_arity,
                                             sum,
                                         )
                                     })
@@ -303,7 +303,7 @@ pub fn scan_with_index_parallel_observer(
                                             key.container,
                                             key.disambig,
                                             key.kind,
-                                            key.variadic,
+                                            key.variadic_min_arity,
                                             sum,
                                         )
                                     })
@@ -444,7 +444,7 @@ pub fn scan_with_index_parallel_observer(
                 container,
                 disambig,
                 kind,
-                variadic,
+                variadic_min_arity,
                 ssa_sum,
             ) in ssa_rows
             {
@@ -473,7 +473,7 @@ pub fn scan_with_index_parallel_observer(
                     disambig,
                     kind,
                 )
-                .with_variadic(variadic);
+                .with_variadic_min_arity(variadic_min_arity);
                 gs.insert_ssa(key, ssa_sum);
             }
         }
@@ -511,7 +511,7 @@ pub fn scan_with_index_parallel_observer(
                         container,
                         disambig,
                         kind,
-                        variadic,
+                        variadic_min_arity,
                         body,
                     ) in body_rows
                     {
@@ -539,7 +539,7 @@ pub fn scan_with_index_parallel_observer(
                             disambig,
                             kind,
                         )
-                        .with_variadic(variadic);
+                        .with_variadic_min_arity(variadic_min_arity);
                         gs.insert_encoded_body(key, body);
                     }
                     count
@@ -571,7 +571,7 @@ pub fn scan_with_index_parallel_observer(
                 container,
                 disambig,
                 kind,
-                variadic,
+                variadic_min_arity,
                 auth_sum,
             ) in auth_rows
             {
@@ -599,7 +599,7 @@ pub fn scan_with_index_parallel_observer(
                     disambig,
                     kind,
                 )
-                .with_variadic(variadic);
+                .with_variadic_min_arity(variadic_min_arity);
                 gs.insert_auth(key, auth_sum);
             }
         }

@@ -284,7 +284,8 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
             (!info.call.arg_uses.is_empty() || args.is_empty()).then_some(info.call.arg_uses.len())
         })
     };
-    let intra_key = intra_key.filter(|k| !c_call || !k.variadic || k.accepts_arity(positional()));
+    let intra_key = intra_key
+        .filter(|k| !c_call || k.variadic_min_arity.is_none() || k.accepts_arity(positional()));
 
     let intra_body = intra_key
         .as_ref()
@@ -428,7 +429,7 @@ pub(in crate::taint::ssa_transfer) fn inline_analyse_callee_with_seeds(
 
     // SSA can append synthetic Param instructions for globals. A variadic
     // argument cannot seed one of those or participate in callback binding.
-    let args = if callee_key.variadic {
+    let args = if callee_key.variadic_min_arity.is_some() {
         &args[..args.len().min(callee_body.param_count)]
     } else {
         args
