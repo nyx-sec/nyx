@@ -898,3 +898,27 @@ fn go_binders_are_output_param_sources() {
     );
     assert_eq!(output_param_source_positions("go", "c.Query"), None);
 }
+
+#[test]
+fn fetched_response_body_is_remote_content() {
+    // Response sources carry the HTML cap alone, whatever the client or
+    // helper is called.
+    for callee in ["fetch", "axios.request", "api.getQueryResults"] {
+        assert_eq!(
+            infer_source_kind(Cap::REMOTE_CONTENT, callee),
+            SourceKind::RemoteContent,
+            "{callee}"
+        );
+    }
+    assert_ne!(
+        infer_source_kind(Cap::HTML_ESCAPE, "custom"),
+        SourceKind::RemoteContent
+    );
+    // Flask's raw query string still carries its request origin.
+    assert_eq!(
+        infer_source_kind(Cap::HTML_ESCAPE, "request.query_string"),
+        SourceKind::UserInput
+    );
+    assert_eq!(infer_source_kind(Cap::all(), "fetch"), SourceKind::Unknown);
+    assert_eq!(SourceKind::RemoteContent.sensitivity(), Sensitivity::Plain);
+}

@@ -107,6 +107,23 @@ fn orm_gate(tk: TypeKind) -> Option<TypeKind> {
     }
 }
 
+/// An HTTP client package's instance factory (`axios.create(...)`,
+/// `ky.create(...)`, `ky.extend(...)`) whose receiver the active file binds
+/// to that package by an import or `require`.  The instance sends requests
+/// like the package, so its verbs resolve to the `HttpClient.<verb>`
+/// response source.
+fn js_http_client_factory(callee: &str) -> bool {
+    let Some((head, method)) = callee.split_once('.') else {
+        return false;
+    };
+    file_import_path(head).is_some_and(|module| {
+        matches!(
+            (module.as_str(), method),
+            ("axios", "create") | ("ky", "create" | "extend")
+        )
+    })
+}
+
 /// Inferred type kind for an SSA value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(dead_code)] // All variants are part of the public API
@@ -907,6 +924,7 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // `elementsMap.get(id)`, `origIdToDuplicateId.get(...)`,
                 // `groupIdMapForOperation.set(...)` shapes).
                 "Map" | "Set" | "WeakMap" | "WeakSet" | "Array" => Some(TypeKind::LocalCollection),
+                "create" | "extend" if js_http_client_factory(callee) => Some(TypeKind::HttpClient),
                 // ldapjs client factory: `ldap.createClient({ url: '…' })` returns
                 // a Client whose `search(base, opts, cb)` is an LDAP injection
                 // sink.  Match the qualified callee text rather than the bare

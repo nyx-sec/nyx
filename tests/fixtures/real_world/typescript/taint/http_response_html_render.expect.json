@@ -1,0 +1,41 @@
+{
+  "description": "React server components render fetched CMS articles: bodies from another origin passed to dangerouslySetInnerHTML are reported, a title rendered as JSX text and an article from the site's own API are not.",
+  "tags": [
+    "taint",
+    "xss",
+    "remote-content",
+    "react"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        7,
+        7
+      ],
+      "notes": "ky response body, URL built with encodeURIComponent"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        13,
+        13
+      ],
+      "notes": "awaited fetch then res.json()"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        16,
+        25
+      ],
+      "notes": "JSX text child is escaped; a relative URL stays on the site's origin"
+    }
+  ]
+}

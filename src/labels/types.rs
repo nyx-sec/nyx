@@ -64,6 +64,12 @@ pub enum LabelGate {
         modules: &'static [&'static str],
         local_names: &'static [&'static str],
     },
+    /// Always satisfied.  The rule is gated only so it applies in the CFG
+    /// post-pass, after the builder has picked each node's callee: a label
+    /// that must not steer that choice (the global `fetch` response
+    /// source, whose node is still rebound to the URL sink at the head of
+    /// a `.then` chain) uses it.
+    Always,
 }
 
 /// A label rule that only fires when its [`LabelGate`] is satisfied at the
@@ -347,6 +353,8 @@ bitflags! {
         const TRUST_BOUNDARY = 1 << 21;
         /// Request input controls MongoDB query structure.
         const NOSQL_QUERY = 1 << 23;
+        /// Origin tag for HTTP response sources. No sink requires this bit.
+        const RESPONSE_ORIGIN      = 1 << 24;
     }
 }
 

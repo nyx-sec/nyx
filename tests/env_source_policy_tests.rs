@@ -16,6 +16,7 @@ mod common;
 
 use common::scan_fixture_dir;
 use nyx_scanner::commands::scan::Diag;
+use nyx_scanner::labels::SourceKind;
 use nyx_scanner::utils::analysis_options::{self, AnalysisOptions, EnvSourcePolicy};
 use nyx_scanner::utils::config::AnalysisMode;
 use std::path::{Path, PathBuf};
@@ -62,9 +63,49 @@ fn flows_by_extension(diags: &[Diag], stem: &str, ext: &str) -> usize {
         .count()
 }
 
+/// Source attribution at the DOM writes in response_config.js.
+fn response_origins(diags: &[Diag], line: usize) -> Vec<SourceKind> {
+    taint_flows(diags, "response_config")
+        .into_iter()
+        .filter(|diag| diag.line == line)
+        .filter_map(|diag| diag.evidence.as_ref()?.source_kind)
+        .collect()
+}
+
+fn assert_response_urls(diags: &[Diag]) {
+    let calls = taint_flows(diags, "response_url_calls");
+    let sources = |line| {
+        calls
+            .iter()
+            .filter(|d| d.line == line)
+            .filter_map(|d| d.evidence.as_ref()?.source_kind)
+            .collect::<Vec<_>>()
+    };
+    for site in [8, 13, 18, 40, 63] {
+        assert!(
+            sources(site).is_empty(),
+            "unexpected source at line {site}: {:?}",
+            sources(site)
+        );
+    }
+    assert_eq!(sources(45), [SourceKind::UserInput]);
+    assert!(sources(57).contains(&SourceKind::UserInput));
+    for site in [23, 30, 51] {
+        assert_eq!(sources(site), [SourceKind::RemoteContent], "line {site}");
+    }
+}
+
 #[test]
 fn attacker_policy_reports_every_environment_read() {
     let diags = scan_under(EnvSourcePolicy::Attacker);
+    assert_response_urls(&diags);
+    assert!(response_origins(&diags, 7).contains(&SourceKind::EnvironmentConfig));
+    let mixed = response_origins(&diags, 14);
+    assert!(mixed.contains(&SourceKind::EnvironmentConfig));
+    assert!(mixed.contains(&SourceKind::RemoteContent));
+    let imported = response_origins(&diags, 35);
+    assert!(imported.contains(&SourceKind::EnvironmentConfig));
+    assert!(imported.contains(&SourceKind::RemoteContent));
     for ext in EXTENSIONS {
         assert!(
             flows_by_extension(&diags, "operator_read", ext) > 0,
@@ -81,6 +122,30 @@ fn attacker_policy_reports_every_environment_read() {
 #[test]
 fn operator_policy_reports_only_request_filled_reads() {
     let diags = scan_under(EnvSourcePolicy::Operator);
+    assert_response_urls(&diags);
+    for line in [7, 14, 21, 35] {
+        assert_eq!(
+            response_origins(&diags, line),
+            [SourceKind::RemoteContent],
+            "line {line}"
+        );
+    }
+    assert_eq!(response_origins(&diags, 28), [SourceKind::UserInput]);
+    let body_only = taint_flows(&diags, "response_config")
+        .into_iter()
+        .find(|diag| diag.line == 21)
+        .unwrap();
+    assert_eq!(
+        body_only
+            .evidence
+            .as_ref()
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap()
+            .line,
+        19
+    );
     for ext in EXTENSIONS {
         assert_eq!(
             flows_by_extension(&diags, "operator_read", ext),

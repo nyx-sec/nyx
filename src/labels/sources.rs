@@ -111,6 +111,10 @@ pub enum SourceKind {
     Database,
     /// Caught exception, may carry user-controlled data
     CaughtException,
+    /// Body of a response an HTTP client fetched (`fetch`, axios, ky).
+    /// Whoever wrote the data the server returns chose it, so it is a
+    /// source for HTML output only (see [`Cap::REMOTE_CONTENT`]).
+    RemoteContent,
     /// Could not determine, treat conservatively
     Unknown,
 }
@@ -172,6 +176,14 @@ impl Cap {
         .difference(Cap::CODE_EXEC)
         .difference(Cap::DESERIALIZE)
         .difference(Cap::XXE);
+
+    /// Capabilities of a response body an HTTP client fetched.  The page
+    /// renders markup whoever wrote the served data chose, so the body is
+    /// a source for HTML output.  The program picked the request itself, so
+    /// the same value used as a URL, query, path or command is not
+    /// attacker input. The origin tag distinguishes the label from ordinary
+    /// HTML-only sources, including runtime labels.
+    pub const REMOTE_CONTENT: Cap = Cap::HTML_ESCAPE.union(Cap::RESPONSE_ORIGIN);
 }
 
 impl SourceKind {
@@ -181,8 +193,9 @@ impl SourceKind {
         match self {
             // Plain user-controlled input, the user already has the data,
             // surfacing it back to them via an outbound request is not a
-            // disclosure.
-            SourceKind::UserInput => Sensitivity::Plain,
+            // disclosure.  A fetched response body is served to the page
+            // that asked for it, no secret either.
+            SourceKind::UserInput | SourceKind::RemoteContent => Sensitivity::Plain,
             // Operator-bound state, leaking these via an outbound request
             // is a real cross-boundary disclosure.
             SourceKind::Cookie
@@ -203,6 +216,13 @@ impl SourceKind {
 /// Infer the source kind from capabilities and callee name.
 pub fn infer_source_kind(caps: Cap, callee: &str) -> SourceKind {
     let cl = callee.to_ascii_lowercase();
+
+    // The response label carries its own origin tag. The check
+    // comes first because client and helper names (`axios.request`,
+    // `getQueryResults`) would otherwise read as request input.
+    if caps == Cap::REMOTE_CONTENT {
+        return SourceKind::RemoteContent;
+    }
 
     // Cookie / Header are checked *before* the generic user-input bucket
     // because they imply higher sensitivity (auth material, session ids).
@@ -342,6 +362,7 @@ pub fn severity_for_source_kind(kind: SourceKind) -> crate::patterns::Severity {
         SourceKind::FileSystem => crate::patterns::Severity::Medium,
         SourceKind::Database => crate::patterns::Severity::Medium,
         SourceKind::CaughtException => crate::patterns::Severity::Medium,
+        SourceKind::RemoteContent => crate::patterns::Severity::Medium,
         SourceKind::Unknown => crate::patterns::Severity::High,
     }
 }

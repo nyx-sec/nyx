@@ -322,7 +322,13 @@ pub(super) fn transfer_call(
         && (callee == "append" || info.call.outer_callee.as_deref() == Some("append"));
     let caller_func_for_chain = info.ast.enclosing_func.as_deref().unwrap_or("");
     let mut chain_wrapper_sanitizer_caps = Cap::empty();
-    if !info.arg_callees.is_empty() && (has_source_label || go_append_chain) {
+    // A fetched response body is the call's own result, not a value inside
+    // one of its arguments: a sanitizer in the URL
+    // (`fetch(base + encodeURIComponent(id))`) does not touch it.
+    let own_response_source = info.call.outer_callee.is_none() && only_remote_content_source(info);
+    if !info.arg_callees.is_empty()
+        && ((has_source_label && !own_response_source) || go_append_chain)
+    {
         let source_arg_pos = info
             .arg_callees
             .iter()
@@ -753,7 +759,21 @@ pub(super) fn transfer_call(
     // Only claims resolution when the inline result produces non-empty
     // return taint, otherwise falls through to summary for cases like
     // receiver-only method calls where summary propagation is needed.
-    if !local_java_map_call && transfer.inline_cache.is_some() && transfer.context_depth < 1 {
+    // A verified browser primitive cannot dispatch to a same-named project function.
+    let global_fetch = info.call.raw_fetch_response && only_remote_content_source(info);
+    let fetch_body = receiver.filter(|value| {
+        let producer = &cfg[ssa.def_of(*value).cfg_node];
+        producer.call.raw_fetch_response
+            && only_remote_content_source(producer)
+            && matches!(crate::callgraph::callee_leaf_name(callee), "text" | "json")
+    });
+    let browser_call = global_fetch || fetch_body.is_some();
+    if !browser_call
+        && info.call.callee_nesting != CalleeNesting::Hoisted
+        && !local_java_map_call
+        && transfer.inline_cache.is_some()
+        && transfer.context_depth < 1
+    {
         if let Some(result) =
             inline_analyse_callee(callee, args, receiver, state, transfer, cfg, ssa, inst)
         {
@@ -837,7 +857,8 @@ pub(super) fn transfer_call(
     // no call of this node, so its text must not bind to a same-leaf
     // project function (`MailPit.search`); the wrapping call is
     // resolved through `outer_callee` below.
-    let callee_summary = if local_java_map_call
+    let callee_summary = if browser_call
+        || local_java_map_call
         || info.call.callee_nesting == CalleeNesting::Hoisted
     {
         None
@@ -1288,6 +1309,10 @@ pub(super) fn transfer_call(
                 .any(|l| matches!(l, DataLabel::Source(_)));
             for lbl in &tq_labels {
                 match lbl {
+                    // A typed client's request for a path on the page's own
+                    // origin returns the program's own data.
+                    DataLabel::Source(bits)
+                        if *bits == Cap::REMOTE_CONTENT && info.call.same_origin_http_instance => {}
                     DataLabel::Source(bits) if !has_source_label && !plain_text_is_source => {
                         return_bits |= *bits;
                         let source_kind = crate::labels::infer_source_kind(*bits, callee);
@@ -1529,11 +1554,20 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
+                None if own_response_source => response_destination_taint(info, args, state, ssa),
                 None => collect_args_taint(args, receiver, state, &[]),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
+            } else if fresh_source_applied && own_response_source {
+                // An attacker-selected endpoint controls the returned bytes. A
+                // configured endpoint only contributes the fetched-body source.
+                if use_caps.contains(Cap::HTML_ESCAPE) {
+                    return_bits = use_caps;
+                    return_origins = use_origins;
+                    fresh_source_applied = false;
+                }
             } else if fresh_source_applied
                 && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
                 && crate::utils::analysis_options::env_reads_are_operator_input()
@@ -1753,11 +1787,20 @@ pub(super) fn transfer_call(
                     }
                     (caps, origins)
                 }
+                None if own_response_source => response_destination_taint(info, args, state, ssa),
                 None => collect_args_taint(args, receiver, state, &[]),
             };
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
+            } else if fresh_source_applied && own_response_source {
+                // An attacker-selected endpoint controls the returned bytes. A
+                // configured endpoint only contributes the fetched-body source.
+                if use_caps.contains(Cap::HTML_ESCAPE) {
+                    return_bits = use_caps;
+                    return_origins = use_origins;
+                    fresh_source_applied = false;
+                }
             } else if fresh_source_applied
                 && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
             {
@@ -2373,6 +2416,49 @@ pub(super) fn transfer_call(
         }
     }
 
+    // A wrapper may otherwise introduce a response source unconditionally
+    // through inlining or its summary. Its proven return depends exclusively
+    // on this URL. Other operands of the caller's expression are merged below.
+    if return_bits == Cap::REMOTE_CONTENT
+        && return_origins.iter().all(|o| {
+            matches!(
+                o.source_kind,
+                SourceKind::RemoteContent | SourceKind::Unknown
+            )
+        })
+        && let Some(call) = &info.call.js_response_call
+        && js_response::matches_parameter(transfer, call)
+    {
+        return_bits = Cap::empty();
+        return_origins.clear();
+    }
+
+    // A URL query may determine what an endpoint returns. Those bytes never
+    // choose its host or become the response body directly.
+    if !return_bits.is_empty() && js_response::only_query_tainted(info, inst, ssa, state, transfer)
+    {
+        return_origins.retain(|origin| origin.source_kind == SourceKind::RemoteContent);
+        if info
+            .call
+            .js_response_call
+            .as_ref()
+            .is_some_and(|call| js_response::matches_parameter(transfer, call))
+            || info.call.raw_fetch_response && !only_remote_content_source(info)
+        {
+            return_bits = Cap::empty();
+            return_origins.clear();
+        } else {
+            return_bits = Cap::REMOTE_CONTENT;
+            if return_origins.is_empty() {
+                return_origins.push(TaintOrigin {
+                    node: inst.cfg_node,
+                    source_kind: SourceKind::RemoteContent,
+                    source_span: None,
+                });
+            }
+        }
+    }
+
     // Sibling operands flow into the expression value directly; none
     // of the callee handling above applies to them.  Validation
     // follows the operands: siblings alone keep the unresolved-call
@@ -2412,6 +2498,26 @@ pub(super) fn transfer_call(
     }
 
     // Write result
+    if let Some(body) = fetch_body.and_then(|v| state.get(v)) {
+        return_bits |= body.caps;
+        for origin in &body.origins {
+            push_origin_bounded(&mut return_origins, *origin);
+        }
+    }
+    if global_fetch && !return_bits.intersects(Cap::HTML_ESCAPE) {
+        // Project summaries and generic method transfers cannot replace the
+        // result of the verified global primitive. Its response remains its
+        // own source even when an unrelated module defines a fetch helper.
+        return_bits |= Cap::REMOTE_CONTENT;
+        push_origin_bounded(
+            &mut return_origins,
+            TaintOrigin {
+                node: inst.cfg_node,
+                source_kind: SourceKind::RemoteContent,
+                source_span: None,
+            },
+        );
+    }
     if return_bits.is_empty() || binder_error_return {
         state.remove(inst.value);
     } else {
@@ -2426,6 +2532,27 @@ pub(super) fn transfer_call(
     }
 
     ControlFlow::Continue(callee_return_abstract)
+}
+
+/// Only the destination selects the server supplying an HTTP response.
+/// Outbound headers and request bodies do not flow back by default.
+fn response_destination_taint(
+    info: &NodeInfo,
+    args: &[SmallVec<[SsaValue; 2]>],
+    state: &SsaTaintState,
+    ssa: &SsaBody,
+) -> (Cap, SmallVec<[TaintOrigin; 2]>) {
+    let names = info
+        .call
+        .gate_filters
+        .iter()
+        .find(|gate| gate.label_caps.contains(Cap::SSRF))
+        .and_then(|gate| gate.destination_uses.as_deref())
+        .or(info.call.destination_uses.as_deref());
+    match names {
+        Some(names) => collect_named_args_taint(args, state, ssa, &[0], names),
+        None => collect_args_taint(args, &None, state, &[0]),
+    }
 }
 
 /// Taint of the arguments at `positions` restricted to values whose variable
@@ -2975,4 +3102,20 @@ fn apply_call_field_flow(
             push_origin_bounded(return_origins, *o);
         }
     }
+}
+
+/// True when the node's only Source labels mark a fetched response
+/// body (`Cap::REMOTE_CONTENT`), so its result is the response rather
+/// than a value read from the request.
+fn only_remote_content_source(info: &NodeInfo) -> bool {
+    let mut any = false;
+    for lbl in &info.taint.labels {
+        if let DataLabel::Source(bits) = lbl {
+            if *bits != Cap::REMOTE_CONTENT {
+                return false;
+            }
+            any = true;
+        }
+    }
+    any
 }

@@ -63,6 +63,7 @@ pub(in crate::cfg) fn try_lower_jsx_dangerous_html(
             kind: StmtKind::Call,
             call: CallMeta {
                 callee: Some("dangerouslySetInnerHTML".to_string()),
+                page_markup: true,
                 arg_uses: vec![arg_uses_idents.clone()],
                 call_ordinal: ord,
                 sink_payload_args: Some(vec![0]),

@@ -361,8 +361,10 @@ pub(super) const SCHEMA: &str = r#"
 ///   exact aggregate elements and definite heap releases.
 /// * `12` (`11` in dynamic builds), store the required and total fixed slots
 ///   of C-style variadic functions.
+/// * `16` (`15` in dynamic builds), fetch wrapper summaries preserve the URL
+///   parameter and distinguish query or fragment data from the authority.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
-    "11"
+    "15"
 } else {
-    "12"
+    "16"
 };

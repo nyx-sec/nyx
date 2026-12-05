@@ -154,6 +154,9 @@ pub struct SsaFuncSummary {
     pub param_to_sink: Vec<(usize, SmallVec<[SinkSite; 1]>)>,
     /// Source caps introduced regardless of parameters (e.g., function reads env).
     pub source_caps: Cap,
+    /// The complete return is the fetch response to this formal, or its body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_fetch_parameter: Option<u8>,
     /// Per-parameter flows to specific internal sink argument positions:
     /// (caller_param_index, sink_arg_position, sink_caps).
     #[serde(default)]
@@ -516,6 +519,9 @@ pub struct SsaFuncSummary {
     pub param_to_sink: Vec<(usize, SmallVec<[SinkSite; 1]>)>,
     /// Source caps introduced regardless of parameters (e.g., function reads env).
     pub source_caps: Cap,
+    /// The complete return is the fetch response to this formal, or its body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_fetch_parameter: Option<u8>,
     /// Per-parameter flows to specific internal sink argument positions:
     /// (caller_param_index, sink_arg_position, sink_caps).
     #[serde(default)]

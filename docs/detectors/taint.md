@@ -103,7 +103,7 @@ Sources, sanitizers, and sinks are linked by named capabilities. Sources typical
 | Capability | Typical source | Typical sanitizer | Typical sink |
 |---|---|---|---|
 | `env_var` | `env::var`, `getenv`, `process.env` | | |
-| `html_escape` | | `html.escape`, `DOMPurify.sanitize` | `innerHTML`, `document.write` |
+| `html_escape` | HTTP response bodies in JS/TS (`fetch`, axios, ky, superagent, ofetch, `axios.create()` instances) | `html.escape`, `DOMPurify.sanitize` | `innerHTML`, `document.write` |
 | `shell_escape` | | `shlex.quote`, `shell_escape::escape` | `system`, `Command::new`, `eval` |
 | `url_encode` | | `encodeURIComponent` | `location.href`, HTTP client URL arg |
 | `json_parse` | | `JSON.parse` | |
@@ -127,17 +127,19 @@ Sources, sanitizers, and sinks are linked by named capabilities. Sources typical
 
 ## Source sensitivity
 
-Some detector classes need to know not just *that* a value is attacker-influenced but *what kind* it is. Each source carries a `SourceKind` (`UserInput`, `Cookie`, `Header`, `EnvironmentConfig`, `FileSystem`, `Database`, `CaughtException`, `Unknown`) and a derived sensitivity tier:
+Some detector classes need to know not just *that* a value is attacker-influenced but *what kind* it is. Each source carries a `SourceKind` (`UserInput`, `Cookie`, `Header`, `EnvironmentConfig`, `FileSystem`, `Database`, `CaughtException`, `RemoteContent`, `Unknown`) and a derived sensitivity tier:
 
 | Tier | Source kinds | Meaning |
 |---|---|---|
-| `Plain` | `UserInput` (request bodies, query strings, form fields, argv, stdin) | Attacker-controlled but already in the attacker's hands. Echoing it back to them is not a disclosure. |
+| `Plain` | `UserInput` (request bodies, query strings, form fields, argv, stdin), `RemoteContent` | Attacker-controlled but already in the attacker's hands. Echoing it back to them is not a disclosure. |
 | `Sensitive` | `Cookie`, `Header`, `EnvironmentConfig`, `FileSystem`, `Database`, `CaughtException`, `Unknown` | Operator-bound state that should not leak across boundaries. |
 | `Secret` | (reserved for explicit credential sources) | Highest tier; treated identically to `Sensitive` today. |
 
 `Cap::DATA_EXFIL` only fires when the contributing source is at least `Sensitive`. Plain user input flowing into an outbound `fetch` body is suppressed at finding-emission time, which is the canonical false-positive class for API gateways and telemetry forwarders that proxy `req.body`. SSRF and other classes are unaffected: the gate is scoped to `DATA_EXFIL`.
 
 The source kind is inferred from recognized source names. A project-specific `data_exfil` sanitizer clears this capability on its result.
+
+`RemoteContent` is the body of a response a JS/TS HTTP client fetched. The program chose the request, so the body carries only `html_escape`: it is reported only where the page renders it as markup (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `dangerouslySetInnerHTML`, `srcdoc`) and never at SQL, shell, file, URL or redirect sinks, nor when a server handler forwards it (`res.send(upstream.data)`). It flows through `await`, `.json()`, `.text()` and `.then` callbacks, and HTML sanitizers such as `DOMPurify.sanitize` clear it. A request whose URL is a literal path on the page's own origin (`fetch('/api/page')`, `` axios.get(`/api/pages/${id}`) ``) returns the program's own data and is not a source. These findings are reported at Low confidence.
 
 <a id="data_exfil-suppression-layers"></a>
 <a id="dataexfil-suppression-layers"></a>

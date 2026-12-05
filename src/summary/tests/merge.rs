@@ -716,6 +716,7 @@ fn merge_unions_sink_sites_with_dedup() {
         snippet: "execute(sql)".into(),
         cap: Cap::SQL_QUERY,
         from_chain: false,
+        page_markup: false,
     };
     let site_b = SinkSite {
         file_rel: "svc.py".into(),
@@ -724,6 +725,7 @@ fn merge_unions_sink_sites_with_dedup() {
         snippet: "os.system(cmd)".into(),
         cap: Cap::CODE_EXEC,
         from_chain: false,
+        page_markup: false,
     };
 
     let mut left = FuncSummary {

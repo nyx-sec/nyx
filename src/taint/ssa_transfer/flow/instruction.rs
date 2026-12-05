@@ -446,6 +446,16 @@ fn transfer_inst_value(
                         continue;
                     }
                     if let Some(taint) = state.get(use_val) {
+                        let def = ssa.def_of(use_val).cfg_node;
+                        if info.call.fetch_metadata_read
+                            && cfg[def].call.raw_fetch_response
+                            && !taint.origins.is_empty()
+                            && taint.origins.iter().all(|o| {
+                                o.node == def && o.source_kind == SourceKind::RemoteContent
+                            })
+                        {
+                            continue;
+                        }
                         combined_caps |= taint.caps;
                         inherited_summary |= taint.uses_summary;
                         for orig in &taint.origins {

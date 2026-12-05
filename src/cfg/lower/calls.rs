@@ -401,6 +401,13 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
+                    callee_nesting: if matches!(lang, "javascript" | "typescript" | "tsx")
+                        && child.kind() == "member_expression"
+                    {
+                        CalleeNesting::Hoisted
+                    } else {
+                        CalleeNesting::Own
+                    },
                     callee_span: session_source,
                     ..Default::default()
                 },

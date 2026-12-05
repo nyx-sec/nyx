@@ -245,7 +245,7 @@ fn client(call: Node, imports: &[RawJsImport], code: &[u8]) -> Option<Client> {
     }
 }
 
-fn namespace_uses_are_calls(binding: Node, name: &str, code: &[u8]) -> bool {
+pub(super) fn namespace_uses_are_calls(binding: Node, name: &str, code: &[u8]) -> bool {
     file_root(binding).is_some_and(|root| {
         descendants(root).all(|node| {
             if !is_name(node, name, code) || node == binding {
@@ -402,7 +402,7 @@ fn hostname_try_assignment<'t>(
     assignment.child_by_field_name("right").map(unwrap_parens)
 }
 
-fn url_input<'t>(constructor: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+pub(super) fn url_input<'t>(constructor: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
     let constructor = unwrap_parens(constructor);
     if constructor.fkind() != "new_expression" {
         return None;
@@ -1043,7 +1043,11 @@ fn data_object<'t, 'c>(
     Some(fields)
 }
 
-fn lexical_binding<'t>(reference: Node<'t>, code: &[u8], constant: bool) -> Option<Node<'t>> {
+pub(super) fn lexical_binding<'t>(
+    reference: Node<'t>,
+    code: &[u8],
+    constant: bool,
+) -> Option<Node<'t>> {
     let name = node_str(reference, code)?;
     lexical_binding_at(name, reference, code, constant)
 }
@@ -1181,11 +1185,10 @@ pub(super) fn stable_builtins_except<'t>(
                         | "defineProperty"
                         | "defineProperties"
                         | "Reflect"
-                        | "window"
                         | "global"
                         | "Symbol"
                 )
-                && (name != "globalThis" || benign_global(node))
+                && (!matches!(name, "window" | "globalThis") || benign_global(node))
                 && !(name == "constructor"
                     && node
                         .parent()
@@ -1199,7 +1202,7 @@ pub(super) fn stable_builtins_except<'t>(
     })
 }
 
-fn intrinsic_uses(node: Node, name: &str, kind: &str, field: &str, code: &[u8]) -> bool {
+pub(super) fn intrinsic_uses(node: Node, name: &str, kind: &str, field: &str, code: &[u8]) -> bool {
     file_root(node).is_some_and(|root| {
         descendants(root).all(|node| {
             if is_name(node, name, code) {

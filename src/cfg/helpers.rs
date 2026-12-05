@@ -2197,46 +2197,6 @@ pub(crate) fn collect_rhs_object_literal(
     Some(Box::new(object_literal_shape(value, code, 0)))
 }
 
-#[cfg(feature = "dynamic")]
-/// `(binding name, value)` of a single-binding JS/TS declaration or
-/// assignment node.
-fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {
-    match ast.fkind() {
-        "lexical_declaration" | "variable_declaration" => {
-            let mut cursor = ast.walk();
-            let mut declarators = ast
-                .named_children(&mut cursor)
-                .filter(|c| c.fkind() == "variable_declarator");
-            let only = declarators.next()?;
-            if declarators.next().is_some() {
-                return None;
-            }
-            single_binding_name_value(only)
-        }
-        "variable_declarator" => Some((
-            ast.child_by_field_name("name")?,
-            ast.child_by_field_name("value")?,
-        )),
-        "assignment_expression" => Some((
-            ast.child_by_field_name("left")?,
-            ast.child_by_field_name("right")?,
-        )),
-        "export_statement" => single_binding_name_value(ast.child_by_field_name("declaration")?),
-        "expression_statement" => {
-            let mut cursor = ast.walk();
-            let mut inner = ast
-                .named_children(&mut cursor)
-                .filter(|c| c.fkind() != "comment");
-            let only = inner.next()?;
-            if inner.next().is_some() {
-                return None;
-            }
-            single_binding_name_value(only)
-        }
-        _ => None,
-    }
-}
-#[cfg(not(feature = "dynamic"))]
 /// `(binding name, value)` of a single-binding JS/TS declaration or
 /// assignment node.
 pub(super) fn single_binding_name_value(ast: Node) -> Option<(Node, Node)> {

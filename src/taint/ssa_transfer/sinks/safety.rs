@@ -824,16 +824,39 @@ fn is_inst_data_exfil_destination_trusted(inst: &SsaInst, abs: &AbstractState, c
 /// `curl_exec`, Python `requests.get`, JS `axios.get`, …).  Such a call is a
 /// source only because it reaches out over the network, so what it returns is
 /// exactly as trustworthy as the URL it was handed.
+///
+/// A response-body label (`Cap::REMOTE_CONTENT`) does not count: a fixed
+/// URL on another host still serves content written outside the program.
+/// The CFG builder already dropped that label from requests that stay on the
+/// page's own origin (`cfg::js_remote_content`).
 pub(in crate::taint::ssa_transfer) fn is_network_fetch_source(info: &crate::cfg::NodeInfo) -> bool {
     info.taint
         .labels
         .iter()
-        .any(|l| matches!(l, DataLabel::Source(_)))
+        .any(|l| matches!(l, DataLabel::Source(c) if *c != Cap::REMOTE_CONTENT))
         && info
             .taint
             .labels
             .iter()
             .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SSRF)))
+}
+
+/// Drop the fetched-response-body origins of sink values outside page
+/// markup.  A value that keeps another origin (`fetch(location.origin +
+/// path)` carries the page URL too) is still reported from that origin; a
+/// value whose only origins were response bodies is dropped.
+pub(in crate::taint::ssa_transfer) fn strip_remote_content_origins(
+    tainted: &mut Vec<(crate::ssa::ir::SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+    reaches_markup: impl Fn(crate::ssa::ir::SsaValue) -> bool,
+) {
+    let is_remote = |o: &TaintOrigin| o.source_kind == crate::labels::SourceKind::RemoteContent;
+    tainted.retain_mut(|(value, _, origins)| {
+        if !origins.iter().any(is_remote) || reaches_markup(*value) {
+            return true;
+        }
+        origins.retain(|o| !is_remote(o));
+        !origins.is_empty()
+    });
 }
 
 /// Node-only half of the network-fetch source suppression applied in the
