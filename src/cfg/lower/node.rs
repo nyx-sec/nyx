@@ -78,8 +78,24 @@ pub(in crate::cfg) fn push_node<'a>(
         php_test_in_output,
     } = initial_node_text(ast, header, lang, code);
 
+    // The path call owns the sink span. Its inline request accessor gets a
+    // separate source node, so it must not take over the filesystem callee.
+    let rust_path_call = if lang == "rust" {
+        scope.and_then(|s| rust_fs::statement_sink(s, code))
+    } else {
+        None
+    };
+    if let Some((callee, span)) =
+        rust_path_call.and_then(|c| call_node_ident_with_span(c, lang, code))
+    {
+        text = callee;
+        inner_text_span = Some(span);
+    }
     let extra = analysis_rules.map(|r| r.extra_labels.as_slice());
     let mut labels = classify_all(lang, &text, extra);
+    if rust_path_call.is_some() {
+        labels.push(DataLabel::Sink(Cap::FILE_IO));
+    }
     let express_end_html_sink = matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "res.end"
         && analysis_rules.is_some_and(|rules| {
@@ -1224,10 +1240,7 @@ pub(in crate::cfg) fn push_node<'a>(
                 },
                 |idx| call_has_arg_at(cn, idx),
             );
-            if lang == "rust"
-                && rust_fs::is_path_sink(cn)
-                && scope.and_then(|s| rust_collections::statement_value(s, code)) == Some(cn)
-            {
+            if rust_path_call == Some(cn) {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(Cap::FILE_IO),
                     payload_args: &[0],

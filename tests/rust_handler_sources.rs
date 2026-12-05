@@ -1051,3 +1051,28 @@ fn filesystem_path_calls_use_the_visible_import_and_its_path() {
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn inline_filesystem_path_keeps_the_accessor_and_filesystem_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"fn browse(r: &local::WebRequest) -> local::Reply {
+    record(std::fs::metadata(
+        r.param("entry")
+    ));
+    unimplemented!()
+}"#;
+    std::fs::write(dir.path().join("browse.rs"), code).unwrap();
+    let findings: Vec<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .collect();
+    assert_eq!(findings.len(), 1);
+    let evidence = findings[0].evidence.as_ref().unwrap();
+    let source = evidence.source.as_ref().unwrap();
+    let sink = evidence.sink.as_ref().unwrap();
+    let step = evidence.flow_steps.last().unwrap();
+    assert_eq!((source.line, source.col), (3, 9));
+    assert_eq!((sink.line, sink.col), (2, 12));
+    assert_eq!((step.line, step.col), (sink.line, sink.col));
+    assert_eq!(step.callee.as_deref(), Some("std::fs::metadata"));
+}

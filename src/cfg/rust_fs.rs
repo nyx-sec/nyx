@@ -36,6 +36,16 @@ pub(super) fn is_path_sink(call: Node) -> bool {
     CALLS.with_borrow(|calls| calls.contains(&call.id()))
 }
 
+pub(super) fn statement_sink<'t>(ast: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    CALLS.with_borrow(|calls| {
+        if calls.is_empty() {
+            return None;
+        }
+        super::rust_collections::statement_value(ast, code)
+            .filter(|call| calls.contains(&call.id()))
+    })
+}
+
 impl Names {
     fn new(node: Node, code: &[u8], parent: Option<usize>) -> Self {
         let mut conditional = BTreeSet::new();
