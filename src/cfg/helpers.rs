@@ -1865,9 +1865,41 @@ pub(crate) fn control_header_expr<'a>(ast: Node<'a>, lang: &str) -> Option<Heade
 // The key of a JS/TS object pair names a property. A shorthand or a
 // computed key instead evaluates an expression and must keep its operands.
 fn is_literal_property_key(node: Node) -> bool {
-    node.parent().is_some_and(|parent| {
-        parent.fkind() == "pair" && parent.child_by_field_name("key") == Some(node)
-    })
+    let Some(pair) = node
+        .parent()
+        .filter(|p| p.fkind() == "pair" && p.child_by_field_name("key") == Some(node))
+    else {
+        return false;
+    };
+    // A call argument, stored value or condition has an observable value at
+    // this use. A returned aggregate uses a separate interprocedural summary.
+    let mut value = pair;
+    while let Some(parent) = value.parent() {
+        match parent.fkind() {
+            "arguments" => {
+                return parent
+                    .parent()
+                    .is_some_and(|n| matches!(n.fkind(), "call_expression" | "new_expression"));
+            }
+            "variable_declarator" => return parent.child_by_field_name("value") == Some(value),
+            "assignment_expression" => return parent.child_by_field_name("right") == Some(value),
+            "if_statement" | "while_statement" | "do_statement" | "for_statement"
+            | "ternary_expression" => {
+                return parent.child_by_field_name("condition") == Some(value);
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "return_statement"
+            | "statement_block"
+            | "program" => return false,
+            _ => value = parent,
+        }
+    }
+    false
 }
 
 /// Recursively collect identifiers AND full dotted member-expression paths.

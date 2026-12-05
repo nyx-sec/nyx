@@ -31,6 +31,19 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
     Pattern {
+        id: "rs.memory.uninit",
+        description: "An uninitialized Rust value is assumed initialized",
+        query: r#"(call_expression
+                     function: (field_expression
+                       value: [(call_expression) (parenthesized_expression)]
+                       field: (field_identifier) @method)
+                     (#any-of? @method "assume_init" "r#assume_init")) @vuln"#,
+        severity: Severity::High,
+        tier: PatternTier::A,
+        category: PatternCategory::MemorySafety,
+        confidence: Confidence::High,
+    },
+    Pattern {
         id: "rs.memory.copy_nonoverlapping",
         description: "ptr::copy_nonoverlapping is a raw pointer memcpy",
         query: r#"(call_expression
@@ -188,30 +201,110 @@ pub(crate) fn standard_transmute_path(call: tree_sitter::Node<'_>, bytes: &[u8])
     else {
         return false;
     };
-    resolves_to_mem(call, bytes, module)
+    resolves_to_std_path(call, bytes, module, StandardPath::Mem, None)
 }
 
-fn name_field<'a>(node: tree_sitter::Node<'_>, field: &str, bytes: &'a [u8]) -> Option<&'a str> {
+pub(crate) fn name_field<'a>(
+    node: tree_sitter::Node<'_>,
+    field: &str,
+    bytes: &'a [u8],
+) -> Option<&'a str> {
     node.child_by_field_name(field)?
         .utf8_text(bytes)
         .ok()
         .map(|name| name.trim_start_matches("r#"))
 }
 
-fn resolves_to_mem(mut node: tree_sitter::Node<'_>, bytes: &[u8], mut path: String) -> bool {
-    // Follow each alias from its declaration scope. A name shadowing std at
-    // the call site cannot change the origin of an outer import.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandardPath {
+    Mem,
+    MaybeUninit,
+    Primitive,
+}
+
+impl StandardPath {
+    fn matches(self, tail: &str) -> bool {
+        let mut parts = tail.split("::").map(|part| part.trim_start_matches("r#"));
+        let first = parts.next();
+        let second = parts.next();
+        parts.next().is_none()
+            && match self {
+                Self::Mem => first == Some("mem") && second.is_none(),
+                Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
+                Self::Primitive => first == Some("primitive") && second.is_some_and(is_scalar),
+            }
+    }
+}
+
+fn is_scalar(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn module_scope(node: tree_sitter::Node<'_>) -> bool {
+    node.kind() == "source_file"
+        || (node.kind() == "declaration_list"
+            && node.parent().is_some_and(|p| p.kind() == "mod_item"))
+}
+
+pub(crate) fn has_item_macro(scope: tree_sitter::Node<'_>) -> bool {
+    scope.named_children(&mut scope.walk()).any(|item| {
+        item.kind() == "macro_invocation"
+            || (item.kind() == "expression_statement"
+                && item
+                    .named_child(0)
+                    .is_some_and(|n| n.kind() == "macro_invocation"))
+    })
+}
+
+type CrateScope<'a> = Option<(&'a crate::ast::RustCrateScopes, &'a std::path::Path)>;
+
+fn resolves_to_std_path(
+    mut node: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    mut path: String,
+    target: StandardPath,
+    scope: CrateScope,
+) -> bool {
+    // Reexports resolve at the declaration. A qualified member must be
+    // declared by its module and cannot fall back to an enclosing scope.
     let mut seen = std::collections::BTreeSet::new();
+    let mut member = false;
     loop {
         let absolute = path.starts_with("::");
         let relative = path.trim_start_matches("::");
         let (head, tail) = relative.split_once("::").unwrap_or((relative, ""));
         let head = head.trim_start_matches("r#");
-        if !tail.is_empty() && tail.trim_start_matches("r#") != "mem" {
-            return false;
-        }
         if absolute {
-            return external_mem(node, bytes, head, tail);
+            return external_std_path(node, bytes, head, tail, target, scope);
+        }
+        if target != StandardPath::Mem && matches!(head, "self" | "super") && !tail.is_empty() {
+            let mut modules =
+                std::iter::successors(Some(node), |n| n.parent()).filter(|n| module_scope(*n));
+            let Some(scope) = modules.nth(usize::from(head == "super")) else {
+                return false;
+            };
+            node = scope;
+            path = tail.to_owned();
+            member = true;
+            continue;
         }
         if node
             .child_by_field_name("type_parameters")
@@ -222,8 +315,19 @@ fn resolves_to_mem(mut node: tree_sitter::Node<'_>, bytes: &[u8], mut path: Stri
         }
         if matches!(node.kind(), "source_file" | "declaration_list" | "block") {
             if let Some(item) = namespace_item(node, bytes, head) {
+                if target != StandardPath::Mem
+                    && item.kind() == "mod_item"
+                    && !tail.is_empty()
+                    && !conditional_item(item, bytes)
+                    && let Some(body) = item.child_by_field_name("body")
+                {
+                    path = tail.to_owned();
+                    node = body;
+                    member = true;
+                    continue;
+                }
                 return item.kind() == "extern_crate_declaration"
-                    && standard_extern(item, bytes, tail);
+                    && standard_extern(item, bytes, tail, target, scope);
             }
             let mut conditional = std::collections::BTreeSet::new();
             let imports = crate::rust_resolve::lexical_scope_uses(bytes, node, &mut conditional);
@@ -246,19 +350,22 @@ fn resolves_to_mem(mut node: tree_sitter::Node<'_>, bytes: &[u8], mut path: Stri
                 } else {
                     format!("{import}::{tail}")
                 };
+                member = false;
                 continue;
             }
-            if !imports.wildcards.is_empty() {
+            if member
+                || !imports.wildcards.is_empty()
+                || (target != StandardPath::Mem && has_item_macro(node))
+            {
                 return false;
             }
-            if node.kind() == "declaration_list"
-                && node.parent().is_some_and(|p| p.kind() == "mod_item")
-            {
-                return external_mem(node, bytes, head, tail);
+            if module_scope(node) {
+                return (target == StandardPath::Primitive && tail.is_empty() && is_scalar(head))
+                    || external_std_path(node, bytes, head, tail, target, scope);
             }
         }
         let Some(parent) = node.parent() else {
-            return external_mem(node, bytes, head, tail);
+            return false;
         };
         node = parent;
     }
@@ -286,28 +393,47 @@ fn namespace_item<'tree>(
     })
 }
 
-fn standard_extern(item: tree_sitter::Node<'_>, bytes: &[u8], tail: &str) -> bool {
-    if tail.trim_start_matches("r#") != "mem"
-        || !matches!(name_field(item, "name", bytes), Some("std" | "core"))
-    {
-        return false;
-    }
-    // A different crate may provide the same alias in another configuration.
+pub(crate) fn conditional_item(item: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
     let mut preceding = item.prev_named_sibling();
     while let Some(node) = preceding {
         if !node.is_extra() && node.kind() != "attribute_item" {
             break;
         }
         if node.kind() == "attribute_item" && crate::rust_resolve::is_cfg_attribute(node, bytes) {
-            return false;
+            return true;
         }
         preceding = node.prev_named_sibling();
     }
-    true
+    false
+}
+
+fn standard_extern(
+    item: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    tail: &str,
+    target: StandardPath,
+    scope: CrateScope,
+) -> bool {
+    target.matches(tail)
+        && matches!(name_field(item, "name", bytes), Some("std" | "core"))
+        && !scope.is_some_and(|(scopes, file)| {
+            name_field(item, "name", bytes).is_some_and(|name| scopes.dependency(file, name))
+        })
+        && !conditional_item(item, bytes)
 }
 
 /// Crate-root extern declarations also enter the external prelude.
-fn external_mem(mut site: tree_sitter::Node<'_>, bytes: &[u8], head: &str, tail: &str) -> bool {
+fn external_std_path(
+    mut site: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    head: &str,
+    tail: &str,
+    target: StandardPath,
+    scope: CrateScope,
+) -> bool {
+    if let Some(is_standard) = scope.and_then(|(scopes, file)| scopes.standard_crate(file, head)) {
+        return is_standard && target.matches(tail);
+    }
     while let Some(parent) = site.parent() {
         site = parent;
     }
@@ -319,8 +445,110 @@ fn external_mem(mut site: tree_sitter::Node<'_>, bytes: &[u8], head: &str, tail:
         if name_field(item, "alias", bytes).or_else(|| name_field(item, "name", bytes))
             == Some(head)
         {
-            return standard_extern(item, bytes, tail);
+            return standard_extern(item, bytes, tail, target, scope);
         }
     }
-    matches!(head, "std" | "core") && tail.trim_start_matches("r#") == "mem"
+    matches!(head, "std" | "core")
+        && target.matches(tail)
+        && (target == StandardPath::Mem || !has_item_macro(site))
+}
+
+fn type_path(ty: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
+    match ty.kind() {
+        "primitive_type" | "identifier" | "type_identifier" => {
+            ty.utf8_text(bytes).ok().map(str::to_owned)
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            let module =
+                crate::rust_resolve::lexical_module_path(ty.child_by_field_name("path")?, bytes)?;
+            Some(format!("{module}::{}", name_field(ty, "name", bytes)?))
+        }
+        _ => None,
+    }
+}
+
+/// Only scalars and nonempty arrays of them require initialized bytes here.
+fn requires_initialized_bytes(
+    mut ty: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    scope: CrateScope,
+) -> bool {
+    while ty.kind() == "array_type" {
+        let Some(len) = ty.child_by_field_name("length") else {
+            return false;
+        };
+        if len.kind() != "integer_literal"
+            || !len
+                .utf8_text(bytes)
+                .ok()
+                .and_then(|literal| {
+                    let number = literal.strip_suffix("usize").unwrap_or(literal);
+                    if number.contains(['u', 'i']) {
+                        return None;
+                    }
+                    crate::patterns::rust_cast::parse_int_literal(number)
+                })
+                .is_some_and(|n| n > 0)
+        {
+            return false;
+        }
+        let Some(element) = ty.child_by_field_name("element") else {
+            return false;
+        };
+        ty = element;
+    }
+    type_path(ty, bytes)
+        .is_some_and(|path| resolves_to_std_path(ty, bytes, path, StandardPath::Primitive, scope))
+}
+
+/// The receiver must be a freshly constructed standard MaybeUninit<T>.
+pub(crate) fn assumes_fresh_uninit(
+    call: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    scope: CrateScope,
+) -> bool {
+    let Some(mut receiver) = call
+        .child_by_field_name("function")
+        .and_then(|f| f.child_by_field_name("value"))
+    else {
+        return false;
+    };
+    while receiver.kind() == "parenthesized_expression" {
+        let Some(inner) = receiver
+            .named_children(&mut receiver.walk())
+            .find(|n| !n.is_extra())
+        else {
+            return false;
+        };
+        receiver = inner;
+    }
+    if ![call, receiver].iter().all(|n| {
+        n.child_by_field_name("arguments")
+            .is_some_and(|args| args.named_children(&mut args.walk()).all(|n| n.is_extra()))
+    }) {
+        return false;
+    }
+    let Some(constructor) = receiver.child_by_field_name("function") else {
+        return false;
+    };
+    if name_field(constructor, "name", bytes) != Some("uninit") {
+        return false;
+    }
+    let Some(generic) = constructor.child_by_field_name("path") else {
+        return false;
+    };
+    let Some(ty) = generic.child_by_field_name("type") else {
+        return false;
+    };
+    let Some(args) = generic.child_by_field_name("type_arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut inputs = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+    inputs
+        .next()
+        .is_some_and(|arg| requires_initialized_bytes(arg, bytes, scope))
+        && inputs.next().is_none()
+        && type_path(ty, bytes)
+            .is_some_and(|p| resolves_to_std_path(call, bytes, p, StandardPath::MaybeUninit, scope))
 }

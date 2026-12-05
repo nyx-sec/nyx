@@ -21,6 +21,9 @@ mod fixed_fields;
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
+#[path = "go_vendor_imports.rs"]
+mod vendor_imports;
+
 const SESSIONS: &str = "github.com/gorilla/sessions";
 const DRIVER: &str = "go.mongodb.org/mongo-driver";
 fn driver_package(path: &str, package: &str) -> bool {
@@ -36,11 +39,26 @@ pub(super) fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
         .and_then(|n| node_str(n, code))
 }
 type Imports = HashMap<String, String>;
-fn imports(root: Node, code: &[u8]) -> Imports {
-    go_imports(root, code)
-        .into_iter()
-        .map(|i| (i.name, i.path))
-        .collect()
+fn import_bindings(
+    declarations: Vec<super::imports::GoImport>,
+    vendored: Option<&vendor_imports::Packages>,
+) -> Imports {
+    let mut inferred = Imports::new();
+    let mut known = Imports::new();
+    for import in declarations {
+        if import.aliased {
+            known.insert(import.name, import.path);
+        } else if let Some(name) = vendored
+            .and_then(|v| v.get(&import.path))
+            .and_then(|v| v.name.as_ref())
+        {
+            known.insert(name.clone(), import.path);
+        } else {
+            inferred.insert(import.name, import.path);
+        }
+    }
+    inferred.extend(known);
+    inferred
 }
 fn parts<'a>(node: Node, code: &'a [u8]) -> Option<(&'a str, &'a str)> {
     let n = if node.kind() == "pointer_type" {
@@ -95,6 +113,8 @@ pub struct MongoPackages {
     fixed_fields: fixed_fields::Projects,
     bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
     import_paths: BTreeMap<PathBuf, String>,
+    module_roots: BTreeSet<PathBuf>,
+    vendored: BTreeMap<PathBuf, vendor_imports::Packages>,
 }
 
 // Within the source root, the closest go.mod owns a directory. Cache each
@@ -103,23 +123,39 @@ fn go_import_path(
     dir: &Path,
     root: &Path,
     cache: &mut BTreeMap<PathBuf, Option<String>>,
+    module_roots: &mut BTreeSet<PathBuf>,
 ) -> Option<String> {
     if let Some(path) = cache.get(dir) {
         return path.clone();
     }
     let manifest = dir.join("go.mod");
-    let path = if manifest.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-        crate::utils::project::read_bounded(&manifest).and_then(|text| {
-            text.lines().find_map(|line| {
-                let mut fields = line.split_whitespace();
-                if fields.next()? != "module" {
-                    return None;
-                }
-                Some(fields.next()?.trim_matches(['"', '`']).to_owned())
+    let path = if let Ok(meta) = manifest.symlink_metadata()
+        && (meta.is_file() || meta.is_symlink())
+    {
+        module_roots.insert(dir.to_owned());
+        // A linked manifest still starts a module. Only read its contents when
+        // the resolved regular file belongs to the scan.
+        let manifest = if meta.is_symlink() {
+            manifest
+                .canonicalize()
+                .ok()
+                .filter(|p| p.starts_with(root) && p.is_file())
+        } else {
+            Some(manifest)
+        };
+        manifest
+            .and_then(|p| crate::utils::project::read_bounded(&p))
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    if fields.next()? != "module" {
+                        return None;
+                    }
+                    Some(fields.next()?.trim_matches(['"', '`']).to_owned())
+                })
             })
-        })
     } else if dir != root {
-        go_import_path(dir.parent()?, root, cache)
+        go_import_path(dir.parent()?, root, cache, module_roots)
             .and_then(|parent| Some(format!("{parent}/{}", dir.file_name()?.to_str()?)))
     } else {
         None
@@ -160,15 +196,26 @@ impl MongoPackages {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
+        let mut selected_vendored = BTreeMap::new();
         let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
         {
+            let mut vendored_source = None;
             if let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok())
                 && dir.starts_with(&root_dir)
             {
-                go_import_path(&dir, &root_dir, &mut import_paths);
+                go_import_path(&dir, &root_dir, &mut import_paths, &mut found.module_roots);
+                if dir
+                    .strip_prefix(&root_dir)
+                    .is_ok_and(|rel| rel.iter().any(|p| p == "vendor"))
+                {
+                    let source = selected_vendored.entry(dir).or_insert(None);
+                    if source.is_none_or(|old| path.as_path() < old) {
+                        vendored_source = Some(source);
+                    }
+                }
             }
             if !unconditional_go_filename(path) {
                 continue;
@@ -179,9 +226,15 @@ impl MongoPackages {
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
-                || has_build_constraint(src)
-            {
+            let has_bindings =
+                src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS);
+            if (!has_bindings && vendored_source.is_none()) || has_build_constraint(src) {
+                continue;
+            }
+            if let Some(source) = vendored_source {
+                *source = Some(path.as_path());
+            }
+            if !has_bindings {
                 continue;
             }
             let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
@@ -191,16 +244,16 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
-            let im = imports(node, &bytes);
-            if im.values().any(|p| p == SESSIONS)
-                && let Some(module) = fixed_fields::module(path)
+            let declarations = go_imports(node, &bytes);
+            if declarations.iter().any(|i| i.path == SESSIONS)
+                && let Some(module) = found.module_root(path)
             {
                 session_imports
-                    .entry(module)
+                    .entry(module.clone())
                     .or_default()
-                    .extend(im.values().cloned());
+                    .extend(declarations.iter().map(|i| i.path.clone()));
             }
-            let names = locals(node, &bytes, im);
+            let names = locals(node, &bytes, import_bindings(declarations, None));
             if !names.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
@@ -224,17 +277,43 @@ impl MongoPackages {
             .into_iter()
             .filter_map(|(dir, path)| Some((dir, path?)))
             .collect();
-        found.fixed_fields =
-            fixed_fields::packages(root, files, &found.import_paths, &session_imports);
-        (!found.bindings.is_empty() || !found.import_paths.is_empty()).then_some(found)
+        found.vendored = vendor_imports::collect(
+            &root_dir,
+            &selected_vendored,
+            &found.module_roots,
+            &found.import_paths,
+        );
+        found.fixed_fields = fixed_fields::packages(root, files, &found, session_imports);
+        (!found.bindings.is_empty() || !found.module_roots.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
-        crate::summary::deps::fp_value(&(&self.bindings, &self.import_paths, &self.fixed_fields))
+        crate::summary::deps::fp_value(&(
+            &self.bindings,
+            &self.import_paths,
+            &self.module_roots,
+            &self.vendored,
+            &self.fixed_fields,
+        ))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
         self.import_paths
             .get(&path.parent()?.canonicalize().ok()?)
             .map(String::as_str)
+    }
+    fn module_root(&self, path: &Path) -> Option<&PathBuf> {
+        if self.module_roots.is_empty() {
+            return None;
+        }
+        self.module_root_for_dir(&path.parent()?.canonicalize().ok()?)
+    }
+    fn module_root_for_dir(&self, dir: &Path) -> Option<&PathBuf> {
+        dir.ancestors().find_map(|p| self.module_roots.get(p))
+    }
+    fn vendored_imports(&self, path: &Path) -> Option<&vendor_imports::Packages> {
+        if self.vendored.is_empty() {
+            return None;
+        }
+        self.vendored.get(self.module_root(path)?)
     }
     fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
         self.bindings
@@ -680,7 +759,8 @@ impl<'a, 't> Model<'a, 't> {
         &self,
         call: Node<'t>,
         local_package: &str,
-        module_known: bool,
+        module_scoped: bool,
+        vendored: Option<&vendor_imports::Packages>,
     ) -> Option<String> {
         let method = call.child_by_field_name("function")?;
         let operand = method.child_by_field_name("operand")?;
@@ -716,8 +796,11 @@ impl<'a, 't> Model<'a, 't> {
                 "qualified_type" if pointer => {
                     let path = self.pkg_of(ty.child_by_field_name("package")?)?;
                     let name = node_str(ty.child_by_field_name("name")?, self.code)?;
-                    let package = if module_known {
-                        path.to_owned()
+                    let package = if module_scoped {
+                        vendored
+                            .and_then(|packages| packages.get(path))
+                            .map(|package| package.identity.clone())
+                            .unwrap_or_else(|| path.to_owned())
                     } else {
                         super::imports::go_package_names(path).into_iter().next()?
                     };
@@ -1178,9 +1261,13 @@ pub(super) fn annotate(
     path: &Path,
     packages: Option<&MongoPackages>,
 ) {
-    let im = imports(root, code);
     let import_path = packages.and_then(|packages| packages.import_path(path));
+    // Even an unreadable module manifest rules out bare package-name lookup.
+    let module_scoped =
+        import_path.is_some() || packages.and_then(|p| p.module_root(path)).is_some();
     let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
+    let vendored = packages.and_then(|p| p.vendored_imports(path));
+    let im = import_bindings(go_imports(root, code), vendored);
     let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
     let mongo = globals.is_some_and(|g| !g.collections.is_empty())
         || im.values().any(|p| p.starts_with(DRIVER));
@@ -1228,7 +1315,7 @@ pub(super) fn annotate(
         if p.fixed_fields.is_empty() || !im.values().any(|name| name == SESSIONS) {
             return None;
         }
-        p.fixed_fields.get(&fixed_fields::module(path)?)
+        p.fixed_fields.get(p.module_root(path)?)
     });
     if !mongo && !sessions && !json_locals && !methods && fixed.is_none() && !local_accessors() {
         return;
@@ -1240,6 +1327,7 @@ pub(super) fn annotate(
             root,
             &model,
             local_package,
+            vendored,
             fixed,
             fields.get_or_insert_with(Default::default),
         );
@@ -1266,8 +1354,12 @@ pub(super) fn annotate(
                     && method_names.contains(method)
                     && callee.rsplit('.').next() == Some(method)
                 {
-                    info.call.go_receiver_type =
-                        model.concrete_method_receiver(call, local_package, import_path.is_some());
+                    info.call.go_receiver_type = model.concrete_method_receiver(
+                        call,
+                        local_package,
+                        module_scoped,
+                        vendored,
+                    );
                 }
                 if callee == "make"
                     && model.empty_slice(call)

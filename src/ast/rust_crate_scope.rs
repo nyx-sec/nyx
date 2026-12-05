@@ -1,0 +1,190 @@
+//! Crate-root extern names and Cargo dependency aliases.
+use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, serde::Serialize)]
+struct Prelude {
+    opaque: bool,
+    aliases: BTreeMap<String, bool>,
+    children: BTreeSet<PathBuf>,
+}
+
+impl Prelude {
+    fn standard(&self, name: &str, declared_child: bool) -> bool {
+        let builtin = matches!(name, "core" | "std");
+        self.aliases
+            .get(name)
+            .map_or(!self.opaque && builtin, |standard| {
+                *standard && (builtin || declared_child)
+            })
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct RustCrateScopes {
+    roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
+    dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+impl RustCrateScopes {
+    pub(crate) fn record(
+        &mut self,
+        scan_root: &Path,
+        file: &Path,
+        bytes: &[u8],
+        checked: &mut BTreeSet<PathBuf>,
+        parsed: Option<&tree_sitter::Tree>,
+    ) {
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        for parent in dir.ancestors().take_while(|p| p.starts_with(scan_root)) {
+            if !checked.insert(parent.to_owned()) {
+                break;
+            }
+            let manifest = parent.join("Cargo.toml");
+            if let Ok(meta) = manifest.symlink_metadata() {
+                let blocked = if meta.is_file() {
+                    cargo_std_dependencies(&manifest)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| ["core".to_owned(), "std".to_owned()].into());
+                self.dependencies.insert(parent.to_path_buf(), blocked);
+            }
+        }
+        let entrypoint = matches!(
+            file.file_name().and_then(|n| n.to_str()),
+            Some("main.rs" | "lib.rs")
+        );
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if !(entrypoint || text.contains("extern") && text.contains("mod")) {
+            return;
+        }
+        let owned;
+        let tree = if let Some(tree) = parsed {
+            Some(tree)
+        } else {
+            owned = crate::ast::rust_include_tree(bytes, file, scan_root);
+            owned.as_ref()
+        };
+        let Some(tree) = tree.map(|tree| tree.root_node()) else {
+            self.roots.entry(dir.to_owned()).or_default().insert(
+                file.to_owned(),
+                Prelude {
+                    opaque: true,
+                    ..Default::default()
+                },
+            );
+            return;
+        };
+        let mut prelude = Prelude {
+            opaque: tree.has_error() || has_item_macro(tree),
+            ..Default::default()
+        };
+        for item in tree.named_children(&mut tree.walk()) {
+            if item.kind() == "extern_crate_declaration"
+                && let Some(name) = name_field(item, "name", bytes)
+            {
+                let alias = name_field(item, "alias", bytes).unwrap_or(name);
+                let standard = matches!(name, "std" | "core")
+                    && !self.dependency(file, name)
+                    && !conditional_item(item, bytes);
+                prelude
+                    .aliases
+                    .entry(alias.to_owned())
+                    .and_modify(|s| *s &= standard)
+                    .or_insert(standard);
+            }
+            if item.kind() == "mod_item"
+                && item.child_by_field_name("body").is_none()
+                && !std::iter::successors(item.prev_named_sibling(), |n| n.prev_named_sibling())
+                    .find(|n| !n.is_extra())
+                    .is_some_and(|n| n.kind() == "attribute_item")
+                && let Some(name) = name_field(item, "name", bytes)
+            {
+                prelude.children.insert(dir.join(format!("{name}.rs")));
+                prelude.children.insert(dir.join(name).join("mod.rs"));
+            }
+        }
+        if entrypoint || (!prelude.aliases.is_empty() && !prelude.children.is_empty()) {
+            self.roots
+                .entry(dir.to_owned())
+                .or_default()
+                .insert(file.to_owned(), prelude);
+        }
+    }
+
+    pub(crate) fn has_bindings(&self) -> bool {
+        !self.roots.is_empty() || self.dependencies.values().any(|deps| !deps.is_empty())
+    }
+
+    pub(crate) fn fingerprint(&self) -> u64 {
+        crate::summary::deps::fp_value(self)
+    }
+
+    pub(crate) fn dependency(&self, file: &Path, name: &str) -> bool {
+        file.ancestors()
+            .find_map(|dir| self.dependencies.get(dir))
+            .is_some_and(|deps| deps.contains(name))
+    }
+
+    pub(crate) fn standard_crate(&self, file: &Path, head: &str) -> Option<bool> {
+        if self.dependency(file, head) {
+            return Some(false);
+        }
+        let roots = file.ancestors().find_map(|dir| self.roots.get(dir))?;
+        if let Some(prelude) = roots.get(file) {
+            return Some(prelude.standard(head, true));
+        }
+        Some(
+            roots
+                .values()
+                .all(|prelude| prelude.standard(head, prelude.children.contains(file))),
+        )
+    }
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+// A dependency's local name is the name Cargo enters in the external prelude.
+fn cargo_std_dependencies(path: &Path) -> Option<BTreeSet<String>> {
+    let bytes = read_bounded(path, 1024 * 1024)?;
+    let manifest: toml::Table = std::str::from_utf8(&bytes).ok()?.parse().ok()?;
+    let targets = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
+    let mut blocked = BTreeSet::new();
+    for table in std::iter::once(&manifest).chain(targets) {
+        for kind in [
+            "dependencies",
+            "dev-dependencies",
+            "build-dependencies",
+            "dev_dependencies",
+            "build_dependencies",
+        ] {
+            if let Some(deps) = table.get(kind).and_then(toml::Value::as_table) {
+                blocked.extend(
+                    deps.keys()
+                        .filter(|name| matches!(name.as_str(), "std" | "core"))
+                        .cloned(),
+                );
+            }
+        }
+    }
+    Some(blocked)
+}

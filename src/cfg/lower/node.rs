@@ -1751,6 +1751,7 @@ pub(in crate::cfg) fn push_node<'a>(
         );
     }
 
+    let mut dockerode_shell_command = false;
     // ── Inline shell-array sink synthesis ────────────────────────────────
     //
     // Recognise `[<shell>, "-c", <payload>]` (and `cmd /c <payload>`)
@@ -1812,6 +1813,7 @@ pub(in crate::cfg) fn push_node<'a>(
 
                 let mut union_payload: Vec<usize> = sink_payload_args.clone().unwrap_or_default();
                 for sm in shell_matches {
+                    dockerode_shell_command |= sm.dockerode_command;
                     if !union_payload.contains(&sm.arg_position) {
                         union_payload.push(sm.arg_position);
                     }
@@ -3327,6 +3329,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,
@@ -3488,6 +3491,7 @@ pub(in crate::cfg) fn push_node<'a>(
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
+            dockerode_shell_command,
             rust_composes_uses,
             rust_dash_free_binding,
             rust_copy_binding,

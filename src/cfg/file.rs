@@ -43,6 +43,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
     let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));
@@ -331,7 +332,10 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // each call's leading identifier in the view to decide whether the
     // ImportedFromModule gate fires.
     let local_imports = if matches!(lang, "javascript" | "typescript" | "tsx") {
-        js_returned_records::mark(&mut bodies, tree.root_node(), code);
+        js_returned_records::mark(&mut bodies, tree.root_node(), code, |node| {
+            helpers::first_member_label(node, lang, code, extra)
+                .filter(|label| matches!(label, DataLabel::Source(_)))
+        });
         let local_imports = extract_local_import_view(tree, code);
         if !local_imports.is_empty() {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);

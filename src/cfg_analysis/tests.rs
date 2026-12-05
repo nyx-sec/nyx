@@ -6090,3 +6090,85 @@ def b(p, err):
         lines_containing(src, "CHECK")
     );
 }
+
+#[test]
+fn dockerode_cmd_runs_only_the_effective_shell_command() {
+    let cases = [
+        ("{Cmd: ['sh', '-c', command], Tty: false}", true),
+        ("{Cmd: ['sh', '-c', command, ...other]}", true),
+        ("{['Cmd']: ['/bin/bash', '-c', command, 'name']}", true),
+        ("{...other, Cmd: ['sh', '-c', command]}", true),
+        ("{Cmd: ['echo', command], Cmd: ['sh', '-c', command]}", true),
+        (
+            "{Cmd: ['sh', '-c', command], Cmd: ['echo', command]}",
+            false,
+        ),
+        ("{Cmd: ['sh', '-c', command], ...other}", false),
+        ("{Cmd: ['sh', '-c', command], [command]: false}", false),
+        (
+            "{Cmd: ['sh', '-c', command], get Cmd() { return []; }}",
+            false,
+        ),
+        ("{Other: ['sh', '-c', command]}", false),
+        ("{Cmd: ['sh', '-c', 'true', command]}", false),
+        ("{Cmd: ['sh', , '-c', command]}", false),
+        ("['sh', '-c', command]", false),
+    ];
+    for (options, expected) in cases {
+        let src = format!(
+            "import type {{Container as Box}} from 'dockerode';\nexport class Runner {{\n  async run(box: Box, command: string, other: object) {{\n    const result = await box.exec({options});\n    inspect(box); return result;\n  }}\n}}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert_eq!(
+            found.iter().any(|(line, _)| *line == 4),
+            expected,
+            "{options}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn dockerode_cmd_requires_the_imported_receiver_binding() {
+    for (import, signature, prefix) in [
+        (
+            "import type {Container as Box} from 'other';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Other as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run<Box>(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "box = replacement;",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "let box = replacement;",
+        ),
+        ("", "run(box, command)", ""),
+    ] {
+        let src = format!(
+            "{import}\nfunction {signature} {{ {{ {prefix}\n  box.exec({{Cmd: ['sh', '-c', command]}});\n}} }}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert!(found.iter().all(|(line, _)| *line != 3), "{src}: {found:?}");
+    }
+}
