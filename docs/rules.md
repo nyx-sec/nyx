@@ -34,6 +34,7 @@ Nyx emits a dedicated ID for the capability classes listed below. Other taint fl
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |
 | `taint-nosql-injection` | `nosql_query` | High |
+| `taint-trust-boundary` | `trust_boundary` | Low |
 | `taint-prototype-pollution` | `prototype_pollution` | High |
 | `taint-data-exfiltration` | `data_exfil` | High / Medium |
 | `rs.auth.missing_ownership_check.taint` | `unauthorized_id` | High |

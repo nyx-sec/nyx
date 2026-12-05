@@ -1,17 +1,22 @@
-//! Go driver filter arguments are BSON documents. A request string used as
-//! an encoded scalar cannot introduce a key, whereas a decoded document can.
+//! Resolve Go package, type, and receiver evidence for MongoDB filter structure
+//! and writes to a Gorilla session map.
 use super::{
     BodyCfg, CallMeta, EdgeKind, NodeInfo, StmtKind, TaintMeta, helpers::node_str,
     imports::go_imports,
 };
 use crate::labels::{Cap, DataLabel};
 use petgraph::{graph::NodeIndex, visit::EdgeRef};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 use tree_sitter::Node;
 
+#[path = "go_session_keys.rs"]
+mod session_keys;
+
+const SESSIONS: &str = "github.com/gorilla/sessions";
 const DRIVER: &str = "go.mongodb.org/mongo-driver";
 fn driver_package(path: &str, package: &str) -> bool {
     path.strip_prefix(DRIVER)
@@ -44,8 +49,10 @@ fn parts<'a>(node: Node, code: &'a [u8]) -> Option<(&'a str, &'a str)> {
         node_str(n.child_by_field_name("name")?, code)?,
     ))
 }
-fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<&'a str> {
-    if !imports.values().any(|p| driver_package(p, "mongo"))
+fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<(&'a str, Kind)> {
+    if !imports
+        .values()
+        .any(|p| driver_package(p, "mongo") || p == SESSIONS)
         || !root
             .named_children(&mut root.walk())
             .any(|n| n.kind() == "var_declaration")
@@ -58,21 +65,28 @@ fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<&'a str> 
         .iter()
         .filter_map(|(&(scope, name), bindings)| {
             let binding = bindings.first()?;
-            (scope == root.id()
-                && !binding.type_name
-                && binding
-                    .ty
-                    .map(|t| model.ty(t))
-                    .or_else(|| binding.inferred.map(|v| model.kind(v, 0)))
-                    == Some(Kind::Collection))
-            .then_some(name)
+            if scope != root.id() || binding.type_name {
+                return None;
+            }
+            let kind = binding
+                .ty
+                .map(|t| model.ty(t))
+                .or_else(|| binding.inferred.map(|v| model.kind(v, 0)))?;
+            matches!(kind, Kind::Collection | Kind::SessionStore | Kind::Session)
+                .then_some((name, kind))
         })
         .collect()
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+struct PackageBindings {
+    collections: BTreeSet<String>,
+    sessions: BTreeMap<String, Kind>,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct MongoPackages(BTreeMap<PathBuf, BTreeMap<String, BTreeSet<String>>>);
+pub struct MongoPackages(BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>);
 impl MongoPackages {
     pub(crate) fn collect(root: &Path, files: &[PathBuf]) -> Option<Self> {
         let mut found = Self::default();
@@ -96,8 +110,7 @@ impl MongoPackages {
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            if !src.contains(DRIVER)
-                || !src.contains("Collection")
+            if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
                 || src
                     .lines()
                     .take_while(|line| !line.trim_start().starts_with("package "))
@@ -120,13 +133,19 @@ impl MongoPackages {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
                 };
-                found
+                let bindings = found
                     .0
                     .entry(dir)
                     .or_default()
                     .entry(pkg.to_owned())
-                    .or_default()
-                    .extend(names.into_iter().map(str::to_owned));
+                    .or_default();
+                for (name, kind) in names {
+                    if kind == Kind::Collection {
+                        bindings.collections.insert(name.to_owned());
+                    } else {
+                        bindings.sessions.insert(name.to_owned(), kind);
+                    }
+                }
             }
         }
         (!found.0.is_empty()).then_some(found)
@@ -134,15 +153,21 @@ impl MongoPackages {
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(&self.0)
     }
-    pub(super) fn names(&self, path: &Path, package: &str) -> Option<&BTreeSet<String>> {
+    fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
         self.0
             .get(&path.parent()?.canonicalize().ok()?)?
             .get(package)
     }
+    #[cfg(test)]
+    pub(super) fn names(&self, path: &Path, package: &str) -> Option<&BTreeSet<String>> {
+        self.bindings(path, package).map(|b| &b.collections)
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Kind {
+    SessionStore,
+    Session,
     Collection,
     Database,
     Client,
@@ -160,6 +185,7 @@ struct Binding<'t> {
     ty: Option<Node<'t>>,
     value: Option<Node<'t>>,
     inferred: Option<Node<'t>>,
+    range_key: Option<Node<'t>>,
     type_name: bool,
     conditional: bool,
 }
@@ -172,7 +198,7 @@ struct Structure {
 struct Model<'a, 't> {
     code: &'a [u8],
     imports: Imports,
-    globals: Option<&'a BTreeSet<String>>,
+    globals: Option<&'a PackageBindings>,
     scopes: HashMap<usize, usize>,
     parents: HashMap<usize, usize>,
     bindings: HashMap<(usize, &'a str), Vec<Binding<'t>>>,
@@ -183,7 +209,7 @@ impl<'a, 't> Model<'a, 't> {
         root: Node<'t>,
         code: &'a [u8],
         imports: Imports,
-        globals: Option<&'a BTreeSet<String>>,
+        globals: Option<&'a PackageBindings>,
     ) -> Self {
         let mut model = Self {
             code,
@@ -237,6 +263,7 @@ impl<'a, 't> Model<'a, 't> {
                                     ty: n.child_by_field_name("type"),
                                     value: vals.and_then(|v| v.named_child(i as u32)),
                                     inferred: vals.and_then(|v| v.named_child(i as u32)),
+                                    range_key: None,
                                     type_name: false,
                                     conditional: false,
                                 });
@@ -267,6 +294,9 @@ impl<'a, 't> Model<'a, 't> {
                                 ty: None,
                                 value: val,
                                 inferred: val,
+                                range_key: (n.kind() == "range_clause" && i == 0)
+                                    .then(|| n.child_by_field_name("right"))
+                                    .flatten(),
                                 type_name: false,
                                 conditional: false,
                             };
@@ -300,6 +330,7 @@ impl<'a, 't> Model<'a, 't> {
                                 ty,
                                 value: None,
                                 inferred: None,
+                                range_key: None,
                                 type_name: true,
                                 conditional: false,
                             });
@@ -402,6 +433,13 @@ impl<'a, 't> Model<'a, 't> {
                 .child_by_field_name("package")
                 .and_then(|q| self.pkg_of(q))
         {
+            if p == SESSIONS {
+                return match name {
+                    "CookieStore" | "FilesystemStore" | "Store" => Kind::SessionStore,
+                    "Session" => Kind::Session,
+                    _ => Kind::Unknown,
+                };
+            }
             if driver_package(p, "mongo") {
                 return match name {
                     "Collection" => Kind::Collection,
@@ -568,11 +606,12 @@ impl<'a, 't> Model<'a, 't> {
                     b.ty.map(|n| self.ty(n))
                         .or_else(|| b.inferred.map(|v| self.kind(v, depth + 1)))
                         .unwrap_or(Kind::Unknown)
-                } else if self
-                    .globals
-                    .is_some_and(|g| node_str(n, self.code).is_some_and(|s| g.contains(s)))
-                {
-                    Kind::Collection
+                } else if let Some((name, globals)) = node_str(n, self.code).zip(self.globals) {
+                    if globals.collections.contains(name) {
+                        Kind::Collection
+                    } else {
+                        globals.sessions.get(name).copied().unwrap_or(Kind::Unknown)
+                    }
                 } else {
                     Kind::Unknown
                 }
@@ -643,6 +682,12 @@ impl<'a, 't> Model<'a, 't> {
                     {
                         return Kind::Scalar;
                     }
+                    if p == SESSIONS && name == "NewSession" {
+                        return Kind::Session;
+                    }
+                    if p == SESSIONS && matches!(name, "NewCookieStore" | "NewFilesystemStore") {
+                        return Kind::SessionStore;
+                    }
                     if p == "encoding/json" && name == "NewDecoder" {
                         return Kind::JsonDecoder;
                     }
@@ -659,6 +704,7 @@ impl<'a, 't> Model<'a, 't> {
                     }
                 }
                 match (self.kind(obj, depth + 1), name) {
+                    (Kind::SessionStore, "Get" | "New") => Kind::Session,
                     (Kind::Client, "Database") => Kind::Database,
                     (Kind::Database, "Collection") => Kind::Collection,
                     (Kind::Request, "FormValue" | "PostFormValue") | (Kind::Values, "Get") => {
@@ -876,8 +922,13 @@ pub(super) fn annotate(
     packages: Option<&MongoPackages>,
 ) {
     let im = imports(root, code);
-    let globals = pkg(root, code).and_then(|name| packages?.names(path, name));
-    if globals.is_none() && !im.values().any(|p| p.starts_with(DRIVER)) {
+    let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
+    let mongo = globals.is_some_and(|g| !g.collections.is_empty())
+        || im.values().any(|p| p.starts_with(DRIVER));
+    let sessions = (globals.is_some_and(|g| !g.sessions.is_empty())
+        || im.values().any(|p| p == SESSIONS))
+        && code.windows(6).any(|s| s == b"Values");
+    if !mongo && !sessions {
         return;
     }
     let model = Model::new(root, code, im, globals);
@@ -891,6 +942,9 @@ pub(super) fn annotate(
             let Some(n) = root.descendant_for_byte_range(a, b) else {
                 continue;
             };
+            if sessions && let Some(store) = model.session_key_store(n, info) {
+                key_stores.push((NodeIndex::new(index), store));
+            }
             if info.call.callee.as_deref().is_some_and(|name| {
                 matches!(
                     name.rsplit('.').next(),
@@ -900,7 +954,7 @@ pub(super) fn annotate(
                 .taint
                 .labels
                 .iter()
-                .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+                .any(|l| matches!(l, DataLabel::Source(c) if c.intersects(Cap::NOSQL_QUERY | Cap::TRUST_BOUNDARY)))
             {
                 let (lo, hi) = info.classification_span();
                 if let Some(source) = root
@@ -910,10 +964,16 @@ pub(super) fn annotate(
                 {
                     for label in &mut info.taint.labels {
                         if let DataLabel::Source(caps) = label {
-                            caps.remove(Cap::NOSQL_QUERY);
+                            caps.remove(Cap::TRUST_BOUNDARY);
+                            if mongo {
+                                caps.remove(Cap::NOSQL_QUERY);
+                            }
                         }
                     }
                 }
+            }
+            if !mongo {
+                continue;
             }
             let val = n
                 .child_by_field_name("right")

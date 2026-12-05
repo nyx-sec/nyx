@@ -148,6 +148,7 @@ pub const IMPACT_LATTICE_UNCOVERED: u32 = Cap::ENV_VAR.bits()
     | Cap::SSTI.bits()
     | Cap::XXE.bits()
     | Cap::PROTOTYPE_POLLUTION.bits()
+    | Cap::TRUST_BOUNDARY.bits()
     | Cap::NOSQL_QUERY.bits();
 
 const _: () = assert!(
