@@ -59,7 +59,7 @@ pub(super) fn property_name<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
     }
 }
 
-fn simple_getter<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(&'c str, Node<'t>)> {
+pub(super) fn simple_getter<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(&'c str, Node<'t>)> {
     if node.fkind() != "method_definition" || node.child(0)?.fkind() != "get" {
         return None;
     }

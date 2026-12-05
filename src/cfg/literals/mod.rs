@@ -43,7 +43,7 @@ pub(super) use constant_values::{
 };
 pub(super) use def_use::{condition_assigned_call, condition_assignment, def_use};
 pub(super) use destinations::{
-    destination_field_reading_source, extract_destination_field_pairs,
+    collect_js_payload_names, destination_field_reading_source, extract_destination_field_pairs,
     extract_destination_kwarg_pairs,
 };
 pub(super) use go_context::go_leading_arg_is_context;

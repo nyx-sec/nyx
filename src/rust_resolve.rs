@@ -78,6 +78,7 @@ pub(crate) fn rust_source_scopes(
                 s.contains("HashMap")
                     || s.contains("BTreeMap")
                     || s.contains("assume_init")
+                    || s.contains("set_len")
                     || (s.contains("as") && s.contains('*'))
             });
         let tree = if INCLUDE.is_match(&bytes) {
@@ -262,7 +263,7 @@ pub(crate) fn parse_scope_uses_tracking_conditions(
     root: Node<'_>,
     conditional: Option<&mut std::collections::BTreeSet<String>>,
 ) -> RustUseMap {
-    scope_uses(src, root, conditional, false)
+    scope_uses(src, root, conditional, false).0
 }
 
 /// Lexical resolution distinguishes absolute crate paths from relative imports.
@@ -271,6 +272,16 @@ pub(crate) fn lexical_scope_uses(
     root: Node<'_>,
     conditional: &mut std::collections::BTreeSet<String>,
 ) -> RustUseMap {
+    scope_uses(src, root, Some(conditional), true).0
+}
+
+/// Method lookup must retain every anonymous trait import. Rust permits many
+/// `use Trait as _` items in one scope, including inside the same use group.
+pub(crate) fn lexical_method_imports(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: &mut std::collections::BTreeSet<String>,
+) -> (RustUseMap, Vec<String>) {
     scope_uses(src, root, Some(conditional), true)
 }
 
@@ -279,7 +290,8 @@ fn scope_uses(
     root: Node<'_>,
     conditional: Option<&mut std::collections::BTreeSet<String>>,
     lexical: bool,
-) -> RustUseMap {
+) -> (RustUseMap, Vec<String>) {
+    let mut anonymous = Vec::new();
     let mut conditional_bindings = RustUseMap::default();
     let mut conditional_next = false;
     let mut map = RustUseMap::default();
@@ -309,14 +321,21 @@ fn scope_uses(
             }
         };
         if conditional_item {
-            collect_use_paths(arg, src, &[], &mut conditional_bindings, lexical);
+            collect_use_paths(
+                arg,
+                src,
+                &[],
+                &mut conditional_bindings,
+                lexical,
+                &mut Vec::new(),
+            );
         }
-        collect_use_paths(arg, src, &[], &mut map, lexical);
+        collect_use_paths(arg, src, &[], &mut map, lexical, &mut anonymous);
     }
     if let Some(conditional) = conditional {
         conditional.extend(conditional_bindings.aliases.into_keys());
     }
-    map
+    (map, anonymous)
 }
 
 pub(crate) fn is_cfg_attribute(attribute: Node<'_>, src: &[u8]) -> bool {
@@ -355,6 +374,7 @@ fn collect_use_paths(
     prefix: &[String],
     map: &mut RustUseMap,
     lexical: bool,
+    anonymous: &mut Vec<String>,
 ) {
     let absolute = [String::new()];
     let prefix = if lexical && prefix.is_empty() && node_text(node, src).starts_with("::") {
@@ -410,7 +430,7 @@ fn collect_use_paths(
             if let Some(list) = list_node {
                 let mut cursor = list.walk();
                 for c in list.named_children(&mut cursor) {
-                    collect_use_paths(c, src, &new_prefix, map, lexical);
+                    collect_use_paths(c, src, &new_prefix, map, lexical, anonymous);
                 }
             }
         }
@@ -425,7 +445,7 @@ fn collect_use_paths(
         "use_list" => {
             let mut cursor = node.walk();
             for c in node.named_children(&mut cursor) {
-                collect_use_paths(c, src, prefix, map, lexical);
+                collect_use_paths(c, src, prefix, map, lexical, anonymous);
             }
         }
         // `crate::auth::token::validate as ok`, alias the leaf identifier.
@@ -446,6 +466,9 @@ fn collect_use_paths(
                 } else {
                     join_segments(prefix, &scoped_segments_or_ident(p, src))
                 };
+                if lexical && alias_name == "_" {
+                    anonymous.push(full.clone());
+                }
                 map.aliases.insert(alias_name, full);
             }
         }

@@ -78,6 +78,9 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     pred_edge: EdgeKind,
 ) -> Option<NodeIndex> {
     let nested_sinks = match lang {
+        "javascript" | "typescript" | "tsx" => {
+            crate::cfg::js_template_compilers::nested_calls(ast, lang)
+        }
         "python" => python_pathlib::nested_path_sinks(ast, code),
         "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
@@ -123,18 +126,20 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
                 continue;
             }
         }
-        let websocket_sources =
-            (lang == "go" && imports::go_websocket_gate(call).is_some()).then(|| {
-                emit_call_arg_sources(
-                    g,
-                    call,
-                    lang,
-                    code,
-                    enclosing_func,
-                    analysis_rules,
-                    last.as_ref().map_or(preds, std::slice::from_ref),
-                )
-            });
+        let nested_sources = ((lang == "go" && imports::go_websocket_gate(call).is_some())
+            || (matches!(lang, "javascript" | "typescript" | "tsx")
+                && crate::cfg::js_template_compilers::gate(call).is_some()))
+        .then(|| {
+            emit_call_arg_sources(
+                g,
+                call,
+                lang,
+                code,
+                enclosing_func,
+                analysis_rules,
+                last.as_ref().map_or(preds, std::slice::from_ref),
+            )
+        });
         let node = push_node(
             g,
             StmtKind::Call,
@@ -145,7 +150,7 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             0,
             analysis_rules,
         );
-        if let Some((sources, bindings, uses_only)) = websocket_sources {
+        if let Some((sources, bindings, uses_only)) = nested_sources {
             apply_arg_source_bindings(g, node, &bindings, &uses_only);
             connect_all(g, &sources, node, EdgeKind::Seq);
         } else if let Some(previous) = last {
