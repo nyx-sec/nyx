@@ -1704,6 +1704,7 @@ pub(super) fn rust_receiver_alias_frame(
         return Vec::new();
     };
     let body = func_node.child_by_field_name("body");
+    let mut handler = None;
     let mut frame = Vec::new();
     let mut bound = Vec::new();
     let mut cursor = params.walk();
@@ -1729,7 +1730,15 @@ pub(super) fn rust_receiver_alias_frame(
             continue;
         };
         let prefix = rust_param_type_text(param, code)
-            .and_then(|t| rust_receiver_type(&t))
+            .and_then(|t| {
+                rust_receiver_type(&t).or_else(|| {
+                    (super::rust_request::is_handler_request_type(&t)
+                        && *handler.get_or_insert_with(|| {
+                            super::rust_request::has_handler_shape(func_node, code)
+                        }))
+                    .then_some(TypeKind::Request)
+                })
+            })
             .and_then(|k| k.label_prefix())
             .filter(|_| !body.is_some_and(|b| rust_formal_rebound(b, &name, code)));
         frame.push((name, prefix));

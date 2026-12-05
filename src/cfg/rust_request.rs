@@ -260,6 +260,118 @@ pub(crate) fn is_server_request_type(type_text: &str) -> bool {
     })
 }
 
+/// A server handler may use its project's own request and response wrappers.
+pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
+    if function.kind() != "function_item" {
+        return false;
+    }
+    let is_response = |ty: Node<'_>| {
+        let Ok(text) = ty.utf8_text(code) else {
+            return false;
+        };
+        let name = text.strip_prefix("impl ").unwrap_or(text);
+        has_http_type_name(name, |leaf| {
+            leaf.ends_with("Response") || leaf.ends_with("Responder") || leaf.ends_with("Reply")
+        })
+    };
+    if function
+        .child_by_field_name("return_type")
+        .is_some_and(is_response)
+    {
+        return true;
+    }
+    if let Some(params) = function.child_by_field_name("parameters") {
+        let mut cursor = params.walk();
+        if params
+            .named_children(&mut cursor)
+            .filter_map(|p| p.child_by_field_name("type"))
+            .any(is_response)
+        {
+            return true;
+        }
+    }
+    let mut sibling = function.prev_named_sibling();
+    while let Some(node) = sibling {
+        match node.kind() {
+            "line_comment" | "block_comment" => {}
+            "attribute_item" => {
+                let name = node
+                    .named_child(0)
+                    .and_then(|a| a.named_child(0))
+                    .and_then(|path| path.utf8_text(code).ok());
+                if name.is_some_and(|path| {
+                    matches!(
+                        path.rsplit("::").next(),
+                        Some(
+                            "route"
+                                | "handler"
+                                | "get"
+                                | "post"
+                                | "put"
+                                | "delete"
+                                | "patch"
+                                | "head"
+                                | "options"
+                        )
+                    )
+                }) {
+                    return true;
+                }
+            }
+            _ => break,
+        }
+        sibling = node.prev_named_sibling();
+    }
+    false
+}
+
+/// Resolve the name first so a client type imported under a local alias stays outbound.
+fn has_http_type_name(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
+    fn client_path(path: &str) -> bool {
+        matches!(
+            path.split("::").next(),
+            Some(
+                "reqwest" | "surf" | "ureq" | "awc" | "isahc" | "hyper_util" | "reqwest_middleware"
+            )
+        )
+    }
+    let head = type_head(text);
+    if head.is_empty()
+        || !head
+            .split("::")
+            .all(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    {
+        return false;
+    }
+    FILE_SCOPE.with(|cell| {
+        let scope = cell.borrow();
+        let (first, rest) = head
+            .split_once("::")
+            .map_or((head, None), |(f, r)| (f, Some(r)));
+        if let Some(import) = scope.uses.aliases.get(first) {
+            return !client_path(import)
+                && accepts(
+                    rest.unwrap_or(import)
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or_default(),
+                );
+        }
+        if client_path(head)
+            || (rest.is_none()
+                && !scope.own_items.contains(first)
+                && scope.uses.wildcards.iter().any(|path| client_path(path)))
+        {
+            return false;
+        }
+        accepts(head.rsplit("::").next().unwrap_or_default())
+    })
+}
+
+pub(super) fn is_handler_request_type(text: &str) -> bool {
+    has_http_type_name(text, |leaf| leaf.ends_with("Request"))
+}
+
 /// Source capabilities of a formal of declared type `type_text` when it is a
 /// request extractor, `None` when it is not.  Path, query, body, form and
 /// multipart data is the user's own, so passing it on in an outbound request
