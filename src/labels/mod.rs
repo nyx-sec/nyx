@@ -82,11 +82,10 @@ pub use runtime_rules::{
     LangAnalysisRules, build_lang_rules, framework_rules_for_lang_pub, lookup_receiver_validator,
 };
 pub use sources::{Sensitivity, SourceKind, infer_source_kind, severity_for_source_kind};
-#[cfg(not(feature = "dynamic"))]
 pub use sources::{env_var_holds_remote_input, unproven_source_caps};
 pub use types::{
-    ALL_ARGS_PAYLOAD, Cap, ClassificationContext, DataLabel, GateActivation, GatedLabelMatch,
-    GatedLabelRule, Kind, LabelGate, LabelRule, RuntimeLabelRule, SinkGate,
+    ALL_ARGS_PAYLOAD, Cap, ClassificationContext, DataLabel, EnvSourceRules, GateActivation,
+    GatedLabelMatch, GatedLabelRule, Kind, LabelGate, LabelRule, RuntimeLabelRule, SinkGate,
 };
 
 use matching::normalize_chained_call;

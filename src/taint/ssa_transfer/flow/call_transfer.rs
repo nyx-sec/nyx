@@ -600,35 +600,10 @@ pub(super) fn transfer_call(
     // validation below: `'... ' + sort + ' LIMIT ' + req.query.limit`
     // is not validated just because `sort` passed an allowlist.
     let mut fresh_source_applied = false;
-    #[cfg(feature = "dynamic")]
-    for lbl in &info.taint.labels {
-        if let DataLabel::Source(bits) = lbl {
-            if url_is_hardcoded_safe {
-                // Skip Source propagation, see network-fetch
-                // source suppression rationale above.
-                continue;
-            }
-            fresh_source_applied |= !bits.is_empty();
-            return_bits |= *bits;
-            let callee_str = info.call.callee.as_deref().unwrap_or("");
-            let source_kind = crate::labels::infer_source_kind(*bits, callee_str);
-            let origin = TaintOrigin {
-                node: inst.cfg_node,
-                source_kind,
-                source_span: None,
-            };
-            if !return_origins.iter().any(|o| o.node == inst.cfg_node) {
-                return_origins.push(origin);
-            }
-        }
-    }
-
-    #[cfg(not(feature = "dynamic"))]
     // Union of the caps this node's own Source labels put on the
     // result.
     let mut node_source_bits = Cap::empty();
 
-    #[cfg(not(feature = "dynamic"))]
     for lbl in &info.taint.labels {
         if let DataLabel::Source(bits) = lbl {
             if url_is_hardcoded_safe {
@@ -1565,6 +1540,14 @@ pub(super) fn transfer_call(
             if return_bits.is_empty() {
                 return_bits = use_caps;
                 return_origins = use_origins;
+            } else if fresh_source_applied
+                && node_source_bits.difference(Cap::OPERATOR_CONFIG).is_empty()
+                && crate::utils::analysis_options::env_reads_are_operator_input()
+            {
+                // An operator-config environment read stands for the read
+                // alone, not for the rest of the statement (see
+                // `prepend_operand_taint`).
+                prepend_operand_taint(&mut return_bits, &mut return_origins, use_caps, use_origins);
             }
 
             // Validated-flow propagation through unresolved external
@@ -1793,14 +1776,7 @@ pub(super) fn transfer_call(
                 // like the read's own path (`cfg::env_reads`), so the
                 // other operands are data.  Their origins go first,
                 // so the flow is reported from the attacker source.
-                if !use_caps.is_empty() {
-                    return_bits |= use_caps;
-                    let mut origins = use_origins;
-                    for o in return_origins.drain(..) {
-                        push_origin_bounded(&mut origins, o);
-                    }
-                    return_origins = origins;
-                }
+                prepend_operand_taint(&mut return_bits, &mut return_origins, use_caps, use_origins);
             } else if fresh_source_applied && !use_caps.difference(return_bits).is_empty() {
                 // A source that covers only some caps (the output of
                 // a child process is a source for SHELL_ESCAPE only)
@@ -2564,6 +2540,28 @@ fn returned_closure_taint(
         origins,
         uses_summary: true,
     })
+}
+
+/// Add the taint of a call's other operands to the result of an
+/// operator-config environment read on the same node.  The read stands for
+/// itself alone: `Paths.get(System.getenv("DIR"), name)` and
+/// `ENV["DIR"] + "/" + name` still carry whatever `name` carries.  The
+/// operands' origins go first, so the flow is reported from their source.
+fn prepend_operand_taint(
+    return_bits: &mut Cap,
+    return_origins: &mut SmallVec<[TaintOrigin; 2]>,
+    use_caps: Cap,
+    use_origins: SmallVec<[TaintOrigin; 2]>,
+) {
+    if use_caps.is_empty() {
+        return;
+    }
+    *return_bits |= use_caps;
+    let mut origins = use_origins;
+    for o in return_origins.drain(..) {
+        push_origin_bounded(&mut origins, o);
+    }
+    *return_origins = origins;
 }
 
 /// Collect taint from call arguments.

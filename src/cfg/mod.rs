@@ -41,7 +41,6 @@ mod c_labels;
 mod conditions;
 mod decorators;
 mod dto;
-#[cfg(not(feature = "dynamic"))]
 mod env_reads;
 
 mod fast_kind;
