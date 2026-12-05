@@ -29,10 +29,42 @@ fn json_tag(tag: Option<Node>, code: &[u8]) -> Option<String> {
     Some(String::new())
 }
 
+// Preserve ordinary local scalar types and containers in anonymous structs.
+// Foreign or custom decoding can consume a value without assigning the field.
+fn ordinary_anonymous_field(ty: Node, model: &Model, depth: u8) -> bool {
+    if depth == 16 {
+        return false;
+    }
+    match ty.kind() {
+        "type_identifier" => {
+            let Some(name) = node_str(ty, model.code) else {
+                return false;
+            };
+            if model.globals.is_some_and(|g| g.custom_json.contains(name)) {
+                return false;
+            }
+            if let Some(underlying) = model.binding(ty).and_then(|b| b.ty) {
+                return ordinary_anonymous_field(underlying, model, depth + 1);
+            }
+            true
+        }
+        "pointer_type" | "array_type" | "slice_type" => ty
+            .child_by_field_name("element")
+            .or_else(|| ty.named_child(0))
+            .is_some_and(|t| ordinary_anonymous_field(t, model, depth + 1)),
+        "map_type" => ["key", "value"].iter().all(|f| {
+            ty.child_by_field_name(f)
+                .is_some_and(|t| ordinary_anonymous_field(t, model, depth + 1))
+        }),
+        _ => false,
+    }
+}
+
 struct Field {
     name: String,
     path: String,
     slot: String,
+    helper_writable: bool,
 }
 
 #[derive(Default)]
@@ -179,6 +211,9 @@ impl Fields {
         let Some(list) = ty.named_child(0) else {
             return;
         };
+        let named_destination = spec
+            .child_by_field_name("type")
+            .is_some_and(|t| t.kind() == "type_identifier");
         let mut candidates: BTreeMap<String, Vec<(&str, bool, bool)>> = BTreeMap::new();
         for field in list
             .named_children(&mut list.walk())
@@ -190,35 +225,37 @@ impl Fields {
             if names.is_empty() {
                 return;
             }
-            let named_destination = spec
-                .child_by_field_name("type")
-                .is_some_and(|t| t.kind() == "type_identifier");
-            let supported = !named_destination
-                || field.child_by_field_name("type").is_some_and(|t| {
-                    t.kind() == "type_identifier"
-                        && model.binding(t).is_none()
-                        && matches!(
-                            node_str(t, code),
-                            Some(
-                                "string"
-                                    | "bool"
-                                    | "int"
-                                    | "int8"
-                                    | "int16"
-                                    | "int32"
-                                    | "int64"
-                                    | "uint"
-                                    | "uint8"
-                                    | "uint16"
-                                    | "uint32"
-                                    | "uint64"
-                                    | "float32"
-                                    | "float64"
-                                    | "byte"
-                                    | "rune"
-                            )
+            let supported = field.child_by_field_name("type").is_some_and(|t| {
+                if !named_destination {
+                    return ordinary_anonymous_field(t, model, 0);
+                }
+                t.kind() == "type_identifier"
+                    && model.binding(t).is_none()
+                    && !model.globals.is_some_and(|g| {
+                        node_str(t, code).is_some_and(|name| g.custom_json.contains(name))
+                    })
+                    && matches!(
+                        node_str(t, code),
+                        Some(
+                            "string"
+                                | "bool"
+                                | "int"
+                                | "int8"
+                                | "int16"
+                                | "int32"
+                                | "int64"
+                                | "uint"
+                                | "uint8"
+                                | "uint16"
+                                | "uint32"
+                                | "uint64"
+                                | "float32"
+                                | "float64"
+                                | "byte"
+                                | "rune"
                         )
-                });
+                    )
+            });
             let Some(tag) = json_tag(field.child_by_field_name("tag"), code) else {
                 return;
             };
@@ -247,19 +284,21 @@ impl Fields {
             .into_values()
             .filter_map(|group| {
                 if group.len() == 1 {
-                    return group[0].2.then_some(group[0].0);
+                    return Some((group[0].0, group[0].2));
                 }
                 let mut tagged = group.iter().filter(|(_, tagged, _)| *tagged);
                 let &(winner, _, supported) = tagged.next()?;
-                (supported && tagged.next().is_none()).then_some(winner)
+                tagged.next().is_none().then_some((winner, supported))
             })
+            .filter(|(_, supported)| !named_destination || *supported)
             .collect();
         if writable.is_empty() {
             return;
         }
         let fields: Vec<_> = writable
             .iter()
-            .map(|name| Field {
+            .map(|(name, supported)| Field {
+                helper_writable: *supported,
                 name: (*name).to_owned(),
                 path: format!("{owner}.{name}"),
                 slot: format!("@go.{}.{owner}.{name}", spec.end_byte()),
@@ -463,8 +502,10 @@ impl Fields {
         if self.locals.is_empty() {
             return Vec::new();
         }
-        if n.kind() == "assignment_statement" {
-            return self.copy_store(n, info, model).into_iter().collect();
+        if n.kind() == "assignment_statement"
+            && let Some(store) = self.copy_store(n, info, model)
+        {
+            return vec![store];
         }
         if !is_decode(info, model) {
             return Vec::new();
@@ -475,6 +516,7 @@ impl Fields {
         let Some(fields) = self.for_owner(owner, model) else {
             return Vec::new();
         };
+        let direct = matches!(input, Input::Decoder(_));
         let (mut inputs, actual, request) = match input {
             Input::Decoder(receiver) => {
                 let chains = info
@@ -540,11 +582,16 @@ impl Fields {
             stores.push(read);
             inputs.push(slot);
         }
-        stores.extend(fields.iter().map(|f| {
-            let mut uses = inputs.clone();
-            uses.push(f.slot.clone());
-            field_store(f, uses, info)
-        }));
+        stores.extend(
+            fields
+                .iter()
+                .filter(|f| direct || f.helper_writable)
+                .map(|f| {
+                    let mut uses = inputs.clone();
+                    uses.push(f.slot.clone());
+                    field_store(f, uses, info)
+                }),
+        );
         // insert_after places each new node directly after the call. Put the
         // reader definition first in control-flow order, before its uses.
         stores.reverse();

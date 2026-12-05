@@ -754,6 +754,42 @@ func fill(req *http.Request, out any) error {
     project.remove("custom.go");
     check(helper, &[7]);
     project.write(
+        "aliases.go",
+        "package preview\ntype Inner = Link\ntype Outer = Inner\n",
+    );
+    project.write(
+        "custom.go",
+        "package preview\nfunc (*Outer) UnmarshalJSON([]byte) error { return nil }\n",
+    );
+    check(helper, &[]);
+    project.write(
+        "aliases.go",
+        "package preview\ntype Inner struct {}\ntype Outer = Inner\n",
+    );
+    check(helper, &[7]);
+    project.remove("aliases.go");
+    project.remove("custom.go");
+    let anonymous = handler
+        .replace(
+            "var next Link",
+            "var next struct { Target Label; Ignored Frozen; private string }",
+        )
+        .replace("next.Target, 302", "string(next.Target), 302")
+        .replace("next.Ignored, 302", "string(next.Ignored), 302")
+        .replace(
+            "if err := fill(req, &next); err != nil { return }",
+            "_ = fill(req, &next)",
+        );
+    project.write("custom.go", "package preview\ntype Label string\ntype Frozen string\nfunc (*Frozen) UnmarshalJSON([]byte) error { return nil }\n");
+    project.write("handler.go", &anonymous);
+    check(
+        &helper.replace(
+            "reader := json.NewDecoder(req.Body)",
+            "body := req.Body\n    reader := json.NewDecoder(body)",
+        ),
+        &[7],
+    );
+    project.write(
         "handler.go",
         &handler.replace("var next Link", "req.Body = http.NoBody\n    var next Link"),
     );

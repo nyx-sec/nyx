@@ -1,6 +1,6 @@
 //! Effects of Go helpers that decode a reader into a caller-provided pointer.
 use super::{Imports, Kind, Model, Node, node_str};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct Effect {
@@ -23,7 +23,7 @@ fn sole(n: Node) -> Option<Node> {
     c.next().is_none().then_some(first)
 }
 
-fn helper(decl: Node, model: &Model) -> Option<Effect> {
+fn helper<'t>(decl: Node<'t>, model: &Model<'_, 't>) -> Option<Effect> {
     let body = decl.child_by_field_name("body")?;
     let statements = sole(body)?;
     let mut nodes: Vec<_> = children(statements).collect();
@@ -48,28 +48,30 @@ fn helper(decl: Node, model: &Model) -> Option<Effect> {
         })
         .filter_map(|n| node_str(n, model.code))
         .collect();
-    // Only simple pointer aliases and decoder construction can precede the return.
-    // A mutating call could replace the reader or decode into another object.
-    for n in nodes.into_iter().rev() {
-        let (left, right) = (
-            sole(n.child_by_field_name("left")?)?,
-            sole(n.child_by_field_name("right")?)?,
-        );
-        if left.kind() != "identifier" {
-            return None;
-        }
-        let name = node_str(left, model.code)?;
-        if output.kind() == "identifier"
-            && node_str(output, model.code) == Some(name)
-            && right.kind() == "identifier"
+    // Every declaration must be on the reader, decoder or output path. An
+    // unrelated call could replace the request body or redirect the output.
+    let mut aliases = BTreeMap::new();
+    for n in nodes {
+        let left = sole(n.child_by_field_name("left")?)?;
+        let right = sole(n.child_by_field_name("right")?)?;
+        if left.kind() != "identifier"
+            || aliases.insert(node_str(left, model.code)?, right).is_some()
         {
-            output = right;
-        } else if ctor.kind() == "identifier" && node_str(ctor, model.code) == Some(name) {
-            ctor = right;
-        } else {
             return None;
         }
     }
+    let mut resolve = |mut value: Node<'t>| {
+        while value.kind() == "identifier" {
+            let Some(right) = node_str(value, model.code).and_then(|name| aliases.remove(name))
+            else {
+                break;
+            };
+            value = right;
+        }
+        value
+    };
+    output = resolve(output);
+    ctor = resolve(ctor);
     if ctor.kind() != "call_expression" || model.kind(ctor, 0) != Kind::JsonDecoder {
         return None;
     }
@@ -79,7 +81,10 @@ fn helper(decl: Node, model: &Model) -> Option<Effect> {
     {
         return None;
     }
-    let input = sole(ctor.child_by_field_name("arguments")?)?;
+    let input = resolve(sole(ctor.child_by_field_name("arguments")?)?);
+    if !aliases.is_empty() {
+        return None;
+    }
     let (source, request_body) = match input.kind() {
         "identifier" => (input, false),
         "selector_expression"
@@ -142,6 +147,54 @@ pub(super) fn custom_receivers(root: Node, code: &[u8]) -> Vec<String> {
             node_str(ty, code).map(str::to_owned)
         })
         .collect()
+}
+
+// A method can be declared on a local alias of the defined receiver type.
+pub(super) fn type_aliases(root: Node, code: &[u8], aliases: &mut BTreeMap<String, Vec<String>>) {
+    for decl in children(root).filter(|n| n.kind() == "type_declaration") {
+        for spec in children(decl).filter(|n| n.kind() == "type_alias") {
+            let Some(name) = spec
+                .child_by_field_name("name")
+                .and_then(|n| node_str(n, code))
+            else {
+                continue;
+            };
+            let Some(mut ty) = spec.child_by_field_name("type") else {
+                continue;
+            };
+            if ty.kind() == "pointer_type"
+                && let Some(base) = sole(ty)
+            {
+                ty = base;
+            }
+            if ty.kind() == "type_identifier"
+                && let Some(target) = node_str(ty, code)
+            {
+                aliases
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(target.to_owned());
+                aliases
+                    .entry(target.to_owned())
+                    .or_default()
+                    .push(name.to_owned());
+            }
+        }
+    }
+}
+
+pub(super) fn extend_receivers(
+    custom: &mut BTreeSet<String>,
+    aliases: &BTreeMap<String, Vec<String>>,
+) {
+    let mut pending: Vec<_> = custom.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        for target in aliases.get(&name).into_iter().flatten() {
+            if custom.insert(target.clone()) {
+                pending.push(target.clone());
+            }
+        }
+    }
 }
 
 pub(super) fn called_helper(call: &super::CallMeta, package: &super::PackageBindings) -> bool {

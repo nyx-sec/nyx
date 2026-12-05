@@ -165,6 +165,7 @@ impl MongoPackages {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
+        let mut alias_candidates = Vec::new();
         let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in files
             .iter()
@@ -181,6 +182,9 @@ impl MongoPackages {
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
+            if src.contains("type") && src.contains('=') {
+                alias_candidates.push(path);
+            }
             let unconditional = unconditional_go_filename(path) && !has_build_constraint(src);
             let custom_json = src.contains("UnmarshalJSON") || src.contains("UnmarshalText");
             if !custom_json
@@ -247,6 +251,46 @@ impl MongoPackages {
                         bindings.sessions.insert(name.to_owned(), kind);
                     }
                 }
+            }
+        }
+        // Only packages that define both a helper and a custom receiver need
+        // alias resolution. The alias may be in a third sibling file.
+        let mut aliases = BTreeMap::new();
+        for path in alias_candidates {
+            let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok()) else {
+                continue;
+            };
+            let Some(packages) = found.bindings.get(&dir) else {
+                continue;
+            };
+            if !packages
+                .values()
+                .any(|p| !p.custom_json.is_empty() && !p.decoders.is_empty())
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
+                continue;
+            };
+            let node = tree.root_node();
+            if let Some(name) = pkg(node, &bytes)
+                && packages
+                    .get(name)
+                    .is_some_and(|p| !p.custom_json.is_empty() && !p.decoders.is_empty())
+            {
+                decoder_helpers::type_aliases(
+                    node,
+                    &bytes,
+                    aliases.entry((dir, name.to_owned())).or_default(),
+                );
+            }
+        }
+        for ((dir, name), types) in aliases {
+            if let Some(pkg) = found.bindings.get_mut(&dir).and_then(|p| p.get_mut(&name)) {
+                decoder_helpers::extend_receivers(&mut pkg.custom_json, &types);
             }
         }
         found.import_paths = import_paths
