@@ -1,4 +1,4 @@
-//! Resolve algorithm arguments from an unaliased, local Properties receiver.
+//! Classify a factory's algorithm argument, including locally loaded properties.
 
 use crate::cfg::{
     java_call_uses_static_type, java_declared_type_refers_to, java_same_file_member_type_may_shadow,
@@ -10,7 +10,13 @@ use tree_sitter::Node;
 
 pub(super) enum Algorithm {
     Cipher(Severity),
-    Digest,
+    PurposeChecked,
+}
+
+fn weak_digest(name: &str) -> bool {
+    ["MD2", "MD4", "MD5", "SHA1", "SHA-1"]
+        .iter()
+        .any(|digest| digest.eq_ignore_ascii_case(name))
 }
 
 pub(super) fn resolve(
@@ -19,41 +25,65 @@ pub(super) fn resolve(
     source: &Path,
     resources: Option<&JavaResources>,
 ) -> Option<Algorithm> {
-    let first = argument(call, 0)?;
-    let algorithm = if first.kind() == "string_literal" {
-        plain_literal(first, code)?
+    let mut first = argument(call, 0)?;
+    while first.kind() == "parenthesized_expression" {
+        first = first
+            .named_children(&mut first.walk())
+            .find(|n| !n.is_extra())?;
+    }
+    let literal = first.kind() == "string_literal";
+    let algorithm = if literal {
+        first
+            .utf8_text(code)
+            .ok()?
+            .strip_prefix('"')?
+            .strip_suffix('"')?
     } else {
-        resource_algorithm(call, code, source, resources?)?
+        resource_algorithm(call, first, code, source, resources?)?
     };
-    if is_jdk_factory(call, "java.security.MessageDigest", code) {
-        return ["MD2", "MD4", "MD5", "SHA1", "SHA-1"]
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(algorithm))
-            .then_some(Algorithm::Digest);
+    if weak_digest(algorithm) {
+        return (literal || is_jdk_factory(call, "java.security.MessageDigest", code))
+            .then_some(Algorithm::PurposeChecked);
     }
-    if is_jdk_factory(call, "javax.crypto.Cipher", code) {
-        let (name, mode) = algorithm
-            .split_once('/')
-            .map_or((algorithm, None), |(name, mode)| (name, Some(mode)));
-        if name.eq_ignore_ascii_case("DESede") {
-            return Some(Algorithm::Cipher(Severity::Low));
-        }
-        return ((mode.is_some() && name.eq_ignore_ascii_case("DES"))
-            || ["RC2", "RC4", "Blowfish"]
-                .iter()
-                .any(|weak| weak.eq_ignore_ascii_case(name)))
-        .then_some(Algorithm::Cipher(Severity::Medium));
+    let (name, mode) = algorithm
+        .split_once('/')
+        .map_or((algorithm, None), |(n, m)| (n, Some(m)));
+    if name.eq_ignore_ascii_case("DESede") {
+        return is_jdk_factory(call, "javax.crypto.Cipher", code)
+            .then_some(Algorithm::Cipher(Severity::Low));
     }
-    None
+    // The existing literal rule also includes RC2/RC4/Blowfish variants and
+    // runs its purpose check even when the factory owner is unresolved.
+    let weak = (mode.is_some() && name.eq_ignore_ascii_case("DES"))
+        || ["RC2", "RC4", "Blowfish"].iter().any(|weak| {
+            if literal {
+                name.get(..weak.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(weak))
+            } else {
+                name.eq_ignore_ascii_case(weak)
+            }
+        });
+    if !weak {
+        return None;
+    }
+    if literal {
+        Some(Algorithm::PurposeChecked)
+    } else {
+        is_jdk_factory(call, "javax.crypto.Cipher", code)
+            .then_some(Algorithm::Cipher(Severity::Medium))
+    }
 }
 
 fn resource_algorithm<'a>(
     call: Node,
+    algorithm: Node,
     code: &'a [u8],
     source: &Path,
     resources: &'a JavaResources,
 ) -> Option<&'a str> {
-    let algorithm = argument(call, 0).filter(|arg| arg.kind() == "identifier")?;
+    if algorithm.kind() != "identifier" {
+        return None;
+    }
     let statement = containing_statement(call)?;
 
     // Consecutive statements in the same block prove that this construction

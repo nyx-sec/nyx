@@ -138,7 +138,7 @@ impl ParsedSource<'_> {
     ) -> Option<Diag> {
         let mut severity = meta.severity;
         let mut resolved_cipher = false;
-        if meta.id == "java.crypto.weak_algorithm" && vuln_node.is_none() {
+        if meta.id == "java.crypto.weak_algorithm" {
             let call = cap_node.parent()?;
             let algorithm = java_classpath_crypto::resolve(
                 call,

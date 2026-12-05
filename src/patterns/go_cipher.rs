@@ -25,11 +25,10 @@ pub(crate) const RULE_ID: &str = "go.crypto.weak_cipher";
 pub(super) const PATTERN: Pattern = Pattern {
     id: RULE_ID,
     description: "Legacy cipher constructor (DES, Triple DES, RC4, Blowfish, CAST5, TEA or XTEA)",
-    query: r#"(call_expression
-                 function: (selector_expression
-                   operand: (identifier) @pkg
-                   field: (field_identifier) @f
-                     (#match? @f "^(NewCipher|NewTripleDESCipher|NewCipherWithRounds)$")))
+    query: r#"(selector_expression
+                 operand: (identifier) @pkg
+                 field: (field_identifier) @f
+                   (#match? @f "^(NewCipher|NewTripleDESCipher|NewCipherWithRounds)$"))
                @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
@@ -41,7 +40,16 @@ pub(super) const PATTERN: Pattern = Pattern {
 /// `pkg.F` with `pkg` a package qualifier no local declaration binds
 /// ([`crate::labels::go_package_call`]) and `pkg` names an import of one of
 /// the modelled packages, with `F` a constructor of that package.
-pub(crate) fn constructor_severity(call: Node, code: &[u8]) -> Option<Severity> {
+pub(crate) fn constructor_severity(selector: Node, code: &[u8]) -> Option<Severity> {
+    let mut function = selector;
+    let mut call = function.parent()?;
+    while call.kind() == "parenthesized_expression" {
+        function = call;
+        call = call.parent()?;
+    }
+    if call.kind() != "call_expression" || call.child_by_field_name("function") != Some(function) {
+        return None;
+    }
     let (package, function) = crate::labels::go_package_call(call, code)?;
     let path = imported_path(call, package, code)?;
     match (path, function) {
