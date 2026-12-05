@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
+use tower_http::compression::CompressionLayer;
 
 /// Events broadcast over SSE to connected clients.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -134,25 +135,58 @@ const CSP: &str = "default-src 'self'; \
     img-src 'self' data:; \
     connect-src 'self'";
 
+/// tower-http negotiates the response after calling the handler. Check weighted
+/// preferences first so a 406 cannot hide a mutation that already took effect.
+async fn negotiate_response_encoding(
+    axum::extract::State(compression): axum::extract::State<CompressionLayer>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::handler::Handler;
+    use axum::http::{StatusCode, header::ACCEPT_ENCODING};
+
+    let preferences = request.headers().get_all(ACCEPT_ENCODING);
+    // Identity is always acceptable unless a quality parameter excludes it.
+    if preferences
+        .iter()
+        .any(|value| value.as_bytes().contains(&b';'))
+    {
+        let mut probe = axum::extract::Request::new(Body::empty());
+        for value in preferences {
+            probe.headers_mut().append(ACCEPT_ENCODING, value.clone());
+        }
+        let response = StatusCode::OK.layer(compression).call(probe, ()).await;
+        if response.status() == StatusCode::NOT_ACCEPTABLE {
+            return response;
+        }
+    }
+    next.run(request).await
+}
+
 /// Build the main axum router with all API routes and static asset fallback.
 pub fn build_router(state: AppState) -> Router {
     use axum::extract::DefaultBodyLimit;
     use axum::http::{HeaderName, HeaderValue, header};
     use axum::middleware;
-    use tower_http::compression::CompressionLayer;
     use tower_http::set_header::SetResponseHeaderLayer;
 
     let security = Arc::clone(&state.security);
+    let compression = CompressionLayer::new();
 
     Router::new()
         .nest("/api", routes::api_routes())
         .fallback(crate::server::assets::static_handler)
+        .layer(compression.clone())
+        .layer(middleware::from_fn_with_state(
+            compression,
+            negotiate_response_encoding,
+        ))
         .layer(middleware::from_fn_with_state(
             security,
             crate::server::security::guard_requests,
         ))
         .layer(middleware::from_fn(observability::observe))
-        .layer(CompressionLayer::new())
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("x-frame-options"),
             HeaderValue::from_static("DENY"),
@@ -1415,6 +1449,48 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn unacceptable_encoding_rejects_a_mutation_before_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path().to_path_buf(), 9700);
+        let old_setting = state.config.read().server.triage_sync;
+        let token = session_token(&state).await;
+        let app = build_router(state.clone());
+
+        for (encoding, expected) in [
+            ("*;q=0", StatusCode::NOT_ACCEPTABLE),
+            ("br, identity;q=0", StatusCode::NOT_ACCEPTABLE),
+            ("gzip, *;q=0", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/config/triage-sync")
+                        .header("host", "localhost:9700")
+                        .header("x-nyx-csrf", &token)
+                        .header("content-type", "application/json")
+                        .header("accept-encoding", encoding)
+                        .body(Body::from(
+                            serde_json::json!({"enabled": !old_setting}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), expected, "{encoding}");
+            let applied = expected == StatusCode::OK;
+            assert_eq!(dir.path().join("nyx.local").exists(), applied);
+            assert_eq!(
+                state.config.read().server.triage_sync != old_setting,
+                applied
+            );
+            assert!(response.headers().contains_key("x-request-id"));
+        }
     }
 
     #[tokio::test]
