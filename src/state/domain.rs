@@ -392,6 +392,8 @@ pub struct ProductState {
     /// Dangling C / C++ pointers handed whole to a call since their release.
     /// Same meaning as in the static-only build.
     pub handed_on: BTreeSet<SymbolId>,
+    /// Named pointer stored in an exact local aggregate slot on every incoming path.
+    pub aggregate_slots: BTreeMap<(SymbolId, String), SymbolId>,
 }
 #[cfg(not(feature = "dynamic"))]
 /// Composable product of resource and auth domains.
@@ -468,6 +470,8 @@ pub struct ProductState {
     /// where it dangles lists it, so a hand-off on a loop's back edge does
     /// not hide the same hand-off on the first iteration.
     pub handed_on: BTreeSet<SymbolId>,
+    /// Named pointer stored in an exact local aggregate slot on every incoming path.
+    pub aggregate_slots: BTreeMap<(SymbolId, String), SymbolId>,
 }
 
 impl ProductState {
@@ -487,6 +491,7 @@ impl ProductState {
                 dangling: BTreeSet::new(),
                 rewritten: BTreeSet::new(),
                 handed_on: BTreeSet::new(),
+                aggregate_slots: BTreeMap::new(),
             }
         }
 
@@ -506,6 +511,7 @@ impl ProductState {
                 dangling: BTreeSet::new(),
                 rewritten: BTreeSet::new(),
                 handed_on: BTreeSet::new(),
+                aggregate_slots: BTreeMap::new(),
             }
         }
     }
@@ -591,6 +597,7 @@ impl Lattice for ProductState {
                 dangling: BTreeSet::new(),
                 rewritten: BTreeSet::new(),
                 handed_on: BTreeSet::new(),
+                aggregate_slots: BTreeMap::new(),
             }
         }
 
@@ -610,12 +617,19 @@ impl Lattice for ProductState {
                 dangling: BTreeSet::new(),
                 rewritten: BTreeSet::new(),
                 handed_on: BTreeSet::new(),
+                aggregate_slots: BTreeMap::new(),
             }
         }
     }
 
     fn join(&self, other: &Self) -> Self {
         // Merge proxy tracking: union of mappings
+        let aggregate_slots = self
+            .aggregate_slots
+            .iter()
+            .filter(|(key, value)| other.aggregate_slots.get(*key) == Some(*value))
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
         let mut class_group = self.receiver_class_group.clone();
         class_group.extend(other.receiver_class_group.iter());
         let mut proxy_spans = self.proxy_acquire_spans.clone();
@@ -677,6 +691,7 @@ impl Lattice for ProductState {
                 dangling: join_dangling(self, other),
                 rewritten: self.rewritten.union(&other.rewritten).copied().collect(),
                 handed_on: join_handed_on(self, other),
+                aggregate_slots,
             }
         }
 
@@ -699,6 +714,7 @@ impl Lattice for ProductState {
                 dangling: join_dangling(self, other),
                 rewritten: self.rewritten.union(&other.rewritten).copied().collect(),
                 handed_on: join_handed_on(self, other),
+                aggregate_slots,
             }
         }
     }

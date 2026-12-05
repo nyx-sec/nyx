@@ -6,6 +6,7 @@
 
 mod bindings;
 mod calls;
+mod client_role;
 mod handlers;
 mod identity;
 mod nextauth;
@@ -692,6 +693,7 @@ pub fn build_function_unit_with_meta(
             .collect(),
         admin_gated_spans: state.admin_gated_spans,
         closure_args: state.closure_args,
+        client_role_decisions: state.client_role_decisions,
         runtime,
         internal_helper: false,
     }
@@ -844,6 +846,8 @@ struct UnitState<'a> {
     /// Rust: node ids of `if` branches whose condition is a constant that
     /// never selects them.  The walk does not enter them.
     rust_dead_branches: HashSet<usize>,
+    /// See [`AnalysisUnit::client_role_decisions`].
+    client_role_decisions: Vec<crate::auth_analysis::model::ClientRoleDecision>,
 }
 
 /// Go facts read from SQL lookups and the guards built on them.  Kept out of
@@ -856,6 +860,7 @@ fn collect_go_node_facts(node: Node<'_>, bytes: &[u8], state: &mut UnitState) {
             sql::detect_actor_role_guard(node, bytes, state);
             detect_go_actor_equality_guard(node, bytes, state);
             sql::detect_sql_lookup_gate(node, bytes, state);
+            client_role::detect_client_role_decision(node, bytes, state);
         }
         "short_var_declaration" | "assignment_statement" | "var_spec" => {
             sql::collect_sql_result_binding(node, bytes, state);

@@ -71,12 +71,13 @@ Standalone authorization IDs use `rs.auth`, `py.auth`, `go.auth`, `rb.auth`, `ja
 | Rule suffix | Base severity |
 |---|---|
 | `admin_route_missing_admin_check` | High |
+| `client_controlled_authorization` | High |
 | `missing_ownership_check` | High |
 | `partial_batch_authorization` | High |
 | `stale_authorization` | Medium |
 | `token_override_without_validation` | High |
 
-These structural findings have Low confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
+These structural findings have Low confidence, except `client_controlled_authorization` (Go only), which has Medium confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
 
 ## AST patterns by language
 
@@ -115,7 +116,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 15 patterns
+### Go: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -132,6 +133,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.sqli.query_concat` | Medium | B | Medium |
 | `go.config.insecure_cookie_httponly` | Low | A | Medium |
 | `go.config.insecure_cookie_secure` | Low | A | High |
+| `go.crypto.insecure_random` | Low | A | Medium |
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |
 

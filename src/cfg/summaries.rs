@@ -134,6 +134,9 @@ pub(crate) fn export_summaries(
                 // `ParsedFile::export_summaries_with_root` (which has
                 // access to `FileCfg::entry_kinds`).
                 entry_kind: None,
+                // Attached by `ParsedFile::export_summaries_with_root`, which
+                // has the bodies.
+                param_lifetimes: None,
             })
             .collect()
     }
@@ -184,6 +187,9 @@ pub(crate) fn export_summaries(
                 // has the tree.
                 input_call_leaves: Vec::new(),
                 reads_input: false,
+                // Attached by `ParsedFile::export_summaries_with_root`, which
+                // has the bodies.
+                param_lifetimes: None,
             })
             .collect()
     }

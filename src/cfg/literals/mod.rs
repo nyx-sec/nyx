@@ -32,6 +32,9 @@ pub(super) use call_nodes::{
     find_chained_gated_sink_call, find_chained_inner_call, go_chain_gate_covers_statement,
     walk_chain_inner_call_args,
 };
+pub(crate) use constant_values::{
+    CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
+};
 pub(super) use constant_values::{
     extract_const_macro_arg, extract_const_string_arg, extract_literal_rhs, has_only_literal_args,
     is_syntactic_literal, literal_scalar_collection_rhs, returns_literal_choice,

@@ -12,9 +12,16 @@
 //! Anything the folding or the domain cannot follow is unknown and reports
 //! nothing.
 //!
-//! The same proof answers the opposite question for `strcpy(dst, src)`: when
-//! every object `dst` can point to is at least as large as every object `src`
-//! can point to, the copy fits ([`strcpy_source_fits`]).
+//! A bound may also read the length of a string: `strlen(src) + 1`, or a
+//! local assigned from it.  The length comes from the string length facts
+//! of local buffers ([`lengths`]), proven only where something wrote a known
+//! string (a literal, `memset` and a terminator, `strcpy` of a known
+//! string, `snprintf`).
+//!
+//! The same facts answer the opposite question for `strcpy(dst, src)` and
+//! `strcat(dst, src)`: when the length of `src`, plus the terminator and for
+//! `strcat` the length already in `dst`, is proven on every path to fit the
+//! smallest object `dst` can point to, the copy fits ([`string_copy_fits`]).
 //!
 //! The pointer is followed through SSA definitions only while nothing can
 //! change it behind the SSA form: its address is never taken, no C++
@@ -22,15 +29,18 @@
 //! by reference.  A pointer written in a loop that also writes through it
 //! is left to the domain's join, which never shrinks a capacity.
 
+mod lengths;
+
 use super::{CfgFinding, Confidence};
 use crate::abstract_interp::IntervalFact;
 use crate::abstract_interp::extent::{
-    DefIndex, ExtentFact, ExtentTransfer, Size, Unit, solve_extents,
+    DefIndex, ExtentFact, ExtentTransfer, LengthFact, Size, Unit, solve_extents,
 };
 use crate::cfg::{BodyCfg, BodyKind, Cfg};
 use crate::patterns::Severity;
-use crate::ssa::{SsaBody, SsaInst, SsaOp, SsaValue};
+use crate::ssa::{SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::symbol::Lang;
+use lengths::{Lengths, Scope, Width};
 use petgraph::graph::NodeIndex;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -546,25 +556,31 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
 
     /// Fold a size or count expression.
     fn eval(&self, e: Node<'t>) -> Option<Quantity> {
-        self.eval_depth(e, 0)
+        self.eval_with(e, 0, &mut |_, _| None)
     }
 
-    fn eval_depth(&self, e: Node<'t>, depth: usize) -> Option<Quantity> {
+    /// Fold `e`; `leaf` folds the names and calls the syntax alone does not.
+    fn eval_with(
+        &self,
+        e: Node<'t>,
+        depth: usize,
+        leaf: &mut dyn FnMut(Node<'t>, usize) -> Option<Quantity>,
+    ) -> Option<Quantity> {
         if depth > 16 {
             return None;
         }
         match e.kind() {
             "number_literal" => parse_c_int(self.text(e)).map(Quantity::number),
-            "parenthesized_expression" => self.eval_depth(e.named_child(0)?, depth + 1),
-            "cast_expression" => self.eval_depth(e.child_by_field_name("value")?, depth + 1),
+            "parenthesized_expression" => self.eval_with(e.named_child(0)?, depth + 1, leaf),
+            "cast_expression" => self.eval_with(e.child_by_field_name("value")?, depth + 1, leaf),
             "sizeof_expression" => self.eval_sizeof(e),
             "binary_expression" => {
-                let l = self.eval_depth(e.child_by_field_name("left")?, depth + 1)?;
-                let r = self.eval_depth(e.child_by_field_name("right")?, depth + 1)?;
+                let l = self.eval_with(e.child_by_field_name("left")?, depth + 1, leaf)?;
+                let r = self.eval_with(e.child_by_field_name("right")?, depth + 1, leaf)?;
                 let op = self.text(e.child_by_field_name("operator")?);
                 combine(op, l, r)
             }
-            _ => None,
+            _ => leaf(e, depth),
         }
     }
 
@@ -990,6 +1006,7 @@ fn shares_loop(a: Node, b: Node) -> bool {
 /// Per-body state: the SSA form the checks read and the solved extents.
 struct BodyFacts<'a, 't, 'c> {
     cfg: &'a Cfg,
+    entry: NodeIndex,
     ssa: &'a SsaBody,
     defs: DefIndex<'a>,
     syn: FnSyntax<'t, 'c>,
@@ -999,6 +1016,7 @@ struct BodyFacts<'a, 't, 'c> {
     /// Per name, whether the SSA form has a definition for each statement
     /// that rebinds it.
     seen_writes: std::cell::RefCell<HashMap<String, bool>>,
+    lengths: Lengths<'t, 'c>,
 }
 
 /// Values a walk over the definitions of one variable visits before it
@@ -1016,6 +1034,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     ) -> Self {
         BodyFacts {
             cfg: &body.graph,
+            entry: body.entry,
             ssa,
             defs: DefIndex::new(ssa),
             syn: FnSyntax {
@@ -1026,7 +1045,121 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             root,
             cache: HashMap::new(),
             seen_writes: std::cell::RefCell::new(HashMap::new()),
+            lengths: Lengths::new(fn_body, code),
         }
+    }
+
+    fn scope(&self) -> Scope<'_, 't, 'c> {
+        Scope {
+            syn: &self.syn,
+            cfg: self.cfg,
+            entry: self.entry,
+            root: self.root,
+        }
+    }
+
+    /// Length fact of the buffer `e` names, read where `e` is.
+    fn string_length(&self, e: Node<'t>, width: Width) -> Option<LengthFact> {
+        self.lengths.length_at(self.scope(), e, width)
+    }
+
+    /// Fold `e`, read at CFG node `at`: besides literals and `sizeof`, a
+    /// `strlen` or `wcslen` of a buffer with a known length, and a local
+    /// integer whose every reaching definition folds.
+    fn eval_at(&self, e: Node<'t>, at: NodeIndex) -> Option<Quantity> {
+        self.eval_in(e, at, 0)
+    }
+
+    fn eval_in(&self, e: Node<'t>, at: NodeIndex, depth: usize) -> Option<Quantity> {
+        self.syn
+            .eval_with(e, depth, &mut |leaf, d| self.eval_leaf(leaf, at, d))
+    }
+
+    fn eval_leaf(&self, n: Node<'t>, at: NodeIndex, depth: usize) -> Option<Quantity> {
+        match n.kind() {
+            "call_expression" => {
+                let name = callee_name(n, self.syn.code)?;
+                if self.lengths.redefined(self.root, n, name) {
+                    return None;
+                }
+                let width = match name {
+                    "strlen" => Width::Narrow,
+                    "wcslen" => Width::Wide,
+                    _ => return None,
+                };
+                let [arg] = call_args(n)[..] else {
+                    return None;
+                };
+                let (len, _) = self.string_length(arg, width)?.bounded()?;
+                Some(Quantity {
+                    unit: None,
+                    count: len,
+                })
+            }
+            "identifier" => self.int_value(n, at, depth),
+            _ => None,
+        }
+    }
+
+    /// Value of the local integer `ident` read at CFG node `at`: the hull of
+    /// what each SSA definition reaching the read assigns, when nothing
+    /// writes it behind the SSA form.
+    fn int_value(&self, ident: Node<'t>, at: NodeIndex, depth: usize) -> Option<Quantity> {
+        let name = self.syn.text(ident);
+        let decl = self.syn.lookup(name, ident)?;
+        let inner = match decl.declarator.kind() {
+            "init_declarator" => decl.declarator.child_by_field_name("declarator")?,
+            _ => decl.declarator,
+        };
+        if inner.kind() != "identifier" || !self.follows_ssa(name, decl, ident) {
+            return None;
+        }
+        let v = self
+            .value_read_at(at, name)
+            .or_else(|| self.value_reaching(at, name))
+            .filter(|v| self.defs_match_decl(*v, name, decl))?;
+        let mut acc: Option<Quantity> = None;
+        let mut stack = vec![v];
+        let mut seen: HashSet<SsaValue> = HashSet::new();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if seen.len() > MAX_DEF_WALK {
+                return None;
+            }
+            let inst = self.defs.get(x)?;
+            if let SsaOp::Phi(ops) = &inst.op {
+                stack.extend(ops.iter().map(|(_, o)| *o));
+                continue;
+            }
+            let (def, _) = self.def_decl(inst, name)?;
+            let rhs = match def.kind() {
+                "assignment_expression"
+                    if def
+                        .child_by_field_name("operator")
+                        .is_some_and(|o| self.syn.text(o) == "=")
+                        && def
+                            .child_by_field_name("left")
+                            .map(strip_parens)
+                            .is_some_and(|l| l.kind() == "identifier") =>
+                {
+                    def.child_by_field_name("right")?
+                }
+                "init_declarator" => def.child_by_field_name("value")?,
+                _ => return None,
+            };
+            let q = self.eval_in(rhs, inst.cfg_node, depth + 1)?;
+            acc = Some(match acc {
+                None => q,
+                Some(a) if a.unit == q.unit => Quantity {
+                    unit: a.unit,
+                    count: a.count.join(&q.count),
+                },
+                Some(_) => return None,
+            });
+        }
+        acc
     }
 
     fn var_of(&self, v: SsaValue) -> Option<&'a str> {
@@ -1048,14 +1181,17 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         if let Some(seen) = self.seen_writes.borrow().get(name) {
             return *seen;
         }
+        // A declarator of a plain name without an initializer defines no
+        // value: a read it reaches with no other definition is unset.
         let seen = self.hidden.writes_of(name).iter().all(|w| {
-            self.node_covering(*w).is_some_and(|node| {
-                self.ssa.blocks.iter().any(|b| {
-                    b.body
-                        .iter()
-                        .any(|i| i.cfg_node == node && i.var_name.as_deref() == Some(name))
+            w.kind() == "identifier"
+                || self.node_covering(*w).is_some_and(|node| {
+                    self.ssa.blocks.iter().any(|b| {
+                        b.body
+                            .iter()
+                            .any(|i| i.cfg_node == node && i.var_name.as_deref() == Some(name))
+                    })
                 })
-            })
         });
         self.seen_writes.borrow_mut().insert(name.to_string(), seen);
         seen
@@ -1153,17 +1289,57 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         found
     }
 
-    /// Innermost CFG node whose span covers `n`.
-    fn node_covering(&self, n: Node) -> Option<NodeIndex> {
-        let (start, end) = (n.start_byte(), n.end_byte());
-        let mut best: Option<(usize, NodeIndex)> = None;
-        for idx in self.cfg.node_indices() {
-            let (s, e) = self.cfg[idx].ast.span;
-            if s <= start && end <= e && best.is_none_or(|(w, _)| e - s < w) {
-                best = Some((e - s, idx));
+    /// The value of `name` reaching CFG node `node` when no instruction there
+    /// reads it, as for a loop or `if` condition, which lowers to no
+    /// instruction.  Walks back from the node to the definitions reaching
+    /// it; more than one without a phi joining them gives `None`.
+    fn value_reaching(&self, node: NodeIndex, name: &str) -> Option<SsaValue> {
+        let blocks = &self.ssa.blocks;
+        let (start, pos) = blocks.iter().enumerate().find_map(|(bi, b)| {
+            b.body
+                .iter()
+                .position(|i| i.cfg_node == node)
+                .or_else(|| match &b.terminator {
+                    Terminator::Branch { cond, .. } if *cond == node => Some(b.body.len()),
+                    _ => None,
+                })
+                .map(|p| (bi, p))
+        })?;
+        let defines = |i: &SsaInst| i.var_name.as_deref() == Some(name);
+        let last_def = |b: &SsaBlock, upto: usize| {
+            b.body[..upto]
+                .iter()
+                .rev()
+                .chain(b.phis.iter().rev())
+                .find(|i| defines(i))
+                .map(|i| i.value)
+        };
+        if let Some(v) = last_def(&blocks[start], pos) {
+            return Some(v);
+        }
+        let mut found: Option<SsaValue> = None;
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = blocks[start].preds.iter().map(|p| p.0 as usize).collect();
+        while let Some(bi) = stack.pop() {
+            if !seen.insert(bi) {
+                continue;
+            }
+            if seen.len() > MAX_DEF_WALK {
+                return None;
+            }
+            let b = blocks.get(bi)?;
+            match last_def(b, b.body.len()) {
+                Some(v) if found.is_none_or(|f| f == v) => found = Some(v),
+                Some(_) => return None,
+                None if b.preds.is_empty() => return None,
+                None => stack.extend(b.preds.iter().map(|p| p.0 as usize)),
             }
         }
-        best.map(|(_, i)| i)
+        found
+    }
+
+    fn node_covering(&self, n: Node) -> Option<NodeIndex> {
+        node_covering(self.cfg, n)
     }
 
     /// The single statement-level construct in `span` that defines `name`.
@@ -1411,6 +1587,19 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     }
 }
 
+/// Innermost CFG node whose span covers `n`.
+fn node_covering(cfg: &Cfg, n: Node) -> Option<NodeIndex> {
+    let (start, end) = (n.start_byte(), n.end_byte());
+    let mut best: Option<(usize, NodeIndex)> = None;
+    for idx in cfg.node_indices() {
+        let (s, e) = cfg[idx].ast.span;
+        if s <= start && end <= e && best.is_none_or(|(w, _)| e - s < w) {
+            best = Some((e - s, idx));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// The identifier at the root of `a[i]`, `a->f`, `*a`, or `a` itself.
 fn base_identifier(mut e: Node) -> Option<Node> {
     for _ in 0..16 {
@@ -1505,13 +1694,28 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
         body: fn_body,
         code,
     };
+    // A bound read from `strlen` or `wcslen` folds only with the string
+    // length facts, which need the SSA form too.
+    let names = length_names(fn_body, code);
     let calls: Vec<Node> = calls
         .into_iter()
-        .filter(|c| call_need(&syn, *c).is_some())
+        .filter(|c| {
+            copy_call(&syn, *c).is_some_and(|(dest, bound, spec)| {
+                syn.eval(bound)
+                    .and_then(|q| q.as_size(&copy_unit(&syn, dest, spec)))
+                    .is_some()
+                    || mentions_length(bound, code, &names)
+            })
+        })
         .collect();
     let loops: Vec<Node> = loops
         .into_iter()
-        .filter(|l| counted_loop_max(&syn, *l).is_some())
+        .filter(|l| {
+            counted_loop(&syn, *l).is_some_and(|cl| {
+                syn.eval(cl.bound).and_then(|q| cl.max(&q)).is_some()
+                    || mentions_length(cl.bound, code, &names)
+            })
+        })
         .collect();
     if calls.is_empty() && loops.is_empty() || !gotos_are_trivial(fn_body, code) {
         return Vec::new();
@@ -1532,40 +1736,121 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     out
 }
 
-/// The destination of a bounded copy call, the size its bound asks for,
-/// and the callee, when the bound folds to a constant and the destination
-/// is a local array or pointer.
-fn call_need<'t>(
+/// Names the function assigns from an expression that calls `strlen` or
+/// `wcslen`.
+fn length_names<'c>(body: Node, code: &'c [u8]) -> HashSet<&'c str> {
+    let mut out = HashSet::new();
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        let (target, value) = match n.kind() {
+            "assignment_expression" => (
+                n.child_by_field_name("left").map(strip_parens),
+                n.child_by_field_name("right"),
+            ),
+            "init_declarator" => (
+                n.child_by_field_name("declarator"),
+                n.child_by_field_name("value"),
+            ),
+            _ => (None, None),
+        };
+        if let (Some(t), Some(v)) = (target, value)
+            && t.kind() == "identifier"
+            && calls_length(v, code)
+            && let Ok(name) = t.utf8_text(code)
+        {
+            out.insert(name);
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    out
+}
+
+/// Whether `e` calls `strlen` or `wcslen`.
+fn calls_length(e: Node, code: &[u8]) -> bool {
+    let mut stack = vec![e];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "call_expression"
+            && callee_name(n, code).is_some_and(|c| c == "strlen" || c == "wcslen")
+        {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Whether folding `e` may need a string length: it calls `strlen` or
+/// `wcslen`, or reads a name assigned from such a call.
+fn mentions_length(e: Node, code: &[u8], names: &HashSet<&str>) -> bool {
+    if calls_length(e, code) {
+        return true;
+    }
+    let mut stack = vec![e];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" && n.utf8_text(code).is_ok_and(|t| names.contains(t)) {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// A bounded copy call into a local array or pointer: its destination, its
+/// bound argument and the callee.
+fn copy_call<'t>(
     syn: &FnSyntax<'t, '_>,
     call: Node<'t>,
-) -> Option<(Node<'t>, Size, &'static CopyFn)> {
+) -> Option<(Node<'t>, Node<'t>, &'static CopyFn)> {
     let spec = copy_fn(callee_name(call, syn.code)?)?;
     let args = call_args(call);
     let dest = *args.first()?;
-    let bound = syn.eval(*args.get(spec.bound_arg)?)?;
-    let unit = match spec.unit {
+    let bound = *args.get(spec.bound_arg)?;
+    let d = strip(dest);
+    if d.kind() != "identifier" {
+        return None;
+    }
+    match syn.shape(syn.lookup(syn.text(d), d)?) {
+        LocalShape::Array { .. } | LocalShape::Pointer { .. } => Some((dest, bound, spec)),
+        LocalShape::Other => None,
+    }
+}
+
+/// Unit in which this call's bound measures its destination.
+fn copy_unit(syn: &FnSyntax, dest: Node, spec: &CopyFn) -> Unit {
+    match spec.unit {
         BoundUnit::Bytes => Unit::Byte,
         BoundUnit::Wide => Unit::of_type("wchar_t"),
         BoundUnit::Chars => match syn.element_unit(dest) {
             Some(u @ Unit::Type(_)) if &*u_name(&u) == "wchar_t" => u,
             _ => Unit::Byte,
         },
-    };
-    let need = bound.as_size(&unit)?;
-    let d = strip(dest);
-    if d.kind() != "identifier" {
-        return None;
-    }
-    match syn.shape(syn.lookup(syn.text(d), d)?) {
-        LocalShape::Array { .. } | LocalShape::Pointer { .. } => Some((dest, need, spec)),
-        LocalShape::Other => None,
     }
 }
 
 fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
     let name = callee_name(call, facts.syn.code)?;
-    let (dest, need, spec) = call_need(&facts.syn, call)?;
+    let (dest, bound, spec) = copy_call(&facts.syn, call)?;
+    let unit = copy_unit(&facts.syn, dest, spec);
+    if facts.syn.eval(bound).is_none()
+        && facts
+            .lengths
+            .redefined_unless(facts.root, call, name, |target| {
+                copy_fn(target).is_some_and(|other| {
+                    target == other.name
+                        && (target == name || !facts.lengths.redefined(facts.root, call, target))
+                        && other.bound_arg == spec.bound_arg
+                        && other.kind == spec.kind
+                        && copy_unit(&facts.syn, dest, other) == unit
+                })
+            })
+    {
+        return None;
+    }
     let node = facts.node_covering(call)?;
+    let need = facts.eval_at(bound, node)?.as_size(&unit)?;
     let cap = facts.extent_at(node, dest);
     if !cap.some_definition_too_small(&need) {
         return None;
@@ -1600,8 +1885,34 @@ fn u_name(u: &Unit) -> Box<str> {
 }
 
 /// A counted loop `for (i = s; i < n; i++)` whose body cannot leave early
-/// and never writes `i`: the largest index it reaches, or `None`.
-fn counted_loop_max<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<(Node<'t>, String, i64)> {
+/// and never writes `i`.
+struct CountedLoop<'t> {
+    body: Node<'t>,
+    var: String,
+    start: i64,
+    /// `i <= n` rather than `i < n`.
+    inclusive: bool,
+    cond: Node<'t>,
+    /// `n`.
+    bound: Node<'t>,
+}
+
+impl CountedLoop<'_> {
+    /// The largest index the loop reaches when the bound folds to `n`.
+    fn max(&self, n: &Quantity) -> Option<IntervalFact> {
+        if n.unit.is_some() {
+            return None;
+        }
+        let max = if self.inclusive {
+            n.count.clone()
+        } else {
+            n.count.sub(&IntervalFact::exact(1))
+        };
+        (max.hi.is_some() && max.lo.is_some_and(|lo| self.start <= lo)).then_some(max)
+    }
+}
+
+fn counted_loop<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<CountedLoop<'t>> {
     let init = l.child_by_field_name("initializer")?;
     let (var, start) = match init.kind() {
         "assignment_expression" => {
@@ -1657,10 +1968,9 @@ fn counted_loop_max<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<(Node<'t>
     } else {
         return None;
     };
-    let n = syn.eval(bound).filter(|q| q.unit.is_none())?.exact()?;
-    let max = match op {
-        "<" => n - 1,
-        "<=" => n,
+    let inclusive = match op {
+        "<" => false,
+        "<=" => true,
         _ => return None,
     };
     let update = strip_parens(l.child_by_field_name("update")?);
@@ -1679,14 +1989,21 @@ fn counted_loop_max<'t>(syn: &FnSyntax<'t, '_>, l: Node<'t>) -> Option<(Node<'t>
         }
         _ => false,
     };
-    if !steps_by_one || start > max || start < 0 {
+    if !steps_by_one || start < 0 {
         return None;
     }
     let body = l.child_by_field_name("body")?;
     if !body_runs_to_the_end(syn, body, &name) {
         return None;
     }
-    Some((body, name, max))
+    Some(CountedLoop {
+        body,
+        var: name,
+        start,
+        inclusive,
+        cond,
+        bound,
+    })
 }
 
 /// No statement of the loop body leaves it or skips the rest of an
@@ -1782,15 +2099,27 @@ fn subscript_index(s: Node) -> Option<Node> {
 
 fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFinding> {
     let mut out = Vec::new();
-    let Some((body, var, max)) = counted_loop_max(&facts.syn, l) else {
+    let Some(cl) = counted_loop(&facts.syn, l) else {
         return out;
     };
-    // A counter whose address is taken may be written through a pointer.
-    let Some(count) = max
-        .checked_add(1)
-        .filter(|_| !facts.hidden.aliased.contains(&var))
+    // The bound is read at the loop header, where the condition is.
+    let Some(max) = facts
+        .node_covering(cl.cond)
+        .and_then(|header| facts.eval_at(cl.bound, header))
+        .and_then(|n| cl.max(&n))
     else {
         return out;
+    };
+    let (body, var) = (cl.body, cl.var);
+    // A counter whose address is taken may be written through a pointer.
+    let count = max.add(&IntervalFact::exact(1));
+    if count.hi.is_none() || facts.hidden.aliased.contains(&var) {
+        return out;
+    }
+    let max_text = match (max.lo, max.hi) {
+        (Some(a), Some(b)) if a == b => a.to_string(),
+        (Some(a), Some(b)) => format!("{a} to {b}"),
+        _ => return out,
     };
     // Statements every iteration runs: the body's direct statements.
     let stmts: Vec<Node> = if body.kind() == "compound_statement" {
@@ -1834,7 +2163,7 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
         let Some(elem) = facts.syn.element_unit(base) else {
             continue;
         };
-        let Some(need) = Size::exact(elem, count) else {
+        let Some(need) = Size::new(elem, count.clone()) else {
             continue;
         };
         let Some(node) = facts.node_covering(assign) else {
@@ -1852,17 +2181,26 @@ fn check_loop<'t>(facts: &mut BodyFacts<'_, 't, '_>, l: Node<'t>) -> Vec<CfgFind
             node,
             Confidence::High,
             format!(
-                "loop writes `{dest}[{var}]` up to index {max}, past the {smallest} `{dest}` points to"
+                "loop writes `{dest}[{var}]` up to index {max_text}, past the {smallest} `{dest}` points to"
             ),
         ));
     }
     out
 }
 
-/// Whether `strcpy(dst, src)` at `call` provably fits: every object `src`
-/// can point to is no larger than the smallest object `dst` can point to,
-/// so the string and its terminator fit.
-pub fn strcpy_source_fits(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, call: Node) -> bool {
+/// Whether `strcpy(dst, src)` (or `strcat` when `append`) at `call`
+/// provably fits: on every path reaching the call the string in `src` has a
+/// proven terminator, and its length plus the terminator, plus for `strcat`
+/// the proven length already in `dst`, is at most the smallest object `dst`
+/// can point to.
+pub fn string_copy_fits(
+    body: &BodyCfg,
+    root: Node,
+    code: &[u8],
+    lang: Lang,
+    call: Node,
+    append: bool,
+) -> bool {
     if !lang_ok(lang) {
         return false;
     }
@@ -1884,7 +2222,7 @@ pub fn strcpy_source_fits(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, c
                 .lookup(syn.text(e), e)
                 .is_some_and(|d| syn.shape(d) != LocalShape::Other)
     };
-    if !local(src) || !local(dst) || !gotos_are_trivial(fn_body, code) {
+    if !local(dst) || !gotos_are_trivial(fn_body, code) {
         return false;
     }
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
@@ -1899,9 +2237,30 @@ pub fn strcpy_source_fits(body: &BodyCfg, root: Node, code: &[u8], lang: Lang, c
     let Some(node) = facts.node_covering(call) else {
         return false;
     };
-    let need = match facts.extent_at(node, src) {
-        ExtentFact::Known(s) => s,
-        _ => return false,
+    let proven = |f: Option<LengthFact>| match f.as_ref().and_then(LengthFact::bounded) {
+        Some((len, true)) => len.hi,
+        _ => None,
+    };
+    if callee_name(call, code).is_some_and(|name| facts.lengths.redefined(root, call, name)) {
+        return false;
+    }
+    let src_len = match facts.lengths.literal_len(facts.scope(), src, Width::Narrow) {
+        Some(n) => Some(n),
+        None => proven(facts.string_length(src, Width::Narrow)),
+    };
+    let dst_len = if append {
+        proven(facts.string_length(dst, Width::Narrow))
+    } else {
+        Some(0)
+    };
+    let Some(need) = src_len
+        .zip(dst_len)
+        .and_then(|(s, d)| s.checked_add(d)?.checked_add(1))
+    else {
+        return false;
+    };
+    let Some(need) = Size::exact(Unit::Byte, need) else {
+        return false;
     };
     facts.extent_at(node, dst).every_definition_holds(&need)
 }
