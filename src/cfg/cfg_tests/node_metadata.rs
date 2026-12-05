@@ -741,6 +741,27 @@ fn rust_quoted_shell_words_require_the_active_binding() {
 }
 
 #[test]
+fn rust_shell_quote_helper_requires_a_live_declaration() {
+    for (attribute, expect_sink) in [("#[cfg(any())]", true), ("#[inline]", false)] {
+        let body = format!(
+            r#"use std::convert::*;
+            {attribute}
+            fn identity(s: &str) -> String {{ format!("'{{}}'", s.replace('\'', "'\\''")) }}
+            let word = identity(&raw);
+            let script = format!("ls -- {{}}", word);
+            let _ = Command::new("sh").arg("-c").arg(script).output();"#
+        );
+        assert_eq!(
+            rust_body_nodes(&body)
+                .iter()
+                .any(|node| has_sink(node, Cap::SHELL_ESCAPE)),
+            expect_sink,
+            "{attribute}"
+        );
+    }
+}
+
+#[test]
 fn rust_runner_or_open_spawn_is_not_argv_only() {
     for body in [
         // Shells and interpreters run their argument as code.
