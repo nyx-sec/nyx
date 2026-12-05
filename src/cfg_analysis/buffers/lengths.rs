@@ -971,7 +971,12 @@ impl<'t, 'c> Lengths<'t, 'c> {
     }
 
     /// Fact of a source buffer argument: a literal, or a local buffer.
-    fn source(&self, sc: Scope<'_, 't, 'c>, e: Node<'t>, width: Width) -> Option<LengthFact> {
+    pub(super) fn source(
+        &self,
+        sc: Scope<'_, 't, 'c>,
+        e: Node<'t>,
+        width: Width,
+    ) -> Option<LengthFact> {
         if let Some(n) = self.literal_len(sc, e, width) {
             return Some(LengthFact::set(NulRange::exact(n)));
         }

@@ -1655,7 +1655,9 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bo
         match n.kind() {
             "lambda_expression" => continue,
             "call_expression" => {
-                if callee_name(n, code).and_then(copy_fn).is_some() {
+                if callee_name(n, code).is_some_and(|name| {
+                    copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat")
+                }) {
                     calls.push(n);
                 }
             }
@@ -1718,6 +1720,12 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let calls: Vec<Node> = calls
         .into_iter()
         .filter(|c| {
+            if matches!(callee_name(*c, code), Some("wcscpy" | "wcscat")) {
+                return call_args(*c).first().is_some_and(|dest| {
+                    strip_parens(*dest).kind() == "identifier"
+                        && syn.element_unit(*dest) == Some(Unit::of_type("wchar_t"))
+                });
+            }
             copy_call(&syn, *c).is_some_and(|(dest, bound, spec)| {
                 syn.eval(bound)
                     .and_then(|q| q.as_size(&copy_unit(&syn, dest, spec)))
@@ -1857,6 +1865,9 @@ fn copy_unit(syn: &FnSyntax, dest: Node, spec: &CopyFn) -> Unit {
 
 fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
     let name = callee_name(call, facts.syn.code)?;
+    if matches!(name, "wcscpy" | "wcscat") {
+        return check_wide_string_copy(facts, call, name);
+    }
     let (dest, bound, spec) = copy_call(&facts.syn, call)?;
     let unit = copy_unit(&facts.syn, dest, spec);
     if facts.syn.eval(bound).is_none()
@@ -1899,6 +1910,56 @@ fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<C
         node,
         confidence,
         message,
+    ))
+}
+
+/// An unbounded wide-string operation writes both the source and the final NUL.
+/// For concatenation the destination already holds a prefix. Compare the
+/// shortest possible result with the destination's capacity in wide elements.
+fn check_wide_string_copy<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    call: Node<'t>,
+    name: &str,
+) -> Option<CfgFinding> {
+    let args = call_args(call);
+    let &[dest, src] = args.as_slice() else {
+        return None;
+    };
+    if !crate::cfg::c_library_callee(call, name, facts.syn.code)
+        || facts
+            .lengths
+            .redefined_unless(facts.root, call, name, |_| false)
+    {
+        return None;
+    }
+    let min_length = |value| {
+        let (length, initialized) = facts
+            .lengths
+            .source(facts.scope(), value, Width::Wide)?
+            .bounded()?;
+        initialized.then_some(length.lo).flatten()
+    };
+    let prefix = if name == "wcscat" {
+        min_length(dest)?
+    } else {
+        0
+    };
+    let count = prefix.checked_add(min_length(src)?)?.checked_add(1)?;
+    let need = Size::exact(Unit::of_type("wchar_t"), count)?;
+    let node = facts.node_covering(call)?;
+    let capacity = facts.extent_at(node, dest);
+    if !capacity.some_definition_too_small(&need) {
+        return None;
+    }
+    let smallest = capacity.smallest()?;
+    let destination = facts.syn.text(dest);
+    Some(finding(
+        (call.start_byte(), call.end_byte()),
+        node,
+        Confidence::High,
+        format!(
+            "{name} needs at least {need} including the terminator, but `{destination}` can point to a buffer of {smallest}"
+        ),
     ))
 }
 

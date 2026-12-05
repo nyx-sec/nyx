@@ -33,7 +33,7 @@ pub(in crate::cfg) fn printf_format_arg(
     let leaf = callee.rsplit([':', '.', '>']).next()?;
     let gate = crate::labels::va_format_gate(leaf);
     let position = if let Some(gate) = gate {
-        if !library_format_callee(call, leaf, code) {
+        if !c_library_callee(call, leaf, code) {
             return None;
         }
         crate::labels::va_format_position(gate, args.len())?
@@ -63,7 +63,7 @@ pub(in crate::cfg) fn printf_format_arg(
 }
 
 /// Recognize library calls before suffix matching can discard the scope or receiver.
-fn library_format_callee(call: Node, expected: &str, code: &[u8]) -> bool {
+pub(crate) fn c_library_callee(call: Node, expected: &str, code: &[u8]) -> bool {
     let Some(func) = call.child_by_field_name("function") else {
         return false;
     };

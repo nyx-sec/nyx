@@ -183,6 +183,7 @@ mod context;
 mod expressions;
 mod file;
 mod language;
+pub(crate) use language::c_printf::c_library_callee;
 pub(crate) use language::nest::DecoratorMetadataScope;
 mod lower;
 mod model;
