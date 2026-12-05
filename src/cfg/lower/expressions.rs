@@ -495,7 +495,7 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
             &effective_preds,
         )
     } else if kind == StmtKind::Call
-        && lang == "java"
+        && matches!(lang, "java" | "go")
         && let Some(last) = pre_emit_nested_sinks(
             g,
             ast,

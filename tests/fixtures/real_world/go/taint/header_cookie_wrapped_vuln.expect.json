@@ -1,0 +1,14 @@
+{
+  "description": "Cookie.String nested in a format call cleans only its own result: a request value formatted beside it reaches the Set-Cookie header raw.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [12, 12],
+      "notes": "the attr query value is formatted unescaped"
+    }
+  ]
+}

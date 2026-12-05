@@ -107,6 +107,11 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
     let nested_sinks = match lang {
         "python" => python_pathlib::nested_path_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
+        "go" => language::go::mixed_go_template_sinks(
+            ast,
+            code,
+            analysis_rules.map(|r| r.extra_labels.as_slice()),
+        ),
         _ => Vec::new(),
     };
     let mut last = None;

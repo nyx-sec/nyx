@@ -55,6 +55,7 @@ pub mod domain;
 pub mod engine;
 pub mod facts;
 pub mod lattice;
+pub mod lifetime;
 pub mod symbol;
 pub mod transfer;
 
@@ -135,6 +136,9 @@ pub fn run_state_analysis(
     // "close", () => ws2.close())`).  Pass `None` for languages or
     // shapes that don't need this.
     closure_released_var_names: Option<&std::collections::HashSet<String>>,
+    // C / C++: lifetime summaries of the functions this body may call.
+    // `None` keeps only the same-file release wrappers.
+    lifetimes: Option<lifetime::CallerScope<'_>>,
 ) -> Vec<StateFinding> {
     let _span = tracing::debug_span!("run_state_analysis").entered();
 
@@ -156,6 +160,9 @@ pub fn run_state_analysis(
     // Java wrapper objects whose lifetime this body accounts for; a stream
     // handed to one of their constructors is owned by the wrapper.
     let closeable_wrappers = transfer::closeable_wrapper_names(cfg, lang);
+    let call_lifetimes = lifetimes
+        .filter(|_| matches!(lang, Lang::C | Lang::Cpp))
+        .map(|scope| lifetime::CallLifetimes::for_body(scope, cfg));
     let transfer = DefaultTransfer {
         lang,
         resource_pairs,
@@ -164,6 +171,7 @@ pub fn run_state_analysis(
         ptr_proxy_hints,
         nonescaping_field_containers: Some(&nonescaping_field_containers),
         closeable_wrappers: Some(&closeable_wrappers),
+        lifetimes: call_lifetimes.as_ref(),
     };
 
     // Seed initial auth level from decorator-based authorization markers.

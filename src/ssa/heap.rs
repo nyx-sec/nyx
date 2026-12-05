@@ -136,6 +136,9 @@ pub enum HeapSlot {
     /// reverts to the pre-existing coarse merge for those two keys (sound, no
     /// new false negative).
     Key(u64),
+    /// Proven BSON filter syntax written into a map. Reading a map element
+    /// returns its value, independently of the syntax used to select it.
+    BsonStructure,
 }
 
 /// Stable FNV-1a hash of a constant string key.  Deterministic across runs
@@ -432,6 +435,7 @@ impl HeapState {
     ///   sees every recorded keyed write.
     pub fn load(&self, id: HeapObjectId, slot: HeapSlot) -> Option<HeapTaint> {
         match slot {
+            HeapSlot::BsonStructure => self.load_raw(id, slot).cloned(),
             HeapSlot::Index(_) | HeapSlot::Key(_) => {
                 // Union the specific keyed slot with Elements.
                 let slot_taint = self.load_raw(id, slot);
@@ -446,8 +450,8 @@ impl HeapState {
             HeapSlot::Elements => {
                 // Union Elements with ALL Index(*) entries for this object.
                 let mut result: Option<HeapTaint> = None;
-                for ((eid, _slot), taint) in &self.entries {
-                    if *eid == id {
+                for ((eid, element_slot), taint) in &self.entries {
+                    if *eid == id && *element_slot != HeapSlot::BsonStructure {
                         result = Some(match result {
                             Some(r) => r.union(taint),
                             None => taint.clone(),

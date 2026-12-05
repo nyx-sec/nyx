@@ -1,0 +1,21 @@
+{
+  "description": "(*http.Cookie).String serialises the cookie the way http.SetCookie does and drops every byte that could end the value, so a request value set as a cookie value is not header injection.",
+  "tags": ["taint", "go", "header", "negative"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [1, 10],
+      "notes": "the header value is the serialised cookie",
+      "must_not_match": true
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [1, 10],
+      "notes": "the structural rule sees the same typed serialiser",
+      "must_not_match": true
+    }
+  ]
+}

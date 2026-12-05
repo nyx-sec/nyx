@@ -1,0 +1,37 @@
+{
+  "description": "math/rand output that becomes a session cookie, a password reset token and a salt is reported at the generator call",
+  "tags": [
+    "crypto",
+    "insecure-random"
+  ],
+  "modes": [
+    "full",
+    "ast"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.crypto.insecure_random",
+      "severity": null,
+      "must_match": true,
+      "line_range": [16, 16],
+      "evidence_contains": [],
+      "notes": "characters picked from a constant alphabet, returned by randomString and set as the sid cookie value"
+    },
+    {
+      "rule_id": "go.crypto.insecure_random",
+      "severity": null,
+      "must_match": true,
+      "line_range": [29, 29],
+      "evidence_contains": [],
+      "notes": "package-level rand.New(rand.NewSource(..)) generator, formatted into resetToken"
+    },
+    {
+      "rule_id": "go.crypto.insecure_random",
+      "severity": null,
+      "must_match": true,
+      "line_range": [35, 35],
+      "evidence_contains": [],
+      "notes": "rand.Read fills a buffer returned by newSalt and bound to salt"
+    }
+  ]
+}

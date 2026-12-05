@@ -1,6 +1,6 @@
 # Auth analysis
 
-Nyx checks authorization in Rust, Python, Go, Ruby, Java, JavaScript, and TypeScript. Coverage depends on the route, framework, and data-access patterns Nyx recognizes. Full and AST modes run the standalone checks. Their findings have Low confidence and identify the operation to review. The optional Rust taint variant can also record a source-to-sink flow. [Rule IDs and severities](rules.md#auth-analysis)
+Nyx checks authorization in Rust, Python, Go, Ruby, Java, JavaScript, and TypeScript. Coverage depends on the route, framework, and data-access patterns Nyx recognizes. Full and AST modes run the standalone checks. Their findings have Low confidence and identify the operation to review, except the Go client-controlled role check below, which has Medium confidence. The optional Rust taint variant can also record a source-to-sink flow. [Rule IDs and severities](rules.md#auth-analysis)
 
 ## What it catches
 
@@ -42,6 +42,14 @@ A selector rooted at an imported package (`common.LDAPUID`, `grid.GetByteBuffer(
 Values that cannot be a data-layer client are not sinks: an id or a collection of ids (`uniqueIDs.Remove(0)`, `r.configVersionID.Load()`), `make`/map/slice/`sync`/`atomic`/`url.Values`/set locals, the standard-library helper packages (`slices`, `sort`, `strings`, ...), request data fields (`r.Header.Add`, `r.Form.Get`), and router registrations (`m.Get("/blob/{sha}", handler)`).
 
 Internal helpers whose id parameters have a named id type (`portainer.EndpointID`, `...TargetID`) or are slices and maps of ids are treated like the bounded-scalar helpers above. A Go `row, err := Fetch(...)` records the row, so a permission check on `row` after the fetch covers the fetch, as in the other languages.
+
+## Go: role checks on client data
+
+`go.auth.client_controlled_authorization` reports an access decision taken on a value the client sets. The test compares the value with a privileged role (`role != "admin"`, `strings.EqualFold(role, "superuser")`) or tests an admin flag for truth (`r.URL.Query().Get("admin") == "true"`, or a bool local named `isAdmin`). The side where the test fails must answer 401 or 403, and the side it grants must run a sensitive operation or answer or forward the request. A flag that names no privilege, such as `?debug=true`, is not reported.
+
+The value is client data when it comes from a request header, query, form, cookie or path accessor on a `*http.Request`, `*gin.Context` or `echo.Context` parameter (the same accessors the taint sources list, also through a local such as `q := r.URL.Query()`), from `mux.Vars` or `chi.URLParam` on the request, or from a claim of a token that `go.auth.jwt_unverified_parse` reports. A role scanned from the database, a claim of a verified token, a request context value and an environment variable are the server's. A local is followed only while it has one binding in the function. A decision is not reported when an earlier guard that answers 401 or 403, or an enclosing `if`, already checks a privilege the server holds (`!user.IsAdmin`) or checks the client value against the caller (`!userHasRole(uid, role)`).
+
+Identity headers that an authenticating proxy sets after sign-in (`X-Forwarded-User`, `X-Auth-Request-*`, `Remote-*`, `X-Remote-*`, `X-Pomerium-*`, `Cf-Access-*` and similar) and headers whose name is not a literal are treated as set by the deployment and are not reported, and neither are `X-Requested-*` markers that guard against cross-site requests. Any other header is, at Medium confidence, since a gateway that overwrites it cannot be seen from the code.
 
 ## JavaScript and TypeScript
 
