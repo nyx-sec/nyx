@@ -1570,3 +1570,31 @@ fn object_keys_do_not_read_same_named_variables() {
         assert_eq!(paths, ["item.path"]);
     }
 }
+
+#[test]
+fn php_concatenation_keeps_only_string_operands() {
+    for (expression, reads_input) in [
+        ("($value ? 'visible' : 'hidden')", false),
+        ("($value ? $value : 'hidden')", true),
+        ("($value ? 'visible' : $value)", true),
+        ("($value ?: 'hidden')", true),
+        ("($value ? 'on' : 'off') . $value", true),
+        ("$value . ($value ? 'on' : 'off')", true),
+        (r#"($value ? "note $value" : 'hidden')"#, true),
+    ] {
+        let code = format!(
+            "<?php\nfunction line($value) {{ $text = '[' . {expression} . ']'; echo $text; }}"
+        );
+        let nodes = rmw_all_nodes(
+            code.as_bytes(),
+            "php",
+            Language::from(tree_sitter_php::LANGUAGE_PHP),
+        );
+        let assignment = rmw_def_node(&nodes, "text");
+        assert_eq!(
+            assignment.taint.uses.iter().any(|s| s == "value"),
+            reads_input,
+            "{expression}"
+        );
+    }
+}

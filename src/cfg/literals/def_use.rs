@@ -29,6 +29,50 @@ fn rmw_def_use(rmw: &RmwAssign, code: &[u8]) -> (Option<String>, Vec<String>) {
     (defs, uses)
 }
 
+/// A PHP concatenation takes its bytes from its operands. A plain variable
+/// selecting between two literal strings contributes no bytes itself.
+fn assignment_value_uses(
+    rhs: Node,
+    lang: &str,
+    code: &[u8],
+    idents: &mut Vec<String>,
+    paths: &mut Vec<String>,
+) {
+    let concatenate = |node: Node| {
+        node.fkind() == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.fkind() == ".")
+    };
+    if lang != "php" || !concatenate(crate::cfg::conditions::unwrap_parens(rhs)) {
+        collect_idents_with_paths(rhs, code, idents, paths);
+        return;
+    }
+    let mut pending: SmallVec<[Node; 8]> = smallvec::smallvec![rhs];
+    while let Some(operand) = pending.pop() {
+        let node = crate::cfg::conditions::unwrap_parens(operand);
+        if concatenate(node)
+            && let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            )
+        {
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
+        if let Some((condition, yes, no)) = crate::cfg::conditions::ternary_parts(node)
+            && condition.fkind() == "variable_name"
+            && [yes, no].iter().all(|arm| {
+                arm.fkind() == "string" && super::constant_values::is_syntactic_literal(*arm, code)
+            })
+        {
+            continue;
+        }
+        collect_idents_with_paths(node, code, idents, paths);
+    }
+}
+
 /// Primary define and extra defines of a Java / PHP assignment LHS (see
 /// [`collect_assign_targets`]).
 fn assign_targets(lhs: Node, code: &[u8]) -> (Option<String>, Vec<String>) {
@@ -131,7 +175,7 @@ pub(in crate::cfg) fn def_use(
                 if let Some(val) = val_node {
                     let mut idents = Vec::new();
                     let mut paths = Vec::new();
-                    collect_idents_with_paths(val, code, &mut idents, &mut paths);
+                    assignment_value_uses(val, lang, code, &mut idents, &mut paths);
                     uses.extend(paths);
                     uses.extend(idents);
                     // Rust format-string named-arg capture: `let q =
@@ -340,7 +384,7 @@ pub(in crate::cfg) fn def_use(
             if let Some(rhs) = ast.child_by_field_name("right") {
                 let mut idents = Vec::new();
                 let mut paths = Vec::new();
-                collect_idents_with_paths(rhs, code, &mut idents, &mut paths);
+                assignment_value_uses(rhs, lang, code, &mut idents, &mut paths);
                 uses.extend(paths);
                 uses.extend(idents);
                 uses.extend(extract_rust_format_macro_named_idents_in(rhs, code));
