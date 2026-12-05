@@ -5,7 +5,7 @@ use super::helpers::{node_str, unwrap_ts_expression_wrappers};
 use super::js_host_guard::RequestData;
 use super::js_http_route_proof::JsHttpAdapter;
 use crate::labels::Kind;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ type FileContracts = BTreeMap<String, HttpContract>;
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct JsHttpContracts {
+    nest_express_files: BTreeSet<PathBuf>,
     files: BTreeMap<PathBuf, Arc<FileContracts>>,
     // Exports with object initializers whose identities never leave the
     // defining module through a selected import or re-export.
@@ -32,10 +33,12 @@ pub struct JsHttpContracts {
 
 impl JsHttpContracts {
     fn new(
+        nest_express_files: BTreeSet<PathBuf>,
         files: BTreeMap<PathBuf, FileContracts>,
         local_objects: BTreeMap<PathBuf, Arc<BTreeSet<String>>>,
     ) -> Self {
         Self {
+            nest_express_files,
             local_objects,
             files: files
                 .into_iter()
@@ -69,20 +72,29 @@ impl JsHttpContracts {
             .iter()
             .map(|(path, names)| (path.as_os_str().as_encoded_bytes(), names.as_ref()))
             .collect();
-        crate::summary::deps::fp_value(&(ordered, objects))
+        crate::summary::deps::fp_value(&(ordered, objects, &self.nest_express_files))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.local_objects.is_empty()
+        self.files.is_empty() && self.local_objects.is_empty() && self.nest_express_files.is_empty()
     }
 }
 
 thread_local! {
+    static NEST_EXPRESS: Cell<bool> = const { Cell::new(false) };
     static LOCAL_OBJECTS: RefCell<Option<Arc<BTreeSet<String>>>> = const { RefCell::new(None) };
     static FILE_CONTRACTS: RefCell<Option<Arc<FileContracts>>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct JsHttpRequestScope(Option<Arc<FileContracts>>, Option<Arc<BTreeSet<String>>>);
+pub(super) fn nest_express() -> bool {
+    NEST_EXPRESS.get()
+}
+
+pub(crate) struct JsHttpRequestScope(
+    Option<Arc<FileContracts>>,
+    Option<Arc<BTreeSet<String>>>,
+    bool,
+);
 
 impl JsHttpRequestScope {
     pub(crate) fn enter(project: Option<&JsHttpContracts>, path: &Path) -> Self {
@@ -95,6 +107,8 @@ impl JsHttpRequestScope {
         Self(
             FILE_CONTRACTS.replace(contracts),
             LOCAL_OBJECTS.replace(objects),
+            NEST_EXPRESS
+                .replace(canonical.is_some_and(|(p, file)| p.nest_express_files.contains(file))),
         )
     }
 }
@@ -103,6 +117,7 @@ impl Drop for JsHttpRequestScope {
     fn drop(&mut self) {
         FILE_CONTRACTS.replace(self.0.take());
         LOCAL_OBJECTS.replace(self.1.take());
+        NEST_EXPRESS.set(self.2);
     }
 }
 
@@ -440,6 +455,8 @@ pub(crate) fn collect_contracts(
 
     type Target = (PathBuf, String);
     struct FileEvidence {
+        nest_bootstrap: Option<bool>,
+        nest_controller_module: bool,
         path: PathBuf,
         routes: Vec<(Target, HttpContract, JsHttpRouteProof)>,
         mounts: Vec<(PathBuf, JsKoaRouterMount)>,
@@ -627,7 +644,13 @@ pub(crate) fn collect_contracts(
                     unproved.insert((target, String::new()));
                 }
             }
+            let nest_bootstrap = text
+                .contains("@nestjs/core")
+                .then(|| super::language::nest::default_express_bootstrap(root, &bytes))
+                .flatten();
             Some(FileEvidence {
+                nest_bootstrap,
+                nest_controller_module: text.contains("@nestjs/common"),
                 path: path.clone(),
                 routes,
                 mounts,
@@ -692,7 +715,34 @@ pub(crate) fn collect_contracts(
             }
         }
     }
-    JsHttpContracts::new(files, local_objects)
+    // Restrict the default adapter to controllers in the same package as a
+    // witnessed factory call. A second, ambiguous bootstrap invalidates it.
+    let mut packages = BTreeMap::new();
+    for chunk in &chunks {
+        if let Some(default) = chunk.nest_bootstrap
+            && let Some(package) = modules.package_for(&chunk.path)
+            && package.nest_express_dependency
+        {
+            let trusted = modules
+                .resolve_specifier(&chunk.path, "@nestjs/core")
+                .is_none_or(|resolved| resolved.file.is_none());
+            *packages.entry(&package.root).or_insert(true) &= default && trusted;
+        }
+    }
+    let nest_express_files = chunks
+        .iter()
+        .filter(|chunk| {
+            chunk.nest_controller_module
+                && modules
+                    .package_for(&chunk.path)
+                    .is_some_and(|p| packages.get(&p.root) == Some(&true))
+                && modules
+                    .resolve_specifier(&chunk.path, "@nestjs/common")
+                    .is_none_or(|resolved| resolved.file.is_none())
+        })
+        .map(|chunk| chunk.path.clone())
+        .collect();
+    JsHttpContracts::new(nest_express_files, files, local_objects)
 }
 
 fn merge_contract<K: Ord>(

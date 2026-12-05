@@ -83,6 +83,55 @@ fn named_imports<'a>(root: Node, code: &'a [u8], module: &str) -> Imports<'a> {
     locals
 }
 
+/// The one-argument factory overload selects Nest's default Express adapter.
+/// An alternate adapter or an escaped/shadowed factory invalidates the witness.
+pub(in crate::cfg) fn default_express_bootstrap(root: Node, code: &[u8]) -> Option<bool> {
+    let imports = named_imports(root, code, "@nestjs/core");
+    if !imports.values().any(|name| *name == "NestFactory") {
+        return None;
+    }
+    let mut seen = false;
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if node.fkind() == "import_statement" {
+            continue;
+        }
+        if matches!(node.fkind(), "identifier" | "shorthand_property_identifier")
+            && node_str(node, code).and_then(|name| imports.get(name)) == Some(&"NestFactory")
+        {
+            let valid = node
+                .parent()
+                .filter(|member| {
+                    member.fkind() == "member_expression"
+                        && member.child_by_field_name("object") == Some(node)
+                        && member
+                            .child_by_field_name("property")
+                            .and_then(|p| node_str(p, code))
+                            == Some("create")
+                })
+                .and_then(|member| {
+                    member.parent().filter(|call| {
+                        call.fkind() == "call_expression"
+                            && call.child_by_field_name("function") == Some(member)
+                    })
+                })
+                .and_then(|call| call.child_by_field_name("arguments"))
+                .is_some_and(|args| {
+                    let mut cursor = args.walk();
+                    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+                    args.next().is_some_and(|a| a.fkind() != "spread_element")
+                        && args.next().is_none()
+                });
+            if !valid {
+                return Some(false);
+            }
+            seen = true;
+        }
+        nodes.extend(node.named_children(&mut node.walk()));
+    }
+    seen.then_some(true)
+}
+
 fn decorator_call<'a, 't>(
     node: Node<'t>,
     code: &'a [u8],
@@ -192,6 +241,9 @@ pub(in crate::cfg) fn request_sources(
                     == 1
             {
                 caps |= Cap::FILE_IO;
+                if route.decorators.iter().any(|(name, _)| *name == "Redirect") {
+                    caps |= Cap::OPEN_REDIRECT;
+                }
             }
             let name = binding.utf8_text(code).ok()?;
             Some((
@@ -235,7 +287,8 @@ fn response_header(decorators: &[(&str, Node)], name: &str, code: &[u8]) -> Opti
 fn uses_managed_response(
     method: Node,
     route: &NestRoute<'_, '_>,
-    stream: bool,
+    check_headers: bool,
+    implicit_body: bool,
     code: &[u8],
 ) -> bool {
     if route
@@ -257,14 +310,16 @@ fn uses_managed_response(
                                 if name == "Next" {
                                     return true;
                                 }
-                                if !matches!(name, "Res" | "Response") {
-                                    return false;
+                                match name {
+                                    "Res" | "Response" if !response_passthrough(call, code) => {
+                                        return true;
+                                    }
+                                    "Req" | "Request" if implicit_body => {}
+                                    "Res" | "Response" => {}
+                                    _ => return false,
                                 }
-                                if !response_passthrough(call, code) {
-                                    return true;
-                                }
-                                // A used passthrough response may set headers dynamically.
-                                stream
+                                // These bindings expose the response and can change its headers.
+                                check_headers
                                     && !param.child_by_field_name("pattern").is_some_and(
                                         |binding| {
                                             method.child_by_field_name("body").is_some_and(|body| {
@@ -487,7 +542,123 @@ fn stream_html_payload<'t>(
     .then_some(payload)
 }
 
-fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>) {
+fn redirect_property<'t>(expr: Node<'t>, decorator: Node, code: &[u8]) -> Option<Node<'t>> {
+    if expr.fkind() != "object" {
+        return None;
+    }
+    let args = decorator.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let args: Vec<_> = args
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .collect();
+    // Nest activates redirect metadata only for a string decorator URL.
+    if args.len() > 2 || args.first().is_some_and(|n| n.fkind() != "string") {
+        return None;
+    }
+    let mut url = None;
+    let mut status = args.get(1).copied();
+    for field in expr
+        .named_children(&mut expr.walk())
+        .filter(|n| !n.is_extra())
+    {
+        let (key, value) = match field.fkind() {
+            "shorthand_property_identifier" => (node_str(field, code)?, field),
+            "pair" => {
+                let key = field.child_by_field_name("key")?;
+                let name = match key.fkind() {
+                    "property_identifier" => node_str(key, code)?,
+                    "string" => string_literal(key, code).filter(|s| !s.contains('\\'))?,
+                    _ => return None,
+                };
+                (name, field.child_by_field_name("value")?)
+            }
+            _ => return None,
+        };
+        match key {
+            "url" => url = Some(value),
+            "statusCode" => status = Some(value),
+            "__proto__" => return None,
+            _ => {}
+        }
+    }
+    if status.is_some_and(|node| {
+        !matches!(
+            node_str(node, code),
+            Some("300" | "301" | "302" | "303" | "307" | "308")
+        )
+    }) {
+        return None;
+    }
+    url
+}
+
+fn collect_redirect_uses(expr: Node, code: &[u8], out: &mut Vec<String>) {
+    use crate::abstract_interp::string_domain::{
+        prefix_is_host_preserving_reference, prefix_locks_origin,
+    };
+    let expr = conditions::unwrap_parens(expr);
+    if arg_prefix_of_expression(expr, "typescript", code).is_some_and(|prefix| {
+        !prefix.contains('\\')
+            && !prefix.chars().any(char::is_control)
+            && (prefix_is_host_preserving_reference(&prefix)
+                || (prefix.starts_with("http://") || prefix.starts_with("https://"))
+                    && prefix_locks_origin(&prefix))
+    }) {
+        return;
+    }
+    match expr.fkind() {
+        "binary_expression"
+            if expr
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.fkind(), "||" | "??")) =>
+        {
+            for field in ["left", "right"] {
+                if let Some(value) = expr.child_by_field_name(field) {
+                    collect_redirect_uses(value, code, out);
+                }
+            }
+        }
+        "ternary_expression" => {
+            for field in ["consequence", "alternative"] {
+                if let Some(value) = expr.child_by_field_name(field) {
+                    collect_redirect_uses(value, code, out);
+                }
+            }
+        }
+        "identifier"
+        | "shorthand_property_identifier"
+        | "member_expression"
+        | "binary_expression"
+        | "template_string" => collect_html_uses(expr, code, out, false),
+        _ => {}
+    }
+}
+
+fn string_response(expr: Node, method: Node, code: &[u8]) -> bool {
+    string_response_operand(expr)
+        || (matches!(expr.fkind(), "identifier" | "member_expression")
+            && method
+                .child_by_field_name("return_type")
+                .and_then(|ty| ty.named_child(0))
+                .and_then(|ty| node_str(ty, code))
+                .is_some_and(|ty| matches!(ty, "string" | "Promise<string>")))
+}
+
+fn string_response_operand(node: Node) -> bool {
+    let node = conditions::unwrap_parens(node);
+    matches!(node.fkind(), "string" | "template_string")
+        || (node.fkind() == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.fkind() == "+")
+            && ["left", "right"]
+                .iter()
+                .filter_map(|field| node.child_by_field_name(*field))
+                .any(string_response_operand))
+}
+
+fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>, object_fields: bool) {
     match expr.fkind() {
         "identifier" | "shorthand_property_identifier" => out.extend(text_of(expr, code)),
         "member_expression" => out.extend(member_expr_text(expr, code)),
@@ -498,34 +669,97 @@ fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>) {
         {
             for side in ["left", "right"] {
                 if let Some(operand) = expr.child_by_field_name(side) {
-                    collect_html_uses(operand, code, out);
+                    collect_html_uses(operand, code, out, object_fields);
                 }
             }
         }
         "ternary_expression" => {
             for side in ["consequence", "alternative"] {
                 if let Some(operand) = expr.child_by_field_name(side) {
-                    collect_html_uses(operand, code, out);
+                    collect_html_uses(operand, code, out, object_fields);
                 }
             }
         }
         "parenthesized_expression"
         | "template_string"
         | "template_substitution"
+        | "array"
         | "object"
-        | "array" => {
+            if expr.fkind() != "object" || object_fields =>
+        {
             for child in expr.named_children(&mut expr.walk()) {
-                collect_html_uses(child, code, out);
+                collect_html_uses(child, code, out, object_fields);
             }
         }
         "pair" => {
             if let Some(value) = expr.child_by_field_name("value") {
-                collect_html_uses(value, code, out);
+                collect_html_uses(value, code, out, object_fields);
             }
         }
         // Unknown calls can sanitize their result.
         _ => {}
     }
+}
+
+fn html_response_payload<'t>(
+    method: Node,
+    expr: Node<'t>,
+    route: &NestRoute<'_, '_>,
+    code: &[u8],
+) -> Option<(Node<'t>, bool)> {
+    let content_type = response_header(&route.decorators, "content-type", code)?;
+    let stream = expr.fkind() == "new_expression";
+    if !uses_managed_response(
+        method,
+        route,
+        stream || content_type.is_none(),
+        !stream && content_type.is_none(),
+        code,
+    ) {
+        return None;
+    }
+    if stream {
+        return stream_html_payload(expr, route, content_type.as_deref(), code).map(|p| (p, true));
+    }
+    if let Some(content_type) = content_type {
+        return html_type(&content_type).then_some((expr, true));
+    }
+    let has_body = route.decorators.iter().all(|(name, call)| match *name {
+        "Sse" => false,
+        "HttpCode" => call
+            .child_by_field_name("arguments")
+            .and_then(|args| args.named_child(0))
+            .and_then(|n| node_str(n, code))
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|s| (200..600).contains(&s) && !matches!(s, 204 | 205 | 304)),
+        _ => true,
+    });
+    (crate::cfg::js_http_context::nest_express()
+        && has_body
+        && !has_response_interceptor(route, code)
+        && string_response(expr, method, code)
+        && response_header(&route.decorators, "content-disposition", code)?
+            .as_deref()
+            .is_none_or(inline_disposition))
+    .then_some((expr, false))
+}
+
+fn has_response_interceptor(route: &NestRoute<'_, '_>, code: &[u8]) -> bool {
+    route
+        .decorators
+        .iter()
+        .any(|(name, _)| *name == "UseInterceptors")
+        || [Some(route.class), route.class.parent()]
+            .into_iter()
+            .flatten()
+            .any(|owner| {
+                owner
+                    .children_by_field_name("decorator", &mut owner.walk())
+                    .any(|d| {
+                        decorator_call(d, code, &route.imports)
+                            .is_some_and(|(name, _)| name == "UseInterceptors")
+                    })
+            })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -551,41 +785,55 @@ pub(in crate::cfg) fn lower_html_return(
     else {
         return preds.to_vec();
     };
-    let Some(content_type) = response_header(&route.decorators, "content-type", code) else {
-        return preds.to_vec();
-    };
     let expr = conditions::unwrap_parens(expr);
-    let stream = expr.fkind() == "new_expression";
-    if !uses_managed_response(method, &route, stream, code) {
-        return preds.to_vec();
-    }
-    let payload = if stream {
-        stream_html_payload(expr, &route, content_type.as_deref(), code)
+    let expr = if expr.fkind() == "await_expression" {
+        let Some(inner) = expr
+            .named_children(&mut expr.walk())
+            .find(|n| !n.is_extra())
+        else {
+            return preds.to_vec();
+        };
+        conditions::unwrap_parens(inner)
     } else {
-        content_type
-            .as_deref()
-            .is_some_and(html_type)
-            .then_some(expr)
-    };
-    let Some(payload) = payload else {
-        return preds.to_vec();
+        expr
     };
     let mut uses = Vec::new();
-    collect_html_uses(payload, code, &mut uses);
+    let (callee, cap) = if let Some((_, redirect)) = route
+        .decorators
+        .iter()
+        .find(|(name, _)| *name == "Redirect")
+    {
+        if route.decorators.iter().any(|(name, _)| *name == "Render")
+            || has_response_interceptor(&route, code)
+        {
+            return preds.to_vec();
+        }
+        if let Some(url) = redirect_property(expr, *redirect, code) {
+            collect_redirect_uses(url, code, &mut uses);
+        }
+        ("__nest_redirect__", Cap::OPEN_REDIRECT)
+    } else {
+        let Some((payload, object_fields)) = html_response_payload(method, expr, &route, code)
+        else {
+            return preds.to_vec();
+        };
+        collect_html_uses(payload, code, &mut uses, object_fields);
+        ("__nest_html_body__", Cap::HTML_ESCAPE)
+    };
     if uses.is_empty() {
         return preds.to_vec();
     }
     let sink = graph.add_node(NodeInfo {
         kind: StmtKind::Call,
         call: CallMeta {
-            callee: Some("__nest_html_body__".into()),
+            callee: Some(callee.into()),
             arg_uses: vec![uses.clone()],
             sink_payload_args: Some(vec![0]),
             call_ordinal: *call_ordinal,
             ..Default::default()
         },
         taint: TaintMeta {
-            labels: smallvec::smallvec![DataLabel::Sink(Cap::HTML_ESCAPE)],
+            labels: smallvec::smallvec![DataLabel::Sink(cap)],
             uses,
             ..Default::default()
         },

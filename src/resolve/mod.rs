@@ -53,6 +53,8 @@ pub struct PackageEntry {
     pub manifest_main: Option<String>,
     #[serde(default)]
     pub exports: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) nest_express_dependency: bool,
 }
 
 /// One match key from a `tsconfig.json` `paths` mapping.
@@ -859,6 +861,17 @@ fn parse_package_json(path: &Path) -> Option<PackageEntry> {
         root,
         manifest_main,
         exports,
+        nest_express_dependency: json["dependencies"]["@nestjs/platform-express"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty() && !version.contains([':', '/']))
+            && [
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+            ]
+            .iter()
+            .all(|section| json[*section].get("@nestjs/platform-fastify").is_none()),
     })
 }
 
