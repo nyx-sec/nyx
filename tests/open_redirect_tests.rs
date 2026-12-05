@@ -963,3 +963,79 @@ fn go_multiple_results_preserve_the_selected_return_position() {
         assert_eq!(sources, if expected { vec![5] } else { vec![] }, "{label}");
     }
 }
+
+#[test]
+fn go_fixed_tuple_results_require_an_unambiguous_local() {
+    let cases = [
+        ("two_live", "t,u:=pair(raw); _=t", "u", true),
+        ("two_fixed_first", "t,u:=pair(raw); _=u", "t", false),
+        (
+            "plain_assignment",
+            "var t string; t,_=pair(raw)",
+            "t",
+            false,
+        ),
+        ("reversed", "t,u:=pair(raw); t,u=u,t; _=u", "t", true),
+        ("copied_sibling", "t,u:=pair(raw); a,b:=t,u; _=a", "b", true),
+        ("pointer", "t,_:=pair(raw); p:=&t; *p=raw", "t", true),
+        (
+            "preceding_pointer",
+            "t:=raw; p:=&t; t,_=pair(raw); *p=raw",
+            "t",
+            true,
+        ),
+        ("output", "t,_:=pair(raw); set(&t,raw)", "t", true),
+        (
+            "captured_write",
+            "t,_:=pair(raw); set:=func(){t=raw}; set()",
+            "t",
+            true,
+        ),
+        ("block", "t:=raw; {t,u:=pair(raw); _,_=t,u}", "t", true),
+        (
+            "initializer",
+            "t:=raw; if t,u:=pair(raw); len(u)>0 {_=t}",
+            "t",
+            true,
+        ),
+        ("branch", "t:=raw; if len(raw)>0 {t,_=pair(raw)}", "t", true),
+        (
+            "jump",
+            "t:=raw; if len(raw)>0 {goto done}; t,_=pair(raw); done:",
+            "t",
+            true,
+        ),
+    ];
+    for (name, setup, value, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let code = format!(
+            "package view\nimport \"net/http\"\nfunc pair(v string)(string,string){{return \"/fixed\",v}}\nfunc set(p *string,s string){{*p=s}}\nfunc page(w http.ResponseWriter,r *http.Request){{\nraw:=r.FormValue(\"key\")\n{setup}\nhttp.Redirect(w,r,{value},302)\n}}"
+        );
+        let path = dir.path().join("view.go");
+        std::fs::write(&path, code).unwrap();
+        let mut config = nyx_scanner::utils::config::Config::default();
+        config.scanner.verify = false;
+        config.scanner.mode = nyx_scanner::utils::config::AnalysisMode::Full;
+        let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-open-redirect"))
+            .map(|f| {
+                let evidence = f.evidence.as_ref().unwrap();
+                let source = evidence.source.as_ref().unwrap();
+                let sink = evidence.sink.as_ref().unwrap();
+                assert_eq!(source.path, sink.path, "{name}");
+                assert!(
+                    std::path::Path::new(&source.path).ends_with("view.go"),
+                    "{name}"
+                );
+                (source.line, source.col, sink.line, sink.col)
+            })
+            .collect();
+        assert_eq!(
+            flows,
+            if expected { vec![(6, 6, 8, 1)] } else { vec![] },
+            "{name}"
+        );
+    }
+}
