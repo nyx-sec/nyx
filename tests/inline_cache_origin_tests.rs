@@ -85,68 +85,21 @@ fn two_call_sites_get_distinct_source_attributions() {
     let exec_src = source_line_of(exec_finding).expect("exec finding missing source line");
     let write_src = source_line_of(write_finding).expect("write finding missing source line");
 
-    #[cfg(feature = "dynamic")]
-    // Lines come from app.js:
-    //   16: const sourceA = process.env.USER_INPUT;   (call site 1 source)
-    //   21: const sourceB = process.env.OTHER_INPUT;  (call site 2 source)
-    //
-    // The critical assertion is inequality, a naive cache would report
-    // the FIRST-cached caller's source line on both findings (baking in
-    // `VarTaint.origins` from whichever call fired first during
-    // traversal).  We also pin the exact expected lines so a silent
-    // shift in attribution logic doesn't quietly pass.
-    assert_ne!(
-        exec_src, write_src,
-        "origin attribution was conflated: both findings point to the same source line {}.\n\
-         exec  finding: {:#?}\n\
-         write finding: {:#?}",
-        exec_src, exec_finding, write_finding
-    );
-
-    #[cfg(not(feature = "dynamic"))]
-    // Lines come from app.js:
-    //   16: const sourceA = req.query.USER_INPUT;   (call site 1 source)
-    //   21: const sourceB = req.query.OTHER_INPUT;  (call site 2 source)
-    //
-    // The critical assertion is inequality, a naive cache would report
-    // the FIRST-cached caller's source line on both findings (baking in
-    // `VarTaint.origins` from whichever call fired first during
-    // traversal).  We also pin the exact expected lines so a silent
-    // shift in attribution logic doesn't quietly pass.
-    assert_ne!(
-        exec_src, write_src,
-        "origin attribution was conflated: both findings point to the same source line {}.\n\
-         exec  finding: {:#?}\n\
-         write finding: {:#?}",
-        exec_src, exec_finding, write_finding
-    );
-
-    #[cfg(feature = "dynamic")]
+    let fixture =
+        std::fs::read_to_string(dir.join("app.js")).expect("read cache attribution fixture");
+    let statement_at = |line: u32| {
+        line.checked_sub(1)
+            .and_then(|index| fixture.lines().nth(index as usize))
+            .map(str::trim)
+    };
+    assert_ne!(exec_src, write_src, "the two calls shared a source line");
     assert_eq!(
-        exec_src, 16,
-        "expected exec call site source at line 16 (process.env.USER_INPUT); got {}",
-        exec_src
+        statement_at(exec_src),
+        Some("const firstInput = req.query.first;")
     );
-
-    #[cfg(not(feature = "dynamic"))]
     assert_eq!(
-        exec_src, 16,
-        "expected exec call site source at line 16 (req.query.USER_INPUT); got {}",
-        exec_src
-    );
-
-    #[cfg(feature = "dynamic")]
-    assert_eq!(
-        write_src, 21,
-        "expected write call site source at line 21 (process.env.OTHER_INPUT); got {}",
-        write_src
-    );
-
-    #[cfg(not(feature = "dynamic"))]
-    assert_eq!(
-        write_src, 21,
-        "expected write call site source at line 21 (req.query.OTHER_INPUT); got {}",
-        write_src
+        statement_at(write_src),
+        Some("const secondInput = req.query.second;")
     );
 }
 
