@@ -654,6 +654,60 @@ fn positive_java() {
 }
 
 #[test]
+fn rust_new_vector_requires_initialized_elements_before_length_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("positive", "", "Vec<u32>", "", "3", true),
+        ("capacity", "", "Vec<u32>", "", "items.capacity()", true),
+        ("beyond", "", "Vec<u32>", "", "items.capacity() + 2", true),
+        ("zero", "", "Vec<u32>", "", "0", false),
+        ("length", "", "Vec<u32>", "", "items.len()", false),
+        (
+            "prepared",
+            "",
+            "Vec<u32>",
+            "items.spare_capacity_mut()[0].write(10);",
+            "1",
+            false,
+        ),
+        (
+            "uninit_elements",
+            "",
+            "Vec<std::mem::MaybeUninit<u32>>",
+            "",
+            "3",
+            false,
+        ),
+        ("zero_sized", "", "Vec<[u32; 0]>", "", "3", false),
+        (
+            "extension",
+            "trait Adjust { fn set_len(self, n:usize); } impl Adjust for Vec<u32> {fn set_len(self,_:usize) {}}",
+            "Vec<u32>",
+            "",
+            "1",
+            false,
+        ),
+        ("custom", "struct Vec<T>(T);", "Vec<u32>", "", "1", false),
+    ];
+    for (name, prefix, ty, before, len, _) in cases {
+        std::fs::write(dir.path().join(format!("{name}.rs")), format!("{prefix}\nfn build() {{ let mut items: {ty} = Vec::with_capacity(4); {before} unsafe {{ items.set_len({len}); }} }}")).unwrap();
+    }
+    let diags =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, _, _, expected) in cases {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.uninit"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn go_exec_command_needs_the_exec_package_operand() {
     let hit = |src: &str| run_patterns("go", src.as_bytes()).contains("go.cmdi.exec_command");
     assert!(hit(

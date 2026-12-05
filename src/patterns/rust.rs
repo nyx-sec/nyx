@@ -48,7 +48,10 @@ pub const PATTERNS: &[Pattern] = &[
                      function: (field_expression
                        value: [(call_expression) (parenthesized_expression)]
                        field: (field_identifier) @method)
-                     (#any-of? @method "assume_init" "r#assume_init")) @vuln"#,
+                     (#any-of? @method "assume_init" "r#assume_init")) @vuln
+                   (call_expression
+                     function: (field_expression value: (identifier) field: (field_identifier) @method)
+                     (#any-of? @method "set_len" "r#set_len")) @vuln"#,
         severity: Severity::High,
         tier: PatternTier::A,
         category: PatternCategory::MemorySafety,
@@ -234,6 +237,7 @@ enum StandardPath {
     Pointer,
     Slice,
     Box,
+    Vector,
     Mem,
     MaybeUninit,
     Primitive,
@@ -251,6 +255,7 @@ impl StandardPath {
             Self::String => first == Some("string") && second == Some("String"),
             Self::Pointer => first == Some("ptr") && second.is_none(),
             Self::Slice => first == Some("slice") && second.is_none(),
+            Self::Vector => first == Some("vec") && second == Some("Vec"),
             Self::Box => first == Some("boxed") && second == Some("Box"),
             Self::Mem => first == Some("mem") && second.is_none(),
             Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
@@ -387,7 +392,9 @@ fn resolves_to_std_path(
                     || (target == StandardPath::Str && tail.is_empty() && head == "str")
                     || (matches!(
                         (target, head),
-                        (StandardPath::Box, "Box") | (StandardPath::String, "String")
+                        (StandardPath::Box, "Box")
+                            | (StandardPath::String, "String")
+                            | (StandardPath::Vector, "Vec")
                     ) && tail.is_empty()
                         && !bytes.windows(19).any(|s| s == b"no_implicit_prelude"))
                     || external_std_path(node, bytes, head, tail, target, scope);
@@ -496,6 +503,9 @@ fn type_path(ty: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[path = "rust_vector_init.rs"]
+mod vector_init;
+
 /// Only scalars and nonempty arrays of them require initialized bytes here.
 fn requires_initialized_bytes(
     mut ty: tree_sitter::Node<'_>,
@@ -536,6 +546,13 @@ pub(crate) fn assumes_fresh_uninit(
     bytes: &[u8],
     scope: CrateScope,
 ) -> bool {
+    if call
+        .child_by_field_name("function")
+        .and_then(|field| name_field(field, "field", bytes))
+        == Some("set_len")
+    {
+        return vector_init::exposes_fresh_storage(call, bytes, scope).is_some();
+    }
     let Some(mut receiver) = call
         .child_by_field_name("function")
         .and_then(|f| f.child_by_field_name("value"))
