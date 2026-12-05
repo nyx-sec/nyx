@@ -523,6 +523,37 @@ fn phase2_e2e_javascript_chained_receiver_emits_field_proj() {
 }
 
 #[test]
+fn hoisted_member_read_does_not_create_a_method_receiver() {
+    for (lang, grammar, file) in [
+        ("javascript", tree_sitter_javascript::LANGUAGE, "test.js"),
+        (
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            "test.ts",
+        ),
+    ] {
+        let body = parse_to_first_body(
+            b"function f() { process.env.PORT = '3000'; consume({mode: process.env.MODE}); }",
+            lang,
+            tree_sitter::Language::from(grammar),
+            file,
+        );
+        assert!(
+            body.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .any(|inst| matches!(
+                    &inst.op,
+                    SsaOp::Call { callee, args, receiver: None, .. }
+                        if callee == "process.env.MODE" && !args.is_empty()
+                )),
+            "{:#?}",
+            body.blocks
+        );
+    }
+}
+
+#[test]
 fn phase2_e2e_java_chained_receiver_emits_field_proj() {
     // Java: `obj.config.handler.run()`, 3-segment receiver chain through
     // a parameter `obj`.  We avoid `this.…` because `this` is a Java
