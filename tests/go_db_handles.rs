@@ -149,6 +149,41 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             false,
         ),
         (
+            "prepared_row_scan",
+            "database/sql",
+            "*store.Stmt",
+            "db := handle; db.QueryRow(value).Scan(&row)",
+            false,
+        ),
+        (
+            "prepared_copy",
+            "database/sql",
+            "*store.Stmt",
+            "var db *store.Stmt = handle; db.ExecContext(r.Context(), value)",
+            false,
+        ),
+        (
+            "prepared_nested_source",
+            "github.com/jmoiron/sqlx",
+            "*store.Stmt",
+            "db := handle; db.QueryRow(r.FormValue(\"title\"))",
+            false,
+        ),
+        (
+            "prepared_shadow",
+            "database/sql",
+            "*store.Stmt",
+            "var db *store.Stmt = handle; { var db *store.DB; db.Query(value) }",
+            true,
+        ),
+        (
+            "prepared_sibling",
+            "database/sql",
+            "*store.Stmt",
+            "var db *store.Stmt = handle; var connection *store.DB; _, _ = db.QueryRow(value), connection.QueryRow(value)",
+            true,
+        ),
+        (
             "expanded",
             "database/sql",
             "...*store.DB",
@@ -184,6 +219,24 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
     }
     for (file, imports, params, found) in [
         (
+            "named_statement.go",
+            "store \"database/sql\"",
+            "db *store.Stmt",
+            false,
+        ),
+        (
+            "named_connection.go",
+            "store \"database/sql\"",
+            "db *store.DB",
+            true,
+        ),
+        (
+            "named_unknown.go",
+            "store \"database/sql\"",
+            "db Runner",
+            true,
+        ),
+        (
             "signature.go",
             "store \"database/sql\"",
             "store *http.Request, handle *store.DB",
@@ -208,8 +261,13 @@ fn go_declared_handles_use_only_the_sql_text_argument() {
             true,
         ),
     ] {
+        let receiver = if file.starts_with("named_") {
+            "db"
+        } else {
+            "handle"
+        };
         let source = format!(
-            "package catalog\nimport ({imports}; \"net/http\")\nfunc lookup(r *http.Request, {params}) {{\nvalue := r.FormValue(\"query\")\nhandle.Query(value)\n}}"
+            "package catalog\nimport ({imports}; \"net/http\")\nfunc lookup(r *http.Request, {params}) {{\nvalue := r.FormValue(\"query\")\n{receiver}.Query(value)\n}}"
         );
         std::fs::write(dir.path().join(file), source).unwrap();
         if found {

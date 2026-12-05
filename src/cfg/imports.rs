@@ -971,7 +971,7 @@ pub(super) fn go_imports_database_driver() -> bool {
 pub(super) fn go_database_type(
     qualifier: &str,
     name: &str,
-) -> Option<crate::ssa::type_facts::TypeKind> {
+) -> Option<super::params::GoDatabaseHandle> {
     GO_IMPORT_VIEW.with_borrow(|view| {
         // The driver's default name is known. Candidate names guessed from a
         // different import path do not override it. Conflicting owners do.

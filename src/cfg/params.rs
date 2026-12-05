@@ -897,9 +897,14 @@ fn classify_param_type_go<'a>(param: Node<'a>, code: &'a [u8]) -> Option<TypeKin
     go_decl_type_to_kind(&type_text)
 }
 
+pub(super) enum GoDatabaseHandle {
+    Queries(TypeKind),
+    Prepared,
+}
+
 /// A concrete SQL handle bound at the receiver, including a local copy whose
 /// initializer has that same concrete type.
-pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<TypeKind> {
+pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<GoDatabaseHandle> {
     if !super::imports::go_imports_database_driver() {
         return None;
     }
@@ -937,6 +942,19 @@ pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<Ty
                     let package = node_str(qualifier, code)?;
                     let name = node_str(ty.child_by_field_name("name")?, code)?;
                     let handle = super::imports::go_database_type(package, name)?;
+                    if matches!(handle, GoDatabaseHandle::Prepared)
+                        && !matches!(
+                            method,
+                            "Exec"
+                                | "ExecContext"
+                                | "Query"
+                                | "QueryContext"
+                                | "QueryRow"
+                                | "QueryRowContext"
+                        )
+                    {
+                        return None;
+                    }
                     return super::imports::go_database_local_binding(qualifier, package, code)
                         .is_none()
                         .then_some(handle);
@@ -954,11 +972,13 @@ pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<Ty
     None
 }
 
-pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<TypeKind> {
+pub(super) fn database_handle_kind(package: &str, name: &str) -> Option<GoDatabaseHandle> {
+    use GoDatabaseHandle::{Prepared, Queries};
     match (package, name) {
-        ("database/sql", "DB" | "Tx" | "Conn") => Some(TypeKind::DatabaseConnection),
-        ("gorm.io/gorm" | "github.com/jinzhu/gorm", "DB") => Some(TypeKind::GormDb),
-        ("github.com/jmoiron/sqlx", "DB" | "Tx") => Some(TypeKind::SqlxDb),
+        ("database/sql", "DB" | "Tx" | "Conn") => Some(Queries(TypeKind::DatabaseConnection)),
+        ("gorm.io/gorm" | "github.com/jinzhu/gorm", "DB") => Some(Queries(TypeKind::GormDb)),
+        ("github.com/jmoiron/sqlx", "DB" | "Tx") => Some(Queries(TypeKind::SqlxDb)),
+        ("database/sql" | "github.com/jmoiron/sqlx", "Stmt") => Some(Prepared),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ use crate::cfg::anon_fn_name;
 use crate::cfg::conditions::unwrap_parens;
 use crate::cfg::fast_kind::{FastKind, lookup_node};
 use crate::cfg::helpers::{
-    find_constructor_type_child, first_call_ident, root_receiver_text, text_of,
+    find_constructor_type_child, first_call_ident, node_str, root_receiver_text, text_of,
 };
 use crate::labels::Kind;
 use smallvec::SmallVec;
@@ -533,19 +533,55 @@ pub(in crate::cfg) fn go_chain_gate_covers_statement(
     if !destinations_only {
         return false;
     }
+    go_other_calls_yield_plain_data(stmt, code, extra, |n| n == inner || levels.contains(&n))
+}
+
+/// A prepared QueryRow returns a database row. Its Scan method only decodes
+/// that row. Check the arguments and siblings of both calls for other sinks.
+pub(in crate::cfg) fn go_prepared_call_covers_statement(
+    stmt: Node,
+    call: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> bool {
+    let scan = call
+        .parent()
+        .filter(|selector| {
+            selector.fkind() == "selector_expression"
+                && selector.child_by_field_name("operand") == Some(call)
+                && selector
+                    .child_by_field_name("field")
+                    .and_then(|n| node_str(n, code))
+                    == Some("Scan")
+                && call
+                    .child_by_field_name("function")
+                    .and_then(|f| f.child_by_field_name("field"))
+                    .and_then(|n| node_str(n, code))
+                    .is_some_and(|m| matches!(m, "QueryRow" | "QueryRowContext"))
+        })
+        .and_then(|s| {
+            s.parent()
+                .filter(|p| p.child_by_field_name("function") == Some(s))
+        });
+    go_other_calls_yield_plain_data(stmt, code, extra, |n| n == call || Some(n) == scan)
+}
+
+/// The statement-wide sink label can be narrowed only when every other call
+/// is a source or context read, including calls inside those reads.
+fn go_other_calls_yield_plain_data(
+    stmt: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+    allowed: impl Fn(Node) -> bool,
+) -> bool {
     // Explicit stack: statements can nest expressions deeply.  Function
     // literals and blocks are lowered as their own nodes.
     let mut stack = vec![stmt];
     while let Some(n) = stack.pop() {
         match n.fkind() {
             "func_literal" | "block" => continue,
-            "call_expression"
-                if n.id() != inner.id() && !levels.iter().any(|l| l.id() == n.id()) =>
-            {
-                if !go_call_yields_plain_data(n, code, extra) {
-                    return false;
-                }
-                continue;
+            "call_expression" if !allowed(n) && !go_call_yields_plain_data(n, code, extra) => {
+                return false;
             }
             _ => {}
         }
