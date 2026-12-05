@@ -210,7 +210,16 @@ impl ParsedSource<'_> {
             severity = crate::patterns::go_cipher::constructor_severity(vuln_node?, self.bytes)?;
         }
         if meta.id == crate::patterns::go_cipher::STATIC_IV.id
-            && !vuln_node.is_some_and(|call| crate::patterns::go_cipher::fixed_iv(call, self.bytes))
+            && !vuln_node.is_some_and(|selector| {
+                self.go_fixed_ivs
+                    .get_or_init(|| {
+                        crate::patterns::go_cipher::FixedIvs::build(
+                            self.tree.root_node(),
+                            self.bytes,
+                        )
+                    })
+                    .reports(selector)
+            })
         {
             return None;
         }
