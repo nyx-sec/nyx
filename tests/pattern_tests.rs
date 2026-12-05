@@ -1498,3 +1498,104 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
         );
     }
 }
+
+#[test]
+fn rust_raw_slice_checks_the_backing_array() {
+    let root = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "typed",
+            "",
+            "let words: [u32; 3] = [9; 3]; unsafe { std::slice::from_raw_parts(words.as_ptr(), 11); }",
+            true,
+        ),
+        (
+            "extra",
+            "",
+            "let words = [4u8; 3]; unsafe { std::slice::from_raw_parts(words.as_ptr(), 1 + words.len()); }",
+            true,
+        ),
+        (
+            "zero_extra",
+            "",
+            "let words = [4u8; 3]; unsafe { std::slice::from_raw_parts(words.as_ptr(), words.len() + 0); }",
+            false,
+        ),
+        (
+            "other_extra",
+            "",
+            "let other = [4; 1]; let words = [4u8; 7]; unsafe { std::slice::from_raw_parts(words.as_ptr(), other.len() + 1); }",
+            false,
+        ),
+        (
+            "over",
+            "",
+            "let samples = [5u8; 4]; unsafe { std::slice::from_raw_parts(samples.as_ptr(), 5); }",
+            true,
+        ),
+        (
+            "mutable",
+            "",
+            "let mut words = [2u32, 7]; unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr(), 3); }",
+            true,
+        ),
+        (
+            "equal",
+            "",
+            "let bytes = [5u8; 1]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 1); }",
+            false,
+        ),
+        (
+            "shorter",
+            "",
+            "let bytes = [5u8; 2]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 1); }",
+            false,
+        ),
+        (
+            "unit",
+            "",
+            "let bytes = [(); 2]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 12); }",
+            false,
+        ),
+        (
+            "borrow",
+            "",
+            "let bytes = &[5u8; 2]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 12); }",
+            false,
+        ),
+        (
+            "shadow",
+            "mod std {pub mod slice {pub fn from_raw_parts<T>(_: *const T, _: usize) {}}}",
+            "let bytes = [5u8; 2]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 12); }",
+            false,
+        ),
+        (
+            "extension",
+            "trait Ptr { fn as_ptr(&self) -> *const u8; }",
+            "let bytes = [5u8; 2]; unsafe { std::slice::from_raw_parts(bytes.as_ptr(), 12); }",
+            false,
+        ),
+    ];
+    for (name, items, body, _) in cases {
+        std::fs::write(
+            root.path().join(format!("{name}.rs")),
+            format!("{items}\nfn sample() {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    let findings =
+        common::scan_fixture_dir(root.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+    for (name, _, _, expected) in cases {
+        assert_eq!(
+            findings
+                .iter()
+                .any(|finding| finding.id == "rs.memory.raw_extent"
+                    && std::path::Path::new(&finding.path)
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        == Some(name)),
+            expected,
+            "{name}"
+        );
+    }
+}

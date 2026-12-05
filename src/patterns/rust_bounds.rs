@@ -338,6 +338,25 @@ impl<'s> RustBounds<'s> {
         !inside_function
     }
 
+    /// Array method calls can resolve to a trait before coercion to a slice.
+    /// Use the same conservative scope information as the index proof.
+    pub(crate) fn array_methods_unambiguous(&self, mut node: Node<'_>, src: &'s [u8]) -> bool {
+        while let Some(parent) = node.parent() {
+            if matches!(parent.kind(), "block" | "declaration_list" | "source_file") {
+                let mut scopes = self.0.borrow_mut();
+                if scopes
+                    .entry(parent.id())
+                    .or_insert_with(|| Scope::collect(parent, src))
+                    .ambiguous
+                {
+                    return false;
+                }
+            }
+            node = parent;
+        }
+        true
+    }
+
     pub(crate) fn unchecked_index_is_bounded(&self, call: Node<'_>, src: &'s [u8]) -> bool {
         let Some((receiver, method, args)) = call_parts(call, src) else {
             return false;

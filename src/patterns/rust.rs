@@ -44,6 +44,18 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::High,
     },
     Pattern {
+        id: "rs.memory.raw_extent",
+        description: "Raw slice length exceeds its backing array",
+        query: r#"(call_expression
+                     function: (scoped_identifier name: (identifier) @method)
+                     arguments: (arguments (call_expression) [(integer_literal) (binary_expression)])
+                     (#any-of? @method "from_raw_parts" "from_raw_parts_mut" "r#from_raw_parts" "r#from_raw_parts_mut")) @vuln"#,
+        severity: Severity::High,
+        tier: PatternTier::A,
+        category: PatternCategory::MemorySafety,
+        confidence: Confidence::High,
+    },
+    Pattern {
         id: "rs.memory.copy_nonoverlapping",
         description: "ptr::copy_nonoverlapping is a raw pointer memcpy",
         query: r#"(call_expression
@@ -219,6 +231,7 @@ pub(crate) fn name_field<'a>(
 enum StandardPath {
     Mem,
     MaybeUninit,
+    Slice,
     Primitive,
 }
 
@@ -229,6 +242,7 @@ impl StandardPath {
         let second = parts.next();
         parts.next().is_none()
             && match self {
+                Self::Slice => first == Some("slice") && second.is_none(),
                 Self::Mem => first == Some("mem") && second.is_none(),
                 Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
                 Self::Primitive => first == Some("primitive") && second.is_some_and(is_scalar),
@@ -552,3 +566,7 @@ pub(crate) fn assumes_fresh_uninit(
         && type_path(ty, bytes)
             .is_some_and(|p| resolves_to_std_path(call, bytes, p, StandardPath::MaybeUninit, scope))
 }
+
+#[path = "rust_array_extent.rs"]
+mod array_extent;
+pub(crate) use array_extent::oversized_array_slice;
