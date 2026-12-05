@@ -100,6 +100,7 @@ mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
 pub(crate) mod rust_format_dirs;
+mod rust_meta_refresh;
 mod rust_receivers;
 mod rust_redirect_origin;
 mod rust_request;

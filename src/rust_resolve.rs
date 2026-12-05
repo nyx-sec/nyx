@@ -152,9 +152,33 @@ pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
 
 /// Imports declared directly in a file or inline module.
 pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
+    parse_scope_uses_tracking_conditions(src, root, None)
+}
+
+/// Track conditional imports when a caller needs the origin of a runtime value.
+/// Mutually exclusive imports of the same name do not have a single origin.
+pub(crate) fn parse_scope_uses_tracking_conditions(
+    src: &[u8],
+    root: Node<'_>,
+    conditional: Option<&mut std::collections::BTreeSet<String>>,
+) -> RustUseMap {
+    let mut conditional_bindings = RustUseMap::default();
+    let mut conditional_next = false;
     let mut map = RustUseMap::default();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
+        if child.is_extra() {
+            continue;
+        }
+        if child.kind() == "attribute_item" {
+            conditional_next |= conditional.is_some()
+                && child
+                    .named_child(0)
+                    .and_then(|attr| attr.named_child(0))
+                    .is_some_and(|name| matches!(name.utf8_text(src), Ok("cfg" | "cfg_attr")));
+            continue;
+        }
+        let conditional_item = std::mem::take(&mut conditional_next);
         if child.kind() != "use_declaration" {
             continue;
         }
@@ -170,7 +194,13 @@ pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
                 }
             }
         };
+        if conditional_item {
+            collect_use_paths(arg, src, &[], &mut conditional_bindings);
+        }
         collect_use_paths(arg, src, &[], &mut map);
+    }
+    if let Some(conditional) = conditional {
+        conditional.extend(conditional_bindings.aliases.into_keys());
     }
     map
 }
