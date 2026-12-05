@@ -26,6 +26,8 @@ jobs:
   refresh-digests:
     name: refresh image digests
     runs-on: ubuntu-latest
+    env:
+      DIGEST_APP_CONFIGURED: ${{ vars.IMAGE_DIGEST_APP_CLIENT_ID != '' && secrets.IMAGE_DIGEST_APP_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,7 +51,7 @@ jobs:
           cargo run -F image-builder --bin nyx-image-builder -- verify
 
       - name: Check drift when the digest app is unconfigured
-        if: vars.IMAGE_DIGEST_APP_CLIENT_ID == ''
+        if: env.DIGEST_APP_CONFIGURED != 'true'
         run: |
           if ! git diff --quiet HEAD -- tools/image-builder/images.toml; then
             echo "::error::Configure IMAGE_DIGEST_APP_CLIENT_ID and IMAGE_DIGEST_APP_PRIVATE_KEY to open a digest refresh pull request."
@@ -57,7 +59,7 @@ jobs:
           fi
 
       - name: Create digest app token
-        if: vars.IMAGE_DIGEST_APP_CLIENT_ID != ''
+        if: env.DIGEST_APP_CONFIGURED == 'true'
         id: digest-app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
