@@ -503,7 +503,6 @@ fn is_value_preserving_method(method: &str) -> bool {
             | "clone"
             | "to_string"
             | "to_owned"
-            | "into"
     )
 }
 

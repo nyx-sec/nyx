@@ -1854,6 +1854,7 @@ fn rust_owner_proofs_require_authenticated_values_and_lexical_control_flow() {
     let rule = "rs.auth.missing_ownership_check";
     for fixture in [
         "rs_owner_fixed_account.rs",
+        "rs_owner_converted_account.rs",
         "rs_owner_input_helper.rs",
         "rs_owner_shadowed_constant.rs",
         "rs_owner_shadowed_callable.rs",
