@@ -73,3 +73,17 @@ pub async fn replaced_id(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult
     let notebook_id = String::from("catalog");
     lookup(pool, &notebook_id).await
 }
+
+pub async fn output_value(req: &InboxRequest, pool: &::sqlx::PgPool, output: &mut String) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    let row = lookup(pool, &notebook_id).await?;
+    *output = row;
+    Ok(String::new())
+}
+pub async fn output_cleared(req: &InboxRequest, pool: &::sqlx::PgPool, output: &mut String) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    let row = lookup(pool, &notebook_id).await?;
+    *output = row;
+    output.clear();
+    Ok(String::new())
+}

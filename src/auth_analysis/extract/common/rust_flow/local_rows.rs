@@ -1,6 +1,8 @@
-//! Follow the returned value of a handler to an awaited, same-file row read.
+//! Trace handler return values and writes to caller-owned outputs to local row reads.
 
-use super::{has_child_kind, named_children, passthrough_match_scrutinee, text};
+use super::{
+    has_child_kind, named_children, passthrough_match_scrutinee, rust_statement_exits, text,
+};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -25,6 +27,7 @@ pub(super) fn find_returned_calls<'a>(
             .or_default()
             .push((*expr, *end));
     }
+    let mut outputs = HashMap::new();
     if let Some(params) = unit.child_by_field_name("parameters") {
         for param in named_children(params) {
             if let Some(name) = param.child_by_field_name("pattern")
@@ -32,16 +35,33 @@ pub(super) fn find_returned_calls<'a>(
                 && !has_child_kind(param, "mutable_specifier")
             {
                 let name = name.utf8_text(bytes).unwrap_or("");
-                bindings
-                    .params
-                    .insert(name.strip_prefix("r#").unwrap_or(name));
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                bindings.params.insert(name);
+                if let Some(ty) = param.child_by_field_name("type")
+                    && ty.kind() == "reference_type"
+                    && has_child_kind(ty, "mutable_specifier")
+                    && bindings.count(name) == 1
+                {
+                    let string = ty.child_by_field_name("type").is_some_and(|inner| {
+                        matches!(
+                            inner.utf8_text(bytes),
+                            Ok("::std::string::String" | "::alloc::string::String")
+                        )
+                    });
+                    outputs.insert(name, (string, None));
+                }
             }
         }
     }
     let mut found = HashMap::new();
     let mut seen = HashSet::new();
     let mut stack = returns;
-    stack.extend(unit.child_by_field_name("body"));
+    if let Some(body) = unit.child_by_field_name("body") {
+        if !outputs.is_empty() {
+            collect_output_values(body, bytes, &mut outputs, &mut stack);
+        }
+        stack.push(body);
+    }
     while let Some(n) = stack.pop() {
         if !seen.insert(n.id()) {
             continue;
@@ -100,6 +120,67 @@ pub(super) fn find_returned_calls<'a>(
         }
     }
     found
+}
+
+/// Treat a direct, surviving write through a mutable formal like a return.
+/// Following the last reference also excludes a later overwrite or clear.
+fn collect_output_values<'a>(
+    body: Node<'a>,
+    bytes: &[u8],
+    outputs: &mut HashMap<&str, (bool, Option<Node<'a>>)>,
+    values: &mut Vec<Node<'a>>,
+) {
+    let mut todo = Vec::new();
+    for stmt in named_children(body) {
+        todo.push(stmt);
+        if rust_statement_exits(stmt, bytes) {
+            break;
+        }
+    }
+    todo.reverse();
+    while let Some(n) = todo.pop() {
+        if n.kind() == "identifier"
+            && let Ok(name) = n.utf8_text(bytes)
+            && let Some((string, last)) = outputs.get_mut(name.strip_prefix("r#").unwrap_or(name))
+        {
+            *last = output_write(n, *string, body, bytes);
+        }
+        todo.extend(named_children(n).into_iter().rev());
+    }
+    values.extend(outputs.values().filter_map(|(_, value)| *value));
+}
+
+/// A statement of the handler itself. A write inside a deferred closure or
+/// an unselected branch does not establish that the caller gets the value.
+fn output_write<'a>(
+    name: Node<'a>,
+    string: bool,
+    body: Node<'a>,
+    bytes: &[u8],
+) -> Option<Node<'a>> {
+    let target = name.parent()?;
+    let op = target.parent()?;
+    let value = match (target.kind(), op.kind()) {
+        ("unary_expression", "assignment_expression")
+            if target.child(0)?.kind() == "*" && op.child_by_field_name("left")? == target =>
+        {
+            op.child_by_field_name("right")?
+        }
+        ("field_expression", "call_expression")
+            if string
+                && target.child_by_field_name("value")? == name
+                && target.child_by_field_name("field")?.utf8_text(bytes).ok()? == "push_str" =>
+        {
+            let args = op.child_by_field_name("arguments")?;
+            if args.named_child_count() != 1 {
+                return None;
+            }
+            args.named_child(0)?
+        }
+        _ => return None,
+    };
+    let stmt = op.parent()?;
+    (stmt.kind() == "expression_statement" && stmt.parent()? == body).then_some(value)
 }
 
 struct Bindings<'a, 'b> {
