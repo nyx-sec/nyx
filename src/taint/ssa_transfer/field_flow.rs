@@ -22,10 +22,12 @@
 //!   reaching a sink reports that sink when the argument's cell for the
 //!   field is tainted ([`emit_param_field_sinks`]).
 
+use super::object_root::object_root;
+use super::operands::operand_named;
 use super::state::{FieldCell, FieldTaintKey, SsaTaintState};
 use super::{
-    SsaTaintEvent, SsaTaintTransfer, emit_ssa_taint_events, inst_use_values,
-    pick_primary_sink_sites, push_origin_bounded, resolve_callee_hinted, ssa_value_validated_bits,
+    SsaTaintEvent, SsaTaintTransfer, emit_ssa_taint_events, pick_primary_sink_sites,
+    push_origin_bounded, resolve_callee_hinted, ssa_value_validated_bits,
 };
 use crate::cfg::{Cfg, NodeInfo};
 use crate::labels::{Cap, SourceKind};
@@ -44,9 +46,6 @@ const PROBE_FIELD_SPAN: (usize, usize) = (usize::MAX, usize::MAX);
 
 /// Upper bound on the `(formal, field)` pairs a summary probes.
 pub(super) const MAX_FIELD_PROBES: usize = 16;
-
-/// Upper bound on the plain-copy steps [`object_root`] follows.
-const MAX_ROOT_STEPS: usize = 8;
 
 /// Cell key for `field` of the object whose root SSA value is `root`.
 pub(super) fn accessor_field_key(root: SsaValue, field: &str) -> FieldTaintKey {
@@ -71,43 +70,6 @@ pub(super) fn has_accessor_cells(state: &SsaTaintState) -> bool {
         .field_taint
         .last()
         .is_some_and(|(k, _)| k.loc.0 & ACCESSOR_LOC_BIT != 0)
-}
-
-/// The SSA value naming the object `v` refers to: `v` itself, or what a
-/// plain copy (`$b = $a`) copied.  A synthetic base update for a field
-/// write (`o = o.f`) is not a copy of the object and stops the walk.
-pub(super) fn object_root(ssa: &SsaBody, v: SsaValue) -> SsaValue {
-    let name_of = |x: SsaValue| {
-        ssa.value_defs
-            .get(x.0 as usize)
-            .and_then(|d| d.var_name.as_deref())
-    };
-    let mut cur = v;
-    for _ in 0..MAX_ROOT_STEPS {
-        let def = ssa.def_of(cur);
-        let Some(inst) = ssa
-            .blocks
-            .get(def.block.0 as usize)
-            .and_then(|b| b.body.iter().find(|i| i.value == cur))
-        else {
-            break;
-        };
-        let SsaOp::Assign(uses) = &inst.op else {
-            break;
-        };
-        let [src] = uses.as_slice() else {
-            break;
-        };
-        if let (Some(dst), Some(src_name)) = (name_of(cur), name_of(*src))
-            && src_name
-                .strip_prefix(dst)
-                .is_some_and(|rest| rest.starts_with('.'))
-        {
-            break;
-        }
-        cur = *src;
-    }
-    cur
 }
 
 /// The accessor cell for `field` of the object `v` refers to.
@@ -136,16 +98,6 @@ pub(super) fn store_field(
         state.field_taint.remove(idx);
     }
     state.add_field(key, taint, validated_must, validated_may);
-}
-
-/// The operand of `inst` whose variable is `name`.
-pub(super) fn operand_named(inst: &SsaInst, ssa: &SsaBody, name: &str) -> Option<SsaValue> {
-    inst_use_values(inst).into_iter().find(|v| {
-        ssa.value_defs
-            .get(v.0 as usize)
-            .and_then(|d| d.var_name.as_deref())
-            == Some(name)
-    })
 }
 
 /// Source caps of an operand occurrence that is a PHP superglobal read

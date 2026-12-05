@@ -1,0 +1,26 @@
+{
+  "description": "A match-guard chars().all set of letters, digits and '_' keeps the bound name one path component.",
+  "tags": [
+    "taint",
+    "negative",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        1,
+        40
+      ],
+      "evidence_contains": [],
+      "must_match": false,
+      "must_not_match": true,
+      "notes": "The allow-list proves the value safe for this sink class."
+    }
+  ]
+}

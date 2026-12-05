@@ -1,12 +1,10 @@
 # Rule reference
 
-Every finding Nyx emits has a rule ID. This page enumerates the IDs that ship with the scanner, grouped by family.
+Use rule IDs to identify findings in scan output and target suppressions. The AST tables below are generated from the built-in pattern registries. The rules catalog also exposes configured source, sanitizer, and sink matchers.
 
-> This page is written by hand and drifts against the code. Authoritative sources: [`src/patterns/<lang>.rs`](https://github.com/nyx-sec/nyx/tree/master/src/patterns) for AST patterns, [`src/labels/<lang>.rs`](https://github.com/nyx-sec/nyx/tree/master/src/labels) for taint matchers, and [`src/auth_analysis/config.rs`](https://github.com/nyx-sec/nyx/blob/master/src/auth_analysis/config.rs) for auth rules. If a rule fires that isn't listed here, the source file is right and this page is wrong.
+Browse loaded matchers by language, kind, and capability on the Rules page. [Browser UI](serve.md)
 
-If you'd rather browse rules interactively, [`nyx serve`](serve.md) ships a Rules page that lists every loaded matcher with its language, kind, and capability:
-
-<p align="center"><img src="assets/screenshots/docs/serve-rules.png" alt="Nyx Rules page: filterable list of 218 rules with language, kind (SOURCE/SANITIZER/SINK), capability, and finding count columns" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/serve-rules.png" alt="The rule catalog shows Path Traversal / Arbitrary File Access selected, with its rule ID and capability." width="900"/></p>
 
 ## ID format
 
@@ -24,17 +22,18 @@ Language prefixes: `rs`, `c`, `cpp`, `go`, `java`, `js`, `ts`, `py`, `php`, `rb`
 
 ### Taint
 
-The taint family is split into cap-specific rule classes. The `taint-unsanitised-flow` id is the catch-all for the legacy caps that have not migrated to a dedicated rule id yet (`sql_query`, `ssrf`, `code_exec`, `file_io`, `fmt_string`, `deserialize`, `crypto`). The seven new vulnerability classes plus auth and data-exfil emerge under their own rule id. The parenthetical identifies the source location.
+Nyx emits a dedicated ID for the capability classes listed below. Other taint flows use `taint-unsanitised-flow`, including shell, HTML, SQL, and file operations. Taint IDs starting with `taint-` include a source line and column in scan output.
 
 | Rule ID | Cap | Severity |
 |---|---|---|
-| `taint-unsanitised-flow (source L:C)` | `sql_query` / `ssrf` / `code_exec` / `file_io` / `fmt_string` / `deserialize` / `crypto` | Varies |
+| `taint-unsanitised-flow (source L:C)` | Other capabilities, including `shell_escape`, `html_escape`, `sql_query`, and `ssrf` | Varies |
 | `taint-ldap-injection` | `ldap_injection` | High |
 | `taint-xpath-injection` | `xpath_injection` | High |
 | `taint-header-injection` | `header_injection` | High |
 | `taint-open-redirect` | `open_redirect` | Medium |
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |
+| `taint-nosql-injection` | `nosql_query` | High |
 | `taint-prototype-pollution` | `prototype_pollution` | High |
 | `taint-data-exfiltration` | `data_exfil` | High / Medium |
 | `rs.auth.missing_ownership_check.taint` | `unauthorized_id` | High |
@@ -48,11 +47,13 @@ Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`).
 | `cfg-unguarded-sink` | High/Medium |
 | `cfg-auth-gap` | High |
 | `cfg-unreachable-sink` | Medium |
-| `cfg-unreachable-sanitizer` | Low |
+| `cfg-unreachable-sanitizer` | Medium |
+| `cfg-unreachable-guard` | Medium |
 | `cfg-unreachable-source` | Low |
-| `cfg-error-fallthrough` | High/Medium |
+| `cfg-error-fallthrough` | Medium |
 | `cfg-resource-leak` | Medium |
 | `cfg-lock-not-released` | Medium |
+| `cfg-buffer-overflow` | High |
 
 ### State model
 
@@ -64,14 +65,20 @@ Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`).
 | `state-resource-leak-possible` | Low |
 | `state-unauthed-access` | High |
 
-### Auth analysis (Rust only, today)
+### Auth analysis
 
-| Rule ID | Severity |
+Standalone authorization IDs use `rs.auth`, `py.auth`, `go.auth`, `rb.auth`, `java.auth`, or `js.auth`. JavaScript and TypeScript share `js.auth`. Each ID combines the prefix with a suffix from the table. For example, `py.auth.missing_ownership_check` marks a Python operation on a scoped identifier.
+
+| Rule suffix | Base severity |
 |---|---|
-| `rs.auth.missing_ownership_check` | High |
-| `rs.auth.missing_ownership_check.taint` | High (gated by `scanner.enable_auth_as_taint`) |
+| `admin_route_missing_admin_check` | High |
+| `client_controlled_authorization` | High |
+| `missing_ownership_check` | High |
+| `partial_batch_authorization` | High |
+| `stale_authorization` | Medium |
+| `token_override_without_validation` | High |
 
-See [auth.md](auth.md) for scope, the five sink-classes, and tuning.
+These structural findings have Low confidence, except `client_controlled_authorization` (Go only), which has Medium confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
 
 ## AST patterns by language
 
@@ -110,20 +117,28 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 8 patterns
+### Go: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
+| `go.auth.jwt_none_algorithm` | High | A | High |
+| `go.auth.jwt_parse_error_ignored` | High | A | High |
+| `go.auth.jwt_unverified_parse` | High | A | Medium |
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
+| `go.auth.jwt_unpinned_algorithm` | Medium | B | Medium |
+| `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
 | `go.sqli.query_concat` | Medium | B | Medium |
+| `go.config.insecure_cookie_httponly` | Low | A | Medium |
+| `go.config.insecure_cookie_secure` | Low | A | High |
+| `go.crypto.insecure_random` | Low | A | Medium |
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |
 
-### Java: 9 patterns
+### Java: 11 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -135,9 +150,11 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `java.reflection.class_forname` | Medium | A | High |
 | `java.reflection.method_invoke` | Medium | A | High |
 | `java.sqli.execute_concat` | Medium | B | Medium |
+| `java.config.insecure_cookie_secure` | Low | A | High |
 | `java.crypto.insecure_random` | Low | A | Medium |
+| `java.crypto.math_random` | Low | A | Medium |
 
-### JavaScript: 23 patterns
+### JavaScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -159,6 +176,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `js.xss.outer_html` | Medium | A | High |
 | `js.config.insecure_session_samesite` | Low | A | High |
 | `js.config.insecure_session_secure` | Low | A | Medium |
+| `js.config.nextjs_production_source_maps` | Low | B | High |
 | `js.crypto.hardcoded_key` | Low | A | Medium |
 | `js.crypto.math_random` | Low | A | Medium |
 | `js.crypto.weak_hash` | Low | A | Medium |
@@ -181,7 +199,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `php.crypto.rand` | Low | A | Medium |
 | `php.crypto.sha1` | Low | A | Medium |
 
-### Python: 17 patterns
+### Python: 20 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -193,15 +211,18 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `py.deser.pickle_loads` | High | A | High |
 | `py.deser.yaml_load` | High | A | High |
 | `py.code_exec.compile` | Medium | A | High |
+| `py.crypto.insecure_random` | Medium | A | Medium |
 | `py.deser.shelve_open` | Medium | A | High |
 | `py.sqli.execute_format` | Medium | B | Medium |
 | `py.sqli.text_format` | Medium | B | Medium |
 | `py.xss.jinja_from_string` | Medium | A | High |
 | `py.xss.make_response_format` | Medium | B | Medium |
+| `py.config.insecure_cookie_secure` | Low | A | High |
 | `py.crypto.md5` | Low | A | Medium |
 | `py.crypto.md5_bare` | Low | A | Low |
 | `py.crypto.sha1` | Low | A | Medium |
 | `py.crypto.sha1_bare` | Low | A | Low |
+| `py.crypto.weak_digest` | Low | A | Medium |
 
 ### Ruby: 11 patterns
 
@@ -237,7 +258,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rs.quality.todo` | Low | A | High |
 | `rs.quality.unwrap` | Low | A | High |
 
-### TypeScript: 23 patterns
+### TypeScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -257,6 +278,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `ts.xss.outer_html` | Medium | A | High |
 | `ts.config.insecure_session_samesite` | Low | A | High |
 | `ts.config.insecure_session_secure` | Low | A | Medium |
+| `ts.config.nextjs_production_source_maps` | Low | B | High |
 | `ts.crypto.hardcoded_key` | Low | A | Medium |
 | `ts.crypto.math_random` | Low | A | Medium |
 | `ts.crypto.weak_hash` | Low | A | Medium |
@@ -267,12 +289,16 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 
 <!-- END AUTOGEN rules-by-language -->
 
+### EJS templates
+
+The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Medium severity and confidence. It skips template comments, partial includes, and recognized layout placeholders. [EJS rule](https://github.com/nyx-sec/nyx/blob/master/src/patterns/ejs.rs)
+
 ## Capability list for custom rules
 
-`nyx config add-rule --cap <name>` and `[analysis.languages.*.rules]` in config accept:
+`nyx config add-rule --cap <name>` and `[[analysis.languages.<language>.rules]]` in config accept:
 
-`env_var`, `html_escape`, `shell_escape`, `url_encode`, `json_parse`, `file_io`, `fmt_string`, `sql_query`, `deserialize`, `ssrf`, `code_exec`, `crypto`, `unauthorized_id`, `data_exfil`, `ldap_injection`, `xpath_injection`, `header_injection`, `open_redirect`, `ssti`, `xxe`, `prototype_pollution`, `all`
+`env_var`, `html_escape`, `shell_escape`, `url_encode`, `json_parse`, `file_io`, `fmt_string`, `sql_query`, `deserialize`, `ssrf`, `code_exec`, `crypto`, `unauthorized_id`, `data_exfil`, `ldap_injection`, `xpath_injection`, `header_injection`, `open_redirect`, `ssti`, `xxe`, `prototype_pollution`, `nosql_query`, `all`
 
-Aliases: `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.
+The CLI also accepts `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.
 
 Source for both the enum and the `to_cap` mapping: [`src/labels/mod.rs`](https://github.com/nyx-sec/nyx/blob/master/src/labels/mod.rs) (`Cap` and `CAP_RULE_REGISTRY`) and [`src/utils/config.rs`](https://github.com/nyx-sec/nyx/blob/master/src/utils/config.rs) (`CapName`).

@@ -1,9 +1,14 @@
-import { useQuery } from '@tanstack/react-query';
+import { queryOptions, useQuery } from '@tanstack/react-query';
 import { apiGet } from '../client';
-import type { TreeEntry, SymbolEntry, ExplorerFinding } from '../types';
+import type {
+  TreeEntry,
+  SymbolEntry,
+  ExplorerFinding,
+  ReturnInputs,
+} from '../types';
 
-export function useExplorerTree(path?: string) {
-  return useQuery({
+export function explorerTreeQuery(path?: string) {
+  return queryOptions({
     queryKey: ['explorer', 'tree', path ?? ''],
     queryFn: ({ signal }) => {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';
@@ -12,14 +17,27 @@ export function useExplorerTree(path?: string) {
   });
 }
 
-export function useExplorerSymbols(path: string | null) {
+type Hotspot = Pick<TreeEntry, 'path' | 'finding_count' | 'severity_max'>;
+
+export function useExplorerHotspots(active: boolean, targetId?: string) {
   return useQuery({
-    queryKey: ['explorer', 'symbols', path],
-    queryFn: ({ signal }) =>
-      apiGet<SymbolEntry[]>(
-        `/explorer/symbols?path=${encodeURIComponent(path!)}`,
-        signal,
-      ),
+    queryKey: ['explorer', 'hotspots', targetId],
+    queryFn: ({ signal }) => {
+      const qs = targetId ? `?target_id=${encodeURIComponent(targetId)}` : '';
+      return apiGet<Hotspot[]>(`/explorer/hotspots${qs}`, signal);
+    },
+    enabled: active,
+  });
+}
+
+export function useExplorerSymbols(path: string | null, targetId?: string) {
+  return useQuery({
+    queryKey: ['explorer', 'symbols', path, targetId],
+    queryFn: ({ signal }) => {
+      const qs = new URLSearchParams({ path: path! });
+      if (targetId) qs.set('target_id', targetId);
+      return apiGet<SymbolEntry[]>(`/explorer/symbols?${qs}`, signal);
+    },
     enabled: !!path,
   });
 }
@@ -33,5 +51,23 @@ export function useExplorerFindings(path: string | null) {
         signal,
       ),
     enabled: !!path,
+  });
+}
+
+export function useReturnInputs(
+  path: string,
+  summaryId: string,
+  targetId?: string,
+) {
+  return useQuery({
+    queryKey: ['explorer', 'return-inputs', path, summaryId, targetId],
+    queryFn: ({ signal }) => {
+      const qs = new URLSearchParams({ path, summary_id: summaryId });
+      if (targetId) qs.set('target_id', targetId);
+      return apiGet<ReturnInputs | null>(
+        `/explorer/return-inputs?${qs}`,
+        signal,
+      );
+    },
   });
 }

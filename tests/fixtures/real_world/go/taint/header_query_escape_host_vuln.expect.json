@@ -1,0 +1,14 @@
+{
+  "description": "url.QueryEscape is not a header sanitizer: after a scheme prefix the escaped request value is the Location host.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [12, 12],
+      "notes": "the escaped query value is the host of the Location header"
+    }
+  ]
+}

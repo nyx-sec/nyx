@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(name = "nyx")]
-#[command(about = "A fast vulnerability scanner with project indexing")]
+#[command(about = "Static security scanner with project indexing")]
 #[command(version)]
 pub struct Cli {
     #[command(subcommand)]
@@ -28,12 +28,24 @@ impl Commands {
         }
     }
 
-    /// Whether this command produces structured (machine-readable) output on
-    /// stdout, meaning human status messages must be suppressed entirely.
+    /// Whether the report on stdout is machine-readable.
     pub fn is_structured_output(&self, config: &crate::utils::config::Config) -> bool {
-        let fmt = self.effective_format(config);
-        matches!(self, Commands::Scan { .. })
-            && (fmt == OutputFormat::Json || fmt == OutputFormat::Sarif)
+        match self {
+            Commands::Scan { explain_engine, .. } => {
+                !explain_engine && self.effective_format(config) != OutputFormat::Console
+            }
+            Commands::Surface { format, .. } => *format != SurfaceFormat::Text,
+            Commands::Rules {
+                action: RulesAction::List { json, .. },
+            } => *json,
+            Commands::Config {
+                action: ConfigAction::Show { .. } | ConfigAction::Path,
+            }
+            | Commands::Repro {
+                print_path: true, ..
+            } => true,
+            _ => false,
+        }
     }
 
     /// Whether the user explicitly asked this invocation to suppress
@@ -47,10 +59,7 @@ impl Commands {
         matches!(self, Commands::Serve { .. })
     }
 
-    /// Pure read-only / informational commands that should run without the
-    /// "note: Using …" config preamble or the trailing "Finished in …"
-    /// timing line.  These commands' output is often piped or grepped; the
-    /// surrounding chrome is noise.
+    /// Commands whose output stands on its own without configuration or timing notes.
     pub fn is_informational(&self) -> bool {
         match self {
             Commands::Scan { explain_engine, .. } => *explain_engine,
@@ -116,7 +125,7 @@ pub enum ScanMode {
 /// Output format for `nyx surface`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueEnum, Default)]
 pub enum SurfaceFormat {
-    /// Indented tree, one entry-point per line, with reach summary.
+    /// Human-readable report with source, coverage, and route inventory.
     #[default]
     Text,
     /// Canonical SurfaceMap JSON, byte-identical to the SQLite payload.
@@ -220,7 +229,7 @@ impl std::fmt::Display for EngineProfile {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
-    /// Scan project for vulnerabilities
+    /// Scan a project and report findings
     Scan {
         /// Path to scan (defaults to current directory)
         #[arg(default_value = ".")]
@@ -276,18 +285,13 @@ pub enum Commands {
         #[arg(long, alias = "include-nonprod", help_heading = "Output")]
         keep_nonprod_severity: bool,
 
-        /// Suppress all human-readable status output
+        /// Hide routine status and progress messages
+        ///
+        /// The report and errors are still emitted.
         #[arg(long, help_heading = "Output")]
         quiet: bool,
 
-        /// Print the dynamic-verifier trace to stderr at end-of-verify.
-        ///
-        /// When dynamic verification is enabled, the verifier records a
-        /// per-finding [`crate::dynamic::trace::VerifyTrace`].  Setting this
-        /// flag flushes every recorded `TraceEvent` to stderr after each
-        /// verdict, matching the stream that already lands in the repro
-        /// bundle at `expected/trace.jsonl`.  Off by default so non-interactive
-        /// scans stay quiet.
+        /// Write the per-finding verification trace to stderr
         #[arg(long, help_heading = "Output")]
         verbose: bool,
 
@@ -305,7 +309,7 @@ pub enum Commands {
         #[arg(long, help_heading = "Output")]
         no_rank: bool,
 
-        /// Show inline-suppressed findings (dimmed, tagged \[SUPPRESSED\])
+        /// Include findings hidden by inline suppression or triage
         #[arg(long, help_heading = "Output")]
         show_suppressed: bool,
 
@@ -340,7 +344,7 @@ pub enum Commands {
         /// Minimum attack-surface score to include in output
         ///
         /// Findings with a rank score below this threshold are suppressed.
-        /// Requires ranking to be enabled (has no effect with --no-rank).
+        /// Use with ranking enabled.
         /// Example: --min-score 50
         #[arg(long, help_heading = "Output")]
         min_score: Option<u32>,
@@ -486,8 +490,7 @@ pub enum Commands {
 
         /// Skip dynamic verification for this run.
         ///
-        /// Overrides `verify = true` from config. Useful when you want a
-        /// fast static-only scan without permanently changing `nyx.toml`.
+        /// Overrides `verify = true` from `nyx.local` for this run.
         #[cfg_attr(not(feature = "dynamic"), arg(hide = true))]
         #[arg(long, help_heading = "Dynamic", conflicts_with = "verify")]
         no_verify: bool,
@@ -537,12 +540,10 @@ pub enum Commands {
         )]
         harden: Option<String>,
 
-        /// Read a previous scan's JSON output (or a stripped .nyx/baseline.json)
-        /// and diff it against the current scan on stable_hash.
+        /// Compare this scan with a saved baseline
         ///
-        /// Emits a verdict diff showing New / Resolved / FlippedConfirmed /
-        /// FlippedNotConfirmed transitions. Combine with --gate to enforce CI
-        /// policies.
+        /// Use a file from `--baseline-write` or the findings array from a JSON
+        /// report. Combine with `--gate` to enforce a CI policy.
         #[arg(long, value_name = "FILE", help_heading = "Baseline")]
         baseline: Option<String>,
 
@@ -568,13 +569,10 @@ pub enum Commands {
         gate: Option<String>,
     },
 
-    /// Submit feedback on a dynamic verification verdict.
-    ///
-    /// Records a correction or confirmation for a finding's verdict in the
-    /// local telemetry log. Requires `--features dynamic`.
+    /// Record local feedback on a verification verdict
     #[cfg_attr(not(feature = "dynamic"), command(hide = true))]
     VerifyFeedback {
-        /// Stable finding ID (16-char hex, shown in `nyx scan --verify` output).
+        /// Stable finding ID from the JSON scan report or web UI
         finding_id: String,
 
         /// Mark this verdict as wrong and record a reason.
@@ -585,7 +583,7 @@ pub enum Commands {
         #[arg(long, conflicts_with = "wrong")]
         right: bool,
 
-        /// Upload feedback to Nyx telemetry (not yet implemented; reserved).
+        /// Reserved upload option. Feedback is saved locally.
         #[arg(long)]
         upload: bool,
     },
@@ -604,7 +602,7 @@ pub enum Commands {
             .args(["finding", "spec_hash", "bundle"])
     ))]
     Repro {
-        /// Stable finding ID shown in dynamic verdict output and the UI.
+        /// Stable finding ID from the JSON scan report or web UI.
         #[arg(long, value_name = "ID")]
         finding: Option<String>,
 
@@ -637,7 +635,7 @@ pub enum Commands {
 
     /// List all indexed projects
     List {
-        /// Show detailed information
+        /// Show database paths, sizes, and modification times
         #[arg(short, long)]
         verbose: bool,
     },
@@ -658,24 +656,17 @@ pub enum Commands {
         action: ConfigAction,
     },
 
-    /// Browse the built-in rule registry (cap classes + per-language label rules)
+    /// Browse built-in and custom rules
     Rules {
         #[command(subcommand)]
         action: RulesAction,
     },
 
-    /// Print the project's attack-surface map.
+    /// Report entry points and their reachable destinations
     ///
-    /// Loads the SurfaceMap persisted by the most recent indexed scan
-    /// when available, otherwise builds an entry-point-only map by
-    /// running the per-language framework probes against the on-disk
-    /// source.  Pass `--build` to force a full inline build (pass-1
-    /// summary extraction + call-graph construction) when no indexed
-    /// scan exists; that populates DataStore / ExternalService /
-    /// DangerousLocal nodes the entry-points-only fallback omits.
-    /// Use `--format dot` and pipe through `dot -Tsvg` to produce a
-    /// renderable graph; `--format svg` does the same in one step when
-    /// graphviz is installed locally.
+    /// Uses the last indexed scan when available. Without an index, it reports
+    /// entry points from the current source. Use `--build` for a fresh full map.
+    /// Use `--format svg` to render a graph with Graphviz.
     Surface {
         /// Path to inspect (defaults to current directory)
         #[arg(default_value = ".")]
@@ -685,31 +676,27 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = SurfaceFormat::Text)]
         format: SurfaceFormat,
 
-        /// Build the full SurfaceMap from source even when no indexed
-        /// scan exists.  Runs pass-1 summary extraction + call-graph
-        /// build inline (same cost as `nyx index build`), then renders
-        /// data-store / external-service / dangerous-local nodes plus
-        /// reach edges.  Without this flag, an unscanned project
-        /// produces an entry-points-only map.
+        /// Build a full map from the current source, bypassing the cached map
         #[arg(long)]
         build: bool,
     },
 
     /// Start the local web UI for browsing scan results
+    #[cfg_attr(not(feature = "serve"), command(hide = true))]
     Serve {
         /// Path to scan root (defaults to current directory)
         #[arg(default_value = ".")]
         path: String,
 
-        /// Port to bind to (overrides config)
+        /// Port to bind to. Use 0 to let the OS choose an available port.
         #[arg(short, long)]
         port: Option<u16>,
 
-        /// Host to bind to (overrides config)
+        /// Loopback host to bind to (overrides config)
         #[arg(long)]
         host: Option<String>,
 
-        /// Don't open browser automatically
+        /// Print the local URL without opening a browser
         #[arg(long)]
         no_browser: bool,
     },
@@ -767,7 +754,7 @@ pub enum ConfigAction {
 
 #[derive(Subcommand)]
 pub enum RulesAction {
-    /// List built-in rules
+    /// List rules and their configuration IDs
     List {
         /// Filter by language slug (e.g. javascript, java, python). Cap-class
         /// entries (`language = "all"`) are always shown unless `--no-class`

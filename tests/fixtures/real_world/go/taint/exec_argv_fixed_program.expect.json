@@ -1,0 +1,50 @@
+{
+  "description": "os/exec and os.StartProcess run a literal non-shell program directly, so request values in later arguments are plain argv entries",
+  "tags": [
+    "taint",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        44
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a fixed non-shell binary; no shell parses the arguments"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        44
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a fixed non-shell binary; no shell parses the arguments"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        44
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a fixed non-shell binary; no shell parses the arguments"
+    }
+  ]
+}

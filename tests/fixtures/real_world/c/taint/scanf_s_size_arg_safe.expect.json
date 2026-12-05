@@ -1,0 +1,16 @@
+{
+  "description": "The by-value size after a scanf_s %s buffer receives no input, so a command built from it is clean.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

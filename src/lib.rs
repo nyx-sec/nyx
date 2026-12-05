@@ -116,7 +116,6 @@ pub mod pointer;
 pub mod rank;
 pub mod resolve;
 pub mod rust_resolve;
-#[cfg(feature = "serve")]
 pub mod server;
 pub mod ssa;
 pub mod state;

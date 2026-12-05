@@ -1,21 +1,22 @@
 import { useEffect, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiGet } from '../../api/client';
-import { highlightSyntax, escapeHtml } from '../../utils/syntaxHighlight';
+import { highlightSyntax } from '../../utils/syntaxHighlight';
 import type { FileResponse, ExplorerFinding } from '../../api/types';
 
-interface LineHighlights {
-  sourceLine?: number;
-  sinkLine?: number;
-  findingLine?: number;
-}
+import {
+  matchesRecordedTrace,
+  type FileHighlights,
+} from '../../utils/sourceLocation';
 
 interface CodeViewerProps {
   filePath: string;
+  showSourceVersion?: boolean;
+  targetId?: string;
   findings?: ExplorerFinding[];
-  highlights?: LineHighlights;
+  highlights?: FileHighlights;
   highlightLine?: number;
-  flowLines?: Set<number>;
+  scrollRequestKey?: string;
   language?: string;
   className?: string;
   initialScrollTop?: number;
@@ -24,10 +25,12 @@ interface CodeViewerProps {
 
 export function CodeViewer({
   filePath,
+  showSourceVersion,
+  targetId,
   findings,
   highlights,
   highlightLine,
-  flowLines,
+  scrollRequestKey,
   language,
   className,
   initialScrollTop,
@@ -38,22 +41,35 @@ export function CodeViewer({
   const {
     data: fileData,
     isLoading,
+    isFetching,
     error,
   } = useQuery({
-    queryKey: ['files', filePath],
-    queryFn: ({ signal }) =>
-      apiGet<FileResponse>(
-        `/files?path=${encodeURIComponent(filePath)}`,
-        signal,
-      ),
+    queryKey: ['files', targetId, filePath],
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams({ path: filePath });
+      if (targetId) params.set('target_id', targetId);
+      return apiGet<FileResponse>(`/files?${params}`, signal);
+    },
     enabled: !!filePath,
-    staleTime: 5 * 60_000,
+    staleTime: highlights?.trace ? 0 : 5 * 60_000,
+    ...(highlights?.trace && { retry: false }),
   });
 
+  const trace = highlights?.trace;
+  const saved =
+    !!trace &&
+    (!!error ||
+      (fileData &&
+        !matchesRecordedTrace(
+          trace,
+          fileData,
+          (line) => fileData.lines[line - 1]?.content,
+        )));
+  const loading = isLoading || (!!trace && isFetching);
   const scrollTarget = highlightLine ?? highlights?.findingLine;
 
   useEffect(() => {
-    if (!fileData || !scrollTarget || !bodyRef.current) return;
+    if (loading || !scrollTarget || !bodyRef.current) return;
     const timer = requestAnimationFrame(() => {
       const target = bodyRef.current?.querySelector(
         `[data-line="${scrollTarget}"]`,
@@ -62,7 +78,7 @@ export function CodeViewer({
         target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
     return () => cancelAnimationFrame(timer);
-  }, [fileData, scrollTarget]);
+  }, [filePath, fileData, scrollTarget, scrollRequestKey, loading, saved]);
 
   useEffect(() => {
     if (
@@ -98,12 +114,39 @@ export function CodeViewer({
     }
   }
 
-  const lang = (language || '').toLowerCase();
+  const lang = (fileData?.language || language || '').toLowerCase();
 
-  if (isLoading) {
+  if (loading) {
     return (
       <div className={className} style={{ padding: 40, textAlign: 'center' }}>
         Loading file...
+      </div>
+    );
+  }
+
+  if (saved && trace) {
+    const lines = [
+      ...new Map(trace.snippets.map((s) => [s.line, s.text])).entries(),
+    ].sort(([a], [b]) => a - b);
+    return (
+      <div className={`code-viewer-body ${className || ''}`} ref={bodyRef}>
+        <div className="explorer-inline-notice">
+          {lines.length
+            ? 'Saved at scan time'
+            : 'No source snippet saved for this file.'}
+        </div>
+        {lines.map(([line, text]) => (
+          <div
+            key={line}
+            className="code-line"
+            data-line={line}
+            aria-current={line === scrollTarget ? 'location' : undefined}
+          >
+            <span className="line-gutter" />
+            <span className="line-number">{line}</span>
+            <code className="line-content">{text}</code>
+          </div>
+        ))}
       </div>
     );
   }
@@ -131,22 +174,35 @@ export function CodeViewer({
         onScrollPositionChange?.(event.currentTarget.scrollTop)
       }
     >
+      {showSourceVersion && (
+        <div className="explorer-inline-notice">Working tree</div>
+      )}
+      {scrollTarget != null && scrollTarget > fileData.total_lines && (
+        <div className="explorer-inline-notice">
+          Line {scrollTarget} is outside the current file (
+          {fileData.total_lines} lines).
+        </div>
+      )}
       {fileData.lines.map((l) => {
         let cls = 'code-line';
-        if (highlights) {
-          if (l.number === highlights.sourceLine) cls += ' highlight-source';
-          else if (l.number === highlights.sinkLine) cls += ' highlight-sink';
-          else if (l.number === highlights.findingLine)
-            cls += ' highlight-finding';
-          else if (flowLines?.has(l.number)) cls += ' highlight-flow';
-        } else if (highlightLine && l.number === highlightLine) {
+        if (l.number === highlights?.sourceLine) cls += ' highlight-source';
+        else if (l.number === highlights?.sinkLine) cls += ' highlight-sink';
+        else if (
+          l.number === highlights?.findingLine ||
+          l.number === highlightLine
+        )
           cls += ' highlight-finding';
-        }
+        else if (highlights?.flowLines?.has(l.number)) cls += ' highlight-flow';
 
         const gutterFinding = findingsByLine.get(l.number);
 
         return (
-          <div key={l.number} className={cls} data-line={l.number}>
+          <div
+            key={l.number}
+            className={cls}
+            data-line={l.number}
+            aria-current={l.number === scrollTarget ? 'location' : undefined}
+          >
             <span className="line-gutter">
               {gutterFinding ? (
                 <span
@@ -161,7 +217,7 @@ export function CodeViewer({
             <span
               className="line-content"
               dangerouslySetInnerHTML={{
-                __html: highlightSyntax(escapeHtml(l.content), lang),
+                __html: highlightSyntax(l.content, lang),
               }}
             />
           </div>

@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +202,17 @@ impl ScanProgress {
         }
     }
 
+    pub fn set_file_languages(&self, files: &[std::path::PathBuf]) {
+        let mut counts = HashMap::new();
+        for lang in files
+            .iter()
+            .filter_map(|path| crate::ast::lang_slug_for_path(path))
+        {
+            *counts.entry(lang.to_owned()).or_default() += 1;
+        }
+        *self.languages.lock().unwrap_or_else(|e| e.into_inner()) = counts;
+    }
+
     pub fn snapshot(&self) -> ScanProgressSnapshot {
         let stage = match self.stage.load(Relaxed) {
             x if x == ScanStage::Queued as u8 => ScanStage::Queued.as_str(),
@@ -296,6 +307,7 @@ pub struct ScanMetrics {
     pub functions_analyzed: AtomicU64,
     pub summaries_reused: AtomicU64,
     pub unresolved_calls: AtomicU64,
+    pub pass2: OnceLock<crate::commands::incremental::Pass2Stats>,
 }
 
 impl Default for ScanMetrics {
@@ -312,16 +324,20 @@ impl ScanMetrics {
             functions_analyzed: AtomicU64::new(0),
             summaries_reused: AtomicU64::new(0),
             unresolved_calls: AtomicU64::new(0),
+            pass2: OnceLock::new(),
         }
     }
 
     pub fn snapshot(&self) -> ScanMetricsSnapshot {
+        let pass2 = self.pass2.get();
         ScanMetricsSnapshot {
             cfg_nodes: self.cfg_nodes.load(Relaxed),
             call_edges: self.call_edges.load(Relaxed),
             functions_analyzed: self.functions_analyzed.load(Relaxed),
             summaries_reused: self.summaries_reused.load(Relaxed),
             unresolved_calls: self.unresolved_calls.load(Relaxed),
+            pass2_units_reused: pass2.map(|stats| stats.units_reused as u64),
+            pass2_units_analyzed: pass2.map(|stats| stats.units_analysed as u64),
         }
     }
 }
@@ -367,4 +383,8 @@ pub struct ScanMetricsSnapshot {
     pub functions_analyzed: u64,
     pub summaries_reused: u64,
     pub unresolved_calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass2_units_reused: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass2_units_analyzed: Option<u64>,
 }

@@ -191,7 +191,7 @@ function drawNodeBadges(
   const textColor = isLightColor(fill) ? palette.text : '#ffffff';
 
   context.save();
-  context.font = '600 8px var(--font-mono, "SF Mono", monospace)';
+  context.font = `600 8px ${palette.font}`;
   context.textAlign = 'center';
   context.textBaseline = 'middle';
 
@@ -262,7 +262,7 @@ function drawNodeText(
 
   for (const line of visibleLines) {
     const fontSize = line.secondary ? secondaryFont : primaryFont;
-    context.font = `${line.secondary ? '500' : '600'} ${fontSize}px var(--font-mono, "SF Mono", monospace)`;
+    context.font = `${line.secondary ? '500' : '600'} ${fontSize}px ${palette.fontMono}`;
     context.fillStyle = line.secondary ? secondaryColor : textColor;
     context.fillText(line.text, rect.x + rect.width / 2, cursorY);
     cursorY += line.secondary ? secondaryFont + 2 : lineHeight;
@@ -564,7 +564,7 @@ function drawEdgeLabels(
     context.stroke();
 
     context.fillStyle = label.color;
-    context.font = `600 10px var(--font-mono, "SF Mono", monospace)`;
+    context.font = `600 10px ${palette.font}`;
     context.textAlign = 'center';
     context.textBaseline = 'middle';
     context.fillText(label.text, label.x, label.y - 0.5);

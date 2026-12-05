@@ -1571,6 +1571,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1608,6 +1609,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1689,6 +1691,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1726,6 +1729,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1807,6 +1811,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1844,6 +1849,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1920,6 +1926,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1957,6 +1964,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2033,6 +2041,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2070,6 +2079,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2282,6 +2292,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2320,6 +2331,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2410,6 +2422,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2448,6 +2461,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2539,6 +2553,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2578,6 +2593,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2620,6 +2636,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2659,6 +2676,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2701,6 +2719,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2740,6 +2759,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2830,6 +2850,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2869,6 +2890,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2961,6 +2983,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -3000,6 +3023,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -3041,6 +3065,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -3079,6 +3104,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,

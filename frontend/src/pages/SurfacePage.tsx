@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useSurfaceMap } from '../api/queries/surface';
+import { PageHeaderSummary } from '../components/layout/PageHeaderSummary';
 import { LoadingState } from '../components/ui/LoadingState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -22,11 +23,14 @@ const EDGE_KIND_LABELS: Record<SurfaceEdgeKind, string> = {
   auth_required_on: 'Auth required',
 };
 
-const NODE_KIND_COLORS: Record<SurfaceNode['node'], string> = {
-  entry_point: 'var(--accent)',
-  data_store: 'var(--sev-medium)',
-  external_service: 'var(--sev-low)',
-  dangerous_local: 'var(--sev-high)',
+const NODE_KINDS: Record<
+  SurfaceNode['node'],
+  { label: string; color: string }
+> = {
+  entry_point: { label: 'Entry point', color: 'var(--success)' },
+  data_store: { label: 'Data store', color: 'var(--sev-medium)' },
+  external_service: { label: 'External service', color: 'var(--accent)' },
+  dangerous_local: { label: 'Dangerous local', color: 'var(--sev-high)' },
 };
 
 function nodeTitle(node: SurfaceNode): string {
@@ -63,16 +67,14 @@ function nodeLocation(node: SurfaceNode): string {
 
 function NodeCard({
   node,
-  index,
   selected,
   onClick,
 }: {
   node: SurfaceNode;
-  index: number;
   selected: boolean;
   onClick: () => void;
 }) {
-  const color = NODE_KIND_COLORS[node.node];
+  const { label, color } = NODE_KINDS[node.node];
   return (
     <button
       type="button"
@@ -81,42 +83,59 @@ function NodeCard({
       style={{
         border: `1px solid ${selected ? color : 'var(--border)'}`,
         borderLeft: `4px solid ${color}`,
-        background: selected ? 'var(--surface-2)' : 'var(--surface-1)',
       }}
+      aria-pressed={selected}
     >
       <span className="surface-node-card-meta">
-        #{index} · {node.node.replace('_', ' ')}
+        {label}
         {node.node === 'entry_point' && node.auth_required ? ' · auth' : ''}
       </span>
       <span className="surface-node-card-title">{nodeTitle(node)}</span>
-      <span className="surface-node-card-subtitle">{nodeSubtitle(node)}</span>
+      {(node.node === 'entry_point' || node.node === 'dangerous_local') && (
+        <span className="surface-node-card-subtitle">{nodeSubtitle(node)}</span>
+      )}
       <code className="surface-node-card-loc">{nodeLocation(node)}</code>
     </button>
   );
 }
 
-function summarize(map: SurfaceMap): {
-  entries: number;
-  stores: number;
-  externals: number;
-  dangerous: number;
-  edgeKinds: Record<string, number>;
-} {
-  let entries = 0;
-  let stores = 0;
-  let externals = 0;
-  let dangerous = 0;
-  for (const n of map.nodes) {
-    if (n.node === 'entry_point') entries++;
-    else if (n.node === 'data_store') stores++;
-    else if (n.node === 'external_service') externals++;
-    else if (n.node === 'dangerous_local') dangerous++;
-  }
-  const edgeKinds: Record<string, number> = {};
-  for (const e of map.edges) {
-    edgeKinds[e.kind] = (edgeKinds[e.kind] ?? 0) + 1;
-  }
-  return { entries, stores, externals, dangerous, edgeKinds };
+function SurfaceLegend({ map }: { map: SurfaceMap }) {
+  const counts = useMemo(() => {
+    const total = new Map<SurfaceNode['node'], number>();
+    for (const { node } of map.nodes)
+      total.set(node, (total.get(node) ?? 0) + 1);
+    return total;
+  }, [map.nodes]);
+  return (
+    <ul className="surface-legend" aria-label="Map legend">
+      {Array.from(counts, ([kind, count]) => (
+        <li key={kind}>
+          <span
+            className="surface-legend-dot"
+            style={{ background: NODE_KINDS[kind].color }}
+          />
+          <span>
+            <strong>{count.toLocaleString()}</strong>{' '}
+            {NODE_KINDS[kind].label.toLowerCase()}
+            {count === 1 ? '' : 's'}
+          </span>
+        </li>
+      ))}
+      <li>
+        <span className="surface-legend-edge" />
+        <span>
+          {map.edges.length ? (
+            <>
+              <strong>{map.edges.length.toLocaleString()}</strong>{' '}
+              {map.edges.length === 1 ? 'edge' : 'edges'}
+            </>
+          ) : (
+            'No edges'
+          )}
+        </span>
+      </li>
+    </ul>
+  );
 }
 
 function NeighborList({
@@ -129,7 +148,7 @@ function NeighborList({
   if (index === null) {
     return (
       <p className="surface-neighbor-empty">
-        Select a node on the left to see its neighbours.
+        Select a node to inspect its connections.
       </p>
     );
   }
@@ -140,13 +159,6 @@ function NeighborList({
   const incoming: SurfaceEdge[] = map.edges.filter((e) => e.to === index);
 
   const renderEdges = (edges: SurfaceEdge[], direction: 'in' | 'out') => {
-    if (edges.length === 0) {
-      return (
-        <p className="surface-neighbor-empty">
-          (no {direction === 'in' ? 'inbound' : 'outbound'} edges)
-        </p>
-      );
-    }
     return (
       <ul className="surface-neighbor-edges">
         {edges.map((e, i) => {
@@ -178,10 +190,21 @@ function NeighborList({
       <p className="surface-neighbor-subtitle">
         {nodeSubtitle(node)} — <code>{nodeLocation(node)}</code>
       </p>
-      <h4>Outbound</h4>
-      {renderEdges(outgoing, 'out')}
-      <h4>Inbound</h4>
-      {renderEdges(incoming, 'in')}
+      {outgoing.length > 0 && (
+        <>
+          <h4>Outbound</h4>
+          {renderEdges(outgoing, 'out')}
+        </>
+      )}
+      {incoming.length > 0 && (
+        <>
+          <h4>Inbound</h4>
+          {renderEdges(incoming, 'in')}
+        </>
+      )}
+      {!outgoing.length && !incoming.length && (
+        <p className="surface-neighbor-empty">No edges for this node.</p>
+      )}
     </div>
   );
 }
@@ -217,25 +240,23 @@ export function SurfacePage() {
   if (error) return <ErrorState message={error.message} />;
   if (!data || data.nodes.length === 0) {
     return (
-      <EmptyState message="No surface yet. Run an indexed scan (`nyx scan`) to populate the attack-surface map, or invoke `nyx surface` against the project." />
+      <EmptyState message="No surface nodes found.">
+        <p>
+          Run an indexed scan or use <code>nyx surface</code> to build the map.
+        </p>
+      </EmptyState>
     );
   }
 
-  const summary = summarize(data);
-
   return (
     <div className="page-content">
-      <header className="surface-header">
-        <h1>Attack surface</h1>
-        <span className="surface-header-summary">
-          {summary.entries} entry-points · {summary.stores} stores ·{' '}
-          {summary.externals} services · {summary.dangerous} dangerous locals ·{' '}
-          {data.edges.length} edges
-        </span>
-      </header>
+      <PageHeaderSummary>
+        <SurfaceLegend map={data} />
+      </PageHeaderSummary>
       <div className="surface-filter-row">
         <input
           type="search"
+          aria-label="Filter surface nodes"
           value={query}
           placeholder="Filter by name, label, or path"
           onChange={(e) => setQuery(e.target.value)}
@@ -243,6 +264,7 @@ export function SurfacePage() {
           disabled={viewMode === 'graph'}
         />
         <select
+          aria-label="Node kind"
           value={filter}
           onChange={(e) => setFilter(e.target.value as NodeKindFilter)}
           className="surface-filter-select"
@@ -289,7 +311,6 @@ export function SurfacePage() {
                 <NodeCard
                   key={index}
                   node={node}
-                  index={index}
                   selected={selected === index}
                   onClick={() => setSelected(index)}
                 />
@@ -305,9 +326,11 @@ export function SurfacePage() {
             />
           </div>
         )}
-        <aside className="surface-sidebar">
-          <NeighborList map={data} index={selected} />
-        </aside>
+        {(selected !== null || data.edges.length > 0) && (
+          <aside className="surface-sidebar">
+            <NeighborList map={data} index={selected} />
+          </aside>
+        )}
       </div>
     </div>
   );

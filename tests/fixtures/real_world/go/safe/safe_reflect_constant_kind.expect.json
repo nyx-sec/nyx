@@ -1,0 +1,16 @@
+{
+  "description": "reflect.New of a registry entry read with a constant key is a fixed decode target",
+  "tags": ["taint", "deserialization", "go", "safe"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [1, 24],
+      "evidence_contains": [],
+      "notes": "constant registry key"
+    }
+  ]
+}

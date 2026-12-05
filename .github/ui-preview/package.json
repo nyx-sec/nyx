@@ -1,0 +1,7 @@
+{
+  "name": "nyx-ui-preview",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.60.0"
+  }
+}

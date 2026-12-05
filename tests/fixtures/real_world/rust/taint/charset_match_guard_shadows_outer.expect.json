@@ -1,0 +1,25 @@
+{
+  "description": "A match guard scans the arm binding, not the outer variable of the same name that reaches the file read.",
+  "tags": [
+    "taint",
+    "positive",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        22,
+        22
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

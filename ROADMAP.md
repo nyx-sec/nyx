@@ -12,11 +12,9 @@ That means:
 
 The scanner internals (SSA, cross-file summaries, abstract interpretation, symbolic execution, auth analysis) are in place. They get refined in service of the recall/precision work, not extended for their own sake.
 
-## Later: dynamic capability
+## Runtime verification
 
-Static analysis confirms a flow exists. Dynamic execution confirms it fires. The plan is a local sandbox that picks up entry points Nyx already identifies, builds a harness, injects a payload, and watches for the crash or shell. Pairs naturally with fuzzing (libFuzzer, cargo-fuzz, go-fuzz, HTTP) where the static engine picks the targets.
-
-Not started. Lands after the static side is honest on real corpora.
+Nyx can already attach a runtime verdict to eligible static findings. The standard build includes verification, and `nyx scan --no-verify` runs a static-only scan. The [verification guide](https://nyxsec.dev/docs/nyx/dynamic) describes coverage and how to interpret each verdict.
 
 ## Later still: reasoning layer
 

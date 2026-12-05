@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams, type NavigateOptions } from 'react-router-dom';
 import { usePersistedState } from './usePersistedState';
 
 export interface FindingsURLState {
@@ -106,7 +106,7 @@ export function useFindingsURLState() {
   }, [state.per_page, state.sort_by, state.sort_dir, setPrefs]);
 
   const updateState = useCallback(
-    (updates: Partial<FindingsURLState>) => {
+    (updates: Partial<FindingsURLState>, options?: NavigateOptions) => {
       setSearchParams((prev) => {
         const current = {} as FindingsURLState;
         for (const key of Object.keys(
@@ -133,7 +133,7 @@ export function useFindingsURLState() {
           }
         }
         return next;
-      });
+      }, options);
     },
     [setSearchParams],
   );

@@ -1,18 +1,13 @@
 # Ground truth files
 
-Place corpus ground truth JSON files here before running `tests/eval_corpus/run.sh`.
+The checked-in JSON files supply the expected labels for corpus evaluation. The optional SARD subset uses locally generated labels.
 
 ## OWASP Benchmark v1.2
 
-File: `owasp_benchmark_v1.2.json` (checked in; complete — one record per
-BenchmarkTest file, 2740 total).
+The checked-in `owasp_benchmark_v1.2.json` has 2,740 records, one per BenchmarkTest file. Its first record is shown below.
 
-Format:
 ```json
-[
-  {"path": "src/main/java/org/owasp/.../BenchmarkTest00001.java", "line": 0, "cap": "sqli", "vuln": true},
-  ...
-]
+{"path": "src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00001.java", "line": 0, "cap": "path_traversal", "vuln": true}
 ```
 
 `path` is **relative to the corpus root** (the BenchmarkJava clone), with POSIX
@@ -60,9 +55,7 @@ python3 tests/eval_corpus/manifest_gt_convert.py \
 Pass `--corpus-dir <clone>` to validate every labelled path against a real
 checkout. The converter exits non-zero if any path is missing, so a corpus
 bump that moves a handler fails loudly instead of silently dropping recall.
-CI (`.github/workflows/eval.yml`, `jsts` job) regenerates each `.json`
-against a fresh clone of the pinned ref and asserts it matches the committed
-file.
+The `nodegoat` and `juiceshop` jobs regenerate the labels against their configured corpus revisions and compare them with the checked-in JSON. [Evaluation workflow](../../../.github/workflows/eval.yml)
 
 Because the manifests label canonical vulns only, recall (did nyx catch the
 known vulns) is the meaningful metric; precision vs this partial ground
@@ -77,13 +70,9 @@ corpus per family, each with a curated `*.manifest.toml` → committed `*.json`:
 
 - `railsgoat.{manifest.toml,json}` — OWASP RailsGoat (Rails, `.rb`).
 - `dvwa.{manifest.toml,json}` — Damn Vulnerable Web Application (PHP). DVWA
-  ships graded source variants (`source/{low,impossible}.php`), so this is
-  the one Track R corpus besides OWASP with real vuln/benign **pairs**
-  (`low.php` = vuln, `impossible.php` = benign control) — precision is
-  meaningful here, not just informational.
+  ships graded source variants (`source/{low,impossible}.php`), and the manifest labels four vulnerable examples and four benign controls.
 - `dvpwa.{manifest.toml,json}` — Damn Vulnerable Python Web App (aiohttp,
-  `.py`). Its parameterized DAO siblings are benign controls for the one
-  `%`-formatted SQL sink.
+  `.py`). Its parameterized DAO siblings are benign controls for the vulnerable queries. The manifest labels three positives and three controls.
 - `gosec.{manifest.toml,json}` — the gosec Go SAST tool repo; the scannable,
   `// want`-annotated sample under `goanalysis/testdata` is the curated
   ground truth (gosec's string-embedded rule samples are not scannable, so
@@ -96,8 +85,7 @@ corpus per family, each with a curated `*.manifest.toml` → committed `*.json`:
   row asserts the Rust scan/verify path runs at scale within wall-clock and
   Confirms nothing there (any Confirmed Rust finding is a false confirm).
 
-These are converted, validated and asserted-in-sync exactly like NodeGoat /
-Juice Shop (the `polyglot` job in `.github/workflows/eval.yml`). Because each
+Each corpus has its own job in the evaluation workflow. It converts the manifest, validates labeled paths, and compares the result with the committed JSON. Because each
 corpus targets a single language, Gate 8 scopes tabulation to that language
 (`tabulate.py --lang`) so the vendored third-party JavaScript these Ruby /
 Python apps bundle does not pollute their per-cap metrics. Gate 8 publishes
