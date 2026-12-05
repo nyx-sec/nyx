@@ -2174,6 +2174,21 @@ pub fn local_binding<'t>(
     None
 }
 
+/// The expression the Go statement `stmt` assigns to `name` (`name := e`,
+/// `name = e`, `var name = e`), or the call whose results it unpacks with
+/// the result index (`a, name := f()`).
+pub fn bound_expression<'t>(
+    stmt: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+) -> Option<(tree_sitter::Node<'t>, Option<usize>)> {
+    match bound_value(stmt, name, code)? {
+        Bound::Value(value) => Some((value, None)),
+        Bound::Result(call, index) => Some((call, Some(index))),
+        Bound::Zero(_) | Bound::Append(..) => None,
+    }
+}
+
 /// Whether the declaration or simple statement `stmt` binds `name`.
 fn declaration_binds(stmt: tree_sitter::Node, name: &str, code: &[u8]) -> bool {
     declaration_binding(stmt, name, code).is_some()
