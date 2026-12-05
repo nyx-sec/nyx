@@ -443,6 +443,182 @@ pub(crate) fn unverified_claim_holders(at: Node, code: &[u8]) -> Vec<(String, us
     out
 }
 
+/// The request text passed to ParseUnverified and the uses which may have
+/// occurred by the time the projected claim is stored.
+pub(crate) struct ClaimInput<'t> {
+    pub raw: Node<'t>,
+    scope: Node<'t>,
+    before: usize,
+}
+
+impl<'t> ClaimInput<'t> {
+    pub fn uses_allowed(
+        &self,
+        name: Node,
+        code: &[u8],
+        after: usize,
+        allowed: impl Fn(Node<'t>) -> bool,
+    ) -> bool {
+        let body = self.scope.child_by_field_name("body").unwrap_or(self.scope);
+        descendants(body)
+            .filter(|n| {
+                n.kind() == "identifier"
+                    && n.start_byte() >= after
+                    && n.start_byte() < self.before
+                    && n.utf8_text(code) == name.utf8_text(code)
+            })
+            .all(|n| n == name || allowed(n))
+    }
+}
+
+/// A short declaration or local var declaration that is in scope at a read.
+fn declared_before(value: Node, read: Node) -> bool {
+    let Some(decl) = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "short_var_declaration" | "var_declaration" | "statement_list"
+        )
+    }) else {
+        return false;
+    };
+    decl.parent().is_some_and(|scope| {
+        decl.kind() != "statement_list"
+            && scope.kind() == "statement_list"
+            && decl.end_byte() <= read.start_byte()
+            && scope.start_byte() <= read.start_byte()
+            && read.end_byte() <= scope.end_byte()
+    })
+}
+
+pub(crate) fn unverified_map_input(
+    holder: Node,
+    code: &[u8],
+    session_slot: impl Fn(Node) -> bool,
+    accepts: impl FnOnce(&ClaimInput) -> bool,
+) -> Option<()> {
+    let scope = outer_function(holder)?;
+    if scope.end_byte() - scope.start_byte() > MAX_SCOPE_BYTES
+        || !scope.utf8_text(code).ok()?.contains("ParseUnverified")
+    {
+        return None;
+    }
+    let root = std::iter::successors(Some(scope), |n| n.parent()).last()?;
+    let imports = jwt_imports(root, code);
+    let ctx = Ctx {
+        code,
+        imports: &imports,
+        scope,
+    };
+    let claims = match ctx.sole_value(ctx.text(holder))? {
+        Binding::Value(v) | Binding::Result(v, 0) => unparen(v),
+        _ => return None,
+    };
+    let field = claims.child_by_field_name("operand")?;
+    let token = field.child_by_field_name("operand")?;
+    if claims.kind() != "type_assertion_expression"
+        || !ctx.is_jwt_type(claims.child_by_field_name("type")?, "MapClaims")
+        || field.kind() != "selector_expression"
+        || ctx.text(field.child_by_field_name("field")?) != "Claims"
+        || token.kind() != "identifier"
+    {
+        return None;
+    }
+    let Binding::Result(parse, 0) = ctx.sole_value(ctx.text(token))? else {
+        return None;
+    };
+    let (parser, method) = ctx.method(parse)?;
+    let args = call_args(parse);
+    let [raw, map] = args.as_slice() else {
+        return None;
+    };
+    if !declared_before(parse, token)
+        || !declared_before(claims, holder)
+        || method != "ParseUnverified"
+    {
+        return None;
+    }
+    let ParserShape::Built { name, .. } = ctx.parser_shape(parser)? else {
+        return None;
+    };
+    if let Some(name) = name {
+        let (Binding::Value(value) | Binding::Declared(value)) = ctx.sole_value(name)? else {
+            return None;
+        };
+        if !declared_before(value, parser) {
+            return None;
+        }
+    }
+    // Later source text can execute before this write on a back edge or
+    // through a closure. Keep the whole-function check in those cases.
+    let before = if descendants(scope).any(|n| {
+        matches!(
+            n.kind(),
+            "for_statement" | "goto_statement" | "func_literal"
+        )
+    }) {
+        scope.end_byte()
+    } else {
+        holder.end_byte()
+    };
+    if map.kind() != "composite_literal"
+        || !ctx.is_jwt_type(map.child_by_field_name("type")?, "MapClaims")
+        || map.child_by_field_name("body")?.named_child_count() != 0
+        || ctx.verifies_before(parse, before)
+    {
+        return None;
+    }
+    for usage in ctx
+        .uses_after(ctx.text(token), parse.end_byte())
+        .into_iter()
+        .take_while(|n| n.start_byte() < before)
+    {
+        if usage != token
+            && !usage.parent().is_some_and(|p| {
+                p.kind() == "binary_expression"
+                    && p.named_children(&mut p.walk()).any(|n| n.kind() == "nil")
+            })
+        {
+            return None;
+        }
+    }
+    for usage in ctx
+        .uses_after(ctx.text(holder), claims.end_byte())
+        .into_iter()
+        .take_while(|n| n.start_byte() < before)
+    {
+        let lookup = usage.parent()?;
+        if lookup.kind() != "index_expression"
+            || lookup.child_by_field_name("operand") != Some(usage)
+            || !lookup.child_by_field_name("index").is_some_and(|n| {
+                matches!(
+                    n.kind(),
+                    "raw_string_literal" | "interpreted_string_literal"
+                )
+            })
+        {
+            return None;
+        }
+        // A local copy can be authenticated or compared with a trusted
+        // value before the store. Only allow prior direct session writes.
+        let values = lookup.parent()?;
+        let stmt = values.parent()?;
+        let targets = list_items(stmt.child_by_field_name("left")?);
+        if values.kind() != "expression_list"
+            || stmt.child_by_field_name("right") != Some(values)
+            || stmt.kind() != "assignment_statement"
+            || !matches!(targets.as_slice(), [target] if session_slot(*target))
+        {
+            return None;
+        }
+    }
+    accepts(&ClaimInput {
+        raw: *raw,
+        scope,
+        before,
+    })
+    .then_some(())
+}
+
 /// Names holding an unverified token or its claims, with the byte after
 /// which they hold them.
 type Holders<'a> = SmallVec<[(&'a str, usize); 4]>;
@@ -767,7 +943,7 @@ where
             }
             _ => return false,
         };
-        if self.verifies_elsewhere(parse_call) {
+        if self.verifies_before(parse_call, self.scope.end_byte()) {
             return false;
         }
         let claims_arg = (method == "ParseUnverified")
@@ -780,10 +956,11 @@ where
     /// `Parse(s, keyfunc)`, a jwx parse with options, or a `*verif*` call.
     /// Another unverified parse and the jwt-go claim checks
     /// (`VerifyExpiresAt` and kin) verify nothing.
-    fn verifies_elsewhere(&self, unverified: Node<'t>) -> bool {
+    fn verifies_before(&self, unverified: Node<'t>, before: usize) -> bool {
         descendants(self.scope).any(|n| {
             // The unverified call itself, its options and the calls around it.
             if n.kind() != "call_expression"
+                || n.start_byte() >= before
                 || (n.start_byte() < unverified.end_byte()
                     && unverified.start_byte() < n.end_byte())
             {

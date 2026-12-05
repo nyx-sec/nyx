@@ -188,40 +188,12 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
-    // Weak crypto algorithm passed to a `getInstance("…")` factory, keyed on
-    // the algorithm string so the qualifier (`javax.crypto.Cipher` /
-    // `java.security.MessageDigest` FQN or a bare class) does not matter — the
-    // old per-class queries pinned `object: (identifier) "MessageDigest"` /
-    // `"Random"` and silently never matched the fully-qualified call shapes
-    // that dominate real code (0 crypto findings on the whole OWASP corpus).
-    // Three alternations, all proven to fire from this `(string_literal)`
-    // position:
-    //   * `^.des/` — single-DES *cipher transforms* (`"DES/CBC/PKCS5Padding"`).
-    //     The trailing `/` (mode separator) is required so the genuinely-weak
-    //     single-DES Cipher fires while a bare `KeyGenerator.getInstance("DES")`
-    //     key-spec and the stronger triple-DES `"DESede/…"` (which the OWASP
-    //     Benchmark labels benign) do NOT — `"DESe"` has no `/` after `des`.
-    //   * `^.(rc2|rc4|blowfish)` — broken stream/block ciphers (rare, real).
-    //   * `^.(md2|md4|md5|sha1|sha-1).$` — broken hash digests as the WHOLE
-    //     algorithm string (the trailing `.$` matches the closing quote so
-    //     `"SHA1PRNG"` / `"HmacSHA1"` / `"SHA-256"` do NOT match).
-    // `getInstance` with any of these is `Cipher`/`MessageDigest` by
-    // construction; strong transforms (`AES/CBC`, `AES/GCM`, `SHA-256`) miss.
-    // The second match is for a local algorithm from a proven classpath
-    // resource. It omits @vuln so the diagnostic gate can distinguish it
-    // from the existing literal matches and resolve the algorithm first.
+    // The diagnostic checks the algorithm argument and resolves the factory
+    // for Triple DES literals and classpath properties.
     Pattern {
         id: "java.crypto.weak_algorithm",
-        description: "Cipher/MessageDigest.getInstance with a broken algorithm (DES/RC4/MD5/SHA-1)",
-        query: r#"(method_invocation
-                     name: (identifier) @id (#eq? @id "getInstance")
-                     arguments: (argument_list
-                       (string_literal) @alg (#match? @alg "(?i)(^.des/|^.(rc2|rc4|blowfish)|^.(md2|md4|md5|sha1|sha-1).$)")))
-                   @vuln
-
-                   (method_invocation
-                     name: (identifier) @id (#eq? @id "getInstance")
-                     arguments: (argument_list . (identifier)))"#,
+        description: "Cipher/MessageDigest.getInstance with a legacy cryptographic algorithm",
+        query: r#"(method_invocation name: (identifier) @id (#eq? @id "getInstance"))"#,
         severity: Severity::Medium,
         tier: PatternTier::A,
         category: PatternCategory::Crypto,

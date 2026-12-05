@@ -137,6 +137,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             let is_unless = ast.fkind() == "unless";
 
             // Determine true/false exit sets for wiring branches.
+            let condition_start = g.node_count();
             let (true_exits, false_exits) = if has_short_circuit {
                 let cond_ast = cond_subtree.unwrap();
                 build_condition_chain(
@@ -314,6 +315,13 @@ pub(in crate::cfg) fn build_sub<'a>(
                 vec![pass]
             };
 
+            crate::cfg::lower::control_flow::record_if_arms(
+                g,
+                condition_start,
+                then_first_node,
+                else_first_node,
+                is_unless,
+            );
             // Frontier = union of both branches
             then_exits.into_iter().chain(else_exits).collect()
         }
@@ -1228,6 +1236,9 @@ pub(in crate::cfg) fn build_sub<'a>(
                 next_body_id,
                 fn_body_id,
             );
+            let returned_request_text = (lang == "rust")
+                .then(|| crate::cfg::rust_returned_text::returned_text(ast, code))
+                .flatten();
             drop(receiver_aliases);
 
             // An expression body (`() => fs.createReadStream(p)`,
@@ -1453,6 +1464,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
             bodies.push(BodyCfg {
                 meta: BodyMeta {
+                    returned_request_text,
                     id: fn_body_id,
                     kind: if is_anon {
                         BodyKind::AnonymousFunction

@@ -2127,6 +2127,24 @@ pub fn local_binding<'t>(
     name: &str,
     code: &[u8],
 ) -> Option<tree_sitter::Node<'t>> {
+    local_binding_with(at, name, code, |list, before| {
+        if list.kind() != "statement_list" {
+            return None;
+        }
+        let mut cursor = list.walk();
+        list.named_children(&mut cursor)
+            .take_while(|s| s.end_byte() <= before)
+            .find_map(|s| declaration_binding(s, name, code))
+    })
+}
+
+/// Resolve a Go local using the caller's lookup for preceding declarations.
+pub(crate) fn local_binding_with<'t>(
+    at: tree_sitter::Node<'t>,
+    name: &str,
+    code: &[u8],
+    prior: impl Fn(tree_sitter::Node<'t>, usize) -> Option<tree_sitter::Node<'t>>,
+) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {
         let before = |n: tree_sitter::Node| n.end_byte() <= child.start_byte();
@@ -2140,12 +2158,8 @@ pub fn local_binding<'t>(
                             .and_then(|list| parameters_binding(list, name, code))
                     })
             }
-            "statement_list" => {
-                let mut cursor = parent.walk();
-                parent
-                    .named_children(&mut cursor)
-                    .take_while(|s| before(*s))
-                    .find_map(|s| declaration_binding(s, name, code))
+            "statement_list" | "var_spec_list" | "const_spec_list" => {
+                prior(parent, child.start_byte())
             }
             "if_statement"
             | "expression_switch_statement"

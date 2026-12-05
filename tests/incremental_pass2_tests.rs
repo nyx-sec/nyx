@@ -432,7 +432,7 @@ fn resaving_one_of_two_same_named_definitions_reanalyses_only_it() {
 
 #[test]
 fn go_session_package_key_rescan_tracks_sibling_writes() {
-    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock();
     let project = Project::empty();
     project.write(
         "reader.go",
@@ -478,7 +478,7 @@ fn go_session_package_key_rescan_tracks_sibling_writes() {
 }
 
 #[test]
-fn go_session_key_tracks_its_operand_and_sibling_store_type() {
+fn go_session_tracks_key_or_claim_and_sibling_store_type() {
     let _guard = lock();
     let project = Project::from_fixture("go_session_slot");
     let mut cfg = test_config(AnalysisMode::Full);
@@ -488,7 +488,9 @@ fn go_session_key_tracks_its_operand_and_sibling_store_type() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy();
         for (i, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
-            if line.ends_with("// request-selected key") {
+            if line.ends_with("// request-selected key")
+                || line.ends_with("// unverified session claim")
+            {
                 expected.push((name.to_string(), i + 1));
             }
         }
@@ -500,7 +502,7 @@ fn go_session_key_tracks_its_operand_and_sibling_store_type() {
         let indexed =
             scan_with_index_parallel("go-session", pool, &cfg, false, &project.root).unwrap();
         let full = nyx_scanner::scan_no_index(&project.root, &cfg).unwrap();
-        assert_same(&full, &indexed, &project.root, "session key provenance");
+        assert_same(&full, &indexed, &project.root, "session write provenance");
         let mut actual: Vec<_> = full
             .iter()
             .filter(|d| d.id.starts_with("taint-trust-boundary"))

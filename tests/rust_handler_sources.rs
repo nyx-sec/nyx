@@ -1,0 +1,612 @@
+mod common;
+
+use common::scan_fixture_dir;
+use nyx_scanner::utils::config::AnalysisMode;
+use std::collections::BTreeSet;
+
+#[test]
+fn handler_signatures_classify_request_accessors() {
+    let fixtures = [
+        (
+            "returned",
+            "fn handle(r: &local::WebRequest) -> local::Reply",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
+            "argument",
+            "fn handle(r: &local::WebRequest, reply: &mut local::WebResponse)",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
+            "trait_return",
+            "fn handle(r: &local::WebRequest) -> impl local::Responder",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
+            "route",
+            "#[actix_web::get(\"/notes\")]\nfn handle(r: &local::WebRequest)",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
+            "client_annotation",
+            "#[reqwest_compat::get(\"/notes\")]\nfn fetch(r: &local::WebRequest)",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "aliased_client_module",
+            "use reqwest as client; use client::blocking::Request as ApiRequest;\nfn handle(r: &ApiRequest) -> local::Reply",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "imported_route",
+            "use actix_web::get as read_page;\n#[read_page(\"/notes\")]\nfn handle(r: &local::WebRequest)",
+            "r.param(\"note\")",
+            true,
+        ),
+        (
+            "outbound",
+            "use reqwest::Request as WebRequest;\nfn handle(r: &WebRequest) -> local::Reply",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "client_response",
+            "use reqwest::Response as Out;\nfn convert(r: &local::WebRequest) -> Out",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "unrelated",
+            "fn persist(r: &local::WebRequest) -> local::Entry",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "builder",
+            "fn handle(r: &local::RequestBuilder) -> local::Reply",
+            "r.param(\"note\")",
+            false,
+        ),
+        (
+            "field",
+            "fn handle(r: &local::WebRequest) -> local::Reply",
+            "r.notes.clone()",
+            false,
+        ),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, signature, value, inbound) in fixtures {
+        let file = format!("{name}.rs");
+        let code =
+            format!("{signature} {{ let path = {value}; std::fs::read(path); unimplemented!() }}");
+        std::fs::write(directory.path().join(&file), code).unwrap();
+        if inbound {
+            expected.insert(file);
+        }
+    }
+    let actual = scan_fixture_dir(directory.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn formatted_paths_require_a_fixed_directory_and_a_checked_string() {
+    // The charset permits a parent component. Checking its lexical value
+    // exercises the path interpretation without performing a filesystem read.
+    assert_eq!(
+        std::path::Path::new("/srv/notes/..")
+            .components()
+            .next_back(),
+        Some(std::path::Component::ParentDir)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("wire.rs"),
+        r#"
+        pub struct PageRequest;
+        pub struct PageResponse;
+        impl PageRequest {
+            pub fn param(&self, name: &str) -> String { name.to_owned() }
+        }
+        pub struct TokenRequest;
+        pub struct Token(String);
+        impl Token {
+            pub fn as_str(&self) -> &str { "/srv/guide" }
+            pub fn contains(&self, _: impl ToString) -> bool { false }
+        }
+        impl std::fmt::Display for Token {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+        }
+        impl TokenRequest {
+            pub fn param(&self, _: &str) -> Token { unimplemented!() }
+        }"#,
+    )
+    .unwrap();
+    let code = r#"
+        pub fn handle(r: &super::wire::PageRequest) -> super::wire::PageResponse {
+            let location = r.param("shelf");
+            let page = r.param("page");
+            let shelves = ["/srv/guide", "/opt/notes"];
+            if !shelves.contains(&location.as_str()) { return unimplemented!(); }
+            if page.contains("..") || page.contains('/') || page.contains('\\') { return unimplemented!(); }
+            let path = format!("{}/{}", location, page);
+            std::fs::read_to_string(&path);
+            unimplemented!()
+        }"#;
+    let directory_guard =
+        r#"if !shelves.contains(&location.as_str()) { return unimplemented!(); }"#;
+    let cases = [
+        ("checked", code.to_owned(), false),
+        (
+            "wrong_leaf",
+            code.replace("page.contains(\"..\")", "location.contains(\"..\")"),
+            true,
+        ),
+        (
+            "transformed_leaf",
+            code.replace(
+                "page.contains(\"..\")",
+                "page.trim_matches('.').contains(\"..\")",
+            ),
+            true,
+        ),
+        (
+            "custom_contains",
+            format!("use support::DirectoryFilter;\n{code}"),
+            true,
+        ),
+        (
+            "conditional_return",
+            code.replace(
+                "return unimplemented!(); }",
+                "if enabled() { return unimplemented!(); } }",
+            ),
+            true,
+        ),
+        (
+            "dotted_leaf",
+            r#"
+            pub fn handle(r: &super::wire::PageRequest) -> super::wire::PageResponse {
+                let page = r.param("page");
+                let root = "/srv/notes";
+                let valid = page.chars().all(|c| c.is_alphanumeric() || c == '.');
+                if !valid || page.is_empty() { return unimplemented!(); }
+                let path = format!("{}/{}", root, page);
+                std::fs::read_to_string(path);
+                unimplemented!()
+            }"#
+            .to_owned(),
+            true,
+        ),
+        (
+            "unknown_display",
+            code.replace("PageRequest", "TokenRequest"),
+            true,
+        ),
+        ("missing_guard", code.replace(directory_guard, ""), true),
+        (
+            "wrong_root",
+            code.replace("location.as_str()", "page.as_str()"),
+            true,
+        ),
+        (
+            "rebound_root",
+            code.replace(
+                directory_guard,
+                &format!("{directory_guard} let location = r.param(\"alternative\");"),
+            ),
+            true,
+        ),
+        (
+            "conditional_guard",
+            code.replace(
+                directory_guard,
+                &format!("if enabled() {{ {directory_guard} }}"),
+            ),
+            true,
+        ),
+        (
+            "unchecked_leaf",
+            code.replace(r#"page.contains("..") || "#, ""),
+            true,
+        ),
+        (
+            "traversing_root",
+            code.replace("/srv/guide", "/srv/../guide"),
+            true,
+        ),
+        (
+            "directory_operation",
+            code.replace(
+                "let location = r.param(\"shelf\");",
+                "let location = \"/srv/guide\";",
+            )
+            .replace("page.contains(\"..\") || ", "")
+            .replace("std::fs::read_to_string", "std::fs::remove_dir_all"),
+            true,
+        ),
+    ];
+    let mut expected = BTreeSet::new();
+    for (name, body, reports) in cases {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), body).unwrap();
+        if reports {
+            expected.insert(file);
+        }
+    }
+    let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn inline_modules_resolve_their_own_request_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, ty, local) in [
+        ("service", "crate::protocol::PageRequest", "Envelope"),
+        ("client", "reqwest::blocking::Request", "OutboundRequest"),
+        ("shadow", "reqwest::blocking::Request", "Request"),
+    ] {
+        let code = format!(
+            "use hyper::Request; mod {name} {{ use {ty} as {local}; fn process(r: &{local}) -> crate::Reply {{ std::fs::read(r.url().path()); unimplemented!() }} }}"
+        );
+        std::fs::write(dir.path().join(format!("{name}.rs")), code).unwrap();
+    }
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .collect::<Vec<_>>();
+    assert!(!findings.is_empty());
+    assert!(findings.iter().all(|d| d.path.ends_with("service.rs")));
+}
+
+#[test]
+fn returned_sql_text_uses_the_request_operand() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("wire.rs"),
+        r#"
+        pub struct Presets;
+        impl Presets { fn get(&self, _: &str) -> Option<&String> { None } }
+        pub struct NoteRequest { pub term: String, tags: std::collections::HashMap<String, String>, presets: Presets }
+        impl NoteRequest {
+            pub fn param(&self, _: &str) -> String { self.term.clone() }
+            pub fn cookie(&self, key: &str) -> String { self.tags.get(key).cloned().unwrap_or_default() }
+            pub fn body_string(&self) -> String { self.term.len().to_string() }
+            pub fn uri(&self, key: &str) -> String { self.presets.get(key).cloned().unwrap_or_default() }
+            pub fn header(&self, _: &str) -> String { "sample".to_owned() }
+            pub fn Param(&self, _: &str) -> String { String::new() }
+        }
+        pub struct NoteReply(String);
+        impl NoteReply {
+            pub fn new(body: &str) -> Self { Self(body.len().to_string()) }
+            pub fn from(_: &str) -> Self { Self(String::new()) }
+            pub fn ok(body: &str) -> Self { Self(body.to_owned()) }
+        }
+    "#,
+    )
+    .unwrap();
+    let signature = "fn render(req: &super::wire::NoteRequest) -> super::wire::NoteReply";
+    let read = r#"let needle = req.param("q");"#;
+    let text = r#"let preview = format!("select title from notes where tag = '{}'", needle);"#;
+    let reply = "super::wire::NoteReply::ok(&preview)";
+    let cases = [
+        (
+            "project_getter",
+            format!("let needle = req.uri(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_lookup",
+            format!("let needle = req.cookie(\"tag\");\n{text}\n{reply}"),
+        ),
+        (
+            "field_length",
+            format!("let needle = req.body_string();\n{text}\n{reply}"),
+        ),
+        (
+            "response_length",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::new(&preview)"),
+        ),
+        (
+            "discarded",
+            format!("{read}\n{text}\nsuper::wire::NoteReply::from(&preview)"),
+        ),
+        (
+            "constant_accessor",
+            format!("let needle: String = req.header(\"q\");\n{text}\n{reply}"),
+        ),
+        (
+            "nested_alias",
+            format!(
+                "{read}\nlet preview = format!(\"INSERT INTO archive (num) VALUES ((SELECT 1 AS {{}}))\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "capture",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE owner = ? AND tag = '{{needle}}';\");\n{reply}"
+            ),
+        ),
+        (
+            "inline",
+            format!(
+                "{read}\nreturn super::wire::NoteReply::ok(&format!(\"SELECT title FROM notes WHERE tag = '{{}}' /* selected */\", needle));"
+            ),
+        ),
+        ("plain", format!("{read}\n{text}\n{reply}")),
+        (
+            "wrapped",
+            format!(
+                "{read}\n{text}\nsuper::wire::NoteReply::ok(&format!(\"Showing {{}}\", preview))"
+            ),
+        ),
+        (
+            "log",
+            format!(
+                "{read}\n{text}\nprintln!(\"{{}}\", preview); super::wire::NoteReply::ok(\"ok\")"
+            ),
+        ),
+        (
+            "executed",
+            format!("{read}\n{text}\nsqlx::query(&preview); {reply}"),
+        ),
+        (
+            "bound",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE tag = ? [bound {{}}]\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "comment",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE id = 1 /* tag = {{}} */\", needle);\n{reply}"
+            ),
+        ),
+        (
+            "typed",
+            format!("let needle = req.param(\"q\").parse::<u32>().unwrap();\n{text}\n{reply}"),
+        ),
+        (
+            "allowed",
+            format!(
+                "{read}\nif ![\"one\", \"two\"].contains(&needle.as_str()) {{ return super::wire::NoteReply::ok(\"\"); }}\n{text}\n{reply}"
+            ),
+        ),
+        (
+            "case",
+            format!("let needle: String = req.Param(\"q\");\n{text}\n{reply}"),
+        ),
+        ("fixed", format!("let needle = \"safe\";\n{text}\n{reply}")),
+        (
+            "argument",
+            format!(
+                "{read}\nlet preview = format!(\"SELECT title FROM notes WHERE tag = '{{}}'\", needle.len());\n{reply}"
+            ),
+        ),
+        ("shadow", format!("{read}\n{text}\n{reply}")),
+        ("unrelated", format!("{read}\n{text}\n{reply}")),
+    ];
+    for (name, body) in cases {
+        let file = match name {
+            "shadow" => format!(
+                "macro_rules! format {{ ($($t:tt)*) => {{ String::new() }} }}\n{signature} {{\n{body}\n}}"
+            ),
+            "unrelated" => {
+                format!("fn render(req: &Other) -> super::wire::NoteReply {{\n{body}\n}}")
+            }
+            _ => format!("{signature} {{\n{body}\n}}"),
+        };
+        std::fs::write(root.join(format!("{name}.rs")), file).unwrap();
+    }
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut found = Vec::new();
+    for d in &diagnostics {
+        if d.id != "rs.sql.request_text" {
+            continue;
+        }
+        let evidence = d.evidence.as_ref().unwrap();
+        assert_eq!(d.line, 3);
+        assert_eq!(evidence.source.as_ref().unwrap().line, 2);
+        assert_eq!(evidence.sink.as_ref().unwrap().kind, "construction");
+        assert_eq!(evidence.sink_caps, 0);
+        #[cfg(feature = "dynamic")]
+        assert!(nyx_scanner::dynamic::spec::HarnessSpec::from_finding_opts(d, true).is_err());
+        found.push(
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+    }
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        ["capture", "field_lookup", "inline", "plain", "wrapped"]
+    );
+    assert!(diagnostics.iter().any(|d| {
+        d.path.ends_with("executed.rs")
+            && d.id.starts_with("taint-unsanitised-flow")
+            && d.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::SQL_QUERY.bits() != 0)
+    }));
+}
+
+#[test]
+fn html_text_requires_a_request_value_in_the_returned_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+    pub fn empty(value: &str) -> Self { Self {status: 204,body: value.to_owned()} }
+}
+pub struct LabelResponse { pub body: &'static str, pub label: String }
+impl LabelResponse {
+    pub fn ok(value: &str) -> Self { Self {body: "ok",label: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    for (name, getter, template, ty, method) in [
+        (
+            "markup",
+            "param",
+            "<article><p>Hi {}</p></article>",
+            "PageResponse",
+            "ok",
+        ),
+        (
+            "ordinary",
+            "param",
+            "Return value: {}",
+            "PageResponse",
+            "ok",
+        ),
+        ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "metadata",
+            "param",
+            "<strong>{}</strong>",
+            "LabelResponse",
+            "ok",
+        ),
+        ("empty", "param", "<p>{}</p>", "PageResponse", "empty"),
+        (
+            "encoded",
+            "param",
+            "&lt;div&gt;{}&lt;/div&gt;",
+            "PageResponse",
+            "ok",
+        ),
+    ] {
+        let code = format!(
+            "fn render(req: &super::web::InboxRequest) -> super::web::{ty} {{\nlet value = req.{getter}(\"note\");\nlet page = format!(\"{template}\",value);\nsuper::web::{ty}::{method}(&page)\n}}"
+        );
+        std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
+    }
+    let markup = std::fs::read_to_string(root.join("markup.rs")).unwrap();
+    std::fs::write(
+        root.join("data.rs"),
+        markup
+            .replace("super::web::PageResponse", "Draft")
+            .replace("InboxRequest)", "InboxRequest, _response: &super::web::PageResponse)")
+            + "\nstruct Draft { body: String }\nimpl Draft { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("generic.rs"),
+        markup.replace("super::web::PageResponse", "LocalReply")
+            .replace("fn render(", "fn render<LocalReply: super::service::Create>(")
+            + "\nstruct LocalReply { body: String }\nimpl LocalReply { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("service.rs"),
+        "pub trait Create { fn ok(body: &str) -> Self; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("extension.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            + r#"
+trait Param { fn param(&self, key: &str) -> String; }
+impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "local".to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("text.rs"),
+        markup.replace("super::web::PageResponse", "TextResponse")
+            + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("adapter.rs"),
+        r#"impl axum::response::IntoResponse for super::text::TextResponse {
+    fn into_response(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self.body)
+    }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("inherited.rs"), &markup).unwrap();
+    std::fs::write(root.join("conditional.rs"), &markup).unwrap();
+    let local_macro = r#"macro_rules! format { ($($t:tt)*) => { String::new() } }"#;
+    std::fs::write(root.join("names.inc"), local_macro).unwrap();
+    std::fs::write(root.join("macros.rs"), local_macro).unwrap();
+    std::fs::write(
+        root.join("included.rs"),
+        format!("include!(\"names.inc\");\n{markup}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        r#"mod web;
+mod markup;
+mod included;
+#[cfg_attr(all(), macro_use)] mod macros;
+mod conditional;
+macro_rules! format { ($($t:tt)*) => { String::new() } }
+mod inherited;"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.html.request_markup")
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                evidence.source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    assert_eq!(actual, [("markup.rs", 2, 3)]);
+}

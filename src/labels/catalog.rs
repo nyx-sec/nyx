@@ -363,7 +363,7 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
     CapRuleMeta {
         cap: Cap::TRUST_BOUNDARY,
         rule_id: "taint-trust-boundary",
-        title: "Trust Boundary Violation",
+        title: "Untrusted session write",
         severity: crate::patterns::Severity::Low,
         owasp_code: "A04",
         owasp_label: "Insecure Design",

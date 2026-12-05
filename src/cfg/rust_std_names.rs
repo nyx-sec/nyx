@@ -10,11 +10,13 @@ struct Names {
     paths: StdPathNames,
     command_import: bool,
     fs_import: bool,
+    collection_method_ambiguous: bool,
     format_rebound: bool,
     quote_names_ambiguous: bool,
     scalar_rebound: bool,
     match_methods_ambiguous: bool,
     match_glob_import: bool,
+    opaque_redirect_scope: bool,
 }
 
 thread_local! {
@@ -45,6 +47,10 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 }
                 for (name, path) in bindings {
                     let path = path.trim_start_matches("::");
+                    // A trait brought into scope can supply an array's own
+                    // contains method ahead of the slice method reached by deref.
+                    names.collection_method_ambiguous |=
+                        !path.starts_with("std::") && !path.starts_with("core::");
                     let name = name.strip_prefix("r#").unwrap_or(&name);
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc")
                         || (name == "*" && !path.starts_with("std::"));
@@ -76,9 +82,21 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 }
                 continue;
             }
+            // Item and statement macros can introduce traits or rebind a name.
+            // An attribute can rewrite the checked code or remove the guard.
+            "attribute_item" | "inner_attribute_item" => names.opaque_redirect_scope = true,
+            "macro_invocation" => {
+                names.opaque_redirect_scope |= n.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.fkind(),
+                        "source_file" | "declaration_list" | "block" | "expression_statement"
+                    )
+                });
+            }
             "extern_crate_declaration" => names.match_methods_ambiguous = true,
             "struct_item" | "enum_item" | "type_item" | "mod_item" | "trait_item"
             | "union_item" | "type_parameter" | "associated_type" | "macro_definition" => {
+                names.collection_method_ambiguous |= n.fkind() == "trait_item";
                 if let Some(name) = n
                     .child_by_field_name("name")
                     .and_then(|n| node_str(n, code))
@@ -118,12 +136,22 @@ pub(super) fn match_methods_available() -> bool {
     !NAMES.get().match_methods_ambiguous
 }
 
+pub(super) fn redirect_methods_available() -> bool {
+    let names = NAMES.get();
+    !names.match_methods_ambiguous && !names.opaque_redirect_scope
+}
+
 pub(super) fn match_format_available() -> bool {
     !NAMES.get().match_glob_import && format_macro("format")
 }
 
 pub(super) fn quote_names_ambiguous() -> bool {
     NAMES.get().quote_names_ambiguous
+}
+
+pub(super) fn collection_method_ambiguous() -> bool {
+    let names = NAMES.get();
+    names.collection_method_ambiguous || names.quote_names_ambiguous
 }
 
 pub(super) fn scalar_names_rebound() -> bool {
