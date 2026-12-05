@@ -3,7 +3,7 @@
 use super::preparation::Preparation;
 use super::source::ParsedSource;
 use crate::auth_analysis;
-use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_mongo, export_summaries};
+use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_project_scope, export_summaries};
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
@@ -106,13 +106,25 @@ impl<'a> ParsedFile<'a> {
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
-        let mut file_cfg = build_cfg_with_mongo(
+        // Included files inherit their caller's traits. An external crate or Cargo
+        // dependency can also shadow the standard library in a child module.
+        let standard_map_scope = source.lang_slug == "rust"
+            && cfg
+                .rust_include_paths
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(source.path))
+            && cfg
+                .rust_crate_scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.standard_map_scope(source.path));
+        let mut file_cfg = build_cfg_with_project_scope(
             &source.tree,
             source.bytes,
             source.lang_slug,
             &source.file_path_str,
             rules_ref,
             cfg.go_mongo_packages.as_deref(),
+            standard_map_scope,
         );
 
         if source.lang_slug == "cpp"

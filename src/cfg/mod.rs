@@ -109,6 +109,7 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
+mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 mod rust_fs;
 mod rust_meta_refresh;
@@ -213,7 +214,7 @@ use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
 #[cfg(test)]
 pub(crate) use file::build_cfg;
-pub(crate) use file::build_cfg_with_mongo;
+pub(crate) use file::build_cfg_with_project_scope;
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
