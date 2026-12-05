@@ -2,6 +2,7 @@ use super::{
     ImportBinding, ImportBindings, PromisifyAlias, PromisifyAliases, member_expr_text, text_of,
 };
 use crate::cfg::fast_kind::FastKind;
+use crate::labels::{Cap, DataLabel};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Tree};
 
@@ -947,6 +948,10 @@ struct GoDeclaration {
     end: usize,
 }
 
+/// First declaration in each Go statement list, cached by name.
+#[derive(Default)]
+pub(super) struct GoLocalDeclarations(HashMap<usize, HashMap<String, Option<GoDeclaration>>>);
+
 /// Per-thread state of the Go view while a file's CFG is built: the file's
 /// imports, and the byte span of the top-level function being built with the
 /// import names it rebinds somewhere.
@@ -955,14 +960,43 @@ struct GoImportState {
     package: String,
     imports: Vec<GoImport>,
     has_database_driver: bool,
-    // First declaration in each statement list, cached by receiver name.
-    declarations: HashMap<usize, HashMap<String, Option<GoDeclaration>>>,
+    websocket_destinations: HashMap<usize, &'static [usize]>,
+    declarations: GoLocalDeclarations,
     function: Option<(usize, usize, Vec<String>)>,
 }
 
 thread_local! {
     static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
         std::cell::RefCell::new(GoImportState::default());
+}
+
+pub(super) fn go_websocket_gate(call: Node) -> Option<crate::labels::GateMatch> {
+    GO_IMPORT_VIEW.with_borrow(|state| {
+        Some(crate::labels::GateMatch {
+            label: DataLabel::Sink(Cap::SSRF),
+            payload_args: state.websocket_destinations.get(&call.id())?,
+            object_destination_fields: &[],
+        })
+    })
+}
+
+pub(super) fn nested_websocket_calls<'t>(ast: Node<'t>, calls: &mut Vec<Node<'t>>) {
+    GO_IMPORT_VIEW.with_borrow(|state| {
+        if state.websocket_destinations.is_empty() {
+            return;
+        }
+        let anchor = super::find_call_node(ast, "go");
+        let mut pending = vec![ast];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "func_literal" | "block") {
+                continue;
+            }
+            if Some(node) != anchor && state.websocket_destinations.contains_key(&node.id()) {
+                calls.push(node);
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+    });
 }
 
 /// The Go package and named type together identify a method receiver.
@@ -998,39 +1032,50 @@ pub(super) fn go_database_local_binding<'t>(
     name: &str,
     code: &[u8],
 ) -> Option<Node<'t>> {
-    crate::labels::go_local_binding_with(at, name, code, |list, before| {
-        let decl = GO_IMPORT_VIEW.with_borrow_mut(|view| {
-            let scope = view.declarations.entry(list.id()).or_default();
-            if let Some(span) = scope.get(name) {
-                return *span;
-            }
-            let found = list.named_children(&mut list.walk()).find_map(|stmt| {
-                let ident = crate::labels::go_declaration_binding(stmt, name, code)?;
-                Some(GoDeclaration {
-                    visible: stmt.end_byte(),
-                    start: ident.start_byte(),
-                    end: ident.end_byte(),
-                })
-            });
-            scope.insert(name.to_owned(), found);
-            found
-        })?;
-        (decl.visible <= before)
-            .then(|| list.descendant_for_byte_range(decl.start, decl.end))
-            .flatten()
-    })
+    GO_IMPORT_VIEW.with_borrow_mut(|view| view.declarations.binding(at, name, code))
+}
+
+impl GoLocalDeclarations {
+    pub(super) fn binding<'t>(
+        &mut self,
+        at: Node<'t>,
+        name: &str,
+        code: &[u8],
+    ) -> Option<Node<'t>> {
+        crate::labels::go_local_binding_with(at, name, code, |list, before| {
+            let scope = self.0.entry(list.id()).or_default();
+            let decl = if let Some(decl) = scope.get(name) {
+                *decl
+            } else {
+                let found = list.named_children(&mut list.walk()).find_map(|stmt| {
+                    let ident = crate::labels::go_declaration_binding(stmt, name, code)?;
+                    Some(GoDeclaration {
+                        visible: stmt.end_byte(),
+                        start: ident.start_byte(),
+                        end: ident.end_byte(),
+                    })
+                });
+                scope.insert(name.to_owned(), found);
+                found
+            }?;
+            (decl.visible <= before)
+                .then(|| list.descendant_for_byte_range(decl.start, decl.end))
+                .flatten()
+        })
+    }
 }
 
 /// Run `f` with the Go file's imports published to label classification.
 /// The previous state comes back on drop, so a nested build composes.
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
-    with_go_file_imports(imports, "", f)
+    with_go_file_imports(imports, "", HashMap::new(), f)
 }
 
 /// Publish the file's imports and package identity for the duration of a CFG build.
 pub(super) fn with_go_file_imports<R>(
     imports: Vec<GoImport>,
     package: &str,
+    websocket_destinations: HashMap<usize, &'static [usize]>,
     f: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<GoImportState>);
@@ -1050,6 +1095,7 @@ pub(super) fn with_go_file_imports<R>(
                     .any(|i| super::params::database_handle_kind(&i.path, "DB").is_some()),
                 imports,
                 package: package.to_owned(),
+                websocket_destinations,
                 ..GoImportState::default()
             },
         )

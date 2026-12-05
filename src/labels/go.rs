@@ -2138,7 +2138,7 @@ pub(crate) fn local_binding_with<'t>(
     at: tree_sitter::Node<'t>,
     name: &str,
     code: &[u8],
-    prior: impl Fn(tree_sitter::Node<'t>, usize) -> Option<tree_sitter::Node<'t>>,
+    mut prior: impl FnMut(tree_sitter::Node<'t>, usize) -> Option<tree_sitter::Node<'t>>,
 ) -> Option<tree_sitter::Node<'t>> {
     let mut child = at;
     while let Some(parent) = child.parent() {

@@ -26,34 +26,7 @@ pub(in crate::cfg) fn compute_hoisted_sink(
         .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .unwrap_or_default();
 
-    let matches = classify_gated_sink_with_presence(
-        lang,
-        &callee_text,
-        |idx| {
-            extract_const_string_arg(inner_call, idx, code).or_else(|| {
-                if matches!(lang, "c" | "cpp" | "c++" | "php" | "ruby" | "rb") {
-                    extract_const_macro_arg(inner_call, idx, code)
-                } else {
-                    None
-                }
-            })
-        },
-        |kw| {
-            extract_const_keyword_arg(inner_call, kw, code).or_else(|| {
-                if matches!(lang, "javascript" | "typescript") {
-                    extract_object_arg_property(inner_call, 1, kw, code)
-                } else {
-                    None
-                }
-            })
-        },
-        |kw| {
-            has_keyword_arg(inner_call, kw, code)
-                || (matches!(lang, "javascript" | "typescript")
-                    && has_object_arg_property(inner_call, 1, kw, code))
-        },
-        |idx| call_has_arg_at(inner_call, idx),
-    );
+    let matches = literals::classify_gates_at_call(lang, &callee_text, inner_call, code);
 
     let mut payload: Vec<usize> = Vec::new();
     for gm in &matches {
@@ -108,11 +81,20 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
         "python" => python_pathlib::nested_path_sinks(ast, code),
         "rust" => rust_fs::nested_sinks(ast, code),
         "java" => java_xpath::nested_sinks(ast, code),
-        "go" => language::go::mixed_go_template_sinks(
-            ast,
-            code,
-            analysis_rules.map(|r| r.extra_labels.as_slice()),
-        ),
+        "go" => {
+            let mut sinks = language::go::mixed_go_template_sinks(
+                ast,
+                code,
+                analysis_rules.map(|r| r.extra_labels.as_slice()),
+            );
+            let prior = sinks.len();
+            imports::nested_websocket_calls(ast, &mut sinks);
+            if sinks.len() > prior {
+                sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+                sinks.dedup();
+            }
+            sinks
+        }
         _ => Vec::new(),
     };
     let mut last = None;
@@ -141,6 +123,18 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
                 continue;
             }
         }
+        let websocket_sources =
+            (lang == "go" && imports::go_websocket_gate(call).is_some()).then(|| {
+                emit_call_arg_sources(
+                    g,
+                    call,
+                    lang,
+                    code,
+                    enclosing_func,
+                    analysis_rules,
+                    last.as_ref().map_or(preds, std::slice::from_ref),
+                )
+            });
         let node = push_node(
             g,
             StmtKind::Call,
@@ -151,7 +145,10 @@ pub(in crate::cfg) fn pre_emit_nested_sinks(
             0,
             analysis_rules,
         );
-        if let Some(previous) = last {
+        if let Some((sources, bindings, uses_only)) = websocket_sources {
+            apply_arg_source_bindings(g, node, &bindings, &uses_only);
+            connect_all(g, &sources, node, EdgeKind::Seq);
+        } else if let Some(previous) = last {
             g.add_edge(previous, node, EdgeKind::Seq);
         } else {
             connect_all(g, preds, node, pred_edge);
@@ -186,11 +183,7 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
     analysis_rules: Option<&LangAnalysisRules>,
     preds: &[NodeIndex],
 ) -> PreEmitArgSourceResult {
-    let mut effective_preds: SmallVec<[NodeIndex; 4]> = SmallVec::from_slice(preds);
-    let mut bindings: Vec<(usize, String)> = Vec::new();
-    let mut uses_only: Vec<String> = Vec::new();
-
-    if let Some(last) = pre_emit_nested_sinks(
+    let last = pre_emit_nested_sinks(
         g,
         ast,
         lang,
@@ -199,10 +192,31 @@ pub(in crate::cfg) fn pre_emit_arg_source_nodes(
         analysis_rules,
         preds,
         EdgeKind::Seq,
-    ) {
-        effective_preds.clear();
-        effective_preds.push(last);
-    }
+    );
+    let effective = last.as_ref().map_or(preds, std::slice::from_ref);
+    emit_call_arg_sources(
+        g,
+        ast,
+        lang,
+        code,
+        enclosing_func,
+        analysis_rules,
+        effective,
+    )
+}
+
+fn emit_call_arg_sources(
+    g: &mut Cfg,
+    ast: Node,
+    lang: &str,
+    code: &[u8],
+    enclosing_func: Option<&str>,
+    analysis_rules: Option<&LangAnalysisRules>,
+    preds: &[NodeIndex],
+) -> PreEmitArgSourceResult {
+    let mut effective_preds: SmallVec<[NodeIndex; 4]> = SmallVec::from_slice(preds);
+    let mut bindings: Vec<(usize, String)> = Vec::new();
+    let mut uses_only: Vec<String> = Vec::new();
 
     let extra = analysis_rules.and_then(|r| {
         if r.extra_labels.is_empty() {

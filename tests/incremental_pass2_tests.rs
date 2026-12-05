@@ -555,6 +555,116 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     );
     check(provider, 0);
 
+    let record = "type Choice struct{ Label string; Note string }";
+    project.write(
+        "provider/types.go",
+        &format!("package provider\n{record}\n"),
+    );
+    let separate = provider.replace(record, "");
+    check(&separate, 0);
+    check(
+        &separate.replace("return in,\"standard\"", "return \"standard\",in"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        &format!("//go:build special\n\npackage provider\n{record}\n"),
+    );
+    check(&separate, 1);
+    project.write("provider/types.go", "package provider\n");
+
+    check(
+        &provider
+            .replace("type Catalog struct{}", "type Catalog int")
+            .replace("type Choice struct", "type Choice = struct"),
+        0,
+    );
+
+    let branches = r#"package provider
+type Choice struct {Label string; Note string}
+type Catalog struct{}
+func (c *Catalog) Lookup(input string) (Choice,error) {
+    if len(input) > 3 { return Choice{Label:"standard"},nil }
+    return c.issue(input)
+}
+func (c *Catalog) issue(input string) (Choice,error) {
+    note := func() string { return input }
+    output := Choice{Label:"standard", Note:note()}
+    if input != "" { output.Note = input }
+    return output,nil
+}
+"#;
+    check(branches, 0);
+    check(
+        &branches.replace("output.Note = input", "output.Label = input"),
+        1,
+    );
+    check(
+        &branches.replace(
+            "return Choice{Label:\"standard\"},nil",
+            "return Choice{Label:input},nil",
+        ),
+        1,
+    );
+    check(
+        &branches.replace(
+            "return output,nil",
+            "edit := &output; edit.Label = input; return output,nil",
+        ),
+        1,
+    );
+
+    check(
+        &branches.replace(
+            "return Choice{Label:\"standard\"},nil",
+            "return Choice{Label:\"privileged\"},nil",
+        ),
+        1,
+    );
+    // A recovered panic returns the zero record without an explicit return.
+    let recovered = r#"package provider
+type Choice struct { Label string; Note string }
+type Catalog struct{}
+func (c *Catalog) Lookup(input string) (Choice,error) {
+    defer func() { recover() }()
+    if input == "" { panic("empty") }
+    return Choice{Label:"available", Note:input}, nil
+}
+"#;
+    check(recovered, 1);
+    check(&recovered.replace("Label:\"available\"", "Label:\"\""), 0);
+
+    // Go discards carriage returns in raw string literals.
+    let raw = branches.replace("Label:\"standard\", Note", "Label:`ready\rset`, Note");
+    check(
+        &raw.replace("Label:\"standard\"", "Label:\"ready\\rset\""),
+        1,
+    );
+    check(&raw.replace("Label:\"standard\"", "Label:\"readyset\""), 0);
+
+    let record = "type Choice struct {Label string; Note string}";
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{}\n",
+    );
+    let sibling = branches
+        .replace(record, "")
+        .replace("type Catalog struct{}", "");
+    check(&sibling, 0);
+    check(
+        &sibling.replace("output.Note = input", "output.Label = input"),
+        1,
+    );
+    project.write(
+        "provider/types.go",
+        "package provider\ntype Choice = struct {Label string; Note string}\ntype Catalog struct{ delegate interface{ issue(string) (Choice,error) } }\n",
+    );
+    check(
+        &sibling.replace("return c.issue(input)", "return c.delegate.issue(input)"),
+        1,
+    );
+    project.write("provider/types.go", "package provider\n");
+
     let mutable = r#"package provider
 type Catalog struct{}
 type Choice struct{ Label string; Note string }
@@ -695,6 +805,105 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
         1,
     );
     check(&format!("\u{feff}//go:build cgo\n\n{provider}"), 1);
+}
+
+#[test]
+fn go_decoder_helper_keeps_writes_scoped_to_serialized_fields() {
+    let _guard = lock();
+    let project = Project::empty();
+    project.write("go.mod", "module preview.local\n\ngo 1.22\n");
+    let handler = r#"package preview
+import "net/http"
+type Link struct { Target string; Ignored string `json:"-"`; private string }
+func preview(w http.ResponseWriter, req *http.Request) {
+    var next Link
+    if err := fill(req, &next); err != nil { return }
+    http.Redirect(w, req, next.Target, 302)
+    http.Redirect(w, req, next.Ignored, 302)
+    http.Redirect(w, req, next.private, 302)
+}
+"#;
+    let helper = r#"package preview
+import ("encoding/json"; "net/http")
+func fill(req *http.Request, out any) error {
+    reader := json.NewDecoder(req.Body)
+    return reader.Decode(out)
+}
+"#;
+    project.write("handler.go", handler);
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let check = |text: &str, lines: &[usize]| {
+        project.write("helper.go", text);
+        let indexed = scan_with_index_parallel(
+            "decoder",
+            Indexer::init(&project.db).unwrap(),
+            &cfg,
+            false,
+            &project.root,
+        )
+        .unwrap();
+        let full = nyx_scanner::scan_no_index(&project.root, &cfg).unwrap();
+        assert_same(&full, &indexed, &project.root, "Go helper output fields");
+        let mut found: Vec<_> = full
+            .iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.line)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, lines);
+    };
+    check(helper, &[7]);
+    check(&helper.replace("req.Body", "http.NoBody"), &[]);
+    check(helper, &[7]);
+    project.write(
+        "custom.go",
+        "package preview\nfunc (*Link) UnmarshalJSON([]byte) error { return nil }\n",
+    );
+    check(helper, &[]);
+    project.remove("custom.go");
+    check(helper, &[7]);
+    project.write(
+        "aliases.go",
+        "package preview\ntype Inner = Link\ntype Outer = Inner\n",
+    );
+    project.write(
+        "custom.go",
+        "package preview\nfunc (*Outer) UnmarshalJSON([]byte) error { return nil }\n",
+    );
+    check(helper, &[]);
+    project.write(
+        "aliases.go",
+        "package preview\ntype Inner struct {}\ntype Outer = Inner\n",
+    );
+    check(helper, &[7]);
+    project.remove("aliases.go");
+    project.remove("custom.go");
+    let anonymous = handler
+        .replace(
+            "var next Link",
+            "var next struct { Target Label; Ignored Frozen; private string }",
+        )
+        .replace("next.Target, 302", "string(next.Target), 302")
+        .replace("next.Ignored, 302", "string(next.Ignored), 302")
+        .replace(
+            "if err := fill(req, &next); err != nil { return }",
+            "_ = fill(req, &next)",
+        );
+    project.write("custom.go", "package preview\ntype Label string\ntype Frozen string\nfunc (*Frozen) UnmarshalJSON([]byte) error { return nil }\n");
+    project.write("handler.go", &anonymous);
+    check(
+        &helper.replace(
+            "reader := json.NewDecoder(req.Body)",
+            "body := req.Body\n    reader := json.NewDecoder(body)",
+        ),
+        &[7],
+    );
+    project.write(
+        "handler.go",
+        &handler.replace("var next Link", "req.Body = http.NoBody\n    var next Link"),
+    );
+    check(helper, &[]);
 }
 
 #[test]

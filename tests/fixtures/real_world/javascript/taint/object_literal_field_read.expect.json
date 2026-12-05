@@ -32,6 +32,24 @@
       "must_match": true,
       "line_range": [26, 26],
       "notes": "the spread of req.body can supply opts.cmd"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [32, 32],
+      "notes": "The selected caption is a fixed string."
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [38, 38],
+      "notes": "The selected body comes from location.hash."
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [45, 45],
+      "notes": "The caption was replaced with location.hash."
     }
   ]
 }

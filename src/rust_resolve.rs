@@ -68,12 +68,13 @@ pub(crate) fn rust_source_scopes(
     let mut included = std::collections::BTreeSet::new();
     let mut crate_scopes = crate::ast::RustCrateScopes::default();
     let mut directories = std::collections::BTreeSet::new();
-    let mut has_fresh_read = false;
+    let mut uses_crate_scopes = false;
     let mut any_rust = false;
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        has_fresh_read |= std::str::from_utf8(&bytes).is_ok_and(|s| s.contains("assume_init"));
+        uses_crate_scopes |= std::str::from_utf8(&bytes)
+            .is_ok_and(|s| s.contains("assume_init") || (s.contains("as") && s.contains('*')));
         let tree = if INCLUDE.is_match(&bytes) {
             Some(crate::ast::rust_include_tree(&bytes, path, root)?)
         } else {
@@ -133,7 +134,7 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
-    let crates = (has_fresh_read && crate_scopes.has_bindings()).then_some(crate_scopes);
+    let crates = (uses_crate_scopes && crate_scopes.has_bindings()).then_some(crate_scopes);
     if included.is_empty() {
         return Some((included, crates));
     }

@@ -370,3 +370,60 @@ func (s *Store) Second(w http.ResponseWriter, r *http.Request) {
         verify(&both);
     }
 }
+
+#[test]
+fn decoded_fields_written_to_hashes_and_responses_keep_distinct_sinks() {
+    let code = r#"package notes
+import ("encoding/json"; digest "crypto/sha256"; "crypto/sha512"; streams "io"; "fmt"; "net/http")
+type producer struct { New func() streams.Writer }
+func output(w http.ResponseWriter, x string) string { streams.WriteString(w,x); return x }
+func chooseWriter(a,b streams.Writer) streams.Writer { return b }
+func store(w http.ResponseWriter, r *http.Request, choose bool) {
+    var form struct { Text string }
+    json.NewDecoder(r.Body).Decode(&form)
+    h := digest.New()
+    streams.WriteString(h, form.Text) // digest
+    fmt.Fprint(sha512.New384(), form.Text) // digest
+    streams.WriteString(w, form.Text) // response
+    var target streams.Writer = digest.New()
+    if choose { target = w }
+    streams.WriteString(target, form.Text) // response
+    digest := producer{New:func() streams.Writer { return w }}
+    h2 := digest.New()
+    streams.WriteString(h2, form.Text) // response
+    other := sha512.New()
+    streams.WriteString(chooseWriter(other,w), form.Text) // response
+    inside := sha512.New()
+    streams.WriteString(inside, output(w, form.Text)) // nested
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.go"), code).unwrap();
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let findings = scan_no_index(dir.path(), &cfg).unwrap();
+    let reported: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+        .map(|f| f.line)
+        .collect();
+    for (index, line) in code.lines().enumerate() {
+        if line.ends_with("// digest") || line.ends_with("// response") {
+            assert_eq!(
+                reported.contains(&(index + 1)),
+                line.ends_with("// response"),
+                "{line}: {reported:?}"
+            );
+        }
+    }
+    let nested = code.lines().position(|l| l.ends_with("// nested")).unwrap() + 1;
+    let output = code
+        .lines()
+        .position(|l| l.starts_with("func output"))
+        .unwrap()
+        + 1;
+    assert!(
+        reported.contains(&nested) || reported.contains(&output),
+        "nested response write: {reported:?}"
+    );
+}

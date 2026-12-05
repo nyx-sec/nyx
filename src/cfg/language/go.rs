@@ -35,6 +35,92 @@ pub(in crate::cfg) fn go_writer_arg_is_non_response(call: Node, code: &[u8]) -> 
         && crate::labels::receiver_alias_prefix(&writer_text) == file_handle
 }
 
+/// A standalone write into a fresh standard digest consumes bytes in memory.
+/// Keep the statement's labels when another argument evaluates a call: that
+/// call may write to the response in its own right.
+pub(in crate::cfg) fn go_writes_to_fresh_digest(call: Node, code: &[u8]) -> bool {
+    use crate::cfg::go_http::{only_child, selector_call};
+    use crate::patterns::go_jwt::{descendants, unparen};
+    let Some((package, method)) = selector_call(call, code) else {
+        return false;
+    };
+    if !matches!(method, "WriteString" | "Fprint" | "Fprintf" | "Fprintln") {
+        return false;
+    }
+    let Some(statement) = call
+        .parent()
+        .filter(|n| n.kind() == "expression_statement" && only_child(*n) == Some(call))
+    else {
+        return false;
+    };
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut args = args.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let Some(writer) = args.next().map(unparen) else {
+        return false;
+    };
+    let ctor = if writer.kind() == "identifier" {
+        // The declaration and use are adjacent in the same statement list:
+        // no alternative assignment or escaping pointer can change the writer.
+        let Some(previous) =
+            std::iter::successors(statement.prev_named_sibling(), |n| n.prev_named_sibling())
+                .find(|n| !n.is_extra())
+        else {
+            return false;
+        };
+        if previous.kind() != "short_var_declaration" {
+            return false;
+        }
+        let Some(left) = previous.child_by_field_name("left").and_then(only_child) else {
+            return false;
+        };
+        if left.kind() != "identifier" || left.utf8_text(code).ok() != writer.utf8_text(code).ok() {
+            return false;
+        }
+        let Some(right) = previous.child_by_field_name("right").and_then(only_child) else {
+            return false;
+        };
+        unparen(right)
+    } else {
+        writer
+    };
+    let Some((digest_package, constructor)) = selector_call(ctor, code) else {
+        return false;
+    };
+    if !ctor
+        .child_by_field_name("arguments")
+        .is_some_and(|args| args.named_children(&mut args.walk()).all(|n| n.is_extra()))
+    {
+        return false;
+    }
+    let Some(digest) = go_import_at(digest_package, code) else {
+        return false;
+    };
+    if !matches!(
+        (digest.path.as_str(), constructor),
+        ("crypto/md5" | "crypto/sha1", "New")
+            | ("crypto/sha256", "New" | "New224")
+            | (
+                "crypto/sha512",
+                "New" | "New384" | "New512_224" | "New512_256"
+            )
+            | (
+                "crypto/sha3",
+                "New224" | "New256" | "New384" | "New512" | "NewSHAKE128" | "NewSHAKE256"
+            )
+    ) {
+        return false;
+    }
+    go_import_at(package, code).is_some_and(|p| {
+        matches!(
+            (p.path.as_str(), method),
+            ("io", "WriteString") | ("fmt", "Fprint" | "Fprintf" | "Fprintln")
+        )
+    }) && args.all(|arg| !descendants(arg).any(|n| n.kind() == "call_expression"))
+}
+
 /// First concrete expression inside an `expression_list` (or the node itself
 /// when it is already a single expression).  Returns `None` for
 /// multi-value RHS lists (`a, b := f()`), where the binding target's type is
@@ -255,6 +341,9 @@ fn go_call_is_sink(
     code: &[u8],
     extra: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> bool {
+    if crate::cfg::imports::go_websocket_gate(call).is_some() {
+        return true;
+    }
     let Some(callee) = crate::cfg::literals::call_ident_of(call, "go", code) else {
         return false;
     };

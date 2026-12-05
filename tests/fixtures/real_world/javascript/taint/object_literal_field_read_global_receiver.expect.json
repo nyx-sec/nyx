@@ -1,0 +1,13 @@
+{
+  "description": "Evaluating the assignment receiver can call a getter on the script global.",
+  "tags": ["taint", "field-access", "object-literal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [11, 11],
+      "notes": "The getter changes the caption before the assignment reads it."
+    }
+  ]
+}

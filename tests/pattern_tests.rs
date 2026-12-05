@@ -793,6 +793,74 @@ func nested(n string) {
 
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
+fn go_rsa_literal_requires_private_material() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Tiny, deliberately non-cryptographic integers isolate the DER fields.
+    let key = [
+        48, 27, 2, 1, 0, 2, 1, 15, 2, 1, 3, 2, 1, 7, 2, 1, 3, 2, 1, 5, 2, 1, 1, 2, 1, 3, 2, 1, 2,
+    ];
+    let scan = |source: &str, name: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            source.as_bytes(),
+            Path::new(name),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.secrets.hardcoded_key")
+    };
+    let with_material = |bytes: &[u8]| {
+        let body = STANDARD.encode(bytes);
+        let source = format!(
+            "package design\nconst example = `-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----`"
+        );
+        scan(&source, "structure.go")
+    };
+    let mut padded = key.to_vec();
+    padded[1] += 1;
+    padded[12] = 2;
+    padded.insert(13, 0);
+    assert!(!with_material(&padded));
+    assert!(!with_material(&padded[..16]));
+    let mut too_short = key[..14].to_vec();
+    too_short[1] = 13;
+    assert!(!with_material(&too_short));
+
+    let mut multiprime = key.to_vec();
+    multiprime[4] = 1;
+    let mut extra = vec![48, 11, 48, 9, 2, 1, 7, 2, 1, 5, 2, 1, 4];
+    multiprime[1] += extra.len() as u8;
+    multiprime.extend_from_slice(&extra);
+    assert!(with_material(&multiprime));
+    for (position, byte) in [(2, 4), (3, 8), (10, 3), (12, 0)] {
+        let saved = extra[position];
+        extra[position] = byte;
+        multiprime[key.len()..].copy_from_slice(&extra);
+        assert!(!with_material(&multiprime));
+        extra[position] = saved;
+    }
+    for (case, length, label, escaped, expected) in [
+        ("complete", key.len(), "RSA PRIVATE KEY", false, true),
+        ("fragment", 14, "RSA PRIVATE KEY", true, true),
+        ("public_only", 11, "RSA PRIVATE KEY", false, false),
+        ("empty_private", 13, "RSA PRIVATE KEY", true, false),
+        ("public_label", key.len(), "PUBLIC KEY", false, false),
+    ] {
+        let pem = format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----",
+            STANDARD.encode(&key[..length])
+        );
+        let literal = if escaped {
+            format!("{pem:?}")
+        } else {
+            format!("`{pem}`")
+        };
+        let source = format!("package design\nfunc read() {{ accept({literal}) }}");
+        assert_eq!(scan(&source, &format!("{case}.go")), expected, "{case}");
+    }
+}
+
+#[test]
 fn go_hardcoded_secret_binding_forms() {
     let reported = |src: &str| {
         nyx_scanner::ast::bench_run_ast_queries(
@@ -1500,69 +1568,129 @@ fn uninit_checks_crate_root_bindings_and_textual_includes() {
 }
 
 #[test]
-fn go_rsa_literal_requires_private_material() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-
-    // Tiny, deliberately non-cryptographic integers isolate the DER fields.
-    let key = [
-        48, 27, 2, 1, 0, 2, 1, 15, 2, 1, 3, 2, 1, 7, 2, 1, 3, 2, 1, 5, 2, 1, 1, 2, 1, 3, 2, 1, 2,
+fn rust_parsed_integer_address_requires_a_memory_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let samples = [
+        (
+            "numeric",
+            "let n: usize = text.parse().unwrap(); unsafe { *(n as *const u8) };",
+            true,
+        ),
+        (
+            "method",
+            "unsafe { (text.parse::<usize>().unwrap_or(0) as *const u8).read() };",
+            true,
+        ),
+        (
+            "ptr",
+            "let n = usize::from_str_radix(text, 10).unwrap(); unsafe { core::ptr::read(n as *const u8) };",
+            true,
+        ),
+        (
+            "roundtrip",
+            "let n = text.as_ptr() as usize; unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "unused",
+            "let n: usize = text.parse().unwrap(); let _ptr = n as *mut u8;",
+            false,
+        ),
+        (
+            "constant",
+            "let n: usize = \"4\".parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "shadow",
+            "let n: usize = text.parse().unwrap(); { let n = text.as_ptr() as usize; unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "local",
+            "mod ptr { pub fn read(_: *const u8) {} } let n:usize=text.parse().unwrap(); ptr::read(n as *const u8);",
+            false,
+        ),
+        (
+            "standard_import",
+            "use std::io::Read; let n:usize = text.trim().parse().unwrap(); unsafe { (n as *const u8).read() };",
+            true,
+        ),
+        (
+            "literal_write",
+            "let n:usize = text.parse().unwrap(); unsafe { (n as *mut u8).write(0) };",
+            true,
+        ),
+        (
+            "owned_trait",
+            "trait Parse { fn parse(self) -> Result<usize, ()>; } impl Parse for String { fn parse(self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } fn inspect_owned(text: String) { let n:usize = text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "stored",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; unsafe { p.read() };",
+            true,
+        ),
+        (
+            "shadowed_import",
+            "mod std { pub trait ptr { fn parse(self) -> Result<usize, ()>; } impl ptr for String { fn parse(self) -> Result<usize, ()> { static BYTE:u8 = 0; Ok(&BYTE as *const u8 as usize) } } } use std::ptr; fn inspect_owned(text:String) { let n:usize=text.parse().unwrap(); unsafe { *(n as *const u8) }; }",
+            false,
+        ),
+        (
+            "macro_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { macro_rules! bind { ($name:ident) => { let $name = text.as_ptr(); } } bind!(p); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "stored_shadow",
+            "let n:usize = text.parse().unwrap(); let p = n as *const u8; { let p = text.as_ptr(); unsafe { p.read() }; }",
+            false,
+        ),
+        (
+            "constant_local",
+            "let value = \"42\"; let n:usize = value.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "constant_radix",
+            "const TEXT: &str = \"ff\"; let n = usize::from_str_radix(TEXT,16).unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "custom_parser",
+            "struct Token; impl Token { fn parse(&self) -> Result<usize, ()> { static BYTE: u8 = 0; Ok(&BYTE as *const u8 as usize) } } let token = Token; let n:usize = token.parse().unwrap(); unsafe { *(n as *const u8) };",
+            false,
+        ),
+        (
+            "borrow_place",
+            "let n:usize=text.parse().unwrap(); let _ = &raw const *(n as *const u8);",
+            false,
+        ),
+        (
+            "custom_method",
+            "trait Mark { fn write(self, _: u8); } impl Mark for *const u8 { fn write(self, _: u8) {} } let n:usize=text.parse().unwrap(); (n as *const u8).write(0);",
+            false,
+        ),
     ];
-    let scan = |source: &str, name: &str| {
-        nyx_scanner::ast::bench_run_ast_queries(
-            source.as_bytes(),
-            Path::new(name),
-            &nyx_scanner::utils::config::Config::default(),
+    for (label, body, _) in samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect(text: &str) {{ {body} }}"),
         )
-        .iter()
-        .any(|diag| diag.id == "go.secrets.hardcoded_key")
-    };
-    let with_material = |bytes: &[u8]| {
-        let body = STANDARD.encode(bytes);
-        let source = format!(
-            "package design\nconst example = `-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----`"
-        );
-        scan(&source, "structure.go")
-    };
-    let mut padded = key.to_vec();
-    padded[1] += 1;
-    padded[12] = 2;
-    padded.insert(13, 0);
-    assert!(!with_material(&padded));
-    assert!(!with_material(&padded[..16]));
-    let mut too_short = key[..14].to_vec();
-    too_short[1] = 13;
-    assert!(!with_material(&too_short));
-
-    let mut multiprime = key.to_vec();
-    multiprime[4] = 1;
-    let mut extra = vec![48, 11, 48, 9, 2, 1, 7, 2, 1, 5, 2, 1, 4];
-    multiprime[1] += extra.len() as u8;
-    multiprime.extend_from_slice(&extra);
-    assert!(with_material(&multiprime));
-    for (position, byte) in [(2, 4), (3, 8), (10, 3), (12, 0)] {
-        let saved = extra[position];
-        extra[position] = byte;
-        multiprime[key.len()..].copy_from_slice(&extra);
-        assert!(!with_material(&multiprime));
-        extra[position] = saved;
+        .unwrap();
     }
-    for (case, length, label, escaped, expected) in [
-        ("complete", key.len(), "RSA PRIVATE KEY", false, true),
-        ("fragment", 14, "RSA PRIVATE KEY", true, true),
-        ("public_only", 11, "RSA PRIVATE KEY", false, false),
-        ("empty_private", 13, "RSA PRIVATE KEY", true, false),
-        ("public_label", key.len(), "PUBLIC KEY", false, false),
-    ] {
-        let pem = format!(
-            "-----BEGIN {label}-----\n{}\n-----END {label}-----",
-            STANDARD.encode(&key[..length])
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let diags = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    for (label, _, expected) in samples {
+        assert_eq!(
+            diags.iter().any(|d| d.id == "rs.memory.int_to_ptr"
+                && std::path::Path::new(&d.path)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    == Some(label)),
+            expected,
+            "{label}"
         );
-        let literal = if escaped {
-            format!("{pem:?}")
-        } else {
-            format!("`{pem}`")
-        };
-        let source = format!("package design\nfunc read() {{ accept({literal}) }}");
-        assert_eq!(scan(&source, &format!("{case}.go")), expected, "{case}");
     }
 }

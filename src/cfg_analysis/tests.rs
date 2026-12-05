@@ -876,6 +876,80 @@ fn rust_if_value_with_literal_arms_is_not_a_sink_operand() {
 }
 
 #[test]
+fn rust_spawn_with_inline_argv_choices() {
+    let sources = [
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" })"#,
+            false,
+        ),
+        (
+            r#".args(match req.param("view") { "a" => ["-t", "."], _ => ["-r", "."] })"#,
+            false,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { req.param("word") } else { "-r" })"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { "-t" } else { "-r" }).arg(req.param("word"))"#,
+            true,
+        ),
+        (
+            r#".arg(if req.param("view") == "date" { return; } else { "fixed" })"#,
+            true,
+        ),
+        (
+            r#".args(if req.param("view") == "date" { ["a"; 2] } else { ["b"; 2] })"#,
+            true,
+        ),
+        (
+            r#".arg(if Alternate::new(req.param("entry")).status().is_ok() { "a" } else { "b" })"#,
+            true,
+        ),
+    ];
+    for (args, warn) in sources {
+        let src = format!(
+            r#"use std::process::Command; use std::process::Command as Alternate; fn handle(req: &Request) {{
+                let _ = Command::new("ls"){args}.output();
+            }}"#
+        );
+        assert_eq!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            warn,
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rust_fixed_argv_requires_the_original_command_methods() {
+    for (imports, constructor) in [
+        ("use adapter as std; use std::process::Command;", "Command"),
+        ("use adapter as tokio;", "tokio::process::Command"),
+        (
+            "mod std { pub use adapter::process; }",
+            "std::process::Command",
+        ),
+        (
+            "use std::process::Command; use adapter::SpawnExt;",
+            "Command",
+        ),
+        (
+            "use std::process::Command; trait Choose { fn arg(self, word: &str) -> Self; } impl Choose for Command { fn arg(self, _: &str) -> Self { self } }",
+            "Command",
+        ),
+    ] {
+        let src = format!(
+            r#"fn route(req: &Request) {{
+                let _ = {constructor}::new("ls").arg(if req.param("view") == "wide" {{ "wide" }} else {{ "short" }}).output();
+            }}
+            {imports}"#
+        );
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn rust_if_value_with_constant_false_arm_is_not_a_sink_operand() {
     // `7 * 6 > 40` always holds, so the request arm is dead.
     let src = br#"
@@ -6089,4 +6163,86 @@ def b(p, err):
         error_fallthrough_file_lines(src, "python", py()),
         lines_containing(src, "CHECK")
     );
+}
+
+#[test]
+fn dockerode_cmd_runs_only_the_effective_shell_command() {
+    let cases = [
+        ("{Cmd: ['sh', '-c', command], Tty: false}", true),
+        ("{Cmd: ['sh', '-c', command, ...other]}", true),
+        ("{['Cmd']: ['/bin/bash', '-c', command, 'name']}", true),
+        ("{...other, Cmd: ['sh', '-c', command]}", true),
+        ("{Cmd: ['echo', command], Cmd: ['sh', '-c', command]}", true),
+        (
+            "{Cmd: ['sh', '-c', command], Cmd: ['echo', command]}",
+            false,
+        ),
+        ("{Cmd: ['sh', '-c', command], ...other}", false),
+        ("{Cmd: ['sh', '-c', command], [command]: false}", false),
+        (
+            "{Cmd: ['sh', '-c', command], get Cmd() { return []; }}",
+            false,
+        ),
+        ("{Other: ['sh', '-c', command]}", false),
+        ("{Cmd: ['sh', '-c', 'true', command]}", false),
+        ("{Cmd: ['sh', , '-c', command]}", false),
+        ("['sh', '-c', command]", false),
+    ];
+    for (options, expected) in cases {
+        let src = format!(
+            "import type {{Container as Box}} from 'dockerode';\nexport class Runner {{\n  async run(box: Box, command: string, other: object) {{\n    const result = await box.exec({options});\n    inspect(box); return result;\n  }}\n}}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert_eq!(
+            found.iter().any(|(line, _)| *line == 4),
+            expected,
+            "{options}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn dockerode_cmd_requires_the_imported_receiver_binding() {
+    for (import, signature, prefix) in [
+        (
+            "import type {Container as Box} from 'other';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Other as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run<Box>(box: Box, command: string)",
+            "",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "box = replacement;",
+        ),
+        (
+            "import type {Container as Box} from 'dockerode';",
+            "run(box: Box, command: string)",
+            "let box = replacement;",
+        ),
+        ("", "run(box, command)", ""),
+    ] {
+        let src = format!(
+            "{import}\nfunction {signature} {{ {{ {prefix}\n  box.exec({{Cmd: ['sh', '-c', command]}});\n}} }}"
+        );
+        let found = unguarded_sink_file(
+            src.as_bytes(),
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        assert!(found.iter().all(|(line, _)| *line != 3), "{src}: {found:?}");
+    }
 }
