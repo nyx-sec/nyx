@@ -429,3 +429,50 @@ fn resaving_one_of_two_same_named_definitions_reanalyses_only_it() {
         );
     }
 }
+
+#[test]
+fn go_session_package_key_rescan_tracks_sibling_writes() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let project = Project::empty();
+    project.write(
+        "reader.go",
+        include_str!("fixtures/go_session_key/reader.go"),
+    );
+    let matcher: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/go_session_key/reader.expect.json")).unwrap();
+    let sink = matcher["expected"][0]["line_range"][0].as_u64().unwrap();
+    let count = |diags: Vec<Diag>| {
+        diags
+            .iter()
+            .filter(|d| d.id.starts_with("taint-trust-boundary") && d.line as u64 == sink)
+            .count()
+    };
+    let check = |expected| {
+        let mut cfg = test_config(AnalysisMode::Full);
+        cfg.scanner.verify = false;
+        let pool = Indexer::init(&project.db).expect("index");
+        let indexed = scan_with_index_parallel("go-key", pool, &cfg, false, &project.root)
+            .expect("indexed scan");
+        assert_eq!(count(indexed), expected);
+        assert_eq!(
+            count(nyx_scanner::scan_no_index(&project.root, &cfg).expect("source scan")),
+            expected
+        );
+    };
+    check(0);
+    project.write(
+        "sibling.go",
+        "package jwt_sibling_write\n// localKey is mentioned only here.\n",
+    );
+    check(0);
+    project.write(
+        "sibling.go",
+        include_str!("fixtures/go_session_key/writer.go"),
+    );
+    check(1);
+    project.write(
+        "sibling.go",
+        "package jwt_sibling_write\nvar unrelated = 1\n",
+    );
+    check(0);
+}

@@ -1,0 +1,22 @@
+{
+  "description": "A standard encoding changes representation while preserving request provenance.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "must_match": true
+    }
+  ]
+}

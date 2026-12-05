@@ -1,0 +1,22 @@
+{
+  "description": "The session receives data from a token whose parse error was discarded.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "must_match": true
+    }
+  ]
+}

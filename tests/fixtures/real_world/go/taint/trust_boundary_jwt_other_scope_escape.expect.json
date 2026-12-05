@@ -1,0 +1,22 @@
+{
+  "description": "The signing key also escapes through an unrelated parser in a different function.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "must_match": true
+    }
+  ]
+}

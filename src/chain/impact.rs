@@ -147,7 +147,8 @@ pub const IMPACT_LATTICE_UNCOVERED: u32 = Cap::ENV_VAR.bits()
     | Cap::XPATH_INJECTION.bits()
     | Cap::SSTI.bits()
     | Cap::XXE.bits()
-    | Cap::PROTOTYPE_POLLUTION.bits();
+    | Cap::PROTOTYPE_POLLUTION.bits()
+    | Cap::TRUST_BOUNDARY.bits();
 
 const _: () = assert!(
     IMPACT_LATTICE_COVERED | IMPACT_LATTICE_UNCOVERED == Cap::all().bits(),

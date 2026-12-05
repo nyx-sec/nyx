@@ -320,6 +320,10 @@ bitflags! {
         /// `Object.prototype` (`__proto__`, `constructor.prototype`, deep-merge
         /// helpers).
         const PROTOTYPE_POLLUTION  = 1 << 20;
+        /// Sink: trust boundary violation (CWE-501). Fires when request data
+        /// is stored in server-side state that later code reads as trusted,
+        /// such as a web session's values.
+        const TRUST_BOUNDARY       = 1 << 21;
     }
 }
 

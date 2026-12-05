@@ -43,9 +43,12 @@ use crate::symbol::Lang;
 /// here (`ENV_VAR`, `SHELL_ESCAPE`, `URL_ENCODE`) are pure
 /// sources / sanitizers with no sink behaviour and route through
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
-/// at run time.
-pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 =
-    Cap::ENV_VAR.bits() | Cap::SHELL_ESCAPE.bits() | Cap::URL_ENCODE.bits();
+/// at run time.  `TRUST_BOUNDARY` is a store into server-side state whose
+/// harm is a later read that trusts it, which no single request observes.
+pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
+    | Cap::SHELL_ESCAPE.bits()
+    | Cap::URL_ENCODE.bits()
+    | Cap::TRUST_BOUNDARY.bits();
 
 /// Caps for which no sound oracle exists — emitted as
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
@@ -56,8 +59,10 @@ pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 =
 /// distinct constant so future caps that legitimately cannot be
 /// oracled (e.g. side-channel timing) can land here without
 /// expanding the lang-neutral unsupported set.
-pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 =
-    Cap::ENV_VAR.bits() | Cap::SHELL_ESCAPE.bits() | Cap::URL_ENCODE.bits();
+pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
+    | Cap::SHELL_ESCAPE.bits()
+    | Cap::URL_ENCODE.bits()
+    | Cap::TRUST_BOUNDARY.bits();
 
 /// Human-actionable hint for [`CORPUS_SOUND_ORACLE_UNAVAILABLE`]
 /// caps, surfaced via
@@ -69,6 +74,8 @@ pub fn sound_oracle_unavailable_hint(cap: Cap) -> &'static str {
         "SHELL_ESCAPE is a sanitizer cap whose effect is observed at the wrapping sink"
     } else if cap == Cap::URL_ENCODE {
         "URL_ENCODE is a sanitizer cap whose effect is observed at the wrapping sink"
+    } else if cap == Cap::TRUST_BOUNDARY {
+        "TRUST_BOUNDARY stores request data in a session; the harm is a later trusted read"
     } else {
         "no sound oracle is currently available for this cap"
     }

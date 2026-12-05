@@ -500,6 +500,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::SSTI,
         crate::labels::Cap::XXE,
         crate::labels::Cap::PROTOTYPE_POLLUTION,
+        crate::labels::Cap::TRUST_BOUNDARY,
     ]
     .iter()
     .find(|c| effective_caps.contains(**c))
@@ -579,6 +580,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::SSTI,
         crate::labels::Cap::XXE,
         crate::labels::Cap::PROTOTYPE_POLLUTION,
+        crate::labels::Cap::TRUST_BOUNDARY,
     ]
     .iter()
     .find(|c| effective_caps.contains(**c))

@@ -5043,6 +5043,12 @@ impl CfgAnalysis for UnguardedSink {
                 continue;
             }
 
+            // Storing a value in a session is a weakness only for request
+            // data; without a taint flow the value is the server's own.
+            if !has_taint && (sink_caps & !Cap::TRUST_BOUNDARY).is_empty() {
+                continue;
+            }
+
             // Name-based sink label on a call that resolves to project
             // methods of that name (`cond.eval(data)` on a project class).
             if !has_taint && sink_is_project_method_name_collision(ctx, *sink, sink_caps) {

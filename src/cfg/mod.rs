@@ -46,8 +46,11 @@ mod env_reads;
 
 mod fast_kind;
 pub(crate) mod go_decode_target;
-#[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
+pub(crate) mod go_private_keys;
+#[doc(hidden)]
+pub use go_private_keys::GoPrivateKeys;
+mod go_session;
 
 mod helpers;
 mod hierarchy;

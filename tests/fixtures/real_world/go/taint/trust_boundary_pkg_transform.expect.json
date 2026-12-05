@@ -1,0 +1,22 @@
+{
+  "description": "A global string replacer can forward its request argument.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        18,
+        18
+      ],
+      "must_match": true
+    }
+  ]
+}

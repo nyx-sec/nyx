@@ -1,0 +1,22 @@
+{
+  "description": "A parse from an unrelated package leaves the requested preference untrusted.",
+  "tags": [
+    "go",
+    "taint",
+    "session"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-trust-boundary",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "must_match": true
+    }
+  ]
+}
