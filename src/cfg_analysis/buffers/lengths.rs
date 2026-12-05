@@ -191,21 +191,22 @@ enum Role<'t> {
 }
 
 #[derive(Default)]
-struct FileNames<'t, 'c> {
+pub(super) struct FileNames<'t, 'c> {
     declared_types: HashSet<&'c str>,
     words: HashSet<&'c str>,
     directives: HashMap<&'c str, Vec<Node<'t>>>,
+    possible_wide_binding: bool,
 }
 
 /// String length facts of one function body, solved per object on demand.
-pub(super) struct Lengths<'t, 'c> {
+pub(super) struct Lengths<'a, 't, 'c> {
     code: &'c [u8],
     /// The body has a lambda, which can capture any local by reference.
     has_lambda: bool,
     idents: OnceCell<HashMap<&'c str, Vec<Node<'t>>>>,
     first_macro: OnceCell<Option<usize>>,
     library_calls: RefCell<HashMap<usize, bool>>,
-    macros: OnceCell<FileNames<'t, 'c>>,
+    macros: &'a OnceCell<FileNames<'t, 'c>>,
     solved: RefCell<HashMap<usize, Option<Rc<Solved<'t>>>>>,
     busy: RefCell<HashSet<usize>>,
 }
@@ -368,8 +369,12 @@ fn enclosing_statement(n: Node) -> Option<Node> {
     None
 }
 
-impl<'t, 'c> Lengths<'t, 'c> {
-    pub(super) fn new(body: Node<'t>, code: &'c [u8]) -> Self {
+impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
+    pub(super) fn new(
+        body: Node<'t>,
+        code: &'c [u8],
+        macros: &'a OnceCell<FileNames<'t, 'c>>,
+    ) -> Self {
         let mut has_lambda = false;
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
@@ -384,7 +389,7 @@ impl<'t, 'c> Lengths<'t, 'c> {
             code,
             has_lambda,
             idents: OnceCell::new(),
-            macros: OnceCell::new(),
+            macros,
             first_macro: OnceCell::new(),
             library_calls: RefCell::new(HashMap::new()),
             solved: RefCell::new(HashMap::new()),
@@ -433,8 +438,28 @@ impl<'t, 'c> Lengths<'t, 'c> {
                 if let Some(name) = declared {
                     out.declared_types.insert(self.text(name));
                 }
+                if !out.possible_wide_binding
+                    && n.child_count() == 0
+                    && matches!(self.text(n), "wcscpy" | "wcscat" | "std")
+                {
+                    // A direct call site cannot declare its callee. Any other
+                    // occurrence merits ordinary lexical lookup.
+                    let mut callee = n;
+                    while let Some(parent) = callee
+                        .parent()
+                        .filter(|p| p.kind() == "qualified_identifier")
+                    {
+                        callee = parent;
+                    }
+                    out.possible_wide_binding = !callee.parent().is_some_and(|p| {
+                        p.kind() == "call_expression"
+                            && p.child_by_field_name("function") == Some(callee)
+                    });
+                }
                 if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
                     if let Some(id) = n.child_by_field_name("name") {
+                        out.possible_wide_binding |=
+                            matches!(self.text(id), "wcscpy" | "wcscat" | "std");
                         out.directives.entry(self.text(id)).or_default().push(n);
                     }
                     if let Some(v) = n.child_by_field_name("value") {
@@ -563,13 +588,18 @@ impl<'t, 'c> Lengths<'t, 'c> {
         })
     }
 
+    /// A file containing only direct uses of the wide names has no local binding to resolve.
+    pub(super) fn unshadowed_call(&self, root: Node<'t>, call: Node<'t>, name: &str) -> bool {
+        (matches!(name, "wcscpy" | "wcscat") && !self.macros(root).possible_wide_binding)
+            || crate::cfg::c_library_callee(call, name, self.code)
+    }
+
     /// Resolve lexical bindings and macro overrides once per modeled call.
     pub(super) fn library_call(&self, root: Node<'t>, call: Node<'t>, name: &str) -> bool {
         if let Some(known) = self.library_calls.borrow().get(&call.id()) {
             return *known;
         }
-        let library = !self.redefined(root, call, name)
-            && crate::cfg::c_library_callee(call, name, self.code);
+        let library = !self.redefined(root, call, name) && self.unshadowed_call(root, call, name);
         self.library_calls.borrow_mut().insert(call.id(), library);
         library
     }

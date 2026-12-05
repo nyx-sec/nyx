@@ -41,7 +41,7 @@ use crate::cfg::{BodyCfg, BodyKind, Cfg};
 use crate::patterns::Severity;
 use crate::ssa::{SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::symbol::Lang;
-use lengths::{Lengths, Scope, Width};
+use lengths::{FileNames, Lengths, Scope, Width};
 use petgraph::graph::NodeIndex;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -812,7 +812,7 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
 
     /// Whether `name`, read at `at`, may hold a value its SSA definitions do
     /// not show.
-    fn may_change(&self, name: &str, at: Node, lengths: &Lengths<'t, 'c>) -> bool {
+    fn may_change(&self, name: &str, at: Node, lengths: &Lengths<'_, 't, 'c>) -> bool {
         self.has_lambda
             || self.aliased.contains(name)
             || self.calls.iter().any(|(call, callee, names)| {
@@ -1012,7 +1012,7 @@ struct BodyFacts<'a, 't, 'c> {
     /// Per name, whether the SSA form has a definition for each statement
     /// that rebinds it.
     seen_writes: std::cell::RefCell<HashMap<String, bool>>,
-    lengths: Lengths<'t, 'c>,
+    lengths: Lengths<'a, 't, 'c>,
 }
 
 /// Values a walk over the definitions of one variable visits before it
@@ -1024,10 +1024,11 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         body: &'a BodyCfg,
         ssa: &'a SsaBody,
         fn_body: Node<'t>,
-        root: Node<'t>,
-        code: &'c [u8],
-        lang: Lang,
+        file: &'a BufferFile<'t, 'c>,
     ) -> Self {
+        let BufferFile {
+            root, code, lang, ..
+        } = *file;
         BodyFacts {
             cfg: &body.graph,
             entry: body.entry,
@@ -1041,7 +1042,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             root,
             cache: HashMap::new(),
             seen_writes: std::cell::RefCell::new(HashMap::new()),
-            lengths: Lengths::new(fn_body, code),
+            lengths: Lengths::new(fn_body, code, &file.names),
         }
     }
 
@@ -1728,6 +1729,32 @@ fn finding(
 /// Bounded copies and counted loop writes of `body` that write past the
 /// proven capacity of their destination.
 pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgFinding> {
+    findings_in_file(body, &BufferFile::new(root, code, lang))
+}
+
+/// File-wide declarations used by the per-body C and C++ buffer analysis.
+pub(crate) struct BufferFile<'t, 'c> {
+    root: Node<'t>,
+    code: &'c [u8],
+    lang: Lang,
+    names: std::cell::OnceCell<FileNames<'t, 'c>>,
+}
+
+impl<'t, 'c> BufferFile<'t, 'c> {
+    pub(crate) fn new(root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+        Self {
+            root,
+            code,
+            lang,
+            names: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFinding> {
+    let BufferFile {
+        root, code, lang, ..
+    } = *file;
     if !lang_ok(lang) {
         return Vec::new();
     }
@@ -1783,7 +1810,7 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
         return Vec::new();
     };
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, file);
     let mut out = Vec::new();
     for call in calls {
         if let Some(f) = check_call(&mut facts, call) {
@@ -1952,7 +1979,7 @@ fn check_wide_string_copy<'t>(
     let &[dest, src] = args.as_slice() else {
         return None;
     };
-    if !crate::cfg::c_library_callee(call, name, facts.syn.code)
+    if !facts.lengths.unshadowed_call(facts.root, call, name)
         || facts
             .lengths
             .redefined_unless(facts.root, call, name, |_| false)
@@ -2379,7 +2406,8 @@ pub fn string_copy_fits(
     if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
         return false;
     }
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let file = BufferFile::new(root, code, lang);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, &file);
     let Some(node) = facts.node_covering(call) else {
         return false;
     };
