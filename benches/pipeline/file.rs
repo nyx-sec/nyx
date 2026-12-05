@@ -198,6 +198,7 @@ func showProject(c *gin.Context) {
                     &safe_spans,
                     None,
                     None,
+                    None,
                 ));
             }
         });

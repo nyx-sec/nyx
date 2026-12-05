@@ -586,14 +586,17 @@ fn go_payload_is_literal(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
     )
 }
 
-/// Whether a `strcpy` match is on a call whose source is a local array or a
-/// pointer to an object no larger than the smallest object the destination
-/// can point to (see `cfg_analysis::buffers::strcpy_source_fits`).  The
-/// string and its terminator then fit.
+/// Whether a `strcpy` or `strcat` match is on a call proven to fit: the
+/// source string has a proven length on every path, and that length with
+/// the terminator (and for `strcat` the destination's own proven length)
+/// fits the smallest object the destination can point to (see
+/// `cfg_analysis::buffers::string_copy_fits`).
 fn c_strcpy_fits(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
-    let lang = match (parsed.source.lang_slug, diagnostic.id.as_str()) {
-        ("c", "c.memory.strcpy") => crate::symbol::Lang::C,
-        ("cpp", "cpp.memory.strcpy") => crate::symbol::Lang::Cpp,
+    let (lang, append) = match (parsed.source.lang_slug, diagnostic.id.as_str()) {
+        ("c", "c.memory.strcpy") => (crate::symbol::Lang::C, false),
+        ("c", "c.memory.strcat") => (crate::symbol::Lang::C, true),
+        ("cpp", "cpp.memory.strcpy") => (crate::symbol::Lang::Cpp, false),
+        ("cpp", "cpp.memory.strcat") => (crate::symbol::Lang::Cpp, true),
         _ => return false,
     };
     let tree = &parsed.source.tree;
@@ -625,12 +628,13 @@ fn c_strcpy_fits(parsed: &ParsedFile, diagnostic: &Diag) -> bool {
         .filter(|b| b.meta.span.0 <= start && end <= b.meta.span.1)
         .min_by_key(|b| b.meta.span.1 - b.meta.span.0);
     body.is_some_and(|body| {
-        crate::cfg_analysis::buffers::strcpy_source_fits(
+        crate::cfg_analysis::buffers::string_copy_fits(
             body,
             tree.root_node(),
             parsed.source.bytes,
             lang,
             call,
+            append,
         )
     })
 }

@@ -1,0 +1,23 @@
+{
+  "description": "The caller supplies the cookie Path in the independent options argument.",
+  "tags": [
+    "go",
+    "taint",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        27,
+        27
+      ],
+      "must_match": true
+    }
+  ]
+}

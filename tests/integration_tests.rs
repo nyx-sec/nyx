@@ -2361,6 +2361,54 @@ fn c_buffer_capacity_overflow_and_safe_twins() {
     assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
 }
 
+/// String lengths drive copy bounds.  A copy sized from `strlen` of a
+/// buffer whose contents are known (a literal, a fill and terminator, a
+/// `snprintf`) is checked against the destination.  Lengths the analysis
+/// cannot follow (an escape, a write through an alias, a lambda capture,
+/// a macro) leave the copy unreported.
+#[test]
+fn c_string_length_overflow_and_safe_twins() {
+    let dir = fixture_path("c_string_length");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    let marked = |name: &str, marker: &str| -> HashSet<usize> {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(marker))
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    let reported = |name: &str, ids: &[&str]| -> HashSet<usize> {
+        diags
+            .iter()
+            .filter(|d| ids.contains(&d.id.as_str()) && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect()
+    };
+    for name in [
+        "overflow.c",
+        "safe.c",
+        "overflow.cpp",
+        "safe.cpp",
+        "macro_bindings.c",
+    ] {
+        assert_eq!(
+            reported(name, &["cfg-buffer-overflow"]),
+            marked(name, "VULN"),
+            "cfg-buffer-overflow lines in {name}"
+        );
+    }
+    // `strcpy` and `strcat` are dropped only when the source length is
+    // proven to fit; unterminated or possibly unset sources keep them.
+    let copies = ["c.memory.strcpy", "c.memory.strcat"];
+    assert!(reported("copy_fits.c", &copies).is_empty());
+    assert_eq!(
+        reported("copy_overflow.c", &copies),
+        marked("copy_overflow.c", "KEEP")
+    );
+}
+
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every
 /// `reinterpret_cast<T>(x)` syntactically — including the canonical
 /// well-defined-by-aliasing-rules targets: byte-pointer family
