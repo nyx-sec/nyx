@@ -1590,7 +1590,10 @@ fn php_concatenation_keeps_only_string_operands() {
             "php",
             Language::from(tree_sitter_php::LANGUAGE_PHP),
         );
-        let assignment = rmw_def_node(&nodes, "text");
+        let assignment = nodes
+            .iter()
+            .find(|node| node.taint.defines.as_deref() == Some("text"))
+            .unwrap();
         assert_eq!(
             assignment.taint.uses.iter().any(|s| s == "value"),
             reads_input,
