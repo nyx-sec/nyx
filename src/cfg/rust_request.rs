@@ -17,7 +17,7 @@ use crate::labels::Cap;
 use crate::rust_resolve::{RustUseMap, parse_rust_use_map};
 use crate::utils::project::DetectedFramework;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Tree};
 
 /// Inbound request types of the server frameworks, by fully qualified path
@@ -121,6 +121,7 @@ const CREDENTIAL_EXTRACTOR_TYPES: &[&str] = &[
 #[derive(Default)]
 struct FileScope {
     uses: RustUseMap,
+    inline_uses: BTreeMap<usize, RustUseMap>,
     may_shadow_format: bool,
     /// Names of the types and modules the file defines itself, in any of its
     /// inline modules.  Such a name shadows a glob import of the same name,
@@ -152,7 +153,8 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
             .chain(uses.wildcards.iter())
             .any(|p| p == "rocket" || p.starts_with("rocket::"));
     let mut own_items = BTreeSet::new();
-    collect_own_items(tree.root_node(), code, &mut own_items);
+    let mut inline_uses = BTreeMap::new();
+    collect_own_items(tree.root_node(), code, &mut own_items, &mut inline_uses);
     let scope = FileScope {
         may_shadow_format: !uses.wildcards.is_empty()
             || uses.aliases.contains_key("format")
@@ -162,6 +164,7 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
         rocket,
         uses,
         own_items,
+        inline_uses,
     };
     FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
 }
@@ -228,7 +231,12 @@ pub(super) fn plain_format_macro(node: Node<'_>, code: &[u8]) -> bool {
 
 /// Names of the type and module items declared in `scope` and in the inline
 /// modules below it.
-fn collect_own_items(scope: Node<'_>, code: &[u8], out: &mut BTreeSet<String>) {
+fn collect_own_items(
+    scope: Node<'_>,
+    code: &[u8],
+    out: &mut BTreeSet<String>,
+    inline_uses: &mut BTreeMap<usize, RustUseMap>,
+) {
     let mut cursor = scope.walk();
     for item in scope.named_children(&mut cursor) {
         if !matches!(
@@ -246,7 +254,11 @@ fn collect_own_items(scope: Node<'_>, code: &[u8], out: &mut BTreeSet<String>) {
         if let Some(body) = item.child_by_field_name("body")
             && item.kind() == "mod_item"
         {
-            collect_own_items(body, code, out);
+            inline_uses.insert(
+                body.start_byte(),
+                crate::rust_resolve::parse_scope_uses(code, body),
+            );
+            collect_own_items(body, code, out, inline_uses);
         }
     }
 }
@@ -273,7 +285,7 @@ fn type_head(t: &str) -> &str {
 /// segment also through its glob imports; a path no `use` binds is taken as
 /// written.  A name the file defines itself (`struct Request`, `mod http`)
 /// is never a framework's.
-fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
+fn resolves_to(scope: &FileScope, uses: &RustUseMap, head: &str, known: &[&str]) -> bool {
     if head.is_empty() {
         return false;
     }
@@ -281,7 +293,7 @@ fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
         Some((f, r)) => (f, Some(r)),
         None => (head, None),
     };
-    if let Some(full) = scope.uses.aliases.get(first) {
+    if let Some(full) = uses.aliases.get(first) {
         // `use http::Request;` beside `mod http;` names the file's module.
         if full
             .split("::")
@@ -303,7 +315,7 @@ fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
         return known.contains(&head);
     }
     let leaf = format!("::{head}");
-    scope.uses.wildcards.iter().any(|w| {
+    uses.wildcards.iter().any(|w| {
         known
             .iter()
             .any(|k| k.strip_prefix(w.as_str()) == Some(leaf.as_str()))
@@ -313,16 +325,33 @@ fn resolves_to(scope: &FileScope, head: &str, known: &[&str]) -> bool {
 /// Is a formal of declared type `type_text` an inbound request of a server
 /// framework?  This is the known-type recognition; it reads the scope of the
 /// file whose CFG is being built.
-pub(crate) fn is_server_request_type(type_text: &str) -> bool {
+pub(crate) fn is_server_request_type(type_text: &str, function: Option<Node>) -> bool {
     let head = type_head(type_text);
     FILE_SCOPE.with(|c| {
         let scope = c.borrow();
-        resolves_to(&scope, head, SERVER_REQUEST_TYPES)
+        let uses = function.map_or(&scope.uses, |f| scope.handler_uses(f));
+        resolves_to(&scope, uses, head, SERVER_REQUEST_TYPES)
             || (head == "HttpRequest"
                 && scope.manifest_actix
-                && !scope.uses.aliases.contains_key("HttpRequest")
+                && !uses.aliases.contains_key("HttpRequest")
                 && !scope.own_items.contains("HttpRequest"))
     })
+}
+
+impl FileScope {
+    /// Imports in a sibling inline module have no bearing on this signature.
+    fn handler_uses(&self, function: Node) -> &RustUseMap {
+        if !self.inline_uses.is_empty() {
+            for parent in std::iter::successors(function.parent(), |n| n.parent()) {
+                if parent.kind() == "declaration_list"
+                    && let Some(uses) = self.inline_uses.get(&parent.start_byte())
+                {
+                    return uses;
+                }
+            }
+        }
+        &self.uses
+    }
 }
 
 /// A server handler may use its project's own request and response wrappers.
@@ -335,7 +364,7 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
             return false;
         };
         let name = text.strip_prefix("impl ").unwrap_or(text);
-        has_http_type_name(name, |leaf| {
+        has_http_type_name(function, name, |leaf| {
             leaf.ends_with("Response") || leaf.ends_with("Responder") || leaf.ends_with("Reply")
         })
     };
@@ -364,7 +393,7 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
                     .named_child(0)
                     .and_then(|a| a.named_child(0))
                     .and_then(|path| path.utf8_text(code).ok());
-                if name.is_some_and(is_server_route_attribute) {
+                if name.is_some_and(|attr| is_server_route_attribute(function, attr)) {
                     return true;
                 }
             }
@@ -398,7 +427,7 @@ fn expand_import(uses: &RustUseMap, path: &str) -> Option<String> {
     None
 }
 
-fn is_server_route_attribute(path: &str) -> bool {
+fn is_server_route_attribute(function: Node, path: &str) -> bool {
     fn server_macro(path: &str) -> bool {
         let Some((module, name)) = path.rsplit_once("::") else {
             return false;
@@ -416,7 +445,8 @@ fn is_server_route_attribute(path: &str) -> bool {
     }
     FILE_SCOPE.with(|cell| {
         let scope = cell.borrow();
-        let Some(resolved) = expand_import(&scope.uses, path) else {
+        let uses = scope.handler_uses(function);
+        let Some(resolved) = expand_import(uses, path) else {
             return false;
         };
         let root = resolved.split("::").next().unwrap_or_default();
@@ -425,12 +455,11 @@ fn is_server_route_attribute(path: &str) -> bool {
         }
         server_macro(&resolved)
             || (!resolved.contains("::")
-                && !scope.uses.aliases.contains_key(path)
+                && !uses.aliases.contains_key(path)
                 && ((scope.manifest_actix && server_macro(&format!("actix_web::{resolved}")))
                     || (scope.rocket && server_macro(&format!("rocket::{resolved}")))))
             || (!resolved.contains("::")
-                && scope
-                    .uses
+                && uses
                     .wildcards
                     .iter()
                     .any(|w| server_macro(&format!("{w}::{resolved}"))))
@@ -438,7 +467,7 @@ fn is_server_route_attribute(path: &str) -> bool {
 }
 
 /// Resolve the name first so a client type imported under a local alias stays outbound.
-fn has_http_type_name(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
+fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool) -> bool {
     fn client_path(path: &str) -> bool {
         matches!(
             path.split("::").next(),
@@ -457,14 +486,15 @@ fn has_http_type_name(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
     }
     FILE_SCOPE.with(|cell| {
         let scope = cell.borrow();
-        let Some(resolved) = expand_import(&scope.uses, head) else {
+        let uses = scope.handler_uses(function);
+        let Some(resolved) = expand_import(uses, head) else {
             return false;
         };
         if client_path(&resolved)
             || (!head.contains("::")
-                && !scope.uses.aliases.contains_key(head)
+                && !uses.aliases.contains_key(head)
                 && !scope.own_items.contains(head)
-                && scope.uses.wildcards.iter().any(|path| client_path(path)))
+                && uses.wildcards.iter().any(|path| client_path(path)))
         {
             return false;
         }
@@ -472,8 +502,8 @@ fn has_http_type_name(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-pub(super) fn is_handler_request_type(text: &str) -> bool {
-    has_http_type_name(text, |leaf| leaf.ends_with("Request"))
+pub(super) fn is_handler_request_type(function: Node, text: &str) -> bool {
+    has_http_type_name(function, text, |leaf| leaf.ends_with("Request"))
 }
 
 /// Source capabilities of a formal of declared type `type_text` when it is a
@@ -485,14 +515,16 @@ pub(super) fn request_extractor_caps(type_text: &str) -> Option<Cap> {
     let head = type_head(type_text);
     FILE_SCOPE.with(|c| {
         let scope = c.borrow();
-        if !resolves_to(&scope, head, REQUEST_EXTRACTOR_TYPES) {
+        if !resolves_to(&scope, &scope.uses, head, REQUEST_EXTRACTOR_TYPES) {
             return None;
         }
-        Some(if resolves_to(&scope, head, CREDENTIAL_EXTRACTOR_TYPES) {
-            Cap::all()
-        } else {
-            Cap::all().difference(Cap::DATA_EXFIL)
-        })
+        Some(
+            if resolves_to(&scope, &scope.uses, head, CREDENTIAL_EXTRACTOR_TYPES) {
+                Cap::all()
+            } else {
+                Cap::all().difference(Cap::DATA_EXFIL)
+            },
+        )
     })
 }
 
@@ -539,7 +571,7 @@ mod tests {
         ];
         for (uses, ty) in cases {
             assert!(
-                with_file(uses, &[], || is_server_request_type(ty)),
+                with_file(uses, &[], || is_server_request_type(ty, None)),
                 "{uses} / {ty}"
             );
         }
@@ -577,7 +609,7 @@ mod tests {
         ];
         for (uses, ty) in cases {
             assert!(
-                !with_file(uses, &[], || is_server_request_type(ty)),
+                !with_file(uses, &[], || is_server_request_type(ty, None)),
                 "{uses} / {ty}"
             );
         }
@@ -587,16 +619,18 @@ mod tests {
     fn manifest_actix_types_an_unimported_http_request_only() {
         let actix = [DetectedFramework::ActixWeb];
         assert!(with_file("", &actix, || is_server_request_type(
-            "&HttpRequest"
+            "&HttpRequest",
+            None
         )));
         assert!(!with_file("use crate::HttpRequest;", &actix, || {
-            is_server_request_type("&HttpRequest")
+            is_server_request_type("&HttpRequest", None)
         }));
         assert!(!with_file("pub struct HttpRequest;", &actix, || {
-            is_server_request_type("&HttpRequest")
+            is_server_request_type("&HttpRequest", None)
         }));
         assert!(!with_file("", &[], || is_server_request_type(
-            "&HttpRequest"
+            "&HttpRequest",
+            None
         )));
     }
 

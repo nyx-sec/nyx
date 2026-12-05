@@ -265,3 +265,24 @@ fn formatted_paths_require_a_fixed_directory_and_a_checked_string() {
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn inline_modules_resolve_their_own_request_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, ty, local) in [
+        ("service", "crate::protocol::PageRequest", "Envelope"),
+        ("client", "reqwest::blocking::Request", "OutboundRequest"),
+        ("shadow", "reqwest::blocking::Request", "Request"),
+    ] {
+        let code = format!(
+            "use hyper::Request; mod {name} {{ use {ty} as {local}; fn process(r: &{local}) -> crate::Reply {{ std::fs::read(r.url().path()); unimplemented!() }} }}"
+        );
+        std::fs::write(dir.path().join(format!("{name}.rs")), code).unwrap();
+    }
+    let findings = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow"))
+        .collect::<Vec<_>>();
+    assert!(!findings.is_empty());
+    assert!(findings.iter().all(|d| d.path.ends_with("service.rs")));
+}

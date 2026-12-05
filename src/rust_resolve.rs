@@ -147,8 +147,12 @@ pub fn derive_module_path(file_path: &Path, scan_root: Option<&Path>) -> Option<
 /// inside functions or impls are deliberately skipped, their scope is local
 /// and does not influence the cross-file call graph at the module level.
 pub fn parse_rust_use_map(src: &[u8], tree: &Tree) -> RustUseMap {
+    parse_scope_uses(src, tree.root_node())
+}
+
+/// Imports declared directly in a file or inline module.
+pub(crate) fn parse_scope_uses(src: &[u8], root: Node<'_>) -> RustUseMap {
     let mut map = RustUseMap::default();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.kind() != "use_declaration" {
