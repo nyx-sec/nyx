@@ -1,6 +1,8 @@
 use crate::taint::ssa_transfer::flow::containers::lookup_pts;
 use crate::taint::ssa_transfer::sinks::fields::apply_field_aware_suppression;
-use crate::taint::ssa_transfer::sinks::safety::apply_arg_type_safe_suppression;
+use crate::taint::ssa_transfer::sinks::safety::{
+    apply_arg_type_safe_suppression, apply_rust_value_fact_suppression,
+};
 use crate::taint::ssa_transfer::*;
 
 pub(in crate::taint::ssa_transfer) fn refine_exec_argv_array_shell_taint(
@@ -325,6 +327,14 @@ pub(in crate::taint::ssa_transfer) fn collect_tainted_sink_values(
                 ssa,
                 transfer.lang,
             );
+            apply_rust_value_fact_suppression(
+                &mut result,
+                sink_caps,
+                info,
+                ssa,
+                cfg,
+                transfer.lang,
+            );
             return result;
         }
     }
@@ -364,6 +374,14 @@ pub(in crate::taint::ssa_transfer) fn collect_tainted_sink_values(
                 ssa,
                 transfer.lang,
             );
+            apply_rust_value_fact_suppression(
+                &mut result,
+                sink_caps,
+                info,
+                ssa,
+                cfg,
+                transfer.lang,
+            );
             return result;
         }
     }
@@ -390,6 +408,7 @@ pub(in crate::taint::ssa_transfer) fn collect_tainted_sink_values(
         ssa,
         transfer.lang,
     );
+    apply_rust_value_fact_suppression(&mut result, sink_caps, info, ssa, cfg, transfer.lang);
     result
 }
 

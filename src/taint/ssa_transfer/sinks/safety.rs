@@ -156,6 +156,45 @@ pub(in crate::taint::ssa_transfer) fn apply_arg_type_safe_suppression(
     );
 }
 
+/// Rust value facts that clear tainted operands of a sink call.
+///
+/// A value the program declares as a primitive number or `bool` (`let n: u32
+/// = raw.parse().unwrap_or(5)`), and arithmetic or a literal `format!` over
+/// such values, prints as digits, a sign, a point, `inf`, `NaN`, `true` or
+/// `false` among literal text.  The compiler checked that type; it is not an
+/// inferred or bounded integer, so it clears SQL text, shell words, paths and
+/// markup, unless the sink's own expression turns the number into other
+/// text ([`crate::cfg::CallMeta::rust_reshapes_scalars`]).
+///
+/// At a spawn that takes caller data only as argv words
+/// ([`crate::cfg::CallMeta::argv_only_spawn`]), an operand that cannot
+/// begin with `-` ([`crate::ssa::type_facts::rust_argv_word_cannot_start_with_dash`])
+/// is neither a command nor an option.
+pub(in crate::taint::ssa_transfer) fn apply_rust_value_fact_suppression(
+    result: &mut Vec<(SsaValue, Cap, SmallVec<[TaintOrigin; 2]>)>,
+    sink_caps: Cap,
+    info: &NodeInfo,
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    lang: Lang,
+) {
+    if lang != Lang::Rust || result.is_empty() || sink_caps.is_empty() {
+        return;
+    }
+    if !info.call.rust_reshapes_scalars
+        && (sink_caps & !crate::ssa::type_facts::RUST_DECLARED_SCALAR_SAFE_CAPS).is_empty()
+    {
+        result.retain(|(v, _, _)| {
+            !crate::ssa::type_facts::rust_value_prints_declared_scalars(*v, ssa, cfg)
+        });
+    }
+    if info.call.argv_only_spawn && sink_caps == Cap::SHELL_ESCAPE {
+        result.retain(|(v, _, _)| {
+            !crate::ssa::type_facts::rust_argv_word_cannot_start_with_dash(*v, info, ssa, cfg)
+        });
+    }
+}
+
 // ── Go same-request self-redirect detection ────────────────────────────
 
 /// Detect Go `http.Redirect(w, r, urlExpr, code)` whose URL string arg is

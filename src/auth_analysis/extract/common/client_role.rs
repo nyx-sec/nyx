@@ -30,7 +30,7 @@ use crate::auth_analysis::config::names_privileged_role;
 use crate::auth_analysis::model::{ClientOrigin, ClientRoleDecision};
 use crate::cfg::{go_import_at, go_package_names};
 use crate::labels::{DataLabel, classify};
-use crate::patterns::go_jwt::{self, Binding};
+use crate::patterns::go_jwt::{self, Binding, sole_binding};
 use tree_sitter::Node;
 
 /// How many steps (a local, a negation, a case fold, a type assertion or an
@@ -648,36 +648,6 @@ fn unverified_claim(
     )
 }
 
-/// The only binding of the local `name` used at `use_node`, when it comes
-/// before the use in a scope that holds it.
-fn sole_binding<'t>(
-    use_node: Node<'t>,
-    name: &str,
-    at: Node<'t>,
-    bytes: &'t [u8],
-) -> Option<Binding<'t>> {
-    let binding = go_jwt::sole_local_binding(at, name, bytes)?;
-    let value = match binding {
-        Binding::Value(v) | Binding::Result(v, _) => v,
-        _ => return None,
-    };
-    // The statement binding it, and the block that statement sits in.
-    let statement = std::iter::successors(value.parent(), |p| p.parent()).find(|p| {
-        matches!(
-            p.kind(),
-            "short_var_declaration"
-                | "assignment_statement"
-                | "var_declaration"
-                | "const_declaration"
-        )
-    })?;
-    let scope = statement.parent()?;
-    let before = statement.end_byte() <= use_node.start_byte();
-    let inside =
-        scope.start_byte() <= use_node.start_byte() && use_node.end_byte() <= scope.end_byte();
-    (before && inside).then_some(binding)
-}
-
 /// Client data read by a request accessor the Go source label tables list:
 /// `r.Header.Get("X-Role")`, `c.Query("admin")`, `mux.Vars(r)`, also
 /// through a local bound once to part of the request (`q :=
@@ -928,6 +898,10 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     let Some(key) = value.key.as_deref() else {
         return value.origin == ClientOrigin::Header;
     };
+    deployment_key(value.origin, key)
+}
+
+pub(super) fn deployment_key(origin: ClientOrigin, key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     let credential = [
         "authorization",
@@ -942,8 +916,7 @@ fn trusted_by_deployment(value: &ClientValue) -> bool {
     // `X-Requested-By: admin-console` marks a request as sent by script, as
     // a guard against cross-site requests; it names no identity.
     let marker = lower.starts_with("x-requested-");
-    credential
-        || (value.origin == ClientOrigin::Header && (marker || is_proxy_identity_header(&lower)))
+    credential || (origin == ClientOrigin::Header && (marker || is_proxy_identity_header(&lower)))
 }
 
 /// Identity headers of authenticating proxies and gateways: oauth2-proxy,
@@ -1041,38 +1014,6 @@ fn is_echo_import(path: &str) -> bool {
             .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// Resolve only a local's unique earlier binding. This keeps a status code
-/// in another scope, a reassignment or an argument expression from counting.
-fn denied_status<'t>(mut value: Node<'t>, bytes: &'t [u8]) -> bool {
-    for _ in 0..MAX_DEPTH {
-        value = unwrap_parens_local(value);
-        match value.kind() {
-            "int_literal" => return matches!(value.utf8_text(bytes), Ok("401" | "403")),
-            "selector_expression" => {
-                return value.child_by_field_name("field").is_some_and(|field| {
-                    matches!(
-                        field.utf8_text(bytes),
-                        Ok("StatusForbidden" | "StatusUnauthorized")
-                    )
-                }) && value
-                    .child_by_field_name("operand")
-                    .and_then(|pkg| go_import_at(pkg, bytes))
-                    .is_some_and(|pkg| pkg.path == "net/http");
-            }
-            "identifier" => {
-                let Some(Binding::Value(origin)) =
-                    sole_binding(value, &text(value, bytes), value, bytes)
-                else {
-                    return false;
-                };
-                value = origin;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 fn writes_denied_status(call: Node<'_>, bytes: &[u8]) -> bool {
     let Some(selector) = call.child_by_field_name("function") else {
         return false;
@@ -1100,7 +1041,14 @@ fn writes_denied_status(call: Node<'_>, bytes: &[u8]) -> bool {
         | "NewHTTPError" => 0,
         _ => return false,
     };
-    if !args.get(slot).is_some_and(|&arg| denied_status(arg, bytes)) {
+    if !args.get(slot).is_some_and(|&arg| {
+        crate::cfg::go_http::status_matches(
+            arg,
+            bytes,
+            &["401", "403"],
+            &["StatusForbidden", "StatusUnauthorized"],
+        )
+    }) {
         return false;
     }
     if method == "Error" {

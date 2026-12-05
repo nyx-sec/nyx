@@ -429,3 +429,56 @@ fn resaving_one_of_two_same_named_definitions_reanalyses_only_it() {
         );
     }
 }
+
+#[test]
+fn go_session_tracks_key_or_claim_and_sibling_store_type() {
+    let _guard = lock();
+    let project = Project::from_fixture("go_session_slot");
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let mut expected = Vec::new();
+    for entry in std::fs::read_dir(&project.root).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        for (i, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+            if line.ends_with("// request-selected key")
+                || line.ends_with("// unverified session claim")
+            {
+                expected.push((name.to_string(), i + 1));
+            }
+        }
+    }
+    expected.sort();
+    assert!(!expected.is_empty());
+    let check = |wanted: &[(String, usize)]| {
+        let pool = Indexer::init(&project.db).unwrap();
+        let indexed =
+            scan_with_index_parallel("go-session", pool, &cfg, false, &project.root).unwrap();
+        let full = nyx_scanner::scan_no_index(&project.root, &cfg).unwrap();
+        assert_same(&full, &indexed, &project.root, "session write provenance");
+        let mut actual: Vec<_> = full
+            .iter()
+            .filter(|d| d.id.starts_with("taint-trust-boundary"))
+            .map(|d| {
+                (
+                    Path::new(&d.path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    d.line,
+                )
+            })
+            .collect();
+        actual.sort();
+        actual.dedup();
+        assert_eq!(actual, wanted);
+    };
+    check(&expected);
+    project.write(
+        "store.go",
+        "package probes\nvar browserStore = localStore{}\nvar catalog = localStore{}\n",
+    );
+    expected.retain(|(name, _)| name != "sibling.go");
+    check(&expected);
+}

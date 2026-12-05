@@ -67,6 +67,16 @@ fn rust_module_path_resolution() {
 }
 
 #[test]
+fn rust_constant_helper_cross_file() {
+    // Helpers in programs.rs whose every return is a literal must not carry
+    // the request value to their callers in safe.rs; the helpers that can
+    // return it keep the flows in vuln.rs.
+    let dir = fixture_path("rust_constant_helper_cross_file");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+#[test]
 fn rust_bounded_maps_preserve_html_findings_outside_the_output_alphabet() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(

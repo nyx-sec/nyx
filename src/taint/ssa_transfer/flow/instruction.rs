@@ -318,7 +318,36 @@ pub(in crate::taint) fn transfer_inst(
     state: &mut SsaTaintState,
 ) {
     let info = &cfg[inst.cfg_node];
+    transfer_inst_value(inst, info, cfg, ssa, transfer, state);
+    if let Some(proof) = info.literal_arm_value {
+        if proof.supported_at(inst, ssa, cfg, transfer.type_facts) {
+            // The choice can still carry an authorization or confidentiality
+            // decision. Only its spelling is restricted to program literals.
+            super::super::branch::validation::clear_value_cap(
+                state,
+                inst.value,
+                Cap::SQL_QUERY
+                    | Cap::SHELL_ESCAPE
+                    | Cap::CODE_EXEC
+                    | Cap::HTML_ESCAPE
+                    | Cap::FMT_STRING
+                    | Cap::LDAP_INJECTION
+                    | Cap::XPATH_INJECTION
+                    | Cap::HEADER_INJECTION
+                    | Cap::SSTI,
+            );
+        }
+    }
+}
 
+fn transfer_inst_value(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
     kill_redefined_symbol_facts(inst, info, ssa, transfer, state);
     kill_elem_facts_on_index_store(info, transfer, state);
 
@@ -1118,7 +1147,7 @@ pub(in crate::taint) fn transfer_inst(
     }
 
     if transfer.lang == Lang::Rust {
-        rust_rooted_format_path(inst, info, state);
+        rust_rooted_format_path(inst, info, state, ssa, transfer);
     }
 }
 
@@ -1132,11 +1161,47 @@ pub(in crate::taint) fn transfer_inst(
 /// by the program itself and are not read.  The root is the template's
 /// literal head, which ends in a separator, so a sibling directory sharing
 /// its name (`/srv/files-old`) is not inside it.
-fn rust_rooted_format_path(inst: &SsaInst, info: &NodeInfo, state: &mut SsaTaintState) {
+fn rust_rooted_format_path(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    state: &mut SsaTaintState,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+) {
     let SsaOp::Call { callee, .. } = &inst.op else {
         return;
     };
     if callee != "format" {
+        return;
+    }
+    if let Some(format) = info.directory_format.as_deref() {
+        let Some(abs) = state.abstract_state.as_mut() else {
+            return;
+        };
+        let Some(leaf) = inst
+            .uses_iter()
+            .into_iter()
+            .find(|v| ssa.def_of(*v).var_name.as_deref() == Some(&format.leaf))
+        else {
+            return;
+        };
+        if abs.get(leaf).path.dotdot == crate::abstract_interp::Tri::No
+            && format.accessors.iter().all(|a| {
+                crate::cfg::rust_format_dirs::accessor_returns_string(
+                    a,
+                    transfer.global_summaries,
+                    transfer.namespace,
+                )
+            })
+        {
+            let abs = Arc::make_mut(abs);
+            let mut value = abs.get(inst.value);
+            value.path = crate::abstract_interp::PathFact::top()
+                .with_dotdot_cleared()
+                .with_prefix_lock(crate::abstract_interp::path_domain::OPAQUE_PREFIX_LOCK);
+            value.path.absolute = crate::abstract_interp::Tri::Yes;
+            abs.set(inst.value, value);
+        }
         return;
     }
     let Some(root) = info.format_path_root.as_deref() else {

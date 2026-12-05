@@ -3014,15 +3014,23 @@ pub fn extract_ssa_func_summary_full(
     );
 
     // Infer return type: scan return-reaching blocks for constructor calls.
-    let return_type = local_type_facts_ref
-        .filter(|_| has_ldap_constructor)
-        .and_then(|facts| {
-            python_ldap_return_type(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
-        })
-        .or_else(|| {
-            infer_summary_return_type(ssa, lang)
-                .filter(|kind| lang != Lang::Python || !kind.is_ldap_connection())
-        });
+    let return_type = (lang == Lang::Rust
+        && cfg
+            .node_weights()
+            .next()
+            .is_some_and(|n| n.declares_string_return))
+    .then_some(TypeKind::String)
+    .or_else(|| {
+        local_type_facts_ref
+            .filter(|_| has_ldap_constructor)
+            .and_then(|facts| {
+                python_ldap_return_type(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
+            })
+            .or_else(|| {
+                infer_summary_return_type(ssa, lang)
+                    .filter(|kind| lang != Lang::Python || !kind.is_ldap_connection())
+            })
+    });
 
     // Detect source_to_callback: internal source taint flowing to calls of
     // parameter functions (e.g., `fn apply(f) { let x = source(); f(x); }`).

@@ -7,6 +7,8 @@
 //! 4. Positive fixtures trigger expected patterns.
 //! 5. Negative fixtures do NOT trigger security patterns.
 
+mod common;
+
 use nyx_scanner::patterns::{self, PatternTier, Severity};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -293,6 +295,12 @@ fn rust_memory_patterns_match_every_path_spelling() {
         ),
         ("std::mem::zeroed();", "rs.memory.mem_zeroed"),
         ("mem::zeroed::<u64>();", "rs.memory.mem_zeroed"),
+        ("mem::transmute_copy(&value);", "rs.memory.transmute"),
+        ("::std::mem::transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "core::mem::transmute_copy::<[u8; 4], u32>(&value);",
+            "rs.memory.transmute",
+        ),
         ("std::ptr::read(p);", "rs.memory.ptr_read"),
         ("ptr::read_volatile::<u8>(p);", "rs.memory.ptr_read"),
         ("core::mem::forget(v);", "rs.memory.mem_forget"),
@@ -310,6 +318,11 @@ fn rust_memory_patterns_match_every_path_spelling() {
             "rs.memory.copy_nonoverlapping",
         ),
         ("other::transmute(y);", "rs.memory.transmute"),
+        ("decoder.transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "mem::transmute_copy_checked(&value);",
+            "rs.memory.transmute",
+        ),
         ("read(p);", "rs.memory.ptr_read"),
         ("forget(v);", "rs.memory.mem_forget"),
         ("zeroed();", "rs.memory.mem_zeroed"),
@@ -318,6 +331,139 @@ fn rust_memory_patterns_match_every_path_spelling() {
     ] {
         assert!(!hits(call).contains(id), "{call} must not match {id}");
     }
+}
+
+#[test]
+fn rust_transmute_copy_reports_standard_module_calls() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let cases = [
+        ("absolute", "mod std {}", "::std::mem", true),
+        ("qualified", "", "core::mem", true),
+        ("imported", "use core::mem;", "mem", true),
+        ("grouped", "use std::{mem, fmt};", "mem", true),
+        ("module_alias", "use core::{mem as memory};", "memory", true),
+        ("crate_alias", "use core as library;", "library::mem", true),
+        (
+            "alias_chain",
+            "use core as library; use library::mem as memory;",
+            "memory",
+            true,
+        ),
+        ("spaced", "", "core /* crate */ :: mem", true),
+        (
+            "raw_call",
+            "use r#core::r#mem as storage;",
+            "r#storage",
+            true,
+        ),
+        ("absolute_import", "mod std {} use ::std::mem;", "mem", true),
+        (
+            "absolute_group",
+            "mod std {} use ::{std::{mem}};",
+            "mem",
+            true,
+        ),
+        ("extern_core", "extern crate core;", "core::mem", true),
+        (
+            "extern_alias",
+            "extern crate core as library;",
+            "::library::mem",
+            true,
+        ),
+        (
+            "custom_alias",
+            "use crate::codec as r#core;",
+            "core::mem",
+            false,
+        ),
+        ("raw_glob", "use crate::aliases::{*};", "core::mem", false),
+        ("other", "mod other {}", "other", false),
+        ("trait_name", "trait mem {}", "mem", false),
+        (
+            "external_shadow",
+            "#![no_std] extern crate self as std;",
+            "::std::mem",
+            false,
+        ),
+        (
+            "cyclic",
+            "use second as first; use first as second;",
+            "first",
+            false,
+        ),
+        (
+            "conditional",
+            "#[cfg(feature=\"alt\")] use core::mem as memory;",
+            "memory",
+            false,
+        ),
+        (
+            "conditional_extern",
+            "#[cfg(feature = \"alt\")] extern crate core as library; #[cfg(not(feature = \"alt\"))] extern crate self as library;",
+            "::library::mem",
+            false,
+        ),
+        ("custom", "mod mem {}", "mem", false),
+        ("renamed", "use crate::custom as mem;", "mem", false),
+        ("nested", "mod std { pub mod mem {} }", "std::mem", false),
+        ("raw", "mod r#mem {}", "mem", false),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for (name, declarations, path, matched) in cases {
+        let file = format!("{name}.rs");
+        let source = format!(
+            "{declarations}\nfn read(word: &u32) -> u32 {{ unsafe {{ {path}::transmute_copy(word) }} }}"
+        );
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if matched {
+            expected.insert(file);
+        }
+    }
+    for (name, source, matched) in [
+        (
+            "generic_shadow",
+            "use core::mem; fn f<mem: Codec>(x: &u32) { mem::transmute_copy(x); }",
+            false,
+        ),
+        (
+            "outer_import",
+            "use std::mem; fn f<std>(x: &u32) -> u32 { unsafe { mem::transmute_copy::<u32, u32>(x) } }",
+            true,
+        ),
+        (
+            "block_qualifier",
+            "use core::mem as memory; fn f(x: &u32) { use crate::other as memory; memory::transmute_copy(x); }",
+            false,
+        ),
+        (
+            "inline_module",
+            "use core::mem as memory; mod local { fn f(x: &u32) { memory::transmute_copy(x); } }",
+            false,
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if matched {
+            expected.insert(file);
+        }
+    }
+    let mut config = common::test_config(AnalysisMode::Ast);
+    config.scanner.verify = false;
+    let actual = nyx_scanner::scan_no_index(dir.path(), &config)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.transmute")
+        .map(|d| {
+            Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected, actual);
 }
 
 #[test]
@@ -352,6 +498,129 @@ fn go_exec_command_needs_the_exec_package_operand() {
         "package main\nfunc f(h string) { app.Command(\"check\", h) }\n"
     ));
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
+}
+
+#[test]
+fn go_hardcoded_connection_values() {
+    for (value, expected) in [
+        ("redis://:copper42@cache.internal/2", true),
+        ("redis://:north@pine7@cache.internal:6380/3", true),
+        ("https://visitor@local@store.internal/", false),
+        ("https://worker:silv%40pine@[::1]:8443/app", true),
+        (
+            "host=db.internal dbname=inventory password='violet quartz'",
+            true,
+        ),
+        ("Server=srv;UID=reader;PWD=pine7;Database=books", true),
+        ("https://reader@store.internal:8443/path", false),
+        ("redis://:password@cache.internal", false),
+        ("https://user:pass%77ord@store.internal", false),
+        ("https://example.org/r?next=reader:pines7@data", false),
+        ("redis://:%s@cache.internal", false),
+        ("postgres://reader:pine7@", false),
+        ("host=dsn.internal password=%s", false),
+        ("host=notes.internal password=%[1]s", false),
+        ("host=notes.internal password=%04s", false),
+        ("host=notes.internal password=%.*s", false),
+        ("host=notes.internal password=fern%2", true),
+        ("https://viewer[broken]:cobalt49@data.invalid", false),
+        ("host=dsn.internal password=${DB_PASSWORD}", false),
+        ("reset password=pine7 user=admin", false),
+        ("password=pine7", false),
+        ("host=unit.invalid pwd=REPLACE_ME", false),
+        ("https://unit%not:seed74@unit.invalid", false),
+        ("https://a%40b:seed74@unit.invalid", true),
+        ("host=unit.invalid pwd=%UNIT_PASSWORD%", false),
+        ("host=db password=pine7 password=''", false),
+    ] {
+        let src = format!("package record\nfunc connection() {{ connect(`{value}`) }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/adapter.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|diag| diag.id == "go.secrets.hardcoded_key")
+                .count(),
+            usize::from(expected),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_decodes_source_before_reading_fields() {
+    for (stmt, expected) in [
+        (r#"read("host=unit.invalid password=\"\"")"#, false),
+        (r#"read("host=unit.invalid password=\"password\"")"#, false),
+        (r#"read("host=unit.invalid password=\"seed 74\"")"#, true),
+        (r#"read("host=unit.invalid password=\x24RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\044RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\u0024RUNTIME")"#, false),
+        (
+            r#"read("host=unit.invalid password=\U00000024RUNTIME")"#,
+            false,
+        ),
+        (r#"read(`https://u:%20s@unit.invalid`)"#, true),
+        (
+            r#"fmt.Sprintf(`https://u:%20s@unit.invalid`, value)"#,
+            false,
+        ),
+        (
+            r#"fmt.Sprintf(`https://%s:seed74@unit.invalid`, value)"#,
+            true,
+        ),
+    ] {
+        let src = format!("package record\nimport \"fmt\"\nfunc f() {{ {stmt} }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/transport.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings.iter().any(|d| d.id == "go.secrets.hardcoded_key"),
+            expected,
+            "{stmt}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_only_treats_std_fmt_format_slots_as_templates() {
+    let src = r#"package transport
+import render "fmt"
+type archive struct{}
+func (archive) Sprintf(raw string, n string) string { return raw }
+func format(n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func method(v archive, n string) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func shadow(render archive, n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
+type literal string
+func (s literal) Sprintf(n string) string { return string(s) }
+func methodExpression(n string) string { type render = literal; return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func nested(n string) {
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    {
+        render := archive{}
+        _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    }
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+}
+"#;
+    let findings = nyx_scanner::ast::bench_run_ast_queries(
+        src.as_bytes(),
+        Path::new("src/transport.go"),
+        &nyx_scanner::utils::config::Config::default(),
+    );
+    let mut lines: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id == "go.secrets.hardcoded_key")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [6, 7, 8, 11, 16]);
 }
 
 /// Each binding form of a hardcoded Go credential, next to its safe twin.

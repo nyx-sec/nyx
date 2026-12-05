@@ -646,6 +646,106 @@ fn rust_helper_that_may_return_its_input_is_still_a_sink_operand() {
 }
 
 #[test]
+fn rust_argument_of_constant_arm_helper_is_not_a_sink_operand() {
+    // Every arm of the helper's tail `if` or `match` is a constant, or a
+    // standard macro that never returns, so the request value passed to it
+    // never reaches the command.
+    let caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd"))).output();
+        }"#;
+    for helper in [
+        "fn program(mode: &str) -> &'static str { match mode { \"t\" => \"date\", _ => \"true\" } }",
+        "fn program(mode: &str) -> String {\n\
+             if mode.is_empty() { String::from(\"date\") } else { \"true\".to_string() }\n\
+         }",
+        "fn program(mode: &str) -> Option<&'static str> {\n\
+             if mode.len() > 8 { return None; }\n\
+             match mode { \"t\" => Some(\"date\"), \"u\" => Some(\"uptime\"), _ => unreachable!() }\n\
+         }",
+    ] {
+        let src = format!("use std::process::Command;\n{caller}\n{helper}\n");
+        let findings = rust_unguarded_sinks(src.as_bytes());
+        assert!(
+            findings.is_empty(),
+            "{helper}\nmust not be reported, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn rust_arm_helper_that_may_return_its_input_is_still_a_sink_operand() {
+    let caller = r#"
+        pub fn handle(req: &Request) {
+            let _ = Command::new(program(&req.param("cmd"))).output();
+        }"#;
+    for helper in [
+        // An arm returns the input, a copy of it or a local.
+        "fn program(mode: &str) -> &str { match mode { \"t\" => \"date\", _ => mode } }",
+        "fn program(mode: &str) -> String { if mode.is_empty() { \"date\".into() } else { mode.to_string() } }",
+        "fn program(mode: &str) -> &str { let d = \"date\"; if mode.is_empty() { d } else { \"true\" } }",
+        // An early return of the input before constant arms.
+        "fn program(mode: &str) -> &str {\n\
+             if mode.len() > 8 { return mode; }\n\
+             match mode { \"t\" => \"date\", _ => \"true\" }\n\
+         }",
+        // The file rebinds a diverging macro name to one that yields a value.
+        "macro_rules! unreachable { ($e:expr) => { $e } }\n\
+         fn program(mode: &str) -> &str { match mode { \"t\" => \"date\", _ => unreachable!(mode) } }",
+    ] {
+        let src = format!("use std::process::Command;\n{caller}\n{helper}\n");
+        assert!(
+            !rust_unguarded_sinks(src.as_bytes()).is_empty(),
+            "a request value passed to\n{helper}\nmust still be reported"
+        );
+    }
+}
+
+#[test]
+fn rust_constant_arm_helper_rejects_calls_with_unknown_results() {
+    let caller = r#"
+        use std::process::Command;
+        fn inspect(req: &Request) { let _selected = Command::new(choose(&req.param("shade"))); }"#;
+    for helper in [
+        r#"fn choose(v: &str) -> &str {
+            let Pick = || v;
+            if v.is_empty() { "blue" } else { Pick() }
+        }"#,
+        r#"fn r#Some(_: &str) -> String { load_saved() }
+        fn choose(v: &str) -> String {
+            save(v);
+            if v.is_empty() { "blue".to_string() } else { Some("green") }
+        }"#,
+        r#"fn choose(v: &str) -> &str {
+            store(v);
+            if v.is_empty() { "blue" } else { "green".read_store() }
+        }"#,
+        r#"macro_rules! maybe_return { ($e:expr) => {{ if !$e.is_empty() { return $e; } true }}; }
+        fn choose(v: &str) -> &str {
+            assert!(maybe_return!(v));
+            if v.is_empty() { "blue" } else { "green" }
+        }"#,
+        r#"include!("constructors.rs");
+        fn choose(v: &str) -> String {
+            save(v);
+            match v { "" => String::from("blue"), _ => String::from("green") }
+        }"#,
+        r#"use project::String;
+        fn choose(v: &str) -> String {
+            remember(v);
+            match v { "" => String::from("blue"), _ => String::from("green") }
+        }"#,
+        r#"fn choose(v: &str) -> Palette {
+            remember(v);
+            match v { "" => "blue".into(), _ => "green".into() }
+        }"#,
+    ] {
+        let src = format!("{caller}\n{helper}");
+        assert!(!rust_unguarded_sinks(src.as_bytes()).is_empty(), "{helper}");
+    }
+}
+
+#[test]
 fn rust_constant_helper_beside_other_operands_is_still_reported() {
     // The literal-returning call hides only what it encloses.
     let callers = [
@@ -4695,6 +4795,28 @@ fn go_error_fallthrough_lines(src: &[u8]) -> usize {
     .iter()
     .filter(|f| f.rule_id == "cfg-error-fallthrough")
     .count()
+}
+
+#[test]
+fn go_error_fallthrough_distinguishes_expected_recovery_from_unhandled_error() {
+    let source = br#"package sample
+import ("errors"; "os")
+func createMissing(path string, expected error) {
+    _, err := os.Stat(path)
+    if err != nil {
+        if !errors.Is(err, expected) { return }
+    } else { return }
+    os.Create(path)
+}
+func readUnchecked(path string, err error, disabled bool) {
+    if err != nil {
+        if disabled { return }
+    } else { return }
+    os.ReadFile(path)
+}
+"#;
+    let lines = error_fallthrough_file_lines(source, "go", go_lang());
+    assert_eq!(lines, vec![11]);
 }
 
 #[test]

@@ -30,6 +30,7 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
             | "cfg-resource-leak"
             | "cfg-error-fallthrough"
             | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     ) || id.starts_with("cfg-unreachable-")
 }
 
@@ -41,7 +42,10 @@ fn is_preproc_silenced_rule(id: &str) -> bool {
 fn is_preproc_whole_function_rule(id: &str) -> bool {
     matches!(
         id,
-        "state-double-close" | "state-use-after-close" | "cfg-buffer-overflow"
+        "state-double-close"
+            | "state-use-after-close"
+            | "cfg-buffer-overflow"
+            | "cfg-buffer-underwrite"
     )
 }
 
@@ -277,6 +281,86 @@ impl ParsedFile<'_> {
             callee_bodies,
             cross_package_imports_ref,
         );
+        if caller_lang == Lang::Rust {
+            let inherited_format = std::cell::LazyCell::new(|| {
+                super::rust_format_scope::inherits_format(self.source.path, scan_root)
+            });
+            let consumed = std::cell::LazyCell::new(|| {
+                let mut sites = std::collections::HashSet::new();
+                for finding in &taint_results {
+                    for cap in [Cap::SQL_QUERY, Cap::HTML_ESCAPE, Cap::OPEN_REDIRECT] {
+                        if finding.effective_sink_caps.contains(cap) {
+                            let source = finding.source_span.unwrap_or_else(|| {
+                                self.file_cfg.body(finding.body_id).graph[finding.source]
+                                    .classification_span()
+                                    .0
+                            });
+                            sites.insert((finding.body_id, source, cap.bits()));
+                        }
+                    }
+                }
+                sites
+            });
+            for (body, candidate) in self
+                .file_cfg
+                .bodies
+                .iter()
+                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
+            {
+                // The candidate body has a single request read and one use of
+                // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                if consumed.contains(&(
+                    body.meta.id,
+                    candidate.source,
+                    candidate.kind.capability().bits(),
+                )) || !candidate.confirmed(global_summaries, &namespace)
+                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                        && *inherited_format)
+                {
+                    continue;
+                }
+                let location = |offset, kind: &str| {
+                    let point = byte_offset_to_point(&self.source.tree, offset);
+                    SpanEvidence {
+                        path: self.source.file_path_str.to_string(),
+                        line: (point.row + 1) as u32,
+                        col: (point.column + 1) as u32,
+                        kind: kind.to_owned(),
+                        snippet: None,
+                    }
+                };
+                let construction = location(candidate.construction, "construction");
+                out.push(Diag {
+                    path: construction.path.clone(),
+                    line: construction.line as usize,
+                    col: construction.col as usize,
+                    id: candidate.kind.id().to_owned(),
+                    severity: crate::patterns::Severity::Medium,
+                    category: FindingCategory::Security,
+                    message: Some(candidate.kind.message().to_owned()),
+                    confidence: Some(crate::evidence::Confidence::Medium),
+                    evidence: Some(Evidence {
+                        source: Some(location(candidate.source, "source")),
+                        sink: Some(construction),
+                        ..Default::default()
+                    }),
+                    path_validated: false,
+                    guard_kind: None,
+                    labels: Vec::new(),
+                    rank_score: None,
+                    rank_reason: None,
+                    exposure: None,
+                    suppressed: false,
+                    suppression: None,
+                    triage_state: "open".into(),
+                    triage_note: String::new(),
+                    rollup: None,
+                    finding_id: String::new(),
+                    alternative_finding_ids: Vec::new(),
+                    stable_hash: 0,
+                });
+            }
+        }
         // Drain the path-safe-suppressed sink-span set published by the
         // SSA taint engine.  Used below by the state-analysis pass to
         // suppress `state-unauthed-access` on sinks the taint engine has
@@ -502,6 +586,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }
@@ -695,6 +780,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }

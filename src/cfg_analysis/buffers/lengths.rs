@@ -191,7 +191,8 @@ enum Role<'t> {
 }
 
 #[derive(Default)]
-struct MacroUses<'t, 'c> {
+struct FileNames<'t, 'c> {
+    declared_types: HashSet<&'c str>,
     words: HashSet<&'c str>,
     directives: HashMap<&'c str, Vec<Node<'t>>>,
 }
@@ -202,7 +203,8 @@ pub(super) struct Lengths<'t, 'c> {
     /// The body has a lambda, which can capture any local by reference.
     has_lambda: bool,
     idents: OnceCell<HashMap<&'c str, Vec<Node<'t>>>>,
-    macros: OnceCell<MacroUses<'t, 'c>>,
+    first_macro: OnceCell<Option<usize>>,
+    macros: OnceCell<FileNames<'t, 'c>>,
     solved: RefCell<HashMap<usize, Option<Rc<Solved<'t>>>>>,
     busy: RefCell<HashSet<usize>>,
 }
@@ -382,6 +384,7 @@ impl<'t, 'c> Lengths<'t, 'c> {
             has_lambda,
             idents: OnceCell::new(),
             macros: OnceCell::new(),
+            first_macro: OnceCell::new(),
             solved: RefCell::new(HashMap::new()),
             busy: RefCell::new(HashSet::new()),
         }
@@ -408,11 +411,26 @@ impl<'t, 'c> Lengths<'t, 'c> {
 
     /// Identifiers macro bodies of the file use.  A macro naming a local
     /// can write it where the function body shows no write.
-    fn macros(&self, root: Node<'t>) -> &MacroUses<'t, 'c> {
+    fn macros(&self, root: Node<'t>) -> &FileNames<'t, 'c> {
         self.macros.get_or_init(|| {
-            let mut out = MacroUses::default();
+            let mut out = FileNames::default();
             let mut stack = vec![root];
             while let Some(n) = stack.pop() {
+                let declared = match n.kind() {
+                    "type_definition" => {
+                        let mut cursor = n.walk();
+                        for name in n.children_by_field_name("declarator", &mut cursor) {
+                            out.declared_types.insert(self.text(name));
+                        }
+                        None
+                    }
+                    "alias_declaration" | "class_specifier" | "struct_specifier"
+                    | "union_specifier" | "enum_specifier" => n.child_by_field_name("name"),
+                    _ => None,
+                };
+                if let Some(name) = declared {
+                    out.declared_types.insert(self.text(name));
+                }
                 if matches!(n.kind(), "preproc_def" | "preproc_function_def") {
                     if let Some(id) = n.child_by_field_name("name") {
                         out.directives.entry(self.text(id)).or_default().push(n);
@@ -480,6 +498,60 @@ impl<'t, 'c> Lengths<'t, 'c> {
             }
         }
         Some(certain)
+    }
+
+    pub(super) fn declares_type(&self, root: Node<'t>, name: &str) -> bool {
+        self.macros(root).declared_types.contains(name)
+    }
+
+    /// A macro expansion before the store can hide a pointer reassignment
+    /// or an early loop exit, even when it takes no arguments.
+    pub(super) fn macro_can_precede(
+        &self,
+        root: Node<'t>,
+        body: Node<'t>,
+        store: Node<'t>,
+    ) -> bool {
+        self.first_macro
+            .get_or_init(|| {
+                let directives = &self.macros(root).directives;
+                if directives.is_empty() {
+                    return None;
+                }
+                let mut earliest = None;
+                let mut stack = vec![body];
+                while let Some(site) = stack.pop() {
+                    if site.child_count() != 0 {
+                        stack.extend(site.children(&mut site.walk()));
+                        continue;
+                    }
+                    let name = self.text(site);
+                    if directives.contains_key(name)
+                        && self.redefined_unless(root, site, name, |_| false)
+                    {
+                        let mut pos = site.start_byte();
+                        let mut ancestor = site.parent();
+                        while let Some(n) = ancestor {
+                            if n.id() == body.id() {
+                                break;
+                            }
+                            if matches!(
+                                n.kind(),
+                                "for_statement"
+                                    | "while_statement"
+                                    | "do_statement"
+                                    | "for_range_loop"
+                            ) {
+                                pos = n.start_byte();
+                            }
+                            ancestor = n.parent();
+                        }
+                        earliest = Some(earliest.map_or(pos, |old: usize| old.min(pos)));
+                    }
+                }
+                earliest
+            })
+            .is_some_and(|pos| pos < store.end_byte())
     }
 
     /// Whether the library spelling can expand to something else at this call.

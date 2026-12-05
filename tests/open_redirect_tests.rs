@@ -530,3 +530,364 @@ fn rust_actix_content_type_header_clean() {
 fn rust_actix_location_header_chained_finish_fires() {
     assert_unsafe("rust", "unsafe_actix_location_chained.rs");
 }
+
+#[test]
+fn go_location_response_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "found",
+            r#"w.Header().Set("Location", value); w.WriteHeader(web.StatusFound)"#,
+            true,
+            true,
+        ),
+        (
+            "alias",
+            r#"out := w; status := web.StatusTemporaryRedirect; out.Header().Add(`lOcAtIoN`, value); w.WriteHeader(status)"#,
+            true,
+            true,
+        ),
+        (
+            "guard",
+            r#"if value == "" { web.Error(w, "missing", 400); return }; w.Header().Set("Location", value); w.WriteHeader(303)"#,
+            true,
+            true,
+        ),
+        (
+            "headers_before_and_after",
+            r#"w.Header().Set("Vary", "Origin"); w.Header().Set("Location", value); w.Header().Set("Cache-Control", "no-cache"); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "replace",
+            r#"w.Header().Set("Location", "/fixed"); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "duplicate",
+            r#"w.Header().Set("Location", "/fixed"); w.Header().Add("location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "deleted_first",
+            r#"w.Header().Set("Location", "/fixed"); w.Header().Del("Location"); w.Header().Add("location", value); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "hints",
+            r#"w.WriteHeader(web.StatusEarlyHints); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "switching",
+            r#"w.WriteHeader(web.StatusSwitchingProtocols); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "header_alias",
+            r#"header := w.Header(); copy := header; copy.Set("Location", value); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "map_overwrite",
+            r#"header := w.Header(); w.Header().Set("Location", value); header["Location"] = []string{"/fixed"}; w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "arm",
+            r#"if value != "" { w.Header().Set("Location", value); w.WriteHeader(302) }"#,
+            true,
+            true,
+        ),
+        (
+            "nested_source",
+            r#"w.Header().Set("Location", r.FormValue("/choices/"+value)); w.WriteHeader(302)"#,
+            true,
+            true,
+        ),
+        (
+            "created",
+            r#"w.Header().Set("Location", value); w.WriteHeader(web.StatusCreated)"#,
+            false,
+            true,
+        ),
+        (
+            "ok",
+            r#"w.Header().Set("Location", value); w.WriteHeader(200)"#,
+            false,
+            true,
+        ),
+        (
+            "cache",
+            r#"w.Header().Set("Location", value); w.WriteHeader(304)"#,
+            false,
+            true,
+        ),
+        (
+            "late",
+            r#"w.WriteHeader(200); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "written",
+            r#"out := w; out.Write(nil); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "closure",
+            r#"func() { if value != "" { w.WriteHeader(201); return } }(); w.Header().Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "mutated",
+            r#"code := 303; code++; w.Header().Set("Location", value); w.WriteHeader(code)"#,
+            false,
+            true,
+        ),
+        (
+            "request",
+            r#"r.Header.Set("Location", value); w.WriteHeader(302)"#,
+            false,
+            false,
+        ),
+        (
+            "other",
+            r#"w.Header().Set("X-Bookmark", value); w.WriteHeader(301)"#,
+            false,
+            true,
+        ),
+        (
+            "key",
+            r#"w.Header().Set(value, "/home"); w.WriteHeader(301)"#,
+            false,
+            false,
+        ),
+        (
+            "custom",
+            r#"custom.Header().Set("Location", value); custom.WriteHeader(307)"#,
+            false,
+            true,
+        ),
+        (
+            "different",
+            r#"w.Header().Set("Location", value); other.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+        (
+            "fixed",
+            r#"w.Header().Set("Location", "/articles/"+value); w.WriteHeader(308)"#,
+            false,
+            true,
+        ),
+        (
+            "local",
+            r#"dest := "https://example.org/items/"+value; w.Header().Set("Location", dest); w.WriteHeader(302)"#,
+            false,
+            true,
+        ),
+    ];
+    for (name, body, _, _) in &cases {
+        let src = format!(
+            r#"package handlers
+import web "net/http"
+func route_{name}(w web.ResponseWriter, r *web.Request, other web.ResponseWriter, custom interface {{ Header() web.Header; WriteHeader(int) }}) {{
+    value := r.FormValue("bookmark")
+    {body}
+}}
+"#
+        );
+        std::fs::write(dir.path().join(format!("{name}.go")), src).unwrap();
+    }
+    let findings = scan_dir(dir.path());
+    for (name, _, redirect, header) in cases {
+        let file = format!("{name}.go");
+        for (prefix, expected) in [(RULE_PREFIX, redirect), ("taint-header-injection", header)] {
+            let reported = findings
+                .iter()
+                .any(|d| Path::new(&d.path).ends_with(&file) && d.id.starts_with(prefix));
+            assert_eq!(reported, expected, "{file} {prefix}");
+        }
+    }
+}
+
+#[test]
+fn go_location_request_url_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("clean", "copied.Path = path.Clean(p)", false),
+        ("clean_helper", "copied.Path = tidy(p)", false),
+        ("raw_path", "copied.Path = p", true),
+        (
+            "host",
+            r#"copied.Path = tidy(p); copied.Host = r.FormValue("site")"#,
+            true,
+        ),
+        (
+            "scheme",
+            r#"copied.Path = tidy(p); copied.Scheme = r.FormValue("scheme")"#,
+            true,
+        ),
+        ("unchecked_return", "copied.Path = partlyClean(p)", true),
+    ];
+    for (name, body, _) in cases {
+        let source = format!(
+            r#"package routes
+import ("net/http"; "path")
+func tidy(p string) string {{
+    if p == "" {{ return "/" }}
+    out := path.Clean(p)
+    if p[len(p)-1] == '/' && out != "/" {{ out += "/" }}
+    return out
+}}
+func partlyClean(p string) string {{
+    if len(p) < 12 {{ return p }}
+    return path.Clean(p)
+}}
+func route_{name}(w http.ResponseWriter, r *http.Request) {{
+    p := r.URL.Path
+    copied := *r.URL
+    {body}
+    location := copied.String()
+    w.Header().Set("Location", location)
+    w.WriteHeader(302)
+}}
+"#
+        );
+        std::fs::write(dir.path().join(format!("{name}.go")), source).unwrap();
+    }
+    let findings = scan_dir(dir.path());
+    for (name, _, redirect) in cases {
+        let file = format!("{name}.go");
+        for (prefix, expected) in [(RULE_PREFIX, redirect), ("taint-header-injection", true)] {
+            let reported = findings
+                .iter()
+                .any(|d| Path::new(&d.path).ends_with(&file) && d.id.starts_with(prefix));
+            assert_eq!(reported, expected, "{file} {prefix}");
+        }
+    }
+}
+
+#[test]
+fn go_forwarded_returns_use_the_callees_value() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("routes.go"),
+        r#"package site
+import "net/http"
+func fixed(input string) string { return "/help" }
+func echo(input string) string { return input }
+func forwardFixed(input string) string { return fixed(input) }
+func forwardEcho(input string) string { return (echo(input)) }
+func compound(input string) string { return input + fixed(input) }
+func page(w http.ResponseWriter,r *http.Request) {
+    user:=r.URL.Query().Get("target")
+    a:=forwardFixed(user)
+    http.Redirect(w,r,a,http.StatusFound)
+    b:=forwardEcho(user)
+    http.Redirect(w,r,b,http.StatusFound)
+    c:=compound(user)
+    http.Redirect(w,r,c,http.StatusFound)
+}
+"#,
+    )
+    .unwrap();
+    let found =
+        common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full)
+            .into_iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.line)
+            .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(found, [13, 15].into_iter().collect());
+}
+
+#[test]
+fn go_forwarded_returns_prove_the_callee_before_dropping_inputs() {
+    let cases = [
+        (
+            "parameter",
+            r#"func choose(x string) string { return "/help" }
+func copyValue(x string) string { return x }
+func route(x string, choose func(string) string) string { return choose(x) }"#,
+            "route(raw, copyValue)",
+            true,
+        ),
+        (
+            "local",
+            r#"func choose(x string) string { return "/help" }
+func route(x string) string {
+    choose := func(v string) string { return v }
+    return choose(x)
+}"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "deferred",
+            r#"func choose(x string) (out string) {
+    defer func() { out = x }()
+    return "/help"
+}
+func route(x string) string { return choose(x) }"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "deferred forwarder",
+            r#"func leaf(x string) string { return "/help" }
+func route(x string) (out string) {
+    defer func() { out = x }()
+    return leaf(x)
+}"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "variadic chain",
+            r#"func leaf(values ...string) (string) { return "/help" }
+func forward(x string) string { return leaf("/docs", x) }
+func route(x string) string { return forward(x) }"#,
+            "route(raw)",
+            false,
+        ),
+    ];
+    for (name, helpers, call, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            r#"package site
+import "net/http"
+{helpers}
+func page(w http.ResponseWriter, r *http.Request) {{
+    raw := r.URL.Query().Get("target")
+    destination := {call}
+    http.Redirect(w, r, destination, http.StatusFound)
+}}"#
+        );
+        let sink = source
+            .lines()
+            .position(|line| line.contains("http.Redirect"))
+            .unwrap()
+            + 1;
+        std::fs::write(dir.path().join("routes.go"), source).unwrap();
+        let found =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        assert_eq!(
+            found
+                .iter()
+                .any(|d| d.id.starts_with("taint-open-redirect") && d.line == sink),
+            expected,
+            "{name}"
+        );
+    }
+}

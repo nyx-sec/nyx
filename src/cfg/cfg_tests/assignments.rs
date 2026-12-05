@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn c_variadic_sibling_call_preserves_argument_positions() {
+    let src = b"int report(char *left, char *right, char *next) {
+        int status = inspect(left, right) || fallback(next, 0, 1);
+        return status;
+    }";
+    for (lang, grammar) in [
+        ("c", Language::from(tree_sitter_c::LANGUAGE)),
+        ("cpp", Language::from(tree_sitter_cpp::LANGUAGE)),
+    ] {
+        let (graph, _) = parse_and_build(src, lang, grammar);
+        let call = graph
+            .node_weights()
+            .find(|n| n.call.callee.as_deref() == Some("inspect"))
+            .unwrap();
+        assert_eq!(call.call.arg_uses, [vec!["left"], vec!["right"]]);
+    }
+}
+
+#[test]
 fn c_function_extracts_param_names() {
     let src = b"void handle_command(int cmd, char *arg) { }";
     let ts_lang = Language::from(tree_sitter_c::LANGUAGE);

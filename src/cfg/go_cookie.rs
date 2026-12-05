@@ -1,6 +1,7 @@
 //! The input confined to the Value field of a Go Set-Cookie write.
 
 use super::fast_kind::FastKind;
+use super::go_http::{header_write, only_child, selector_call, string_literal, two_children};
 use super::go_import_binding;
 use super::nested_calls::GoCookieValue;
 use tree_sitter::Node;
@@ -9,18 +10,8 @@ use tree_sitter::Node;
 /// payload, possibly with a fixed attribute suffix. The immediately preceding
 /// declaration creates the cookie, leaving no intervening mutation or escape.
 pub(super) fn serialized_value(sink: Node, code: &[u8]) -> Option<GoCookieValue> {
-    let (header, method) = selector_call(sink, code)?;
-    if !matches!(method, "Set" | "Add") {
-        return None;
-    }
-    let (writer, "Header") = selector_call(header, code)? else {
-        return None;
-    };
-    let [key, payload] = two_children(sink.child_by_field_name("arguments")?)?;
-    if header.child_by_field_name("arguments")?.named_child_count() != 0
-        || !string_literal(key, code)?.eq_ignore_ascii_case("Set-Cookie")
-        || writer.fkind() != "identifier"
-    {
+    let (writer, key, payload) = header_write(sink, code)?;
+    if !key.eq_ignore_ascii_case("Set-Cookie") {
         return None;
     }
     let statement = sink.parent()?;
@@ -219,41 +210,4 @@ fn serialized_payload<'n>(expr: Node<'n>, code: &[u8]) -> Option<Node<'n>> {
         }
         _ => None,
     }
-}
-
-fn selector_call<'n, 'c>(call: Node<'n>, code: &'c [u8]) -> Option<(Node<'n>, &'c str)> {
-    if call.fkind() != "call_expression" {
-        return None;
-    }
-    let sel = call.child_by_field_name("function")?;
-    if sel.fkind() != "selector_expression" {
-        return None;
-    }
-    Some((
-        sel.child_by_field_name("operand")?,
-        sel.child_by_field_name("field")?.utf8_text(code).ok()?,
-    ))
-}
-
-fn string_literal<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
-    let text = node.utf8_text(code).ok()?;
-    let quote = match node.fkind() {
-        "interpreted_string_literal" if !text.contains('\\') => '"',
-        "raw_string_literal" => '`',
-        _ => return None,
-    };
-    text.strip_prefix(quote)?.strip_suffix(quote)
-}
-
-fn only_child(node: Node) -> Option<Node> {
-    (node.named_child_count() == 1)
-        .then(|| node.named_child(0))
-        .flatten()
-}
-
-fn two_children(node: Node) -> Option<[Node; 2]> {
-    if node.named_child_count() != 2 {
-        return None;
-    }
-    Some([node.named_child(0)?, node.named_child(1)?])
 }

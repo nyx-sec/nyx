@@ -2,7 +2,7 @@ use crate::cfg::blocks::push_pass_node;
 use crate::cfg::context::fn_dfs_index;
 use crate::cfg::file::ternary_split_lang;
 use crate::cfg::language::ruby::mark_implicit_return;
-use crate::cfg::language::rust_returns::mark_literal_tail_return;
+use crate::cfg::language::rust_returns::mark_tail_returns;
 use crate::cfg::language::rust_value_branch::{define_value_arm_tails, value_branch_binding};
 use crate::cfg::language::spring::try_lower_spring_redirect_return;
 use crate::cfg::lower::calls::{apply_arg_source_bindings, pre_emit_nested_sinks};
@@ -137,6 +137,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             let is_unless = ast.fkind() == "unless";
 
             // Determine true/false exit sets for wiring branches.
+            let condition_start = g.node_count();
             let (true_exits, false_exits) = if has_short_circuit {
                 let cond_ast = cond_subtree.unwrap();
                 build_condition_chain(
@@ -314,6 +315,13 @@ pub(in crate::cfg) fn build_sub<'a>(
                 vec![pass]
             };
 
+            crate::cfg::lower::control_flow::record_if_arms(
+                g,
+                condition_start,
+                then_first_node,
+                else_first_node,
+                is_unless,
+            );
             // Frontier = union of both branches
             then_exits.into_iter().chain(else_exits).collect()
         }
@@ -1118,7 +1126,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
 
             let is_anon = is_anon_fn_name(&fn_name);
-            let param_meta = extract_param_meta(ast, lang, code);
+            let (param_meta, variadic_min_arity) = params::function_signature(ast, lang, code);
             let param_count = param_meta.len();
             let param_names: Vec<String> = param_meta.iter().map(|(n, _, _)| n.clone()).collect();
             let param_types: Vec<Option<crate::ssa::type_facts::TypeKind>> =
@@ -1228,6 +1236,9 @@ pub(in crate::cfg) fn build_sub<'a>(
                 next_body_id,
                 fn_body_id,
             );
+            let returned_request_text = (lang == "rust")
+                .then(|| crate::cfg::rust_returned_text::returned_text(ast, code))
+                .flatten();
             drop(receiver_aliases);
 
             // An expression body (`() => fs.createReadStream(p)`,
@@ -1241,7 +1252,14 @@ pub(in crate::cfg) fn build_sub<'a>(
                 mark_implicit_return(&mut fn_graph, body_ast, &body_exits, lang, code);
             }
             if lang == "rust" {
-                mark_literal_tail_return(&mut fn_graph, body_ast, &body_exits, code);
+                mark_tail_returns(
+                    &mut fn_graph,
+                    fn_exit,
+                    body_ast,
+                    &body_exits,
+                    &param_names,
+                    code,
+                );
             }
 
             // ── 3) Wire exits to Exit node ────────────────────────────────────
@@ -1295,7 +1313,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                         DataLabel::Sink(bits) => {
                             fn_sink_bits |= bits;
                             for u in &info.taint.uses {
-                                if let Some(pos) = param_names.iter().position(|p| p == u)
+                                if crate::cfg::summaries::reads_sink_operand(info, lang, bits, u)
+                                    && let Some(pos) = param_names.iter().position(|p| p == u)
                                     && !tainted_sink_params.contains(&pos)
                                 {
                                     tainted_sink_params.push(pos);
@@ -1392,7 +1411,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                 Some(param_count),
                 fn_disambig,
                 fn_kind,
-            );
+            )
+            .with_variadic_min_arity(variadic_min_arity);
             let body_func_key = key.clone();
             summaries.insert(
                 key,
@@ -1446,6 +1466,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             };
             bodies.push(BodyCfg {
                 meta: BodyMeta {
+                    returned_request_text,
                     id: fn_body_id,
                     kind: if is_anon {
                         BodyKind::AnonymousFunction
@@ -1490,6 +1511,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             if lang == "rust"
                 && let Some(value) = value_branch_binding(ast, code)
             {
+                let first_arm_node = g.node_count();
                 let exits = build_sub(
                     value.expr,
                     preds,
@@ -1508,7 +1530,7 @@ pub(in crate::cfg) fn build_sub<'a>(
                     next_body_id,
                     current_body_id,
                 );
-                define_value_arm_tails(g, &exits, &value, code);
+                define_value_arm_tails(g, first_arm_node, &exits, &value, code);
                 return exits;
             }
 
@@ -1703,7 +1725,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             let tail = if never_returns {
                 node
             } else {
-                split_rmw_call(g, node, ast, lang, code)
+                split_rmw_call(g, node, ast, lang, code, analysis_rules)
             };
 
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
@@ -1924,7 +1946,7 @@ pub(in crate::cfg) fn build_sub<'a>(
             apply_arg_source_bindings(g, n, &[], &rhs_sources);
             connect_all(g, &effective_preds, n, EdgeKind::Seq);
             // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
-            let n = split_rmw_call(g, n, ast, lang, code);
+            let n = split_rmw_call(g, n, ast, lang, code, analysis_rules);
             // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
             // (Phase 06): chained after the assignment for shapes like
             // `const el = <div .../>`. No-op when no matching JSX descendant

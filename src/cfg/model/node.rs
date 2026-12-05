@@ -35,6 +35,13 @@ pub struct AstMeta {
     pub enclosing_func: Option<String>,
 }
 
+/// Whether the match pattern tests the local itself or a standard string method on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LiteralArmValue {
+    Scalar,
+    StringReceiver,
+}
+
 /// What a C / C++ assignment's value is, for the resource passes: whether it
 /// copies a whole handle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -147,8 +154,19 @@ pub struct PythonLdapSearch {
     pub arguments_unknown: bool,
 }
 
+/// Contiguous CFG node ranges emitted while lowering the two arms of an if.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IfArms {
+    pub then_start: u32,
+    pub else_start: u32,
+    pub end: u32,
+    pub unless: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
     pub call: CallMeta,
     pub taint: TaintMeta,
@@ -249,6 +267,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
+    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
     /// integer-arithmetic + comparison expression tree, when the whole
     /// condition is built only from integer literals, identifiers, arithmetic
@@ -309,6 +330,11 @@ pub struct NodeInfo {
     /// node's single CFG predecessor (the call node).
     #[serde(default)]
     pub rmw_rhs_from_pred: bool,
+    /// On a Rust function exit, fall-through can return an unmodeled value
+    /// from an opaque macro, error propagation, or a shadowed tail binding.
+    /// Keep this exit in its own SSA block so its implicit return is unknown.
+    #[serde(default)]
+    pub rust_unknown_tail_return: bool,
     /// Return node that leaves its function through the `finally` / `ensure`
     /// clause of an enclosing try.  It keeps one Seq edge into the clause's
     /// early-exit copy instead of the usual edge to the function exit, and
@@ -392,6 +418,18 @@ pub struct NodeInfo {
     /// transfer reads it.
     #[serde(default)]
     pub format_path_root: Option<String>,
+    /// Rust format of a trusted directory followed by one checked string operand.
+    #[serde(default)]
+    pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    /// On a Rust entry, an explicitly declared standard string return.
+    #[serde(default)]
+    pub declares_string_return: bool,
+    /// An inherent Rust method returns request field text or stores its text argument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_forwards_text: bool,
+    /// A string-preserving constructor stores its argument as the response body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_stores_response_body: bool,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by
@@ -508,6 +546,9 @@ pub struct NodeInfo {
     /// a Rust format-macro sink, so non-format nodes are unperturbed.
     #[serde(default)]
     pub format_macro_method_idents: Vec<String>,
+    /// Direct standard format macro with a plain placeholder and one named operand.
+    #[serde(default)]
+    pub plain_rust_format_macro: bool,
 
     /// Go map-membership lookup bound to a boolean result: `_, ok := m[k]`,
     /// `v, ok := m[k]`, or `ok := m[k]` on a `map[K]bool`.  Lets the taint
@@ -626,6 +667,22 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn arg_propagation(
+        &self,
+        lang: &str,
+        callee: &str,
+    ) -> Option<&'static crate::labels::ArgPropagation> {
+        let prop = crate::labels::arg_propagation(lang, callee)?;
+        let format = self.call.c_va_format.filter(|_| {
+            self.call
+                .callee
+                .as_deref()
+                .and_then(|name| name.rsplit("::").next())
+                .is_some_and(|name| name.eq_ignore_ascii_case(prop.callee))
+        });
+        crate::labels::format_builder_at(prop, format)
+    }
+
     pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
         self.taint
             .labels

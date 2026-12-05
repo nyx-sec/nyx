@@ -3,7 +3,7 @@ use crate::cfg::context::fn_dfs_index;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::language::ruby::mark_implicit_return;
 #[cfg(not(feature = "dynamic"))]
-use crate::cfg::language::rust_returns::mark_literal_tail_return;
+use crate::cfg::language::rust_returns::mark_tail_returns;
 #[cfg(not(feature = "dynamic"))]
 use crate::cfg::lower::calls::awaited_call;
 #[cfg(not(feature = "dynamic"))]
@@ -112,7 +112,7 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     };
 
     let is_anon = is_anon_fn_name(&fn_name);
-    let param_meta = extract_param_meta(ast, lang, code);
+    let (param_meta, variadic_min_arity) = params::function_signature(ast, lang, code);
     let param_count = param_meta.len();
     let param_names: Vec<String> = param_meta.iter().map(|(n, _, _)| n.clone()).collect();
     let param_types: Vec<Option<crate::ssa::type_facts::TypeKind>> =
@@ -225,6 +225,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     );
     drop(params_scope);
     drop(catching_scope);
+    let returned_request_text = (lang == "rust")
+        .then(|| crate::cfg::rust_returned_text::returned_text(ast, code))
+        .flatten();
     drop(receiver_aliases);
 
     // An expression body (`() => fs.createReadStream(p)`,
@@ -245,7 +248,14 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         mark_implicit_return(&mut fn_graph, returned, &body_exits, lang, code);
     }
     if lang == "rust" {
-        mark_literal_tail_return(&mut fn_graph, body_ast, &body_exits, code);
+        mark_tail_returns(
+            &mut fn_graph,
+            fn_exit,
+            body_ast,
+            &body_exits,
+            &param_names,
+            code,
+        );
     }
 
     // ── 3) Wire exits to Exit node ────────────────────────────────────
@@ -313,7 +323,8 @@ pub(in crate::cfg) fn build_function_arm<'a>(
                 DataLabel::Sink(bits) => {
                     fn_sink_bits |= bits;
                     for u in &info.taint.uses {
-                        if let Some(pos) = param_names.iter().position(|p| p == u)
+                        if crate::cfg::summaries::reads_sink_operand(info, lang, bits, u)
+                            && let Some(pos) = param_names.iter().position(|p| p == u)
                             && !tainted_sink_params.contains(&pos)
                         {
                             tainted_sink_params.push(pos);
@@ -410,7 +421,8 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         Some(param_count),
         fn_disambig,
         fn_kind,
-    );
+    )
+    .with_variadic_min_arity(variadic_min_arity);
     let body_func_key = key.clone();
     summaries.insert(
         key,
@@ -474,6 +486,7 @@ pub(in crate::cfg) fn build_function_arm<'a>(
     };
     bodies.push(BodyCfg {
         meta: BodyMeta {
+            returned_request_text,
             id: fn_body_id,
             kind: if is_anon {
                 BodyKind::AnonymousFunction

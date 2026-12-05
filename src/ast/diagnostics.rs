@@ -274,11 +274,43 @@ pub(super) fn build_taint_diag(
             let step_byte = cfg_graph[raw.cfg_node].classification_span().0;
             let point = byte_offset_to_point(tree, step_byte);
             let snippet = extract_line_snippet(src, step_byte);
-            let callee = cfg_graph[raw.cfg_node].call.callee.clone();
-            let function = cfg_graph[raw.cfg_node].ast.enclosing_func.clone();
+            let info = &cfg_graph[raw.cfg_node];
+            let callee = info.call.callee.clone();
+            // A staged JS source is classified at the writer while its CFG
+            // node belongs to the reader. Attribute the displayed step to the writer.
+            let writer = matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                && info
+                    .call
+                    .callee_span
+                    .is_some_and(|(start, end)| start < info.ast.span.0 || end > info.ast.span.1);
+            let (function, kind) = if writer {
+                let origin = tree
+                    .root_node()
+                    .named_descendant_for_byte_range(step_byte, step_byte);
+                let function = std::iter::successors(origin, |node| node.parent())
+                    .find(|node| {
+                        matches!(
+                            node.kind(),
+                            "function_declaration" | "function_expression" | "arrow_function"
+                        )
+                    })
+                    .and_then(|node| {
+                        node.child_by_field_name("name").or_else(|| {
+                            let parent = node.parent()?;
+                            (parent.kind() == "variable_declarator")
+                                .then(|| parent.child_by_field_name("name"))
+                                .flatten()
+                        })
+                    })
+                    .and_then(|node| node.utf8_text(src).ok())
+                    .map(str::to_owned);
+                (function, crate::evidence::FlowStepKind::Source)
+            } else {
+                (info.ast.enclosing_func.clone(), raw.op_kind.clone())
+            };
             FlowStep {
                 step: (i + 1) as u32,
-                kind: raw.op_kind.clone(),
+                kind,
                 file: file_path_owned.clone(),
                 line: (point.row + 1) as u32,
                 col: (point.column + 1) as u32,
@@ -500,6 +532,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::SSTI,
         crate::labels::Cap::XXE,
         crate::labels::Cap::PROTOTYPE_POLLUTION,
+        crate::labels::Cap::TRUST_BOUNDARY,
         crate::labels::Cap::NOSQL_QUERY,
     ]
     .iter()
@@ -580,6 +613,7 @@ pub(super) fn build_taint_diag(
         crate::labels::Cap::SSTI,
         crate::labels::Cap::XXE,
         crate::labels::Cap::PROTOTYPE_POLLUTION,
+        crate::labels::Cap::TRUST_BOUNDARY,
         crate::labels::Cap::NOSQL_QUERY,
     ]
     .iter()

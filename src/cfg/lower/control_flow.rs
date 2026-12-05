@@ -48,6 +48,28 @@ pub(in crate::cfg) fn try_lower_html_return(
     try_lower_spring_html_return(ast, preds, g, lang, code, enclosing_func, call_ordinal)
 }
 
+/// A decomposed condition has several If nodes, all testing the same statement.
+pub(in crate::cfg) fn record_if_arms(
+    g: &mut Cfg,
+    condition_start: usize,
+    then_start: NodeIndex,
+    else_start: NodeIndex,
+    unless: bool,
+) {
+    let arms = crate::cfg::model::node::IfArms {
+        then_start: then_start.index() as u32,
+        else_start: else_start.index() as u32,
+        end: g.node_count() as u32,
+        unless,
+    };
+    for index in condition_start..then_start.index() {
+        let node = &mut g[NodeIndex::new(index)];
+        if node.kind == StmtKind::If {
+            node.if_arms = Some(Box::new(arms));
+        }
+    }
+}
+
 /// Give both outcomes of a Java short-circuit loop explicit destinations.
 pub(in crate::cfg) fn connect_java_loop_branches(
     g: &mut Cfg,
@@ -193,6 +215,7 @@ pub(in crate::cfg) fn build_if_arm<'a>(
     let is_unless = ast.fkind() == "unless";
 
     // Determine true/false exit sets for wiring branches.
+    let condition_start = g.node_count();
     let (true_exits, false_exits) = if has_short_circuit {
         let cond_ast = cond_subtree.unwrap();
         build_condition_chain(
@@ -377,6 +400,13 @@ pub(in crate::cfg) fn build_if_arm<'a>(
         vec![pass]
     };
 
+    crate::cfg::lower::control_flow::record_if_arms(
+        g,
+        condition_start,
+        then_first_node,
+        else_first_node,
+        is_unless,
+    );
     // Frontier = union of both branches
     then_exits.into_iter().chain(else_exits).collect()
 }

@@ -1689,3 +1689,498 @@ fn rust_literal_tail_helper_drops_caller_taint() {
         }"#;
     assert!(!analyse_src(passthrough, Lang::Rust).is_empty());
 }
+
+// ── Rust value tails: arms of a tail `if` / `match`, name reads ───────────
+
+#[test]
+fn rust_constant_arm_helper_returns_no_parameter() {
+    // Every value the helper can return is built from literals, so its
+    // parameter does not reach the result.
+    let shapes: [(&str, &[u8]); 6] = [
+        (
+            "if arms",
+            br#"fn pick(mode: &str) -> &'static str {
+                if mode == "long" { "ls" } else { "date" }
+            }"#,
+        ),
+        (
+            "match arms with a nested if and a block",
+            br#"fn pick(mode: &str, verbose: bool) -> &'static str {
+                match mode {
+                    "time" => "date",
+                    "load" => if verbose { "uptime" } else { "w" },
+                    _ => {
+                        let _n = mode.len();
+                        "true"
+                    }
+                }
+            }"#,
+        ),
+        (
+            "owned values and None",
+            br#"fn pick(id: &str) -> Option<String> {
+                match id {
+                    "1" => Some("/home".into()),
+                    "2" => Some(String::from("/profile")),
+                    _ => None,
+                }
+            }"#,
+        ),
+        (
+            "early return before a match",
+            br#"fn pick(path: &str) -> &'static str {
+                if path.contains("..") {
+                    return "/index.html";
+                }
+                match path.len() {
+                    0 => "/index.html",
+                    _ => "/about.html",
+                }
+            }"#,
+        ),
+        (
+            "an arm that never returns",
+            br#"fn pick(level: &str) -> &'static str {
+                match level {
+                    "fast" => "-O2",
+                    "small" => "-Os",
+                    _ => unreachable!("checked by the caller"),
+                }
+            }"#,
+        ),
+        (
+            "char literals",
+            br#"fn pick(sep: &str) -> char {
+                match sep { "tab" => '\t', _ => ',' }
+            }"#,
+        ),
+    ];
+    for (shape, src) in shapes {
+        assert!(
+            summary_of(src, Lang::Rust, "pick").is_none_or(|s| s.param_to_return.is_empty()),
+            "{shape}: a helper that returns only constants must not return its parameter"
+        );
+    }
+}
+
+#[test]
+fn rust_tail_value_helper_keeps_parameter() {
+    // Each helper can return its first parameter or a value built from it.
+    let shapes: [(&str, &[u8]); 12] = [
+        (
+            "an arm returns the parameter",
+            br#"fn pick(mode: &str) -> &str {
+                if mode.is_empty() { "ls" } else { mode }
+            }"#,
+        ),
+        (
+            "an arm formats the parameter",
+            br#"fn pick(mode: &str) -> String {
+                if mode.is_empty() { "ls".to_string() } else { format!("ls {}", mode) }
+            }"#,
+        ),
+        (
+            "an arm wraps a copy of the parameter",
+            br#"fn pick(id: &str) -> Option<String> {
+                match id { "" => None, _ => Some(id.to_string()) }
+            }"#,
+        ),
+        (
+            "an arm returns a match binding",
+            br#"fn pick(path: &str) -> &str {
+                match path.strip_prefix("/") { Some(rest) => rest, None => "index.html" }
+            }"#,
+        ),
+        (
+            "an arm returns a binding the CFG does not define",
+            br#"fn pick(cfg: Config) -> String {
+                if let Config { program, .. } = cfg { program } else { "ls".into() }
+            }"#,
+        ),
+        (
+            "a field of the parameter",
+            br#"fn pick(cfg: &Config, _name: &str) -> &str {
+                &cfg.program
+            }"#,
+        ),
+        (
+            "a slice after a call",
+            br#"fn pick(program: &str) -> &str {
+                log_call("pick");
+                &program[1..]
+            }"#,
+        ),
+        (
+            "a clone",
+            br#"fn pick(program: &String) -> String {
+                program.clone()
+            }"#,
+        ),
+        (
+            "a collection built from the parameter",
+            br#"fn pick(program: &str) -> Vec<String> {
+                vec![program.to_string()]
+            }"#,
+        ),
+        (
+            "a literal default",
+            br#"fn pick(program: Option<&str>) -> &str {
+                program.unwrap_or("ls")
+            }"#,
+        ),
+        (
+            "a question mark on a call with the parameter",
+            br#"fn pick(program: &str) -> Result<String, String> {
+                let checked = check(program)?;
+                Ok(checked)
+            }"#,
+        ),
+        (
+            "recursion that ends in the parameter",
+            br#"fn pick(program: &str, depth: u32) -> &str {
+                if depth == 0 { program } else { pick(program, depth - 1) }
+            }"#,
+        ),
+    ];
+    for (shape, src) in shapes {
+        assert!(
+            return_edge_params(src, Lang::Rust, "pick").contains(&0),
+            "{shape}: the first parameter must still reach the return"
+        );
+    }
+}
+
+#[test]
+fn rust_tail_name_read_returns_that_name() {
+    // A tail that only reads a name returns that name, not the value computed
+    // last before it.
+    let first = br#"
+        fn pick<'a>(program: &'a str, fallback: &'a str) -> &'a str {
+            log_call(fallback);
+            program
+        }"#;
+    assert_eq!(return_edge_params(first, Lang::Rust, "pick"), vec![0]);
+    let field = br#"
+        fn pick<'a>(cfg: &'a Config, name: &'a str) -> &'a str {
+            log_call(name);
+            &cfg.program
+        }"#;
+    assert_eq!(return_edge_params(field, Lang::Rust, "pick"), vec![0]);
+    // Only the arm that reads a parameter carries it.
+    let arm = br#"
+        fn pick<'a>(kind: u8, program: &'a str) -> &'a str {
+            match kind { 0 => program, _ => "ls" }
+        }"#;
+    assert_eq!(return_edge_params(arm, Lang::Rust, "pick"), vec![1]);
+}
+
+#[test]
+fn rust_recursive_helper_keeps_parameter() {
+    // The recursive call passes the parameter on, and the summary does not
+    // follow it to the literal it ends in, so the flow stays.
+    let src = br#"
+        fn pick(program: &str, depth: u32) -> &'static str {
+            if depth == 0 { "ls" } else { pick(program, depth - 1) }
+        }"#;
+    assert!(return_edge_params(src, Lang::Rust, "pick").contains(&0));
+}
+
+#[test]
+fn rust_tail_name_read_keeps_writes_ssa_does_not_see() {
+    // Each helper returns a name the first parameter was written into
+    // through a borrow, a closure or a macro, none of which SSA records as a
+    // definition of that name, so the parameter keeps its edge.
+    let shapes: [(&str, &[u8]); 6] = [
+        (
+            "a call fills a local through &mut",
+            br#"fn pick(input: &str) -> String {
+                let mut s = String::from("true");
+                fill(&mut s, input);
+                if input.is_empty() { "date".to_string() } else { s }
+            }"#,
+        ),
+        (
+            "the body's own tail after a &mut fill",
+            br#"fn pick(input: &str) -> String {
+                let mut s = String::new();
+                fill(&mut s, input);
+                s
+            }"#,
+        ),
+        (
+            "a closure assigns the local",
+            br#"fn pick(input: &str) -> String {
+                let mut s = String::from("true");
+                let mut set = |v: &str| s = v.to_string();
+                set(input);
+                if input.is_empty() { "date".to_string() } else { s }
+            }"#,
+        ),
+        (
+            "write! into the local",
+            br#"fn pick(input: &str) -> String {
+                let mut s = String::new();
+                write!(s, "{}", input).unwrap();
+                if input.len() > 64 { "true".to_string() } else { s }
+            }"#,
+        ),
+        (
+            "mem::swap with a copy of the parameter",
+            br#"fn pick(input: &str) -> String {
+                let mut s = String::from("true");
+                let mut t = input.to_string();
+                std::mem::swap(&mut s, &mut t);
+                if input.is_empty() { "date".to_string() } else { s }
+            }"#,
+        ),
+        (
+            "a &mut parameter a call fills",
+            br#"fn pick<'a>(input: &str, buf: &'a mut String) -> &'a str {
+                fill(buf, input);
+                if input.is_empty() { "date" } else { buf }
+            }"#,
+        ),
+    ];
+    for (shape, src) in shapes {
+        assert!(
+            return_edge_params(src, Lang::Rust, "pick").contains(&0),
+            "{shape}: the first parameter must still reach the return"
+        );
+    }
+}
+
+#[test]
+fn rust_tail_name_read_keeps_bindings_the_cfg_does_not_model() {
+    // The name an arm returns is bound from the parameter by a pattern the
+    // CFG defines only in part, and another binding of the same name holds a
+    // literal, so SSA would read the literal.
+    let shapes: [(&str, &[u8]); 4] = [
+        (
+            "if let with two bindings",
+            br#"fn pick(input: &str) -> &str {
+                let word = "true";
+                if let Some((word, _rest)) = input.split_once(' ') { word } else { word }
+            }"#,
+        ),
+        (
+            "if let with a struct pattern",
+            br#"fn pick(cfg: Option<Cfg>) -> String {
+                let program = String::from("true");
+                log_call(&program);
+                if let Some(Cfg { program, args }) = cfg { log_call(&args); program } else { program }
+            }"#,
+        ),
+        (
+            "a destructuring let",
+            br#"fn pick(cfg: Cfg) -> String {
+                let program = String::from("true");
+                log_call(&program);
+                let Cfg { program, debug } = cfg;
+                if debug { "date".to_string() } else { program }
+            }"#,
+        ),
+        (
+            "if let reading the first of two bindings",
+            br#"fn pick(input: &str) -> &str {
+                let key = "true";
+                log_call(key);
+                if let Some((key, value)) = input.split_once('=') { log_call(value); key } else { "date" }
+            }"#,
+        ),
+    ];
+    for (shape, src) in shapes {
+        assert!(
+            return_edge_params(src, Lang::Rust, "pick").contains(&0),
+            "{shape}: the first parameter must still reach the return"
+        );
+    }
+}
+
+#[test]
+fn rust_rebound_diverging_macro_arm_keeps_parameter() {
+    // The file's own `unreachable!` yields its argument, so the arm that
+    // uses it can return the parameter.
+    let src = br#"
+        macro_rules! unreachable { ($e:expr) => { $e } }
+        fn pick(mode: &str) -> &str {
+            match mode { "t" => "date", _ => unreachable!(mode) }
+        }"#;
+    assert!(return_edge_params(src, Lang::Rust, "pick").contains(&0));
+}
+
+#[test]
+fn rust_return_summary_keeps_unknown_call_and_error_values() {
+    for src in [
+        r#"fn pick(v: &str) -> &str {
+            let Pick = || v;
+            if v.is_empty() { "blue" } else { Pick() }
+        }"#,
+        r#"fn pick(v: &str) -> Result<&str, &str> {
+            let sample: Result<(), &str> = Err(v);
+            sample?;
+            if v.is_empty() { Ok("blue") } else { Ok("green") }
+        }"#,
+        r#"#![no_implicit_prelude]
+        fn pick(v: &str) -> &str {
+            let None = v;
+            if v.is_empty() { "green" } else { None }
+        }"#,
+    ] {
+        assert!(
+            return_edge_params(src.as_bytes(), Lang::Rust, "pick").contains(&0),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rust_constant_arm_helper_drops_caller_taint() {
+    let run = |helper: &str| {
+        let src = format!(
+            r#"
+            use std::process::Command;
+            pub fn run(headers: &HeaderMap) {{
+                let mode = headers.get("x-mode").unwrap().to_str().unwrap();
+                Command::new(program_for(mode)).status().unwrap();
+            }}
+            {helper}"#
+        );
+        analyse_src(src.as_bytes(), Lang::Rust)
+    };
+    assert!(
+        run(r#"fn program_for(mode: &str) -> &'static str {
+            match mode { "time" => "date", "load" => "uptime", _ => "true" }
+        }"#)
+        .is_empty()
+    );
+    assert!(
+        !run(r#"fn program_for(mode: &str) -> &str {
+            match mode { "time" => "date", "load" => "uptime", _ => mode }
+        }"#)
+        .is_empty()
+    );
+}
+
+#[test]
+fn rust_constant_lookup_helper_drops_caller_taint() {
+    let run = |helper: &str| {
+        let src = format!(
+            r#"
+            use std::process::Command;
+            pub fn run(headers: &HeaderMap) {{
+                let id = headers.get("x-tool").unwrap().to_str().unwrap();
+                match lookup(id) {{
+                    Some(program) => {{
+                        Command::new(program).status().unwrap();
+                    }}
+                    None => {{}}
+                }}
+                let fallback = lookup(id);
+                let program = fallback.unwrap_or("true");
+                Command::new(program).status().unwrap();
+            }}
+            {helper}"#
+        );
+        analyse_src(src.as_bytes(), Lang::Rust)
+    };
+    assert!(
+        run(r#"fn lookup(id: &str) -> Option<&'static str> {
+            match id { "1" => Some("date"), "2" => Some("uptime"), _ => None }
+        }"#)
+        .is_empty()
+    );
+    assert_eq!(
+        run(r#"fn lookup(id: &str) -> Option<&str> {
+            match id { "1" => Some("date"), "" => None, _ => Some(id) }
+        }"#)
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn rust_unwrapped_read_fills_returned_buffer() {
+    // The helper returns the buffer the read fills, so the file bytes have
+    // to reach the buffer through the read's output argument even when the
+    // read's `io::Result` is unwrapped in the same expression.
+    for (read, ret) in [
+        ("file.read_to_end(&mut data).unwrap();", "data"),
+        (
+            "file.read_to_end(&mut data).expect(\"read failed\");",
+            "data",
+        ),
+        ("file.read_to_end(&mut data).unwrap();", "return data;"),
+        (
+            "file.read_to_end(&mut data).expect(\"read failed\");",
+            "return data;",
+        ),
+    ] {
+        let src = format!(
+            r#"
+            use std::fs::File;
+            use std::io::Read;
+            use std::process::Command;
+            fn read_all(mut file: File) -> Vec<u8> {{
+                let mut data = Vec::new();
+                {read}
+                {ret}
+            }}
+            fn run(path: &str) {{
+                let file = File::open(path).unwrap();
+                let body = read_all(file);
+                let program = String::from_utf8_lossy(&body).to_string();
+                Command::new(program).status().unwrap();
+            }}"#
+        );
+        assert!(
+            !analyse_src(src.as_bytes(), Lang::Rust).is_empty(),
+            "{read} {ret}"
+        );
+    }
+}
+
+#[test]
+fn rust_raw_binding_keeps_shadowed_return_value() {
+    for source in [
+        r#"fn pick(input: &str) -> &str {
+            let shade = "green";
+            { let r#shade = input; shade }
+        }"#,
+        r#"struct Color<'a> { shade: &'a str }
+        fn pick(input: Color) -> &str {
+            let shade = "green";
+            let Color { shade } = input;
+            shade
+        }"#,
+    ] {
+        assert!(
+            return_edge_params(source.as_bytes(), Lang::Rust, "pick").contains(&0),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn rust_opaque_macro_before_literal_tail_keeps_return_value() {
+    for next in ["", "observe();"] {
+        let source = format!(
+            r#"macro_rules! keep {{ ($v:expr) => {{ if !$v.is_empty() {{ return $v; }} }}; }}
+            fn pick(input: &str) -> &str {{ keep!(input); {next} "green" }}"#
+        );
+        assert!(
+            return_edge_params(source.as_bytes(), Lang::Rust, "pick").contains(&0),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn rust_repeated_literal_local_stays_independent() {
+    let source = br#"fn pick(input: &str) -> &str {
+        let shade = "green";
+        observe(input);
+        observe(shade);
+        shade
+    }"#;
+    assert!(return_edge_params(source, Lang::Rust, "pick").is_empty());
+}

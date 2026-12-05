@@ -35,6 +35,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     if lang == "rust"
         && let Some(value) = value_branch_binding(ast, code)
     {
+        let first_arm_node = g.node_count();
         let exits = build_sub(
             value.expr,
             preds,
@@ -53,7 +54,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
             next_body_id,
             current_body_id,
         );
-        define_value_arm_tails(g, &exits, &value, code);
+        define_value_arm_tails(g, first_arm_node, &exits, &value, code);
         return exits;
     }
 
@@ -238,7 +239,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     let tail = if never_returns {
         node
     } else {
-        split_rmw_call(g, node, ast, lang, code)
+        split_rmw_call(g, node, ast, lang, code, analysis_rules)
     };
 
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
@@ -514,7 +515,7 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
     apply_arg_source_bindings(g, n, &src_bindings, &src_uses_only);
     connect_all(g, &effective_preds, n, EdgeKind::Seq);
     // `q += fmt(x)`: evaluate the call, then combine with the old `q`.
-    let n = split_rmw_call(g, n, ast, lang, code);
+    let n = split_rmw_call(g, n, ast, lang, code, analysis_rules);
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis
     // (Phase 06): chained after the assignment for shapes like
     // `const el = <div .../>`. No-op when no matching JSX descendant

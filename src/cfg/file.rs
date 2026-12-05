@@ -43,6 +43,8 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _session_fields = is_js_ts_lang(lang)
+        .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
     let _java_switch_scope = (lang == "java").then(java_switch::SourceScope::enter);
     #[cfg(not(feature = "dynamic"))]
     let _macro_scope = matches!(lang, "c" | "cpp").then(c_labels::MacroScope::enter);
@@ -82,6 +84,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     literals::clear_ruby_scope_bindings();
     if lang == "rust" {
         rust_receivers::populate(tree, code);
+        language::rust_returns::collect_standard_names(tree.root_node(), code);
         rust_request::populate(tree, code, analysis_rules.map(|r| r.frameworks.as_slice()));
     }
     // Receiver-alias frames are scoped to function bodies by guards in
@@ -145,11 +148,21 @@ pub(crate) fn build_cfg_with_mongo<'a>(
                 crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
             }
         })
+    } else if lang == "rust" {
+        super::rust_std_names::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "java" {
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "go" {
         // Go label rules read import aliases while the nodes are built.
-        with_go_imports(go_imports(tree.root_node(), code), build_top_level)
+        let package = packages
+            .and_then(|p| p.import_path(std::path::Path::new(file_path)))
+            .or_else(|| go_mongo::pkg(tree.root_node(), code))
+            .unwrap_or_default();
+        super::imports::with_go_file_imports(
+            go_imports(tree.root_node(), code),
+            package,
+            build_top_level,
+        )
     } else if !js_imports.is_empty() {
         crate::ssa::type_facts::with_file_imports(Some(&js_imports), || {
             if js_imports
@@ -222,6 +235,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         meta: BodyMeta {
             id: BodyId(0),
             kind: BodyKind::TopLevel,
+            returned_request_text: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
@@ -243,6 +257,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         meta: BodyMeta {
             id: BodyId(0),
             kind: BodyKind::TopLevel,
+            returned_request_text: None,
             name: None,
             params: Vec::new(),
             param_types: Vec::new(),
@@ -362,8 +377,10 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     }
 
     if lang == "go" {
+        language::go::mark_fixed_return_calls(&mut bodies, tree.root_node(), code);
         go_mongo::annotate(
             &mut bodies,
+            &mut summaries,
             tree.root_node(),
             code,
             std::path::Path::new(file_path),
@@ -374,6 +391,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
+        language::rust_returns::clear_standard_names();
     }
 
     // Clear the per-file DFS-index map so it does not leak to the next
@@ -421,6 +439,19 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // value.  Empty for other languages.
     let class_constant_scalars =
         safe_fields::collect_class_constant_scalars(tree.root_node(), lang, code);
+    let c_literal_returns = if lang == "c" {
+        bodies
+            .iter()
+            .filter_map(|b| {
+                b.meta.func_key.as_ref()?;
+                let (start, end) = b.meta.span;
+                let function = tree.root_node().descendant_for_byte_range(start, end)?;
+                language::c_strings::returns_literal_text(function).then_some(b.meta.id)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let java_constant_return_owners = if lang == "java" {
         let raw_lexing = std::cell::OnceCell::new();
         bodies
@@ -458,6 +489,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         entry_kinds,
         safe_lookup_fields,
         class_constant_scalars,
+        c_literal_returns,
         java_constant_return_owners,
     }
 }
@@ -493,7 +525,7 @@ fn drop_written_file_scope_literals(bodies: &mut [BodyCfg], lang: &str) {
         let Some(callee) = info.call.callee.as_deref() else {
             continue;
         };
-        let to_args = crate::labels::arg_propagation(lang, callee).map(|p| p.to_args);
+        let to_args = info.arg_propagation(lang, callee).map(|p| p.to_args);
         let filled = crate::labels::output_param_source_positions(lang, callee);
         for pos in to_args.into_iter().chain(filled).flatten() {
             for name in info.call.arg_uses.get(*pos).into_iter().flatten() {

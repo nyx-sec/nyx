@@ -15,7 +15,8 @@ fn auth_fixture_dir() -> PathBuf {
 fn scan_all_fixtures() -> &'static Vec<Diag> {
     static DIAGS: OnceLock<Vec<Diag>> = OnceLock::new();
     DIAGS.get_or_init(|| {
-        let cfg = common::test_config(AnalysisMode::Full);
+        let mut cfg = common::test_config(AnalysisMode::Full);
+        cfg.scanner.verify = false;
         nyx_scanner::scan_no_index(&auth_fixture_dir(), &cfg).expect("scan should succeed")
     })
 }
@@ -1683,6 +1684,198 @@ fn go_sql_untested_membership_lookup_flags() {
     );
 }
 
+/// Rust: a local bound by a session helper is the caller's id, so passing it
+/// beside the requested id scopes the lookup.
+#[test]
+fn rust_session_actor_co_subject_is_clean() {
+    assert_absent(
+        "rs_session_actor_co_subject_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// The helper always returns None, and that match arm leaves the handler.
+#[test]
+fn rust_none_match_returns_before_lookup() {
+    assert_absent(
+        "rs_jwt_actor_co_subject_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: a local from a helper that does not read the session or a
+/// credential scopes nothing.
+#[test]
+fn rust_unrelated_co_subject_flags() {
+    assert_lines(
+        "rs_unrelated_co_subject_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: a session id shadowed by a request value before the call is not
+/// the caller's id at the call.
+#[test]
+fn rust_shadowed_session_actor_flags() {
+    assert_lines(
+        "rs_session_actor_shadowed_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+/// Rust: an owner comparison that leaves on a mismatch, placed after the
+/// fetch and before any use of the row, authorises the fetch.
+#[test]
+fn rust_owner_guard_after_fetch_is_clean() {
+    assert_absent(
+        "rs_owner_guard_after_fetch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: a comparison whose mismatch branch falls through guards nothing.
+#[test]
+fn rust_owner_guard_without_exit_flags() {
+    assert_lines(
+        "rs_owner_guard_no_exit_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: comparing a field that does not name the owner guards nothing.
+#[test]
+fn rust_owner_guard_on_wrong_field_flags() {
+    assert_lines(
+        "rs_owner_guard_wrong_field_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: `owner == caller || true` passes for everyone.
+#[test]
+fn rust_owner_guard_with_tautology_flags() {
+    assert_lines(
+        "rs_owner_guard_tautology_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: a guard that runs after the row may already have been returned does
+/// not authorise the fetch.
+#[test]
+fn rust_owner_guard_after_return_flags() {
+    assert_lines(
+        "rs_owner_guard_after_return_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: the guard authorises the fetch it dominates, but not a delete that
+/// ran before it.
+#[test]
+fn rust_owner_guard_after_delete_flags_the_delete() {
+    assert_lines(
+        "rs_owner_guard_after_delete_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[47],
+    );
+}
+
+/// Rust: an operation in a branch a constant `const` condition never takes
+/// is dead.
+#[test]
+fn rust_const_item_false_branch_is_clean() {
+    assert_absent(
+        "rs_const_false_branch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: the same for an immutable local bound once to a constant.
+#[test]
+fn rust_const_local_false_branch_is_clean() {
+    assert_absent(
+        "rs_const_local_branch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: `cfg!(debug_assertions)` differs between builds, so the branch is
+/// live.
+#[test]
+fn rust_debug_flag_branch_flags() {
+    assert_lines(
+        "rs_debug_flag_branch_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+/// Rust: a flag read from the environment is not a constant.
+#[test]
+fn rust_env_flag_branch_flags() {
+    assert_lines(
+        "rs_env_flag_branch_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[45],
+    );
+}
+
+/// Rust: an `if .. else if ..` chain whose every branch tests a party field
+/// of the row against the caller, and whose final `else` leaves, authorises
+/// the fetch.
+#[test]
+fn rust_owner_guard_party_chain_is_clean() {
+    assert_absent(
+        "rs_owner_guard_party_chain_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: one branch of the chain that does not test the caller lets anyone
+/// through.
+#[test]
+fn rust_owner_guard_open_chain_flags() {
+    assert_lines(
+        "rs_owner_guard_open_chain_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+#[test]
+fn rust_owner_proofs_require_authenticated_values_and_lexical_control_flow() {
+    let rule = "rs.auth.missing_ownership_check";
+    for fixture in [
+        "rs_owner_fixed_account.rs",
+        "rs_owner_converted_account.rs",
+        "rs_owner_input_helper.rs",
+        "rs_owner_shadowed_constant.rs",
+        "rs_owner_shadowed_callable.rs",
+        "rs_owner_macro_fallthrough.rs",
+        "rs_owner_application_exit.rs",
+        "rs_owner_call_operand.rs",
+        "rs_owner_live_let_scope.rs",
+        "rs_owner_wrong_projection.rs",
+        "rs_owner_column_lookalike.rs",
+        "rs_owner_other_subject.rs",
+        "rs_owner_condition_effect.rs",
+        "rs_owner_fetch_arm_returns.rs",
+        "rs_owner_denial_macro_capture.rs",
+        "rs_owner_none_arm_continues.rs",
+    ] {
+        assert_has(fixture, rule);
+    }
+    assert_absent("rs_owner_identity_match.rs", rule);
+    assert_absent("rs_owner_column_checked.rs", rule);
+}
+
 const CLIENT_AUTHZ: &str = "go.auth.client_controlled_authorization";
 
 /// A role read from a request header decides who may run the `DELETE`.
@@ -1803,5 +1996,23 @@ fn go_client_role_requires_a_denial_response() {
         "go_client_role_public_status_values.go",
         CLIENT_AUTHZ,
         &[17],
+    );
+}
+
+#[test]
+fn rust_local_row_fetch_uses_only_the_sql_filter_argument() {
+    assert_lines(
+        "rs_local_row_fetch.rs",
+        "rs.auth.missing_ownership_check",
+        &[23, 68, 79],
+    );
+}
+
+#[test]
+fn rust_raw_actix_privilege_requires_a_client_value_and_denial() {
+    assert_lines(
+        "rs_raw_actix_role.rs",
+        "rs.auth.client_controlled_authorization",
+        &[4, 13, 62, 98, 106, 114],
     );
 }
