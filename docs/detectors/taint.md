@@ -13,7 +13,7 @@ Generic flows use `taint-unsanitised-flow (source L:C)`. Dedicated classes inclu
 - User input to shell execution: `req.body.cmd` into `child_process.exec`
 - User input to code evaluation: `req.query.code` into `eval`
 - User input to SQL: `request.args.get('id')` into `cursor.execute(f"... {id}")`
-- Environment values reaching sensitive operations. Static-only builds distinguish operator configuration from externally controlled injection input.
+- Environment values reaching sensitive operations. By default, all builds distinguish operator configuration from request and CI inputs. [Environment sources](../cli.md#environment-sources)
 - Request parameters to HTML: `req.query.name` into `innerHTML`
 - File contents to privileged sinks: `fs::read_to_string` into `db.execute`
 - Any other source-to-sink flow where the sink's required capability is not stripped along the way

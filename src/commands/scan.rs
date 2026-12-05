@@ -575,7 +575,15 @@ pub(crate) fn with_source_contracts(
     let cpp_defaults = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::CppVariadicDefaults::collect(files))
         .flatten();
-    if routes.is_none()
+    let rust_includes = matches!(
+        cfg.scanner.mode,
+        crate::utils::config::AnalysisMode::Full | crate::utils::config::AnalysisMode::Ast
+    )
+    .then(|| crate::rust_resolve::bounds_include_paths(root, files))
+    .flatten();
+    if rust_includes.is_none()
+        && cfg.rust_include_paths.is_none()
+        && routes.is_none()
         && cpp_defaults.is_none()
         && cfg.cpp_variadic_defaults.is_none()
         && cfg.js_http_contracts.is_none()
@@ -585,6 +593,7 @@ pub(crate) fn with_source_contracts(
         return None;
     }
     let mut cfg = cfg.clone();
+    cfg.rust_include_paths = rust_includes.map(std::sync::Arc::new);
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
     cfg.go_mongo_packages = mongo.map(std::sync::Arc::new);
     cfg.cpp_variadic_defaults = cpp_defaults.map(std::sync::Arc::new);

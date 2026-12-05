@@ -189,7 +189,7 @@ config/CLI surface is the stable path.
 | `parse_timeout_ms` | int | `10000` | Per-file tree-sitter parse timeout; `0` disables the cap |
 | `max_origins` | int | `32` | Maximum taint origins retained per lattice value. Excess origins are dropped deterministically (sorted by source location) and an `OriginsTruncated` engine note is recorded. CLI: `--max-origins`. |
 | `max_pointsto` | int | `32` | Maximum abstract heap objects retained per intra-procedural points-to set. Excess objects are dropped and a `PointsToTruncated` engine note is recorded. CLI: `--max-pointsto`. |
-| `env_sources` | string | build | `"operator"`: an environment read that names its variable with a literal is operator input, not an attacker source; CGI request variables, `HTTP_*` and CI pull request metadata stay sources. `"attacker"`: every environment read is a source. Defaults to `"attacker"` in builds with dynamic verification and `"operator"` without it. CLI: `--env-sources`. See [environment sources](cli.md#environment-sources). |
+| `env_sources` | string | `"operator"` | `"operator"`: an environment read that names its variable with a literal is operator input, not an attacker source; CGI request variables, `HTTP_*` and CI pull request metadata stay sources. `"attacker"`: every environment read is a source. CLI: `--env-sources`. See [environment sources](cli.md#environment-sources). |
 
 **`[analysis.engine.symex]`** sub-section:
 

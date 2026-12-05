@@ -467,6 +467,174 @@ fn rust_transmute_copy_reports_standard_module_calls() {
 }
 
 #[test]
+fn rust_unchecked_index_requires_a_matching_slice_bound() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "early",
+            "if offset >= catalog.len() { return; } unsafe { catalog.get_unchecked(offset); }",
+            false,
+        ),
+        (
+            "inside",
+            "if offset < catalog.len() { unsafe { catalog.get_unchecked(offset); } }",
+            false,
+        ),
+        (
+            "copy",
+            "let table = [2, 4, 6]; if offset >= table.len() {return;} unsafe {table.get_unchecked(offset);}",
+            false,
+        ),
+        (
+            "lint_attribute",
+            "#[allow(unused)] let table = [2, 4, 6]; if offset >= table.len() {return;} unsafe {table.get_unchecked(offset);}",
+            false,
+        ),
+        (
+            "weak",
+            "if offset > catalog.len() {return;} unsafe {catalog.get_unchecked(offset);}",
+            true,
+        ),
+        (
+            "other",
+            "if offset >= second.len() {return;} unsafe {catalog.get_unchecked(offset);}",
+            true,
+        ),
+        (
+            "alternate",
+            "if offset < catalog.len() {} else {unsafe {catalog.get_unchecked(offset);}}",
+            true,
+        ),
+        (
+            "reassigned",
+            "if offset >= catalog.len() {return;} let offset = second.len(); unsafe {catalog.get_unchecked(offset);}",
+            true,
+        ),
+        (
+            "branch",
+            "if offset >= catalog.len() {if flag {return;}} unsafe {catalog.get_unchecked(offset);}",
+            true,
+        ),
+        (
+            "conditional_check",
+            "#[cfg(any())] if offset >= catalog.len() {return;} unsafe {catalog.get_unchecked(offset);}",
+            true,
+        ),
+        (
+            "conditional_shadow",
+            "if let Some(catalog) = reader() {if offset >= catalog.len() {return;} unsafe {catalog.get_unchecked(offset);}}",
+            true,
+        ),
+        ("unchecked", "unsafe {catalog.get_unchecked(offset);}", true),
+    ];
+    let mut expected = std::collections::BTreeSet::new();
+    for (name, body, reports) in cases {
+        let file = format!("{name}.rs");
+        let source = format!(
+            "fn read(catalog: &[i32], second: &[i32], offset: usize, flag: bool) {{{body}}}"
+        );
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if reports {
+            expected.insert(file);
+        }
+    }
+    let custom =
+        "struct Bag; impl Bag { fn len(&self) -> usize {0} fn get_unchecked(&self, _: usize) {} }";
+    let access = "unsafe { data.get_unchecked(i); }";
+    let guard = "if i >= data.len() {return;}";
+    for (name, source) in [
+        (
+            "cfg_local",
+            format!(
+                "{custom} fn f(data: Bag, i: usize) {{ #[cfg(any())] let data = [1,2]; {guard} {access} }}"
+            ),
+        ),
+        (
+            "cfg_parameter",
+            format!(
+                "{custom} fn f(#[cfg(all())] data: Bag, #[cfg(any())] data: &[u8], i: usize) {{ {guard} {access} }}"
+            ),
+        ),
+        (
+            "raw_shadow",
+            format!(
+                "{custom} fn f(data: &[u8], i: usize) {{ let r#data = Bag; {guard} {access} }}"
+            ),
+        ),
+        (
+            "raw_type",
+            format!(
+                "type r#usize = core::primitive::usize; fn f(data: &[u8], i: usize) {{ {guard} {access} }}"
+            ),
+        ),
+        (
+            "hoisted_const",
+            format!("fn f(data: &[u8], i: usize) {{ {guard} {{ {access} const i: usize = 0; }} }}"),
+        ),
+        (
+            "let_else",
+            format!(
+                "fn f(data: &[u8], mut i: usize) {{ {guard} let Some(_) = ({{i += 1; None::<u8>}}) else {{ {access} return; }}; }}"
+            ),
+        ),
+        (
+            "hoisted_macro",
+            format!(
+                "macro_rules! items {{ () => {{trait Size {{fn len(&self) -> usize;}} impl Size for [u8;2] {{fn len(&self)->usize{{0}}}} }} }} fn f(data: [u8;2], i: usize) {{ {guard} {access} items!(); }}"
+            ),
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        expected.insert(file);
+    }
+    let mut cfg = common::test_config(AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let actual: std::collections::BTreeSet<_> = nyx_scanner::scan_no_index(dir.path(), &cfg)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.get_unchecked")
+        .map(|d| {
+            Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn rust_unchecked_index_keeps_included_trait_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let guarded = "fn read(data: [u8;2], i: usize) { if i < data.len() { unsafe { data.get_unchecked(i); } } }";
+    std::fs::write(dir.path().join("ordinary.rs"), guarded).unwrap();
+    std::fs::write(dir.path().join("shared.rs"), guarded).unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        r#"
+        mod ext { pub trait Size { fn len(&self) -> usize; }
+            impl Size for [u8;2] { fn len(&self) -> usize {0} } }
+        use ext::Size;
+        include!("shared.rs");
+    "#,
+    )
+    .unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let hits: Vec<_> = nyx_scanner::scan_no_index(dir.path(), &cfg)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.get_unchecked")
+        .map(|d| Path::new(&d.path).file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(hits, [std::ffi::OsStr::new("shared.rs")]);
+}
+
+#[test]
 fn positive_java() {
     assert_positive_match(
         "java",

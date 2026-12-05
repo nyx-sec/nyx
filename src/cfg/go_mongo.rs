@@ -15,6 +15,9 @@ use tree_sitter::Node;
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
+#[path = "go_fixed_fields.rs"]
+mod fixed_fields;
+
 #[path = "go_session_keys.rs"]
 mod session_keys;
 
@@ -104,6 +107,7 @@ struct PackageBindings {
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct MongoPackages {
+    fixed_fields: fixed_fields::Projects,
     bindings: BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>,
     import_paths: BTreeMap<PathBuf, String>,
     module_roots: BTreeSet<PathBuf>,
@@ -156,12 +160,41 @@ fn go_import_path(
     cache.insert(dir.to_owned(), path.clone());
     path
 }
+fn unconditional_go_filename(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stem.starts_with(['.', '_']) {
+        return false;
+    }
+    // Go's internal/syslist keeps historical targets for filename matching.
+    const BUILD_SUFFIXES: &str = "test aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos 386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm";
+    !stem
+        .rsplit_once('_')
+        .is_some_and(|(_, suffix)| BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix))
+}
+
+fn has_build_constraint(source: &str) -> bool {
+    source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .lines()
+        .any(|line| {
+            let line = line.trim_start();
+            line.starts_with("//go:build")
+                || line
+                    .strip_prefix("//")
+                    .is_some_and(|body| body.trim_start().starts_with("+build"))
+        })
+}
+
 impl MongoPackages {
     pub(crate) fn collect(root: &Path, files: &[PathBuf]) -> Option<Self> {
         let mut found = Self::default();
         let root_dir = root.canonicalize().ok()?;
         let mut import_paths = BTreeMap::new();
         let mut selected_vendored = BTreeMap::new();
+        let mut session_imports: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for path in files
             .iter()
             .filter(|p| p.extension().is_some_and(|s| s == "go"))
@@ -181,14 +214,7 @@ impl MongoPackages {
                     }
                 }
             }
-            // A platform or build-tag declaration only exists in some builds.
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            const BUILD_SUFFIXES: &str = "test linux darwin windows freebsd openbsd netbsd android aix illumos ios solaris dragonfly plan9 js wasip1 386 amd64 arm arm64 riscv64 s390x mips mips64 mipsle mips64le ppc64 ppc64le loong64 wasm";
-            if stem.rsplit_once('_').is_some_and(|(_, suffix)| {
-                BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix)
-            }) {
+            if !unconditional_go_filename(path) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(path) else {
@@ -199,15 +225,7 @@ impl MongoPackages {
             };
             let has_bindings =
                 src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS);
-            if (!has_bindings && vendored_source.is_none())
-                || src
-                    .lines()
-                    .take_while(|line| !line.trim_start().starts_with("package "))
-                    .any(|l| {
-                        l.trim_start().starts_with("//go:build")
-                            || l.trim_start().starts_with("// +build")
-                    })
-            {
+            if (!has_bindings && vendored_source.is_none()) || has_build_constraint(src) {
                 continue;
             }
             if let Some(source) = vendored_source {
@@ -223,7 +241,16 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
-            let names = locals(node, &bytes, imports(node, &bytes, None));
+            let im = imports(node, &bytes, None);
+            if im.values().any(|p| p == SESSIONS)
+                && let Some(module) = fixed_fields::module(path)
+            {
+                session_imports
+                    .entry(module)
+                    .or_default()
+                    .extend(im.values().cloned());
+            }
+            let names = locals(node, &bytes, im);
             if !names.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
@@ -247,6 +274,8 @@ impl MongoPackages {
             .into_iter()
             .filter_map(|(dir, path)| Some((dir, path?)))
             .collect();
+        found.fixed_fields =
+            fixed_fields::packages(root, files, &found.import_paths, &session_imports);
         found.vendored = vendor_imports::collect(
             &root_dir,
             &selected_vendored,
@@ -261,6 +290,7 @@ impl MongoPackages {
             &self.import_paths,
             &self.module_roots,
             &self.vendored,
+            &self.fixed_fields,
         ))
     }
     pub(super) fn import_path(&self, path: &Path) -> Option<&str> {
@@ -310,7 +340,7 @@ enum Kind {
     Document,
     Unknown,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Binding<'t> {
     start: usize,
     ty: Option<Node<'t>>,
@@ -326,6 +356,28 @@ struct Structure {
     source_span: Option<(usize, usize)>,
     contains_source: bool,
 }
+fn expression_values(list: Option<Node>) -> Vec<Node> {
+    list.filter(|n| n.kind() == "expression_list")
+        .map_or_else(Vec::new, |list| {
+            list.named_children(&mut list.walk())
+                .filter(|n| !n.is_extra())
+                .collect()
+        })
+}
+
+// A generic receiver declares type parameters using ordinary type arguments.
+fn receiver_type_arguments(method: Node) -> Option<Node> {
+    let receiver = method.child_by_field_name("receiver")?;
+    let mut ty = receiver
+        .named_children(&mut receiver.walk())
+        .find(|p| p.kind() == "parameter_declaration")?
+        .child_by_field_name("type")?;
+    if ty.kind() == "pointer_type" {
+        ty = ty.named_children(&mut ty.walk()).find(|n| !n.is_extra())?;
+    }
+    ty.child_by_field_name("type_arguments")
+}
+
 struct Model<'a, 't> {
     code: &'a [u8],
     imports: Imports,
@@ -365,6 +417,7 @@ impl<'a, 't> Model<'a, 't> {
                 | "type_switch_statement"
                 | "expression_case"
                 | "type_case"
+                | "default_case"
                 | "communication_case" => {
                     model.parents.insert(n.id(), outer);
                     n.id()
@@ -373,14 +426,38 @@ impl<'a, 't> Model<'a, 't> {
             };
             model.scopes.insert(n.id(), scope);
             match n.kind() {
+                "method_declaration" => {
+                    if let Some(args) = receiver_type_arguments(n) {
+                        for param in args
+                            .named_children(&mut args.walk())
+                            .filter(|n| n.kind() == "type_elem")
+                        {
+                            if let Some(name) = param
+                                .named_children(&mut param.walk())
+                                .find(|n| n.kind() == "type_identifier")
+                                .and_then(|n| node_str(n, code))
+                            {
+                                model
+                                    .bindings
+                                    .entry((scope, name))
+                                    .or_default()
+                                    .push(Binding {
+                                        type_name: true,
+                                        ..Default::default()
+                                    });
+                            }
+                        }
+                    }
+                }
                 "parameter_declaration"
                 | "variadic_parameter_declaration"
                 | "var_spec"
                 | "const_spec" => {
                     let mut c = n.walk();
-                    let vals = n.child_by_field_name("value");
+                    let vals = expression_values(n.child_by_field_name("value"));
                     for (i, name) in n.children_by_field_name("name", &mut c).enumerate() {
                         if let Some(name) = node_str(name, code) {
+                            let value = vals.get(i).copied();
                             model
                                 .bindings
                                 .entry((scope, name))
@@ -392,8 +469,8 @@ impl<'a, 't> Model<'a, 't> {
                                         n.end_byte()
                                     },
                                     ty: n.child_by_field_name("type"),
-                                    value: vals.and_then(|v| v.named_child(i as u32)),
-                                    inferred: vals.and_then(|v| v.named_child(i as u32)),
+                                    value,
+                                    inferred: value,
                                     range_key: None,
                                     type_name: false,
                                     conditional: false,
@@ -401,28 +478,46 @@ impl<'a, 't> Model<'a, 't> {
                         }
                     }
                 }
-                "short_var_declaration" | "assignment_statement" | "range_clause" => {
-                    if let Some(left) = n.child_by_field_name("left") {
-                        let declare = n.kind() == "short_var_declaration"
-                            || (n.kind() == "range_clause"
-                                && node_str(n, code).is_some_and(|s| s.contains(":=")));
+                "short_var_declaration"
+                | "assignment_statement"
+                | "range_clause"
+                | "receive_statement"
+                | "type_case"
+                | "default_case" => {
+                    let case_alias = matches!(n.kind(), "type_case" | "default_case")
+                        .then(|| n.parent()?.child_by_field_name("alias"))
+                        .flatten();
+                    if let Some(left) = n.child_by_field_name("left").or(case_alias) {
+                        let declare = case_alias.is_some()
+                            || n.children(&mut n.walk()).any(|c| c.kind() == ":=");
+                        let start = if case_alias.is_some() {
+                            n.start_byte()
+                        } else {
+                            n.end_byte()
+                        };
+                        let values = expression_values(n.child_by_field_name("right"));
                         let mut c = left.walk();
                         for (i, l) in left
                             .named_children(&mut c)
+                            .filter(|c| !c.is_extra())
                             .enumerate()
                             .filter(|(_, l)| l.kind() == "identifier")
                         {
                             let Some(name) = node_str(l, code) else {
                                 continue;
                             };
-                            let val = n.child_by_field_name("right").and_then(|rhs| {
-                                (rhs.kind() == "expression_list")
-                                    .then(|| rhs.named_child(i as u32))
-                                    .flatten()
-                            });
+                            let val = values.get(i).copied();
+                            let formal_type = (n.kind() == "short_var_declaration"
+                                && left.named_child_count() > 1)
+                                .then(|| {
+                                    crate::labels::go_redeclared_parameter(n, name, code)?
+                                        .parent()?
+                                        .child_by_field_name("type")
+                                })
+                                .flatten();
                             let b = Binding {
-                                start: n.end_byte(),
-                                ty: None,
+                                start,
+                                ty: formal_type,
                                 value: val,
                                 inferred: val,
                                 range_key: (n.kind() == "range_clause" && i == 0)
@@ -489,8 +584,16 @@ impl<'a, 't> Model<'a, 't> {
             let mut c = n.walk();
             pending.extend(n.named_children(&mut c).map(|child| (child, scope)));
         }
-        for vals in model.bindings.values_mut() {
-            vals.sort_unstable_by_key(|v| v.start);
+        // A short declaration that reuses a name in the same block retains
+        // that variable's declared type, including an interface type.
+        for bindings in model.bindings.values_mut() {
+            bindings.sort_unstable_by_key(|v| v.start);
+            if let Some((original, rest)) = bindings.split_first_mut() {
+                for binding in rest {
+                    binding.ty = original.ty;
+                    binding.inferred = original.inferred;
+                }
+            }
         }
         let assignments: Vec<_> = writes
             .into_iter()
@@ -669,13 +772,24 @@ impl<'a, 't> Model<'a, 't> {
                     ty = ty.named_child(0)?;
                 }
                 "type_identifier" => {
-                    let underlying = self.binding(ty)?.ty?;
-                    if underlying.parent()?.kind() == "type_alias" {
+                    let binding = self.binding(ty)?;
+                    let underlying = binding.ty?;
+                    let declaration = underlying.parent()?;
+                    let name = node_str(ty, self.code)?;
+                    if crate::labels::go_local_binding(ty, name, self.code)
+                        .is_some_and(|local| Some(local) != declaration.child_by_field_name("name"))
+                    {
+                        return None;
+                    }
+                    if declaration.kind() == "type_alias" {
                         ty = underlying;
                         continue;
                     }
-                    let name = node_str(ty, self.code)?;
-                    return (underlying.kind() == "struct_type")
+                    // Methods belong to a package-level type. A local type can
+                    // share its name and promote a different type's methods.
+                    return (binding.type_name
+                        && binding.start == 0
+                        && underlying.kind() == "struct_type")
                         .then(|| format!("{local_package}::{name}"));
                 }
                 "qualified_type" if pointer => {
@@ -1196,11 +1310,27 @@ pub(super) fn annotate(
             })
         })
     });
-    if !mongo && !sessions && !json_locals && !methods && !local_accessors() {
+    let fixed = packages.and_then(|p| {
+        if p.fixed_fields.is_empty() || !im.values().any(|name| name == SESSIONS) {
+            return None;
+        }
+        p.fixed_fields.get(&fixed_fields::module(path)?)
+    });
+    if !mongo && !sessions && !json_locals && !methods && fixed.is_none() && !local_accessors() {
         return;
     }
     let model = Model::new(root, code, im, globals);
-    let fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
+    let mut fields = json_locals.then(|| decode_fields::Fields::collect(root, bodies, &model));
+    if let Some(fixed) = fixed {
+        fixed_fields::collect_reads(
+            root,
+            &model,
+            local_package,
+            vendored,
+            fixed,
+            fields.get_or_insert_with(Default::default),
+        );
+    }
     for body in bodies {
         let mut stores = Vec::new();
         let mut removed_key_source = false;

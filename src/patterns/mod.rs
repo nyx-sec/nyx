@@ -66,6 +66,7 @@ pub(crate) mod python;
 pub(crate) mod python_cookie;
 mod ruby;
 pub mod rust;
+pub(crate) mod rust_bounds;
 pub mod rust_cast;
 mod secret_values;
 pub mod typescript;
