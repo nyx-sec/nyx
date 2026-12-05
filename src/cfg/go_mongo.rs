@@ -27,6 +27,9 @@ mod session_keys;
 #[path = "go_vendor_imports.rs"]
 mod vendor_imports;
 
+#[path = "go_websocket.rs"]
+pub(super) mod websocket;
+
 const SESSIONS: &str = "github.com/gorilla/sessions";
 const DRIVER: &str = "go.mongodb.org/mongo-driver";
 fn driver_package(path: &str, package: &str) -> bool {
@@ -482,6 +485,10 @@ impl<'a, 't> Model<'a, 't> {
                 "function_declaration"
                 | "method_declaration"
                 | "func_literal"
+                | "function_type"
+                | "method_elem"
+                | "type_alias"
+                | "type_spec"
                 | "block"
                 | "if_statement"
                 | "for_statement"
@@ -518,6 +525,20 @@ impl<'a, 't> Model<'a, 't> {
                                         ..Default::default()
                                     });
                             }
+                        }
+                    }
+                }
+                "type_parameter_declaration" => {
+                    for name in n.children_by_field_name("name", &mut n.walk()) {
+                        if let Some(name) = node_str(name, code) {
+                            model
+                                .bindings
+                                .entry((scope, name))
+                                .or_default()
+                                .push(Binding {
+                                    type_name: true,
+                                    ..Default::default()
+                                });
                         }
                     }
                 }
@@ -617,10 +638,10 @@ impl<'a, 't> Model<'a, 't> {
                             (n.kind() == "type_alias" || t.kind() == "struct_type").then_some(t);
                         model
                             .bindings
-                            .entry((scope, name))
+                            .entry((outer, name))
                             .or_default()
                             .push(Binding {
-                                start: if scope == root.id() {
+                                start: if outer == root.id() {
                                     0
                                 } else {
                                     n.start_byte()

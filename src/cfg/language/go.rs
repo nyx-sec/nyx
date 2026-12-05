@@ -341,6 +341,9 @@ fn go_call_is_sink(
     code: &[u8],
     extra: Option<&[crate::labels::RuntimeLabelRule]>,
 ) -> bool {
+    if crate::cfg::imports::go_websocket_gate(call).is_some() {
+        return true;
+    }
     let Some(callee) = crate::cfg::literals::call_ident_of(call, "go", code) else {
         return false;
     };

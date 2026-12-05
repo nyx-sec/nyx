@@ -121,7 +121,7 @@ pub(in crate::cfg) fn classify_gates_at_call(
     call: Node,
     code: &[u8],
 ) -> SmallVec<[crate::labels::GateMatch; 2]> {
-    crate::labels::classify_gated_sink_with_presence(
+    let mut matches = crate::labels::classify_gated_sink_with_presence(
         lang,
         callee,
         |idx| {
@@ -148,7 +148,11 @@ pub(in crate::cfg) fn classify_gates_at_call(
                     && has_object_arg_property(call, 1, kw, code))
         },
         |idx| call_has_arg_at(call, idx),
-    )
+    );
+    if lang == "go" {
+        matches.extend(crate::cfg::imports::go_websocket_gate(call));
+    }
+    matches
 }
 
 /// Whether `callee` is a gated sink at the chain level `call`: either a gate

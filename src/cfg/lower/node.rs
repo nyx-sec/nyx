@@ -1195,51 +1195,7 @@ pub(in crate::cfg) fn push_node<'a>(
             } else {
                 function_field_text.unwrap_or_else(|| text.clone())
             };
-            let mut matches = classify_gated_sink_with_presence(
-                lang,
-                &gate_callee_text,
-                |idx| {
-                    extract_const_string_arg(cn, idx, code).or_else(|| {
-                        // C/C++ preprocessor macros and PHP `define`d constants
-                        // surface as identifier nodes, not string literals.
-                        // Ruby option constants (e.g.
-                        // `Nokogiri::XML::ParseOptions::NOENT`) surface as
-                        // `scope_resolution` / `constant` nodes.  Falling back
-                        // to the macro-arg extractor for those languages lets
-                        // gates like `curl_easy_setopt` / `curl_setopt` /
-                        // `Nokogiri::XML` activate on a bare-leaf identifier
-                        // match instead of firing conservatively on every
-                        // positional arg.
-                        if matches!(lang, "c" | "cpp" | "c++" | "php" | "ruby" | "rb") {
-                            extract_const_macro_arg(cn, idx, code)
-                        } else {
-                            None
-                        }
-                    })
-                },
-                |kw| {
-                    // For JS/TS, options-bearing args are passed as inline
-                    // object literals (`fn(x, { evaluate: false })`) rather
-                    // than language-level keyword arguments.  When the
-                    // standard `keyword_argument`-walking extractor returns
-                    // None, fall back to inspecting arg 1's object literal
-                    // for a property named `kw`.  This lets gates like
-                    // `_.template` consult `{ evaluate: false }` literally.
-                    extract_const_keyword_arg(cn, kw, code).or_else(|| {
-                        if matches!(lang, "javascript" | "typescript") {
-                            extract_object_arg_property(cn, 1, kw, code)
-                        } else {
-                            None
-                        }
-                    })
-                },
-                |kw| {
-                    has_keyword_arg(cn, kw, code)
-                        || (matches!(lang, "javascript" | "typescript")
-                            && has_object_arg_property(cn, 1, kw, code))
-                },
-                |idx| call_has_arg_at(cn, idx),
-            );
+            let mut matches = literals::classify_gates_at_call(lang, &gate_callee_text, cn, code);
             if rust_path_call == Some(cn) {
                 matches.push(crate::labels::GateMatch {
                     label: DataLabel::Sink(Cap::FILE_IO),
