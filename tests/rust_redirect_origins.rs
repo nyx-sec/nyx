@@ -23,6 +23,56 @@ fn only_the_passing_value_of_a_complete_origin_check_is_narrowed() {
             true,
         ),
         (
+            "else_passes",
+            "if !link.starts_with(\"https://portal.example/\") { observe(); } else { Redirect::temporary(&link); }",
+            false,
+        ),
+        (
+            "returned_destination",
+            "if link.starts_with(\"http://portal.example/\") { return Redirect::permanent(&link); }",
+            false,
+        ),
+        (
+            "slice",
+            "if link.starts_with(\"https://portal.example/\") { Redirect::to(&link[23..]); }",
+            true,
+        ),
+        (
+            "transformed",
+            "if !link.starts_with(\"https://portal.example/\") { return; } let dest = link.strip_prefix(\"https://portal.example/\").unwrap(); Redirect::to(dest);",
+            true,
+        ),
+        (
+            "nested_shadow",
+            "let dest; { let link: String = r.param(\"two\"); dest = link; } if link.starts_with(\"https://portal.example/\") { Redirect::to(&dest); }",
+            true,
+        ),
+        (
+            "raw_shadow",
+            "if link.starts_with(\"https://portal.example/\") { let r#link: String = r.param(\"two\"); Redirect::to(&link); }",
+            true,
+        ),
+        (
+            "extension",
+            "trait Test { fn starts_with(&self, _: &str) -> bool; } impl Test for String { fn starts_with(&self, _: &str) -> bool { true } } if link.starts_with(\"https://portal.example/\") { Redirect::to(&link); }",
+            true,
+        ),
+        (
+            "included_extension",
+            "if link.starts_with(\"https://portal.example/\") { Redirect::to(&link); } include!(\"extension.inc\");",
+            true,
+        ),
+        (
+            "conditional_return",
+            "if !link.starts_with(\"https://portal.example/\") { #[cfg(debug_assertions)] return; } Redirect::to(&link);",
+            true,
+        ),
+        (
+            "branch_join",
+            "if link.starts_with(\"https://portal.example/\") { observe(); } Redirect::to(&link);",
+            true,
+        ),
+        (
             "scheme",
             "if link.starts_with(\"https://\") { Redirect::to(&link); }",
             true,
@@ -44,6 +94,10 @@ fn only_the_passing_value_of_a_complete_origin_check_is_narrowed() {
         ),
     ];
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("extension.inc"),
+        "trait Test { fn starts_with(&self, _: &str) -> bool; } impl Test for String { fn starts_with(&self, _: &str) -> bool { true } }",
+    ).unwrap();
     let mut expected = BTreeSet::new();
     for (name, guard, detected) in cases {
         let file = format!("{name}.rs");
