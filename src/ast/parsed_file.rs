@@ -3,7 +3,7 @@
 use super::preparation::Preparation;
 use super::source::ParsedSource;
 use crate::auth_analysis;
-use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg, export_summaries};
+use crate::cfg::{Cfg, FileCfg, FuncSummaries, build_cfg_with_mongo, export_summaries};
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
 use crate::errors::NyxResult;
@@ -109,12 +109,13 @@ impl<'a> ParsedFile<'a> {
         let _go_builtins = (source.lang_slug == "go").then(|| {
             crate::cfg::go_builtins::Scope::enter(cfg.go_builtins.as_deref(), source.path)
         });
-        let mut file_cfg = build_cfg(
+        let mut file_cfg = build_cfg_with_mongo(
             &source.tree,
             source.bytes,
             source.lang_slug,
             &source.file_path_str,
             rules_ref,
+            cfg.go_mongo_packages.as_deref(),
         );
 
         // Phase 04: when the scan paths produced a project ModuleGraph,
@@ -228,6 +229,31 @@ impl<'a> ParsedFile<'a> {
                 let id = (s.name.clone(), s.container.clone(), s.disambig);
                 if let Some(span) = by_identity.get(&id) {
                     s.entry_kind = self.file_cfg.entry_kinds.get(span).cloned();
+                }
+            }
+        }
+
+        // C / C++: what each function does to the memory its pointer
+        // parameters hold, so a caller in another file can tell a release or
+        // a read from a hand-off the callee ignores.
+        if matches!(self.source.lang_slug, "c" | "cpp") {
+            let lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::C);
+            let mut by_identity: HashMap<(&str, &str, Option<u32>), &crate::cfg::BodyCfg> =
+                HashMap::new();
+            for body in self.file_cfg.function_bodies() {
+                if let Some(key) = &body.meta.func_key {
+                    by_identity.insert((&key.name, &key.container, key.disambig), body);
+                }
+            }
+            for s in &mut out {
+                if let Some(body) =
+                    by_identity.get(&(s.name.as_str(), s.container.as_str(), s.disambig))
+                {
+                    s.param_lifetimes = crate::state::lifetime::summarise_body(
+                        body,
+                        lang,
+                        self.source.tree.root_node(),
+                    );
                 }
             }
         }

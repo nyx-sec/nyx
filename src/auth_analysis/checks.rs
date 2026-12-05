@@ -31,6 +31,9 @@ pub fn run_checks(model: &AuthorizationModel, rules: &AuthAnalysisRules) -> Vec<
     findings.extend(check_token_override_without_validation(
         model, rules, web_signal, lang,
     ));
+    findings.extend(super::client_authz::check_client_controlled_authorization(
+        model, rules,
+    ));
     findings.sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.rule_id.cmp(&b.rule_id)));
     findings.dedup_by(|a, b| a.span == b.span && a.rule_id == b.rule_id);
     findings
@@ -2106,6 +2109,7 @@ mod tests {
             authorization_scoped_vars: HashSet::new(),
             admin_gated_spans: Vec::new(),
             closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 

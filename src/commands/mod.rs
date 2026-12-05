@@ -93,6 +93,7 @@ pub fn handle_command(
             no_smt,
             backwards_analysis,
             no_backwards_analysis,
+            env_sources,
             parse_timeout_ms,
             max_origins,
             max_pointsto,
@@ -295,6 +296,9 @@ pub fn handle_command(
             }
             if no_backwards_analysis {
                 engine.backwards_analysis = false;
+            }
+            if let Some(policy) = env_sources {
+                engine.env_sources = policy;
             }
             if let Some(ms) = parse_timeout_ms {
                 engine.parse_timeout_ms = ms;
@@ -645,6 +649,11 @@ fn print_engine_explanation(config: &Config, engine_profile: Option<EngineProfil
         "Backwards taint",
         engine.backwards_analysis,
         "--backwards-analysis / NYX_BACKWARDS",
+    );
+    row_num(
+        "Environment reads",
+        engine.env_sources.as_str().to_string(),
+        "--env-sources / NYX_ENV_SOURCES (operator or attacker)",
     );
 
     section("Symbolic execution");

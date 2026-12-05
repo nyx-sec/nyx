@@ -58,6 +58,7 @@ pub mod guards;
 pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]
 mod param_basis;
+pub(crate) mod rust_values;
 
 #[cfg(not(feature = "dynamic"))]
 pub use param_basis::FileFacts;
@@ -262,6 +263,10 @@ pub struct AnalysisContext<'a> {
     /// [`module_constant_collection_names`]).  The binder of such a loop is a
     /// constant.  `None` on call sites that have not threaded the set through.
     pub module_constant_collections: Option<&'a HashSet<String>>,
+    /// Free functions of this file that never return to their caller (see
+    /// [`error_handling::noreturn_function_names`]).  `None` on call sites
+    /// that have not threaded the facts through.
+    pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
 }
 #[cfg(not(feature = "dynamic"))]
 pub struct AnalysisContext<'a> {

@@ -1,0 +1,412 @@
+use crate::cfg::*;
+
+/// How deep [`holds_text`] and [`constant_format`] look through parentheses,
+/// conditionals and wrapper calls.
+const MAX_FORMAT_DEPTH: u8 = 8;
+
+/// The format argument of `call`, a C or C++ call to `callee` that a
+/// printf-family format gate matched with format position `format` (see
+/// [`crate::labels::printf_format_arg`]).  `None` when the callee only
+/// shares the library name, and when the format is a constant (see
+/// [`constant_format`]): such a call has no format-string flow, whatever its
+/// other arguments carry.  Where the layout depends on the overload, the
+/// argument before the usual format position decides: text there is the
+/// format of the form without the size, a number is the size.
+pub(in crate::cfg) fn printf_format_arg(
+    call: Node,
+    callee: &str,
+    format: usize,
+    code: &[u8],
+) -> Option<usize> {
+    let mut args: SmallVec<[Node; 8]> = SmallVec::new();
+    if let Some(list) = call.child_by_field_name("arguments") {
+        let mut cursor = list.walk();
+        args.extend(
+            list.named_children(&mut cursor)
+                .filter(|arg| !arg.is_extra()),
+        );
+    }
+    let string_literal_at = |pos: usize| args.get(pos).is_some_and(|arg| is_string_literal(*arg));
+    let text_at = |pos: usize| {
+        args.get(pos)
+            .is_some_and(|arg| holds_text(*arg, code, MAX_FORMAT_DEPTH))
+    };
+    crate::labels::printf_format_arg(callee, format, args.len(), string_literal_at, text_at).filter(
+        |&pos| {
+            !args
+                .get(pos)
+                .is_some_and(|arg| constant_format(*arg, code, MAX_FORMAT_DEPTH))
+        },
+    )
+}
+
+fn is_string_literal(arg: Node) -> bool {
+    matches!(
+        arg.fkind(),
+        "string_literal" | "concatenated_string" | "raw_string_literal"
+    )
+}
+
+/// The one argument of `call`, skipping comments.
+fn single_argument(call: Node) -> Option<Node> {
+    let list = call.child_by_field_name("arguments")?;
+    let mut cursor = list.walk();
+    let mut args = list
+        .named_children(&mut cursor)
+        .filter(|arg| !arg.is_extra());
+    let first = args.next()?;
+    args.next().is_none().then_some(first)
+}
+
+/// The expression inside a parenthesized expression.
+fn parenthesized_inner(expr: Node) -> Option<Node> {
+    let mut cursor = expr.walk();
+    expr.named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+}
+
+/// Whether the format `arg` is a constant: a string literal, literals
+/// pasted together, a choice between constants, or an element of an
+/// immutable table of string literals (`formats[i]`, where the table is
+/// `static const char *const formats[] = {"%s", "<%s>"}`).  An index read
+/// from input picks one of the table's formats; it does not write one.
+fn constant_format(arg: Node, code: &[u8], depth: u8) -> bool {
+    if is_string_literal(arg) {
+        return true;
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    match arg.fkind() {
+        "parenthesized_expression" => {
+            parenthesized_inner(arg).is_some_and(|inner| constant_format(inner, code, depth))
+        }
+        "conditional_expression" => ["consequence", "alternative"].iter().all(|field| {
+            arg.child_by_field_name(field)
+                .is_some_and(|branch| constant_format(branch, code, depth))
+        }),
+        "subscript_expression" => arg
+            .child_by_field_name("argument")
+            .filter(|table| table.fkind() == "identifier")
+            .and_then(|table| nearest_declaration(table, code))
+            .is_some_and(|decl| decl.literal_table),
+        _ => false,
+    }
+}
+
+/// Whether `arg` is text rather than a number: a string literal, a call that
+/// wraps one literal (`_T("%s")`, `_("%s")`), `s.c_str()`, a choice with
+/// such a branch, or a name declared in the file as a pointer, an array or a
+/// macro that expands to a string literal.  A size or a count is none of
+/// these.
+fn holds_text(arg: Node, code: &[u8], depth: u8) -> bool {
+    if is_string_literal(arg) {
+        return true;
+    }
+    let Some(depth) = depth.checked_sub(1) else {
+        return false;
+    };
+    match arg.fkind() {
+        "parenthesized_expression" => {
+            parenthesized_inner(arg).is_some_and(|inner| holds_text(inner, code, depth))
+        }
+        "conditional_expression" => ["consequence", "alternative"].iter().any(|field| {
+            arg.child_by_field_name(field)
+                .is_some_and(|branch| holds_text(branch, code, depth))
+        }),
+        "call_expression" => match arg.child_by_field_name("function") {
+            Some(function) if function.fkind() == "identifier" => {
+                // An arbitrary call on a literal can return a size, e.g. strlen("abc").
+                let wrapper = function.utf8_text(code).ok();
+                matches!(
+                    wrapper,
+                    Some("_T" | "TEXT" | "_TEXT" | "_" | "N_" | "gettext")
+                ) && single_argument(arg).is_some_and(|inner| holds_text(inner, code, depth))
+            }
+            Some(function) if function.fkind() == "field_expression" => {
+                function
+                    .child_by_field_name("field")
+                    .and_then(|field| field.utf8_text(code).ok())
+                    == Some("c_str")
+            }
+            _ => false,
+        },
+        "identifier" => nearest_declaration(arg, code).is_some_and(|decl| decl.text),
+        _ => false,
+    }
+}
+
+/// What a declaration says about a name.
+#[derive(Clone, Copy)]
+struct Declared {
+    /// A pointer, an array, a Windows string pointer type, or a macro that
+    /// expands to a string literal.
+    text: bool,
+    /// An immutable array of string literals.
+    literal_table: bool,
+}
+
+/// The declaration of the identifier `ident` that is nearest to it: a local
+/// of an enclosing block, a parameter of the enclosing function, a member of
+/// the enclosing class, or a declaration or macro of the file.  `None` when
+/// the file does not declare the name (a macro or a global of a header).
+fn nearest_declaration(ident: Node, code: &[u8]) -> Option<Declared> {
+    let name = ident.utf8_text(code).ok()?;
+    let use_offset = ident.start_byte();
+    let mut scope = ident.parent();
+    while let Some(node) = scope {
+        let found = match node.fkind() {
+            "function_definition" => function_parameter(node, name, code),
+            // Inside a C++ class all members are visible. Ordinary block and
+            // namespace declarations are visible only after their declaration.
+            "field_declaration_list" => declared_among(node, name, code, usize::MAX),
+            "compound_statement" | "translation_unit" | "declaration_list" | "for_statement"
+            | "if_statement" | "switch_statement" | "preproc_if" | "preproc_ifdef"
+            | "preproc_else" | "preproc_elif" => declared_among(node, name, code, use_offset),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+        scope = node.parent();
+    }
+    None
+}
+
+/// A parameter `name` of `function`.
+fn function_parameter(function: Node, name: &str, code: &[u8]) -> Option<Declared> {
+    let mut declarator = function.child_by_field_name("declarator")?;
+    while declarator.fkind() != "function_declarator" {
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+    let params = declarator.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter(|param| {
+            matches!(
+                param.fkind(),
+                "parameter_declaration" | "optional_parameter_declaration"
+            )
+        })
+        .find_map(|param| declaration_of(param, name, code))
+}
+
+/// Look only at declarations visible at the use. A conditional declaration
+/// outside the use's preprocessor arm cannot prove a format immutable.
+fn declared_among(scope: Node, name: &str, code: &[u8], use_offset: usize) -> Option<Declared> {
+    if scope
+        .child_by_field_name("alternative")
+        .is_some_and(|arm| arm.start_byte() <= use_offset && use_offset < arm.end_byte())
+        && matches!(
+            scope.fkind(),
+            "preproc_if" | "preproc_ifdef" | "preproc_elif"
+        )
+    {
+        // The parent arm's declarations are mutually exclusive with this arm.
+        return None;
+    }
+    let mut cursor = scope.walk();
+    let mut visible = None;
+    for child in scope.named_children(&mut cursor) {
+        if child.start_byte() >= use_offset {
+            break;
+        }
+        let found = match child.fkind() {
+            "declaration" | "field_declaration" => declaration_of(child, name, code),
+            "preproc_def" => macro_definition(child, name, code),
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif"
+                if child.end_byte() < use_offset && conditional_declares(child, name, code, 4) =>
+            {
+                Some(Declared {
+                    text: false,
+                    literal_table: false,
+                })
+            }
+            _ => None,
+        };
+        if found.is_some() {
+            visible = found;
+        }
+    }
+    visible
+}
+
+fn conditional_declares(scope: Node, name: &str, code: &[u8], depth: u8) -> bool {
+    let Some(depth) = depth.checked_sub(1) else {
+        return true;
+    };
+    let mut cursor = scope.walk();
+    scope
+        .named_children(&mut cursor)
+        .any(|child| match child.fkind() {
+            "declaration" | "field_declaration" => declaration_of(child, name, code).is_some(),
+            "preproc_def" => macro_definition(child, name, code).is_some(),
+            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
+                conditional_declares(child, name, code, depth)
+            }
+            _ => false,
+        })
+}
+
+/// `#define name value`: text when the value starts with a string literal,
+/// directly or as the argument of a wrapper macro (`_T("%s")`).
+fn macro_definition(def: Node, name: &str, code: &[u8]) -> Option<Declared> {
+    let defined = def.child_by_field_name("name")?.utf8_text(code).ok()?;
+    if defined != name {
+        return None;
+    }
+    let value = def
+        .child_by_field_name("value")
+        .and_then(|value| value.utf8_text(code).ok())
+        .unwrap_or("")
+        .trim();
+    let unwrapped = value
+        .find('(')
+        .filter(|&open| {
+            value[..open]
+                .trim_end()
+                .bytes()
+                .all(|b| b == b'_' || b.is_ascii_alphanumeric())
+        })
+        .map_or(value, |open| value[open + 1..].trim_start());
+    let literal = unwrapped
+        .trim_start_matches(['L', 'u', 'U', '8', 'R'])
+        .starts_with('"');
+    Some(Declared {
+        text: literal,
+        literal_table: false,
+    })
+}
+
+/// The declaration of `name` by `decl`, a declaration, a member or a
+/// parameter: one of its declarators names it.
+fn declaration_of(decl: Node, name: &str, code: &[u8]) -> Option<Declared> {
+    let windows_string_type = decl
+        .child_by_field_name("type")
+        .and_then(|ty| ty.utf8_text(code).ok())
+        .is_some_and(|ty| {
+            matches!(
+                ty,
+                "LPSTR"
+                    | "LPCSTR"
+                    | "LPWSTR"
+                    | "LPCWSTR"
+                    | "LPTSTR"
+                    | "LPCTSTR"
+                    | "PSTR"
+                    | "PCSTR"
+                    | "PWSTR"
+                    | "PCWSTR"
+                    | "PTSTR"
+                    | "PCTSTR"
+            )
+        });
+    let const_type = {
+        let mut cursor = decl.walk();
+        decl.children(&mut cursor).any(|child| {
+            child.fkind() == "type_qualifier"
+                && matches!(child.utf8_text(code), Ok("const" | "constexpr"))
+        })
+    };
+    let mut cursor = decl.walk();
+    for declarator in decl.children_by_field_name("declarator", &mut cursor) {
+        let mut node = declarator;
+        let mut initializer = None;
+        let mut indirect = false;
+        // Every pointer level of an immutable table is itself const.
+        let mut mutable_pointer = false;
+        let mut array = false;
+        loop {
+            match node.fkind() {
+                "identifier" | "field_identifier" => break,
+                "init_declarator" => {
+                    initializer = node.child_by_field_name("value");
+                    match node.child_by_field_name("declarator") {
+                        Some(inner) => node = inner,
+                        None => break,
+                    }
+                }
+                "pointer_declarator" | "array_declarator" => {
+                    indirect = true;
+                    if node.fkind() == "array_declarator" {
+                        array = true;
+                    } else {
+                        let mut qualifiers = node.walk();
+                        mutable_pointer |= !node.children(&mut qualifiers).any(|child| {
+                            child.fkind() == "type_qualifier"
+                                && child.utf8_text(code) == Ok("const")
+                        });
+                    }
+                    match node.child_by_field_name("declarator") {
+                        Some(inner) => node = inner,
+                        None => break,
+                    }
+                }
+                "reference_declarator" | "parenthesized_declarator" => {
+                    match parenthesized_inner(node) {
+                        Some(inner) => node = inner,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !matches!(node.fkind(), "identifier" | "field_identifier")
+            || node.utf8_text(code) != Ok(name)
+        {
+            continue;
+        }
+        let literal_table = array
+            && const_type
+            && !mutable_pointer
+            && initializer.is_some_and(|init| {
+                let mut items = init.walk();
+                init.fkind() == "initializer_list"
+                    && init
+                        .named_children(&mut items)
+                        .filter(|item| !item.is_extra())
+                        .all(is_string_literal)
+            });
+        return Some(Declared {
+            text: indirect || windows_string_type,
+            literal_table,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_FORMAT_DEPTH, constant_format};
+
+    #[test]
+    fn printf_format_literal_table_follows_the_preprocessor_arm() {
+        let before = "extern const char **routes;\nvoid show(int row) {\n";
+        let table = "const char *const routes[] = {\"%s\", \"<%s>\"};\n";
+        let read = "consume(routes[row]);\n";
+        for (arms, expected) in [
+            (format!("#if ENABLED\n{table}{read}#endif\n"), true),
+            (format!("#if ENABLED\n{table}#else\n{read}#endif\n"), false),
+            (format!("#if ENABLED\n{table}#endif\n{read}"), false),
+        ] {
+            let source = format!("{before}{arms}}}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_c::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(!tree.root_node().has_error());
+            let start = source.find("routes[row]").unwrap();
+            let subscript = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "routes[row]".len())
+                .unwrap();
+            assert_eq!(
+                constant_format(subscript, source.as_bytes(), MAX_FORMAT_DEPTH),
+                expected,
+                "{source}"
+            );
+        }
+    }
+}

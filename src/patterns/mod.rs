@@ -57,6 +57,7 @@ mod go;
 pub(crate) mod go_cipher;
 pub(crate) mod go_cookie;
 pub(crate) mod go_jwt;
+pub(crate) mod go_rand;
 pub(crate) mod go_secrets;
 mod java;
 pub mod javascript;
@@ -66,6 +67,7 @@ pub(crate) mod python_cookie;
 mod ruby;
 pub mod rust;
 pub mod rust_cast;
+mod secret_values;
 pub mod typescript;
 
 pub(crate) use java::COOKIE_SECURE_RULE_ID;

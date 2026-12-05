@@ -232,6 +232,39 @@ pub struct ClosureArg {
     pub span: (usize, usize),
 }
 
+/// The part of a request a client-controlled value is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientOrigin {
+    Header,
+    Query,
+    Form,
+    Cookie,
+    PathParam,
+    /// Another accessor of the request.
+    Request,
+    /// A claim of a token whose signature is never checked.
+    UnverifiedToken,
+}
+
+/// An access decision taken on a value the client sets: `if
+/// r.Header.Get("X-Role") != "admin" { deny }`.  The language extractor
+/// records it only when the test names a privileged role or an admin flag
+/// and the failing side denies the request.
+#[derive(Debug, Clone)]
+pub struct ClientRoleDecision {
+    /// The comparison that decides.
+    pub span: (usize, usize),
+    pub test: String,
+    pub origin: ClientOrigin,
+    /// Header name, parameter or claim key, when it is a literal.
+    pub key: Option<String>,
+    /// Byte range that runs only when the test grants access.
+    pub granted: (usize, usize),
+    /// The granted range answers the request or hands it on (a call on the
+    /// response writer, the request or the framework context).
+    pub responds: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalysisUnit {
     pub kind: AnalysisUnitKind,
@@ -417,6 +450,8 @@ pub struct AnalysisUnit {
     /// Function literals the unit passes as call arguments.  Read by the Go
     /// post-pass that finds admin wrappers among the file's functions.
     pub closure_args: Vec<ClosureArg>,
+    /// Role or admin tests on a value the client sets.
+    pub client_role_decisions: Vec<ClientRoleDecision>,
 }
 
 /// Per-function summary of which positional parameters are

@@ -645,7 +645,12 @@ fn resolve_callee_steps(
                 let mut param_to_sink: Vec<(usize, Cap)> = vec![];
                 for lbl in &labels {
                     match lbl {
-                        DataLabel::Source(bits) => source_caps |= *bits,
+                        // The variable name an environment read takes is not
+                        // visible through a bound callback, so the read keeps
+                        // the attacker caps (see `cfg::env_reads`).
+                        DataLabel::Source(bits) => {
+                            source_caps |= crate::labels::unproven_source_caps(*bits)
+                        }
                         DataLabel::Sanitizer(bits) => sanitizer_caps |= *bits,
                         DataLabel::Sink(bits) => sink_caps |= *bits,
                     }

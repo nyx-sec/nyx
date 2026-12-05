@@ -47,7 +47,9 @@ use crate::symbol::Lang;
 pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
-    | Cap::LOG_INJECTION.bits();
+    | Cap::LOG_INJECTION.bits()
+    | Cap::TRUST_BOUNDARY.bits()
+    | Cap::NOSQL_QUERY.bits();
 
 /// Caps for which no sound oracle exists — emitted as
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
@@ -61,7 +63,8 @@ pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
 pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
-    | Cap::LOG_INJECTION.bits();
+    | Cap::LOG_INJECTION.bits()
+    | Cap::TRUST_BOUNDARY.bits();
 
 /// Human-actionable hint for [`CORPUS_SOUND_ORACLE_UNAVAILABLE`]
 /// caps, surfaced via
@@ -73,6 +76,8 @@ pub fn sound_oracle_unavailable_hint(cap: Cap) -> &'static str {
         "SHELL_ESCAPE is a sanitizer cap whose effect is observed at the wrapping sink"
     } else if cap == Cap::URL_ENCODE {
         "URL_ENCODE is a sanitizer cap whose effect is observed at the wrapping sink"
+    } else if cap == Cap::TRUST_BOUNDARY {
+        "A session write can affect a later request that reads the selected key"
     } else {
         "no sound oracle is currently available for this cap"
     }

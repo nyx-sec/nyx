@@ -1,0 +1,24 @@
+{
+  "description": "A custom receiver can expose different data through its as_str and to_string methods.",
+  "tags": [
+    "taint",
+    "positive",
+    "sqli",
+    "match"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        9,
+        9
+      ],
+      "evidence_contains": [],
+      "must_match": true
+    }
+  ]
+}

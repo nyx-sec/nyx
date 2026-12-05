@@ -1,0 +1,23 @@
+{
+  "description": "The same argument selects the cookie name and its value.",
+  "tags": [
+    "taint",
+    "go",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        20,
+        20
+      ],
+      "must_match": true
+    }
+  ]
+}

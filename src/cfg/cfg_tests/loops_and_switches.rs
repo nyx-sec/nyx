@@ -1041,6 +1041,69 @@ fn rust_match_break_in_arm_targets_loop_exit() {
     );
 }
 
+#[test]
+fn rust_literal_match_arm_values() {
+    use crate::cfg::LiteralArmValue::{Scalar, StringReceiver};
+
+    for (subject, pattern, result, expected) in [
+        (
+            "raw.as_str()",
+            r#""red" | "blue""#,
+            "raw.as_str()",
+            Some(StringReceiver),
+        ),
+        ("raw", "7 | -11", "{ raw.to_string() }", Some(Scalar)),
+        ("raw", "7 | _", "raw", None),
+        ("raw", r#""red" | "a;b""#, "raw", None),
+        ("raw", r##"r#"blue"#"##, "raw.to_string()", Some(Scalar)),
+        ("raw", "1..=12", "raw", None),
+        ("raw", "v @ 2", "v", None),
+        ("raw", "_", "raw", None),
+        ("raw", "7 if allowed()", "raw", None),
+        ("raw.as_str()", r#""red""#, "other.as_str()", None),
+        (
+            "raw.as_str()",
+            r#""red""#,
+            "{ change(&mut raw); raw.as_str() }",
+            None,
+        ),
+        ("make(raw).as_str()", r#""red""#, "raw.as_str()", None),
+        ("raw", "7", "raw.as_ref()", None),
+        ("raw.as_str()", r#""red""#, "raw.as_ref()", None),
+    ] {
+        let source = format!(
+            "fn f(raw: T) {{ let chosen = match {subject} {{ {pattern} => {result}, _ => return }}; use_value(chosen); }}"
+        );
+        let (cfg, _) = rust_cfg(source.as_bytes());
+        let proofs: Vec<_> = cfg
+            .node_weights()
+            .filter_map(|node| node.literal_arm_value)
+            .collect();
+        assert_eq!(proofs, expected.into_iter().collect::<Vec<_>>(), "{source}");
+    }
+}
+
+#[test]
+fn rust_match_projection_requires_resolved_methods_and_types() {
+    for scope in [
+        "struct r#String;",
+        "use crate::model::Label as r#String;",
+        "use crate::model::Label as String;",
+        "use crate::model::*;",
+        "use crate::model::Preview;",
+        "trait Preview { fn as_str(self) -> &'static str; }",
+    ] {
+        let source = format!(
+            "mod handler {{ {scope} fn view(raw: String) {{ let selected = match raw.clone().as_str() {{ \"red\" => raw.to_string(), _ => return }}; read(selected); }} }}"
+        );
+        let (cfg, _) = rust_cfg(source.as_bytes());
+        assert!(
+            cfg.node_weights().all(|n| n.literal_arm_value.is_none()),
+            "{source}"
+        );
+    }
+}
+
 /// `let y = match ..` lowers as a dispatch whose arm tails define `y`: the
 /// scrutinee call is a node of its own, a pattern binding is defined from it,
 /// and a returning arm defines nothing.

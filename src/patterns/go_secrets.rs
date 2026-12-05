@@ -1,6 +1,6 @@
 //! Hardcoded credentials in Go.
 //!
-//! A finding needs two pieces of evidence: a string literal (or a `[]byte`
+//! A connection literal may embed its own password. Other findings need a string literal (or a `[]byte`
 //! conversion of one) and a binding that names a credential.  The binding is
 //! the target of `:=`, `=`, `const` or `var`, the field or string key of a
 //! composite literal entry, the function a `return` leaves, or the other
@@ -19,22 +19,20 @@
 use crate::evidence::Confidence;
 use crate::patterns::crypto_purpose::segments;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use tree_sitter::Node;
+
+pub(crate) type FmtReceivers = OnceCell<HashSet<usize>>;
 
 pub(crate) const RULE_ID: &str = "go.secrets.hardcoded_key";
 
-/// The query only names string literals in the positions a binding can give
-/// them; [`is_hardcoded_secret`] pairs each with its name and judges both.
+/// One capture per literal. Connection values can also occur directly in
+/// arguments without any intermediate binding.
 pub(super) const PATTERN: Pattern = Pattern {
     id: RULE_ID,
-    description: "Secret-named variable, field, map key, return value or comparison uses a string literal",
-    query: r#"[
-                 (expression_list [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (literal_element [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (binary_expression [(interpreted_string_literal) (raw_string_literal)] @vuln)
-                 (type_conversion_expression
-                   operand: [(interpreted_string_literal) (raw_string_literal)] @vuln)
-               ]"#,
+    description: "A Go literal embeds a credential in a connection or a secret-named binding",
+    query: r#"[(interpreted_string_literal) (raw_string_literal)] @vuln"#,
     severity: Severity::Medium,
     tier: PatternTier::A,
     category: PatternCategory::Secrets,
@@ -42,11 +40,17 @@ pub(super) const PATTERN: Pattern = Pattern {
 };
 
 /// Whether the string literal `lit` matched by [`PATTERN`] is a credential
-/// written into the source.  `root` is the file's root node.
-pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) -> bool {
+/// written into the source.
+pub(crate) fn is_hardcoded_secret(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers) -> bool {
     let Some(value) = string_content(lit, code) else {
         return false;
     };
+    if connection_value(lit, value).is_some_and(|s| {
+        let formatted = s.contains('%') && is_printf_argument(lit, code, fmt);
+        super::secret_values::has_connection_password(&s, formatted)
+    }) {
+        return true;
+    }
     let (expr, as_bytes) = match lit.parent() {
         Some(conv) if conv.kind() == "type_conversion_expression" => {
             if !is_byte_slice(conv.child_by_field_name("type"), code) {
@@ -72,16 +76,136 @@ pub(crate) fn is_hardcoded_secret(lit: Node<'_>, root: Node<'_>, code: &[u8]) ->
     let compared = expr
         .parent()
         .is_some_and(|p| p.kind() == "binary_expression");
-    if compared && is_plain_word_list(value) {
-        return false;
+    !(compared && is_plain_word_list(value))
+}
+
+/// Decode interpreted strings before reading the connection fields. The existing
+/// binding recognizer judges the source spelling independently.
+fn connection_value<'a>(lit: Node<'_>, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    if lit.kind() != "interpreted_string_literal" || !value.contains('\\') {
+        return Some(Cow::Borrowed(value));
     }
-    // Credentials in a test helper are fixtures, as in a `_test.go` file.
-    !imports_testing(root, code)
+    let mut out = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let escape = bytes.next()?;
+        match escape {
+            b'x' | b'u' | b'U' | b'0'..=b'7' => {
+                let (mut n, radix, remaining) = match escape {
+                    b'x' => (0, 16, 2),
+                    b'u' => (0, 16, 4),
+                    b'U' => (0, 16, 8),
+                    _ => (u32::from(escape - b'0'), 8, 2),
+                };
+                for _ in 0..remaining {
+                    n = n * radix + char::from(bytes.next()?).to_digit(radix)?;
+                }
+                if matches!(escape, b'u' | b'U') {
+                    out.extend_from_slice(char::from_u32(n)?.encode_utf8(&mut [0; 4]).as_bytes());
+                } else {
+                    out.push(u8::try_from(n).ok()?);
+                }
+            }
+            _ => out.push(match escape {
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 11,
+                b'\\' | b'"' => escape,
+                _ => return None,
+            }),
+        }
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// Identify the format slot of printf-style calls. A URI password can use
+/// `%20s` as either percent-encoded data or a padded substitution.
+fn is_printf_argument(lit: Node<'_>, code: &[u8], fmt: &FmtReceivers) -> bool {
+    let Some(args) = lit.parent().filter(|p| p.kind() == "argument_list") else {
+        return false;
+    };
+    let Some(callee) = args
+        .parent()
+        .and_then(|p| p.child_by_field_name("function"))
+    else {
+        return false;
+    };
+    let Some(receiver) = callee.child_by_field_name("operand") else {
+        return false;
+    };
+    let name = callee
+        .child_by_field_name("field")
+        .and_then(|n| n.utf8_text(code).ok());
+    let index = match name {
+        Some("Sprintf" | "Printf" | "Errorf") => 0,
+        Some("Fprintf" | "Appendf") => 1,
+        _ => return false,
+    };
+    let mut cursor = args.walk();
+    let mut arguments = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    arguments.nth(index) == Some(lit)
+        && arguments.next().is_some()
+        && fmt
+            .get_or_init(|| fmt_receivers(receiver, code))
+            .contains(&receiver.id())
+}
+
+/// Collect package selectors in one pass. Only declarations that might also
+/// bind the import name need a lexical lookup for their selector operands.
+fn fmt_receivers(mut root: Node<'_>, code: &[u8]) -> HashSet<usize> {
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut result = HashSet::new();
+    let Some(package) = crate::cfg::go_imports(root, code)
+        .into_iter()
+        .find(|i| i.path == "fmt")
+    else {
+        return result;
+    };
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        let mut stack = vec![declaration];
+        let mut uses = Vec::new();
+        let mut may_shadow = false;
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "identifier" | "type_identifier")
+                && node.utf8_text(code).ok() == Some(package.name.as_str())
+            {
+                if node.parent().is_some_and(|p| {
+                    p.kind() == "selector_expression"
+                        && p.child_by_field_name("operand") == Some(node)
+                }) {
+                    uses.push(node);
+                } else {
+                    may_shadow = true;
+                }
+            }
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+        result.extend(uses.into_iter().filter_map(|receiver| {
+            let shadowed =
+                may_shadow && crate::labels::go_name_bound_locally(receiver, &package.name, code);
+            (!shadowed).then_some(receiver.id())
+        }));
+    }
+    result
 }
 
 /// Whether the file imports `testing`.  Only test helpers do: the package
 /// registers test flags, so production code leaves it out.
-fn imports_testing(node: Node<'_>, code: &[u8]) -> bool {
+pub(crate) fn imports_testing(node: Node<'_>, code: &[u8]) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| match child.kind() {
@@ -320,7 +444,7 @@ const NON_CREDENTIAL_TOKEN_QUALIFIERS: &[&str] = &[
 /// parameter, column, flag or environment variable (`formPassword`,
 /// `paramToken`), or an error about a credential (`ErrInvalidToken`,
 /// `ERRCODE_INVALID_PASSWORD`): the binding holds that key or code.
-const NON_HOLDER_PREFIXES: &[&str] = &[
+pub(crate) const NON_HOLDER_PREFIXES: &[&str] = &[
     "arg", "attr", "col", "column", "env", "err", "errcode", "error", "field", "flag", "form",
     "json", "label", "msg", "param", "query", "xml", "yaml",
 ];
@@ -348,6 +472,12 @@ fn names_a_credential(segs: &[String]) -> Option<CredentialKind> {
     } else {
         CredentialKind::Chosen
     })
+}
+
+/// Whether the name split into `segs` ends in a credential noun, with the
+/// exclusions of [`names_a_credential`].
+pub(crate) fn names_credential(segs: &[String]) -> bool {
+    names_a_credential(segs).is_some()
 }
 
 /// Whether a value is a single credential noun (`passwd`, `api_key`): it

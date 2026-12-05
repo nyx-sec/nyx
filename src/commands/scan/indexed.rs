@@ -144,7 +144,7 @@ pub fn scan_with_index_parallel_observer(
     // non-indexed path (`scan_filesystem_with_observer`).
     let owned_cfg_with_graph = ensure_module_graph(scan_root, cfg);
     let cfg = owned_cfg_with_graph.as_ref().unwrap_or(cfg);
-    let owned_cfg_with_routes = super::with_js_http_contracts(scan_root, &files, cfg);
+    let owned_cfg_with_routes = super::with_source_contracts(scan_root, &files, cfg);
     let cfg = owned_cfg_with_routes.as_ref().unwrap_or(cfg);
     let owned_builtins = super::with_go_builtins(&files, cfg);
     let cfg = owned_builtins.as_ref().unwrap_or(cfg);

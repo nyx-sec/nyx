@@ -1,0 +1,24 @@
+{
+  "description": "A mutable string built by format! over constants and grown by push_str reaches sh -c",
+  "tags": [
+    "cfg",
+    "cmdi",
+    "rust"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        8,
+        8
+      ],
+      "evidence_contains": [],
+      "notes": "the script grows by the caller's text after the constant format!"
+    }
+  ]
+}

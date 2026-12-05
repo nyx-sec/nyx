@@ -15,7 +15,8 @@ fn auth_fixture_dir() -> PathBuf {
 fn scan_all_fixtures() -> &'static Vec<Diag> {
     static DIAGS: OnceLock<Vec<Diag>> = OnceLock::new();
     DIAGS.get_or_init(|| {
-        let cfg = common::test_config(AnalysisMode::Full);
+        let mut cfg = common::test_config(AnalysisMode::Full);
+        cfg.scanner.verify = false;
         nyx_scanner::scan_no_index(&auth_fixture_dir(), &cfg).expect("scan should succeed")
     })
 }
@@ -1680,5 +1681,320 @@ fn go_sql_untested_membership_lookup_flags() {
     assert_has(
         "go_sql_membership_untested_missing.go",
         "go.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: a local bound by a session helper is the caller's id, so passing it
+/// beside the requested id scopes the lookup.
+#[test]
+fn rust_session_actor_co_subject_is_clean() {
+    assert_absent(
+        "rs_session_actor_co_subject_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// The helper always returns None, and that match arm leaves the handler.
+#[test]
+fn rust_none_match_returns_before_lookup() {
+    assert_absent(
+        "rs_jwt_actor_co_subject_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: a local from a helper that does not read the session or a
+/// credential scopes nothing.
+#[test]
+fn rust_unrelated_co_subject_flags() {
+    assert_lines(
+        "rs_unrelated_co_subject_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: a session id shadowed by a request value before the call is not
+/// the caller's id at the call.
+#[test]
+fn rust_shadowed_session_actor_flags() {
+    assert_lines(
+        "rs_session_actor_shadowed_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+/// Rust: an owner comparison that leaves on a mismatch, placed after the
+/// fetch and before any use of the row, authorises the fetch.
+#[test]
+fn rust_owner_guard_after_fetch_is_clean() {
+    assert_absent(
+        "rs_owner_guard_after_fetch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: a comparison whose mismatch branch falls through guards nothing.
+#[test]
+fn rust_owner_guard_without_exit_flags() {
+    assert_lines(
+        "rs_owner_guard_no_exit_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: comparing a field that does not name the owner guards nothing.
+#[test]
+fn rust_owner_guard_on_wrong_field_flags() {
+    assert_lines(
+        "rs_owner_guard_wrong_field_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: `owner == caller || true` passes for everyone.
+#[test]
+fn rust_owner_guard_with_tautology_flags() {
+    assert_lines(
+        "rs_owner_guard_tautology_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: a guard that runs after the row may already have been returned does
+/// not authorise the fetch.
+#[test]
+fn rust_owner_guard_after_return_flags() {
+    assert_lines(
+        "rs_owner_guard_after_return_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[43],
+    );
+}
+
+/// Rust: the guard authorises the fetch it dominates, but not a delete that
+/// ran before it.
+#[test]
+fn rust_owner_guard_after_delete_flags_the_delete() {
+    assert_lines(
+        "rs_owner_guard_after_delete_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[47],
+    );
+}
+
+/// Rust: an operation in a branch a constant `const` condition never takes
+/// is dead.
+#[test]
+fn rust_const_item_false_branch_is_clean() {
+    assert_absent(
+        "rs_const_false_branch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: the same for an immutable local bound once to a constant.
+#[test]
+fn rust_const_local_false_branch_is_clean() {
+    assert_absent(
+        "rs_const_local_branch_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: `cfg!(debug_assertions)` differs between builds, so the branch is
+/// live.
+#[test]
+fn rust_debug_flag_branch_flags() {
+    assert_lines(
+        "rs_debug_flag_branch_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+/// Rust: a flag read from the environment is not a constant.
+#[test]
+fn rust_env_flag_branch_flags() {
+    assert_lines(
+        "rs_env_flag_branch_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[45],
+    );
+}
+
+/// Rust: an `if .. else if ..` chain whose every branch tests a party field
+/// of the row against the caller, and whose final `else` leaves, authorises
+/// the fetch.
+#[test]
+fn rust_owner_guard_party_chain_is_clean() {
+    assert_absent(
+        "rs_owner_guard_party_chain_clean.rs",
+        "rs.auth.missing_ownership_check",
+    );
+}
+
+/// Rust: one branch of the chain that does not test the caller lets anyone
+/// through.
+#[test]
+fn rust_owner_guard_open_chain_flags() {
+    assert_lines(
+        "rs_owner_guard_open_chain_missing.rs",
+        "rs.auth.missing_ownership_check",
+        &[44],
+    );
+}
+
+#[test]
+fn rust_owner_proofs_require_authenticated_values_and_lexical_control_flow() {
+    let rule = "rs.auth.missing_ownership_check";
+    for fixture in [
+        "rs_owner_fixed_account.rs",
+        "rs_owner_converted_account.rs",
+        "rs_owner_input_helper.rs",
+        "rs_owner_shadowed_constant.rs",
+        "rs_owner_shadowed_callable.rs",
+        "rs_owner_macro_fallthrough.rs",
+        "rs_owner_application_exit.rs",
+        "rs_owner_call_operand.rs",
+        "rs_owner_live_let_scope.rs",
+        "rs_owner_wrong_projection.rs",
+        "rs_owner_column_lookalike.rs",
+        "rs_owner_other_subject.rs",
+        "rs_owner_condition_effect.rs",
+        "rs_owner_fetch_arm_returns.rs",
+        "rs_owner_denial_macro_capture.rs",
+        "rs_owner_none_arm_continues.rs",
+    ] {
+        assert_has(fixture, rule);
+    }
+    assert_absent("rs_owner_identity_match.rs", rule);
+    assert_absent("rs_owner_column_checked.rs", rule);
+}
+
+const CLIENT_AUTHZ: &str = "go.auth.client_controlled_authorization";
+
+/// A role read from a request header decides who may run the `DELETE`.
+#[test]
+fn go_client_role_header_flags() {
+    assert_lines("go_client_role_header_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// gin: a query flag named for a privilege, through a bool local.
+#[test]
+fn go_client_role_query_flag_flags() {
+    assert_lines("go_client_role_query_flag_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// A cookie value grants the branch that answers; the 403 follows it.
+#[test]
+fn go_client_role_cookie_flags() {
+    assert_lines("go_client_role_cookie_missing.go", CLIENT_AUTHZ, &[13]);
+}
+
+/// Middleware: the granted side hands the request to the wrapped handler.
+#[test]
+fn go_client_role_middleware_flags() {
+    assert_lines("go_client_role_middleware_missing.go", CLIENT_AUTHZ, &[9]);
+}
+
+/// echo: a header accepted in place of the stored admin bit.
+#[test]
+fn go_client_role_or_bypass_flags() {
+    assert_lines("go_client_role_or_bypass_missing.go", CLIENT_AUTHZ, &[15]);
+}
+
+/// The role claim of a token parsed without its signature is client data.
+/// The parse itself is the JWT rule's finding, on its own line.
+#[test]
+fn go_client_role_unverified_claim_flags() {
+    let file = "go_client_role_unverified_claim_missing.go";
+    assert_lines(file, CLIENT_AUTHZ, &[22]);
+    assert_lines(file, "go.auth.jwt_unverified_parse", &[15]);
+}
+
+/// A role from the caller's users row, from a verified token, or from the
+/// request context that middleware fills is the server's.
+#[test]
+fn go_client_role_server_side_origins_are_clean() {
+    for file in [
+        "go_client_role_session_clean.go",
+        "go_client_role_verified_claim_clean.go",
+        "go_client_role_context_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A proxy identity header is the deployment's; a flag that names no
+/// privilege is a feature switch.
+#[test]
+fn go_client_role_proxy_and_flag_are_clean() {
+    for file in [
+        "go_client_role_proxy_header_clean.go",
+        "go_client_role_feature_flag_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A header value overwritten by a lookup is no longer the request's, a
+/// role being granted to someone else is not the caller's claim, and a test
+/// that lets an ordinary role through decides no privilege.
+#[test]
+fn go_client_role_overwritten_and_target_role_are_clean() {
+    for file in [
+        "go_client_role_overwritten_clean.go",
+        "go_client_role_target_role_clean.go",
+        "go_client_role_any_role_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// Two headers in one test: the role header alone decides.  A check of the
+/// role's form alone does not make it the server's.
+#[test]
+fn go_client_role_two_headers_flags() {
+    assert_lines("go_client_role_two_headers_missing.go", CLIENT_AUTHZ, &[13]);
+    assert_lines(
+        "go_client_role_format_check_missing.go",
+        CLIENT_AUTHZ,
+        &[20],
+    );
+}
+
+/// An environment variable is the deployment's, a role the server checks
+/// the caller holds is no longer the client's word, and a header asked for
+/// after a stored admin check only narrows access.
+#[test]
+fn go_client_role_settled_by_server_is_clean() {
+    for file in [
+        "go_client_role_env_clean.go",
+        "go_client_role_checked_clean.go",
+        "go_client_role_server_first_clean.go",
+    ] {
+        assert_absent(file, CLIENT_AUTHZ);
+    }
+}
+
+/// A query copied to a local is still the request's; values the handler
+/// builds itself are not.
+#[test]
+fn go_client_role_query_alias_flags() {
+    assert_lines("go_client_role_query_alias_missing.go", CLIENT_AUTHZ, &[14]);
+    assert_absent("go_client_role_built_values_clean.go", CLIENT_AUTHZ);
+}
+
+#[test]
+fn go_client_role_requires_a_denial_response() {
+    assert_lines(
+        "go_client_role_public_status_values.go",
+        CLIENT_AUTHZ,
+        &[17],
     );
 }

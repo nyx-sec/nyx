@@ -558,7 +558,7 @@ pub(crate) fn ensure_module_graph(root: &Path, cfg: &Config) -> Option<Config> {
 /// Resolve request contracts from the files this scan will analyze. Rebuild
 /// them on every scan so a changed parser or mount invalidates cached facts
 /// for handlers whose own bytes did not change.
-pub(crate) fn with_js_http_contracts(
+pub(crate) fn with_source_contracts(
     root: &Path,
     files: &[std::path::PathBuf],
     cfg: &Config,
@@ -569,11 +569,19 @@ pub(crate) fn with_js_http_contracts(
         .filter(|_| cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .map(|graph| crate::cfg::collect_js_http_contracts(root, files, graph))
         .filter(|routes| !routes.is_empty());
-    if routes.is_none() && cfg.js_http_contracts.is_none() {
+    let mongo = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::MongoPackages::collect(root, files))
+        .flatten();
+    if routes.is_none()
+        && cfg.js_http_contracts.is_none()
+        && mongo.is_none()
+        && cfg.go_mongo_packages.is_none()
+    {
         return None;
     }
     let mut cfg = cfg.clone();
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
+    cfg.go_mongo_packages = mongo.map(std::sync::Arc::new);
     Some(cfg)
 }
 

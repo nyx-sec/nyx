@@ -35,6 +35,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
     if lang == "rust"
         && let Some(value) = value_branch_binding(ast, code)
     {
+        let first_arm_node = g.node_count();
         let exits = build_sub(
             value.expr,
             preds,
@@ -53,7 +54,7 @@ pub(in crate::cfg) fn build_call_wrapper_arm<'a>(
             next_body_id,
             current_body_id,
         );
-        define_value_arm_tails(g, &exits, &value, code);
+        define_value_arm_tails(g, first_arm_node, &exits, &value, code);
         return exits;
     }
 
@@ -494,7 +495,7 @@ pub(in crate::cfg) fn build_assignment_arm<'a>(
             &effective_preds,
         )
     } else if kind == StmtKind::Call
-        && lang == "java"
+        && matches!(lang, "java" | "go")
         && let Some(last) = pre_emit_nested_sinks(
             g,
             ast,

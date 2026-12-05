@@ -240,7 +240,7 @@ pub fn build_index_with_observer(
     }
 
     let owned_cfg_with_routes =
-        crate::commands::scan::with_js_http_contracts(project_path, &paths, config);
+        crate::commands::scan::with_source_contracts(project_path, &paths, config);
     let config = owned_cfg_with_routes.as_ref().unwrap_or(config);
     let owned_builtins = crate::commands::scan::with_go_builtins(&paths, config);
     let config = owned_builtins.as_ref().unwrap_or(config);

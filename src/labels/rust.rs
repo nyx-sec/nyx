@@ -1,30 +1,35 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`std::env::var`, `env::var`), one rule set per
+/// environment source policy (`EnvSourcePolicy`).  The registry puts the active
+/// set in front of [`RULES`].  `source_env` is a source under both.
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["std::env::var", "env::var", "source_env"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
+    }],
+    operator: &[
+        LabelRule {
+            matchers: &["std::env::var", "env::var"],
+            label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+            case_sensitive: false,
+        },
+        LabelRule {
+            matchers: &["source_env"],
+            label: DataLabel::Source(Cap::all()),
+            case_sensitive: false,
+        },
+    ],
+};
+
+pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
-    LabelRule {
-        matchers: &["std::env::var", "env::var"],
-        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
-        case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    LabelRule {
-        matchers: &["source_env"],
-        label: DataLabel::Source(Cap::all()),
-        case_sensitive: false,
-    },
     LabelRule {
         matchers: &["source_file"],
         label: DataLabel::Source(Cap::all()),
@@ -946,6 +951,20 @@ pub fn phase_c_auth_rules() -> Vec<RuntimeLabelRule> {
 mod tests {
     use super::KINDS;
     use crate::labels::{Cap, DataLabel, Kind, classify_all};
+
+    #[test]
+    fn unwrapped_read_keeps_its_output_argument() {
+        use crate::labels::output_param_source_positions;
+        let pos = |callee: &str| output_param_source_positions("rust", callee);
+        assert_eq!(pos("file.read_to_end"), Some(&[0][..]));
+        assert_eq!(pos("file.read_to_end(&mut data).unwrap"), Some(&[0][..]));
+        assert_eq!(
+            pos("f.read_to_string(&mut self.text).expect"),
+            Some(&[0][..])
+        );
+        assert_eq!(pos("file.metadata().unwrap"), None);
+        assert_eq!(pos("lock.unwrap"), None);
+    }
 
     #[test]
     fn mod_item_is_walkable_block_not_trivia() {

@@ -248,3 +248,228 @@ fn is_rust_join_macro(macro_text: &str) -> bool {
             | "try_join"
     )
 }
+
+/// Whether the statement `stmt` binds a value composed only of the names it
+/// reads and literals (see [`crate::cfg::CallMeta::rust_composes_uses`]):
+/// its call is a `format!` with a literal template whose arguments are
+/// names, literals and arithmetic, and that is the whole value of an
+/// immutable `let`, or it has no call and is a `let` whose value is
+/// arithmetic or comparisons over names and number literals.
+pub(in crate::cfg) fn rust_binding_composes_uses(
+    stmt: Node,
+    call: Option<Node>,
+    code: &[u8],
+) -> bool {
+    match call {
+        Some(mac) => is_bound_literal_format_macro(mac, code),
+        None => {
+            let decl = if stmt.fkind() == "let_declaration" {
+                Some(stmt)
+            } else {
+                let mut cursor = stmt.walk();
+                stmt.named_children(&mut cursor)
+                    .find(|c| c.fkind() == "let_declaration")
+            };
+            decl.and_then(|d| d.child_by_field_name("value"))
+                .is_some_and(|v| is_scalar_arithmetic(v, 0))
+        }
+    }
+}
+
+/// Names and number or `bool` literals combined by unary and binary
+/// operators.  No call, cast, index, field, string or block.
+fn is_scalar_arithmetic(e: Node, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match e.fkind() {
+        "identifier" | "integer_literal" | "float_literal" | "boolean_literal" => true,
+        "parenthesized_expression" | "unary_expression" => {
+            let mut cursor = e.walk();
+            let named: Vec<Node> = e.named_children(&mut cursor).collect();
+            matches!(named.as_slice(), [inner] if is_scalar_arithmetic(*inner, depth + 1))
+        }
+        "binary_expression" => {
+            e.child_by_field_name("left")
+                .is_some_and(|l| is_scalar_arithmetic(l, depth + 1))
+                && e.child_by_field_name("right")
+                    .is_some_and(|r| is_scalar_arithmetic(r, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// A `format!` invocation whose template is a string literal and which is
+/// the whole value of an immutable `let` (`let sql = format!(..)`), so the
+/// node built for that statement defines the formatted string itself and
+/// nothing changes it later: a `let mut` string can grow through
+/// `push_str`, which the SSA form does not see as a definition.  Each
+/// argument is a name, a literal or arithmetic over them
+/// ([`format_args_are_plain`]), and no hole follows a `-`
+/// ([`template_has_hole_after_dash`]).
+fn is_bound_literal_format_macro(mac: Node, code: &[u8]) -> bool {
+    if mac.fkind() != "macro_invocation" {
+        return false;
+    }
+    let Some(name) = mac
+        .child_by_field_name("macro")
+        .and_then(|m| crate::cfg::helpers::node_str(m, code))
+    else {
+        return false;
+    };
+    if !crate::cfg::rust_std_names::format_macro(name) {
+        return false;
+    }
+    let Some(parent) = mac.parent() else {
+        return false;
+    };
+    if parent.fkind() != "let_declaration"
+        || parent
+            .child_by_field_name("value")
+            .is_none_or(|v| v.id() != mac.id())
+        || parent
+            .child_by_field_name("pattern")
+            .is_none_or(|p| p.fkind() != "identifier")
+    {
+        return false;
+    }
+    let mut cursor = parent.walk();
+    if parent
+        .children(&mut cursor)
+        .any(|c| c.fkind() == "mutable_specifier")
+    {
+        return false;
+    }
+    let mut cursor = mac.walk();
+    let Some(tt) = mac
+        .named_children(&mut cursor)
+        .find(|c| c.fkind() == "token_tree")
+    else {
+        return false;
+    };
+    let segments = crate::cfg::expressions::numeric_values::split_format_macro_segments(tt);
+    let Some((template, args)) = segments.split_first() else {
+        return false;
+    };
+    let [template] = template.as_slice() else {
+        return false;
+    };
+    if !matches!(template.fkind(), "string_literal" | "raw_string_literal") {
+        return false;
+    }
+    let Some(text) = text_of(*template, code) else {
+        return false;
+    };
+    // `format` is recorded as a use of the node for the macro's own name, so
+    // a real local or parameter of that name must not be read in it.
+    !template_has_hole_after_dash(&text)
+        && !extract_rust_format_macro_named_idents(mac, code)
+            .iter()
+            .any(|n| n == "format")
+        && args.iter().all(|seg| format_args_are_plain(seg, code, 0))
+}
+
+/// Whether a `format!` template places a hole right after `-`
+/// (`"balance-{}"`): a negative number printed there starts a `--` SQL
+/// comment.
+fn template_has_hole_after_dash(template: &str) -> bool {
+    let bytes = template.as_bytes();
+    bytes
+        .windows(2)
+        .enumerate()
+        .any(|(i, w)| w == b"-{" && bytes.get(i + 2) != Some(&b'{'))
+}
+
+/// Whether the tokens `toks` of one `format!` argument are names, literals,
+/// operators and parenthesised groups of those: no call, macro, method,
+/// field, index, path, cast or block, and no name `format`, the macro's own
+/// name.  The printed form of such an argument is made of its operands'
+/// printed forms.
+fn format_args_are_plain(toks: &[Node], code: &[u8], depth: u32) -> bool {
+    if depth > 8 || toks.is_empty() {
+        return false;
+    }
+    let mut prev: Option<Node> = None;
+    for &tok in toks {
+        let ok = match tok.fkind() {
+            "identifier" => crate::cfg::helpers::node_str(tok, code) != Some("format"),
+            "integer_literal" | "float_literal" | "boolean_literal" | "string_literal"
+            | "raw_string_literal" | "char_literal" => true,
+            "token_tree" => {
+                // A group right after a name or `!` is a call or a macro.
+                let after_callee = prev.is_some_and(|p| {
+                    p.fkind() == "identifier"
+                        || crate::cfg::helpers::node_str(p, code).is_some_and(|t| t.ends_with('!'))
+                });
+                let mut cursor = tok.walk();
+                let inner: Vec<Node> = tok.children(&mut cursor).collect();
+                let parenthesised = inner.first().is_some_and(|f| f.fkind() == "(")
+                    && inner.last().is_some_and(|l| l.fkind() == ")");
+                !after_callee
+                    && parenthesised
+                    && format_args_are_plain(&inner[1..inner.len() - 1], code, depth + 1)
+            }
+            _ if !tok.is_named() => crate::cfg::helpers::node_str(tok, code).is_some_and(|t| {
+                t != "=" && !t.is_empty() && t.chars().all(|c| "+-*/%&|^<>=!".contains(c))
+            }),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        prev = Some(tok);
+    }
+    true
+}
+
+/// Whether the statement or expression `root` turns a number into other
+/// text (see [`crate::cfg::CallMeta::rust_reshapes_scalars`]): it names the
+/// `char` type (a cast, `char::from`), calls a character or UTF-8
+/// constructor (`from_u32`, `from_utf8`), or holds a format-style macro
+/// whose template puts a hole right after `-`.  Macro arguments are flat
+/// tokens, so names are looked for there too.
+pub(in crate::cfg) fn rust_reshapes_scalars(root: Node, code: &[u8]) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "primitive_type" if crate::cfg::helpers::node_str(n, code) == Some("char") => {
+                return true;
+            }
+            "identifier"
+                if crate::cfg::helpers::node_str(n, code).is_some_and(|t| {
+                    matches!(
+                        t,
+                        "char"
+                            | "from_u32"
+                            | "from_u32_unchecked"
+                            | "from_digit"
+                            | "from_utf8"
+                            | "from_utf8_lossy"
+                            | "from_utf8_unchecked"
+                            | "from_utf16"
+                            | "from_utf16_lossy"
+                            | "transmute"
+                    )
+                }) =>
+            {
+                return true;
+            }
+            "macro_invocation" => {
+                let mut cursor = n.walk();
+                let template = n
+                    .named_children(&mut cursor)
+                    .find(|c| c.fkind() == "token_tree")
+                    .and_then(|tt| tt.named_child(0))
+                    .filter(|t| matches!(t.fkind(), "string_literal" | "raw_string_literal"))
+                    .and_then(|t| text_of(t, code));
+                if template.is_some_and(|t| template_has_hole_after_dash(&t)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.children(&mut cursor));
+    }
+    false
+}
