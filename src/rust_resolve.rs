@@ -148,7 +148,7 @@ pub(crate) fn rust_source_scopes(
         return None;
     }
     if uses_vector_arguments {
-        crate_scopes.collect_vector_modules(root, &macro_files)?;
+        crate_scopes.collect_vector_modules(root, &macro_files);
     }
     let crates = ((uses_crate_scopes || uses_vector_arguments) && crate_scopes.has_bindings())
         .then_some(crate_scopes);
@@ -645,6 +645,20 @@ mod tests {
     }
 
     // ── derive_module_path ─────────────────────────────────────────────
+
+    #[test]
+    fn rust_optional_vectors_preserve_other_scopes_on_an_unparsed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.rs");
+        let opaque = dir.path().join("asset.rs");
+        std::fs::write(&main, "fn display() { let args = vec![1]; }").unwrap();
+        std::fs::write(&opaque, b"!\0").unwrap();
+        let (includes, scopes) = rust_source_scopes(dir.path(), &[main.clone(), opaque]).unwrap();
+        let scopes = scopes.unwrap();
+        assert!(includes.is_empty());
+        assert!(!scopes.standard_vector_scope(&main));
+        assert!(scopes.standard_map_scope(&main));
+    }
 
     #[test]
     fn rust_fixed_map_root_imports_have_a_bounded_proof() {

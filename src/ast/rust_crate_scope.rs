@@ -31,7 +31,7 @@ pub struct RustCrateScopes {
 }
 
 impl RustCrateScopes {
-    pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) -> Option<()> {
+    pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) {
         // Scanning only a package's subtree can omit its macro imports and
         // declaring modules. This also applies to loose Rust module trees.
         if root.ancestors().skip(1).any(|dir| {
@@ -45,9 +45,14 @@ impl RustCrateScopes {
             if self.uncertain_vector_modules.contains(root) {
                 break;
             }
-            self.record_vector_modules(root, file, &std::fs::read(file).ok()?)?;
+            let checked = std::fs::read(file)
+                .ok()
+                .and_then(|bytes| self.record_vector_modules(root, file, &bytes));
+            if checked.is_none() {
+                self.uncertain_vector_modules.insert(root.to_owned());
+                break;
+            }
         }
-        Some(())
     }
 
     fn record_vector_modules(&mut self, root: &Path, file: &Path, bytes: &[u8]) -> Option<()> {
