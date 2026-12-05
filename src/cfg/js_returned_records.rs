@@ -46,7 +46,7 @@ fn plain_keys(n: Node) -> bool {
         })
 }
 
-fn property_name<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
+pub(super) fn property_name<'c>(key: Node, code: &'c [u8]) -> Option<&'c str> {
     let name = if key.fkind() == "computed_property_name" {
         children(key).next()?
     } else {
