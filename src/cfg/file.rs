@@ -364,6 +364,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     if lang == "go" {
         go_mongo::annotate(
             &mut bodies,
+            &mut summaries,
             tree.root_node(),
             code,
             std::path::Path::new(file_path),

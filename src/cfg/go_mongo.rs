@@ -522,16 +522,25 @@ impl<'a, 't> Model<'a, 't> {
         let Some(f) = call.child_by_field_name("function") else {
             return false;
         };
-        if !f
+        let Some(obj) = f.child_by_field_name("operand") else {
+            return false;
+        };
+        let method = f
             .child_by_field_name("field")
-            .and_then(|v| node_str(v, self.code))
-            .is_some_and(|method| matches!(method, "FormValue" | "PostFormValue" | "PathValue"))
-        {
+            .and_then(|n| node_str(n, self.code));
+        let request_accessor = match method {
+            Some("FormValue" | "PostFormValue" | "PathValue") => true,
+            Some("Get") => obj
+                .child_by_field_name("field")
+                .and_then(|n| node_str(n, self.code))
+                .is_some_and(|field| matches!(field, "Header" | "Form" | "PostForm")),
+            _ => false,
+        };
+        if !request_accessor {
             return false;
         }
-        let Some(ty) = f
-            .child_by_field_name("operand")
-            .and_then(|n| self.expression_type(n, 0))
+        let Some(ty) = self
+            .expression_type(obj, 0)
             .filter(|t| t.kind() == "struct_type")
         else {
             return false;
@@ -914,8 +923,18 @@ fn unwrap(mut n: Node) -> Node {
     n
 }
 
+fn potential_request_accessor(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next(),
+        Some("FormValue" | "PostFormValue" | "PathValue")
+    ) || name.ends_with(".Header.Get")
+        || name.ends_with(".Form.Get")
+        || name.ends_with(".PostForm.Get")
+}
+
 pub(super) fn annotate(
     bodies: &mut [BodyCfg],
+    summaries: &mut super::FuncSummaries,
     root: Node,
     code: &[u8],
     path: &Path,
@@ -928,12 +947,26 @@ pub(super) fn annotate(
     let sessions = (globals.is_some_and(|g| !g.sessions.is_empty())
         || im.values().any(|p| p == SESSIONS))
         && code.windows(6).any(|s| s == b"Values");
-    if !mongo && !sessions {
+    // A helper can supply a key to a different file. Qualify its source
+    // before computing its return summary, even without a local sink.
+    let local_accessors = || {
+        code.windows(6).any(|s| s == b"struct")
+            && bodies.iter().any(|body| {
+                body.graph.node_weights().any(|info| {
+                    info.call
+                        .callee
+                        .as_deref()
+                        .is_some_and(potential_request_accessor)
+                })
+            })
+    };
+    if !mongo && !sessions && !local_accessors() {
         return;
     }
     let model = Model::new(root, code, im, globals);
     for body in bodies {
         let mut key_stores = Vec::new();
+        let mut removed_key_source = false;
         for (index, info) in body.graph.node_weights_mut().enumerate() {
             let (a, b) = info.ast.span;
             if a >= b {
@@ -945,16 +978,21 @@ pub(super) fn annotate(
             if sessions && let Some(store) = model.session_key_store(n, info) {
                 key_stores.push((NodeIndex::new(index), store));
             }
-            if info.call.callee.as_deref().is_some_and(|name| {
-                matches!(
-                    name.rsplit('.').next(),
-                    Some("FormValue" | "PostFormValue" | "PathValue")
-                )
-            }) && info
-                .taint
-                .labels
-                .iter()
-                .any(|l| matches!(l, DataLabel::Source(c) if c.intersects(Cap::NOSQL_QUERY | Cap::TRUST_BOUNDARY)))
+            if let Some(tree) = info.call.nested_calls.as_deref_mut() {
+                for call in &mut tree.calls {
+                    if call.label_source.contains(Cap::TRUST_BOUNDARY)
+                        && potential_request_accessor(&call.callee)
+                        && root
+                            .descendant_for_byte_range(call.span.0, call.span.1)
+                            .is_some_and(|n| model.local_request_lookalike(n))
+                    {
+                        call.label_source.remove(Cap::TRUST_BOUNDARY);
+                    }
+                }
+            }
+            if let Some(callee) = info.call.callee.as_deref()
+                && potential_request_accessor(callee)
+                && info.taint.labels.iter().any(|l| matches!(l, DataLabel::Source(c) if c.intersects(Cap::NOSQL_QUERY | Cap::TRUST_BOUNDARY)))
             {
                 let (lo, hi) = info.classification_span();
                 if let Some(source) = root
@@ -964,8 +1002,9 @@ pub(super) fn annotate(
                 {
                     for label in &mut info.taint.labels {
                         if let DataLabel::Source(caps) = label {
+                            removed_key_source |= caps.contains(Cap::TRUST_BOUNDARY);
                             caps.remove(Cap::TRUST_BOUNDARY);
-                            if mongo {
+                            if mongo && !callee.ends_with(".Get") {
                                 caps.remove(Cap::NOSQL_QUERY);
                             }
                         }
@@ -1130,6 +1169,23 @@ pub(super) fn annotate(
             if let Some(inputs) = shape {
                 info.call.sink_reaching_uses = Some(inputs.names);
             }
+        }
+        // Local summaries were collected during lowering. Remove the capability
+        // only when this body has no remaining source that can supply it.
+        if removed_key_source
+            && let Some(summary) = body
+                .meta
+                .func_key
+                .as_ref()
+                .and_then(|k| summaries.get_mut(k))
+            && !body.graph.node_weights().any(|info| {
+                info.taint
+                    .labels
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::TRUST_BOUNDARY)))
+            })
+        {
+            summary.source_caps.remove(Cap::TRUST_BOUNDARY);
         }
         for (after, store) in key_stores {
             let store = body.graph.add_node(store);
