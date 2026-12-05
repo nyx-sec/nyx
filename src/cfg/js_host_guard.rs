@@ -1043,7 +1043,11 @@ fn data_object<'t, 'c>(
     Some(fields)
 }
 
-fn lexical_binding<'t>(reference: Node<'t>, code: &[u8], constant: bool) -> Option<Node<'t>> {
+pub(super) fn lexical_binding<'t>(
+    reference: Node<'t>,
+    code: &[u8],
+    constant: bool,
+) -> Option<Node<'t>> {
     let name = node_str(reference, code)?;
     lexical_binding_at(name, reference, code, constant)
 }

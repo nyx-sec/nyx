@@ -589,10 +589,111 @@ impl PossibleInputs<'_> {
     }
 }
 
+/// If the very next expression reads a fresh object's own literal field, no
+/// call or alias could have replaced it with the value of a different field.
+fn fresh_literal_read<'c>(
+    init: Node,
+    code: &'c [u8],
+    params: &[String],
+) -> Option<(Span, &'c str, String)> {
+    let (record, object) = const_binding(init)?;
+    let base = node_str(record, code)?;
+    let next = std::iter::successors(init.next_named_sibling(), |n| n.next_named_sibling())
+        .find(|n| !n.is_extra())?;
+    let read = match next.fkind() {
+        "lexical_declaration" => const_binding(next)?.1,
+        "expression_statement" => {
+            let expr = children(next).next()?;
+            if expr.fkind() != "assignment_expression" {
+                return None;
+            }
+            let left = expr.child_by_field_name("left")?;
+            let owner = match left.fkind() {
+                "identifier" => left,
+                "member_expression" => left.child_by_field_name("object")?,
+                _ => return None,
+            };
+            let owner_name = node_str(owner, code)?;
+            if owner.fkind() != "identifier"
+                || owner_name == base
+                || (!params.iter().any(|p| p == owner_name)
+                    && super::js_host_guard::lexical_binding(owner, code, false).is_none())
+            {
+                return None;
+            }
+            expr.child_by_field_name("right")?
+        }
+        _ => return None,
+    };
+    let (receiver, path) = field_path(read, code)?;
+    let [field] = path.as_slice() else {
+        return None;
+    };
+    if receiver != base
+        || *field == "__proto__"
+        || object.fkind() != "object"
+        || std::iter::successors(Some(init), |n| n.parent()).any(|n| n.fkind() == "with_statement")
+    {
+        return None;
+    }
+    let mut fixed = false;
+    for property in children(object) {
+        let key = match property.fkind() {
+            "pair" => property
+                .child_by_field_name("key")
+                .filter(|k| k.fkind() == "property_identifier")?,
+            "shorthand_property_identifier" => property,
+            _ => return None,
+        };
+        let name = node_str(key, code)?;
+        if name.contains('\\') {
+            return None;
+        }
+        if name == *field {
+            fixed = property.child_by_field_name("value").is_some_and(literal);
+        }
+    }
+    fixed.then(|| (span(next), base, format!("{base}.{field}")))
+}
+
+fn clear_fresh_literal_reads(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    for body in bodies {
+        let clean: HashMap<_, _> = body
+            .graph
+            .node_weights()
+            .filter(|info| {
+                info.taint
+                    .rhs_object_literal
+                    .as_ref()
+                    .is_some_and(|obj| !obj.open)
+            })
+            .filter_map(|info| {
+                let init = root.descendant_for_byte_range(info.ast.span.0, info.ast.span.1)?;
+                let (at, base, field) = fresh_literal_read(init, code, &body.meta.params)?;
+                Some((at, (base, field)))
+            })
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        for info in body.graph.node_weights_mut() {
+            if let Some((base, field)) = clean.get(&info.ast.span) {
+                info.taint
+                    .uses
+                    .retain(|name| name.as_str() != *base && name != field);
+                for arg in &mut info.call.arg_uses {
+                    arg.retain(|name| name.as_str() != *base && name != field);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn mark(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
     if root.has_error() {
         return;
     }
+    clear_fresh_literal_reads(bodies, root, code);
     let candidates: HashMap<_, _> = bodies
         .iter()
         .enumerate()
