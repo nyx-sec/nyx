@@ -610,3 +610,89 @@ mod inherited;"#,
         .collect();
     assert_eq!(actual, [("markup.rs", 2, 3)]);
 }
+
+#[test]
+fn request_selected_refresh_requires_a_framework_html_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+"#,
+    )
+    .unwrap();
+    for (file, wrapper, template, getter) in [
+        (
+            "rocket",
+            "rocket::response::content::RawHtml",
+            "<META CONTENT='15; uRL={value}' HTTP-EQUIV=Refresh>",
+            "param",
+        ),
+        (
+            "axum",
+            "axum::response::Html",
+            "<meta http-equiv='refresh' content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "fixed_origin",
+            "axum::response::Html",
+            "<meta http-equiv=refresh content='0; url=/list/{value}'>",
+            "param",
+        ),
+        (
+            "different_equiv",
+            "axum::response::Html",
+            "<meta http-equiv=other content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "comment",
+            "axum::response::Html",
+            "<!-- <meta http-equiv=refresh content='0;url={value}'> -->",
+            "param",
+        ),
+        (
+            "text",
+            "local::PlainResponse",
+            "<meta http-equiv=refresh content='0;url={value}'>",
+            "param",
+        ),
+        (
+            "constant",
+            "axum::response::Html",
+            "<meta http-equiv=refresh content='0;url={value}'>",
+            "header",
+        ),
+    ] {
+        let code = format!(
+            "fn page(req: &super::web::InboxRequest) -> impl axum::response::IntoResponse {{\nlet value = req.{getter}(\"return\");\n{wrapper}(format!(r#\"{template}\"#))\n}}"
+        );
+        std::fs::write(root.join(format!("{file}.rs")), code).unwrap();
+    }
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let mut hits: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.redirect.meta_refresh")
+        .map(|d| {
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                d.evidence.as_ref().unwrap().source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(hits, [("axum.rs", 2, 3), ("rocket.rs", 2, 3)]);
+}

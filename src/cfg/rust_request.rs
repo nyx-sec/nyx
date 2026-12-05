@@ -593,6 +593,17 @@ fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool
     })
 }
 
+pub(super) fn html_responder(function: Node, name: &str) -> bool {
+    FILE_SCOPE.with_borrow(|scope| {
+        resolves_to(
+            scope,
+            scope.handler_uses(function),
+            name,
+            &["axum::response::Html", "rocket::response::content::RawHtml"],
+        )
+    })
+}
+
 pub(super) fn is_handler_response_type(function: Node, text: &str) -> bool {
     has_http_type_name(
         function,

@@ -477,7 +477,9 @@ fn format_spec_scoring_detail(
 fn should_be_inconclusive(diag: &Diag) -> bool {
     let has_rule_ns = !matches!(
         diag.id.as_str(),
-        crate::cfg::rust_returned_text::SQL_RULE | crate::cfg::rust_returned_text::MARKUP_RULE
+        crate::cfg::rust_returned_text::SQL_RULE
+            | crate::cfg::rust_returned_text::MARKUP_RULE
+            | crate::cfg::rust_returned_text::REFRESH_RULE
     ) && diag.id.split('.').count() >= 2
         && !diag.id.starts_with("taint-")
         && !diag.id.starts_with("cfg-")

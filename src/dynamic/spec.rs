@@ -474,7 +474,9 @@ impl HarnessSpec {
         // Construction alone identifies no database or browser operation to verify.
         if matches!(
             diag.id.as_str(),
-            crate::cfg::rust_returned_text::SQL_RULE | crate::cfg::rust_returned_text::MARKUP_RULE
+            crate::cfg::rust_returned_text::SQL_RULE
+                | crate::cfg::rust_returned_text::MARKUP_RULE
+                | crate::cfg::rust_returned_text::REFRESH_RULE
         ) {
             return Vec::new();
         }
