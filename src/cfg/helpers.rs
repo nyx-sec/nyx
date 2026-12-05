@@ -1862,6 +1862,14 @@ pub(crate) fn control_header_expr<'a>(ast: Node<'a>, lang: &str) -> Option<Heade
     }
 }
 
+// The key of a JS/TS object pair names a property. A shorthand or a
+// computed key instead evaluates an expression and must keep its operands.
+fn is_literal_property_key(node: Node) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.fkind() == "pair" && parent.child_by_field_name("key") == Some(node)
+    })
+}
+
 /// Recursively collect identifiers AND full dotted member-expression paths.
 ///
 /// For `member_expression` / `attribute` / `selector_expression` / `field_expression`
@@ -1875,6 +1883,7 @@ pub(crate) fn collect_idents_with_paths(
     paths: &mut Vec<String>,
 ) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) => {}
         "member_expression" | "attribute" | "selector_expression" | "field_expression" => {
             if let Some(path) = member_expr_text(n, code) {
                 paths.push(path);
@@ -2394,6 +2403,7 @@ fn object_slot(value: Node, code: &[u8], depth: usize) -> crate::cfg::RhsObjectS
 /// (JS/TS object-literal shorthand uses and destructuring binding patterns).
 pub(crate) fn collect_idents(n: Node, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
+        "property_identifier" if is_literal_property_key(n) => {}
         "identifier"
         | "field_identifier"
         | "property_identifier"
