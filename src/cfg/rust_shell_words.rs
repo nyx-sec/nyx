@@ -24,7 +24,7 @@ pub(super) fn with_helpers<R>(root: Node, code: &[u8], build: impl FnOnce() -> R
         && !rust_std_names::quote_names_ambiguous()
         && code.windows(7).any(|s| s == b"replace")
     {
-        resolved_functions(root, code, |f, bytes, _| returns_quoted_word(f, bytes))
+        resolved_functions(root, code, returns_quoted_word)
     } else {
         HashSet::new()
     };

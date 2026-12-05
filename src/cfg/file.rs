@@ -82,6 +82,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     literals::clear_ruby_scope_bindings();
     if lang == "rust" {
         rust_receivers::populate(tree, code);
+        language::rust_returns::collect_standard_names(tree.root_node(), code);
         rust_request::populate(tree, code, analysis_rules.map(|r| r.frameworks.as_slice()));
     }
     // Receiver-alias frames are scoped to function bodies by guards in
@@ -376,6 +377,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
+        language::rust_returns::clear_standard_names();
     }
 
     // Clear the per-file DFS-index map so it does not leak to the next
