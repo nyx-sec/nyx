@@ -1,0 +1,25 @@
+{
+  "description": "An allow-list that admits a shell metacharacter is no guard for a shell script sink.",
+  "tags": [
+    "cfg",
+    "positive",
+    "cmdi",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "line_range": [
+        8,
+        12
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The structural rule must report the sink."
+    }
+  ]
+}

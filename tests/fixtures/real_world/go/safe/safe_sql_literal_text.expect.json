@@ -1,0 +1,38 @@
+{
+  "description": "db.Query SQL text concatenated only from literals, and a request value concatenated into a bind value",
+  "tags": [
+    "ast",
+    "sqli",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.sqli.query_concat",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        45
+      ],
+      "evidence_contains": [],
+      "notes": "the SQL text is built from literals on every path; the LIKE pattern is a bind value"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        45
+      ],
+      "evidence_contains": [],
+      "notes": "the SQL text is built from literals on every path; the LIKE pattern is a bind value"
+    }
+  ]
+}

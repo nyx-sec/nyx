@@ -58,7 +58,7 @@ npm ci --prefix .github/ui-preview
 node scripts/capture-screenshots.mjs --all
 ```
 
-The recorder starts a loopback server in a temporary home and scans three revisions of `ledger-service`. Chromium records the walkthrough as it happens, including pointer movement, clicks and scrolling. The tour pauses on the finding’s source and sink and on the changed lines from two saved scans. The terminal capture scans a copy of the same project.
+The recorder starts a loopback server in a temporary home and scans three revisions of `ledger-service`. Chromium records the walkthrough as it happens, including pointer movement, clicks and scrolling. The tour pauses on the finding’s source and sink and on the changed lines from two saved scans. The combo opens with `nyx scan` in a copy of the same project. It prints the results continuously, pauses on the completed scan summary, then types `nyx serve` and opens the browser tour.
 
 Use `--stills` for the UI screenshots, `--gif` for the browser tour, `--cli` for the terminal assets, or `--combo` for the terminal-to-browser tour. The default output is `assets/screenshots`. Set `NYX_BIN` to use another Nyx build or `OUT_DIR` to stage a set before copying it.
 

@@ -61,27 +61,6 @@ pub(crate) fn render_console_with_root(
         }
     }
 
-    let dynamic_summary = crate::commands::scan::DynamicVerificationSummary::from_diags(diags);
-    if !dynamic_summary.is_empty() {
-        let counts = [
-            (dynamic_summary.confirmed, "confirmed"),
-            (dynamic_summary.partially_confirmed, "partially confirmed"),
-            (dynamic_summary.not_confirmed, "not confirmed"),
-            (dynamic_summary.inconclusive, "inconclusive"),
-            (dynamic_summary.unsupported, "unsupported"),
-        ];
-        let parts: Vec<_> = counts
-            .into_iter()
-            .filter(|(count, _)| *count > 0)
-            .map(|(count, label)| format!("{count} {label}"))
-            .collect();
-        out.push_str(&format!(
-            "{} {}\n",
-            style("Verification totals:").cyan().bold(),
-            parts.join("  ·  ")
-        ));
-    }
-
     let (mut high, mut medium, mut low) = (0, 0, 0);
     for diag in diags
         .iter()
@@ -112,32 +91,62 @@ pub(crate) fn render_console_with_root(
             ));
         }
     }
+    if !chains.is_empty() {
+        let count = chains.len();
+        let noun = if count == 1 { "chain" } else { "chains" };
+        out.push_str(&format!("  ·  {count} {noun}"));
+    }
     if inactive_count > 0 {
         out.push_str(&format!("  ·  {inactive_count} suppressed/triaged"));
     }
     out.push('\n');
 
-    // ── Suppression footer ─────────────────────────────────────────────
-    if let Some(stats) = suppression_stats {
-        let total = stats.total_suppressed();
-        if total > 0 {
-            out.push_str(&format!("\nSuppressed {total} LOW/Quality findings.\n"));
-            out.push_str("Active filters:\n");
-            if !stats.include_quality {
-                out.push_str("  include_quality = false\n");
+    let dynamic_summary = crate::commands::scan::DynamicVerificationSummary::from_diags(diags);
+    if !dynamic_summary.is_empty() {
+        let counts = [
+            (dynamic_summary.confirmed, "confirmed"),
+            (dynamic_summary.partially_confirmed, "partially confirmed"),
+            (dynamic_summary.not_confirmed, "not confirmed"),
+            (dynamic_summary.inconclusive, "inconclusive"),
+            (dynamic_summary.unsupported, "unsupported"),
+        ];
+        let parts: Vec<_> = counts
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect();
+        out.push_str(&format!(
+            "{} {}\n",
+            style("Verification totals:").bold(),
+            parts.join("  ·  ")
+        ));
+    }
+
+    if let Some(stats) = suppression_stats.filter(|stats| stats.total_suppressed() > 0) {
+        out.push_str(&format!(
+            "{}  ·  {} hidden",
+            style("Output filters").bold(),
+            stats.total_suppressed()
+        ));
+        for (count, cause) in [
+            (stats.quality_dropped, "quality"),
+            (stats.low_budget_dropped, "from low-severity limits"),
+            (stats.max_results_dropped, "from the result limit"),
+        ] {
+            if count > 0 {
+                out.push_str(&format!("  ·  {count} {cause}"));
             }
-            out.push_str(&format!(
-                "  max_low = {}\n  max_low_per_file = {}\n  max_low_per_rule = {}\n",
-                stats.max_low, stats.max_low_per_file, stats.max_low_per_rule,
-            ));
-            out.push_str("\nUse --include-quality, --max-low, or --all to adjust.\n");
         }
+        if stats.max_results_dropped == 0 {
+            out.push_str("  ·  Show with --all");
+        }
+        out.push('\n');
     }
 
     out
 }
 
-fn console_path<'a>(path: &'a str, scan_root: Option<&Path>) -> &'a Path {
+pub(crate) fn console_path<'a>(path: &'a str, scan_root: Option<&Path>) -> &'a Path {
     let path = Path::new(path);
     match scan_root.and_then(|root| path.strip_prefix(root).ok()) {
         Some(relative) if relative.as_os_str().is_empty() => {
@@ -213,69 +222,24 @@ pub fn shorten_callee(s: &str) -> String {
 
 //  Welcome screen
 
-/// Render the branded welcome screen shown when `nyx` is invoked with no arguments.
+/// Render the welcome shown on stderr when `nyx` is invoked with no arguments.
 pub fn render_welcome() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let mut out = String::new();
-
-    out.push('\n');
-
-    for line in LOGO {
-        out.push_str(&format!(
-            "  {}\n",
-            style(line).true_color(46, 160, 103).bold()
-        ));
-    }
-
-    out.push_str(&format!(
-        "\n{}  {}\n",
-        style(format!("v{version}")).dim(),
-        style("static analysis engine").dim(),
-    ));
-    out.push_str(&format!(
-        "{}\n",
-        style("────────────────────────────────────────").dim()
-    ));
-    out.push('\n');
-
-    out.push_str(&format!("{}\n\n", style("Getting started").bold()));
-    for &(cmd, desc) in &[
+    let header = style(format!("nyx {version}")).cyan().bold().for_stderr();
+    let mut out = format!("{header}  ·  Static security scanner\n\n");
+    for (command, description) in [
         ("nyx scan", "Scan the current directory"),
+        #[cfg(feature = "serve")]
         ("nyx serve", "Start the web dashboard"),
-        ("nyx config show", "Show current configuration"),
+        ("nyx config show", "Show the current configuration"),
+        ("nyx --help", "List all commands"),
+        ("nyx <command> --help", "Show help for a command"),
     ] {
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style(format!("{cmd:<18}")).green(),
-            style(desc).dim(),
-        ));
+        let command = style(format!("{command:<20}")).bold().for_stderr();
+        out.push_str(&format!("  {command}  {description}\n"));
     }
-    out.push('\n');
-
-    out.push_str(&format!("{}\n\n", style("More help").bold()));
-    for &(cmd, desc) in &[
-        ("nyx --help", "All commands"),
-        ("nyx <command> --help", "Help for a specific command"),
-    ] {
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style(format!("{cmd:<22}")).white(),
-            style(desc).dim(),
-        ));
-    }
-    out.push('\n');
-
     out
 }
-
-const LOGO: &[&str] = &[
-    r"███╗   ██╗██╗   ██╗██╗  ██╗",
-    r"████╗  ██║╚██╗ ██╔╝╚██╗██╔╝",
-    r"██╔██╗ ██║ ╚████╔╝  ╚███╔╝",
-    r"██║╚██╗██║  ╚██╔╝   ██╔██╗",
-    r"██║ ╚████║   ██║   ██╔╝ ██╗",
-    r"╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝",
-];
 
 //  Internal rendering
 
@@ -1217,22 +1181,19 @@ mod tests {
     fn welcome_screen_content() {
         let output = render_welcome();
         let stripped = strip_ansi(&output);
-        assert!(stripped.contains("nyx"), "should contain logo text");
+        assert!(
+            stripped.starts_with("nyx "),
+            "should open with the program name"
+        );
         assert!(
             stripped.contains(env!("CARGO_PKG_VERSION")),
             "should contain version"
         );
         assert!(stripped.contains("nyx scan"), "should mention scan command");
-        assert!(
-            stripped.contains("nyx serve"),
-            "should mention serve command"
-        );
+        assert_eq!(stripped.contains("nyx serve"), cfg!(feature = "serve"));
         assert!(stripped.contains("nyx --help"), "should mention help");
         let line_count = stripped.lines().count();
-        assert!(
-            line_count <= 25,
-            "should be compact, got {line_count} lines"
-        );
+        assert!(line_count <= 7, "should be compact, got {line_count} lines");
     }
 
     // ── taint flow rendering (integration-style) ─────────────────────────

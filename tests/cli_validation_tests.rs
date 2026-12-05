@@ -528,10 +528,7 @@ fn scan_engine_profile_is_overridden_by_individual_flag() {
         .stdout(predicate::str::contains("Backwards taint:         on"));
 }
 
-/// Scanning a directory that contains a C file emits the Preview-tier
-/// banner on stderr.  Banner text is asserted loosely to tolerate future
-/// wording changes without going brittle on the exact letter-for-letter
-/// string.
+/// A scan that encounters C source reports its Preview coverage gaps on stderr.
 #[test]
 fn scan_c_file_emits_preview_tier_banner() {
     let home = tempfile::tempdir().unwrap();
@@ -545,9 +542,11 @@ fn scan_c_file_emits_preview_tier_banner() {
     let (mut cmd, _) = scan_cmd(home.path(), dir.path());
     cmd.assert()
         .success()
-        .stderr(predicate::str::contains("Preview for C/C++").and(
-            predicate::str::contains("Pointer aliasing").or(predicate::str::contains("clang-tidy")),
-        ));
+        .stderr(
+            predicate::str::contains("Preview for C/C++")
+                .and(predicate::str::contains("pointer aliasing")),
+        )
+        .stdout(predicate::str::contains("Preview for C/C++").not());
 }
 
 /// `--quiet` must suppress the Preview-tier banner along with the rest of

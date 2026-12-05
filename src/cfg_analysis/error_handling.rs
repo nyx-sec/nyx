@@ -1,17 +1,10 @@
 use super::{AnalysisContext, CfgAnalysis, CfgFinding, Confidence, is_sink};
-#[cfg(feature = "dynamic")]
-use crate::cfg::{EdgeKind, StmtKind};
-
-#[cfg(not(feature = "dynamic"))]
 use crate::cfg::{BodyCfg, BodyKind, EdgeKind, StmtKind};
-
 use crate::patterns::Severity;
-#[cfg(not(feature = "dynamic"))]
-use crate::symbol::FuncKind;
+use crate::symbol::{FuncKind, Lang};
 
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
-#[cfg(not(feature = "dynamic"))]
 use std::collections::{HashMap, HashSet};
 
 /// Strict err-identifier match for cfg-error-fallthrough.
@@ -236,7 +229,7 @@ fn branch_terminates(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> bool {
 
     #[cfg(feature = "dynamic")]
     {
-        error_branch_terminates(cfg, if_node, EdgeKind::True, join)
+        error_branch_terminates(cfg, if_node, EdgeKind::True, join, &LocalCalls::none())
     }
 
     #[cfg(not(feature = "dynamic"))]
@@ -262,10 +255,11 @@ fn error_branch_terminates(
     if_node: NodeIndex,
     error_edge: EdgeKind,
     join: Option<NodeIndex>,
+    calls: &LocalCalls,
 ) -> bool {
     cfg.edges(if_node)
         .filter(|e| *e.weight() == error_edge)
-        .any(|e| terminates_on_all_paths(cfg, e.target(), join))
+        .any(|e| terminates_on_all_paths(cfg, e.target(), join, calls))
 }
 
 #[cfg(not(feature = "dynamic"))]
@@ -414,9 +408,8 @@ fn terminates_on_all_paths(
     cfg: &crate::cfg::Cfg,
     node: NodeIndex,
     join: Option<NodeIndex>,
+    calls: &LocalCalls,
 ) -> bool {
-    use std::collections::HashSet;
-
     let mut visited = HashSet::new();
     let mut stack = vec![node];
 
@@ -439,9 +432,10 @@ fn terminates_on_all_paths(
             }
             _ => {}
         }
-        if call_never_returns(info) {
+        if call_never_returns(info) || calls.calls_noreturn(info) {
             // Documented never-returning call (`t.Fatalf`, `os.Exit`,
-            // `panic`, `runtime.Goexit`, …), this path terminates.
+            // `panic`, `runtime.Goexit`, …) or a helper of this file whose
+            // every path ends in one, this path terminates.
             continue;
         }
 
@@ -465,7 +459,6 @@ fn terminates_on_all_paths(
     true
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// What the error-fallthrough rule knows about the free functions of one
 /// file; see [`noreturn_function_names`].
 #[derive(Debug, Default)]
@@ -476,9 +469,12 @@ pub struct LocalFunctionFacts {
     /// a call to one returns even when the CFG builder cut it as a
     /// terminator by name (a project-local C `err(..)` that only prints).
     pub returning: HashSet<String>,
+    /// Spans of the Go calls made by a `go` or `defer` statement.  Such a
+    /// call does not end the path it sits on: it runs on a new goroutine or
+    /// when the function returns.
+    pub detached_calls: HashSet<(usize, usize)>,
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// The local functions a body's bare calls can reach: the noreturn helpers
 /// and the returning functions of the file, except the names the body
 /// rebinds (a parameter, a captured parameter or a local of the same name
@@ -486,29 +482,42 @@ pub struct LocalFunctionFacts {
 struct LocalCalls<'a> {
     noreturn: Option<&'a HashSet<String>>,
     returning: Option<&'a HashSet<String>>,
+    /// See [`LocalFunctionFacts::detached_calls`].
+    detached: Option<&'a HashSet<(usize, usize)>>,
     /// Names the body binds itself (see [`body_bound_names`]).
     bound: &'a HashSet<&'a str>,
 }
 
-#[cfg(not(feature = "dynamic"))]
-impl LocalCalls<'_> {
+impl<'a> LocalCalls<'a> {
     #[cfg(test)]
     fn none() -> Self {
         static EMPTY: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
         LocalCalls {
             noreturn: None,
             returning: None,
+            detached: None,
             bound: EMPTY.get_or_init(HashSet::new),
         }
     }
 
+    /// The calls of the body `ctx` analyses, which binds `bound` itself.
+    fn of_body(ctx: &AnalysisContext<'a>, bound: &'a HashSet<&'a str>) -> Self {
+        LocalCalls {
+            noreturn: ctx.noreturn_functions.map(|f| &f.noreturn),
+            returning: ctx.noreturn_functions.map(|f| &f.returning),
+            detached: ctx.noreturn_functions.map(|f| &f.detached_calls),
+            bound,
+        }
+    }
+
     /// A bare call (`fail(..)`, no receiver) to a local helper that never
-    /// returns.
+    /// returns, made in line.
     fn calls_noreturn(&self, info: &crate::cfg::NodeInfo) -> bool {
         info.kind == StmtKind::Call
             && info.call.callee.as_deref().is_some_and(|c| {
                 self.noreturn.is_some_and(|s| s.contains(c)) && !self.bound.contains(c)
             })
+            && !self.is_detached(info)
     }
 
     /// A call the CFG builder cut as never returning although it names a
@@ -521,9 +530,25 @@ impl LocalCalls<'_> {
                 .as_deref()
                 .is_some_and(|c| self.returning.is_some_and(|r| r.contains(c)))
     }
+
+    fn is_detached(&self, info: &crate::cfg::NodeInfo) -> bool {
+        info.kind == StmtKind::Call && self.detached.is_some_and(|d| d.contains(&info.ast.span))
+    }
 }
 
-#[cfg(not(feature = "dynamic"))]
+/// Names the body `ctx` analyses binds itself, which shadow the file's
+/// helpers.  Empty when the file has no noreturn helper.
+fn helper_shadowing_names<'a>(ctx: &AnalysisContext<'a>) -> HashSet<&'a str> {
+    if ctx
+        .noreturn_functions
+        .is_some_and(|f| !f.noreturn.is_empty())
+    {
+        body_bound_names(ctx.cfg, ctx.body_params, ctx.captured_params)
+    } else {
+        HashSet::new()
+    }
+}
+
 /// The parameters of a body, the parameters it captures, and the names
 /// assigned anywhere in it.
 fn body_bound_names<'a>(
@@ -539,7 +564,6 @@ fn body_bound_names<'a>(
     out
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// A never-returning call that can seed a noreturn helper.  `x.abort()` on
 /// an arbitrary receiver (an `AbortController`, an HTTP request, a
 /// transaction) returns, so only the process-level `abort` forms count.
@@ -562,7 +586,6 @@ fn seeds_noreturn_helper(info: &crate::cfg::NodeInfo) -> bool {
         )
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Facts about the free functions of this file for the error-fallthrough
 /// rule.
 ///
@@ -582,10 +605,29 @@ fn seeds_noreturn_helper(info: &crate::cfg::NodeInfo) -> bool {
 /// calls `recover`, because a deferred recover makes the panicking function
 /// return.
 ///
+/// Go adds three conditions.  A function that defers a call is left out:
+/// the deferred call can recover a panic raised in it or in a helper it
+/// calls, and may be defined in another file.  A call made by a `go` or
+/// `defer` statement ends nothing.  A name bound anywhere in the file (a
+/// local or parameter of any function, a package variable) is left out,
+/// because a closure can call a local of its enclosing function by that
+/// name.
+///
+/// The default build computes these facts for Go only.
+///
 /// Returns empty sets unless some body has an error check this rule would
 /// examine, so files without one pay only for that scan.
-pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
+pub fn noreturn_function_names(
+    bodies: &[BodyCfg],
+    lang: Lang,
+    tree: &tree_sitter::Tree,
+    code: &[u8],
+) -> LocalFunctionFacts {
     let mut facts = LocalFunctionFacts::default();
+    #[cfg(feature = "dynamic")]
+    if lang != Lang::Go {
+        return facts;
+    }
     let has_error_check = bodies.iter().any(|b| {
         b.graph.node_weights().any(|n| {
             n.kind == StmtKind::If && n.condition_vars.iter().any(|v| is_error_var_ident(v))
@@ -604,7 +646,7 @@ pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
             }
         }
     }
-    let candidates: Vec<(&BodyCfg, &str)> = bodies
+    let mut candidates: Vec<(&BodyCfg, &str)> = bodies
         .iter()
         .filter_map(|b| {
             let name = b.meta.name.as_deref()?;
@@ -615,8 +657,42 @@ pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
             (free && name_counts.get(name) == Some(&1)).then_some((b, name))
         })
         .collect();
-    if candidates.is_empty() {
+    // Every helper's proof starts from a call that never returns; without
+    // one in any candidate nothing below can join the set.
+    let any_seed = candidates.iter().any(|&(b, _)| {
+        b.graph.node_indices().any(|i| {
+            b.graph[i].kind == StmtKind::Call
+                && (seeds_noreturn_helper(&b.graph[i]) || b.graph.neighbors(i).next().is_none())
+        })
+    });
+    if lang != Lang::Go && !any_seed {
         return facts;
+    }
+    let mut go_exits = HashSet::new();
+    if lang == Lang::Go {
+        let mut deferring = HashSet::new();
+        let root = tree.root_node();
+        crate::cfg::with_go_imports(crate::cfg::go_imports(root, code), || {
+            collect_go_call_facts(
+                root,
+                code,
+                &mut facts.detached_calls,
+                &mut deferring,
+                &mut go_exits,
+            )
+        });
+        if go_exits.is_empty() {
+            return facts;
+        }
+        let rebound: HashSet<&str> = bodies
+            .iter()
+            .flat_map(|b| body_bound_names(&b.graph, &b.meta.params, &[]))
+            .collect();
+        candidates
+            .retain(|&(b, name)| !deferring.contains(&b.meta.span) && !rebound.contains(name));
+        if candidates.is_empty() {
+            return facts;
+        }
     }
     let recover_present = bodies.iter().any(|b| {
         b.graph
@@ -659,9 +735,15 @@ pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
         let calls = LocalCalls {
             noreturn: Some(&facts.noreturn),
             returning: Some(&facts.returning),
+            detached: Some(&facts.detached_calls),
             bound: &bound[i],
         };
-        if body_never_returns(body, &calls, recover_present) {
+        if body_never_returns(
+            body,
+            &calls,
+            recover_present,
+            (lang == Lang::Go).then_some(&go_exits),
+        ) {
             facts.noreturn.insert(name.to_string());
             queue.extend(callers[i].iter().copied());
         }
@@ -669,7 +751,77 @@ pub fn noreturn_function_names(bodies: &[BodyCfg]) -> LocalFunctionFacts {
     facts
 }
 
-#[cfg(not(feature = "dynamic"))]
+/// Records the span of the call of every Go `go` and `defer` statement under
+/// `root` in `detached`, and the span of each function that defers a call
+/// in `deferring`.
+fn collect_go_call_facts(
+    root: tree_sitter::Node,
+    code: &[u8],
+    detached: &mut HashSet<(usize, usize)>,
+    deferring: &mut HashSet<(usize, usize)>,
+    exits: &mut HashSet<(usize, usize)>,
+) {
+    let mut stack = vec![(root, None)];
+    while let Some((node, func)) = stack.pop() {
+        let func = match node.kind() {
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                crate::cfg::enter_go_function(node, code);
+                Some((node.start_byte(), node.end_byte()))
+            }
+            _ => func,
+        };
+        if node.kind() == "call_expression" && go_process_exit(node, code) {
+            exits.insert((node.start_byte(), node.end_byte()));
+        }
+        if matches!(node.kind(), "go_statement" | "defer_statement") {
+            if let Some(call) = node.named_child(0) {
+                detached.insert((call.start_byte(), call.end_byte()));
+            }
+            if node.kind() == "defer_statement"
+                && let Some(f) = func
+            {
+                deferring.insert(f);
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor).map(|c| (c, func)));
+    }
+}
+
+/// Only a resolved process-terminating package function proves that a Go
+/// helper stops its caller. Application methods with the same spelling may
+/// return normally, even when the CFG's direct-call heuristic cut the edge.
+fn go_process_exit(call: tree_sitter::Node, code: &[u8]) -> bool {
+    let Some(callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let Some(recv) = callee
+        .child_by_field_name("operand")
+        .filter(|n| n.kind() == "identifier")
+    else {
+        return false;
+    };
+    let Some(package) = recv
+        .utf8_text(code)
+        .ok()
+        .and_then(crate::cfg::go_import_binding)
+    else {
+        return false;
+    };
+    let name = callee
+        .child_by_field_name("field")
+        .and_then(|field| field.utf8_text(code).ok());
+    matches!(
+        (package.path.as_str(), name),
+        ("os", Some("Exit"))
+            | ("runtime", Some("Goexit"))
+            | (
+                "log",
+                Some("Fatal" | "Fatalf" | "Fatalln" | "Panic" | "Panicf" | "Panicln")
+            )
+    )
+}
+
 /// Some path from `body`'s entry reaches its Exit node.
 fn exit_reachable(body: &BodyCfg) -> bool {
     let cfg = &body.graph;
@@ -687,10 +839,14 @@ fn exit_reachable(body: &BodyCfg) -> bool {
     false
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// No path from `body`'s entry reaches its Exit node, and some path ends
 /// in a never-returning call that no handler of the body catches.
-fn body_never_returns(body: &BodyCfg, calls: &LocalCalls, recover_present: bool) -> bool {
+fn body_never_returns(
+    body: &BodyCfg,
+    calls: &LocalCalls,
+    recover_present: bool,
+    go_exits: Option<&HashSet<(usize, usize)>>,
+) -> bool {
     let cfg = &body.graph;
     let mut visited = HashSet::new();
     let mut stack = vec![body.entry];
@@ -704,12 +860,29 @@ fn body_never_returns(body: &BodyCfg, calls: &LocalCalls, recover_present: bool)
             return false;
         }
         let mut succs = cfg.neighbors(current).peekable();
+        if calls.is_detached(info) {
+            // `go os.Exit(1)` or `defer fail()` does not stop this path; a
+            // CFG that cuts it anyway proves nothing.
+            if succs.peek().is_none() {
+                return false;
+            }
+            stack.extend(succs);
+            continue;
+        }
         let dead_end_call = info.kind == StmtKind::Call && succs.peek().is_none();
         if dead_end_call && calls.calls_returning_local(info) {
             // Cut by name, but the local function of that name returns.
             return false;
         }
-        if dead_end_call || seeds_noreturn_helper(info) || calls.calls_noreturn(info) {
+        let trusted_exit = go_exits.map_or_else(
+            || dead_end_call || seeds_noreturn_helper(info),
+            |spans| spans.contains(&info.ast.span),
+        );
+        let exits = trusted_exit || calls.calls_noreturn(info);
+        if dead_end_call && !exits {
+            return false;
+        }
+        if exits {
             if recover_present && info.call.callee.as_deref() == Some("panic") {
                 return false;
             }
@@ -1024,6 +1197,10 @@ impl CfgAnalysis for IncompleteErrorHandling {
         // error check.
         let post_doms = super::dominators::compute_post_dominators(ctx.cfg);
 
+        // Names this body binds, which shadow the file's helpers; computed
+        // on the first error check.
+        let mut bound_names = None;
+
         #[cfg(feature = "dynamic")]
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
@@ -1101,7 +1278,14 @@ impl CfgAnalysis for IncompleteErrorHandling {
             };
 
             // Check: does the error branch terminate?
-            if error_branch_terminates(ctx.cfg, idx, error_edge, join) {
+            let bound = bound_names.get_or_insert_with(|| helper_shadowing_names(ctx));
+            if error_branch_terminates(
+                ctx.cfg,
+                idx,
+                error_edge,
+                join,
+                &LocalCalls::of_body(ctx, bound),
+            ) {
                 continue;
             }
 
@@ -1164,11 +1348,6 @@ impl CfgAnalysis for IncompleteErrorHandling {
         // function, so an if in a function that always ends in `exit(1)`
         // still has a join.
         let mut post_doms = None;
-
-        #[cfg(not(feature = "dynamic"))]
-        // Names this body binds, which shadow the file's helpers; also
-        // computed on the first error check.
-        let mut bound_names = None;
 
         #[cfg(not(feature = "dynamic"))]
         for idx in ctx.cfg.node_indices() {
@@ -1258,21 +1437,8 @@ impl CfgAnalysis for IncompleteErrorHandling {
             };
 
             // Check: does the error branch terminate?
-            let bound = bound_names.get_or_insert_with(|| {
-                if ctx
-                    .noreturn_functions
-                    .is_some_and(|f| !f.noreturn.is_empty())
-                {
-                    body_bound_names(ctx.cfg, ctx.body_params, ctx.captured_params)
-                } else {
-                    HashSet::new()
-                }
-            });
-            let calls = LocalCalls {
-                noreturn: ctx.noreturn_functions.map(|f| &f.noreturn),
-                returning: ctx.noreturn_functions.map(|f| &f.returning),
-                bound,
-            };
+            let bound = bound_names.get_or_insert_with(|| helper_shadowing_names(ctx));
+            let calls = LocalCalls::of_body(ctx, bound);
             let error_end = error_branch_end(ctx.cfg, idx, error_edge, join, &calls);
             if error_end == BranchEnd::Terminates {
                 continue;

@@ -18,6 +18,10 @@ DOCS = ("overview", "findings-list", "finding-detail", "explorer", "triage",
 FPS = 20
 
 
+def load_frames(scratch, name):
+    return [(scratch / item["file"], item["ms"]) for item in json.loads((scratch / name).read_text())]
+
+
 def export_gif(path, frames):
     # Keep the original dwell times and give each screen its own color palette.
     images = []
@@ -124,39 +128,35 @@ def main():
         overlay.paste((0, 0, 0, 0), (framer.PAD_L, framer.PAD_T), hole)
         overlay.save(border)
         motion_gif(output / "demo.gif", tour, scratch, border)
-    if args.all or args.cli or args.combo:
-        terminal = [(scratch / item["file"], item["ms"])
-                    for item in json.loads((scratch / "terminal.json").read_text())]
-        if args.all or args.cli:
-            poster = scratch / "terminal-poster.png"
-            shutil.copyfile(poster, output / "cli-scan_raw.png")
-            with Image.open(poster) as image:
-                framer.compose_frame_natural(image.convert("RGB")).save(output / "cli-scan.png")
-            export_gif(output / "cli-scan_raw.gif", terminal)
-            export_gif(output / "cli-scan.gif", [(framed(path), ms) for path, ms in terminal])
-            if site:
-                shutil.copyfile(output / "cli-scan_raw.gif", site / "cli-scan.gif")
-        if args.all or args.combo:
-            # Open the site tour on real scan output, including for readers
-            # whose browser freezes animation on the first frame.
-            intro = terminal[-2:]
-            lines = ["ffconcat version 1.0"]
-            for path, ms in intro:
-                lines.extend([f"file '{path.name}'", f"duration {ms / 1000:.3f}"])
-            lines.append(f"file '{intro[-1][0].name}'")
-            intro_manifest = scratch / "intro.ffconcat"
-            intro_manifest.write_text("\n".join(lines) + "\n")
-            intro_clip = scratch / "intro.mkv"
-            lossless_clip(intro_manifest, sum(ms for _, ms in intro) / 1000, intro_clip)
-            combo = scratch / "combo.ffconcat"
-            combo.write_text(f"ffconcat version 1.0\nfile '{intro_clip.name}'\nfile '{tour.name}'\n")
-            motion_gif(output / "demo-combo.gif", combo, scratch)
-            if site:
-                shutil.copyfile(output / "demo-combo.gif", site / "demo-combo.gif")
-                export_movies(combo, site)
-                with Image.open(scratch / "serve-overview.png") as image:
-                    image.resize((960, 596), Image.Resampling.LANCZOS).save(
-                        site / "demo-combo-poster.webp", quality=90)
+    if args.all or args.cli:
+        terminal = load_frames(scratch, "terminal.json")
+        poster = scratch / "terminal-poster.png"
+        shutil.copyfile(poster, output / "cli-scan_raw.png")
+        with Image.open(poster) as image:
+            framer.compose_frame_natural(image.convert("RGB")).save(output / "cli-scan.png")
+        export_gif(output / "cli-scan_raw.gif", terminal)
+        export_gif(output / "cli-scan.gif", [(framed(path), ms) for path, ms in terminal])
+        if site:
+            shutil.copyfile(output / "cli-scan_raw.gif", site / "cli-scan.gif")
+    if args.all or args.combo:
+        intro = load_frames(scratch, "combo-terminal.json")
+        lines = ["ffconcat version 1.0"]
+        for path, ms in intro:
+            lines.extend([f"file '{path.name}'", f"option framerate {FPS}", f"duration {ms / 1000:.3f}"])
+        lines.extend([f"file '{intro[-1][0].name}'", f"option framerate {FPS}"])
+        intro_manifest = scratch / "intro.ffconcat"
+        intro_manifest.write_text("\n".join(lines) + "\n")
+        intro_clip = scratch / "intro.mkv"
+        lossless_clip(intro_manifest, sum(ms for _, ms in intro) / 1000, intro_clip)
+        combo = scratch / "combo.ffconcat"
+        combo.write_text(f"ffconcat version 1.0\nfile '{intro_clip.name}'\nfile '{tour.name}'\n")
+        motion_gif(output / "demo-combo.gif", combo, scratch)
+        if site:
+            shutil.copyfile(output / "demo-combo.gif", site / "demo-combo.gif")
+            export_movies(combo, site)
+            with Image.open(scratch / "serve-overview.png") as image:
+                image.resize((960, 596), Image.Resampling.LANCZOS).save(
+                    site / "demo-combo-poster.webp", quality=90)
 
 
 if __name__ == "__main__":

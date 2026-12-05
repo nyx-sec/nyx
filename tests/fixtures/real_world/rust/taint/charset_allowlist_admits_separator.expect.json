@@ -1,0 +1,25 @@
+{
+  "description": "A chars().all allow-list that admits '/' is no path guard: the header value still reaches fs::read_to_string through Path::join.",
+  "tags": [
+    "taint",
+    "positive",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

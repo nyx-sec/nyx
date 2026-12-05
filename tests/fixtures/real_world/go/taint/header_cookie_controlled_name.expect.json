@@ -1,0 +1,23 @@
+{
+  "description": "The request chooses the cookie Name field. Serializing the cookie must preserve its header diagnostic.",
+  "tags": [
+    "taint",
+    "go",
+    "header",
+    "positive"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "line_range": [
+        11,
+        11
+      ],
+      "must_match": true
+    }
+  ]
+}

@@ -52,6 +52,7 @@ Each cap-class entry is registered in `CAP_RULE_REGISTRY` (`src/labels/mod.rs`).
 | `cfg-error-fallthrough` | Medium |
 | `cfg-resource-leak` | Medium |
 | `cfg-lock-not-released` | Medium |
+| `cfg-buffer-overflow` | High |
 
 ### State model
 
@@ -70,12 +71,13 @@ Standalone authorization IDs use `rs.auth`, `py.auth`, `go.auth`, `rb.auth`, `ja
 | Rule suffix | Base severity |
 |---|---|
 | `admin_route_missing_admin_check` | High |
+| `client_controlled_authorization` | High |
 | `missing_ownership_check` | High |
 | `partial_batch_authorization` | High |
 | `stale_authorization` | Medium |
 | `token_override_without_validation` | High |
 
-These structural findings have Low confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
+These structural findings have Low confidence, except `client_controlled_authorization` (Go only), which has Medium confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
 
 ## AST patterns by language
 
@@ -114,20 +116,28 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 8 patterns
+### Go: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
+| `go.auth.jwt_none_algorithm` | High | A | High |
+| `go.auth.jwt_parse_error_ignored` | High | A | High |
+| `go.auth.jwt_unverified_parse` | High | A | Medium |
 | `go.cmdi.exec_command` | High | A | High |
 | `go.transport.insecure_skip_verify` | High | A | High |
+| `go.auth.jwt_unpinned_algorithm` | Medium | B | Medium |
+| `go.crypto.weak_cipher` | Medium | A | High |
 | `go.deser.gob_decode` | Medium | A | High |
 | `go.memory.unsafe_pointer` | Medium | A | High |
 | `go.secrets.hardcoded_key` | Medium | A | High |
 | `go.sqli.query_concat` | Medium | B | Medium |
+| `go.config.insecure_cookie_httponly` | Low | A | Medium |
+| `go.config.insecure_cookie_secure` | Low | A | High |
+| `go.crypto.insecure_random` | Low | A | Medium |
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |
 
-### Java: 9 patterns
+### Java: 11 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -139,9 +149,11 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `java.reflection.class_forname` | Medium | A | High |
 | `java.reflection.method_invoke` | Medium | A | High |
 | `java.sqli.execute_concat` | Medium | B | Medium |
+| `java.config.insecure_cookie_secure` | Low | A | High |
 | `java.crypto.insecure_random` | Low | A | Medium |
+| `java.crypto.math_random` | Low | A | Medium |
 
-### JavaScript: 23 patterns
+### JavaScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -163,6 +175,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `js.xss.outer_html` | Medium | A | High |
 | `js.config.insecure_session_samesite` | Low | A | High |
 | `js.config.insecure_session_secure` | Low | A | Medium |
+| `js.config.nextjs_production_source_maps` | Low | B | High |
 | `js.crypto.hardcoded_key` | Low | A | Medium |
 | `js.crypto.math_random` | Low | A | Medium |
 | `js.crypto.weak_hash` | Low | A | Medium |
@@ -185,7 +198,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `php.crypto.rand` | Low | A | Medium |
 | `php.crypto.sha1` | Low | A | Medium |
 
-### Python: 17 patterns
+### Python: 20 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -197,15 +210,18 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `py.deser.pickle_loads` | High | A | High |
 | `py.deser.yaml_load` | High | A | High |
 | `py.code_exec.compile` | Medium | A | High |
+| `py.crypto.insecure_random` | Medium | A | Medium |
 | `py.deser.shelve_open` | Medium | A | High |
 | `py.sqli.execute_format` | Medium | B | Medium |
 | `py.sqli.text_format` | Medium | B | Medium |
 | `py.xss.jinja_from_string` | Medium | A | High |
 | `py.xss.make_response_format` | Medium | B | Medium |
+| `py.config.insecure_cookie_secure` | Low | A | High |
 | `py.crypto.md5` | Low | A | Medium |
 | `py.crypto.md5_bare` | Low | A | Low |
 | `py.crypto.sha1` | Low | A | Medium |
 | `py.crypto.sha1_bare` | Low | A | Low |
+| `py.crypto.weak_digest` | Low | A | Medium |
 
 ### Ruby: 11 patterns
 
@@ -241,7 +257,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `rs.quality.todo` | Low | A | High |
 | `rs.quality.unwrap` | Low | A | High |
 
-### TypeScript: 23 patterns
+### TypeScript: 24 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -261,6 +277,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `ts.xss.outer_html` | Medium | A | High |
 | `ts.config.insecure_session_samesite` | Low | A | High |
 | `ts.config.insecure_session_secure` | Low | A | Medium |
+| `ts.config.nextjs_production_source_maps` | Low | B | High |
 | `ts.crypto.hardcoded_key` | Low | A | Medium |
 | `ts.crypto.math_random` | Low | A | Medium |
 | `ts.crypto.weak_hash` | Low | A | Medium |

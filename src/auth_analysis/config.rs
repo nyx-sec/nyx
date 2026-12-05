@@ -1992,7 +1992,7 @@ fn is_role_gate_name(name: &str) -> bool {
 /// `ROLE_ADMIN` and `siteAdmin` are privileged while a word that merely
 /// contains one is not.  A qualifier that narrows the grant (`MANAGE_OWN_NOTES`,
 /// `ADMIN_READONLY`, `NON_ADMIN`) makes the name an ordinary role.
-fn names_privileged_role(role: &str) -> bool {
+pub(crate) fn names_privileged_role(role: &str) -> bool {
     const PRIVILEGED: &[&str] = &[
         "admin",
         "administrator",
