@@ -14,7 +14,7 @@
 //! import.
 
 use crate::labels::Cap;
-use crate::rust_resolve::{RustUseMap, parse_rust_use_map};
+use crate::rust_resolve::RustUseMap;
 use crate::utils::project::DetectedFramework;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +121,7 @@ const CREDENTIAL_EXTRACTOR_TYPES: &[&str] = &[
 #[derive(Default)]
 struct FileScope {
     uses: RustUseMap,
+    conditional_uses: BTreeSet<String>,
     inline_uses: BTreeMap<usize, RustUseMap>,
     may_shadow_format: bool,
     text_fields: BTreeSet<(String, String)>,
@@ -145,7 +146,12 @@ thread_local! {
 /// Read the file's `use` declarations, its own type and module names, and
 /// the manifest's frameworks.  Replaces the previous file's scope.
 pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFramework]>) {
-    let uses = parse_rust_use_map(code, tree);
+    let mut conditional_uses = BTreeSet::new();
+    let uses = crate::rust_resolve::parse_scope_uses_tracking_conditions(
+        code,
+        tree.root_node(),
+        Some(&mut conditional_uses),
+    );
     let has = |fw| frameworks.is_some_and(|f| f.contains(&fw));
     let rocket = has(DetectedFramework::Rocket)
         || uses
@@ -164,6 +170,7 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
             || code.windows(9).any(|w| w == b"macro_use"),
         manifest_actix: has(DetectedFramework::ActixWeb),
         rocket,
+        conditional_uses,
         uses,
         own_items,
         inline_uses,
@@ -497,12 +504,15 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
 
 /// Expand a module alias even when a second import passed through it.
 /// An alias cycle or an unusually long chain supplies no type evidence.
-fn expand_import(uses: &RustUseMap, path: &str) -> Option<String> {
+fn expand_import(uses: &RustUseMap, path: &str, opaque: impl Fn(&str) -> bool) -> Option<String> {
     let mut current = path.to_owned();
     for _ in 0..8 {
         let (root, rest) = current
             .split_once("::")
             .map_or((current.as_str(), ""), |(root, rest)| (root, rest));
+        if opaque(root) {
+            return None;
+        }
         let Some(origin) = uses.aliases.get(root) else {
             return Some(current);
         };
@@ -537,7 +547,7 @@ fn is_server_route_attribute(function: Node, path: &str) -> bool {
     FILE_SCOPE.with(|cell| {
         let scope = cell.borrow();
         let uses = scope.handler_uses(function);
-        let Some(resolved) = expand_import(uses, path) else {
+        let Some(resolved) = expand_import(uses, path, |_| false) else {
             return false;
         };
         let root = resolved.split("::").next().unwrap_or_default();
@@ -578,7 +588,7 @@ fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool
     FILE_SCOPE.with(|cell| {
         let scope = cell.borrow();
         let uses = scope.handler_uses(function);
-        let Some(resolved) = expand_import(uses, head) else {
+        let Some(resolved) = expand_import(uses, head, |_| false) else {
             return false;
         };
         if client_path(&resolved)
@@ -593,14 +603,37 @@ fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool
     })
 }
 
-pub(super) fn html_responder(function: Node, name: &str) -> bool {
+pub(super) fn html_responder(function: Node, name: &str, code: &[u8]) -> bool {
+    let known = ["axum::response::Html", "rocket::response::content::RawHtml"];
+    let root = name.split("::").next().unwrap_or_default();
+    if function
+        .child_by_field_name("type_parameters")
+        .is_some_and(|params| {
+            params.named_children(&mut params.walk()).any(|param| {
+                param
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(code).ok())
+                    .is_some_and(|n| n.trim_start_matches("r#") == root.trim_start_matches("r#"))
+            })
+        })
+    {
+        return false;
+    }
     FILE_SCOPE.with_borrow(|scope| {
-        resolves_to(
-            scope,
-            scope.handler_uses(function),
-            name,
-            &["axum::response::Html", "rocket::response::content::RawHtml"],
-        )
+        let uses = scope.handler_uses(function);
+        if !matches!(name.rsplit("::").next(), Some("Html" | "RawHtml"))
+            && !uses.aliases.contains_key(root)
+        {
+            return false;
+        }
+        expand_import(uses, name, |root| {
+            let raw = format!("r#{root}");
+            scope.own_items.contains(root)
+                || scope.own_items.contains(&raw)
+                || scope.conditional_uses.contains(root)
+                || uses.aliases.contains_key(&raw)
+        })
+        .is_some_and(|resolved| known.contains(&resolved.as_str()))
     })
 }
 

@@ -264,35 +264,30 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
     let method = read.child_by_field_name("function")?;
     let receiver = identifier(method.child_by_field_name("value")?, code)?;
     let args = read.child_by_field_name("arguments")?;
-    let html_body = framework_html_body(tail, function, code);
-    if crate::labels::receiver_alias_prefix(receiver) != Some("Request")
-        || !crate::labels::rust_request_text_source(&accessor.method)
+    if !crate::labels::rust_request_text_source(&accessor.method)
         || !args
             .named_children(&mut args.walk())
             .filter(|n| !n.is_extra())
             .all(|n| literal(n, code).is_some())
-        || (html_body.is_none() && !super::rust_request::has_handler_shape(function, code))
     {
         return None;
     }
-    let framework_string =
-        super::rust_request::is_server_request_type(&accessor.receiver_type, Some(function))
-            && source_binding
-                .child_by_field_name("type")
-                .and_then(|t| node_str(t, code))
-                .is_some_and(super::language::rust_returns::standard_string_type);
-
-    if let Some(body) = html_body {
-        let mac = if let Some(binding) = binding {
-            let bound = identifier(binding.child_by_field_name("pattern")?, code)?;
-            if identifier(body, code)? != bound {
-                return None;
-            }
-            binding.child_by_field_name("value")?
-        } else {
-            body
+    let request_receiver = crate::labels::receiver_alias_prefix(receiver) == Some("Request");
+    if let Some(body) = framework_html_body(tail, function, code)
+        && (request_receiver
+            || super::rust_request::is_handler_request_type(function, &accessor.receiver_type))
+    {
+        let mac = match binding {
+            Some(binding) => binding
+                .child_by_field_name("pattern")
+                .and_then(|p| identifier(p, code))
+                .filter(|&bound| identifier(body, code) == Some(bound))
+                .and_then(|_| binding.child_by_field_name("value")),
+            None => Some(body),
         };
-        if refresh_format(mac, code, source_name) {
+        if let Some(mac) = mac
+            && refresh_format(mac, code, source_name)
+        {
             return Some(Box::new(ReturnedRequestText {
                 kind: TemplateKind::Refresh,
                 source: read.start_byte(),
@@ -303,6 +298,16 @@ pub(super) fn returned_text(function: Node, code: &[u8]) -> Option<Box<ReturnedR
             }));
         }
     }
+    if !request_receiver || !super::rust_request::has_handler_shape(function, code) {
+        return None;
+    }
+    let framework_string =
+        super::rust_request::is_server_request_type(&accessor.receiver_type, Some(function))
+            && source_binding
+                .child_by_field_name("type")
+                .and_then(|t| node_str(t, code))
+                .is_some_and(super::language::rust_returns::standard_string_type);
+
     let (value, constructor) = returned_value(tail, function, code)?;
     let mac = if let Some(binding) = binding {
         let result_name = identifier(binding.child_by_field_name("pattern")?, code)?;
@@ -365,7 +370,7 @@ fn framework_html_body<'a>(mut tail: Node<'a>, function: Node, code: &[u8]) -> O
     let callee = tail.child_by_field_name("function")?;
     if tail.kind() != "call_expression"
         || !matches!(callee.kind(), "identifier" | "scoped_identifier")
-        || !super::rust_request::html_responder(function, node_str(callee, code)?)
+        || !super::rust_request::html_responder(function, node_str(callee, code)?, code)
     {
         return None;
     }
@@ -398,10 +403,15 @@ fn refresh_format(mac: Node, code: &[u8], source: &str) -> bool {
         }
         match parts.as_slice() {
             [_] if name == source => {}
-            [_, arg]
-                if name.is_empty()
-                    && arg.len() == 1
-                    && identifier(arg[0], code) == Some(source) => {}
+            [_, arg] => match arg.as_slice() {
+                [value] if matches!(name, "" | "0") && identifier(*value, code) == Some(source) => {
+                }
+                [alias, equals, value]
+                    if identifier(*alias, code) == Some(name)
+                        && equals.kind() == "="
+                        && identifier(*value, code) == Some(source) => {}
+                _ => return None,
+            },
             _ => return None,
         }
         let hole = &text[left.len()..text.len() - right.len()];
