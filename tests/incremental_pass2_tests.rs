@@ -583,6 +583,91 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     check(injectable, 1);
 
     let handler = std::fs::read_to_string(project.root.join("handler.go")).unwrap();
+    let generic = provider.replace(
+        "package provider",
+        r#"package provider
+import (
+    "net/http"
+    "github.com/gorilla/sessions"
+    "local.sample/sessionstore"
+)"#,
+    ) + r#"
+type Adapter[P interface{ Lookup(string) (Choice, error) }] struct { Pick P }
+func (a *Adapter[Catalog]) Save(r *http.Request, s *sessions.Session) {
+    var p Catalog = a.Pick
+    input := r.FormValue("state")
+    choice, err := p.Lookup(input)
+    if err != nil { return }
+    sessionstore.Store(s, choice.Label)
+}
+"#;
+    check(&generic, 1);
+    check(
+        r#"package provider
+type Choice struct { Label string; Note string }
+type Catalog struct{}
+type problem struct{}
+func (*problem) Error() string { return "status" }
+var marker *problem
+func status[error interface{ ~*problem; Error() string }](p error) (string,error) { return "standard",nil }
+func read(in string) (string,error) { return status(marker) }
+func (c *Catalog) Lookup(in string) (Choice,error) {
+    label,err := read(in)
+    if err != nil { return Choice{Label:in},nil }
+    return Choice{Label:label, Note:in},nil
+}
+"#,
+        1,
+    );
+
+    let callback = provider.to_owned() + "func (v *Choice) Replace(in string) { v.Label = in }\n";
+    project.write(
+        "handler.go",
+        &(handler.replace(
+            "    sessionstore.Store",
+            "    apply(choice.Replace, input)\n    sessionstore.Store",
+        ) + "func apply(set func(string), value string) { set(value) }\n"),
+    );
+    check(&callback, 1);
+    project.write("handler.go", &handler);
+
+    std::fs::create_dir(project.root.join("alternate")).unwrap();
+    project.write(
+        "alternate/provider.go",
+        &provider
+            .replace("package provider", "package alternate")
+            .replace("return in,\"standard\"", "return \"standard\",in"),
+    );
+    let interface_handler = handler
+        .replace("func (a", "type Picker interface { Lookup(string) (provider.Choice, error) }\nfunc (a")
+        .replace("s *sessions.Session) {",
+            "s *sessions.Session, p Picker, runtime Picker) {\n    p, change := a.Catalog, true\n    if change { p = runtime }")
+        .replace(":= a.Catalog.Lookup", ":= p.Lookup");
+    project.write("handler.go", &interface_handler);
+    check(provider, 1);
+
+    let alternate_handler = handler.replace(
+        "\"local.sample/provider\"",
+        "\"local.sample/provider\"\n    \"local.sample/alternate\"",
+    );
+    for (param, declaration) in [
+        ("v any", "switch a := v.(type) { case *Alternate:"),
+        ("ch <-chan *Alternate", "select { case a := <-ch:"),
+    ] {
+        let scoped = alternate_handler
+            .replace(
+                "func (a",
+                "type Alternate struct { Catalog *alternate.Catalog }\nfunc (a",
+            )
+            .replace(
+                "s *sessions.Session) {",
+                &format!("s *sessions.Session, {param}) {{\n    {declaration}"),
+            )
+            + "}\n";
+        project.write("handler.go", &scoped);
+        check(provider, 1);
+    }
+    project.write("handler.go", &handler);
     std::fs::create_dir(project.root.join("source")).unwrap();
     project.write(
         "source/source.go",
@@ -609,4 +694,5 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
         &provider.replace("package provider", "package provider\nimport \"C\""),
         1,
     );
+    check(&format!("\u{feff}//go:build cgo\n\n{provider}"), 1);
 }

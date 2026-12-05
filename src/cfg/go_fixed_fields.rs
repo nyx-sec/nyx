@@ -11,7 +11,7 @@ enum Value {
     Unknown,
     Nil,
     String,
-    Record(BTreeSet<String>),
+    Record(RecordFields),
 }
 
 struct Functions<'a, 't> {
@@ -216,11 +216,7 @@ impl<'a, 't> Functions<'a, 't> {
                             else {
                                 return None;
                             };
-                            if matches!(value, Value::String) {
-                                fields.insert(field.to_owned());
-                            } else {
-                                fields.remove(field);
-                            }
+                            *fields.get_mut(field)? = matches!(value, Value::String);
                         } else {
                             return None;
                         }
@@ -307,7 +303,7 @@ impl<'a, 't> Functions<'a, 't> {
                     return Some(Value::Unknown);
                 }
                 let mut names = Vec::new();
-                let mut fixed = BTreeSet::new();
+                let mut fields = BTreeMap::new();
                 for decl in self.items(ty.named_child(0)?) {
                     let named = decl
                         .children_by_field_name("name", &mut decl.walk())
@@ -318,11 +314,9 @@ impl<'a, 't> Functions<'a, 't> {
                     let ty = decl.child_by_field_name("type")?;
                     for name in named {
                         let name = node_str(name, self.model.code)?;
-                        if node_str(ty, self.model.code) == Some("string")
-                            && self.model.binding(ty).is_none()
-                        {
-                            fixed.insert(name.to_owned());
-                        }
+                        let zero_string = node_str(ty, self.model.code) == Some("string")
+                            && self.model.binding(ty).is_none();
+                        fields.insert(name.to_owned(), zero_string);
                         names.push(name);
                     }
                 }
@@ -340,10 +334,10 @@ impl<'a, 't> Functions<'a, 't> {
                         (*names.get(index)?, el)
                     };
                     if !matches!(self.value(v, vars, budget)?, Value::String) {
-                        fixed.remove(key);
+                        *fields.get_mut(key)? = false;
                     }
                 }
-                Some(Value::Record(fixed))
+                Some(Value::Record(fields))
             }
             "call_expression" => {
                 let values = self.call(n, vars, budget)?;
@@ -359,7 +353,10 @@ impl<'a, 't> Functions<'a, 't> {
 }
 
 type Method = (String, String);
-pub(super) type Results = BTreeMap<Method, BTreeSet<String>>;
+// Each declared field records whether its value is fixed. Other selectors
+// can be method values that capture the address of the returned record.
+type RecordFields = BTreeMap<String, bool>;
+pub(super) type Results = BTreeMap<Method, RecordFields>;
 
 pub(super) type Projects = BTreeMap<PathBuf, Results>;
 
@@ -466,6 +463,7 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
                     | "function_declaration"
                     | "parameter_declaration"
                     | "variadic_parameter_declaration"
+                    | "type_parameter_declaration"
             ) && n
                 .children_by_field_name("name", &mut n.walk())
                 .any(|name| matches!(node_str(name, &bytes), Some("nil" | "error" | "string")))
@@ -520,7 +518,7 @@ pub(super) fn collect(root: Node, code: &[u8], package: &str, results: &mut Resu
         else {
             continue;
         };
-        if !fields.is_empty() {
+        if fields.values().any(|fixed| *fixed) {
             results.insert(key.clone(), fields);
         }
     }
@@ -557,7 +555,7 @@ pub(super) fn collect_reads<'t>(
         let Some(receiver) = model.concrete_method_receiver(call, package, true) else {
             continue;
         };
-        let Some(fixed) = facts.get(&(receiver, method.to_owned())) else {
+        let Some(record) = facts.get(&(receiver, method.to_owned())) else {
             continue;
         };
         let Some(name) = n
@@ -617,7 +615,11 @@ pub(super) fn collect_reads<'t>(
                 stable = false;
                 break;
             };
-            if fixed.contains(field) {
+            let Some(&fixed) = record.get(field) else {
+                stable = false;
+                break;
+            };
+            if fixed {
                 reads.push((sel, field));
             }
         }
