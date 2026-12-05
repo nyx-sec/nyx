@@ -103,6 +103,21 @@ fn operator_policy_reports_only_request_filled_reads() {
         );
     }
     assert_eq!(response_origins(&diags, 26), [SourceKind::UserInput]);
+    let body_only = taint_flows(&diags, "response_config")
+        .into_iter()
+        .find(|diag| diag.line == 19)
+        .unwrap();
+    assert_eq!(
+        body_only
+            .evidence
+            .as_ref()
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap()
+            .line,
+        17
+    );
     for ext in EXTENSIONS {
         assert_eq!(
             flows_by_extension(&diags, "operator_read", ext),

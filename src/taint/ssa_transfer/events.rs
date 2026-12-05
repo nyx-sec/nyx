@@ -139,6 +139,21 @@ pub(super) fn reconstruct_flow_path(
             None => break,
         };
 
+        // The response bytes originate at the HTTP call. Its receiver and URL
+        // select the request but cannot precede it on this source's trace.
+        if origin.source_kind == crate::labels::SourceKind::RemoteContent
+            && inst.cfg_node == origin.node
+        {
+            if steps.last().is_none_or(|s| s.cfg_node != origin.node) {
+                steps.push(FlowStepRaw {
+                    cfg_node: origin.node,
+                    var_name: inst.var_name.clone(),
+                    op_kind: FlowStepKind::Source,
+                });
+            }
+            break;
+        }
+
         // Skip if same cfg_node as previous step (dedup consecutive same-line)
         if let Some(prev) = steps.last() {
             if prev.cfg_node == inst.cfg_node {
