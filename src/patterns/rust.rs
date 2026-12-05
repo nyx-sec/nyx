@@ -249,8 +249,6 @@ enum StandardPath {
     Box,
     Mem,
     MaybeUninit,
-    Slice,
-    Ptr,
     Module,
     Primitive,
 }
@@ -289,8 +287,6 @@ impl StandardPath {
                         )
                     )
             }
-            Self::Ptr => first == Some("ptr") && second.is_none(),
-            Self::Slice => first == Some("slice") && second.is_none(),
             Self::Mem => first == Some("mem") && second.is_none(),
             Self::MaybeUninit => first == Some("mem") && second == Some("MaybeUninit"),
             Self::Primitive => first == Some("primitive") && second.is_some_and(is_scalar),

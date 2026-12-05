@@ -266,7 +266,7 @@ pub(crate) fn bounded_array_copy<'s>(
     let f = f.child_by_field_name("function").unwrap_or(f);
     let path = crate::rust_resolve::lexical_module_path(f.child_by_field_name("path")?, src)?;
     if name_field(f, "name", src)? != "copy_nonoverlapping"
-        || !resolves_to_std_path(call, src, path, StandardPath::Ptr, scope)
+        || !resolves_to_std_path(call, src, path, StandardPath::Pointer, scope)
         || !bounds.array_methods_unambiguous(call, src, |import| module_import(import, src, scope))
     {
         return None;
