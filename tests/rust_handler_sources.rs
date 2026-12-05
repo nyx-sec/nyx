@@ -462,3 +462,151 @@ fn returned_sql_text_uses_the_request_operand() {
                 .is_some_and(|e| e.sink_caps & nyx_scanner::labels::Cap::SQL_QUERY.bits() != 0)
     }));
 }
+
+#[test]
+fn html_text_requires_a_request_value_in_the_returned_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(
+        root.join("web.rs"),
+        r#"
+pub struct InboxRequest { value: String }
+impl InboxRequest {
+    pub fn param(&self, _: &str) -> String { self.value.clone() }
+    pub fn header(&self, _: &str) -> String { String::new() }
+}
+pub struct PageResponse { pub status: u16, pub body: String }
+impl PageResponse {
+    pub fn ok(value: &str) -> Self { Self {status: 200,body: value.to_owned()} }
+    pub fn empty(value: &str) -> Self { Self {status: 204,body: value.to_owned()} }
+}
+pub struct LabelResponse { pub body: &'static str, pub label: String }
+impl LabelResponse {
+    pub fn ok(value: &str) -> Self { Self {body: "ok",label: value.to_owned()} }
+}
+"#,
+    )
+    .unwrap();
+    for (name, getter, template, ty, method) in [
+        (
+            "markup",
+            "param",
+            "<article><p>Hi {}</p></article>",
+            "PageResponse",
+            "ok",
+        ),
+        (
+            "ordinary",
+            "param",
+            "Return value: {}",
+            "PageResponse",
+            "ok",
+        ),
+        ("literal", "header", "<div>{}</div>", "PageResponse", "ok"),
+        (
+            "metadata",
+            "param",
+            "<strong>{}</strong>",
+            "LabelResponse",
+            "ok",
+        ),
+        ("empty", "param", "<p>{}</p>", "PageResponse", "empty"),
+        (
+            "encoded",
+            "param",
+            "&lt;div&gt;{}&lt;/div&gt;",
+            "PageResponse",
+            "ok",
+        ),
+    ] {
+        let code = format!(
+            "fn render(req: &super::web::InboxRequest) -> super::web::{ty} {{\nlet value = req.{getter}(\"note\");\nlet page = format!(\"{template}\",value);\nsuper::web::{ty}::{method}(&page)\n}}"
+        );
+        std::fs::write(root.join(format!("{name}.rs")), code).unwrap();
+    }
+    let markup = std::fs::read_to_string(root.join("markup.rs")).unwrap();
+    std::fs::write(
+        root.join("data.rs"),
+        markup
+            .replace("super::web::PageResponse", "Draft")
+            .replace("InboxRequest)", "InboxRequest, _response: &super::web::PageResponse)")
+            + "\nstruct Draft { body: String }\nimpl Draft { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("generic.rs"),
+        markup.replace("super::web::PageResponse", "LocalReply")
+            .replace("fn render(", "fn render<LocalReply: super::service::Create>(")
+            + "\nstruct LocalReply { body: String }\nimpl LocalReply { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("service.rs"),
+        "pub trait Create { fn ok(body: &str) -> Self; }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("extension.rs"),
+        markup
+            .replace("super::web::InboxRequest", "actix_web::HttpRequest")
+            .replace("let value =", "let value: String =")
+            + r#"
+trait Param { fn param(&self, key: &str) -> String; }
+impl Param for actix_web::HttpRequest { fn param(&self, _: &str) -> String { "local".to_owned() } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("text.rs"),
+        markup.replace("super::web::PageResponse", "TextResponse")
+            + "\npub struct TextResponse { pub body: String }\nimpl TextResponse { fn ok(body: &str) -> Self { Self { body: body.to_owned() } } }",
+    ).unwrap();
+    std::fs::write(
+        root.join("adapter.rs"),
+        r#"impl axum::response::IntoResponse for super::text::TextResponse {
+    fn into_response(self) -> axum::response::Response {
+        axum::response::IntoResponse::into_response(self.body)
+    }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("inherited.rs"), &markup).unwrap();
+    std::fs::write(root.join("conditional.rs"), &markup).unwrap();
+    let local_macro = r#"macro_rules! format { ($($t:tt)*) => { String::new() } }"#;
+    std::fs::write(root.join("names.inc"), local_macro).unwrap();
+    std::fs::write(root.join("macros.rs"), local_macro).unwrap();
+    std::fs::write(
+        root.join("included.rs"),
+        format!("include!(\"names.inc\");\n{markup}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        r#"mod web;
+mod markup;
+mod included;
+#[cfg_attr(all(), macro_use)] mod macros;
+mod conditional;
+macro_rules! format { ($($t:tt)*) => { String::new() } }
+mod inherited;"#,
+    )
+    .unwrap();
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let diagnostics = nyx_scanner::scan_no_index(root, &config).unwrap();
+    let actual: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.id == "rs.html.request_markup")
+        .map(|d| {
+            let evidence = d.evidence.as_ref().unwrap();
+            (
+                std::path::Path::new(&d.path)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                evidence.source.as_ref().unwrap().line,
+                d.line,
+            )
+        })
+        .collect();
+    assert_eq!(actual, [("markup.rs", 2, 3)]);
+}
