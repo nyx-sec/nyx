@@ -41,12 +41,13 @@ mod c_labels;
 mod conditions;
 mod decorators;
 mod dto;
-#[cfg(not(feature = "dynamic"))]
 mod env_reads;
 
 mod fast_kind;
 mod go_cookie;
 pub(crate) mod go_decode_target;
+mod go_mongo;
+pub use go_mongo::MongoPackages;
 #[cfg(not(feature = "dynamic"))]
 mod go_peer_values;
 
@@ -98,6 +99,9 @@ pub(crate) mod python_shapes;
 mod rust_collections;
 mod rust_receivers;
 mod rust_request;
+mod rust_shell_words;
+pub(crate) mod rust_spawn;
+mod rust_std_names;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
@@ -191,7 +195,9 @@ use expressions::conditions::{build_cond_arith, detect_eq_with_const, detect_neg
 pub(crate) use expressions::go_collections::go_base_def_count;
 use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
+#[cfg(test)]
 pub(crate) use file::build_cfg;
+pub(crate) use file::build_cfg_with_mongo;
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{
@@ -235,7 +241,7 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore, MatchGuardBindings,
     MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
     RhsShape, StmtKind,
 };

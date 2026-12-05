@@ -2,13 +2,11 @@
 
 use super::diagnostics::{build_taint_diag, byte_offset_to_point, resolve_file_rel};
 use super::parsed_file::ParsedFile;
-#[cfg(not(feature = "dynamic"))]
 use super::paths::rust_cargo_build_or_test_only_file;
 use super::paths::{is_test_file, is_test_support_path};
 use super::queries::{
     is_python_deser_inside_unittest_assertion, is_ruby_deser_inside_test_assertion,
 };
-#[cfg(not(feature = "dynamic"))]
 use super::suppression::proven_operator_only_sinks;
 use crate::cfg_analysis;
 use crate::commands::scan::Diag;
@@ -285,6 +283,21 @@ impl ParsedFile<'_> {
         // already proved cannot reach a privileged location.
         let path_safe_suppressed_spans =
             crate::taint::ssa_transfer::take_path_safe_suppressed_spans();
+
+        // Environment values read by a Cargo build script or by a file
+        // compiled only for tests come from the developer or CI running
+        // cargo, not from a deployment.  Only the operator policy draws
+        // that line; under the attacker policy every read is a source.
+        let env_set_by_cargo_run = caller_lang == Lang::Rust
+            && !cfg.scanner.include_nonprod
+            && !taint_results.is_empty()
+            && crate::utils::analysis_options::env_reads_are_operator_input()
+            && rust_cargo_build_or_test_only_file(
+                self.source.tree.root_node(),
+                self.source.bytes,
+                self.source.path,
+            );
+
         #[cfg(feature = "dynamic")]
         for finding in &taint_results {
             let body_cfg = &self.file_cfg.body(finding.body_id).graph;
@@ -321,6 +334,12 @@ impl ParsedFile<'_> {
                 continue;
             }
 
+            if env_set_by_cargo_run
+                && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
+            {
+                continue;
+            }
+
             if let Some(diag) = build_taint_diag(
                 finding,
                 body_cfg,
@@ -333,16 +352,6 @@ impl ParsedFile<'_> {
                 out.push(diag);
             }
         }
-
-        #[cfg(not(feature = "dynamic"))]
-        let env_set_by_cargo_run = caller_lang == Lang::Rust
-            && !cfg.scanner.include_nonprod
-            && !taint_results.is_empty()
-            && rust_cargo_build_or_test_only_file(
-                self.source.tree.root_node(),
-                self.source.bytes,
-                self.source.path,
-            );
 
         #[cfg(not(feature = "dynamic"))]
         for finding in &taint_results {
@@ -380,9 +389,6 @@ impl ParsedFile<'_> {
                 continue;
             }
 
-            // Environment values read by a Cargo build script or by a file
-            // compiled only for tests come from the developer or CI running
-            // cargo, not from a deployment.
             if env_set_by_cargo_run
                 && finding.source_kind == crate::labels::SourceKind::EnvironmentConfig
             {
@@ -419,6 +425,13 @@ impl ParsedFile<'_> {
         let module_constant_collections =
             cfg_analysis::module_constant_collection_names(&self.file_cfg.bodies);
         let java_raw_lexing = std::cell::OnceCell::new();
+        // Sinks the taint engine proved read nothing but constants and
+        // proven operator-config reads: an operator-set value is no more an
+        // input than a literal, so the structural rule has nothing to report
+        // there.  A sink that also reads a formal, a call result or any other
+        // value the proof cannot account for is left to the rule.  Empty
+        // under the attacker policy, which records no such proof.
+        let operator_only_sinks = proven_operator_only_sinks();
         let noreturn_functions = cfg_analysis::error_handling::noreturn_function_names(
             &self.file_cfg.bodies,
             caller_lang,
@@ -489,6 +502,11 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
+                {
+                    continue;
+                }
+                if cf.rule_id == "cfg-unguarded-sink" && operator_only_sinks.contains_key(&cf.span)
                 {
                     continue;
                 }
@@ -599,14 +617,6 @@ impl ParsedFile<'_> {
         }
 
         #[cfg(not(feature = "dynamic"))]
-        // Sinks the taint engine proved read nothing but constants and
-        // proven operator-config reads: an operator-set value is no more an
-        // input than a literal, so the structural rule has nothing to report
-        // there.  A sink that also reads a formal, a call result or any other
-        // value the proof cannot account for is left to the rule.
-        let operator_only_sinks = proven_operator_only_sinks();
-
-        #[cfg(not(feature = "dynamic"))]
         let input_bodies = cfg_analysis::input_reachable_bodies(
             &self.file_cfg.bodies,
             &self.file_cfg.entry_kinds,
@@ -686,6 +696,7 @@ impl ParsedFile<'_> {
                     &cf,
                     &java_raw_lexing,
                 ) || cfg_analysis::go_spawn::suppresses_finding(&cfg_ctx, &self.source.tree, &cf)
+                    || cfg_analysis::rust_values::suppresses_finding(&cfg_ctx, &cf)
                 {
                     continue;
                 }

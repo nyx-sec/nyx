@@ -597,6 +597,7 @@ fn run_ssa_taint_internal(
         });
     }
 
+    let bson_inputs = std::cell::OnceCell::new();
     // Single pass over converged states to collect events
     let mut events: Vec<SsaTaintEvent> = Vec::new();
 
@@ -614,6 +615,7 @@ fn run_ssa_taint_internal(
             transfer,
             entry_state,
             &mut events,
+            &bson_inputs,
             &induction_vars,
             Some(&pred_states),
             confinement,

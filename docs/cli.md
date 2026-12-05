@@ -127,6 +127,17 @@ These flags override `[analysis.engine]` in `nyx.local` for a single scan. With 
 | `--backwards-analysis` / `--no-backwards-analysis` | `backwards_analysis` | Skip the demand-driven backwards taint walk from sinks (default off) |
 | `--parse-timeout-ms <N>` | `parse_timeout_ms` | Per-file tree-sitter parse timeout (ms); `0` disables the cap |
 
+### Environment Sources
+
+`--env-sources <operator|attacker>` sets `env_sources`, which decides whether a read of the process environment (`getenv`, `os.Getenv`, `os.environ`, `process.env`, `System.getenv`, `ENV`, `$_ENV`, `std::env::var`) is an attacker source.
+
+| Value | Effect |
+|---|---|
+| `operator` | A read is input of whoever runs the program and reaches no injection sink. This holds only for a read that names its variable with a string literal that no web server or CI runner fills from a request. CGI request variables, `HTTP_*` headers, `SSH_ORIGINAL_COMMAND` and pull request metadata stay attacker sources, as do reads by a computed name and reads of a variable the program sets itself. A secret read that leaves the process is still reported. |
+| `attacker` | Every environment read is an attacker source. |
+
+Builds with dynamic verification (the default build) use `attacker` unless told otherwise. Builds without it (`--no-default-features`) use `operator`. Engine profiles do not change this setting.
+
 ### Lattice-width Caps
 
 Two caps bound the width of taint origin sets and points-to sets per SSA value. When a set would exceed the cap, entries are truncated deterministically and an engine note (`OriginsTruncated` / `PointsToTruncated`) is recorded on affected findings so you can see when precision was lost.
@@ -493,3 +504,4 @@ Library consumers that have not installed engine options can use the following e
 | `NYX_BACKWARDS` | `--backwards-analysis` |
 | `NYX_PARSE_TIMEOUT_MS` | `--parse-timeout-ms` |
 | `NYX_MAX_ORIGINS`, `NYX_MAX_POINTSTO` | `--max-origins`, `--max-pointsto` |
+| `NYX_ENV_SOURCES` | `--env-sources` |

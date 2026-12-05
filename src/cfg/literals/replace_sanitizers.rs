@@ -1,5 +1,6 @@
 use super::constant_values::extract_const_string_arg;
 use super::js_string_values::js_known_string_receiver;
+use super::rust_encoded_maps::{bounded_map_html_cap, rust_method_receiver};
 use crate::cfg::fast_kind::FastKind;
 use crate::cfg::helpers::text_of;
 use crate::labels::Cap;
@@ -157,7 +158,8 @@ pub(in crate::cfg) fn detect_rust_replace_chain_sanitizer(
 /// return the caps the predicate's admitted character set makes safe (see
 /// [`crate::taint::charset_allowlist`]).  The result holds only characters
 /// the predicate accepted, whatever `x` held, so it is a sanitizer for those
-/// caps.  The call must be the whole value of its statement (a `let` or
+/// caps. Character and byte maps can also produce a bound on the output
+/// alphabet. The call must be the whole value of its statement (a `let` or
 /// assignment value, a `return` value or a block's tail), so the label
 /// never covers another operand of the same statement.
 pub(in crate::cfg) fn detect_rust_charset_filter_sanitizer(
@@ -179,28 +181,16 @@ pub(in crate::cfg) fn detect_rust_charset_filter_sanitizer(
         return None;
     }
     // Walk `collect` -> optional `take` -> `filter` -> `chars`.
-    fn method_call<'t>(call: Node<'t>, name: &str, code: &[u8]) -> Option<Node<'t>> {
-        if call.fkind() != "call_expression" {
-            return None;
-        }
-        let mut func = call.child_by_field_name("function")?;
-        if func.fkind() == "generic_function" {
-            func = func.child_by_field_name("function")?;
-        }
-        if func.fkind() != "field_expression"
-            || text_of(func.child_by_field_name("field")?, code)? != name
-        {
-            return None;
-        }
-        func.child_by_field_name("value")
-    }
-    let mut inner = method_call(call_ast, "collect", code)?;
-    if let Some(below_take) = method_call(inner, "take", code) {
+    let mut inner = rust_method_receiver(call_ast, "collect", code)?;
+    if let Some(below_take) = rust_method_receiver(inner, "take", code) {
         inner = below_take;
     }
     let args = inner.child_by_field_name("arguments")?;
-    let chars_call = method_call(inner, "filter", code)?;
-    method_call(chars_call, "chars", code)?;
+    if let Some(iter) = rust_method_receiver(inner, "map", code) {
+        return bounded_map_html_cap(call_ast, iter, args, code);
+    }
+    let chars_call = rust_method_receiver(inner, "filter", code)?;
+    rust_method_receiver(chars_call, "chars", code)?;
     if args.named_child_count() != 1 {
         return None;
     }
@@ -329,4 +319,157 @@ pub(in crate::cfg) fn js_html_entity_encoding(mut call: Node, code: &[u8]) -> bo
         call = receiver;
     }
     escaped == 31 && js_known_string_receiver(call, code)
+}
+
+/// True when the format expression builds one or more complete, single-quoted
+/// POSIX words by replacing quotes on a known string receiver. Its result
+/// can still be unsafe in another shell context.
+pub(in crate::cfg) fn rust_single_quote_shell_word(
+    mac: Node,
+    code: &[u8],
+    is_string: impl Fn(&str) -> bool,
+) -> bool {
+    if mac.fkind() != "macro_invocation"
+        || mac
+            .child_by_field_name("macro")
+            .and_then(|m| text_of(m, code))
+            .is_none_or(|m| !crate::cfg::rust_std_names::format_macro(&m))
+    {
+        return false;
+    }
+    let mut cursor = mac.walk();
+    let Some(tt) = mac
+        .named_children(&mut cursor)
+        .find(|c| c.fkind() == "token_tree")
+    else {
+        return false;
+    };
+    let segments = crate::cfg::expressions::numeric_values::split_format_macro_segments(tt);
+    let Some((template, args)) = segments.split_first() else {
+        return false;
+    };
+    let [template] = template.as_slice() else {
+        return false;
+    };
+    let Some(template) = rust_literal_value(*template, code) else {
+        return false;
+    };
+    let mut words = template.split(' ');
+    if args.is_empty()
+        || !args.iter().all(|_| words.next() == Some("'{}'"))
+        || words.next().is_some()
+    {
+        return false;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    args.iter().all(|seg| {
+        let (Some(first), Some(last)) = (seg.first(), seg.last()) else {
+            return false;
+        };
+        let (start, end) = (first.start_byte(), last.end_byte());
+        let Some(arg) = code.get(start..end) else {
+            return false;
+        };
+        let mut wrapped = Vec::with_capacity(arg.len() + 24);
+        wrapped.extend_from_slice(b"fn _nyx_fmt_arg(){let _=");
+        wrapped.extend_from_slice(arg);
+        wrapped.extend_from_slice(b";}");
+        parser.parse(&wrapped, None).is_some_and(|tree| {
+            !tree.root_node().has_error()
+                && crate::cfg::expressions::numeric_values::format_arg_value_node(tree.root_node())
+                    .is_some_and(|v| is_single_quote_escape_call(v, &wrapped, &is_string))
+        })
+    })
+}
+
+/// `x.replace('\'', "'\\''")`, `x.replace("'", "'\"'\"'")` and the same
+/// behind `&`.
+fn is_single_quote_escape_call(
+    mut e: Node,
+    code: &[u8],
+    is_string: &impl Fn(&str) -> bool,
+) -> bool {
+    while e.fkind() == "reference_expression" {
+        let Some(inner) = e.child_by_field_name("value").or_else(|| e.named_child(0)) else {
+            return false;
+        };
+        e = inner;
+    }
+    if e.fkind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = e.child_by_field_name("function") else {
+        return false;
+    };
+    if func.fkind() != "field_expression"
+        || func
+            .child_by_field_name("field")
+            .and_then(|f| text_of(f, code))
+            .as_deref()
+            != Some("replace")
+    {
+        return false;
+    }
+    if !func
+        .child_by_field_name("value")
+        .is_some_and(|v| v.fkind() == "identifier" && v.utf8_text(code).is_ok_and(is_string))
+    {
+        return false;
+    }
+    let Some(args) = e.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let named: Vec<Node> = args.named_children(&mut cursor).collect();
+    let [search, replacement] = named.as_slice() else {
+        return false;
+    };
+    rust_literal_value(*search, code).as_deref() == Some("'")
+        && matches!(
+            rust_literal_value(*replacement, code).as_deref(),
+            Some("'\\''" | "'\"'\"'")
+        )
+}
+
+/// Value of a Rust string, raw string or char literal, escapes decoded.
+/// `None` for anything else or an escape this does not decode.
+fn rust_literal_value(lit: Node, code: &[u8]) -> Option<String> {
+    let raw = text_of(lit, code)?;
+    match lit.fkind() {
+        "raw_string_literal" => {
+            let body = raw.strip_prefix('r')?.trim_matches('#');
+            Some(body.strip_prefix('"')?.strip_suffix('"')?.to_string())
+        }
+        "string_literal" => unescape_rust(raw.strip_prefix('"')?.strip_suffix('"')?),
+        "char_literal" => unescape_rust(raw.strip_prefix('\'')?.strip_suffix('\'')?),
+        _ => None,
+    }
+}
+
+fn unescape_rust(body: &str) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '\\' => '\\',
+            '\'' => '\'',
+            '"' => '"',
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            _ => return None,
+        });
+    }
+    Some(out)
 }

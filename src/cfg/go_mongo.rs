@@ -1,0 +1,1204 @@
+//! Resolve Go package, type, and receiver evidence for MongoDB filter structure
+//! and writes to a Gorilla session map.
+use super::{
+    BodyCfg, CallMeta, EdgeKind, NodeInfo, StmtKind, TaintMeta, helpers::node_str,
+    imports::go_imports,
+};
+use crate::labels::{Cap, DataLabel};
+use petgraph::{graph::NodeIndex, visit::EdgeRef};
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
+use tree_sitter::Node;
+
+#[path = "go_session_keys.rs"]
+mod session_keys;
+
+const SESSIONS: &str = "github.com/gorilla/sessions";
+const DRIVER: &str = "go.mongodb.org/mongo-driver";
+fn driver_package(path: &str, package: &str) -> bool {
+    path.strip_prefix(DRIVER)
+        .and_then(|s| s.strip_prefix("/v2/").or_else(|| s.strip_prefix('/')))
+        == Some(package)
+}
+fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
+    let mut c = root.walk();
+    root.named_children(&mut c)
+        .find(|n| n.kind() == "package_clause")
+        .and_then(|n| n.named_child(0))
+        .and_then(|n| node_str(n, code))
+}
+type Imports = HashMap<String, String>;
+fn imports(root: Node, code: &[u8]) -> Imports {
+    go_imports(root, code)
+        .into_iter()
+        .map(|i| (i.name, i.path))
+        .collect()
+}
+fn parts<'a>(node: Node, code: &'a [u8]) -> Option<(&'a str, &'a str)> {
+    let n = if node.kind() == "pointer_type" {
+        node.named_child(0)?
+    } else {
+        node
+    };
+    let qualifier = n.child_by_field_name("package")?;
+    Some((
+        node_str(qualifier, code)?,
+        node_str(n.child_by_field_name("name")?, code)?,
+    ))
+}
+fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<(&'a str, Kind)> {
+    if !imports
+        .values()
+        .any(|p| driver_package(p, "mongo") || p == SESSIONS)
+        || !root
+            .named_children(&mut root.walk())
+            .any(|n| n.kind() == "var_declaration")
+    {
+        return vec![];
+    }
+    let model = Model::new(root, code, imports, None);
+    model
+        .bindings
+        .iter()
+        .filter_map(|(&(scope, name), bindings)| {
+            let binding = bindings.first()?;
+            if scope != root.id() || binding.type_name {
+                return None;
+            }
+            let kind = binding
+                .ty
+                .map(|t| model.ty(t))
+                .or_else(|| binding.inferred.map(|v| model.kind(v, 0)))?;
+            matches!(kind, Kind::Collection | Kind::SessionStore | Kind::Session)
+                .then_some((name, kind))
+        })
+        .collect()
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct PackageBindings {
+    collections: BTreeSet<String>,
+    sessions: BTreeMap<String, Kind>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct MongoPackages(BTreeMap<PathBuf, BTreeMap<String, PackageBindings>>);
+impl MongoPackages {
+    pub(crate) fn collect(root: &Path, files: &[PathBuf]) -> Option<Self> {
+        let mut found = Self::default();
+        for path in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|s| s == "go"))
+        {
+            // A platform or build-tag declaration only exists in some builds.
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            const BUILD_SUFFIXES: &str = "test linux darwin windows freebsd openbsd netbsd android aix illumos ios solaris dragonfly plan9 js wasip1 386 amd64 arm arm64 riscv64 s390x mips mips64 mipsle mips64le ppc64 ppc64le loong64 wasm";
+            if stem.rsplit_once('_').is_some_and(|(_, suffix)| {
+                BUILD_SUFFIXES.split_ascii_whitespace().any(|s| s == suffix)
+            }) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(src) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
+                || src
+                    .lines()
+                    .take_while(|line| !line.trim_start().starts_with("package "))
+                    .any(|l| {
+                        l.trim_start().starts_with("//go:build")
+                            || l.trim_start().starts_with("// +build")
+                    })
+            {
+                continue;
+            }
+            let Some(tree) = crate::ast::go_declaration_tree(&bytes, path, root) else {
+                continue;
+            };
+            let node = tree.root_node();
+            let Some(pkg) = pkg(node, &bytes) else {
+                continue;
+            };
+            let names = locals(node, &bytes, imports(node, &bytes));
+            if !names.is_empty() {
+                let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
+                    continue;
+                };
+                let bindings = found
+                    .0
+                    .entry(dir)
+                    .or_default()
+                    .entry(pkg.to_owned())
+                    .or_default();
+                for (name, kind) in names {
+                    if kind == Kind::Collection {
+                        bindings.collections.insert(name.to_owned());
+                    } else {
+                        bindings.sessions.insert(name.to_owned(), kind);
+                    }
+                }
+            }
+        }
+        (!found.0.is_empty()).then_some(found)
+    }
+    pub(crate) fn fingerprint(&self) -> u64 {
+        crate::summary::deps::fp_value(&self.0)
+    }
+    fn bindings(&self, path: &Path, package: &str) -> Option<&PackageBindings> {
+        self.0
+            .get(&path.parent()?.canonicalize().ok()?)?
+            .get(package)
+    }
+    #[cfg(test)]
+    pub(super) fn names(&self, path: &Path, package: &str) -> Option<&BTreeSet<String>> {
+        self.bindings(path, package).map(|b| &b.collections)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+enum Kind {
+    SessionStore,
+    Session,
+    Collection,
+    Database,
+    Client,
+    Request,
+    Url,
+    Values,
+    JsonDecoder,
+    Scalar,
+    Document,
+    Unknown,
+}
+#[derive(Clone, Copy)]
+struct Binding<'t> {
+    start: usize,
+    ty: Option<Node<'t>>,
+    value: Option<Node<'t>>,
+    inferred: Option<Node<'t>>,
+    range_key: Option<Node<'t>>,
+    type_name: bool,
+    conditional: bool,
+}
+#[derive(Default)]
+struct Structure {
+    names: Vec<String>,
+    source_span: Option<(usize, usize)>,
+    contains_source: bool,
+}
+struct Model<'a, 't> {
+    code: &'a [u8],
+    imports: Imports,
+    globals: Option<&'a PackageBindings>,
+    scopes: HashMap<usize, usize>,
+    parents: HashMap<usize, usize>,
+    bindings: HashMap<(usize, &'a str), Vec<Binding<'t>>>,
+    fields: HashMap<(usize, &'a str), Node<'t>>,
+}
+impl<'a, 't> Model<'a, 't> {
+    fn new(
+        root: Node<'t>,
+        code: &'a [u8],
+        imports: Imports,
+        globals: Option<&'a PackageBindings>,
+    ) -> Self {
+        let mut model = Self {
+            code,
+            imports,
+            globals,
+            scopes: HashMap::new(),
+            parents: HashMap::new(),
+            bindings: HashMap::new(),
+            fields: HashMap::new(),
+        };
+        let mut pending = vec![(root, root.id())];
+        let mut writes = vec![];
+        while let Some((n, outer)) = pending.pop() {
+            let scope = match n.kind() {
+                "function_declaration"
+                | "method_declaration"
+                | "func_literal"
+                | "block"
+                | "if_statement"
+                | "for_statement"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "expression_case"
+                | "type_case"
+                | "communication_case" => {
+                    model.parents.insert(n.id(), outer);
+                    n.id()
+                }
+                _ => outer,
+            };
+            model.scopes.insert(n.id(), scope);
+            match n.kind() {
+                "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "var_spec"
+                | "const_spec" => {
+                    let mut c = n.walk();
+                    let vals = n.child_by_field_name("value");
+                    for (i, name) in n.children_by_field_name("name", &mut c).enumerate() {
+                        if let Some(name) = node_str(name, code) {
+                            model
+                                .bindings
+                                .entry((scope, name))
+                                .or_default()
+                                .push(Binding {
+                                    start: if scope == root.id() || n.kind().contains("parameter") {
+                                        0
+                                    } else {
+                                        n.end_byte()
+                                    },
+                                    ty: n.child_by_field_name("type"),
+                                    value: vals.and_then(|v| v.named_child(i as u32)),
+                                    inferred: vals.and_then(|v| v.named_child(i as u32)),
+                                    range_key: None,
+                                    type_name: false,
+                                    conditional: false,
+                                });
+                        }
+                    }
+                }
+                "short_var_declaration" | "assignment_statement" | "range_clause" => {
+                    if let Some(left) = n.child_by_field_name("left") {
+                        let declare = n.kind() == "short_var_declaration"
+                            || (n.kind() == "range_clause"
+                                && node_str(n, code).is_some_and(|s| s.contains(":=")));
+                        let mut c = left.walk();
+                        for (i, l) in left
+                            .named_children(&mut c)
+                            .enumerate()
+                            .filter(|(_, l)| l.kind() == "identifier")
+                        {
+                            let Some(name) = node_str(l, code) else {
+                                continue;
+                            };
+                            let val = n.child_by_field_name("right").and_then(|rhs| {
+                                (rhs.kind() == "expression_list")
+                                    .then(|| rhs.named_child(i as u32))
+                                    .flatten()
+                            });
+                            let b = Binding {
+                                start: n.end_byte(),
+                                ty: None,
+                                value: val,
+                                inferred: val,
+                                range_key: (n.kind() == "range_clause" && i == 0)
+                                    .then(|| n.child_by_field_name("right"))
+                                    .flatten(),
+                                type_name: false,
+                                conditional: false,
+                            };
+                            if declare {
+                                model.bindings.entry((scope, name)).or_default().push(b);
+                            } else {
+                                writes.push((scope, name, b));
+                            }
+                        }
+                    }
+                }
+                "type_spec" | "type_alias" => {
+                    if let (Some(name), Some(t)) = (
+                        n.child_by_field_name("name")
+                            .and_then(|v| node_str(v, code)),
+                        n.child_by_field_name("type"),
+                    ) {
+                        // A distinct defined type does not inherit the driver methods.
+                        let ty =
+                            (n.kind() == "type_alias" || t.kind() == "struct_type").then_some(t);
+                        model
+                            .bindings
+                            .entry((scope, name))
+                            .or_default()
+                            .push(Binding {
+                                start: if scope == root.id() {
+                                    0
+                                } else {
+                                    n.start_byte()
+                                },
+                                ty,
+                                value: None,
+                                inferred: None,
+                                range_key: None,
+                                type_name: true,
+                                conditional: false,
+                            });
+                    }
+                }
+                "struct_type" => {
+                    if let Some(list) = n.named_child(0) {
+                        let mut c = list.walk();
+                        for f in list.named_children(&mut c) {
+                            let Some(ty) = f.child_by_field_name("type") else {
+                                continue;
+                            };
+                            let mut cursor = f.walk();
+                            for field in f
+                                .children_by_field_name("name", &mut cursor)
+                                .filter_map(|n| node_str(n, code))
+                            {
+                                model.fields.insert((n.id(), field), ty);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut c = n.walk();
+            pending.extend(n.named_children(&mut c).map(|child| (child, scope)));
+        }
+        for vals in model.bindings.values_mut() {
+            vals.sort_unstable_by_key(|v| v.start);
+        }
+        let assignments: Vec<_> = writes
+            .into_iter()
+            .filter_map(|(write_scope, name, mut b)| {
+                let (scope, decl) = model.lookup(write_scope, name, b.start)?;
+                b.ty = decl.ty;
+                b.inferred = decl.inferred;
+                // Outside a conditional write, both the previous and assigned
+                // literal operator may reach the use. Retain the value in this case.
+                b.conditional = scope != write_scope;
+                Some((scope, name, b))
+            })
+            .collect();
+        for (s, name, b) in assignments {
+            model.bindings.entry((s, name)).or_default().push(b);
+        }
+        for vals in model.bindings.values_mut() {
+            vals.sort_unstable_by_key(|v| v.start);
+        }
+        model
+    }
+    fn lookup(&self, mut scope: usize, name: &str, at: usize) -> Option<(usize, Binding<'t>)> {
+        loop {
+            if let Some(bs) = self.bindings.get(&(scope, name)) {
+                let i = bs.partition_point(|b| b.start <= at);
+                if i > 0 {
+                    return Some((scope, bs[i - 1]));
+                }
+            }
+            scope = *self.parents.get(&scope)?;
+        }
+    }
+    fn binding(&self, n: Node<'t>) -> Option<Binding<'t>> {
+        self.lookup(
+            *self.scopes.get(&n.id())?,
+            node_str(n, self.code)?,
+            n.start_byte(),
+        )
+        .map(|(_, b)| b)
+    }
+    fn pkg_of(&self, n: Node<'t>) -> Option<&str> {
+        if self.binding(n).is_some() {
+            return None;
+        }
+        self.imports
+            .get(node_str(n, self.code)?)
+            .map(String::as_str)
+    }
+    fn resolved_type(&self, mut n: Node<'t>) -> Node<'t> {
+        for _ in 0..16 {
+            if n.kind() == "pointer_type"
+                && let Some(t) = n.named_child(0)
+            {
+                n = t;
+            } else if n.kind() == "type_identifier"
+                && let Some(b) = self.binding(n)
+                && b.type_name
+                && let Some(t) = b.ty
+            {
+                n = t;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+    fn ty(&self, n: Node<'t>) -> Kind {
+        let n = self.resolved_type(n);
+        if let Some((_, name)) = parts(n, self.code)
+            && let Some(p) = n
+                .child_by_field_name("package")
+                .and_then(|q| self.pkg_of(q))
+        {
+            if p == SESSIONS {
+                return match name {
+                    "CookieStore" | "FilesystemStore" | "Store" => Kind::SessionStore,
+                    "Session" => Kind::Session,
+                    _ => Kind::Unknown,
+                };
+            }
+            if driver_package(p, "mongo") {
+                return match name {
+                    "Collection" => Kind::Collection,
+                    "Database" => Kind::Database,
+                    "Client" => Kind::Client,
+                    "Pipeline" => Kind::Document,
+                    _ => Kind::Unknown,
+                };
+            }
+            if driver_package(p, "bson") || driver_package(p, "bson/primitive") {
+                return match name {
+                    "M" | "D" | "E" | "A" | "Raw" => Kind::Document,
+                    "ObjectID" => Kind::Scalar,
+                    _ => Kind::Unknown,
+                };
+            }
+            return match (p, name) {
+                ("encoding/json", "Decoder") => Kind::JsonDecoder,
+                ("net/http", "Request") => Kind::Request,
+                ("net/url", "Values") | ("net/http", "Header") => Kind::Values,
+                ("net/url", "URL") => Kind::Url,
+                _ => Kind::Unknown,
+            };
+        }
+        match node_str(n, self.code) {
+            Some(
+                "string" | "bool" | "int" | "int32" | "int64" | "uint" | "uint32" | "uint64"
+                | "float32" | "float64",
+            ) => Kind::Scalar,
+            _ if n.kind() == "map_type" => Kind::Document,
+            _ => Kind::Unknown,
+        }
+    }
+    /// Declared type of a simple expression, including the element type of a lookup.
+    fn expression_type(&self, n: Node<'t>, depth: usize) -> Option<Node<'t>> {
+        if depth > 16 {
+            return None;
+        }
+        let ty = match n.kind() {
+            "identifier" => {
+                let b = self.binding(n)?;
+                b.ty.or_else(|| self.expression_type(b.inferred?, depth + 1))?
+            }
+            "composite_literal" => n.child_by_field_name("type")?,
+            "parenthesized_expression" | "unary_expression" => {
+                return self.expression_type(n.named_child(0)?, depth + 1);
+            }
+            "selector_expression" => {
+                let base = self.expression_type(n.child_by_field_name("operand")?, depth + 1)?;
+                let field = node_str(n.child_by_field_name("field")?, self.code)?;
+                *self.fields.get(&(base.id(), field))?
+            }
+            "index_expression" => {
+                let container =
+                    self.expression_type(n.child_by_field_name("operand")?, depth + 1)?;
+                match container.kind() {
+                    "map_type" => container.child_by_field_name("value")?,
+                    "slice_type" | "array_type" => container.child_by_field_name("element")?,
+                    _ => return None,
+                }
+            }
+            "call_expression" => {
+                let function = n.child_by_field_name("function")?;
+                if function.kind() != "identifier"
+                    || node_str(function, self.code)? != "make"
+                    || self.binding(function).is_some()
+                {
+                    return None;
+                }
+                n.child_by_field_name("arguments")?.named_child(0)?
+            }
+            _ => return None,
+        };
+        Some(self.resolved_type(ty))
+    }
+
+    /// The stdlib accessor heuristic also recognizes request-shaped variable names.
+    /// An explicitly local struct with no embedded receiver implements its own methods.
+    fn local_request_lookalike(&self, call: Node<'t>) -> bool {
+        let Some(f) = call.child_by_field_name("function") else {
+            return false;
+        };
+        let Some(obj) = f.child_by_field_name("operand") else {
+            return false;
+        };
+        let method = f
+            .child_by_field_name("field")
+            .and_then(|n| node_str(n, self.code));
+        let request_accessor = match method {
+            Some("FormValue" | "PostFormValue" | "PathValue") => true,
+            Some("Get") => obj
+                .child_by_field_name("field")
+                .and_then(|n| node_str(n, self.code))
+                .is_some_and(|field| matches!(field, "Header" | "Form" | "PostForm")),
+            _ => false,
+        };
+        if !request_accessor {
+            return false;
+        }
+        let Some(ty) = self
+            .expression_type(obj, 0)
+            .filter(|t| t.kind() == "struct_type")
+        else {
+            return false;
+        };
+        let Some(fields) = ty.named_child(0) else {
+            return false;
+        };
+        let mut cursor = fields.walk();
+        fields.named_children(&mut cursor).all(|field| {
+            field.kind() != "field_declaration" || field.child_by_field_name("name").is_some()
+        })
+    }
+    /// For `map[request.FormValue(...)]=value`, the CFG already defines the
+    /// accessor's SSA result. Reuse it as an indexed store's key.
+    fn inline_key_store(
+        &self,
+        stmt: Node<'t>,
+        value: Node<'t>,
+        info: &NodeInfo,
+    ) -> Option<NodeInfo> {
+        let lhs = unwrap(stmt.child_by_field_name("left")?);
+        if lhs.kind() != "index_expression" {
+            return None;
+        }
+        let container = lhs.child_by_field_name("operand")?;
+        let key = lhs.child_by_field_name("index")?;
+        let function = key.child_by_field_name("function")?;
+        let receiver = function.child_by_field_name("operand")?;
+        let result = info.taint.defines.as_deref()?;
+        if container.kind() != "identifier"
+            || self.kind(container, 0) != Kind::Document
+            || key.kind() != "call_expression"
+            || self.kind(key, 0) != Kind::Scalar
+            || !matches!(self.kind(receiver, 0), Kind::Request | Kind::Values)
+            || node_str(function, self.code) != Some(result)
+            || info.call.callee.as_deref() != Some(result)
+            || !info
+                .taint
+                .labels
+                .iter()
+                .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+            || value.kind() == "call_expression"
+            || super::helpers::has_call_descendant(value, "go")
+        {
+            return None;
+        }
+        let map = node_str(container, self.code)?;
+        Some(NodeInfo {
+            kind: StmtKind::Call,
+            call: CallMeta {
+                callee: Some("__index_set__".into()),
+                receiver: Some(map.into()),
+                arg_uses: vec![vec![result.into()], vec![]],
+                ..Default::default()
+            },
+            taint: TaintMeta {
+                uses: vec![map.into(), result.into()],
+                ..Default::default()
+            },
+            ast: info.ast.clone(),
+            bson_structure: Some(vec![result.into()]),
+            ..Default::default()
+        })
+    }
+    fn kind(&self, n: Node<'t>, depth: usize) -> Kind {
+        if depth > 16 {
+            return Kind::Unknown;
+        }
+        match n.kind() {
+            "identifier" => {
+                if let Some(b) = self.binding(n) {
+                    b.ty.map(|n| self.ty(n))
+                        .or_else(|| b.inferred.map(|v| self.kind(v, depth + 1)))
+                        .unwrap_or(Kind::Unknown)
+                } else if let Some((name, globals)) = node_str(n, self.code).zip(self.globals) {
+                    if globals.collections.contains(name) {
+                        Kind::Collection
+                    } else {
+                        globals.sessions.get(name).copied().unwrap_or(Kind::Unknown)
+                    }
+                } else {
+                    Kind::Unknown
+                }
+            }
+            "interpreted_string_literal"
+            | "raw_string_literal"
+            | "int_literal"
+            | "float_literal"
+            | "true"
+            | "false" => Kind::Scalar,
+            "parenthesized_expression" | "literal_element" | "unary_expression" => n
+                .named_child(0)
+                .map(|v| self.kind(v, depth + 1))
+                .unwrap_or(Kind::Unknown),
+            "composite_literal" => n
+                .child_by_field_name("type")
+                .map(|v| self.ty(v))
+                .unwrap_or(Kind::Unknown),
+            "index_expression" => self
+                .expression_type(n, depth)
+                .map(|ty| self.ty(ty))
+                .unwrap_or(Kind::Unknown),
+            "binary_expression"
+                if n.named_child(0)
+                    .is_some_and(|v| self.kind(v, depth + 1) == Kind::Scalar) =>
+            {
+                Kind::Scalar
+            }
+            "selector_expression" => {
+                let Some(obj) = n.child_by_field_name("operand") else {
+                    return Kind::Unknown;
+                };
+                let prop = n
+                    .child_by_field_name("field")
+                    .and_then(|n| node_str(n, self.code))
+                    .unwrap_or("");
+                if self.kind(obj, depth + 1) == Kind::Request {
+                    return match prop {
+                        "URL" => Kind::Url,
+                        "Header" | "Form" | "PostForm" => Kind::Values,
+                        _ => Kind::Unknown,
+                    };
+                }
+                self.expression_type(n, depth)
+                    .map(|t| self.ty(t))
+                    .unwrap_or(Kind::Unknown)
+            }
+            "call_expression" => {
+                let Some(f) = n.child_by_field_name("function") else {
+                    return Kind::Unknown;
+                };
+                if f.kind() == "identifier"
+                    && self.binding(f).is_none()
+                    && node_str(f, self.code) == Some("string")
+                {
+                    return Kind::Scalar;
+                }
+                let Some(obj) = f.child_by_field_name("operand") else {
+                    return Kind::Unknown;
+                };
+                let name = f
+                    .child_by_field_name("field")
+                    .and_then(|n| node_str(n, self.code))
+                    .unwrap_or("");
+                if let Some(p) = self.pkg_of(obj) {
+                    if (driver_package(p, "bson") || driver_package(p, "bson/primitive"))
+                        && matches!(name, "ObjectIDFromHex" | "NewObjectID")
+                    {
+                        return Kind::Scalar;
+                    }
+                    if p == SESSIONS && name == "NewSession" {
+                        return Kind::Session;
+                    }
+                    if p == SESSIONS && matches!(name, "NewCookieStore" | "NewFilesystemStore") {
+                        return Kind::SessionStore;
+                    }
+                    if p == "encoding/json" && name == "NewDecoder" {
+                        return Kind::JsonDecoder;
+                    }
+                    if driver_package(p, "mongo") && matches!(name, "Connect" | "NewClient") {
+                        return Kind::Client;
+                    }
+                    if p == "strconv"
+                        && matches!(
+                            name,
+                            "Atoi" | "ParseInt" | "ParseUint" | "ParseFloat" | "Itoa"
+                        )
+                    {
+                        return Kind::Scalar;
+                    }
+                }
+                match (self.kind(obj, depth + 1), name) {
+                    (Kind::SessionStore, "Get" | "New") => Kind::Session,
+                    (Kind::Client, "Database") => Kind::Database,
+                    (Kind::Database, "Collection") => Kind::Collection,
+                    (Kind::Request, "FormValue" | "PostFormValue") | (Kind::Values, "Get") => {
+                        Kind::Scalar
+                    }
+                    (Kind::Url, "Query") => Kind::Values,
+                    _ => Kind::Unknown,
+                }
+            }
+            _ => Kind::Unknown,
+        }
+    }
+    /// Select variables that can affect document syntax. Unknown values keep
+    /// their ordinary SSA flow; only positively typed scalar data is excluded.
+    fn structure(&self, n: Node<'t>, source_span: Option<(usize, usize)>) -> Option<Structure> {
+        let n = unwrap(n);
+        if n.kind() != "composite_literal" {
+            return None;
+        }
+        let t = n.child_by_field_name("type")?;
+        let form = self.form(t)?;
+        let mut inputs = Structure {
+            source_span,
+            ..Default::default()
+        };
+        self.document(n.child_by_field_name("body")?, form, &mut inputs, 0);
+        inputs.names.sort_unstable();
+        inputs.names.dedup();
+        Some(inputs)
+    }
+    fn form(&self, t: Node<'t>) -> Option<&'a str> {
+        if matches!(t.kind(), "slice_type" | "array_type") {
+            let item = t.child_by_field_name("element")?;
+            return match self.form(item) {
+                Some("M") => Some("maps"),
+                Some("D") => Some("documents"),
+                Some("E") => Some("elements"),
+                _ if self.ty(item) == Kind::Scalar => Some("scalars"),
+                _ => None,
+            };
+        }
+        if t.kind() == "map_type" {
+            return (t
+                .child_by_field_name("key")
+                .and_then(|n| node_str(n, self.code))
+                == Some("string"))
+            .then_some("M");
+        }
+        let (_, name) = parts(t, self.code)?;
+        let pkg = self.pkg_of(t.child_by_field_name("package")?)?;
+        if (driver_package(pkg, "bson") || driver_package(pkg, "bson/primitive"))
+            && matches!(name, "M" | "D" | "E" | "Regex" | "A")
+        {
+            Some(name)
+        } else {
+            None
+        }
+    }
+    fn names(&self, n: Node<'t>, out: &mut Structure) {
+        let mut paths = vec![];
+        super::helpers::collect_idents_with_paths(n, self.code, &mut out.names, &mut paths);
+        out.names.extend(paths);
+        if out
+            .source_span
+            .is_some_and(|(lo, hi)| n.start_byte() <= lo && hi <= n.end_byte())
+        {
+            out.contains_source = true;
+        }
+    }
+    fn value(&self, key: Option<&str>, val: Node<'t>, out: &mut Structure, depth: usize) {
+        let val = unwrap(val);
+        if matches!(
+            key,
+            Some("$where" | "$regex" | "$function" | "$accumulator" | "$expr")
+        ) {
+            self.names(val, out);
+            return;
+        }
+        if matches!(key, Some("$eq" | "$ne" | "$lt" | "$lte" | "$gt" | "$gte")) {
+            return;
+        }
+        if val.kind() == "composite_literal"
+            && let Some(kind) = val.child_by_field_name("type").and_then(|t| self.form(t))
+            && let Some(body) = val.child_by_field_name("body")
+        {
+            self.document(body, kind, out, depth + 1)
+        } else if self.kind(val, 0) != Kind::Scalar {
+            self.names(val, out);
+        }
+    }
+    fn literal_key(&self, n: Node<'t>, depth: usize) -> Option<Node<'t>> {
+        if depth > 16 {
+            return None;
+        }
+        let n = unwrap(n);
+        match n.kind() {
+            "raw_string_literal" | "interpreted_string_literal" => Some(n),
+            "identifier" => self.literal_key(self.binding(n)?.value?, depth + 1),
+            _ => None,
+        }
+    }
+    fn pair(&self, key: Node<'t>, val: Node<'t>, out: &mut Structure, depth: usize) {
+        let key = unwrap(key);
+        if key.kind() == "identifier" && self.binding(key).is_some_and(|b| b.conditional) {
+            self.names(key, out);
+            self.names(val, out);
+            return;
+        }
+        let literal_node = self.literal_key(key, 0);
+        let literal = literal_node
+            .and_then(|n| node_str(n, self.code))
+            .and_then(|s| s.get(1..s.len().checked_sub(1)?));
+        if literal.is_none() {
+            self.names(key, out)
+        }
+        // A Go escape can spell an operator. If its spelling has not been
+        // decoded, retain the value as structural input.
+        if literal_node.is_some_and(|n| n.kind() == "interpreted_string_literal")
+            && literal.is_some_and(|s| s.contains('\\'))
+        {
+            self.names(val, out);
+        } else {
+            self.value(literal, val, out, depth)
+        }
+    }
+    fn document(&self, n: Node<'t>, form: &str, out: &mut Structure, depth: usize) {
+        if depth > 24 {
+            self.names(n, out);
+            return;
+        }
+        let mut cursor = n.walk();
+        let mut key = None;
+        let mut val = None;
+        for (idx, e) in n
+            .named_children(&mut cursor)
+            .filter(|e| e.kind() != "comment")
+            .enumerate()
+        {
+            let e = unwrap(e);
+            if form == "scalars" {
+                continue;
+            }
+            if e.kind() == "literal_value" {
+                let item = match form {
+                    "maps" => Some("M"),
+                    "documents" => Some("D"),
+                    "elements" => Some("E"),
+                    _ => None,
+                };
+                if let Some(item) = item {
+                    self.document(e, item, out, depth + 1);
+                    continue;
+                }
+            }
+            if form == "D" && e.kind() == "literal_value" {
+                self.document(e, "E", out, depth + 1);
+                continue;
+            }
+            if form == "E" {
+                if e.kind() == "keyed_element" {
+                    match e
+                        .named_child(0)
+                        .map(unwrap)
+                        .and_then(|k| node_str(k, self.code))
+                    {
+                        Some("Key") => key = e.named_child(1),
+                        Some("Value") => val = e.named_child(1),
+                        _ => self.names(e, out),
+                    }
+                } else if idx == 0 {
+                    key = Some(e)
+                } else {
+                    val = Some(e)
+                }
+            } else if form == "Regex" {
+                if e.kind() != "keyed_element"
+                    || e.named_child(0)
+                        .map(unwrap)
+                        .and_then(|k| node_str(k, self.code))
+                        == Some("Pattern")
+                {
+                    self.names(e, out)
+                }
+            } else if e.kind() == "keyed_element"
+                && let (Some(k), Some(v)) = (e.named_child(0), e.named_child(1))
+            {
+                self.pair(k, v, out, depth + 1)
+            } else {
+                self.value(None, e, out, depth + 1)
+            }
+        }
+        if let (Some(k), Some(v)) = (key, val) {
+            self.pair(k, v, out, depth + 1);
+        }
+    }
+}
+
+fn unwrap(mut n: Node) -> Node {
+    while matches!(
+        n.kind(),
+        "literal_element" | "parenthesized_expression" | "expression_list"
+    ) && n.named_child_count() == 1
+    {
+        let Some(k) = n.named_child(0) else { break };
+        n = k;
+    }
+    n
+}
+
+fn potential_request_accessor(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next(),
+        Some("FormValue" | "PostFormValue" | "PathValue")
+    ) || name.ends_with(".Header.Get")
+        || name.ends_with(".Form.Get")
+        || name.ends_with(".PostForm.Get")
+}
+
+pub(super) fn annotate(
+    bodies: &mut [BodyCfg],
+    summaries: &mut super::FuncSummaries,
+    root: Node,
+    code: &[u8],
+    path: &Path,
+    packages: Option<&MongoPackages>,
+) {
+    let im = imports(root, code);
+    let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
+    let mongo = globals.is_some_and(|g| !g.collections.is_empty())
+        || im.values().any(|p| p.starts_with(DRIVER));
+    let sessions = (globals.is_some_and(|g| !g.sessions.is_empty())
+        || im.values().any(|p| p == SESSIONS))
+        && code.windows(6).any(|s| s == b"Values");
+    // A helper can supply a key to a different file. Qualify its source
+    // before computing its return summary, even without a local sink.
+    let local_accessors = || {
+        code.windows(6).any(|s| s == b"struct")
+            && bodies.iter().any(|body| {
+                body.graph.node_weights().any(|info| {
+                    info.call
+                        .callee
+                        .as_deref()
+                        .is_some_and(potential_request_accessor)
+                })
+            })
+    };
+    if !mongo && !sessions && !local_accessors() {
+        return;
+    }
+    let model = Model::new(root, code, im, globals);
+    for body in bodies {
+        let mut key_stores = Vec::new();
+        let mut removed_key_source = false;
+        for (index, info) in body.graph.node_weights_mut().enumerate() {
+            let (a, b) = info.ast.span;
+            if a >= b {
+                continue;
+            }
+            let Some(n) = root.descendant_for_byte_range(a, b) else {
+                continue;
+            };
+            if sessions && let Some(store) = model.session_key_store(n, info) {
+                key_stores.push((NodeIndex::new(index), store));
+            }
+            if let Some(tree) = info.call.nested_calls.as_deref_mut() {
+                for call in &mut tree.calls {
+                    if call.label_source.contains(Cap::TRUST_BOUNDARY)
+                        && potential_request_accessor(&call.callee)
+                        && root
+                            .descendant_for_byte_range(call.span.0, call.span.1)
+                            .is_some_and(|n| model.local_request_lookalike(n))
+                    {
+                        call.label_source.remove(Cap::TRUST_BOUNDARY);
+                    }
+                }
+            }
+            if let Some(callee) = info.call.callee.as_deref()
+                && potential_request_accessor(callee)
+                && info.taint.labels.iter().any(|l| matches!(l, DataLabel::Source(c) if c.intersects(Cap::NOSQL_QUERY | Cap::TRUST_BOUNDARY)))
+            {
+                let (lo, hi) = info.classification_span();
+                if let Some(source) = root
+                    .descendant_for_byte_range(lo, hi)
+                    .and_then(|span| super::literals::find_call_node(span, "go"))
+                    && model.local_request_lookalike(source)
+                {
+                    for label in &mut info.taint.labels {
+                        if let DataLabel::Source(caps) = label {
+                            removed_key_source |= caps.contains(Cap::TRUST_BOUNDARY);
+                            caps.remove(Cap::TRUST_BOUNDARY);
+                            if mongo && !callee.ends_with(".Get") {
+                                caps.remove(Cap::NOSQL_QUERY);
+                            }
+                        }
+                    }
+                }
+            }
+            if !mongo {
+                continue;
+            }
+            let val = n
+                .child_by_field_name("right")
+                .or_else(|| n.child_by_field_name("value"))
+                .map(unwrap);
+            if info.taint.defines.is_some()
+                && let Some(shape) = val.and_then(|v| model.structure(v, None))
+            {
+                info.bson_structure = Some(shape.names)
+            }
+            if let Some(store) = val.and_then(|v| model.inline_key_store(n, v, info)) {
+                key_stores.push((NodeIndex::new(index), store));
+            }
+            if let Some(index) = n.child_by_field_name("left").map(unwrap)
+                && index.kind() == "index_expression"
+                && let Some(base) = index.child_by_field_name("operand")
+                && model.kind(base, 0) == Kind::Document
+                && let Some(container) = node_str(base, code)
+                && (info.call.callee.as_deref() == Some("__index_set__")
+                    || info.taint.defines.as_deref() == Some(container))
+                && let (Some(key), Some(value)) = (index.child_by_field_name("index"), val)
+            {
+                let mut inputs = Structure::default();
+                model.pair(key, value, &mut inputs, 0);
+                let mut names = inputs.names;
+                // A call in an indexed assignment uses the ordinary definition
+                // path. Its previous map still contributes the existing keys.
+                if info.taint.defines.as_deref() == Some(container) {
+                    names.push(container.to_owned());
+                    if !info.taint.uses.iter().any(|u| u == container) {
+                        info.taint.uses.push(container.to_owned());
+                    }
+                }
+                names.sort_unstable();
+                names.dedup();
+                info.bson_structure = Some(names);
+            }
+            let outer = info
+                .call
+                .outer_callee
+                .as_deref()
+                .or(info.call.callee.as_deref());
+            if outer.is_some_and(|c| c.ends_with(".Unmarshal") || c.ends_with(".Decode"))
+                && let Some(call) = super::literals::find_call_node(n, "go")
+                && let Some(f) = call.child_by_field_name("function")
+                && let Some(obj) = f.child_by_field_name("operand")
+                && let Some(args) = call.child_by_field_name("arguments")
+            {
+                let destination = match f
+                    .child_by_field_name("field")
+                    .and_then(|v| node_str(v, code))
+                {
+                    Some("Unmarshal")
+                        if model
+                            .pkg_of(obj)
+                            .is_some_and(|p| p == "encoding/json" || driver_package(p, "bson")) =>
+                    {
+                        Some(1)
+                    }
+                    Some("Decode") if model.kind(obj, 0) == Kind::JsonDecoder => Some(0),
+                    _ => None,
+                };
+                if let Some(pos) = destination
+                    && let Some(dest) = args
+                        .named_children(&mut args.walk())
+                        .filter(|c| !c.is_extra())
+                        .nth(pos)
+                    && dest.kind() == "unary_expression"
+                    && dest.child(0).is_some_and(|op| op.kind() == "&")
+                    && dest
+                        .named_child(0)
+                        .is_some_and(|d| model.kind(d, 0) == Kind::Document)
+                {
+                    info.bson_decode_destination = Some(pos);
+                }
+            }
+            if !outer.is_some_and(|c| c.ends_with(".Find") || c.ends_with(".FindOne")) {
+                continue;
+            }
+            let Some(call) = super::literals::find_call_node(n, "go") else {
+                continue;
+            };
+            let Some(f) = call.child_by_field_name("function") else {
+                continue;
+            };
+            if !f
+                .child_by_field_name("field")
+                .and_then(|n| node_str(n, code))
+                .is_some_and(|s| matches!(s, "Find" | "FindOne"))
+            {
+                continue;
+            }
+            let Some(obj) = f.child_by_field_name("operand") else {
+                continue;
+            };
+            if model.kind(obj, 0) != Kind::Collection {
+                continue;
+            }
+            let Some(args) = call.child_by_field_name("arguments") else {
+                continue;
+            };
+            let mut cursor = args.walk();
+            let Some(filter) = args
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() != "comment")
+                .nth(1)
+            else {
+                continue;
+            };
+            if model.kind(filter, 0) == Kind::Scalar {
+                continue;
+            }
+            let mut shape = model.structure(filter, info.call.callee_span);
+            if shape.as_ref().is_some_and(|s| s.names.is_empty()) {
+                continue;
+            }
+            if info.call.outer_callee.is_some() {
+                // The regular call classifier may pick a source inside the
+                // BSON literal as the callee. Recover the enclosing driver
+                // operation only when this source occupies a structural slot.
+                let Some(inputs) = shape.as_mut().filter(|s| s.contains_source) else {
+                    continue;
+                };
+                if !info
+                    .taint
+                    .labels
+                    .iter()
+                    .all(|l| matches!(l, DataLabel::Source(_)))
+                    || !info
+                        .taint
+                        .labels
+                        .iter()
+                        .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+                {
+                    continue;
+                }
+                let Some(source) = info
+                    .call
+                    .arg_uses
+                    .get(1)
+                    .and_then(|uses| uses.iter().find(|u| u.starts_with("__nyx_src_")))
+                else {
+                    continue;
+                };
+                inputs.names.push(source.clone());
+                // Lowering has already emitted the inner source as its own
+                // SSA input at the filter argument's position.
+                info.taint.labels.clear();
+                info.call.callee = info.call.outer_callee.take();
+                info.call.callee_span = Some((call.start_byte(), call.end_byte()));
+            }
+            info.taint.labels.push(DataLabel::Sink(Cap::NOSQL_QUERY));
+            info.call.sink_payload_args = Some(vec![1]);
+            if let Some(inputs) = shape {
+                info.call.sink_reaching_uses = Some(inputs.names);
+            }
+        }
+        // Local summaries were collected during lowering. Remove the capability
+        // only when this body has no remaining source that can supply it.
+        if removed_key_source
+            && let Some(summary) = body
+                .meta
+                .func_key
+                .as_ref()
+                .and_then(|k| summaries.get_mut(k))
+            && !body.graph.node_weights().any(|info| {
+                info.taint
+                    .labels
+                    .iter()
+                    .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::TRUST_BOUNDARY)))
+            })
+        {
+            summary.source_caps.remove(Cap::TRUST_BOUNDARY);
+        }
+        for (after, store) in key_stores {
+            let store = body.graph.add_node(store);
+            while let Some((edge, next, kind)) = body
+                .graph
+                .edges(after)
+                .next()
+                .map(|e| (e.id(), e.target(), *e.weight()))
+            {
+                body.graph.remove_edge(edge);
+                body.graph.add_edge(store, next, kind);
+            }
+            body.graph.add_edge(after, store, EdgeKind::Seq);
+        }
+    }
+}

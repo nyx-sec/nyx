@@ -1854,6 +1854,51 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    let rust_shell_sink = lang == "rust"
+        && labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::SHELL_ESCAPE)));
+    let argv_use = if rust_shell_sink {
+        scope.and_then(|n| crate::cfg::rust_spawn::spawn_argv_use(n, code, extra))
+    } else {
+        None
+    };
+    let argv_only_spawn = argv_use == Some(crate::cfg::rust_spawn::ArgvUse::CheckOptions);
+    // Direct echo only writes its operands. A POSIX shell is safe here only
+    // when all interpolated words are proven at the consuming template.
+    if rust_shell_sink
+        && (argv_use == Some(crate::cfg::rust_spawn::ArgvUse::OutputOnly)
+            || scope.is_some_and(|n| crate::cfg::rust_shell_words::safe_shell_spawn(n, code)))
+    {
+        for label in labels.iter_mut() {
+            if let DataLabel::Sink(c) = label {
+                *c &= !Cap::SHELL_ESCAPE;
+            }
+        }
+        labels.retain(|l| !matches!(l, DataLabel::Sink(c) if c.is_empty()));
+        for filter in gate_filters.iter_mut() {
+            filter.label_caps &= !Cap::SHELL_ESCAPE;
+        }
+        gate_filters.retain(|f| !f.label_caps.is_empty());
+        if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) {
+            sink_payload_args = None;
+            destination_uses = None;
+        }
+    }
+
+    // `let sql = format!("LIMIT {}", n)`, `let offset = (page - 1) * size`:
+    // the node's value is composed of its uses and literals only.
+    let rust_composes_uses =
+        lang == "rust" && literals::rust_binding_composes_uses(ast, call_ast, code);
+    // `.arg((n as u8 as char).to_string())`: a sink whose own expression
+    // turns a declared number into other text.
+    let rust_reshapes_scalars = lang == "rust"
+        && labels.iter().any(|l| {
+            matches!(l, DataLabel::Sink(c)
+                if c.intersects(crate::ssa::type_facts::RUST_DECLARED_SCALAR_SAFE_CAPS))
+        })
+        && scope.is_some_and(|root| literals::rust_reshapes_scalars(root, code));
+
     if matches!(lang, "javascript" | "typescript" | "tsx")
         && text == "reply.send"
         && labels
@@ -3053,6 +3098,13 @@ pub(in crate::cfg) fn push_node<'a>(
         None
     };
     let decl_type = path_binding_type.or_else(|| extract_decl_type(ast, lang, code));
+    // `let p = format!("/srv/{}", name);`, `let q = &p;`: the argv-word
+    // facts of an immutable Rust binding (see `rust_spawn`).
+    let (rust_dash_free_binding, rust_copy_binding) = if lang == "rust" {
+        crate::cfg::rust_spawn::let_binding_facts(ast, code, defines.as_deref())
+    } else {
+        (false, false)
+    };
 
     let return_escapes = if kind == StmtKind::Return {
         helpers::collect_return_escapes(ast, lang, code)
@@ -3071,6 +3123,8 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let plain_rust_format_macro = lang == "rust"
+        && crate::cfg::rust_request::plain_format_macro(assignment_rhs_or_self(ast), code);
     let elem_reads = if lang == "go" {
         go_elem_read_scope(ast, matches!(lookup_node(lang, ast), Kind::If))
             .map(|n| go_const_index_reads(n, code))
@@ -3136,6 +3190,11 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
+            rust_dash_free_binding,
+            rust_copy_binding,
+            rust_reshapes_scalars,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
@@ -3158,6 +3217,8 @@ pub(in crate::cfg) fn push_node<'a>(
             span,
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        bson_structure: None,
+        bson_decode_destination: None,
         python_value,
         condition_text,
         condition_vars,
@@ -3177,6 +3238,7 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
+        literal_arm_value: None,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3186,6 +3248,7 @@ pub(in crate::cfg) fn push_node<'a>(
         bin_op_const,
         rmw_assign: rmw.is_some(),
         rmw_rhs_from_pred: false,
+        rust_unknown_tail_return: false,
         finally_return: false,
         finally_tail: false,
         managed_resource: is_raii_managed || is_ruby_block_managed || new_into_smart_pointer,
@@ -3216,6 +3279,7 @@ pub(in crate::cfg) fn push_node<'a>(
         decl_type,
         numeric_confined_uses,
         format_macro_method_idents,
+        plain_rust_format_macro,
         membership_lookup: if lang == "go" {
             extract_go_membership_lookup(ast, code)
         } else {
@@ -3274,6 +3338,11 @@ pub(in crate::cfg) fn push_node<'a>(
             callee_nesting,
             ctor_owned_args,
             produces_null_proto,
+            argv_only_spawn,
+            rust_composes_uses,
+            rust_dash_free_binding,
+            rust_copy_binding,
+            rust_reshapes_scalars,
             hoisted_sink,
             nested_calls,
             constant_call_uses: Vec::new(),
@@ -3297,6 +3366,8 @@ pub(in crate::cfg) fn push_node<'a>(
             span,
             enclosing_func: enclosing_func.map(|s| s.to_string()),
         },
+        bson_structure: None,
+        bson_decode_destination: None,
         python_value,
         condition_text,
         condition_vars,
@@ -3318,6 +3389,7 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
+        literal_arm_value: None,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3327,6 +3399,7 @@ pub(in crate::cfg) fn push_node<'a>(
         bin_op_const,
         rmw_assign: rmw.is_some(),
         rmw_rhs_from_pred: false,
+        rust_unknown_tail_return: false,
         finally_return: false,
         finally_tail: false,
         finally_exc_entry: false,
@@ -3358,6 +3431,7 @@ pub(in crate::cfg) fn push_node<'a>(
         decl_type,
         numeric_confined_uses,
         format_macro_method_idents,
+        plain_rust_format_macro,
         membership_lookup: if lang == "go" {
             extract_go_membership_lookup(ast, code)
         } else {

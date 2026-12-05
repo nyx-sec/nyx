@@ -45,7 +45,7 @@ pub fn copy_propagate(body: &mut SsaBody, cfg: &Cfg) -> (usize, HashMap<SsaValue
                     }
                     // Skip if the node has labels, sanitizers, sources, sinks
                     // have semantic meaning that must be preserved.
-                    if !info.taint.labels.is_empty() {
+                    if !info.taint.labels.is_empty() || info.bson_structure.is_some() {
                         continue;
                     }
                     // Skip numeric-length reads (`arr.length`, `map.size`, etc.):

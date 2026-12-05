@@ -23,35 +23,13 @@ use std::collections::HashSet;
 
 pub struct UnguardedSink;
 
-#[cfg(feature = "dynamic")]
-/// True when this CFG node introduces untrusted data into the structural
-/// analysis.
-///
-/// A [`DataLabel::Source`] label is the base signal, minus the hardcoded
-/// network-fetch exemption the SSA taint engine already applies
-/// (`file_get_contents("https://api.example.com/health")`): a network-fetch
-/// primitive is a source only because it reaches out over the network, so
-/// when its endpoint is pinned by a literal URL the response is
-/// developer-chosen and the result is as constant as the URL that produced
-/// it.  Without the mirror the taint engine stays silent on such a flow
-/// while the structural rule still treats the fetch result as a source,
-/// which both defeats the constant-argument suppressions below and promotes
-/// the finding to High via `sink_arg_is_source_derived`.
-pub(super) fn node_introduces_untrusted_data(info: &crate::cfg::NodeInfo) -> bool {
-    info.taint
-        .labels
-        .iter()
-        .any(|l| matches!(l, DataLabel::Source(_)))
-        && !crate::taint::ssa_transfer::node_is_hardcoded_network_fetch_source(info)
-}
-#[cfg(not(feature = "dynamic"))]
 /// True when this CFG node introduces untrusted data into the structural
 /// analysis.
 ///
 /// A source label an attacker can steer ([`DataLabel::is_attacker_source`],
-/// so not an environment read) is the base signal, minus the hardcoded
-/// network-fetch exemption the SSA taint engine already applies
-/// (`file_get_contents("https://api.example.com/health")`): a network-fetch
+/// so not a proven operator-config environment read) is the base signal,
+/// minus the hardcoded network-fetch exemption the SSA taint engine already
+/// applies (`file_get_contents("https://api.example.com/health")`): a network-fetch
 /// primitive is a source only because it reaches out over the network, so
 /// when its endpoint is pinned by a literal URL the response is
 /// developer-chosen and the result is as constant as the URL that produced
@@ -903,6 +881,8 @@ fn ssa_operand_constant(
     outer_parts: &[&str],
 ) -> bool {
     let cfg = ctx.cfg;
+    let mut saw_bounded_arm = false;
+    let mut deferred_format_name = false;
     let mut visited: HashSet<(SsaValue, Option<NodeIndex>)> = HashSet::new();
     let mut stack = vec![(root, Some(sink))];
     while let Some((v, use_node)) = stack.pop() {
@@ -937,6 +917,23 @@ fn ssa_operand_constant(
         let Some(inst) = find_inst(&facts.ssa, v) else {
             return false;
         };
+        // A finite Rust identifier match can choose a column, but cannot
+        // introduce arbitrary SQL text. Check the same operand and receiver
+        // proof as taint transfer on every path through this value.
+        if let Some(proof) = cfg[inst.cfg_node].literal_arm_value {
+            let mut sink_caps = Cap::empty();
+            for label in &cfg[sink].taint.labels {
+                if let DataLabel::Sink(caps) = label {
+                    sink_caps |= *caps;
+                }
+            }
+            if sink_caps == Cap::SQL_QUERY
+                && proof.supported_at(inst, &facts.ssa, cfg, ctx.type_facts)
+            {
+                saw_bounded_arm = true;
+                continue;
+            }
+        }
         // CFG-node-level Source label: a `SsaOp::Call` can be the lowering
         // of a Source-labeled CFG node (`file_get_contents`, `env::var`,
         // `readline`, …).  Such a call's result is tainted user input, not a
@@ -976,6 +973,13 @@ fn ssa_operand_constant(
                 if matches!(inst.op, SsaOp::Source) {
                     return false;
                 }
+                if name == "format"
+                    && matches!(inst.op, SsaOp::Param { .. })
+                    && use_node.is_some_and(|n| cfg[n].plain_rust_format_macro)
+                {
+                    deferred_format_name = true;
+                    continue;
+                }
                 let syntax_only = use_node.is_some_and(|n| {
                     rust_name_is_path_or_method(ctx.lang, name, node_text(cfg, ctx.source_bytes, n))
                 });
@@ -993,7 +997,7 @@ fn ssa_operand_constant(
             SsaOp::FieldProj { receiver, .. } => stack.push((*receiver, None)),
         }
     }
-    true
+    !deferred_format_name || saw_bounded_arm
 }
 
 /// True when node `n` passes `name` only to calls that return a literal on
@@ -1103,6 +1107,20 @@ fn node_text<'s>(cfg: &crate::cfg::Cfg, src: &'s [u8], node: NodeIndex) -> &'s [
 /// Rust `self`, so in `Command::new(self.program()).stdout(Stdio::null())` a
 /// pseudo-use is the only operand that keeps the node from looking constant.
 fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, false)
+}
+
+/// [`rust_name_is_path_or_method`], or the name of a std formatting macro
+/// invoked with `!` (`format!("{}", n)`), whose value is built from its
+/// arguments, operands of their own.  Only a sink's operand list uses this.
+/// The constant proofs do not: a `let mut` string a `format!` of constants
+/// builds can still grow through `push_str`, which the SSA form does not
+/// see as a definition.
+fn rust_name_is_syntax_or_format(lang: Lang, name: &str, text: &[u8]) -> bool {
+    rust_name_is_syntax(lang, name, text, true)
+}
+
+fn rust_name_is_syntax(lang: Lang, name: &str, text: &[u8], format_macros: bool) -> bool {
     if lang != Lang::Rust || name.is_empty() || reads_rust_self(text) {
         return false;
     }
@@ -1134,7 +1152,19 @@ fn rust_name_is_path_or_method(lang: Lang, name: &str, text: &[u8]) -> bool {
                 .is_some_and(|r| r.trim_ascii_start().starts_with(b"<"));
         let method_call =
             called && (dotted || (before.ends_with(b".") && !before.ends_with(b"..")));
-        if !(method_call || (!dotted && in_constant_stdio_ctor_call(text, start, end))) {
+        // `format!(..)`: the std formatting macros build their value from
+        // their own arguments, which are operands of their own.
+        let format_macro = format_macros
+            && matches!(name, "format" | "format_args")
+            && !before.ends_with(b".")
+            && !before.ends_with(b":")
+            && after
+                .strip_prefix(b"!")
+                .is_some_and(|r| matches!(r.trim_ascii_start().first(), Some(b'(' | b'[' | b'{')));
+        if !(method_call
+            || format_macro
+            || (!dotted && in_constant_stdio_ctor_call(text, start, end)))
+        {
             return false;
         }
     }
@@ -1251,20 +1281,25 @@ pub(super) fn find_inst(ssa: &crate::ssa::SsaBody, v: SsaValue) -> Option<&crate
 /// Returns `false` when any required fact is missing so the structural finding
 /// is preserved whenever typing is ambiguous.
 fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) -> bool {
-    let Some(facts) = ctx.body_const_facts else {
-        return false;
-    };
     let Some(type_facts) = ctx.type_facts else {
         return false;
     };
-    let Some(&sink_val) = facts.ssa.cfg_node_map.get(&sink) else {
+    let Some(values) = sink_real_operands(ctx, sink) else {
         return false;
     };
-    let Some(inst) = find_inst(&facts.ssa, sink_val) else {
-        return false;
-    };
+    type_facts_suppress(&values, sink_caps, type_facts)
+}
+
+/// The SSA operands of the sink's Call instruction that stand for runtime
+/// values: the receiver and arguments, without the pseudo-uses a chained
+/// call records for its callee segments and without constants.  `None`
+/// when the sink has no Call instruction.
+pub(super) fn sink_real_operands(ctx: &AnalysisContext, sink: NodeIndex) -> Option<Vec<SsaValue>> {
+    let facts = ctx.body_const_facts?;
+    let &sink_val = facts.ssa.cfg_node_map.get(&sink)?;
+    let inst = find_inst(&facts.ssa, sink_val)?;
     let SsaOp::Call { args, receiver, .. } = &inst.op else {
-        return false;
+        return None;
     };
 
     // Chained Rust/JS calls record the whole dotted path as a single Call node.
@@ -1302,7 +1337,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             SsaOp::Param { .. } => {
                 let name = def.var_name.as_deref().unwrap_or("");
                 !is_callee_fragment(name, callee_desc, &callee_parts, &outer_parts)
-                    && !rust_name_is_path_or_method(ctx.lang, name, sink_text)
+                    && !rust_name_is_syntax_or_format(ctx.lang, name, sink_text)
             }
             // Constant string literals used as inline args (e.g. `"listener"`,
             // `"-c"`) are not user-controlled, treat as non-real for the
@@ -1325,7 +1360,7 @@ fn sink_args_typed_safe(ctx: &AnalysisContext, sink: NodeIndex, sink_caps: Cap) 
             }
         }
     }
-    type_facts_suppress(&values, sink_caps, type_facts)
+    Some(values)
 }
 
 /// True when every real operand of the sink call is a number the language
@@ -4637,18 +4672,6 @@ fn local_is_param_derived<'a>(
             all_def_clear = false;
             break;
         }
-        #[cfg(feature = "dynamic")]
-        if info
-            .taint
-            .labels
-            .iter()
-            .any(|l| matches!(l, DataLabel::Source(_)))
-        {
-            all_def_clear = false;
-            break;
-        }
-
-        #[cfg(not(feature = "dynamic"))]
         if info.taint.labels.iter().any(DataLabel::is_attacker_source) {
             all_def_clear = false;
             break;
@@ -5062,6 +5085,11 @@ impl CfgAnalysis for UnguardedSink {
             // LOW: wrapper function (param-only, non-entrypoint)
 
             let has_taint = taint_confirms_sink(ctx, *sink);
+            // MongoDB interprets query structure. An unguarded Find alone is a
+            // routine read, and the SSA flow carries the structural evidence.
+            if !has_taint && sink_caps == Cap::NOSQL_QUERY {
+                continue;
+            }
             let source_derived = sink_arg_is_source_derived(ctx, *sink, sink_caps);
 
             // If sink args are all constants (including one-hop constant bindings)
@@ -5326,11 +5354,7 @@ impl CfgAnalysis for UnguardedSink {
                 let has_sources = ctx.cfg.node_indices().any(|n| {
                     let info = &ctx.cfg[n];
                     info.ast.enclosing_func.as_deref() == sink_func
-                        && info
-                            .taint
-                            .labels
-                            .iter()
-                            .any(|l| matches!(l, DataLabel::Source(_)))
+                        && info.taint.labels.iter().any(DataLabel::is_attacker_source)
                 });
                 let has_params = ctx.scope_param_names().next().is_some();
                 if !has_sources && !has_params {
@@ -5569,11 +5593,15 @@ mod guard_suffix_boundary_tests {
 
 #[cfg(test)]
 mod rust_syntax_name_tests {
-    use super::rust_name_is_path_or_method;
+    use super::{rust_name_is_path_or_method, rust_name_is_syntax_or_format};
     use crate::symbol::Lang;
 
     fn syntax_only(name: &str, text: &str) -> bool {
         rust_name_is_path_or_method(Lang::Rust, name, text.as_bytes())
+    }
+
+    fn syntax_or_format(name: &str, text: &str) -> bool {
+        rust_name_is_syntax_or_format(Lang::Rust, name, text.as_bytes())
     }
 
     #[test]
@@ -5589,6 +5617,24 @@ mod rust_syntax_name_tests {
         let def = "cmd = \"ls\".to_string()";
         assert!(syntax_only("to_string", def));
         assert!(syntax_only("\"ls\".to_string", def));
+    }
+
+    #[test]
+    fn format_macro_name_is_syntax_only_in_operand_lists() {
+        let sink = "diesel::sql_query(format!(\"LIMIT {}\", n))";
+        assert!(syntax_or_format("format", sink));
+        assert!(syntax_or_format("parse", "n.parse::<u32>()"));
+        // A constant proof keeps the name: the string the macro builds can
+        // grow later (`s.push_str(&raw)`) without a definition SSA sees.
+        assert!(!syntax_only("format", sink));
+        // Other macros may expand to anything; a `format` value stays.
+        assert!(!syntax_or_format("query", ".arg(query!(x))"));
+        assert!(!syntax_or_format("format", ".arg(format)"));
+        assert!(!syntax_or_format(
+            "format",
+            ".arg(format!(\"{}\", x)).arg(format)"
+        ));
+        assert!(!syntax_or_format("format", "format!(\"out.{format}\")"));
     }
 
     #[test]

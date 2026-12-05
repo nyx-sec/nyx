@@ -41,6 +41,81 @@ fn rust_module_path_resolution() {
 }
 
 #[test]
+fn rust_constant_helper_cross_file() {
+    // Helpers in programs.rs whose every return is a literal must not carry
+    // the request value to their callers in safe.rs; the helpers that can
+    // return it keep the flows in vuln.rs.
+    let dir = fixture_path("rust_constant_helper_cross_file");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+#[test]
+fn rust_bounded_maps_preserve_html_findings_outside_the_output_alphabet() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.7\"\n",
+    )
+    .unwrap();
+    let handler = |escape: &str| {
+        format!(
+            "use axum::extract::Path;\nuse axum::response::Html;\n\
+             pub async fn show(Path(name): Path<String>) -> Html<String> {{\n\
+             \x20   let shown = {escape};\n\
+             \x20   let page = format!(\"<p title='{{}}'>{{}}</p>\", shown, shown);\n\
+             \x20   Html(page)\n}}\n"
+        )
+    };
+    let entity_chain = r#"name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")"#;
+    let percent_map = |extra: &str| {
+        format!(
+            "name.bytes().map(|b| match b {{ b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' {extra} \
+             => (b as char).to_string(), _ => format!(\"%{{:02X}}\", b) }}).collect::<String>()"
+        )
+    };
+    let bounded_chars =
+        "name.chars().map(|c| match c { 'a'..='z' => c, _ => '_' }).collect::<String>()";
+    let sources = [
+        ("bounded_chars.rs", handler(bounded_chars)),
+        (
+            "raw_chars.rs",
+            handler(&bounded_chars.replace("'a'..='z'", "'a'..='z' | '<'")),
+        ),
+        ("bounded.rs", handler(&percent_map(""))),
+        ("quote.rs", handler(&percent_map("| b'\\\''"))),
+        (
+            "unquoted.rs",
+            handler(entity_chain).replace("title='{}'", "title={}"),
+        ),
+    ];
+    for (file, src) in sources {
+        std::fs::write(root.path().join(file), src).unwrap();
+    }
+    let findings = scan_fixture_dir(root.path(), AnalysisMode::Full);
+    let flagged: HashSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence.as_ref().is_some_and(|evidence| {
+                evidence.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0
+            })
+        })
+        .map(|diag| {
+            std::path::Path::new(&diag.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        HashSet::from(["quote.rs", "unquoted.rs", "raw_chars.rs"]),
+        "{findings:#?}",
+    );
+}
+
+#[test]
 fn express_app() {
     let dir = fixture_path("express_app");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);

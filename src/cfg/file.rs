@@ -21,12 +21,23 @@ pub(in crate::cfg) fn ternary_split_lang(lang: &str) -> bool {
 ///   the graph compact.
 /// * Wires a synthetic `Entry` node in front and a synthetic `Exit` node after
 ///   all real sinks.
+#[cfg(test)]
 pub(crate) fn build_cfg<'a>(
     tree: &'a Tree,
     code: &'a [u8],
     lang: &str,
     file_path: &str,
     analysis_rules: Option<&LangAnalysisRules>,
+) -> FileCfg {
+    build_cfg_with_mongo(tree, code, lang, file_path, analysis_rules, None)
+}
+pub(crate) fn build_cfg_with_mongo<'a>(
+    tree: &'a Tree,
+    code: &'a [u8],
+    lang: &str,
+    file_path: &str,
+    analysis_rules: Option<&LangAnalysisRules>,
+    packages: Option<&MongoPackages>,
 ) -> FileCfg {
     debug!(target: "cfg", "Building CFG for {:?}", tree.root_node());
     // Node kinds and their classes for this file's grammar, read by
@@ -71,6 +82,7 @@ pub(crate) fn build_cfg<'a>(
     literals::clear_ruby_scope_bindings();
     if lang == "rust" {
         rust_receivers::populate(tree, code);
+        language::rust_returns::collect_standard_names(tree.root_node(), code);
         rust_request::populate(tree, code, analysis_rules.map(|r| r.frameworks.as_slice()));
     }
     // Receiver-alias frames are scoped to function bodies by guards in
@@ -134,6 +146,8 @@ pub(crate) fn build_cfg<'a>(
                 crate::ssa::type_facts::with_file_imports(Some(&python_imports), build_top_level)
             }
         })
+    } else if lang == "rust" {
+        super::rust_std_names::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "java" {
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "go" {
@@ -337,22 +351,34 @@ pub(crate) fn build_cfg<'a>(
     };
 
     retain_sound_const_collections(&mut bodies, tree.root_node(), lang, code);
-    #[cfg(not(feature = "dynamic"))]
-    env_reads::decide_env_read_sources(
-        &mut bodies,
-        &mut summaries,
-        tree.root_node(),
-        lang,
-        code,
-        extra,
-    );
+    // Only the operator policy labels environment reads as operator config
+    // and needs each read's name checked.
+    if crate::utils::analysis_options::env_reads_are_operator_input() {
+        env_reads::decide_env_read_sources(
+            &mut bodies,
+            &mut summaries,
+            tree.root_node(),
+            lang,
+            code,
+            extra,
+        );
+    }
 
     if lang == "go" {
+        go_mongo::annotate(
+            &mut bodies,
+            &mut summaries,
+            tree.root_node(),
+            code,
+            std::path::Path::new(file_path),
+            packages,
+        );
         mark_shared_map_lookups(&mut bodies);
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
     }
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
+        language::rust_returns::clear_standard_names();
     }
 
     // Clear the per-file DFS-index map so it does not leak to the next

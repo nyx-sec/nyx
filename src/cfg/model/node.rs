@@ -35,6 +35,13 @@ pub struct AstMeta {
     pub enclosing_func: Option<String>,
 }
 
+/// Whether the match pattern tests the local itself or a standard string method on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LiteralArmValue {
+    Scalar,
+    StringReceiver,
+}
+
 /// What a C / C++ assignment's value is, for the resource passes: whether it
 /// copies a whole handle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -156,6 +163,12 @@ pub struct NodeInfo {
     /// Retains the expression shape after SSA lowering flattens operands.
     #[serde(default)]
     pub python_value: Option<PythonValue>,
+    /// Only these operands can control BSON document structure in this definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_structure: Option<Vec<String>>,
+    /// Position written by a resolved JSON or BSON document decoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bson_decode_destination: Option<usize>,
     /// For If nodes: raw condition text (truncated to 256 chars). None for non-If nodes.
     pub condition_text: Option<String>,
     /// For If nodes: identifiers referenced in the condition (sorted, deduped, max 8).
@@ -243,6 +256,9 @@ pub struct NodeInfo {
     /// about what the name holds at a later use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_arm: bool,
+    /// A literal-only Rust match arm yields the matched scalar or its string view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub literal_arm_value: Option<LiteralArmValue>,
     /// For If / conditional (ternary) nodes: the condition as a pure
     /// integer-arithmetic + comparison expression tree, when the whole
     /// condition is built only from integer literals, identifiers, arithmetic
@@ -303,6 +319,11 @@ pub struct NodeInfo {
     /// node's single CFG predecessor (the call node).
     #[serde(default)]
     pub rmw_rhs_from_pred: bool,
+    /// On a Rust function exit, fall-through can return an unmodeled value
+    /// from an opaque macro, error propagation, or a shadowed tail binding.
+    /// Keep this exit in its own SSA block so its implicit return is unknown.
+    #[serde(default)]
+    pub rust_unknown_tail_return: bool,
     /// Return node that leaves its function through the `finally` / `ensure`
     /// clause of an enclosing try.  It keeps one Seq edge into the clause's
     /// early-exit copy instead of the usual edge to the function exit, and
@@ -502,6 +523,9 @@ pub struct NodeInfo {
     /// a Rust format-macro sink, so non-format nodes are unperturbed.
     #[serde(default)]
     pub format_macro_method_idents: Vec<String>,
+    /// Direct standard format macro with a plain placeholder and one named operand.
+    #[serde(default)]
+    pub plain_rust_format_macro: bool,
 
     /// Go map-membership lookup bound to a boolean result: `_, ok := m[k]`,
     /// `v, ok := m[k]`, or `ok := m[k]` on a `map[K]bool`.  Lets the taint
@@ -620,6 +644,18 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
+        self.taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Source(c) if c.contains(Cap::NOSQL_QUERY)))
+            && self
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|n| roles.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+    }
+
     /// Byte span of the *labeled* sub-expression in this CFG node.
     ///
     /// When `find_classifiable_inner_call` found the source/sink/sanitizer
