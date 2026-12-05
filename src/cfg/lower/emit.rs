@@ -77,16 +77,59 @@ pub(in crate::cfg) fn split_rmw_call(
     ast: Node,
     lang: &str,
     code: &[u8],
+    analysis_rules: Option<&LangAnalysisRules>,
 ) -> NodeIndex {
     let Some(rmw) = rmw_statement(ast, lang) else {
-        if lang == "rust"
-            && let Some(write) = rust_string_mutation::writeback(ast, code)
-        {
-            let next = g.add_node(NodeInfo {
-                ast: g[call_node].ast.clone(),
-                ..write
-            });
-            connect_all(g, &[call_node], next, EdgeKind::Seq);
+        if lang == "rust" {
+            let mut next = call_node;
+            for write in rust_string_mutation::define_fields(ast) {
+                let node = g.add_node(NodeInfo {
+                    ast: g[call_node].ast.clone(),
+                    ..write
+                });
+                connect_all(g, &[next], node, EdgeKind::Seq);
+                next = node;
+            }
+            if let Some((mut write, arg)) = rust_string_mutation::writeback(ast) {
+                let destination = g[call_node].taint.defines.take();
+                if let Some(arg) = arg {
+                    let function = g[call_node].ast.enclosing_func.clone();
+                    let ordinal = g[call_node].call.call_ordinal;
+                    let eval = push_node(
+                        g,
+                        StmtKind::Call,
+                        arg,
+                        lang,
+                        code,
+                        function.as_deref(),
+                        ordinal,
+                        analysis_rules,
+                    );
+                    connect_all(g, &[next], eval, EdgeKind::Seq);
+                    next = eval;
+                    write.rmw_rhs_from_pred = true;
+                }
+                let node = g.add_node(NodeInfo {
+                    ast: g[call_node].ast.clone(),
+                    ..write
+                });
+                connect_all(g, &[next], node, EdgeKind::Seq);
+                next = node;
+                if let Some(name) = destination {
+                    let unit = g.add_node(NodeInfo {
+                        kind: StmtKind::Seq,
+                        ast: g[call_node].ast.clone(),
+                        taint: TaintMeta {
+                            defines: Some(name),
+                            const_text: Some("()".to_owned()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    connect_all(g, &[next], unit, EdgeKind::Seq);
+                    next = unit;
+                }
+            }
             return next;
         }
         return call_node;
@@ -740,5 +783,10 @@ pub(in crate::cfg) fn emit_call_node<'a>(
         }
     }
 
-    (n, false)
+    let exit = if lang == "rust" {
+        split_rmw_call(g, n, ast, lang, code, analysis_rules)
+    } else {
+        n
+    };
+    (exit, false)
 }

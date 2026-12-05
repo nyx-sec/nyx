@@ -827,6 +827,11 @@ pub(in crate::cfg) fn mark_constant_call_uses(bodies: &mut [BodyCfg], root: Node
             if (node.start_byte(), node.end_byte()) != (start, end) {
                 continue;
             }
+            if info.rmw_rhs_from_pred
+                && crate::cfg::rust_string_mutation::appends_constant(node, code, &functions)
+            {
+                info.rmw_rhs_from_pred = false;
+            }
             let Some((calls, names)) = uses_only_in_constant_calls(node, code, &functions) else {
                 continue;
             };

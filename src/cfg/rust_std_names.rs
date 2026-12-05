@@ -17,6 +17,8 @@ struct Names {
     match_methods_ambiguous: bool,
     match_glob_import: bool,
     opaque_redirect_scope: bool,
+    opaque_mutation_scope: bool,
+    has_string_mutation: bool,
 }
 
 thread_local! {
@@ -40,6 +42,11 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
     let mut pending = vec![root];
     while let Some(n) = pending.pop() {
         match n.fkind() {
+            "field_identifier" if !names.has_string_mutation => {
+                names.has_string_mutation = node_str(n, code).is_some_and(|s| {
+                    matches!(s.trim_start_matches("r#"), "clear" | "push" | "push_str")
+                });
+            }
             "use_declaration" => {
                 let mut bindings = Vec::new();
                 if let Some(arg) = n.child_by_field_name("argument") {
@@ -84,14 +91,19 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
             }
             // Item and statement macros can introduce traits or rebind a name.
             // An attribute can rewrite the checked code or remove the guard.
-            "attribute_item" | "inner_attribute_item" => names.opaque_redirect_scope = true,
+            "attribute_item" | "inner_attribute_item" => {
+                names.opaque_redirect_scope = true;
+                names.opaque_mutation_scope |= !builtin_derive(n, code);
+            }
             "macro_invocation" => {
-                names.opaque_redirect_scope |= n.parent().is_some_and(|parent| {
+                let opaque = n.parent().is_some_and(|parent| {
                     matches!(
                         parent.fkind(),
                         "source_file" | "declaration_list" | "block" | "expression_statement"
                     )
                 });
+                names.opaque_redirect_scope |= opaque;
+                names.opaque_mutation_scope |= opaque;
             }
             "extern_crate_declaration" => names.match_methods_ambiguous = true,
             "struct_item" | "enum_item" | "type_item" | "mod_item" | "trait_item"
@@ -122,7 +134,9 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
     names.command_import &= !command_rebound;
     names.fs_import &= !fs_rebound;
     let _restore = Restore(NAMES.replace(names));
-    super::rust_shell_words::with_helpers(root, code, build)
+    super::rust_string_mutation::with_scope(root, code, || {
+        super::rust_shell_words::with_helpers(root, code, build)
+    })
 }
 
 fn primitive(s: &str) -> bool {
@@ -134,6 +148,45 @@ fn primitive(s: &str) -> bool {
 
 pub(super) fn match_methods_available() -> bool {
     !NAMES.get().match_methods_ambiguous
+}
+
+fn builtin_derive(attr: Node, code: &[u8]) -> bool {
+    let Some(attribute) = attr.named_child(0) else {
+        return false;
+    };
+    let Some(name) = attribute.named_child(0) else {
+        return false;
+    };
+    let Some(args) = attribute.child_by_field_name("arguments") else {
+        return false;
+    };
+    name.fkind() == "identifier" && node_str(name, code) == Some("derive") && {
+        let mut c = args.walk();
+        args.children(&mut c).all(|n| {
+            n.is_extra()
+                || matches!(n.fkind(), "(" | ")" | ",")
+                || n.fkind() == "identifier"
+                    && matches!(
+                        node_str(n, code),
+                        Some(
+                            "Clone"
+                                | "Copy"
+                                | "Debug"
+                                | "Default"
+                                | "PartialEq"
+                                | "Eq"
+                                | "PartialOrd"
+                                | "Ord"
+                                | "Hash"
+                        )
+                    )
+        })
+    }
+}
+
+pub(super) fn string_methods_available() -> bool {
+    let names = NAMES.get();
+    names.has_string_mutation && !names.match_methods_ambiguous && !names.opaque_mutation_scope
 }
 
 pub(super) fn redirect_methods_available() -> bool {

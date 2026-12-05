@@ -3471,6 +3471,9 @@ pub(in crate::cfg) fn push_node<'a>(
         map_stores,
     });
 
+    if lang == "rust" {
+        rust_string_mutation::resolve_names(&mut g[idx], ast);
+    }
     debug!(
         target: "cfg",
         "node {} ← {:?} txt=`{}` span={:?} labels={:?}",

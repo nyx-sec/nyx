@@ -102,10 +102,10 @@ mod rust_receivers;
 mod rust_redirect_origin;
 mod rust_request;
 mod rust_shell_words;
-mod rust_string_mutation;
 pub(crate) mod rust_spawn;
 pub(crate) mod rust_sql_text;
 mod rust_std_names;
+mod rust_string_mutation;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
