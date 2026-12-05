@@ -1,3 +1,4 @@
+import { previewForFinding } from './sourceLocation';
 import type {
   FindingView,
   Evidence,
@@ -46,23 +47,13 @@ function formatEvidence(ev: Evidence, lang: string | undefined): string {
     if (ev.sink) {
       lines.push(`**Sink**: ${formatSpan(ev.sink, lang)}`);
     }
-    if (ev.source || ev.sink) {
-      if (!ev.guards || ev.guards.length === 0) {
-        lines.push(`**Guards**: none`);
-      } else {
-        lines.push(`**Guards**:`);
-        for (const g of ev.guards) {
-          lines.push(`- ${formatSpan(g, lang)}`);
-        }
-      }
-      if (!ev.sanitizers || ev.sanitizers.length === 0) {
-        lines.push(`**Sanitizers**: none`);
-      } else {
-        lines.push(`**Sanitizers**:`);
-        for (const s of ev.sanitizers) {
-          lines.push(`- ${formatSpan(s, lang)}`);
-        }
-      }
+    for (const [name, spans] of [
+      ['Guards', ev.guards],
+      ['Sanitizers', ev.sanitizers],
+    ] as const) {
+      if (!spans?.length) continue;
+      lines.push(`**${name}**:`);
+      for (const span of spans) lines.push(`- ${formatSpan(span, lang)}`);
     }
     if (ev.state) {
       const st = ev.state;
@@ -98,6 +89,7 @@ function formatFlow(steps: FlowStep[]): string {
 
 function formatCodeContext(
   cc: CodeContextView,
+  saved: boolean,
   lang: string | undefined,
 ): string {
   const width = String(cc.start_line + cc.lines.length - 1).length;
@@ -108,7 +100,7 @@ function formatCodeContext(
       return `${String(ln).padStart(width, ' ')}${marker} ${line}`;
     })
     .join('\n');
-  return `### Code context (lines ${cc.start_line}–${
+  return `### ${saved ? 'Saved snippet' : 'Working tree'} (lines ${cc.start_line}–${
     cc.start_line + cc.lines.length - 1
   }, highlight line ${cc.highlight_line})\n${fence(lang, body)}`;
 }
@@ -141,9 +133,8 @@ export function findingToMarkdown(f: FindingView): string {
     `- **Status**: ${f.status} | **Triage**: ${f.triage_state || 'open'}`,
   );
   meta.push(`- **Fingerprint**: \`${f.fingerprint}\``);
-  if (f.sanitizer_status) {
-    meta.push(`- **Sanitizer status**: ${f.sanitizer_status}`);
-  }
+  if (f.evidence?.symbolic)
+    meta.push(`- **Symbolic check**: ${f.evidence.symbolic.verdict}`);
   parts.push(meta.join('\n'));
 
   if (f.message) {
@@ -159,8 +150,9 @@ export function findingToMarkdown(f: FindingView): string {
     }
   }
 
-  if (f.code_context) {
-    parts.push(formatCodeContext(f.code_context, lang));
+  const preview = previewForFinding(f);
+  if (preview) {
+    parts.push(formatCodeContext(preview.context, preview.saved, lang));
   }
 
   if (f.labels && f.labels.length > 0) {
@@ -179,11 +171,8 @@ export function findingToMarkdown(f: FindingView): string {
     parts.push(`### Triage note\n${f.triage_note}`);
   }
 
-  if (
-    f.confidence &&
-    (f.rank_score != null || (f.rank_reason && f.rank_reason.length > 0))
-  ) {
-    const lines: string[] = ['### Confidence reasoning'];
+  if (f.rank_score != null || (f.rank_reason && f.rank_reason.length > 0)) {
+    const lines: string[] = ['### Queue priority'];
     if (f.rank_score != null) lines.push(`Score: ${f.rank_score.toFixed(1)}`);
     if (f.rank_reason && f.rank_reason.length > 0) {
       for (const [k, v] of f.rank_reason) lines.push(`- **${k}**: ${v}`);

@@ -271,10 +271,19 @@ fn classify_cpp(method: &str) -> Option<ContainerOp> {
 
 fn classify_rust(method: &str) -> Option<ContainerOp> {
     match method {
-        "push" | "insert" | "extend" => store(0),
-        "pop" | "first" | "last" | "iter" | "remove" => load(),
-        // vec.get(index), index at 0
-        "get" => load_indexed(0),
+        "push" | "extend" => store(0),
+        // `map.insert(key, value)` and `vec.insert(index, value)` take the
+        // value second; `set.insert(value)` has only the first.  A key read
+        // back through `keys()` carries its own taint, so both are stored.
+        "insert" => Some(ContainerOp::Store {
+            value_args: SmallVec::from_slice(&[0, 1]),
+            index_arg: Some(0),
+        }),
+        "pop" | "first" | "last" | "iter" => load(),
+        "values" | "keys" | "into_values" | "into_keys" | "into_iter" => load(),
+        // `get(k)` / `remove(k)` on a map or vector, and the synthetic
+        // `__index_get__` for `let x = &v[k];`.
+        "get" | "remove" | "__index_get__" => load_indexed(0),
         _ => None,
     }
 }

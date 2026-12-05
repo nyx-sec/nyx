@@ -101,7 +101,9 @@ fn maybe_collect_route(
 
     let mut middleware_calls: Vec<CallSite> = uses.get(&object_name).cloned().unwrap_or_default();
     middleware_calls.extend(
-        named_args[1..handler_idx]
+        named_args
+            .get(1..handler_idx)
+            .unwrap_or_default()
             .iter()
             .map(|middleware| call_site_from_node(*middleware, bytes)),
     );
@@ -115,4 +117,55 @@ fn maybe_collect_route(
         handler,
         middleware_calls,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_analysis::config::build_auth_rules;
+    use crate::auth_analysis::extract::common::collect_top_level_units;
+    use crate::utils::config::Config;
+    use tree_sitter::Parser;
+
+    fn run(src: &str) -> AuthorizationModel {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(
+                tree_sitter_javascript::LANGUAGE,
+            ))
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let bytes = src.as_bytes();
+        let rules = build_auth_rules(&Config::default(), "javascript");
+        let mut model = AuthorizationModel {
+            lang: "javascript".into(),
+            ..Default::default()
+        };
+        collect_top_level_units(tree.root_node(), bytes, &rules, &mut model);
+        KoaExtractor.extract(&tree, bytes, Path::new("routes.js"), &rules, &mut model);
+        model
+    }
+
+    #[test]
+    fn route_middleware_sits_between_path_and_handler() {
+        let model = run(r#"const Router = require('@koa/router');
+const router = new Router();
+router.get('/admin', requireAdmin, async (ctx) => { ctx.body = 'admin'; });
+router.get('/open', async (ctx) => { ctx.body = 'open'; });
+router.get();
+router.get('/no-handler');
+"#);
+        let routes: Vec<(&str, &[String])> = model
+            .routes
+            .iter()
+            .map(|r| (r.path.as_str(), r.middleware.as_slice()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("/admin", &["requireAdmin".to_string()][..]),
+                ("/open", &[][..]),
+            ]
+        );
+    }
 }

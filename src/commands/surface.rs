@@ -33,13 +33,15 @@ use crate::summary::GlobalSummaries;
 use crate::surface::{
     DataStoreKind, EdgeKind, EntryPoint, ExternalServiceKind, SurfaceMap, SurfaceNode,
     build::{SurfaceBuildInputs, SurfaceCoverage, build_surface_map_with_coverage},
+    risk::{RiskTier, assess_entry_risks},
 };
 use crate::utils::Config;
 use crate::utils::project::get_project_info;
 use crate::walk::spawn_file_walker;
+use console::style;
 use crossbeam_channel::TryRecvError;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,24 +61,37 @@ pub fn handle(
     database_dir: &Path,
     config: &Config,
 ) -> NyxResult<()> {
-    let scan_root = Path::new(path).canonicalize()?;
+    let scan_root = Path::new(path)
+        .canonicalize()
+        .map_err(|err| format!("could not open surface target {path}: {err}"))?;
     let (map, coverage) = if build_inline {
         let (m, c) = build_full_from_filesystem(&scan_root, config)?;
         (m, Some(c))
     } else {
         load_or_build(&scan_root, database_dir, config)?
     };
-    // Coverage goes to stderr so stdout stays clean for json / dot / svg
-    // consumers.  Only available when the map was built this run (a
-    // persisted map carries no coverage).
-    if let Some(cov) = &coverage {
-        eprint!("{}", render_coverage(cov));
+    // Keep provenance and coverage on stderr for machine-readable output.
+    if format != SurfaceFormat::Text {
+        if let Some(cov) = &coverage {
+            eprint!("{}", render_coverage(cov));
+        } else {
+            eprintln!(
+                "Surface map: {} nodes, {} edges from the last indexed scan (pass --build to rebuild from source)",
+                map.node_count(),
+                map.edge_count()
+            );
+        }
     }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     match format {
         SurfaceFormat::Text => {
-            out.write_all(render_text(&map, Some(&scan_root)).as_bytes())?;
+            let source = match (&coverage, build_inline) {
+                (Some(cov), true) => SurfaceSource::FullBuild(cov),
+                (Some(cov), false) => SurfaceSource::RouteProbes(cov),
+                (None, _) => SurfaceSource::Indexed,
+            };
+            out.write_all(render_text_report(&map, Some(&scan_root), Some(source)).as_bytes())?;
         }
         SurfaceFormat::Json => {
             let mut canon = map;
@@ -112,15 +127,6 @@ pub fn load_or_build(
         && let Ok(Some(map)) = idx.load_surface_map()
         && !map.nodes.is_empty()
     {
-        // Persisted map: no coverage to report.  Say where the data came
-        // from on stderr — a reviewer comparing the tree against freshly
-        // edited source needs to know it reflects the last indexed scan,
-        // not the working tree.
-        eprintln!(
-            "Surface map: {} nodes, {} edges from the last indexed scan (pass --build to rebuild from source)",
-            map.node_count(),
-            map.edge_count()
-        );
         return Ok((map, None));
     }
     let (map, cov) = build_from_filesystem(scan_root, config)?;
@@ -197,55 +203,111 @@ fn render_coverage(cov: &SurfaceCoverage) -> String {
 fn build_summaries_inline(files: &[PathBuf], scan_root: &Path, config: &Config) -> GlobalSummaries {
     let root_str = scan_root.to_string_lossy().into_owned();
     let mg = config.module_graph.as_deref();
-    files
-        .par_iter()
-        .fold(GlobalSummaries::new, |mut local_gs, path| {
-            let Ok(bytes) = std::fs::read(path) else {
-                return local_gs;
-            };
-            let Ok((
-                func_summaries,
-                ssa_summaries,
-                ssa_bodies,
-                auth_summaries,
-                cross_pkg,
-                caller_scope_facts,
-                router_facts,
-            )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
-            else {
-                return local_gs;
-            };
-            for s in func_summaries {
-                let key = s.func_key_with_resolver(Some(&root_str), mg);
-                local_gs.insert(key, s);
-            }
-            for (key, ssa_sum) in ssa_summaries {
-                local_gs.insert_ssa(key, ssa_sum);
-            }
-            for (key, body) in ssa_bodies {
-                local_gs.insert_body(key, body);
-            }
-            for (key, auth_sum) in auth_summaries {
-                local_gs.insert_auth(key, auth_sum);
-            }
-            if let Some((ns, map)) = cross_pkg {
-                local_gs.insert_cross_package_imports(ns, map);
-            }
-            // Fold the cross-file authorization facts into the same
-            // accumulator: the surface pass builds a real `GlobalSummaries`,
-            // and `merge` carries both fact sets through the rayon reduce.
-            for edge in caller_scope_facts {
-                local_gs.fold_caller_scope_edge(edge);
-            }
-            if let Some((module_id, facts)) = router_facts {
-                local_gs.insert_router_facts(module_id, facts);
-            }
-            local_gs
-        })
-        .reduce(GlobalSummaries::new, |mut a, b| {
-            a.merge(b);
-            a
-        })
+    #[cfg(feature = "dynamic")]
+    {
+        files
+            .par_iter()
+            .fold(GlobalSummaries::new, |mut local_gs, path| {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return local_gs;
+                };
+                let Ok((
+                    func_summaries,
+                    ssa_summaries,
+                    ssa_bodies,
+                    auth_summaries,
+                    cross_pkg,
+                    caller_scope_facts,
+                    router_facts,
+                )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
+                else {
+                    return local_gs;
+                };
+                for s in func_summaries {
+                    let key = s.func_key_with_resolver(Some(&root_str), mg);
+                    local_gs.insert(key, s);
+                }
+                for (key, ssa_sum) in ssa_summaries {
+                    local_gs.insert_ssa(key, ssa_sum);
+                }
+                for (key, body) in ssa_bodies {
+                    local_gs.insert_body(key, body);
+                }
+                for (key, auth_sum) in auth_summaries {
+                    local_gs.insert_auth(key, auth_sum);
+                }
+                if let Some((ns, map)) = cross_pkg {
+                    local_gs.insert_cross_package_imports(ns, map);
+                }
+                // Fold the cross-file authorization facts into the same
+                // accumulator: the surface pass builds a real `GlobalSummaries`,
+                // and `merge` carries both fact sets through the rayon reduce.
+                for edge in caller_scope_facts {
+                    local_gs.fold_caller_scope_edge(edge);
+                }
+                if let Some((module_id, facts)) = router_facts {
+                    local_gs.insert_router_facts(module_id, facts);
+                }
+                local_gs
+            })
+            .reduce(GlobalSummaries::new, |mut a, b| {
+                a.merge(b);
+                a
+            })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        files
+            .par_iter()
+            .fold(GlobalSummaries::new, |mut local_gs, path| {
+                let Ok(bytes) = std::fs::read(path) else {
+                    return local_gs;
+                };
+                let Ok((
+                    func_summaries,
+                    ssa_summaries,
+                    ssa_bodies,
+                    auth_summaries,
+                    cross_pkg,
+                    caller_scope_facts,
+                    router_facts,
+                )) = extract_all_summaries_from_bytes(&bytes, path, config, Some(scan_root))
+                else {
+                    return local_gs;
+                };
+                for s in func_summaries {
+                    let key = s.func_key_with_resolver(Some(&root_str), mg);
+                    local_gs.insert(key, s);
+                }
+                for (key, ssa_sum) in ssa_summaries {
+                    local_gs.insert_ssa(key, ssa_sum);
+                }
+                for (key, body) in ssa_bodies {
+                    local_gs.insert_scan_body(key, body);
+                }
+                for (key, auth_sum) in auth_summaries {
+                    local_gs.insert_auth(key, auth_sum);
+                }
+                if let Some((ns, map)) = cross_pkg {
+                    local_gs.insert_cross_package_imports(ns, map);
+                }
+                // Fold the cross-file authorization facts into the same
+                // accumulator: the surface pass builds a real `GlobalSummaries`,
+                // and `merge` carries both fact sets through the rayon reduce.
+                for edge in caller_scope_facts {
+                    local_gs.fold_caller_scope_edge(edge);
+                }
+                if let Some((module_id, facts)) = router_facts {
+                    local_gs.insert_router_facts(module_id, facts);
+                }
+                local_gs
+            })
+            .reduce(GlobalSummaries::new, |mut a, b| {
+                a.merge(b);
+                a
+            })
+    }
 }
 
 fn collect_files(root: &Path, config: &Config) -> NyxResult<Vec<PathBuf>> {
@@ -267,212 +329,231 @@ fn collect_files(root: &Path, config: &Config) -> NyxResult<Vec<PathBuf>> {
 
 // Text rendering
 
-/// Produce a human-readable tree.  Files appear as top-level headers;
-/// each entry-point sits under its host file with its reach summary
-/// (`Reaches: …`).  Data stores / external services / dangerous locals
-/// that no entry-point reaches are grouped under a trailing "Unreached"
-/// section so a reviewer notices orphaned attack surface.
+enum SurfaceSource<'a> {
+    Indexed,
+    RouteProbes(&'a SurfaceCoverage),
+    FullBuild(&'a SurfaceCoverage),
+}
+
+/// Render the inventory for callers that already have a surface map.
 pub fn render_text(map: &SurfaceMap, scan_root: Option<&Path>) -> String {
-    let mut out = String::new();
+    render_text_report(map, scan_root, None)
+}
+
+fn render_text_report(
+    map: &SurfaceMap,
+    scan_root: Option<&Path>,
+    source: Option<SurfaceSource<'_>>,
+) -> String {
+    let mut out = format!("{}", style("Surface map").bold());
     if let Some(root) = scan_root {
-        out.push_str(&format!("Surface map for {}\n", root.display()));
-    } else {
-        out.push_str("Surface map\n");
+        out.push_str(&format!("  {}", root.display()));
     }
+    out.push('\n');
+    let route_probes_only = matches!(source, Some(SurfaceSource::RouteProbes(_)));
+    if let Some(source) = source {
+        let (provenance, coverage) = match source {
+            SurfaceSource::Indexed => ("Last indexed scan", "Unavailable for indexed maps".into()),
+            SurfaceSource::RouteProbes(cov) => (
+                "Current source (entry points only)",
+                render_text_coverage(cov),
+            ),
+            SurfaceSource::FullBuild(cov) => {
+                ("Current source (full build)", render_text_coverage(cov))
+            }
+        };
+        out.push_str(&format!(
+            "  Source     {provenance}\n  Coverage   {coverage}\n"
+        ));
+    }
+
     let entry_count = count_kind(map, |n| matches!(n, SurfaceNode::EntryPoint(_)));
-    let ds_count = count_kind(map, |n| matches!(n, SurfaceNode::DataStore(_)));
-    let es_count = count_kind(map, |n| matches!(n, SurfaceNode::ExternalService(_)));
-    let dl_count = count_kind(map, |n| matches!(n, SurfaceNode::DangerousLocal(_)));
     out.push_str(&format!(
-        "  {} {}, {} {}, {} {}, {} {}\n\n",
+        "  Inventory  {} {}",
         entry_count,
-        plural(entry_count, "entry-point", "entry-points"),
-        ds_count,
-        plural(ds_count, "data store", "data stores"),
-        es_count,
-        plural(es_count, "external service", "external services"),
-        dl_count,
-        plural(dl_count, "dangerous local", "dangerous locals"),
+        plural(entry_count, "entry point", "entry points"),
     ));
+    if !route_probes_only {
+        let ds_count = count_kind(map, |n| matches!(n, SurfaceNode::DataStore(_)));
+        let es_count = count_kind(map, |n| matches!(n, SurfaceNode::ExternalService(_)));
+        let dl_count = count_kind(map, |n| matches!(n, SurfaceNode::DangerousLocal(_)));
+        out.push_str(&format!(
+            " · {} {} · {} {} · {} {}",
+            ds_count,
+            plural(ds_count, "data store", "data stores"),
+            es_count,
+            plural(es_count, "external service", "external services"),
+            dl_count,
+            plural(dl_count, "dangerous local", "dangerous locals"),
+        ));
+    }
+    out.push('\n');
 
     if map.nodes.is_empty() {
-        out.push_str("  (no entry-points or sinks detected)\n");
+        out.push_str(if route_probes_only {
+            "\nNo entry points detected.\n"
+        } else {
+            "\nNo entry points or sinks detected.\n"
+        });
         return out;
     }
 
-    // Risk banner: the highest-risk entry-points first, so a reviewer
-    // sees "what should I look at" before the per-file inventory.
-    let risks = crate::surface::risk::assess_entry_risks(map);
-    let risk_by_idx: std::collections::HashMap<usize, &crate::surface::risk::EntryRisk> =
-        risks.iter().map(|r| (r.entry_idx, r)).collect();
-    let top: Vec<&crate::surface::risk::EntryRisk> = risks
+    let risks = assess_entry_risks(map);
+    let risk_by_idx: HashMap<_, _> = risks
         .iter()
-        .filter(|r| r.tier >= crate::surface::risk::RiskTier::Medium)
-        .take(10)
+        .map(|risk| (risk.entry_idx, risk.tier))
         .collect();
-    if !top.is_empty() {
-        out.push_str("Top risk entry-points\n");
-        for r in &top {
-            let Some(SurfaceNode::EntryPoint(ep)) = map.nodes.get(r.entry_idx) else {
+    let mut top = risks
+        .iter()
+        .filter(|risk| risk.tier >= RiskTier::Medium)
+        .take(10)
+        .peekable();
+    if top.peek().is_some() {
+        out.push_str(&format!(
+            "\n{}\n",
+            style("Highest-risk entry points").cyan().bold()
+        ));
+        for risk in top {
+            let SurfaceNode::EntryPoint(ep) = &map.nodes[risk.entry_idx] else {
                 continue;
             };
             out.push_str(&format!(
-                "  [{}] {} {} ({:?}) — {} [{}:{}]\n",
-                r.tier.tag(),
+                "  {}  {} {}  {}:{}\n    {}\n",
+                risk_label(risk.tier),
                 method_str(ep.method),
                 ep.route,
-                ep.framework,
-                r.factors.join(", "),
                 ep.location.file,
-                ep.location.line
+                ep.location.line,
+                risk.factors.join(" · "),
             ));
         }
-        out.push('\n');
     }
 
-    let mut by_file: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (idx, node) in map.nodes.iter().enumerate() {
-        by_file
-            .entry(node.location().file.as_str())
-            .or_default()
-            .push(idx);
-    }
-
-    let mut reached: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    for edge in &map.edges {
-        if edge.kind.is_reach_like() {
-            reached.insert(edge.to);
+    let mut reached = HashSet::new();
+    let mut reach_by_entry: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for edge in map.edges.iter().filter(|edge| edge.kind.is_reach_like()) {
+        let (from, to) = (edge.from as usize, edge.to as usize);
+        if matches!(map.nodes.get(from), Some(SurfaceNode::EntryPoint(_))) && to < map.nodes.len() {
+            // A read-write store can have two edges to the same destination.
+            reach_by_entry.entry(from).or_default().insert(to);
+            reached.insert(to);
         }
     }
 
-    for (file, indices) in &by_file {
-        out.push_str(&format!("{file}\n"));
-        let entry_indices: Vec<usize> = indices
-            .iter()
-            .copied()
-            .filter(|i| matches!(map.nodes[*i], SurfaceNode::EntryPoint(_)))
-            .collect();
-        if !entry_indices.is_empty() {
-            for &ei in &entry_indices {
-                let SurfaceNode::EntryPoint(ep) = &map.nodes[ei] else {
-                    continue;
-                };
-                render_entry_point(&mut out, ep, ei as u32, map, risk_by_idx.get(&ei).copied());
+    let mut by_file: BTreeMap<&str, Vec<(usize, &EntryPoint)>> = BTreeMap::new();
+    let mut unreached = Vec::new();
+    for (idx, node) in map.nodes.iter().enumerate() {
+        match node {
+            SurfaceNode::EntryPoint(ep) => {
+                by_file
+                    .entry(&ep.location.file)
+                    .or_default()
+                    .push((idx, ep));
+            }
+            _ if !reached.contains(&idx) => unreached.push(node),
+            _ => {}
+        }
+    }
+
+    if !by_file.is_empty() {
+        out.push_str(&format!("\n{}\n", style("Entry points").cyan().bold()));
+        for (file, entries) in by_file {
+            out.push_str(&format!("  {}\n", style(file).bold()));
+            for (idx, ep) in entries {
+                let mut destinations: Vec<&SurfaceNode> = reach_by_entry
+                    .get(&idx)
+                    .into_iter()
+                    .flatten()
+                    .map(|&to| &map.nodes[to])
+                    .collect();
+                destinations.sort_by(|a, b| a.location().cmp(b.location()));
+                render_entry_point(
+                    &mut out,
+                    ep,
+                    risk_by_idx.get(&idx).copied().unwrap_or(RiskTier::Low),
+                    &destinations,
+                );
             }
         }
-        for &i in indices {
-            match &map.nodes[i] {
-                SurfaceNode::DataStore(_)
-                | SurfaceNode::ExternalService(_)
-                | SurfaceNode::DangerousLocal(_) => {
-                    if !entry_indices.is_empty() {
-                        continue;
-                    }
-                    if reached.contains(&(i as u32)) {
-                        continue;
-                    }
-                    render_node_line(&mut out, &map.nodes[i], "  ");
-                }
-                _ => {}
-            }
-        }
-        out.push('\n');
     }
 
-    // Orphans: destinations that no entry-point reaches.
-    let mut orphans: Vec<usize> = Vec::new();
-    for (idx, node) in map.nodes.iter().enumerate() {
-        if matches!(node, SurfaceNode::EntryPoint(_)) {
-            continue;
-        }
-        if reached.contains(&(idx as u32)) {
-            continue;
-        }
-        // Already printed under host file when there were no entry-points;
-        // suppress to avoid duplication.
-        let host_has_entries = by_file
-            .get(node.location().file.as_str())
-            .map(|v| {
-                v.iter()
-                    .any(|&j| matches!(map.nodes[j], SurfaceNode::EntryPoint(_)))
-            })
-            .unwrap_or(false);
-        if !host_has_entries {
-            continue;
-        }
-        orphans.push(idx);
-    }
-    if !orphans.is_empty() {
-        out.push_str("Unreached surface\n");
-        for idx in orphans {
-            render_node_line(&mut out, &map.nodes[idx], "  ");
+    if !unreached.is_empty() {
+        out.push_str(&format!("\n{}\n", style("Unreached surface").cyan().bold()));
+        for node in unreached {
+            render_node_line(&mut out, node, "  ");
         }
     }
     out
 }
 
+fn render_text_coverage(cov: &SurfaceCoverage) -> String {
+    let mut details = vec![
+        format!(
+            "{} {} scanned",
+            cov.files_total,
+            plural(cov.files_total, "file", "files")
+        ),
+        format!("{} supported", cov.files_supported),
+        format!("{} parsed", cov.files_parsed),
+        format!("{} with entry points", cov.files_with_entry_points),
+    ];
+    for (count, label) in [
+        (cov.files_unsupported, "unsupported"),
+        (cov.files_parse_failed, "unparsed"),
+        (cov.files_unreadable, "unreadable"),
+    ] {
+        if count > 0 {
+            details.push(format!("{count} {label}"));
+        }
+    }
+    details.join(" · ")
+}
+
+fn risk_label(tier: RiskTier) -> console::StyledObject<String> {
+    let label = style(tier.tag().to_uppercase()).bold();
+    match tier {
+        RiskTier::Critical | RiskTier::High => label.red(),
+        RiskTier::Medium => label.yellow(),
+        RiskTier::Low => label,
+    }
+}
+
 fn render_entry_point(
     out: &mut String,
     ep: &EntryPoint,
-    ep_idx: u32,
-    map: &SurfaceMap,
-    risk: Option<&crate::surface::risk::EntryRisk>,
+    risk: RiskTier,
+    destinations: &[&SurfaceNode],
 ) {
-    let auth = if ep.auth_required { " [auth]" } else { "" };
-    // Only Medium and above gets a tag — every line reading `[low]`
-    // would be noise, absence of a tag *is* the low signal.
-    let risk_tag = risk
-        .filter(|r| r.tier >= crate::surface::risk::RiskTier::Medium)
-        .map(|r| format!(" [risk: {}]", r.tier.tag()))
-        .unwrap_or_default();
     out.push_str(&format!(
-        "  {} {} ({:?}){}{}\n",
-        method_str(ep.method),
-        ep.route,
+        "    {}  {:?} · line {}",
+        style(format!("{} {}", method_str(ep.method), ep.route)).bold(),
         ep.framework,
-        auth,
-        risk_tag
+        ep.location.line,
     ));
-    out.push_str(&format!(
-        "    handler: {} at {}:{}\n",
-        ep.handler_name, ep.handler_location.file, ep.handler_location.line
-    ));
-    // Dedupe destinations: a read-write data store carries both a
-    // ReadsFrom and a WritesTo edge to the same node — one line each
-    // would print the store twice.
-    let mut to_indices: Vec<u32> = map
-        .edges
-        .iter()
-        .filter(|e| e.from == ep_idx && e.kind.is_reach_like())
-        .map(|e| e.to)
-        .collect();
-    to_indices.sort_unstable();
-    to_indices.dedup();
-    let mut reached: Vec<&SurfaceNode> = to_indices
-        .iter()
-        .filter_map(|&i| map.nodes.get(i as usize))
-        .collect();
-    reached.sort_by(|a, b| a.location().cmp(b.location()));
-    if reached.is_empty() {
-        out.push_str("    reaches: (none)\n");
-        return;
+    if ep.auth_required {
+        out.push_str(" · auth required");
     }
-    out.push_str("    reaches:\n");
-    for node in reached {
-        render_node_line(out, node, "      - ");
+    if risk >= RiskTier::Medium {
+        out.push_str(&format!(" · {} risk", risk_label(risk)));
+    }
+    out.push_str(&format!(
+        "\n      Handler  {}  {}:{}\n",
+        ep.handler_name, ep.handler_location.file, ep.handler_location.line,
+    ));
+    if !destinations.is_empty() {
+        out.push_str("      Reaches\n");
+        for node in destinations {
+            render_node_line(out, node, "        - ");
+        }
     }
 }
 
 fn render_node_line(out: &mut String, node: &SurfaceNode, prefix: &str) {
-    match node {
-        SurfaceNode::EntryPoint(ep) => {
-            out.push_str(&format!(
-                "{prefix}entry {} {} ({:?})\n",
-                method_str(ep.method),
-                ep.route,
-                ep.framework
-            ));
-        }
+    let (label, kind) = match node {
+        SurfaceNode::EntryPoint(ep) => (
+            format!("{} {}", method_str(ep.method), ep.route),
+            format!("{:?} entry point", ep.framework),
+        ),
         SurfaceNode::DataStore(ds) => {
             let access = match ds.access {
                 crate::surface::AccessMode::Read => ", read",
@@ -480,36 +561,34 @@ fn render_node_line(out: &mut String, node: &SurfaceNode, prefix: &str) {
                 crate::surface::AccessMode::ReadWrite => ", read-write",
                 crate::surface::AccessMode::Unknown => "",
             };
-            out.push_str(&format!(
-                "{prefix}data-store ({}{}): {} [{}:{}]\n",
-                ds_kind_str(ds.kind),
-                access,
-                ds.label,
-                ds.location.file,
-                ds.location.line
-            ));
+            (
+                ds.label.clone(),
+                format!("data store ({}{access})", ds_kind_str(ds.kind)),
+            )
         }
-        SurfaceNode::ExternalService(es) => {
-            out.push_str(&format!(
-                "{prefix}external ({}): {} [{}:{}]\n",
-                es_kind_str(es.kind),
-                es.label,
-                es.location.file,
-                es.location.line
-            ));
-        }
+        SurfaceNode::ExternalService(es) => (
+            es.label.clone(),
+            format!("external service ({})", es_kind_str(es.kind)),
+        ),
         SurfaceNode::DangerousLocal(dl) => {
             let caps = if dl.label.is_empty() {
                 crate::surface::cap_label_string(dl.cap_bits)
             } else {
                 dl.label.clone()
             };
-            out.push_str(&format!(
-                "{prefix}dangerous ({}): {} [{}:{}]\n",
-                caps, dl.function_name, dl.location.file, dl.location.line
-            ));
+            (
+                dl.function_name.clone(),
+                format!("dangerous local ({caps})"),
+            )
         }
-    }
+    };
+    let location = node.location();
+    out.push_str(&format!(
+        "{prefix}{}  {kind} · {}:{}\n",
+        style(label).bold(),
+        location.file,
+        location.line,
+    ));
 }
 
 fn count_kind<F: Fn(&SurfaceNode) -> bool>(map: &SurfaceMap, f: F) -> usize {
@@ -696,8 +775,8 @@ mod tests {
         let m = flask_fixture_map();
         let text = render_text(&m, None);
         assert!(text.contains("GET /users"));
-        assert!(text.contains("handler: list_users"));
-        assert!(text.contains("app.py"));
+        assert!(text.contains("Handler  list_users  app.py:6"));
+        assert!(!text.contains("Reaches"));
     }
 
     #[test]
@@ -729,7 +808,7 @@ mod tests {
         let mut m = flask_fixture_map();
         m.nodes.push(SurfaceNode::DangerousLocal(
             crate::surface::DangerousLocal {
-                location: SourceLocation::new("app.py", 12, 1),
+                location: SourceLocation::new("handlers.py", 12, 1),
                 function_name: "eval".into(),
                 cap_bits: crate::labels::Cap::CODE_EXEC.bits(),
                 label: "code-exec".into(),
@@ -752,10 +831,24 @@ mod tests {
             to: dl_idx,
             kind: EdgeKind::Reaches,
         });
+        m.nodes.push(SurfaceNode::DangerousLocal(
+            crate::surface::DangerousLocal {
+                location: SourceLocation::new("unused.py", 3, 1),
+                function_name: "unused_helper".into(),
+                cap_bits: crate::labels::Cap::CODE_EXEC.bits(),
+                label: "code-exec".into(),
+            },
+        ));
         m.canonicalize();
         let text = render_text(&m, None);
-        assert!(text.contains("reaches:"));
-        assert!(text.contains("dangerous (code-exec): eval"));
+        let text = console::strip_ansi_codes(&text);
+        assert!(text.contains(
+            "      Reaches\n        - eval  dangerous local (code-exec) · handlers.py:12"
+        ));
+        assert!(!text.lines().any(|line| line.trim() == "handlers.py"));
+        assert!(text.contains(
+            "\nUnreached surface\n  unused_helper  dangerous local (code-exec) · unused.py:3"
+        ));
     }
 
     #[test]

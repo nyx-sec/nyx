@@ -6,11 +6,13 @@
 use crate::chain::finding::ChainFinding;
 use crate::commands::scan::{Diag, SuppressionStats};
 use crate::patterns::Severity;
-use console::style;
+use console::{measure_text_width, style};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Default maximum line width when terminal size is unknown.
 const DEFAULT_WIDTH: usize = 100;
+const DETAIL_COLOR: u8 = 243;
 
 //  Public API
 
@@ -28,11 +30,21 @@ pub fn render_console(
     suppression_stats: Option<&SuppressionStats>,
     chains: &[ChainFinding],
 ) -> String {
+    render_console_with_root(diags, project_name, suppression_stats, chains, None)
+}
+
+pub(crate) fn render_console_with_root(
+    diags: &[Diag],
+    project_name: &str,
+    suppression_stats: Option<&SuppressionStats>,
+    chains: &[ChainFinding],
+    scan_root: Option<&Path>,
+) -> String {
     let width = terminal_width();
     let mut out = String::new();
 
     if !chains.is_empty() {
-        out.push_str(&render_chains(chains, width));
+        out.push_str(&render_chains(chains, scan_root));
     }
 
     let mut grouped: BTreeMap<&str, Vec<&Diag>> = BTreeMap::new();
@@ -41,90 +53,108 @@ pub fn render_console(
     }
 
     for (path, issues) in &grouped {
-        // File path header, dim blue, never brighter than severity.
-        out.push_str(&format!("{}\n", style(path).blue().dim().underlined()));
+        let path = console_path(path, scan_root);
+        out.push_str(&format!("{}\n", style(path.display()).cyan().bold()));
         for d in issues {
-            out.push_str(&render_diag(d, width));
+            out.push_str(&render_diag(d, width, scan_root));
             out.push('\n'); // blank line between findings
         }
     }
 
-    let dynamic_summary = crate::commands::scan::DynamicVerificationSummary::from_diags(diags);
-    if !dynamic_summary.is_empty() {
-        out.push_str(&format!(
-            "{} {}\n\n",
-            style("Dynamic verification:").cyan().bold(),
-            style(crate::commands::scan::format_dynamic_verification_summary(
-                &dynamic_summary
-            ))
-            .dim()
-        ));
-    }
-
-    let inactive_count = diags
+    let (mut high, mut medium, mut low) = (0, 0, 0);
+    for diag in diags
         .iter()
-        .filter(|d| crate::commands::scan::is_inactive_for_cli(d))
-        .count();
-    let active_count = diags.len() - inactive_count;
-
-    if inactive_count > 0 {
-        out.push_str(&format!(
-            "{} '{}' generated {} {} ({} suppressed/triaged).\n\n",
-            style("warning").yellow().bold(),
-            style(project_name).white().bold(),
-            style(active_count).bold(),
-            if active_count == 1 { "issue" } else { "issues" },
-            inactive_count,
-        ));
-    } else {
-        out.push_str(&format!(
-            "{} '{}' generated {} {}.\n\n",
-            style("warning").yellow().bold(),
-            style(project_name).white().bold(),
-            style(diags.len()).bold(),
-            if diags.len() == 1 { "issue" } else { "issues" },
-        ));
+        .filter(|d| !crate::commands::scan::is_inactive_for_cli(d))
+    {
+        match diag.severity {
+            Severity::High => high += 1,
+            Severity::Medium => medium += 1,
+            Severity::Low => low += 1,
+        }
     }
-
-    // ── Suppression footer ─────────────────────────────────────────────
-    if let Some(stats) = suppression_stats {
-        let total = stats.total_suppressed();
-        if total > 0 {
+    let active_count = high + medium + low;
+    let inactive_count = diags.len() - active_count;
+    let noun = if active_count == 1 { "issue" } else { "issues" };
+    out.push_str(&format!(
+        "{} {active_count} {noun}",
+        style(format!("{project_name}:")).bold()
+    ));
+    for (count, label, severity) in [
+        (high, "high", Severity::High),
+        (medium, "medium", Severity::Medium),
+        (low, "low", Severity::Low),
+    ] {
+        if count > 0 {
             out.push_str(&format!(
-                "{}\n",
-                style(format!("Suppressed {total} LOW/Quality findings.")).dim()
-            ));
-            out.push_str(&format!("{}\n", style("Active filters:").dim()));
-            if !stats.include_quality {
-                out.push_str(&format!(
-                    "  {} {}\n",
-                    style("include_quality =").dim(),
-                    style("false").dim()
-                ));
-            }
-            out.push_str(&format!(
-                "  {} {}\n",
-                style("max_low =").dim(),
-                style(stats.max_low).dim()
-            ));
-            out.push_str(&format!(
-                "  {} {}\n",
-                style("max_low_per_file =").dim(),
-                style(stats.max_low_per_file).dim()
-            ));
-            out.push_str(&format!(
-                "  {} {}\n",
-                style("max_low_per_rule =").dim(),
-                style(stats.max_low_per_rule).dim()
-            ));
-            out.push_str(&format!(
-                "\n{}\n",
-                style("Use --include-quality, --max-low, or --all to adjust.").dim()
+                "  ·  {}",
+                severity_style(severity).apply_to(format!("{count} {label}"))
             ));
         }
     }
+    if !chains.is_empty() {
+        let count = chains.len();
+        let noun = if count == 1 { "chain" } else { "chains" };
+        out.push_str(&format!("  ·  {count} {noun}"));
+    }
+    if inactive_count > 0 {
+        out.push_str(&format!("  ·  {inactive_count} suppressed/triaged"));
+    }
+    out.push('\n');
+
+    let dynamic_summary = crate::commands::scan::DynamicVerificationSummary::from_diags(diags);
+    if !dynamic_summary.is_empty() {
+        let counts = [
+            (dynamic_summary.confirmed, "confirmed"),
+            (dynamic_summary.partially_confirmed, "partially confirmed"),
+            (dynamic_summary.not_confirmed, "not confirmed"),
+            (dynamic_summary.inconclusive, "inconclusive"),
+            (dynamic_summary.unsupported, "unsupported"),
+        ];
+        let parts: Vec<_> = counts
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect();
+        out.push_str(&format!(
+            "{} {}\n",
+            style("Verification totals:").bold(),
+            parts.join("  ·  ")
+        ));
+    }
+
+    if let Some(stats) = suppression_stats.filter(|stats| stats.total_suppressed() > 0) {
+        out.push_str(&format!(
+            "{}  ·  {} hidden",
+            style("Output filters").bold(),
+            stats.total_suppressed()
+        ));
+        for (count, cause) in [
+            (stats.quality_dropped, "quality"),
+            (stats.low_budget_dropped, "from low-severity limits"),
+            (stats.max_results_dropped, "from the result limit"),
+        ] {
+            if count > 0 {
+                out.push_str(&format!("  ·  {count} {cause}"));
+            }
+        }
+        if stats.max_results_dropped == 0 {
+            out.push_str("  ·  Show with --all");
+        }
+        out.push('\n');
+    }
 
     out
+}
+
+pub(crate) fn console_path<'a>(path: &'a str, scan_root: Option<&Path>) -> &'a Path {
+    let path = Path::new(path);
+    match scan_root.and_then(|root| path.strip_prefix(root).ok()) {
+        Some(relative) if relative.as_os_str().is_empty() => {
+            path.file_name().map(Path::new).unwrap_or(path)
+        }
+        Some(relative) => relative,
+        None => path,
+    }
 }
 
 /// Normalise a code snippet for display: collapse whitespace, join lines,
@@ -192,69 +222,24 @@ pub fn shorten_callee(s: &str) -> String {
 
 //  Welcome screen
 
-/// Render the branded welcome screen shown when `nyx` is invoked with no arguments.
+/// Render the welcome shown on stderr when `nyx` is invoked with no arguments.
 pub fn render_welcome() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let mut out = String::new();
-
-    out.push('\n');
-
-    for line in LOGO {
-        out.push_str(&format!(
-            "  {}\n",
-            style(line).true_color(46, 160, 103).bold()
-        ));
-    }
-
-    out.push_str(&format!(
-        "\n{}  {}\n",
-        style(format!("v{version}")).dim(),
-        style("static analysis engine").dim(),
-    ));
-    out.push_str(&format!(
-        "{}\n",
-        style("────────────────────────────────────────").dim()
-    ));
-    out.push('\n');
-
-    out.push_str(&format!("{}\n\n", style("Getting started").bold()));
-    for &(cmd, desc) in &[
+    let header = style(format!("nyx {version}")).cyan().bold().for_stderr();
+    let mut out = format!("{header}  ·  Static security scanner\n\n");
+    for (command, description) in [
         ("nyx scan", "Scan the current directory"),
+        #[cfg(feature = "serve")]
         ("nyx serve", "Start the web dashboard"),
-        ("nyx config show", "Show current configuration"),
+        ("nyx config show", "Show the current configuration"),
+        ("nyx --help", "List all commands"),
+        ("nyx <command> --help", "Show help for a command"),
     ] {
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style(format!("{cmd:<18}")).green(),
-            style(desc).dim(),
-        ));
+        let command = style(format!("{command:<20}")).bold().for_stderr();
+        out.push_str(&format!("  {command}  {description}\n"));
     }
-    out.push('\n');
-
-    out.push_str(&format!("{}\n\n", style("More help").bold()));
-    for &(cmd, desc) in &[
-        ("nyx --help", "All commands"),
-        ("nyx <command> --help", "Help for a specific command"),
-    ] {
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style(format!("{cmd:<22}")).white(),
-            style(desc).dim(),
-        ));
-    }
-    out.push('\n');
-
     out
 }
-
-const LOGO: &[&str] = &[
-    r"███╗   ██╗██╗   ██╗██╗  ██╗",
-    r"████╗  ██║╚██╗ ██╔╝╚██╗██╔╝",
-    r"██╔██╗ ██║ ╚████╔╝  ╚███╔╝",
-    r"██║╚██╗██║  ╚██╔╝   ██╔██╗",
-    r"██║ ╚████║   ██║   ██╔╝ ██╗",
-    r"╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝",
-];
 
 //  Internal rendering
 
@@ -264,13 +249,11 @@ const BODY_INDENT: usize = 6;
 /// Render the `Chains` header section.  Each chain is summarised on
 /// two lines: severity + impact + score header, then sink location +
 /// constituent count.
-fn render_chains(chains: &[ChainFinding], _width: usize) -> String {
+fn render_chains(chains: &[ChainFinding], scan_root: Option<&Path>) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{}\n",
-        style(format!("Chains ({})", chains.len()))
-            .bold()
-            .underlined()
+        style(format!("Chains ({})", chains.len())).cyan().bold()
     ));
     for c in chains {
         let sev = chain_severity_tag(c.severity);
@@ -285,18 +268,16 @@ fn render_chains(chains: &[ChainFinding], _width: usize) -> String {
         );
         out.push_str(&format!("{header}\n"));
         out.push_str(&format!(
-            "      {} {}:{}:{}\n",
-            style("sink:").dim(),
-            c.sink.file,
+            "      sink: {}:{}:{}\n",
+            console_path(&c.sink.file, scan_root).display(),
             c.sink.line,
             c.sink.col
         ));
         for m in &c.members {
             out.push_str(&format!(
-                "      {} {} {}:{}:{}\n",
-                style("via:").dim(),
-                style(&m.rule_id).dim(),
-                m.location.file,
+                "      via: {} {}:{}:{}\n",
+                m.rule_id,
+                console_path(&m.location.file, scan_root).display(),
                 m.location.line,
                 m.location.col
             ));
@@ -318,33 +299,45 @@ fn chain_severity_tag(s: crate::chain::finding::ChainSeverity) -> String {
         ),
         ChainSeverity::High => format!("{} {}", style("✖").red(), style("[HIGH]").red()),
         ChainSeverity::Medium => format!("{} {}", style("⚠").yellow(), style("[MEDIUM]").yellow()),
-        ChainSeverity::Low => format!("{} {}", style("●").dim(), style("[LOW]").dim()),
+        ChainSeverity::Low => severity_tag(Severity::Low),
     }
 }
 
 /// Render a single diagnostic block.
-fn render_diag(d: &Diag, width: usize) -> String {
+fn render_diag(d: &Diag, width: usize, scan_root: Option<&Path>) -> String {
     let mut out = String::new();
 
-    // ── Header line ──────────────────────────────────────────────────────
-    // Format: `  98:5  ⚠ [MEDIUM] taint-unsanitised-flow  (Score: 87, Confidence: Medium)`
-    let loc = format!("{}:{}", d.line, d.col);
     let sev = if d.suppressed {
-        format!("{} {}", style("○").dim(), style("[SUPPRESSED]").dim(),)
+        "○ [SUPPRESSED]".to_string()
     } else if crate::commands::scan::is_terminal_triage_state(&d.triage_state) {
         triage_state_tag(&d.triage_state)
     } else {
         severity_tag(d.severity)
     };
-    let meta_suffix = match (d.rank_score, d.confidence) {
-        (Some(s), Some(c)) => format!(
-            "  {}",
-            style(format!("(Score: {}, Confidence: {c})", s as u32)).dim()
-        ),
-        (Some(s), None) => format!("  {}", style(format!("(Score: {})", s as u32)).dim()),
-        (None, Some(c)) => format!("  {}", style(format!("(Confidence: {c})")).dim()),
-        (None, None) => String::new(),
+
+    let (title, show_rule) = if let Some(rollup) = &d.rollup {
+        (format!("{} ({} occurrences)", d.id, rollup.count), false)
+    } else if let Some(message) = d.message.as_deref().filter(|msg| !msg.trim().is_empty()) {
+        (capitalize_first(message.trim()), true)
+    } else {
+        (d.id.clone(), false)
     };
+    let title = wrap_text(&title, width, 3 + measure_text_width(&sev));
+    out.push_str(&format!("  {sev} {}\n", style(&title).bold()));
+
+    let indent_str = " ".repeat(BODY_INDENT);
+    let mut metadata = format!("{}:{}", d.line, d.col);
+    if show_rule {
+        metadata.push_str(&format!("  {}", d.id));
+    }
+    if let Some(score) = d.rank_score {
+        metadata.push_str(&format!("  ·  Score {}", score as u32));
+    }
+    if let Some(confidence) = d.confidence {
+        metadata.push_str(&format!("  ·  Confidence {confidence}"));
+    }
+    let metadata = wrap_text(&metadata, width, BODY_INDENT);
+
     // Engine provenance notes: show count + worst direction so a user
     // scanning the console can see "this finding is from capped analysis"
     // at a glance.  Direction tags ("under-report", "over-report", "bail")
@@ -399,48 +392,24 @@ fn render_diag(d: &Diag, width: usize) -> String {
         String::new()
     };
     out.push_str(&format!(
-        "  {}  {} {}{}{}{}{}\n",
-        style(&loc).dim(),
-        sev,
-        style(&d.id).dim(),
-        meta_suffix,
-        engine_notes_suffix,
-        alt_suffix,
-        triage_suffix,
+        "{indent_str}{}{engine_notes_suffix}{alt_suffix}{triage_suffix}\n",
+        style(&metadata).color256(DETAIL_COLOR),
     ));
 
-    // ── Rollup body ─────────────────────────────────────────────────────
-    let indent_str = " ".repeat(BODY_INDENT);
     if let Some(ref rollup) = d.rollup {
-        out.push_str(&format!(
-            "{indent_str}{} ({} occurrences)\n",
-            style(&d.id).dim(),
-            rollup.count
-        ));
         if !rollup.occurrences.is_empty() {
             let examples: Vec<String> = rollup
                 .occurrences
                 .iter()
                 .map(|loc| format!("{}:{}", loc.line, loc.col))
                 .collect();
-            out.push_str(&format!(
-                "{indent_str}{} {}\n",
-                style("Examples:").dim(),
-                style(examples.join(", ")).dim()
-            ));
+            out.push_str(&format!("{indent_str}Examples: {}\n", examples.join(", ")));
         }
         out.push_str(&format!(
-            "{indent_str}{}\n",
-            style(format!("Run: nyx scan --show-instances {}", d.id)).dim()
+            "{indent_str}Run: nyx scan --show-instances {}\n",
+            d.id
         ));
         return out;
-    }
-
-    // ── Message body ─────────────────────────────────────────────────────
-    if let Some(msg) = &d.message {
-        let capitalized = capitalize_first(msg);
-        let wrapped = wrap_text(&capitalized, width, BODY_INDENT);
-        out.push_str(&format!("{indent_str}{wrapped}\n"));
     }
 
     if !crate::commands::scan::is_default_triage_state(&d.triage_state) {
@@ -451,16 +420,11 @@ fn render_diag(d: &Diag, width: usize) -> String {
             format!(" — {}", d.triage_note)
         };
         let wrapped = wrap_text(&format!("{label}{note}"), width, BODY_INDENT + 8);
-        out.push_str(&format!(
-            "{indent_str}{} {}\n",
-            style("Triage:").dim(),
-            style(wrapped).dim(),
-        ));
+        out.push_str(&format!("{indent_str}Triage: {wrapped}\n"));
     }
 
     // ── Evidence labels (Source, Sink, Path guard) ───────────────────────
     if !d.labels.is_empty() {
-        out.push('\n');
         let max_label = d.labels.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
         let key_width = max_label + 1; // +1 for ':'
         for (label, value) in &d.labels {
@@ -469,33 +433,24 @@ fn render_diag(d: &Diag, width: usize) -> String {
             let wrapped_val = wrap_text(value, width, value_indent);
             if label == "Path guard" {
                 out.push_str(&format!(
-                    "{indent_str}{:<kw$} {}\n",
-                    style(&key_str).dim(),
+                    "{indent_str}{key_str:<key_width$} {}\n",
                     style(&wrapped_val).cyan(),
-                    kw = key_width,
                 ));
             } else {
                 out.push_str(&format!(
-                    "{indent_str}{:<kw$} {}\n",
-                    style(&key_str).dim(),
-                    wrapped_val,
-                    kw = key_width,
+                    "{indent_str}{key_str:<key_width$} {wrapped_val}\n",
                 ));
             }
         }
     } else if let Some(guard) = &d.guard_kind {
         out.push_str(&format!(
-            "{indent_str}{}  {}\n",
-            style("Path guard:").dim(),
+            "{indent_str}Path guard:  {}\n",
             style(guard).cyan(),
         ));
     }
 
     // ── State evidence (resource lifecycle / auth) ────────────────────
     if let Some(ev) = d.evidence.as_ref().and_then(|e| e.state.as_ref()) {
-        if d.labels.is_empty() && d.guard_kind.is_none() {
-            out.push('\n');
-        }
         let arrow = format!("[{} \u{2192} {}]", ev.from_state, ev.to_state);
         let subject_part = ev
             .subject
@@ -503,22 +458,19 @@ fn render_diag(d: &Diag, width: usize) -> String {
             .map(|s| format!("  subject: {s}"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{indent_str}{} {} {}{}\n",
-            style("State:").dim(),
-            style(&ev.machine).dim(),
+            "{indent_str}State: {} {}{subject_part}\n",
+            ev.machine,
             style(&arrow).cyan(),
-            style(&subject_part).dim(),
         ));
 
         // For leak rules, show acquisition location from evidence.sink
         if d.id == "state-resource-leak" || d.id == "state-resource-leak-possible" {
             if let Some(sink) = d.evidence.as_ref().and_then(|e| e.sink.as_ref()) {
                 out.push_str(&format!(
-                    "{indent_str}{} {}:{}:{}\n",
-                    style("Acquired:").dim(),
-                    style(&sink.path).dim(),
-                    style(sink.line).dim(),
-                    style(sink.col).dim(),
+                    "{indent_str}Acquired: {}:{}:{}\n",
+                    console_path(&sink.path, scan_root).display(),
+                    sink.line,
+                    sink.col,
                 ));
             }
         }
@@ -527,19 +479,16 @@ fn render_diag(d: &Diag, width: usize) -> String {
     // ── Remediation hint (state rules only) ─────────────────────────
     if let Some(hint) = state_remediation_hint(&d.id) {
         let wrapped = wrap_text(hint, width, BODY_INDENT + 6);
-        out.push_str(&format!(
-            "{indent_str}{} {}\n",
-            style("Hint:").dim(),
-            style(&wrapped).dim(),
-        ));
+        out.push_str(&format!("{indent_str}Hint: {wrapped}\n"));
     }
 
-    // ── Dynamic verification annotation ──────────────────────────────
-    if let Some(ev) = d.evidence.as_ref() {
-        if let Some(ref dv) = ev.dynamic_verdict {
-            let annotation = format_dynamic_verdict_annotation(dv);
-            out.push_str(&format!("{indent_str}{}\n", style(&annotation).dim()));
-        }
+    if let Some(verdict) = d.evidence.as_ref().and_then(|e| e.dynamic_verdict.as_ref()) {
+        let annotation = format!("Verification: {}", format_dynamic_verdict(verdict));
+        let annotation = wrap_text(&annotation, width, BODY_INDENT);
+        out.push_str(&format!(
+            "{indent_str}{}\n",
+            style(&annotation).color256(DETAIL_COLOR)
+        ));
     }
 
     out
@@ -571,26 +520,23 @@ fn state_remediation_hint(rule_id: &str) -> Option<&'static str> {
     }
 }
 
-/// Format a dynamic verification annotation line.
-///
-/// Spec §5.4: `[DYN: confirmed via {payload}]` / `[DYN: not confirmed]` /
-/// `[DYN: unsupported ({reason})]` / `[DYN: inconclusive ({reason})]`
-fn format_dynamic_verdict_annotation(dv: &crate::evidence::VerifyResult) -> String {
+/// Summarize the verification status. Structured output carries the detailed verdict.
+fn format_dynamic_verdict(dv: &crate::evidence::VerifyResult) -> String {
     use crate::evidence::VerifyStatus;
     match dv.status {
         VerifyStatus::Confirmed => {
             let pid = dv.triggered_payload.as_deref().unwrap_or("unknown");
-            format!("[DYN: confirmed via {pid}]")
+            format!("confirmed via {pid}")
         }
-        VerifyStatus::PartiallyConfirmed => "[DYN: partially confirmed (sink reached)]".to_string(),
-        VerifyStatus::NotConfirmed => "[DYN: not confirmed]".to_string(),
+        VerifyStatus::PartiallyConfirmed => "partially confirmed (sink reached)".to_string(),
+        VerifyStatus::NotConfirmed => "not confirmed".to_string(),
         VerifyStatus::Unsupported => {
             let reason = dv
                 .reason
                 .as_ref()
                 .map(format_unsupported_reason)
                 .unwrap_or_else(|| "unknown".to_string());
-            format!("[DYN: unsupported ({reason})]")
+            format!("unsupported ({reason})")
         }
         VerifyStatus::Inconclusive => {
             let reason = dv
@@ -603,7 +549,7 @@ fn format_dynamic_verdict_annotation(dv: &crate::evidence::VerifyResult) -> Stri
                         .map(|d| d.chars().take(40).collect())
                         .unwrap_or_else(|| "unknown".to_string())
                 });
-            format!("[DYN: inconclusive ({reason})]")
+            format!("inconclusive ({reason})")
         }
     }
 }
@@ -617,18 +563,14 @@ fn format_unsupported_reason(r: &crate::evidence::UnsupportedReason) -> String {
         UnsupportedReason::ConfidenceTooLow => "confidence too low".to_string(),
         UnsupportedReason::NoFlowSteps => "no flow steps".to_string(),
         UnsupportedReason::NoPayloadsForCap => "no payloads for cap".to_string(),
-        UnsupportedReason::SpecDerivationFailed => "spec derivation failed".to_string(),
+        UnsupportedReason::SpecDerivationFailed => {
+            "could not derive a verification harness".to_string()
+        }
         UnsupportedReason::RequiredFileRedactedForSecrets(_) => {
             "file redacted for secrets".to_string()
         }
         UnsupportedReason::LangUnsupported => "language not supported".to_string(),
-        UnsupportedReason::SoundOracleUnavailable { cap, lang, hint } => {
-            if hint.is_empty() {
-                format!("sound oracle unavailable ({cap:?}, {lang:?})")
-            } else {
-                format!("sound oracle unavailable ({cap:?}, {lang:?}): {hint}")
-            }
-        }
+        UnsupportedReason::SoundOracleUnavailable { .. } => "sound oracle unavailable".to_string(),
     }
 }
 
@@ -639,20 +581,13 @@ fn format_inconclusive_reason(r: &crate::evidence::InconclusiveReason) -> String
         InconclusiveReason::NonReproducible => "non-reproducible".to_string(),
         InconclusiveReason::BuildFailed => "build failed".to_string(),
         InconclusiveReason::SandboxError => "sandbox error".to_string(),
-        InconclusiveReason::SpecDerivationFailed { hint, .. } => {
-            if hint.is_empty() {
-                "spec derivation failed".to_string()
-            } else {
-                format!("spec derivation failed ({hint})")
-            }
+        InconclusiveReason::SpecDerivationFailed { .. } => {
+            "could not derive a verification harness".to_string()
         }
         InconclusiveReason::EntryKindUnsupported {
-            lang,
-            attempted,
-            supported,
-            ..
+            lang, attempted, ..
         } => {
-            format!("entry kind {attempted} unsupported for {lang:?} (supported: {supported:?})")
+            format!("entry kind {attempted} unsupported for {lang:?}")
         }
         InconclusiveReason::NoBenignControl => "no benign control payload".to_string(),
         InconclusiveReason::ReversedDifferential => "reversed differential".to_string(),
@@ -669,43 +604,34 @@ fn format_inconclusive_reason(r: &crate::evidence::InconclusiveReason) -> String
     }
 }
 
-/// Colored severity tag with icon. The tag is the visual anchor of each finding.
-///
-/// - HIGH:   bold red
-/// - MEDIUM: bold 208 (orange), distinct from yellow
-/// - LOW:    dim 67 (muted blue-gray)
-fn severity_tag(sev: Severity) -> String {
-    match sev {
-        Severity::High => format!(
-            "{} [{}]",
-            style("✖").red().bold(),
-            style("HIGH").red().bold(),
-        ),
-        Severity::Medium => format!(
-            "{} [{}]",
-            style("⚠").color256(208).bold(),
-            style("MEDIUM").color256(208).bold(),
-        ),
-        Severity::Low => format!(
-            "{} [{}]",
-            style("●").color256(67),
-            style("LOW").color256(67),
-        ),
+fn severity_style(severity: Severity) -> console::Style {
+    let style = console::Style::new().bold();
+    match severity {
+        Severity::High => style.red(),
+        Severity::Medium => style.color256(208),
+        Severity::Low => style.color256(75),
     }
+}
+
+fn severity_tag(sev: Severity) -> String {
+    let (icon, label) = match sev {
+        Severity::High => ("✖", "HIGH"),
+        Severity::Medium => ("⚠", "MEDIUM"),
+        Severity::Low => ("●", "LOW"),
+    };
+    let style = severity_style(sev);
+    format!("{} [{}]", style.apply_to(icon), style.apply_to(label))
 }
 
 fn triage_state_tag(state: &str) -> String {
     let label = state.replace('_', " ").to_ascii_uppercase();
     match state {
-        "false_positive" | "suppressed" | "fixed" => {
-            format!("{} {}", style("○").dim(), style(format!("[{label}]")).dim())
-        }
         "accepted_risk" => format!(
             "{} {}",
             style("●").yellow(),
             style(format!("[{label}]")).yellow(),
         ),
-        _ => format!("{} {}", style("○").dim(), style(format!("[{label}]")).dim()),
+        _ => format!("○ [{label}]"),
     }
 }
 
@@ -1025,8 +951,7 @@ mod tests {
         let stripped = strip_ansi(&output);
         assert!(stripped.contains("src/a.rs"));
         assert!(stripped.contains("src/b.rs"));
-        assert!(stripped.contains("2 issues"));
-        assert!(stripped.contains("test-project"));
+        assert!(stripped.contains("test-project: 2 issues  ·  1 high  ·  1 low"));
     }
 
     #[test]
@@ -1128,7 +1053,7 @@ mod tests {
         let stripped = strip_ansi(&output);
         // There should be a blank line between the two findings
         assert!(
-            stripped.contains("First\n\n"),
+            stripped.contains("First\n      1:1  rule-a\n\n  ⚠ [MEDIUM] Second"),
             "blank line between findings: {stripped}"
         );
     }
@@ -1256,22 +1181,19 @@ mod tests {
     fn welcome_screen_content() {
         let output = render_welcome();
         let stripped = strip_ansi(&output);
-        assert!(stripped.contains("nyx"), "should contain logo text");
+        assert!(
+            stripped.starts_with("nyx "),
+            "should open with the program name"
+        );
         assert!(
             stripped.contains(env!("CARGO_PKG_VERSION")),
             "should contain version"
         );
         assert!(stripped.contains("nyx scan"), "should mention scan command");
-        assert!(
-            stripped.contains("nyx serve"),
-            "should mention serve command"
-        );
+        assert_eq!(stripped.contains("nyx serve"), cfg!(feature = "serve"));
         assert!(stripped.contains("nyx --help"), "should mention help");
         let line_count = stripped.lines().count();
-        assert!(
-            line_count <= 25,
-            "should be compact, got {line_count} lines"
-        );
+        assert!(line_count <= 7, "should be compact, got {line_count} lines");
     }
 
     // ── taint flow rendering (integration-style) ─────────────────────────
@@ -1303,7 +1225,7 @@ mod tests {
     // ── confidence display ──────────────────────────────────────────────
 
     #[test]
-    fn confidence_after_score_on_header_line() {
+    fn finding_message_precedes_score_and_confidence() {
         let d = Diag {
             path: "src/a.rs".into(),
             line: 510,
@@ -1329,30 +1251,24 @@ mod tests {
             alternative_finding_ids: Vec::new(),
             stable_hash: 0,
         };
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, None);
         let stripped = strip_ansi(&output);
-        // Header line should contain score and confidence together
-        let header = stripped.lines().next().unwrap();
-        assert!(
-            header.contains("(Score: 36, Confidence: Medium)"),
-            "header should contain '(Score: 36, Confidence: Medium)': {header}"
-        );
-        // No standalone Confidence line
-        let non_header_lines: Vec<&str> = stripped.lines().skip(1).collect();
-        assert!(
-            !non_header_lines
-                .iter()
-                .any(|l| l.trim().starts_with("Confidence:")),
-            "should not have standalone Confidence line"
+        let lines: Vec<_> = stripped.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "  ⚠ [MEDIUM] Dangerous sink",
+                "      510:5  cfg-unguarded-sink  ·  Score 36  ·  Confidence Medium",
+            ]
         );
     }
 
     #[test]
     fn confidence_title_case() {
         for (conf, expected) in [
-            (crate::evidence::Confidence::Low, "Confidence: Low"),
-            (crate::evidence::Confidence::Medium, "Confidence: Medium"),
-            (crate::evidence::Confidence::High, "Confidence: High"),
+            (crate::evidence::Confidence::Low, "Confidence Low"),
+            (crate::evidence::Confidence::Medium, "Confidence Medium"),
+            (crate::evidence::Confidence::High, "Confidence High"),
         ] {
             let d = Diag {
                 path: "x.rs".into(),
@@ -1379,7 +1295,7 @@ mod tests {
                 alternative_finding_ids: Vec::new(),
                 stable_hash: 0,
             };
-            let output = render_diag(&d, 100);
+            let output = render_diag(&d, 100, None);
             let stripped = strip_ansi(&output);
             assert!(
                 stripped.contains(expected),
@@ -1415,16 +1331,11 @@ mod tests {
             alternative_finding_ids: Vec::new(),
             stable_hash: 0,
         };
-        let output = render_diag(&d, 100);
+        let output = render_diag(&d, 100, None);
         let stripped = strip_ansi(&output);
-        let header = stripped.lines().next().unwrap();
-        assert!(
-            header.contains("(Score: 42)"),
-            "should show score without confidence: {header}"
-        );
-        assert!(
-            !header.contains("Confidence"),
-            "should not mention confidence when None: {header}"
+        assert_eq!(
+            stripped.lines().nth(1),
+            Some("      10:5  test-rule  ·  Score 42")
         );
     }
 
@@ -1455,12 +1366,12 @@ mod tests {
             alternative_finding_ids: Vec::new(),
             stable_hash: 0,
         };
-        let output = render_diag(&d, 100);
+        let output = render_diag(&d, 100, None);
         let stripped = strip_ansi(&output);
-        let header = stripped.lines().next().unwrap();
-        assert!(
-            header.contains("(Confidence: High)"),
-            "should show confidence without score: {header}"
+        let lines: Vec<_> = stripped.lines().collect();
+        assert_eq!(
+            lines,
+            ["  ✖ [HIGH] test-rule", "      10:5  ·  Confidence High"]
         );
     }
 
@@ -1552,7 +1463,7 @@ mod tests {
             "closed",
             "used",
         );
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, None);
         let stripped = strip_ansi(&output);
         assert!(stripped.contains("State:"), "should contain State label");
         assert!(stripped.contains("resource"), "should contain machine name");
@@ -1578,7 +1489,7 @@ mod tests {
                     to_state: "leaked".into(),
                 }),
                 sink: Some(SpanEvidence {
-                    path: "src/main.c".into(),
+                    path: "/workspace/project/src/main.c".into(),
                     line: 5,
                     col: 10,
                     kind: "sink".into(),
@@ -1594,22 +1505,16 @@ mod tests {
                 "leaked",
             )
         };
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, Some(Path::new("/workspace/project")));
         let stripped = strip_ansi(&output);
-        assert!(
-            stripped.contains("Acquired:"),
-            "should contain Acquired label: {stripped}"
-        );
-        assert!(
-            stripped.contains("src/main.c"),
-            "should contain file path: {stripped}"
-        );
+        assert!(stripped.contains("Acquired: src/main.c:5:10"), "{stripped}");
+        assert!(!stripped.contains("/workspace/project"), "{stripped}");
     }
 
     #[test]
     fn render_state_evidence_no_subject() {
         let d = make_state_diag("state-resource-leak", "resource", None, "open", "leaked");
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, None);
         let stripped = strip_ansi(&output);
         assert!(
             !stripped.contains("subject:"),
@@ -1620,7 +1525,7 @@ mod tests {
     #[test]
     fn render_state_evidence_auth() {
         let d = make_state_diag("state-unauthed-access", "auth", None, "unauthed", "access");
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, None);
         let stripped = strip_ansi(&output);
         assert!(stripped.contains("auth"), "should contain auth: {stripped}");
         assert!(
@@ -1660,7 +1565,7 @@ mod tests {
             "open",
             "leaked",
         );
-        let output = render_diag(&d, 120);
+        let output = render_diag(&d, 120, None);
         let stripped = strip_ansi(&output);
         assert!(
             stripped.contains("Hint:"),

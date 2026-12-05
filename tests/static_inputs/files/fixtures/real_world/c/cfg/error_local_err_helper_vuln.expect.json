@@ -1,0 +1,24 @@
+{
+  "description": "The file defines its own err() that prints and returns; the error branch falls through to system().",
+  "tags": [
+    "cfg",
+    "c",
+    "error-handling"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "cfg-error-fallthrough",
+      "severity": null,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "error branch falls through",
+      "must_match": true
+    }
+  ]
+}

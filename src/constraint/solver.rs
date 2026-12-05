@@ -272,10 +272,7 @@ pub fn class_name_to_type_kind(name: &str) -> Option<TypeKind> {
             Some(TypeKind::XmlParser)
         }
         // JAXP XPath instances.  `XPath xpath = factory.newXPath();`
-        // routes through this map so the receiver carries
-        // `TypeKind::XPathClient`, enabling the type-qualified
-        // `XPathClient.evaluate` resolution and the resolver-binding
-        // suppression sidecar.
+        // routes through this map so the receiver carries `TypeKind::XPathClient`.
         "XPath" | "XPathExpression" => Some(TypeKind::XPathClient),
         // Apache FreeMarker `Template` declared receiver type.  Routes
         // `Template tpl = ...; tpl.process(model, out)` through

@@ -411,6 +411,7 @@ mod tests {
                 }],
             )
             .unwrap();
+        #[cfg(feature = "dynamic")]
         indexer
             .replace_ssa_summaries_for_file(
                 &file_path,
@@ -432,6 +433,7 @@ mod tests {
                         param_to_container_store: vec![],
                         return_type: None,
                         return_abstract: None,
+                        java_constant_return_owner: None,
                         source_to_callback: vec![],
 
                         receiver_to_return: None,
@@ -452,6 +454,57 @@ mod tests {
                         confines_path_return: false,
                         param_to_gate_filters: vec![],
                         entry_kind: None,
+                    },
+                )],
+            )
+            .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        indexer
+            .replace_ssa_summaries_for_file(
+                &file_path,
+                b"hash",
+                &[(
+                    "getInput".into(),
+                    0,
+                    "javascript".into(),
+                    "src/helper.js".into(),
+                    String::new(),
+                    None,
+                    crate::symbol::FuncKind::Function,
+                    SsaFuncSummary {
+                        param_to_return: vec![],
+                        param_to_sink: vec![],
+                        source_caps: Cap::all(),
+                        param_to_sink_param: vec![],
+                        param_container_to_return: vec![],
+                        param_to_container_store: vec![],
+                        return_type: None,
+                        return_abstract: None,
+                        java_constant_return_owner: None,
+                        source_to_callback: vec![],
+
+                        receiver_to_return: None,
+
+                        receiver_to_sink: Cap::empty(),
+
+                        abstract_transfer: vec![],
+                        param_return_paths: vec![],
+                        points_to: Default::default(),
+                        field_points_to: Default::default(),
+                        return_path_facts: smallvec::SmallVec::new(),
+                        declared_call_receivers: Vec::new(),
+                        typed_call_receivers: vec![],
+                        validated_params_to_return: smallvec::SmallVec::new(),
+                        confines_path_params: smallvec::SmallVec::new(),
+                        asserts_path_confined_params: Default::default(),
+                        result_reject_guard_params: Default::default(),
+                        sanitizes_open_redirect_return: false,
+                        confines_path_return: false,
+                        param_to_gate_filters: vec![],
+                        entry_kind: None,
+                        field_flow: Default::default(),
+                        forwarded_filter: None,
                     },
                 )],
             )
@@ -585,6 +638,19 @@ mod tests {
     }
 
     #[test]
+    fn load_global_summaries_refuses_a_foreign_index_on_cached_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan_root = dir.path().join("project");
+        let pool = Indexer::init(&dir.path().join("custom.db")).unwrap();
+        assert!(load_global_summaries_from_pool(&scan_root, &pool).is_some());
+        pool.get()
+            .unwrap()
+            .pragma_update(None, "application_id", i32::from_be_bytes(*b"Test"))
+            .unwrap();
+        assert!(load_global_summaries_from_pool(&scan_root, &pool).is_none());
+    }
+
+    #[test]
     fn load_global_summaries_graceful_on_malformed_db() {
         // A DB with no tables at all should not crash, just return None
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +703,7 @@ mod tests {
                 }],
             )
             .unwrap();
+        #[cfg(feature = "dynamic")]
         indexer
             .replace_ssa_summaries_for_file(
                 &file_path,
@@ -658,6 +725,7 @@ mod tests {
                         param_to_container_store: vec![],
                         return_type: None,
                         return_abstract: None,
+                        java_constant_return_owner: None,
                         source_to_callback: vec![],
 
                         receiver_to_return: None,
@@ -678,6 +746,57 @@ mod tests {
                         confines_path_return: false,
                         param_to_gate_filters: vec![],
                         entry_kind: None,
+                    },
+                )],
+            )
+            .unwrap();
+
+        #[cfg(not(feature = "dynamic"))]
+        indexer
+            .replace_ssa_summaries_for_file(
+                &file_path,
+                b"hash",
+                &[(
+                    "helper".into(),
+                    0,
+                    "rust".into(),
+                    "src/lib.rs".into(),
+                    String::new(),
+                    None,
+                    crate::symbol::FuncKind::Function,
+                    SsaFuncSummary {
+                        param_to_return: vec![],
+                        param_to_sink: vec![],
+                        source_caps: Cap::ENV_VAR,
+                        param_to_sink_param: vec![],
+                        param_container_to_return: vec![],
+                        param_to_container_store: vec![],
+                        return_type: None,
+                        return_abstract: None,
+                        java_constant_return_owner: None,
+                        source_to_callback: vec![],
+
+                        receiver_to_return: None,
+
+                        receiver_to_sink: Cap::empty(),
+
+                        abstract_transfer: vec![],
+                        param_return_paths: vec![],
+                        points_to: Default::default(),
+                        field_points_to: Default::default(),
+                        return_path_facts: smallvec::SmallVec::new(),
+                        declared_call_receivers: Vec::new(),
+                        typed_call_receivers: vec![],
+                        validated_params_to_return: smallvec::SmallVec::new(),
+                        confines_path_params: smallvec::SmallVec::new(),
+                        asserts_path_confined_params: Default::default(),
+                        result_reject_guard_params: Default::default(),
+                        sanitizes_open_redirect_return: false,
+                        confines_path_return: false,
+                        param_to_gate_filters: vec![],
+                        entry_kind: None,
+                        field_flow: Default::default(),
+                        forwarded_filter: None,
                     },
                 )],
             )

@@ -1,0 +1,14 @@
+{
+  "description": "The directory argument of os.MkdirTemp is a path.  A request value joined under a root can place the new directory anywhere.",
+  "tags": ["taint", "go", "path-traversal"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [12, 12],
+      "notes": "the form value reaches the directory argument of os.MkdirTemp"
+    }
+  ]
+}

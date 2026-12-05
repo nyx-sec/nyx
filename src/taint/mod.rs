@@ -76,6 +76,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod backwards;
+pub mod charset_allowlist;
 pub mod domain;
 pub mod path_state;
 pub mod ssa_transfer;
@@ -632,11 +633,13 @@ fn analyse_file_with_lowered_inner(
     //    `--context-sensitive / --no-context-sensitive` CLI flag).
     let context_sensitive = crate::utils::analysis_options::current().context_sensitive;
     let inline_cache = std::cell::RefCell::new(std::collections::HashMap::new());
-    let callee_bodies_ref = if context_sensitive && !callee_bodies.is_empty() {
-        Some(callee_bodies)
-    } else {
-        None
-    };
+    // Python's returned-closure summaries also use each body's capture names.
+    let callee_bodies_ref =
+        if (context_sensitive || caller_lang == Lang::Python) && !callee_bodies.is_empty() {
+            Some(callee_bodies)
+        } else {
+            None
+        };
     let inline_cache_ref = if context_sensitive {
         Some(&inline_cache)
     } else {
@@ -838,23 +841,34 @@ fn bodies_called_in_file(
             .map(|k| k.container.as_str())
             .filter(|c| !c.is_empty());
         for info in caller.graph.node_weights() {
+            #[cfg(feature = "dynamic")]
             let mut sites: SmallVec<[(&str, Option<usize>); 4]> = SmallVec::new();
+
+            #[cfg(feature = "dynamic")]
             if let Some(callee) = info.call.callee.as_deref() {
                 sites.push((callee, Some(info.call.arg_uses.len())));
             }
+
+            #[cfg(feature = "dynamic")]
             // A source or sink nested in the call (`run(req.query.c)`) takes
             // over `callee`; the call itself is kept here.
             if let Some(outer) = info.call.outer_callee.as_deref() {
                 sites.push((outer, None));
             }
+
+            #[cfg(feature = "dynamic")]
             if let Some(tree) = info.call.nested_calls.as_deref() {
                 for call in &tree.calls {
                     sites.push((call.callee.as_str(), call.arity.map(usize::from)));
                 }
             }
+
+            #[cfg(feature = "dynamic")]
             for callee in info.arg_callees.iter().flatten() {
                 sites.push((callee.as_str(), None));
             }
+
+            #[cfg(feature = "dynamic")]
             for (callee, arity) in sites {
                 let (namespace_qualifier, receiver_var) = ssa_transfer::split_qualifier(callee);
                 let query = crate::summary::CalleeQuery {
@@ -869,6 +883,75 @@ fn bodies_called_in_file(
                 };
                 if let Some(key) =
                     ssa_transfer::resolve_local_func_key_query(local_summaries, &query)
+                    && let Some(&id) = by_key.get(&key)
+                    && id != caller.meta.id
+                {
+                    called.insert(id);
+                }
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            // (callee, arity, declared receiver class) of each call here.
+            type Site<'s> = (&'s str, Option<usize>, Option<&'s str>);
+
+            #[cfg(not(feature = "dynamic"))]
+            let mut sites: SmallVec<[Site<'_>; 4]> = SmallVec::new();
+
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(callee) = info.call.callee.as_deref() {
+                sites.push((
+                    callee,
+                    Some(info.call.arg_uses.len()),
+                    info.call.receiver_decl_class.as_deref(),
+                ));
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            // A source or sink nested in the call (`run(req.query.c)`) takes
+            // over `callee`; the call itself is kept here.
+            if let Some(outer) = info.call.outer_callee.as_deref() {
+                sites.push((outer, None, None));
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(tree) = info.call.nested_calls.as_deref() {
+                for call in &tree.calls {
+                    sites.push((call.callee.as_str(), call.arity.map(usize::from), None));
+                }
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            for callee in info.arg_callees.iter().flatten() {
+                sites.push((callee.as_str(), None, None));
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            for (callee, arity, receiver_class) in sites {
+                let (namespace_qualifier, receiver_var) = ssa_transfer::split_qualifier(callee);
+                let query = crate::summary::CalleeQuery {
+                    name: crate::callgraph::callee_leaf_name(callee),
+                    caller_lang: lang,
+                    caller_namespace: namespace,
+                    caller_container,
+                    receiver_type: None,
+                    namespace_qualifier,
+                    receiver_var,
+                    arity: crate::summary::call_site_arity(lang, callee, arity),
+                    caller_name: caller.meta.func_key.as_ref().map(|k| k.name.as_str()),
+                    receiver_class,
+                };
+                let method_call =
+                    lang == Lang::Rust && crate::summary::rust_method_call_syntax(callee);
+                if let Some(key) =
+                    ssa_transfer::resolve_local_func_key_query(local_summaries, &query)
+                    && (!method_call
+                        || crate::summary::rust_method_call_target(
+                            &key,
+                            local_summaries
+                                .get(&key)
+                                .and_then(|ls| ls.param_names.first())
+                                .map(String::as_str),
+                        ))
                     && let Some(&id) = by_key.get(&key)
                     && id != caller.meta.id
                 {
@@ -1075,6 +1158,39 @@ fn inject_external_type_facts(
             },
         );
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a Rust body stores into one of its own formals through a
+/// container-store method on the bare formal (`root.push(x)`,
+/// `args.extend(xs)`, `map.insert(k, v)`).  `self` is left out: receiver
+/// field stores are modelled through the receiver channel.
+fn rust_body_stores_into_formal(body: &BodyCfg) -> bool {
+    use crate::ssa::pointsto::{ContainerOp, classify_container_op};
+    let formals = &body.meta.params;
+    if formals.iter().all(|p| p == "self") {
+        return false;
+    }
+    let stores_into_formal = |callee: &str| {
+        let Some((root, method)) = callee.split_once('.') else {
+            return false;
+        };
+        root != "self"
+            && !method.contains(['.', '('])
+            && formals.iter().any(|p| p == root)
+            && matches!(
+                classify_container_op(callee, Lang::Rust),
+                Some(ContainerOp::Store { .. })
+            )
+    };
+    body.graph.node_weights().any(|info| {
+        info.call.callee.as_deref().is_some_and(stores_into_formal)
+            || info
+                .call
+                .outer_callee
+                .as_deref()
+                .is_some_and(stores_into_formal)
+    })
 }
 
 /// Apply entry-kind-derived overrides to a body's `param_types` vector.
@@ -1305,6 +1421,7 @@ fn analyse_body_with_seed(
                 )
             })
         });
+    #[cfg(feature = "dynamic")]
     let use_scoped_lowering = !is_toplevel
         && (matches!(lang, Lang::JavaScript | Lang::TypeScript)
             || has_nonempty_seed
@@ -1314,6 +1431,27 @@ fn analyse_body_with_seed(
             || is_python_flask_route
             || is_python_fastapi_route
             || is_ruby_sinatra_route);
+
+    #[cfg(not(feature = "dynamic"))]
+    // A Rust body that mutates one of its formals in place
+    // (`root.push(segment)`, `args.push(flag)`) and reads it later needs
+    // the formal as an SSA value: unscoped lowering gives a formal none, so
+    // the store has no receiver to taint and the later read has no operand.
+    let is_rust_formal_receiver_store =
+        lang == Lang::Rust && !is_toplevel && rust_body_stores_into_formal(body);
+
+    #[cfg(not(feature = "dynamic"))]
+    let use_scoped_lowering = !is_toplevel
+        && (matches!(lang, Lang::JavaScript | Lang::TypeScript)
+            || has_nonempty_seed
+            || is_java_lambda
+            || is_java_entry_method
+            || is_rust_entry_method
+            || is_rust_formal_receiver_store
+            || is_python_flask_route
+            || is_python_fastapi_route
+            || is_ruby_sinatra_route);
+
     let ssa_result = if use_scoped_lowering {
         let func_name = body.meta.name.clone().unwrap_or_else(|| {
             body.meta
@@ -1401,6 +1539,64 @@ fn analyse_body_with_seed(
             } else {
                 None
             };
+            #[cfg(feature = "dynamic")]
+            let transfer = ssa_transfer::SsaTaintTransfer {
+                lang,
+                namespace,
+                interner: &interner,
+                local_summaries,
+                global_summaries,
+                interop_edges,
+                owner_body_id: body.meta.id,
+                parent_body_id: body.meta.parent_body_id,
+                global_seed: seed,
+                param_seed: None,
+                receiver_seed: None,
+                const_values: Some(&opt.const_values),
+                type_facts: Some(&opt.type_facts),
+                xml_parser_config: Some(&opt.xml_parser_config),
+                xpath_config: Some(&opt.xpath_config),
+                ssa_summaries,
+                extra_labels,
+                base_aliases: Some(&opt.alias_result),
+                callee_bodies,
+                inline_cache,
+                context_depth: 0,
+                callback_bindings: None,
+                points_to: Some(&opt.points_to),
+                dynamic_pts: Some(&dynamic_pts),
+                import_bindings,
+                promisify_aliases: None,
+                module_aliases: if opt.module_aliases.is_empty() {
+                    None
+                } else {
+                    Some(&opt.module_aliases)
+                },
+                static_map: static_map_opt.as_ref(),
+                // The JS/TS name-based seed stands in for callers the scan
+                // cannot see.  A body with a known caller gets its inbound
+                // taint from that caller through summaries and inlining,
+                // so seeding it would only invent sources (internal helpers
+                // called with literals) or duplicate the call-site flow.
+                auto_seed_handler_params: (matches!(lang, Lang::JavaScript | Lang::TypeScript)
+                    && !has_known_caller)
+                    || (lang == Lang::Java
+                        && body.meta.kind == crate::cfg::BodyKind::AnonymousFunction),
+                cross_file_bodies,
+                pointer_facts: pointer_facts.as_ref(),
+                cross_package_imports,
+                // Phase 10 - Next.js entry-point seeding (looked up
+                // above when overriding `param_types`).
+                entry_kind: body_entry_kind,
+                param_route_capture: if body.meta.param_route_capture.is_empty() {
+                    None
+                } else {
+                    Some(body.meta.param_route_capture.as_slice())
+                },
+                recording_summary: false,
+            };
+
+            #[cfg(not(feature = "dynamic"))]
             let transfer = ssa_transfer::SsaTaintTransfer {
                 lang,
                 namespace,
@@ -1455,7 +1651,9 @@ fn analyse_body_with_seed(
                     Some(body.meta.param_route_capture.as_slice())
                 },
                 recording_summary: false,
+                field_seed: None,
             };
+
             let (events, block_states) =
                 ssa_transfer::run_ssa_taint_full(&ssa_body, cfg, &transfer);
             let mut findings = ssa_transfer::ssa_events_to_findings(&events, &ssa_body, cfg);
@@ -1742,6 +1940,16 @@ fn analyse_multi_body(
                         keys.insert(ssa_transfer::BindingKey::new(d.as_str(), BodyId(0)));
                     }
                 }
+            }
+            // A direct write also produces a coarse SSA value for its root.
+            // Only export the individual fields of records proven not to escape.
+            for (record, fields) in &file_cfg.isolated_module_record_fields {
+                keys.remove(&ssa_transfer::BindingKey::new(record, BodyId(0)));
+                keys.extend(
+                    fields
+                        .iter()
+                        .map(|field| ssa_transfer::BindingKey::new(field, BodyId(0))),
+                );
             }
             keys
         };
@@ -2239,6 +2447,10 @@ pub(crate) fn extract_intra_file_ssa_summaries(
             || !summary.param_container_to_return.is_empty()
             || !summary.param_to_container_store.is_empty()
             || summary.return_abstract.is_some()
+            || summary
+                .return_type
+                .as_ref()
+                .is_some_and(|kind| kind.is_ldap_connection())
             || !summary.points_to.is_empty()
         {
             let key =
@@ -2459,7 +2671,11 @@ fn lower_all_functions_from_bodies_inner(
             // sees the entry classification through cross-file lookups.
             let mut summary = summary;
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
-
+            summary.java_constant_return_owner = file_cfg
+                .java_constant_return_owners
+                .get(&body.meta.id)
+                .cloned();
+            #[cfg(feature = "dynamic")]
             // Always insert the summary, even when all fields are empty/default.
             // An empty summary tells resolve_callee "this function exists and has
             // no taint effects", preventing fallthrough to the less precise old
@@ -2472,10 +2688,53 @@ fn lower_all_functions_from_bodies_inner(
             // for zero-param entry points so cross-file resolvers see it.
             if param_count > 0
                 || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
                 || summary.entry_kind.is_some()
+                || summary.java_constant_return_owner.is_some()
             {
                 summaries.insert(key.clone(), summary);
             }
+
+            #[cfg(not(feature = "dynamic"))]
+            // Accessor shape read from the declaration (setter stores,
+            // getter field, fluent return).
+            if let Some(acc) = &body.meta.field_accessor {
+                let ff = &mut summary.field_flow;
+                ff.param_to_self_field = acc.stores.clone();
+                ff.self_field_to_return = acc.returns_field.clone();
+                ff.returns_self = acc.returns_self;
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            set_field_sink_classes(&mut summary.field_flow, &body.meta.param_classes);
+
+            #[cfg(not(feature = "dynamic"))]
+            // Always insert the summary, even when all fields are empty/default.
+            // An empty summary tells resolve_callee "this function exists and has
+            // no taint effects", preventing fallthrough to the less precise old
+            // FuncSummary which may report false source_caps from internal sources.
+            // For zero-param functions we only insert when the summary carries
+            // the fresh-container signal (the only observable effect worth
+            // persisting for a parameter-less body).
+            //
+            // An entry-kind tag also keeps the summary in the map even
+            // for zero-param entry points so cross-file resolvers see it.
+            if param_count > 0
+                || summary.points_to.returns_fresh_alloc
+                || summary
+                    .return_type
+                    .as_ref()
+                    .is_some_and(|kind| kind.is_ldap_connection())
+                || summary.entry_kind.is_some()
+                || !summary.field_flow.is_empty()
+                || summary.java_constant_return_owner.is_some()
+            {
+                summaries.insert(key.clone(), summary);
+            }
+
             perf_lower_record(1, _t_extract.elapsed().as_micros());
         }
 
@@ -2511,6 +2770,14 @@ fn lower_all_functions_from_bodies_inner(
             // build_call_graph.
             let entry = summaries.entry(key.clone()).or_default();
             entry.typed_call_receivers = typed_receivers;
+        }
+        #[cfg(not(feature = "dynamic"))]
+        if lang == Lang::Java {
+            let declared = collect_declared_call_receivers(&body.graph, summaries.get(&key));
+            if !declared.is_empty() {
+                let entry = summaries.entry(key.clone()).or_default();
+                entry.declared_call_receivers = declared;
+            }
         }
 
         // Populate `field_points_to` from the body's pointer facts.
@@ -2775,6 +3042,16 @@ fn rerun_extraction_with_augmented_summaries(
         .map(|(k, _)| k.name.as_str())
         .collect();
 
+    #[cfg(not(feature = "dynamic"))]
+    // Bare names of the in-file getters.  A body that calls one, directly or
+    // nested in an expression, can read a field of a parameter object, which
+    // only the augmented view resolves (`field_flow.param_field_to_sink`).
+    let getter_names: std::collections::HashSet<&str> = augmented_snapshot
+        .iter()
+        .filter(|(_, s)| s.field_flow.self_field_to_return.is_some())
+        .map(|(k, _)| k.name.as_str())
+        .collect();
+
     // Each body is re-extracted against the same snapshot.
     let _confinement = ssa_transfer::ConfinementGatesScope::enter(Some(&augmented_snapshot), lang);
 
@@ -2808,7 +3085,35 @@ fn rerun_extraction_with_augmented_summaries(
                 }
             })
         });
+        #[cfg(feature = "dynamic")]
         if !has_in_file_call {
+            continue;
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        let calls_in_file_getter = !getter_names.is_empty()
+            && callee.ssa.blocks.iter().any(|b| {
+                b.body.iter().any(|inst| {
+                    let SsaOp::Call { callee: name, .. } = &inst.op else {
+                        return false;
+                    };
+                    if getter_names.contains(crate::labels::bare_method_name(name)) {
+                        return true;
+                    }
+                    parent_cfg[inst.cfg_node]
+                        .call
+                        .nested_calls
+                        .as_deref()
+                        .is_some_and(|t| {
+                            t.calls.iter().any(|c| {
+                                getter_names.contains(crate::labels::bare_method_name(&c.callee))
+                            })
+                        })
+                })
+            });
+
+        #[cfg(not(feature = "dynamic"))]
+        if !has_in_file_call && !calls_in_file_getter {
             continue;
         }
 
@@ -2865,6 +3170,21 @@ fn rerun_extraction_with_augmented_summaries(
 
         // OR-merge sink-only fields into the existing summary.
         let entry = summaries.entry(key).or_default();
+        #[cfg(not(feature = "dynamic"))]
+        let mut new_summary = new_summary;
+
+        #[cfg(not(feature = "dynamic"))]
+        set_field_sink_classes(&mut new_summary.field_flow, &body.meta.param_classes);
+
+        #[cfg(not(feature = "dynamic"))]
+        merge_field_sinks(entry, &new_summary);
+
+        #[cfg(not(feature = "dynamic"))]
+        if !has_in_file_call {
+            // Re-run only for the getter fields: leave the rest as before.
+            continue;
+        }
+
         if calls_confiner {
             // Reconcile FILE_IO sinks first: remove first-pass FILE_IO sites
             // the confinement-aware pass dropped, *then* add-merge the rest.
@@ -2920,6 +3240,30 @@ fn merge_sink_fields(
     // first pass, with no `ssa_summaries`, could not see.  OR it in so a thin
     // wrapper's confinement survives into its persisted summary.
     dst.confines_path_return |= src.confines_path_return;
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Record the declared class of each field-sink parameter.
+fn set_field_sink_classes(
+    ff: &mut crate::summary::field_flow::FieldFlowSummary,
+    param_classes: &[Option<String>],
+) {
+    for entry in &mut ff.param_field_to_sink {
+        entry.param_class = param_classes.get(entry.param as usize).cloned().flatten();
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// OR-merge `field_flow.param_field_to_sink` from `src` into `dst`.
+fn merge_field_sinks(
+    dst: &mut crate::summary::ssa_summary::SsaFuncSummary,
+    src: &crate::summary::ssa_summary::SsaFuncSummary,
+) {
+    if src.field_flow.param_field_to_sink.is_empty() {
+        return;
+    }
+    dst.field_flow
+        .merge_sinks(&src.field_flow.param_field_to_sink);
 }
 
 /// Walk lexical-containment children of every parent body and lift
@@ -3277,42 +3621,87 @@ fn augment_probe_transfer<'a>(
     seed: &'a std::collections::HashMap<ssa_transfer::BindingKey, crate::taint::domain::VarTaint>,
     summaries: &'a std::collections::HashMap<FuncKey, crate::summary::ssa_summary::SsaFuncSummary>,
 ) -> ssa_transfer::SsaTaintTransfer<'a> {
-    ssa_transfer::SsaTaintTransfer {
-        lang,
-        namespace,
-        interner,
-        local_summaries,
-        global_summaries,
-        interop_edges: &[],
-        owner_body_id: crate::cfg::BodyId(0),
-        parent_body_id: None,
-        global_seed: Some(seed),
-        param_seed: None,
-        receiver_seed: None,
-        const_values: None,
-        type_facts: None,
-        xml_parser_config: None,
-        xpath_config: None,
-        ssa_summaries: Some(summaries),
-        extra_labels: None,
-        base_aliases: None,
-        callee_bodies: None,
-        inline_cache: None,
-        context_depth: 0,
-        callback_bindings: None,
-        points_to: None,
-        dynamic_pts: None,
-        import_bindings: None,
-        promisify_aliases: None,
-        module_aliases: None,
-        static_map: None,
-        auto_seed_handler_params: false,
-        cross_file_bodies: None,
-        pointer_facts: None,
-        cross_package_imports: None,
-        entry_kind: None,
-        param_route_capture: None,
-        recording_summary: false,
+    #[cfg(feature = "dynamic")]
+    {
+        ssa_transfer::SsaTaintTransfer {
+            lang,
+            namespace,
+            interner,
+            local_summaries,
+            global_summaries,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: Some(seed),
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: Some(summaries),
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        ssa_transfer::SsaTaintTransfer {
+            lang,
+            namespace,
+            interner,
+            local_summaries,
+            global_summaries,
+            interop_edges: &[],
+            owner_body_id: crate::cfg::BodyId(0),
+            parent_body_id: None,
+            global_seed: Some(seed),
+            param_seed: None,
+            receiver_seed: None,
+            const_values: None,
+            type_facts: None,
+            xml_parser_config: None,
+            xpath_config: None,
+            ssa_summaries: Some(summaries),
+            extra_labels: None,
+            base_aliases: None,
+            callee_bodies: None,
+            inline_cache: None,
+            context_depth: 0,
+            callback_bindings: None,
+            points_to: None,
+            dynamic_pts: None,
+            import_bindings: None,
+            promisify_aliases: None,
+            module_aliases: None,
+            static_map: None,
+            auto_seed_handler_params: false,
+            cross_file_bodies: None,
+            pointer_facts: None,
+            cross_package_imports: None,
+            entry_kind: None,
+            param_route_capture: None,
+            recording_summary: false,
+            field_seed: None,
+        }
     }
 }
 
@@ -3375,6 +3764,32 @@ fn collect_typed_call_receivers(
     out
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// `(call_ordinal, declared class)` for the Java method calls of `cfg` whose
+/// receiver has a declared type ([`crate::cfg::CallMeta::receiver_decl_class`])
+/// and no inferred one in `summary`'s
+/// [`crate::summary::ssa_summary::SsaFuncSummary::typed_call_receivers`].
+/// Sorted by ordinal, first declaration per ordinal.
+fn collect_declared_call_receivers(
+    cfg: &crate::cfg::Cfg,
+    summary: Option<&crate::summary::ssa_summary::SsaFuncSummary>,
+) -> Vec<(u32, String)> {
+    let typed = summary.map_or(&[][..], |s| s.typed_call_receivers.as_slice());
+    let mut out: Vec<(u32, String)> = Vec::new();
+    for info in cfg.node_weights() {
+        let Some(class) = info.call.receiver_decl_class.as_deref() else {
+            continue;
+        };
+        let ordinal = info.call.call_ordinal;
+        if typed.iter().any(|(o, _)| *o == ordinal) || out.iter().any(|(o, _)| *o == ordinal) {
+            continue;
+        }
+        out.push((ordinal, class.to_string()));
+    }
+    out.sort_by_key(|(ord, _)| *ord);
+    out
+}
+
 /// Maximum blocks for a callee body to be eligible for cross-file persistence.
 const MAX_CROSS_FILE_BODY_BLOCKS: usize = 100;
 
@@ -3411,6 +3826,97 @@ pub(crate) fn extract_ssa_artifacts_from_file_cfg(
     (summaries, eligible_bodies)
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// The original map, graph and SSA stay together until a reader needs the
+/// exact legacy snapshot map. Only a proven lowering origin may defer it.
+pub(crate) enum UnindexedCalleeBody {
+    FromLiveGraph(ssa_transfer::CalleeSsaBody),
+    Captured(ssa_transfer::CalleeSsaBody),
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn structural_key(key: &FuncKey) -> (Lang, &str, &str, Option<usize>, Option<u32>, FuncKind) {
+    (
+        key.lang,
+        &key.container,
+        &key.name,
+        key.arity,
+        key.disambig,
+        key.kind,
+    )
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// `bodies` must come from lowering this same `file_cfg`. The lowerer
+/// clones each originating graph and changes only its key namespace.
+pub(crate) fn unindexed_pass1_bodies(
+    file_cfg: &FileCfg,
+    bodies: std::collections::HashMap<FuncKey, ssa_transfer::CalleeSsaBody>,
+) -> Vec<(FuncKey, UnindexedCalleeBody)> {
+    if bodies.is_empty() || !crate::symex::cross_file_symex_enabled() {
+        return Vec::new();
+    }
+    // An unkeyed source can acquire a matching key via the lowerer's
+    // fallback. Preserve the original selection and snapshots in that file.
+    if file_cfg
+        .function_bodies()
+        .iter()
+        .any(|b| b.meta.func_key.is_none())
+    {
+        return build_eligible_bodies(file_cfg, bodies)
+            .into_iter()
+            .map(|(k, b)| (k, UnindexedCalleeBody::Captured(b)))
+            .collect();
+    }
+    // The extractor chooses the first source with this structural key.
+    // The lowerer inserts by normalized key and can replace a prior body.
+    // Only a unique structural match proves the two graphs are the same.
+    let mut sources: rustc_hash::FxHashMap<_, (&crate::cfg::Cfg, bool)> =
+        rustc_hash::FxHashMap::default();
+    for source in &file_cfg.bodies {
+        if let Some(key) = &source.meta.func_key {
+            sources
+                .entry(structural_key(key))
+                .and_modify(|(_, unique)| *unique = false)
+                .or_insert((&source.graph, true));
+        }
+    }
+    bodies
+        .into_iter()
+        .filter_map(|(key, mut body)| {
+            if body.ssa.blocks.len() > MAX_CROSS_FILE_BODY_BLOCKS {
+                return None;
+            }
+            let &(source, unique) = sources.get(&structural_key(&key))?;
+            let deferred = unique
+                && body.node_meta.is_empty()
+                && body
+                    .body_graph
+                    .as_ref()
+                    .is_some_and(|graph| graph.node_count() == source.node_count());
+            if deferred {
+                // Same acceptance rule as populate_node_meta on an empty map,
+                // including phi instructions and Branch conditions.
+                if !body.ssa.blocks.iter().all(|block| {
+                    block
+                        .phis
+                        .iter()
+                        .chain(&block.body)
+                        .all(|inst| inst.cfg_node.index() < source.node_count())
+                        && !matches!(block.terminator, crate::ssa::ir::Terminator::Branch {cond, ..}
+                        if cond.index() >= source.node_count())
+                }) {
+                    return None;
+                }
+                Some((key, UnindexedCalleeBody::FromLiveGraph(body)))
+            } else {
+                ssa_transfer::populate_node_meta(&mut body, source)
+                    .then_some((key, UnindexedCalleeBody::Captured(body)))
+            }
+        })
+        .collect()
+}
+
 /// Filter pre-lowered SSA bodies down to the cross-file-eligible subset and
 /// populate per-node metadata against the original CFG.
 ///
@@ -3428,6 +3934,7 @@ pub(crate) fn build_eligible_bodies(
             if body.ssa.blocks.len() > MAX_CROSS_FILE_BODY_BLOCKS {
                 continue;
             }
+            #[cfg(feature = "dynamic")]
             // Populate node metadata against the per-body graph whose NodeIndex
             // space the SSA was produced on, otherwise cross-file replay can't
             // find the original CFG nodes.
@@ -3449,6 +3956,26 @@ pub(crate) fn build_eligible_bodies(
             }) else {
                 continue;
             };
+
+            #[cfg(not(feature = "dynamic"))]
+            // Populate node metadata against the per-body graph whose NodeIndex
+            // space the SSA was produced on, otherwise cross-file replay can't
+            // find the original CFG nodes.
+            //
+            // `key.namespace` was already normalised against `scan_root` in
+            // `lower_all_functions_from_bodies`; `body.meta.func_key.namespace`
+            // still carries the raw `build_cfg` file path.  Compare on
+            // structural identity (everything *but* namespace) so the two
+            // agree even when the namespace representations differ.
+            let Some(body_cfg) = file_cfg.bodies.iter().find(|b| {
+                b.meta
+                    .func_key
+                    .as_ref()
+                    .is_some_and(|k| structural_key(k) == structural_key(&key))
+            }) else {
+                continue;
+            };
+
             if !ssa_transfer::populate_node_meta(&mut body, &body_cfg.graph) {
                 continue;
             }

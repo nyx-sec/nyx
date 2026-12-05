@@ -57,9 +57,18 @@ fn set_verdict(diags: &mut [nyx_scanner::commands::scan::Diag], status: VerifySt
     }
 }
 
-const VULN_DIR: &str = "tests/fixtures/baseline_sqli_vuln";
-const FIXED_DIR: &str = "tests/fixtures/baseline_sqli_fixed";
-const NEW_DIR: &str = "tests/fixtures/baseline_sqli_new";
+const VULN_DIR: &str = concat!(
+    env!("NYX_TEST_DATA_ROOT"),
+    "/tests/fixtures/baseline_sqli_vuln"
+);
+const FIXED_DIR: &str = concat!(
+    env!("NYX_TEST_DATA_ROOT"),
+    "/tests/fixtures/baseline_sqli_fixed"
+);
+const NEW_DIR: &str = concat!(
+    env!("NYX_TEST_DATA_ROOT"),
+    "/tests/fixtures/baseline_sqli_new"
+);
 
 // ── §15.5 "woah" loop end-to-end ────────────────────────────────────────────
 

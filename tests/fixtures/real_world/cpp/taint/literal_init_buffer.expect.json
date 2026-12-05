@@ -1,0 +1,27 @@
+{
+  "description": "A C++ char array initialised from a literal is a writable buffer; input fgets reads into it reaches fopen.",
+  "tags": [
+    "taint",
+    "path_traversal",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        7,
+        7
+      ],
+      "evidence_contains": [],
+      "notes": "fgets fills `char path[256] = \"\"` and path reaches fopen"
+    }
+  ]
+}

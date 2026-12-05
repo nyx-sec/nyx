@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const RULE_PREFIX: &str = "taint-header-injection";
 
 fn fixture_dir(lang: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("header_injection")
@@ -175,6 +175,16 @@ fn typescript_subscript_set_with_strip_crlf_sanitized() {
 }
 
 #[test]
+fn javascript_header_read_is_not_a_header_write() {
+    assert_clean("javascript", "safe_headers_read.js");
+}
+
+#[test]
+fn typescript_header_read_is_not_a_header_write() {
+    assert_clean("typescript", "safe_headers_read.ts");
+}
+
+#[test]
 fn python_subscript_set_with_tainted_value_fires() {
     assert_unsafe("python", "unsafe_subscript_set.py");
 }
@@ -231,7 +241,7 @@ fn rust_strip_crlf_sanitizes() {
 /// per cap.  The fixture lives under `open_redirect/php/`.
 #[test]
 fn php_header_location_cofires_header_injection_and_open_redirect() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let dir = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("open_redirect")

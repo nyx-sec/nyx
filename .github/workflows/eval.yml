@@ -3,16 +3,16 @@
 #   * owasp    (Phase 27 / Track R.0): Gate 6 vs a real OWASP BenchmarkJava
 #     checkout (Java).
 #   * jsts     (Phase 28 / Track R.1): Gate 7 vs OWASP NodeGoat (Express, .js)
-#     and OWASP Juice Shop (TypeScript, .ts), one matrix row per corpus.
+#     and OWASP Juice Shop (TypeScript, .ts), one job per corpus.
 #   * polyglot (Phase 29 / Track R.2): Gate 8 vs OWASP RailsGoat (Rails, .rb),
 #     DVWA (PHP), DVPWA (aiohttp, .py), gosec (Go) and the RustSec advisory-db
-#     (Rust negative control), one matrix row per corpus.
+#     (Rust negative control), one job per corpus.
 #
-# Runs on every PR that touches the dynamic verifier (src/dynamic/), the
-# eval-corpus harness (tests/eval_corpus/), or the gate script itself.
+# Each corpus has a literal job name because master requires all eight checks,
+# including on PRs where the path check skips the corpus jobs.
 #
 # Each gate enforces, against the committed ground truth:
-#   * verify wall-clock <= 15 min (CI budget; the dev reference is 10 min),
+#   * verify wall-clock <= 20 min for OWASP and <= 15 min for the other corpora,
 #   * the per-(cap,lang) budget in tests/eval_corpus/budget.toml,
 #   * per-cap confirmed-rate / precision / recall — hard-gated only for caps
 #     in NYX_*_FLOOR_CAPS (empty by default → published report-only until a
@@ -37,13 +37,9 @@ on:
       - "tests/eval_corpus/**"
       - "scripts/m7_ship_gate.sh"
       - ".github/workflows/eval.yml"
+      - ".github/workflows/pr-paths.yml"
   pull_request:
     branches: ["master"]
-    paths:
-      - "src/dynamic/**"
-      - "tests/eval_corpus/**"
-      - "scripts/m7_ship_gate.sh"
-      - ".github/workflows/eval.yml"
   workflow_dispatch:
 
 concurrency:
@@ -51,9 +47,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    uses: ./.github/workflows/pr-paths.yml
+    with:
+      paths: |-
+        src/dynamic/
+        tests/eval_corpus/
+        scripts/m7_ship_gate.sh
+        .github/workflows/eval.yml
+        .github/workflows/pr-paths.yml
+
+  build:
+    name: Build eval CLI
+    needs: changes
+    if: needs.changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          # The release benchmark gate on master warms the common dependencies.
+          cache-shared-key: benchmark-gate-release-benchmark-gate
+          cache-save-if: false
+
+      - name: eval-corpus harness regression tests
+        run: |
+          python3 tests/eval_corpus/test_tabulate_regression.py
+          python3 tests/eval_corpus/test_manifest_gt_convert.py
+
+      - name: Build release CLI
+        run: cargo build --locked --release --features dynamic --bin nyx
+
+      - name: Upload eval CLI
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-cli
+          path: target/release/nyx
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
   owasp:
     name: eval / owasp-benchmark-v1.2
-    runs-on: ubuntu-latest
+    needs: &corpus-dependencies [changes, build]
+    # Only a successful classification can skip the required corpus checks.
+    if: &run-corpus ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
+    runs-on: ubuntu-24.04
     env:
       # Gate 6 self-skips unless this points at a real checkout.
       NYX_OWASP_CORPUS: ${{ github.workspace }}/.eval-corpus/owasp_benchmark_v1.2
@@ -63,26 +104,40 @@ jobs:
       # dev reference stays 10 min — override locally to tighten.
       NYX_OWASP_WALLCLOCK_BUDGET_SECONDS: "1200"
     steps:
-      - uses: actions/checkout@v6
+      - &check-build
+        name: Check shared build
+        if: needs.build.result != 'success'
+        run: |
+          echo "::error::The eval CLI build did not complete successfully"
+          exit 1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - &checkout
+        uses: actions/checkout@v7
+
+      - &download-cli
+        name: Download eval CLI
+        uses: actions/download-artifact@v8
         with:
-          toolchain: stable
-          cache: true
+          name: eval-cli
+          path: ${{ runner.temp }}/eval-cli
 
-      - uses: taiki-e/install-action@nextest
+      - &prepare-cli
+        name: Make eval CLI executable
+        run: |
+          chmod +x "$RUNNER_TEMP/eval-cli/nyx"
+          echo "NYX_EVAL_BINARY=$RUNNER_TEMP/eval-cli/nyx" >> "$GITHUB_ENV"
 
       # The Phase 22 Java compile pool drives `com.sun.tools.javac` out of a
-      # warm JDK; temurin 21 ships the compiler module the pool loads.
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
+      # warm JDK. Select the runner's preinstalled JDK 21.
+      - name: Select JDK 21
+        run: |
+          jdk_home=${JAVA_HOME_21_X64:?JDK 21 is missing from the runner image}
+          printf 'JAVA_HOME=%s\n' "$jdk_home" >> "$GITHUB_ENV"
+          printf '%s\n' "$jdk_home/bin" >> "$GITHUB_PATH"
 
       - name: Cache OWASP BenchmarkJava (1.2beta)
         id: cache-owasp
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .eval-corpus/owasp_benchmark_v1.2
           key: owasp-benchmark-1.2beta
@@ -112,237 +167,169 @@ jobs:
           print(f"ground truth in sync: {len(committed)} records")
           PY
 
-      - name: eval-corpus harness regression tests
-        run: |
-          python3 tests/eval_corpus/test_tabulate_regression.py
-          python3 tests/eval_corpus/test_manifest_gt_convert.py
-
       - name: Gate 6 — OWASP Benchmark v1.2 acceptance
         run: scripts/m7_ship_gate.sh --sets owasp
 
-  jsts:
-    name: eval / ${{ matrix.corpus.name }}
+  nodegoat:
+    name: eval / nodegoat
+    needs: *corpus-dependencies
+    if: *run-corpus
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        corpus:
-          - name: nodegoat
-            repo: https://github.com/OWASP/NodeGoat
-            # NodeGoat ships no release tags; pin the default branch and let
-            # the cache key hold it stable.  The manifest's path layout
-            # (app/, config/) has been constant for years.
-            ref: master
-            env: NYX_NODEGOAT_CORPUS
-            manifest: nodegoat.manifest.toml
-            ground_truth: nodegoat.json
-          - name: juiceshop
-            repo: https://github.com/juice-shop/juice-shop
-            ref: v15.0.0
-            env: NYX_JUICESHOP_CORPUS
-            manifest: juiceshop.manifest.toml
-            ground_truth: juiceshop.json
     env:
-      # CI wall-clock budget: 15 min.  Override locally to tighten.
-      NYX_JSTS_WALLCLOCK_BUDGET_SECONDS: "900"
-    steps:
-      - uses: actions/checkout@v6
+      CORPUS: nodegoat
+      CORPUS_LANGUAGE: node
+      CORPUS_REPO: https://github.com/OWASP/NodeGoat
+      # NodeGoat has no release tags.
+      CORPUS_REF: master
+    steps: &corpus-steps
+      - *check-build
+      - *checkout
+      - *download-cli
+      - *prepare-cli
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: true
-
-      - uses: taiki-e/install-action@nextest
-
-      # The dynamic verifier's Node build pool (Phase 23) compiles its
-      # harnesses with a real node/npm toolchain.
       - name: Set up Node 20
-        uses: actions/setup-node@v6
+        if: env.CORPUS_LANGUAGE == 'node'
+        uses: actions/setup-node@v7
         with:
           node-version: "20"
 
-      - name: Cache ${{ matrix.corpus.name }}
-        id: cache-corpus
-        uses: actions/cache@v5
-        with:
-          path: .eval-corpus/${{ matrix.corpus.name }}
-          key: jsts-${{ matrix.corpus.name }}-${{ matrix.corpus.ref }}
-
-      - name: Clone ${{ matrix.corpus.name }} (${{ matrix.corpus.ref }})
-        if: steps.cache-corpus.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch ${{ matrix.corpus.ref }} \
-            ${{ matrix.corpus.repo }} \
-            .eval-corpus/${{ matrix.corpus.name }}
-
-      # No-compromise guard: the committed ground truth must be exactly what a
-      # fresh conversion of the curated manifest produces *against this
-      # corpus*.  manifest_gt_convert.py hard-errors on any labelled path that
-      # no longer exists in the clone (corpus drift / typo), and the diff
-      # below catches a stale committed JSON.
-      - name: Verify ground truth is in sync with the pinned corpus
-        run: |
-          python3 tests/eval_corpus/manifest_gt_convert.py \
-            --manifest tests/eval_corpus/ground_truth/${{ matrix.corpus.manifest }} \
-            --corpus-dir .eval-corpus/${{ matrix.corpus.name }} \
-            --output /tmp/${{ matrix.corpus.name }}_gt_regen.json
-          python3 - <<'PY'
-          import json, sys
-          name = "${{ matrix.corpus.ground_truth }}"
-          committed = json.load(open(f"tests/eval_corpus/ground_truth/{name}"))
-          regen = json.load(open("/tmp/${{ matrix.corpus.name }}_gt_regen.json"))
-          if committed != regen:
-              sys.exit("committed ground truth diverges from a fresh conversion of "
-                       "the manifest against the pinned corpus; regenerate with "
-                       "manifest_gt_convert.py")
-          print(f"ground truth in sync: {len(committed)} records")
-          PY
-
-      - name: eval-corpus harness regression tests
-        run: |
-          python3 tests/eval_corpus/test_tabulate_regression.py
-          python3 tests/eval_corpus/test_manifest_gt_convert.py
-
-      - name: Gate 7 — ${{ matrix.corpus.name }} acceptance
-        run: |
-          export ${{ matrix.corpus.env }}="${{ github.workspace }}/.eval-corpus/${{ matrix.corpus.name }}"
-          scripts/m7_ship_gate.sh --sets ${{ matrix.corpus.name }}
-
-  polyglot:
-    name: eval / ${{ matrix.corpus.name }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        corpus:
-          - name: railsgoat
-            repo: https://github.com/OWASP/railsgoat
-            ref: rails.5.0.0
-            lang: ruby
-            env: NYX_RAILSGOAT_CORPUS
-            manifest: railsgoat.manifest.toml
-            ground_truth: railsgoat.json
-          - name: dvwa
-            repo: https://github.com/digininja/DVWA
-            ref: "2.5"
-            lang: php
-            env: NYX_DVWA_CORPUS
-            manifest: dvwa.manifest.toml
-            ground_truth: dvwa.json
-          - name: dvpwa
-            repo: https://github.com/anxolerd/dvpwa
-            # DVPWA ships no release tags; pin the default branch and let the
-            # cache key hold it stable.
-            ref: master
-            lang: python
-            env: NYX_DVPWA_CORPUS
-            manifest: dvpwa.manifest.toml
-            ground_truth: dvpwa.json
-          - name: gosec
-            repo: https://github.com/securego/gosec
-            ref: v2.26.1
-            lang: go
-            env: NYX_GOSEC_CORPUS
-            manifest: gosec.manifest.toml
-            ground_truth: gosec.json
-          - name: rustsec
-            repo: https://github.com/rustsec/advisory-db
-            # advisory-db ships no release tags; pin the default branch.  This
-            # is the Rust NEGATIVE CONTROL (advisory metadata, no scannable
-            # source) — its committed ground truth is empty by construction.
-            ref: main
-            lang: rust
-            env: NYX_RUSTSEC_CORPUS
-            manifest: rustsec.manifest.toml
-            ground_truth: rustsec.json
-    env:
-      # CI wall-clock budget: 15 min.  Override locally to tighten.
-      NYX_POLYGLOT_WALLCLOCK_BUDGET_SECONDS: "900"
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: true
-
-      - uses: taiki-e/install-action@nextest
-
-      # The dynamic verifier's per-language build pool (Phase 22/23) compiles
-      # its harnesses with a real toolchain.  Each matrix row sets up only the
-      # toolchain for its corpus's target language; the Rust row needs no extra
-      # step (the rust toolchain above covers it, and advisory-db has no
-      # buildable source anyway).
       - name: Set up Ruby
-        if: matrix.corpus.lang == 'ruby'
+        if: env.CORPUS_LANGUAGE == 'ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.3"
 
       - name: Set up PHP
-        if: matrix.corpus.lang == 'php'
+        if: env.CORPUS_LANGUAGE == 'php'
         uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
 
       - name: Set up Python
-        if: matrix.corpus.lang == 'python'
-        uses: actions/setup-python@v6
+        if: env.CORPUS_LANGUAGE == 'python'
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Set up Go
-        if: matrix.corpus.lang == 'go'
-        uses: actions/setup-go@v6
+        if: env.CORPUS_LANGUAGE == 'go'
+        uses: actions/setup-go@v7
         with:
           go-version: "1.22"
 
-      - name: Cache ${{ matrix.corpus.name }}
-        id: cache-corpus
-        uses: actions/cache@v5
+      - name: Set up Rust
+        if: env.CORPUS_LANGUAGE == 'rust'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          path: .eval-corpus/${{ matrix.corpus.name }}
-          key: polyglot-${{ matrix.corpus.name }}-${{ matrix.corpus.ref }}
+          toolchain: stable
+          cache: false
 
-      - name: Clone ${{ matrix.corpus.name }} (${{ matrix.corpus.ref }})
+      - name: Cache ${{ env.CORPUS }}
+        id: cache-corpus
+        uses: actions/cache@v6
+        with:
+          path: .eval-corpus/${{ env.CORPUS }}
+          key: ${{ env.CORPUS_LANGUAGE == 'node' && 'jsts' || 'polyglot' }}-${{ env.CORPUS }}-${{ env.CORPUS_REF }}
+
+      - name: Clone ${{ env.CORPUS }} (${{ env.CORPUS_REF }})
         if: steps.cache-corpus.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch ${{ matrix.corpus.ref }} \
-            ${{ matrix.corpus.repo }} \
-            .eval-corpus/${{ matrix.corpus.name }}
+        run: git clone --depth 1 --branch "$CORPUS_REF" "$CORPUS_REPO" ".eval-corpus/$CORPUS"
 
-      # No-compromise guard: the committed ground truth must be exactly what a
-      # fresh conversion of the curated manifest produces *against this corpus*.
-      # manifest_gt_convert.py hard-errors on any labelled path that no longer
-      # exists in the clone (corpus drift / typo); the diff below catches a
-      # stale committed JSON.  For the RustSec negative control the manifest
-      # carries `negative_control = true` and zero entries, so the converter
-      # emits an empty `[]` — still validated against the real clone.
       - name: Verify ground truth is in sync with the pinned corpus
         run: |
           python3 tests/eval_corpus/manifest_gt_convert.py \
-            --manifest tests/eval_corpus/ground_truth/${{ matrix.corpus.manifest }} \
-            --corpus-dir .eval-corpus/${{ matrix.corpus.name }} \
-            --output /tmp/${{ matrix.corpus.name }}_gt_regen.json
-          python3 - <<'PY'
+            --manifest "tests/eval_corpus/ground_truth/$CORPUS.manifest.toml" \
+            --corpus-dir ".eval-corpus/$CORPUS" \
+            --output "$RUNNER_TEMP/ground-truth.json"
+          python3 - "$CORPUS" "$RUNNER_TEMP/ground-truth.json" <<'PYTHON'
           import json, sys
-          name = "${{ matrix.corpus.ground_truth }}"
-          committed = json.load(open(f"tests/eval_corpus/ground_truth/{name}"))
-          regen = json.load(open("/tmp/${{ matrix.corpus.name }}_gt_regen.json"))
-          if committed != regen:
+          corpus, generated = sys.argv[1:]
+          committed = json.load(open(f"tests/eval_corpus/ground_truth/{corpus}.json"))
+          if committed != json.load(open(generated)):
               sys.exit("committed ground truth diverges from a fresh conversion of "
                        "the manifest against the pinned corpus; regenerate with "
                        "manifest_gt_convert.py")
           print(f"ground truth in sync: {len(committed)} records")
-          PY
+          PYTHON
 
-      - name: eval-corpus harness regression tests
+      - name: ${{ env.CORPUS }} acceptance
+        env:
+          NYX_JSTS_WALLCLOCK_BUDGET_SECONDS: "900"
+          NYX_POLYGLOT_WALLCLOCK_BUDGET_SECONDS: "900"
         run: |
-          python3 tests/eval_corpus/test_tabulate_regression.py
-          python3 tests/eval_corpus/test_manifest_gt_convert.py
+          export "NYX_${CORPUS^^}_CORPUS=$GITHUB_WORKSPACE/.eval-corpus/$CORPUS"
+          scripts/m7_ship_gate.sh --sets "$CORPUS"
 
-      - name: Gate 8 — ${{ matrix.corpus.name }} acceptance
-        run: |
-          export ${{ matrix.corpus.env }}="${{ github.workspace }}/.eval-corpus/${{ matrix.corpus.name }}"
-          scripts/m7_ship_gate.sh --sets ${{ matrix.corpus.name }}
+  juiceshop:
+    name: eval / juiceshop
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: juiceshop
+      CORPUS_LANGUAGE: node
+      CORPUS_REPO: https://github.com/juice-shop/juice-shop
+      CORPUS_REF: v15.0.0
+    steps: *corpus-steps
+
+  railsgoat:
+    name: eval / railsgoat
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: railsgoat
+      CORPUS_LANGUAGE: ruby
+      CORPUS_REPO: https://github.com/OWASP/railsgoat
+      CORPUS_REF: rails.5.0.0
+    steps: *corpus-steps
+
+  dvwa:
+    name: eval / dvwa
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: dvwa
+      CORPUS_LANGUAGE: php
+      CORPUS_REPO: https://github.com/digininja/DVWA
+      CORPUS_REF: "2.5"
+    steps: *corpus-steps
+
+  dvpwa:
+    name: eval / dvpwa
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: dvpwa
+      CORPUS_LANGUAGE: python
+      CORPUS_REPO: https://github.com/anxolerd/dvpwa
+      # DVPWA has no release tags.
+      CORPUS_REF: master
+    steps: *corpus-steps
+
+  gosec:
+    name: eval / gosec
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: gosec
+      CORPUS_LANGUAGE: go
+      CORPUS_REPO: https://github.com/securego/gosec
+      CORPUS_REF: v2.26.1
+    steps: *corpus-steps
+
+  rustsec:
+    name: eval / rustsec
+    needs: *corpus-dependencies
+    if: *run-corpus
+    runs-on: ubuntu-latest
+    env:
+      CORPUS: rustsec
+      CORPUS_LANGUAGE: rust
+      CORPUS_REPO: https://github.com/rustsec/advisory-db
+      # The advisory database is a negative control with empty ground truth.
+      CORPUS_REF: main
+    steps: *corpus-steps

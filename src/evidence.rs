@@ -996,6 +996,10 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_specificity: Option<u8>,
 
+    /// BLAKE3 hashes of source files referenced by this trace at scan time.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub trace_file_hashes: std::collections::BTreeMap<String, String>,
+
     /// Step-by-step taint flow from source to sink.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_steps: Vec<FlowStep>,

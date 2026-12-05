@@ -15,12 +15,16 @@ pub mod executor;
 pub mod heap;
 pub mod interproc;
 pub mod loops;
-#[cfg(feature = "smt")]
+#[cfg(feature = "smt-system-z3")]
 pub mod smt;
 pub mod state;
 pub mod strings;
 pub mod transfer;
 pub mod value;
+#[cfg(feature = "dynamic")]
+pub mod witness;
+#[cfg(not(feature = "dynamic"))]
+#[path = "static_witness.rs"]
 pub mod witness;
 
 pub use state::{PathConstraint, SymbolicState};
@@ -82,13 +86,13 @@ const MAX_PATH_BLOCKS: usize = 100;
 /// Runtime feature gate for SMT solving.  Default ON when compiled with the
 /// `smt` feature; controlled at runtime by
 /// `analysis.engine.symex.smt` in `nyx.conf` (or `--smt / --no-smt`).
-#[cfg(feature = "smt")]
+#[cfg(feature = "smt-system-z3")]
 pub fn smt_enabled() -> bool {
     crate::utils::analysis_options::current().symex.smt
 }
 
 /// SMT solving is not available without the `smt` compile-time feature.
-#[cfg(not(feature = "smt"))]
+#[cfg(not(feature = "smt-system-z3"))]
 pub fn smt_enabled() -> bool {
     false
 }

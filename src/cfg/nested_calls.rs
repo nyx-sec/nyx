@@ -149,6 +149,7 @@ pub(super) fn build_nested_call_tree(
     lang: &str,
     code: &[u8],
     anchor: Option<((usize, usize), &str)>,
+    dedicated_arg: Option<(Node, usize)>,
     extra: Option<&[RuntimeLabelRule]>,
 ) -> Option<Box<NestedCallTree>> {
     if !needs_tree(ast, lang, code) {
@@ -161,6 +162,8 @@ pub(super) fn build_nested_call_tree(
         tree: NestedCallTree::default(),
         bail: false,
         exact_args: Vec::new(),
+        dedicated_arg: dedicated_arg
+            .and_then(|(node, pos)| Some((node.id(), u16::try_from(pos).ok()?))),
     };
     b.walk(ast, None, CallSlot::Other);
     if b.bail || b.tree.calls.is_empty() {
@@ -281,6 +284,8 @@ struct Builder<'c> {
     bail: bool,
     /// Spans of calls that make up a whole positional argument.
     exact_args: Vec<(usize, usize)>,
+    /// A keyword value for which lowering appends a dedicated argument group.
+    dedicated_arg: Option<(usize, u16)>,
 }
 
 /// The expression an argument node stands for: PHP wraps each argument in an
@@ -315,9 +320,21 @@ impl Builder<'_> {
         self.tree.uses.push(NestedUse { text, call, slot });
     }
 
-    fn walk(&mut self, n: Node, cur: Option<u16>, slot: CallSlot) {
+    fn walk(&mut self, n: Node, cur: Option<u16>, mut slot: CallSlot) {
         if self.bail {
             return;
+        }
+        if let Some((id, pos)) = self.dedicated_arg
+            && n.id() == id
+        {
+            slot = CallSlot::Arg(pos);
+            let expr = argument_expression(n);
+            if matches!(
+                lookup(self.lang, expr.fkind()),
+                Kind::CallFn | Kind::CallMethod
+            ) {
+                self.exact_args.push((expr.start_byte(), expr.end_byte()));
+            }
         }
         if let Some(callee) = ruby_arg_is_implicit_call(n, self.lang, self.code) {
             self.push_implicit_call(n, callee, cur, slot);
@@ -411,11 +428,21 @@ impl Builder<'_> {
         let mut label_strip = Cap::empty();
         let mut label_sink = false;
         let mut labelled = false;
+        if matches!(self.lang, "javascript" | "typescript" | "tsx")
+            && super::js_html_sanitizers::is_default_policy_call((
+                call.start_byte(),
+                call.end_byte(),
+            ))
+        {
+            label_strip |= Cap::HTML_ESCAPE;
+            labelled = true;
+        }
         if !callee.is_empty() {
             // A Java stream accessor on a child process or a local resource
             // carries no Source label (see `java_stream_source_is_local`).
             let local_stream =
                 self.lang == "java" && super::java_stream_source_is_local(call, self.code);
+            #[cfg(feature = "dynamic")]
             for l in crate::labels::classify_all(self.lang, &callee, self.extra) {
                 if local_stream && matches!(l, DataLabel::Source(_)) {
                     continue;
@@ -427,6 +454,31 @@ impl Builder<'_> {
                     DataLabel::Sink(_) => label_sink = true,
                 }
             }
+
+            #[cfg(not(feature = "dynamic"))]
+            let mut labels = crate::labels::classify_all(self.lang, &callee, self.extra);
+
+            #[cfg(not(feature = "dynamic"))]
+            if self.lang == "php"
+                && !labels.is_empty()
+                && let Some(adjusted) = super::php_filter_call_labels(call, self.code)
+            {
+                labels = adjusted;
+            }
+
+            #[cfg(not(feature = "dynamic"))]
+            for l in labels {
+                if local_stream && matches!(l, DataLabel::Source(_)) {
+                    continue;
+                }
+                labelled = true;
+                match l {
+                    DataLabel::Source(bits) => label_source |= bits,
+                    DataLabel::Sanitizer(bits) => label_strip |= bits,
+                    DataLabel::Sink(_) => label_sink = true,
+                }
+            }
+
             label_sink |= !crate::labels::classify_gated_sink(
                 self.lang,
                 &callee,
@@ -470,19 +522,25 @@ impl Builder<'_> {
             _ => None,
         });
 
-        // Positional arguments, indexed exactly like `extract_arg_uses`: one
-        // slot per named child of the argument list, keyword arguments
-        // skipped, and no positions at all once a splat appears.
+        // Positional arguments, indexed like `extract_arg_uses`. Keywords
+        // and Python keyword splats do not affect positional numbering.
         let args_node = call.child_by_field_name("arguments");
         if let Some(args) = args_node {
             let children: Vec<Node> = {
                 let mut c = args.walk();
-                args.named_children(&mut c).collect()
+                args.named_children(&mut c)
+                    .filter(|child| !child.is_extra())
+                    .collect()
             };
-            let positional = !children.iter().any(|ch| is_splat(ch.fkind()));
+            let python = self.lang == "python";
+            let keyword_splat = |ch: Node| python && ch.fkind() == "dictionary_splat";
+            let positional = !children
+                .iter()
+                .any(|&ch| is_splat(ch.fkind()) && !keyword_splat(ch));
             let mut pos: u16 = 0;
             for ch in children {
-                if matches!(ch.fkind(), "keyword_argument" | "named_argument") {
+                if matches!(ch.fkind(), "keyword_argument" | "named_argument") || keyword_splat(ch)
+                {
                     self.walk(ch, Some(idx), CallSlot::Other);
                     continue;
                 }

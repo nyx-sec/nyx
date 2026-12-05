@@ -1,49 +1,54 @@
 use crate::errors::NyxResult;
 use crate::utils::get_project_info;
 use console::style;
+use std::path::Path;
 use std::{env, fs};
 
-pub fn handle(project: Option<String>, all: bool, config_dir: &std::path::Path) -> NyxResult<()> {
+pub fn handle(project: Option<String>, all: bool, database_dir: &Path) -> NyxResult<()> {
     if all {
-        println!("{}", style("Cleaning all indexes...").cyan().bold());
-        if config_dir.exists() {
-            fs::remove_dir_all(config_dir)?;
-            fs::create_dir_all(config_dir)?;
+        if database_dir.exists() {
+            fs::remove_dir_all(database_dir).map_err(|error| {
+                format!(
+                    "Could not clear index data at {} ({error})",
+                    database_dir.display()
+                )
+            })?;
+            fs::create_dir_all(database_dir).map_err(|error| {
+                format!(
+                    "Could not recreate the index directory {} ({error})",
+                    database_dir.display()
+                )
+            })?;
         }
-        println!("{}", style("✔ All indexes cleaned").green().bold());
-    } else if let Some(proj_name) = project {
-        let db_path = config_dir.join(format!("{proj_name}.sqlite"));
-        if db_path.exists() {
-            fs::remove_file(&db_path)?;
-            println!(
-                "{} {}",
-                style("✔ Cleaned index for").green(),
-                style(&proj_name).white().bold()
-            );
-        } else {
-            println!(
-                "{} {}",
-                style("✖ No index found for").red(),
-                style(&proj_name).white().bold()
-            );
-        }
+        println!("{}", style("Cleared local index data.").green().bold());
     } else {
-        let current_dir = env::current_dir()?;
-        let (project_name, db_path) = get_project_info(&current_dir, config_dir)?;
+        let (project_name, db_path) = match project {
+            Some(name) => {
+                let path = database_dir.join(format!("{name}.sqlite"));
+                (name, path)
+            }
+            None => {
+                let current_dir = env::current_dir()
+                    .map_err(|error| format!("Could not read the current directory ({error})"))?;
+                get_project_info(&current_dir, database_dir).map_err(|error| {
+                    format!(
+                        "Could not identify project at {} ({error})",
+                        current_dir.display()
+                    )
+                })?
+            }
+        };
 
         if db_path.exists() {
-            fs::remove_file(&db_path)?;
+            fs::remove_file(&db_path).map_err(|error| {
+                format!("Could not remove index {} ({error})", db_path.display())
+            })?;
             println!(
-                "{} {}",
-                style("✔ Cleaned index for").green(),
-                style(&project_name).white().bold()
+                "{} {project_name}",
+                style("Removed index for").green().bold()
             );
         } else {
-            println!(
-                "{} {}",
-                style("✖ No index found for current project").red(),
-                style(&project_name).white().bold()
-            );
+            println!("No index found for {project_name}");
         }
     }
 

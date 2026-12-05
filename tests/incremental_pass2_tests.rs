@@ -31,7 +31,7 @@ struct Project {
 
 impl Project {
     fn from_fixture(name: &str) -> Self {
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let src = PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
             .join("tests/fixtures")
             .join(name);
         let p = Self::empty();
@@ -170,6 +170,67 @@ fn unchanged_rescan_reuses_every_unit() {
 }
 
 #[test]
+fn unindexed_preparation_reuse_preserves_cross_file_results() {
+    for (fixture, minimum_reuse) in [
+        ("cross_file_java_sqli", 2),
+        ("cross_file_scc_deep_cycle", 6),
+    ] {
+        let project = Project::from_fixture(fixture);
+        let state = project._td.path().join("scanner");
+        std::fs::create_dir(&state).expect("scanner state");
+        let run = |enable_reuse| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nyx"));
+            command
+                .args(["scan", "--index", "off", "--no-verify", "--format", "json"])
+                .arg(&project.root)
+                .env("HOME", &state)
+                .env("XDG_CONFIG_HOME", &state)
+                .env("XDG_DATA_HOME", &state)
+                .env("RUST_LOG", "nyx_scanner::commands::scan=info")
+                .env("NO_COLOR", "1")
+                .env_remove("NYX_REUSE_PASS2_PREPARATION");
+            if enable_reuse {
+                command.env("NYX_REUSE_PASS2_PREPARATION", "1");
+            }
+            let output = command.output().expect("unindexed scan");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let reuse = stderr
+                .lines()
+                .find(|line| line.contains("pass 2 file preparations"))
+                .and_then(|line| line.rsplit_once("reused: ").map(|(_, count)| count))
+                .and_then(|count| count.parse::<usize>().ok())
+                .expect("reuse count");
+            let report: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("scan report");
+            let diags: Vec<Diag> =
+                serde_json::from_value(report["findings"].clone()).expect("findings");
+            (diags, reuse)
+        };
+        let (fresh, fresh_reused) = run(false);
+        let (retained, reused) = run(true);
+        assert_eq!(fresh_reused, 0);
+        assert!(reused >= minimum_reuse, "{fixture}: reused {reused}");
+        assert_same(&fresh, &retained, &project.root, fixture);
+        if fixture == "cross_file_java_sqli" {
+            assert!(
+                retained
+                    .iter()
+                    .any(|diag| diag.evidence.as_ref().is_some_and(|e| {
+                        e.source
+                            .as_ref()
+                            .is_some_and(|s| s.path.ends_with("UserController.java"))
+                            && e.sink
+                                .as_ref()
+                                .is_some_and(|s| s.path.ends_with("UserRepository.java"))
+                    })),
+                "expected the Java source-to-sink trace"
+            );
+        }
+    }
+}
+
+#[test]
 fn recursive_batch_is_reused_as_one_unit() {
     let _g = lock();
     let p = Project::from_fixture("cross_file_scc_convergence");
@@ -199,6 +260,24 @@ fn trailing_comment_reanalyses_only_the_edited_file() {
         stats.units_analysed, 1,
         "the callee's summary did not change, so its caller must be reused: {stats:?}"
     );
+}
+
+#[test]
+fn adding_an_unrelated_javascript_file_keeps_existing_units() {
+    let _g = lock();
+    let p = Project::empty();
+    p.write(
+        "double.js",
+        "export function double(value) { return value * 2; }",
+    );
+    p.step("cold");
+    p.write(
+        "triple.js",
+        "export function triple(value) { return value * 3; }",
+    );
+    let stats = p.step("added unrelated JS file");
+    assert_eq!(stats.units_analysed, 1);
+    assert_eq!(stats.units_reused, 1);
 }
 
 #[test]

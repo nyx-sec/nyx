@@ -9,6 +9,7 @@ use crate::abstract_interp::sentinel::{is_identifier, split_single_comparison};
 
 // ─── PredicateKind ───────────────────────────────────────────────────────────
 
+#[cfg(feature = "dynamic")]
 /// Classification of what an if-condition tests.
 ///
 /// Determined by heuristic analysis of the raw condition text.
@@ -99,6 +100,137 @@ pub enum PredicateKind {
     /// that is a disjunct of the condition, since a conjunction does not
     /// hold the predicate false on its false edge.
     HostDenylistRejected,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
+    /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
+    ///
+    /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
+    /// idioms (`if x.len() > MAX || x.contains(";") { reject }`).  Counts as
+    /// a dominator guard for `cfg-unguarded-sink` purposes, but intentionally
+    /// does **not** mark variables as validated, the rejection direction is
+    /// ambiguous from the condition alone (a `.len() > 5 { sink(x) }`
+    /// gate is a precondition, not a rejection).
+    BoundedLength,
+    /// Comparison operators: `x == 5`, `x > threshold`
+    Comparison,
+    /// Generic boolean test, cannot classify further.
+    Unknown,
+}
+// ─── PredicateKind ───────────────────────────────────────────────────────────
+
+#[cfg(not(feature = "dynamic"))]
+/// Classification of what an if-condition tests.
+///
+/// Determined by heuristic analysis of the raw condition text.
+/// Classification is conservative: prefer [`Unknown`](PredicateKind::Unknown)
+/// over a wrong guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PredicateKind {
+    /// `x.is_none()`, `x == null`, `x == nil`, `x is None`
+    NullCheck,
+    /// `x.is_empty()`, `x.len() == 0`, `x == ""`
+    EmptyCheck,
+    /// `x.is_err()`, `x.is_ok()`, `err != nil`
+    ErrorCheck,
+    /// Call to a validation/guard function: `validate(x)`, `is_safe(x)`
+    ValidationCall,
+    /// Call to a sanitizer function: `sanitize(x)`, `escape(x)`
+    SanitizerCall,
+    /// Allowlist/membership check: `.includes(x)`, `x in ALLOWED`, `in_array(x, ...)`
+    AllowlistCheck,
+    /// Type-check guard: `typeof x`, `isinstance(x, int)`, `is_numeric(x)`
+    TypeCheck,
+    /// Negative-validation of shell metacharacters:
+    /// `x.contains(";")`, `x.match(/[;|&]/)`, `";" in x`, etc.
+    ///
+    /// The **true branch is the REJECT path** (early return / panic / throw)
+    /// and the **false branch is the validated path**.  Use inverted polarity
+    /// when applying branch predicates.
+    ShellMetaValidated,
+    /// Inline relative-URL validation held in one undecomposed condition:
+    /// `x.startsWith("/") && !x.startsWith("//")`.  The TRUE branch
+    /// constrains `x` to a same-origin path (leading `/`, no `//host`).
+    /// Cap-aware: clears [`crate::labels::Cap::OPEN_REDIRECT`] only on the
+    /// validated branch so non-redirect sinks downstream still fire on the
+    /// residual taint.  The usual split form (one branch per clause) is
+    /// tracked by [`LeadingSlashCheck`](Self::LeadingSlashCheck) and
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) instead.
+    RelativeUrlValidated,
+    /// One half of the inline relative-URL check: `x.startsWith("/")`,
+    /// `x.starts_with("/")`, `x.startswith("/")`, `strpos($x, "/") === 0`,
+    /// `x[0] === '/'`.  On its own it proves nothing about the host:
+    /// `//evil.com` and `/\evil.com` start with `/` and browsers resolve both
+    /// as protocol-relative.  The branch sets a predicate bit, and
+    /// OPEN_REDIRECT is cleared only once
+    /// [`ProtocolRelativeCheck`](Self::ProtocolRelativeCheck) has also been
+    /// seen false on the same path.
+    LeadingSlashCheck,
+    /// `x.startsWith("//")` / `x.startsWith("/\\")` / `x[1] === '/'`.  The
+    /// TRUE branch is the protocol-relative (reject) case; the FALSE branch
+    /// proves the value has no authority prefix.  Pairs with
+    /// [`LeadingSlashCheck`](Self::LeadingSlashCheck).
+    ProtocolRelativeCheck,
+    /// Inline URL-parse + host-allowlist validation:
+    /// `new URL(x).host === ALLOWED` (JS/TS),
+    /// `urlparse(x).netloc == ALLOWED` (Python),
+    /// `urlparse(x).hostname in ALLOWED_HOSTS` (Python).
+    /// The TRUE branch constrains the parsed URL's host to a developer-chosen
+    /// allowlist value, the canonical multi-statement open-redirect sanitiser
+    /// for absolute URLs.  Cap-aware: clears
+    /// [`crate::labels::Cap::OPEN_REDIRECT`] only on the validated branch so
+    /// non-redirect sinks downstream still fire on residual taint.
+    HostAllowlistValidated,
+    /// C path-prefix confinement: `strncmp(x, prefix, strlen(prefix))` /
+    /// `strncmp(x, prefix, N)` (also `strncasecmp`).  `strncmp` returns 0 when
+    /// `x` begins with `prefix`, so the idiomatic guard
+    /// `if (strncmp(x, prefix, strlen(prefix))) reject;` rejects paths that do
+    /// **not** start with the fixed prefix - a directory-confinement check.
+    /// Inverted polarity like [`ShellMetaValidated`](Self::ShellMetaValidated):
+    /// the TRUE (non-zero) branch is the reject path, the FALSE (starts-with)
+    /// branch is confined.  Cap-aware: clears
+    /// [`crate::labels::Cap::FILE_IO`] only on the confined branch so
+    /// non-file sinks downstream still fire on residual taint.  Surfaced by
+    /// CVE-2020-5221 (uftpd), whose fix moved the check from the unresolved
+    /// `dir` onto the `realpath()`-resolved `rpath`.
+    PathPrefixConfined,
+    /// A boolean predicate whose name states that a URL is safe to redirect
+    /// to (`safe_for_redirect(x)`, `is_safe_redirect_url(x)`).  The TRUE
+    /// branch is the validated path.  Cap-aware: clears
+    /// [`crate::labels::Cap::OPEN_REDIRECT`] only, so a `*_url` guard never
+    /// vouches for SQL, shell or file sinks.  Only recognised as a plain
+    /// call that is a conjunct of the condition, since a disjunction does
+    /// not hold the predicate on its true edge.
+    RedirectValidator,
+    /// A boolean predicate whose name states that a host or address is
+    /// internal or blocked (`IsHostnameInternal(host)`, `is_private_ip(ip)`).
+    /// Inverted polarity: the TRUE branch is the reject path and the FALSE
+    /// branch is the validated one.  Cap-aware: clears
+    /// [`crate::labels::Cap::SSRF`] only.  Only recognised as a plain call
+    /// that is a disjunct of the condition, since a conjunction does not
+    /// hold the predicate false on its false edge.
+    HostDenylistRejected,
+    /// PHP `filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE |
+    /// FILTER_FLAG_NO_RES_RANGE)` (or `FILTER_FLAG_GLOBAL_RANGE`): the call
+    /// returns the address only when it is an IP literal outside the private
+    /// and reserved ranges (loopback, link-local and the unspecified address
+    /// are reserved), and `false` otherwise.  The edge where the call is
+    /// truthy is the validated one.  Cap-aware: clears
+    /// [`crate::labels::Cap::SSRF`] only, through the SSA transfer, which
+    /// also reaches the host name and URL the address was resolved from
+    /// (`gethostbyname(parse_url($url, PHP_URL_HOST))`).
+    PublicAddressValidated,
+    /// Rust per-character allow-list over a plain variable:
+    /// `x.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')`.  The TRUE
+    /// branch holds every character of `x` inside the admitted set.
+    /// Cap-aware: clears only the caps whose dangerous characters the set
+    /// excludes (see [`crate::taint::charset_allowlist`]); a set that admits
+    /// `.` keeps FILE_IO, one that admits a quote keeps SQL_QUERY.
+    CharsetAllowlist,
     /// Bounded-length rejection: `x.len() > N` / `x.length < N` with N >= 2.
     ///
     /// Commonly paired with `ShellMetaValidated` in OR-chain rejection
@@ -1224,6 +1356,26 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         return PredicateKind::Unknown;
     }
 
+    // ── Rust per-character allow-list ────────────────────────────────────
+    //
+    // `x.chars().all(|c| ...)`: the admitted set is read and judged per sink
+    // class.  Checked first because the closure body can hold text the
+    // later arms match (`"/._-".contains(c)`).  A scan whose set cannot be
+    // read, or that admits a dangerous character for every class, proves
+    // nothing; neither does one buried in a compound condition, which
+    // names no single tested value.
+    if let Some(check) = crate::taint::charset_allowlist::rust_chars_all_check(text) {
+        // `guard_caps` holds `caps`; the taint arm clears only `caps`.
+        return if check.guard_caps.is_empty() {
+            PredicateKind::Unknown
+        } else {
+            PredicateKind::CharsetAllowlist
+        };
+    }
+    if crate::taint::charset_allowlist::mentions_char_scan(text) {
+        return PredicateKind::Unknown;
+    }
+
     let lower = text.to_ascii_lowercase();
 
     // ── Error checks (before null checks: `err != nil` is an error check,
@@ -1311,6 +1463,16 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         return PredicateKind::HostAllowlistValidated;
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    // ── PHP public-address filter ───────────────────────────────────────
+    //
+    // `filter_var($ip, FILTER_VALIDATE_IP, <no private, no reserved>)`.
+    // Matched before the generic Comparison branch, which would otherwise
+    // take the `=== false` form.
+    if lower.contains("filter_var") && public_address_filter_subject(text).is_some() {
+        return PredicateKind::PublicAddressValidated;
+    }
+
     // ── C path-prefix confinement ───────────────────────────────────────
     //
     // `strncmp(x, prefix, strlen(prefix))` guarding a reject branch confines
@@ -1390,10 +1552,9 @@ pub fn classify_condition(text: &str) -> PredicateKind {
         || lower.contains("is_int(")
         || lower.contains("is_float(")
         || SAFE_CTYPE_FNS.iter().any(|f| lower.contains(f))
-        // Rust character-class validation: `.chars().all(|c| c.is_ascii_*())`
-        // and similar per-character validations.  Presence of `is_ascii_`
-        // inside an `.all(…)` / `.iter().all(…)` call is a strong validation
-        // signal equivalent to a TypeCheck.
+        // Per-element validations such as `.iter().all(|b| b.is_ascii_*())`.
+        // `.chars().all` and `.bytes().all` never reach here: the
+        // allow-list arm above reads their admitted set.
         || (lower.contains(".all(") && lower.contains("is_ascii_"))
         || (lower.contains(".all(") && lower.contains("is_alphanumeric"))
         || (lower.contains(".all(") && lower.contains("is_numeric("))
@@ -1849,6 +2010,73 @@ fn scoped_predicate_call(text: &str) -> Option<(PredicateKind, String)> {
     None
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// The variable tested by a PHP public-address filter, or `None`.
+///
+/// The condition must be exactly
+/// `filter_var($x, FILTER_VALIDATE_IP, <flags>)`, optionally negated or
+/// compared with a boolean literal (the caller reads the polarity from
+/// [`sentinel_comparison_polarity`]), where `<flags>` is a `|` list of
+/// `FILTER_FLAG_*` constants that holds both `FILTER_FLAG_NO_PRIV_RANGE` and
+/// `FILTER_FLAG_NO_RES_RANGE`, or `FILTER_FLAG_GLOBAL_RANGE`.  Without the
+/// reserved-range flag loopback addresses pass, so the call proves nothing
+/// about the request target.  An options array or a computed flag value is
+/// not read.  PHP constants are case-sensitive and matched exactly.
+fn public_address_filter_subject(text: &str) -> Option<String> {
+    fn peel(mut t: &str) -> &str {
+        use crate::abstract_interp::path_domain::{strip_leading_not, strip_outer_parens};
+        t = strip_outer_parens(t.trim());
+        while let Some(rest) = strip_leading_not(t) {
+            t = strip_outer_parens(rest.trim_start());
+        }
+        t
+    }
+    if has_boolean_connective(text) {
+        return None;
+    }
+    let mut t = peel(text);
+    if let Some((lhs, _, rhs)) = split_single_comparison(t) {
+        let is_bool = |s: &str| {
+            let s = s.trim();
+            s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")
+        };
+        t = match (is_bool(lhs), is_bool(rhs)) {
+            (false, true) => peel(lhs),
+            (true, false) => peel(rhs),
+            _ => return None,
+        };
+    }
+    let t = t.strip_prefix('\\').unwrap_or(t);
+    let subject = plain_predicate_call(t, |leaf| leaf.eq_ignore_ascii_case("filter_var"))?;
+    let open = t.find('(')?;
+    let args = split_top_level_args(&t[open + 1..]);
+    let [_, filter, flags] = args.as_slice() else {
+        return None;
+    };
+    let constant = |s: &str| {
+        let s = s.trim();
+        s.strip_prefix('\\').unwrap_or(s).to_string()
+    };
+    if constant(filter) != "FILTER_VALIDATE_IP" {
+        return None;
+    }
+    let mut no_priv = false;
+    let mut no_res = false;
+    for flag in flags.split('|').map(constant) {
+        match flag.as_str() {
+            "FILTER_FLAG_NO_PRIV_RANGE" => no_priv = true,
+            "FILTER_FLAG_NO_RES_RANGE" => no_res = true,
+            "FILTER_FLAG_GLOBAL_RANGE" => (no_priv, no_res) = (true, true),
+            f if f.starts_with("FILTER_FLAG_")
+                && f[12..]
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') => {}
+            _ => return None,
+        }
+    }
+    (no_priv && no_res).then_some(subject)
+}
+
 /// Classify a condition AND extract the specific validated variable target.
 ///
 /// For `ValidationCall`/`SanitizerCall`, tries to extract the first argument
@@ -1894,6 +2122,10 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = extract_type_check_target(text);
             (kind, target)
         }
+        PredicateKind::CharsetAllowlist => (
+            kind,
+            crate::taint::charset_allowlist::rust_chars_all_check(text).map(|c| c.subject),
+        ),
         PredicateKind::ShellMetaValidated => {
             // The receiver of `.contains(…)` / `.includes(…)` is the value
             // being validated.  Reuses the validation extractor which already
@@ -1920,6 +2152,9 @@ pub fn classify_condition_with_target(text: &str) -> (PredicateKind, Option<Stri
             let target = scoped_predicate_call(text).map(|(_, arg)| arg);
             (kind, target)
         }
+        #[cfg(not(feature = "dynamic"))]
+        PredicateKind::PublicAddressValidated => (kind, public_address_filter_subject(text)),
+
         PredicateKind::PathPrefixConfined => {
             // Subject (arg 0) of `strncmp(x, prefix, strlen(prefix))`.  Scoping
             // the FILE_IO clear to just the subject is what distinguishes the
@@ -3387,6 +3622,43 @@ mod tests {
         );
     }
 
+    // ── Rust per-character allow-lists ───────────────────────────────
+
+    #[test]
+    fn classify_rust_charset_allowlist() {
+        let (kind, target) = classify_condition_with_target(
+            "!name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')",
+        );
+        assert_eq!(kind, PredicateKind::CharsetAllowlist);
+        assert_eq!(target.as_deref(), Some("name"));
+        // The closure holds `.contains(`, which must not make it a
+        // membership test on `c`.
+        assert_eq!(
+            classify_condition(
+                "url.chars().all(|c| c.is_ascii_alphanumeric() || \"/._\".contains(c))"
+            ),
+            PredicateKind::CharsetAllowlist
+        );
+        // Where the conjunction holds, its one scan holds.
+        assert_eq!(
+            classify_condition_with_target(
+                "!(n.len() < 9 && n.chars().all(char::is_alphanumeric))"
+            ),
+            (PredicateKind::CharsetAllowlist, Some("n".to_string()))
+        );
+        // A set that is unsafe for every sink class, or cannot be read,
+        // validates nothing (it used to count as a TypeCheck).
+        for text in [
+            "name.chars().all(|c| c.is_ascii_graphic())",
+            "name.chars().all(|c| c.is_alphanumeric() || ALLOWED.contains(&c))",
+            "name.chars().all(|c| c.is_alphanumeric() || c == ';' || c == '/')",
+            "name.trim().chars().all(char::is_alphanumeric)",
+            "!(n.len() < 9 || n.chars().all(char::is_alphanumeric))",
+        ] {
+            assert_eq!(classify_condition(text), PredicateKind::Unknown, "{text}");
+        }
+    }
+
     // ── Allowlist target extraction ───────────────────────────────────
 
     #[test]
@@ -4276,6 +4548,59 @@ mod ghsa_h8cj_hpmg_636v_tests {
             assert_ne!(
                 classify_condition(text),
                 PredicateKind::HostDenylistRejected,
+                "{text}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // ── PublicAddressValidated ──────────────────────────────────────────
+    #[test]
+    fn php_public_address_filter_is_a_scoped_kind() {
+        for (text, arg) in [
+            (
+                "(filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false)",
+                "ip",
+            ),
+            (
+                "!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_RES_RANGE | FILTER_FLAG_NO_PRIV_RANGE)",
+                "ip",
+            ),
+            (
+                "filter_var($addr, \\FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false",
+                "addr",
+            ),
+            (
+                "\\filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+                "ip",
+            ),
+            (
+                "false === filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+                "ip",
+            ),
+        ] {
+            let (kind, target) = classify_condition_with_target(text);
+            assert_eq!(kind, PredicateKind::PublicAddressValidated, "{text}");
+            assert_eq!(target.as_deref(), Some(arg), "{text}");
+        }
+        // Loopback still passes without the reserved-range flag; other
+        // filters, unread flag expressions, member subjects, disjunctions and
+        // non-boolean comparisons prove nothing.
+        for text in [
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE) === false",
+            "filter_var($ip, FILTER_VALIDATE_IP) === false",
+            "filter_var($ip, FILTER_VALIDATE_URL, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, $flags)",
+            "filter_var($ip, FILTER_VALIDATE_IP, ['flags' => FILTER_FLAG_GLOBAL_RANGE])",
+            "filter_var($a->ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+            "$ok || filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === $ip",
+            "filter_var($ip, filter_validate_ip, FILTER_FLAG_GLOBAL_RANGE)",
+            "filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) && $ok",
+        ] {
+            assert_ne!(
+                classify_condition(text),
+                PredicateKind::PublicAddressValidated,
                 "{text}"
             );
         }

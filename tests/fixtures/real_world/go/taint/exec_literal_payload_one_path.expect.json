@@ -1,0 +1,38 @@
+{
+  "description": "A literal command replaced by request data on one path, and a spawn of request data beside a literal spawn, stay reported",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        13,
+        13
+      ],
+      "evidence_contains": [],
+      "notes": "the request value reaches the call when custom is set"
+    },
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        20,
+        20
+      ],
+      "evidence_contains": [],
+      "notes": "exec.Command(chosen) runs the requested program; exec.Command(fixed) does not",
+      "max_count": 1
+    }
+  ]
+}

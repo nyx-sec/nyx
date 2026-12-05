@@ -1,0 +1,47 @@
+{
+  "description": "os.environ / os.getenv value concatenated with request data in one statement, through a variable or an inline request.args.get call: the command injection is still reported; the environment-only twin is not.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "env"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        10,
+        11
+      ],
+      "evidence_contains": [],
+      "notes": "os.environ[..] + host, host from request.args"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        17,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "os.getenv(..) + request.args.get(..) inline in one statement"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        24,
+        25
+      ],
+      "evidence_contains": [],
+      "notes": "os.getenv(..) joined with a literal: operator config only",
+      "must_not_match": true
+    }
+  ]
+}

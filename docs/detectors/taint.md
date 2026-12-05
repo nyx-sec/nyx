@@ -4,30 +4,26 @@ Nyx tracks untrusted data from **sources** (where it enters the program) through
 
 The engine is a monotone forward dataflow over a finite lattice with guaranteed termination: flow-sensitive inside a function, interprocedural across files via persisted per-function summaries.
 
-## Rule ID
+## Rule IDs
 
-```
-taint-unsanitised-flow (source <line>:<col>)
-```
-
-One rule ID, parameterized by the source location. Suppressions can target either the base ID or the full string.
+Generic flows use `taint-unsanitised-flow (source L:C)`. Dedicated classes include `taint-header-injection`, `taint-open-redirect`, and `taint-data-exfiltration`. The optional Rust authorization flow uses `rs.auth.missing_ownership_check.taint`. [Full taint rule list](../rules.md#taint)
 
 ## What it detects
 
 - User input to shell execution: `req.body.cmd` into `child_process.exec`
 - User input to code evaluation: `req.query.code` into `eval`
 - User input to SQL: `request.args.get('id')` into `cursor.execute(f"... {id}")`
-- Environment variables to shell: `env::var("CMD")` into `Command::new("sh").arg("-c")`
+- Environment values reaching sensitive operations. Static-only builds distinguish operator configuration from externally controlled injection input.
 - Request parameters to HTML: `req.query.name` into `innerHTML`
 - File contents to privileged sinks: `fs::read_to_string` into `db.execute`
 - Any other source-to-sink flow where the sink's required capability is not stripped along the way
 
 ## What it can't detect
 
-- Library calls without summaries. A callee with no summary (no source, binary-only dependency) counts as neither propagating nor sanitizing: conservative for sanitization, lossy for propagation.
+- Opaque libraries. Nyx can propagate argument taint to the result of an unresolved call, but operations and side effects inside an unavailable body may be missed.
 - Deep pointer aliasing. One level works (`let y = &x; sink(*y)`), but arbitrary chains of pointer arithmetic and aliased writes (`*p`, `p->field` in C/C++) are not tracked end-to-end. Function pointers and indirect calls resolve to no callee.
 - Implicit flows. Taint follows explicit data, not branching signal: `if (secret) x = 1 else x = 0` does not taint `x`.
-- Globals and statics across function boundaries.
+- Arbitrary shared state across functions. Nyx models some top-level bindings and object-field flows, but indirect writes can break the trace.
 
 ## Common false positives
 
@@ -35,7 +31,7 @@ One rule ID, parameterized by the source location. Suppressions can target eithe
 |---|---|---|
 | Custom sanitizer not recognised | Only built-in + configured sanitizers match | Add a custom sanitizer rule in config |
 | Container holds mixed-typed items the engine cannot tell apart | A `vector<int>` of port numbers and a `vector<string>` of user input share the same store/load model | Sanitize the values on the way in (numeric parse / explicit validator) so the values themselves carry no cap, not just the container |
-| Dead branches | Path-insensitive within a function | Constraint solving catches trivially infeasible combos; path-validated findings are scored lower |
+| Infeasible branches | The tracked branch predicates can be too imprecise to rule out the flow | Inspect the path conditions and any engine notes |
 | Library wrapper re-introduces taint | Wrapper opaque, or summary marks it as propagating | Summarize the wrapper explicitly or add it as a sanitizer |
 
 ## Common false negatives
@@ -43,20 +39,22 @@ One rule ID, parameterized by the source location. Suppressions can target eithe
 | Scenario | Why |
 |---|---|
 | Third-party library on the path | No summary available, callee treated opaquely |
-| Globals / statics across function boundaries | Not tracked |
+| Shared mutable state | Only modeled global, closure, and field bindings can carry a trace |
 | Some closure captures | Closure analysis is limited. JS/TS/Ruby/Go anonymous functions passed as callbacks *are* analyzed as separate scopes |
 | Very deep cross-file chains | Summary approximation loses precision at depth |
 
 ## Confidence signals
 
 Higher confidence:
+
 - Source + Sink both present in evidence with specific call locations.
 - `source_kind: user_input` (direct attacker control).
 - `path_validated: false`.
 - No dominating guard on the path.
-- Symex produced a witness string (rendered sink value visible in JSON/SARIF `evidence.symbolic.witness`).
+- Symbolic execution corroborated the flow. Default-feature builds may also render a witness in `evidence.symbolic.witness`. Static-only builds retain path-feasibility evidence and omit the witness.
 
 Lower confidence:
+
 - Path-validated taint (`path_validated: true`).
 - Source is a database read or internal file (pre-validated at insertion is common).
 - Any non-informational engine note (`SsaLoweringBailed`, `ParseTimeout`, `PredicateStateWidened`, `PathEnvCapped`, `WorklistCapped`, etc.). Use `--require-converged` to drop over-report and bail notes in strict gates.
@@ -92,32 +90,11 @@ AST-only mode gives structural pattern matches without taint.
 
 In the browser UI, taint findings render as a numbered flow walk, one step per hop the engine took:
 
-<p align="center"><img src="../assets/screenshots/docs/serve-finding-detail.png" alt="Nyx finding detail: HIGH taint-unsanitised-flow with numbered source, call and sink steps and How to fix guidance" width="900"/></p>
+<p align="center"><img src="../assets/screenshots/docs/serve-finding-detail.png" alt="Recorded flow in storage.ts shows the path from req.body.path to readFile, with source lines for both steps." width="900"/></p>
 
-## Example
+## Reading a flow
 
-Rust:
-
-```rust
-use std::env;
-use std::process::Command;
-
-fn main() {
-    let cmd = env::var("USER_CMD").unwrap();           // source
-    Command::new("sh").arg("-c").arg(&cmd).output();   // sink
-}
-```
-
-Finding:
-
-```
-[HIGH] taint-unsanitised-flow (source 5:15)  src/main.rs:6:5
-       Unsanitised user input flows from env::var → Command::new
-       Source: env::var (5:15)
-       Sink:   Command::new
-```
-
-Safe rewrite: drop the shell and pass the value as argv directly (`Command::new(&cmd).output()`), or validate against an allowlist before passing to the shell.
+Start at the sink location, check which argument carries taint, then follow the recorded steps to the source. For a process launch, review both the choice of executable and how its arguments are interpreted. Select a fixed executable and validate any user-selectable options against the intended operation.
 
 ## Capabilities
 
@@ -141,7 +118,7 @@ Sources, sanitizers, and sinks are linked by named capabilities. Sources typical
 | `ldap_injection` | | `ldap-escape` filter / dn helpers, project-local `escapeLdapFilter` | `DirContext.search`, `LdapClient.search`, `ldap_search`, `Net::LDAP#search`, `ldap_search_ext_s` |
 | `xpath_injection` | | bound `XPathVariableResolver`, `escapeXpath` / `xpathEscape` helpers | `XPath.evaluate`, `DOMXPath::query`, `document.evaluate`, `xpath.select`, `etree.XPath` |
 | `header_injection` | | `stripCRLF` / `escapeHeader` / `sanitizeHeader` | `setHeader`, `res.set`, `res.append`, `headers["X-Foo"] = bar`, `Header().Set`, `header()`, `setcookie` |
-| `open_redirect` | | leading-slash check (`startsWith("/")`), URL-parse + host allowlist (`new URL(x).host === ALLOWED`) | `Redirect::to`, Spring `redirect:` view name, `flask.redirect`, `http.Redirect`, `redirect_to` |
+| `open_redirect` | | relative-path check that also rejects protocol-relative destinations, or URL-parse + host allowlist (`new URL(x).host === ALLOWED`) | `Redirect::to`, Spring `redirect:` view name, `flask.redirect`, `http.Redirect`, `redirect_to` |
 | `ssti` | | | template constructors fed by tainted source: `Jinja2 Template(...)`, `freemarker.Template`, `Twig::createTemplate`, Handlebars `compile`, `ERB.new`, Mako `Template(...)` |
 | `xxe` | | hardened parser config (`secure_processing`, `disallow-doctype-decl`, `processEntities: false`, `LIBXML_NOENT` not set) | `DocumentBuilder.parse`, `SAXParser.parse`, `xml2js`, `fast-xml-parser`, `lxml.etree.parse`, `xmlReadFile` |
 | `prototype_pollution` | | constant-key fold, reject / allowlist guards on the key, `Object.create(null)` receivers | `obj[tainted] = v` synthetic `__index_set__`, `_.merge`, `_.set`, `dotProp.set`, `objectPath.set`, jQuery `extend(true, ...)` |
@@ -160,20 +137,12 @@ Some detector classes need to know not just *that* a value is attacker-influence
 
 `Cap::DATA_EXFIL` only fires when the contributing source is at least `Sensitive`. Plain user input flowing into an outbound `fetch` body is suppressed at finding-emission time, which is the canonical false-positive class for API gateways and telemetry forwarders that proxy `req.body`. SSRF and other classes are unaffected: the gate is scoped to `DATA_EXFIL`.
 
-If a project legitimately classifies a request body as sensitive (say an internal forwarder where `req.body` carries a pre-authenticated user token), override via custom rules in `nyx.conf`:
+The source kind is inferred from recognized source names. A project-specific `data_exfil` sanitizer clears this capability on its result.
 
-```toml
-# Treat the forwarder's outbound payload as already-sanitized so the
-# DATA_EXFIL gate stops firing on it.
-[[analysis.languages.javascript.rules]]
-matchers = ["sanitizeOutbound"]
-kind     = "sanitizer"
-cap      = "data_exfil"
-```
+<a id="data_exfil-suppression-layers"></a>
+<a id="dataexfil-suppression-layers"></a>
 
-Or re-classify the source itself with a custom Source rule whose name matches one of the Sensitive substrings (`cookie`, `header`).
-
-## DATA_EXFIL suppression layers
+## Data exfiltration suppression layers
 
 Three suppression knobs ship by default so projects can match the cap to their architecture without per-call suppressions.
 
@@ -209,7 +178,7 @@ Configure trusted outbound prefixes once, and the cap drops on every site whose 
 [detectors.data_exfil]
 trusted_destinations = [
   "https://api.internal/",
-  "https://telemetry.",
+  "https://telemetry.internal/",
 ]
 ```
 
@@ -243,7 +212,7 @@ Sinks Nyx ships with for `Cap::DATA_EXFIL`. The body, headers, or json payload a
 | C, C++ | `curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body)` and `CURLOPT_COPYPOSTFIELDS` gated sinks (macro-arg activation), `CURLOPT_POSTFIELDSIZE` body-bind | `curl_easy_setopt(curl, CURLOPT_POSTFIELDS, getenv("AUTH_TOKEN"));` |
 | PHP | `curl_setopt($ch, CURLOPT_POSTFIELDS, $body)`, `Guzzle\Client.post($url, ['body' => $tainted])`, `Symfony\HttpClient->request('POST', $url, ['body' => $tainted])` | `curl_setopt($ch, CURLOPT_POSTFIELDS, $_COOKIE['session']);` |
 
-Add project-specific sinks with `nyx config add-rule --kind sink --cap data_exfil --matcher <name>` or the equivalent TOML rule.
+Add project-specific sinks with `nyx config add-rule --lang <language> --kind sink --cap data_exfil --matcher <name>` or the equivalent TOML rule.
 
 ## DATA_EXFIL calibration ranges
 
@@ -254,16 +223,8 @@ Add project-specific sinks with `nyx config add-rule --kind sink --cap data_exfi
 | Cookie, environment variable | High | Medium |
 | Header | Medium | Medium |
 | File system, database | Medium | Medium |
-| Caught exception | Medium | Low |
+| Caught exception, unknown sensitive source | Medium | Medium |
 
-Path-validated flows (`path_validated: true`) drop one severity tier. Confidence drops to Low when the abstract or symbolic domain cannot corroborate a concrete string reaching the outbound payload, for example when the body comes from a callee with no summary.
+Medium confidence requires a sensitive source and a confirmed symbolic verdict. A validated path, an inconclusive symbolic result, or an applicable engine limit can reduce confidence to Low.
 
-Attack-surface score ranges:
-
-| Finding shape | Score |
-|---|---|
-| High DATA_EXFIL, cookie or env source, body confirmed | around 76 |
-| Medium DATA_EXFIL, header, fs, db, or caught-exception source | 40 to 45 |
-| Low DATA_EXFIL, no abstract corroboration, path-validated | 18 to 25 |
-
-For reference: High SSRF, SQLi, cmdi land at 76 to 81; Medium taint with env source lands at 45 to 50; AST-only patterns sit around 10.
+The final score also reflects exposure, confidence, verification, and analysis limits. [Attack-surface ranking](../detectors.md#attack-surface-ranking)

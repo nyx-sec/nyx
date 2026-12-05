@@ -7,6 +7,12 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// (SQL sinks).  AST patterns here focus on **TLS misconfiguration**,
 /// **weak crypto**, **unsafe.Pointer**, and **hardcoded secrets**.
 pub const PATTERNS: &[Pattern] = &[
+    super::go_jwt::UNVERIFIED_PARSE_PATTERN,
+    super::go_jwt::NONE_ALGORITHM_PATTERN,
+    super::go_jwt::PARSE_ERROR_IGNORED_PATTERN,
+    super::go_jwt::UNPINNED_ALGORITHM_PATTERN,
+    super::go_cookie::SECURE_PATTERN,
+    super::go_cookie::HTTP_ONLY_PATTERN,
     // ── Tier A: Command execution ──────────────────────────────────────
     Pattern {
         id: "go.cmdi.exec_command",
@@ -79,6 +85,7 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Medium,
     },
+    super::go_cipher::PATTERN,
     // ── Tier B: SQL injection (concatenation heuristic) ────────────────
     Pattern {
         id: "go.sqli.query_concat",
@@ -95,24 +102,11 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::Medium,
     },
     // ── Tier A: Hardcoded secrets ──────────────────────────────────────
-    Pattern {
-        id: "go.secrets.hardcoded_key",
-        description: "Variable with secret-like name assigned a string literal",
-        query: r#"(short_var_declaration
-                     left: (expression_list
-                       (identifier) @name (#match? @name "(?i)(password|secret|api_?key|token|private_?key)"))
-                     right: (expression_list
-                       (interpreted_string_literal) @val))
-                   @vuln"#,
-        severity: Severity::Medium,
-        tier: PatternTier::A,
-        category: PatternCategory::Secrets,
-        confidence: Confidence::High,
-    },
+    super::go_secrets::PATTERN,
     // ── Tier A: Deserialization ────────────────────────────────────────
     Pattern {
         id: "go.deser.gob_decode",
-        description: "gob.NewDecoder performs Go binary deserialization",
+        description: "gob decode into an interface-typed target lets the stream pick the type",
         query: r#"(call_expression
                      function: (selector_expression
                        operand: (identifier) @pkg (#eq? @pkg "gob")

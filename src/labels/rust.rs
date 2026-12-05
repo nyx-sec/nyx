@@ -5,9 +5,23 @@ use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["std::env::var", "env::var", "source_env"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    LabelRule {
+        matchers: &["std::env::var", "env::var"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &["source_env"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -63,6 +77,89 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
+    // Accessors of a server framework's inbound request (http / hyper /
+    // axum `Request`, actix and ntex `HttpRequest` / `ServiceRequest`, tide,
+    // poem, salvo, rocket, tonic, lambda_http).  The CFG gives a formal of
+    // such a type the `Request` receiver prefix (`cfg::rust_request`), so
+    // these match only on that receiver, never on a local that happens to
+    // be called `request`.  Server state reached through the same object
+    // (`state`, `app_data`, `extensions`, `ext`, `data`, `depot`,
+    // `request_context`, `lambda_context`) and connection facts (`method`,
+    // `version`, `peer_addr`, `remote_addr`) are left out on purpose, and so
+    // is actix `head()`, which is read for those facts far more often than
+    // for the URI or headers that have their own accessors here.
+    LabelRule {
+        matchers: &[
+            // http::Request and its re-exports.
+            "Request.body",
+            "Request.into_body",
+            "Request.into_parts",
+            // actix-web / ntex.
+            "Request.path",
+            "Request.full_url",
+            "Request.query_string",
+            "Request.match_info",
+            "Request.connection_info",
+            "Request.take_payload",
+            "Request.cookie",
+            "Request.cookie_raw",
+            "Request.cookies_raw",
+            // tide.
+            "Request.param",
+            "Request.query",
+            "Request.header",
+            "Request.url",
+            "Request.host",
+            "Request.take_body",
+            "Request.body_string",
+            "Request.body_json",
+            "Request.body_bytes",
+            "Request.body_form",
+            // poem.
+            "Request.original_uri",
+            "Request.params",
+            "Request.path_params",
+            "Request.raw_path_param",
+            // salvo.
+            "Request.try_header",
+            "Request.try_param",
+            "Request.queries",
+            "Request.try_query",
+            "Request.form",
+            "Request.try_form",
+            "Request.form_or_query",
+            "Request.query_or_form",
+            "Request.form_data",
+            "Request.file",
+            "Request.files",
+            "Request.first_file",
+            "Request.all_files",
+            "Request.payload",
+            "Request.parse_params",
+            "Request.parse_queries",
+            "Request.parse_headers",
+            "Request.parse_cookies",
+            "Request.parse_json",
+            "Request.parse_form",
+            "Request.parse_body",
+            // rocket.
+            "Request.segments",
+            "Request.query_value",
+            // tonic: the message and its metadata (headers).
+            "Request.into_inner",
+            "Request.get_ref",
+            "Request.metadata",
+            // lambda_http `RequestExt` / `RequestPayloadExt`.
+            "Request.raw_http_path",
+            "Request.query_string_parameters",
+            "Request.query_string_parameters_ref",
+            "Request.path_parameters",
+            "Request.path_parameters_ref",
+            "Request.json",
+        ],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
     // ───────── Sanitizers ──────────
     LabelRule {
         matchers: &["html_escape::encode_safe", "sanitize_", "sanitize_html"],
@@ -112,6 +209,39 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
+    LabelRule {
+        matchers: &[
+            "fs::read_to_string",
+            "fs::write",
+            "fs::read",
+            "fs::remove_file",
+            "fs::remove_dir",
+            "fs::remove_dir_all",
+            "fs::rename",
+            "fs::copy",
+            "File::open",
+            "File::create",
+            // Phase 13 - `tokio::fs` async path-traversal sinks.  The
+            // suffix matchers also catch the bare `tokio::fs::File::open`
+            // chain after paren-strip.  `tokio::fs::*` is the
+            // async-runtime-bound mirror of `std::fs::*`; same path
+            // arg-0 semantics.
+            "tokio::fs::read",
+            "tokio::fs::read_to_string",
+            "tokio::fs::write",
+            "tokio::fs::remove_file",
+            "tokio::fs::remove_dir",
+            "tokio::fs::remove_dir_all",
+            "tokio::fs::rename",
+            "tokio::fs::copy",
+            "tokio::fs::File::open",
+            "tokio::fs::File::create",
+        ],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
     LabelRule {
         matchers: &[
             "fs::read_to_string",
@@ -139,6 +269,10 @@ pub static RULES: &[LabelRule] = &[
             "tokio::fs::copy",
             "tokio::fs::File::open",
             "tokio::fs::File::create",
+            // `OpenOptions::new().create(true).append(true).open(path)`
+            // (std, tokio, fs_err, async-std): the builder chain is
+            // rewritten to `OpenOptions.open` by `builder_chain_text`.
+            "OpenOptions.open",
         ],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
@@ -367,6 +501,50 @@ pub static RULES: &[LabelRule] = &[
     },
 ];
 
+#[cfg(not(feature = "dynamic"))]
+/// Builder types whose setters return the builder, keyed by type name, with
+/// the setters that may sit between `T::new(..)` and the terminal call.
+static BUILDER_CHAINS: &[(&str, &[&str])] = &[(
+    "OpenOptions",
+    &[
+        "read",
+        "write",
+        "append",
+        "truncate",
+        "create",
+        "create_new",
+        "mode",
+        "custom_flags",
+    ],
+)];
+
+#[cfg(not(feature = "dynamic"))]
+/// A builder chain rooted at a known constructor, rewritten to the builder
+/// type and the chain's terminal method: `fs::OpenOptions::new().create(true)
+/// .append(true).open` becomes `OpenOptions.open`.  Every call between the
+/// constructor and the terminal method must be one of the type's setters, so
+/// the receiver of the terminal call is the builder itself.  `None` for any
+/// other text.
+#[cold]
+#[inline(never)]
+pub(super) fn builder_chain_text(text: &str) -> Option<String> {
+    let at = text.find("::new(")?;
+    let ty_path = &text[..at];
+    let ty = ty_path.rsplit("::").next().unwrap_or(ty_path);
+    let (_, setters) = BUILDER_CHAINS.iter().find(|(name, _)| *name == ty)?;
+    let normalized = super::normalize_chained_call(&text[at + 2..]);
+    let mut segments = normalized.split('.');
+    if segments.next()? != "new" {
+        return None;
+    }
+    let rest: smallvec::SmallVec<[&str; 6]> = segments.collect();
+    let (terminal, middle) = rest.split_last()?;
+    if !middle.iter().all(|m| setters.contains(m)) || terminal.is_empty() {
+        return None;
+    }
+    Some(format!("{ty}.{terminal}"))
+}
+
 /// Rust gated sinks.  Argument-position-aware classification for callees
 /// where activation depends on a literal arg value rather than the bare
 /// callee name.
@@ -444,6 +622,8 @@ pub static GATED_SINKS: &[SinkGate] = &[
     file_io_path_gate("fs::remove_dir"),
     file_io_path_gate("File::open"),
     file_io_path_gate("File::create"),
+    #[cfg(not(feature = "dynamic"))]
+    file_io_path_gate("OpenOptions.open"),
     file_io_path_gate_two("fs::rename"),
     file_io_path_gate_two("fs::copy"),
     // ── SQL text argument confinement ────────────────────────────────────
@@ -621,7 +801,10 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
                 "web::Json".into(),
                 "web::Form".into(),
                 "web::Bytes".into(),
-                "HttpRequest".into(),
+                // An `HttpRequest` formal is not request data as a whole: it
+                // also carries `app_data` and `extensions`.  It is typed as a
+                // request receiver instead, so only its accessors are
+                // sources (`Request.*` in `RULES`).
                 "HttpRequest.headers".into(),
                 "HttpRequest.cookie".into(),
                 "HttpRequest.match_info".into(),
@@ -630,13 +813,15 @@ pub fn framework_rules(ctx: &FrameworkContext) -> Vec<RuntimeLabelRule> {
             label: DataLabel::Source(Cap::all()),
             case_sensitive: true,
         });
+        // `.json(value)` is not here: it serialises the value with
+        // `Content-Type: application/json`, which a browser does not render
+        // as HTML, and the bare name also matched a client's
+        // `response.json()` read.
         rules.push(RuntimeLabelRule {
             matchers: vec![
                 "HttpResponse.body".into(),
-                "HttpResponse.json".into(),
                 "HttpResponse.content_type".into(),
                 "body".into(),
-                "json".into(),
             ],
             label: DataLabel::Sink(Cap::HTML_ESCAPE),
             case_sensitive: true,
@@ -858,6 +1043,47 @@ mod tests {
         assert_eq!(payload_of("std::fs::read"), vec![0]);
         assert_eq!(payload_of("tokio::fs::read"), vec![0]);
         assert_eq!(payload_of("tokio::fs::File::open"), vec![0]);
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    #[test]
+    fn open_options_builder_chain_is_file_io_sink() {
+        use super::builder_chain_text;
+        assert_eq!(
+            builder_chain_text("OpenOptions::new().create(true).append(true).open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        assert_eq!(
+            builder_chain_text("fs::OpenOptions::new().write(true).open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        assert_eq!(
+            builder_chain_text("tokio::fs::OpenOptions::new().open").as_deref(),
+            Some("OpenOptions.open")
+        );
+        // A call that is not a setter breaks the chain: the terminal
+        // receiver is no longer the builder.
+        assert_eq!(
+            builder_chain_text("OpenOptions::new().write(true).open(p).unwrap"),
+            None
+        );
+        // Other constructors are not builders.
+        assert_eq!(builder_chain_text("Client::new().get"), None);
+        assert_eq!(builder_chain_text("std::env::var"), None);
+
+        let sinks_file_io = |callee: &str| {
+            classify_all("rust", callee, None)
+                .iter()
+                .any(|l| matches!(l, DataLabel::Sink(c) if c.contains(Cap::FILE_IO)))
+        };
+        assert!(sinks_file_io(
+            "OpenOptions::new().create(true).append(true).open"
+        ));
+        assert!(!sinks_file_io("OpenOptions::new"));
+        assert_eq!(
+            payload_of("fs::OpenOptions::new().create(true).open"),
+            vec![0]
+        );
     }
 
     #[test]

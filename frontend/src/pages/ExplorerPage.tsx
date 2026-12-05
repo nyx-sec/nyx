@@ -1,13 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { FindingLink } from '../components/ui/FindingLink';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
+import { useViewSearchParams } from '../hooks/useViewSearchParams';
+import { findingTitle } from '../utils/findingPresentation';
+import './ExplorerPage.css';
 import {
   useExplorerSymbols,
   useExplorerFindings,
+  useExplorerHotspots,
 } from '../api/queries/explorer';
-import { useFinding } from '../api/queries/findings';
+import { findingPath, useFinding } from '../api/queries/findings';
+import { useTargets } from '../api/queries/targets';
+import { FlowTimeline } from '../components/data-display/FlowTimeline';
+import { highlightsForFile } from '../utils/sourceLocation';
 import { useDebugFunctions } from '../api/queries/debug';
 import { ApiError } from '../api/client';
 import { FileTree } from '../components/data-display/FileTree';
+import {
+  IndexedSymbolButton,
+  type LabeledSymbol,
+  ReturnInputsPanel,
+} from '../components/data-display/IndexedFunction';
 import { CodeViewer } from '../components/data-display/CodeViewer';
 import { LoadingState } from '../components/ui/LoadingState';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -24,125 +37,64 @@ import { SymexAnalysisPanel } from './debug/SymexPage';
 import { PointerAnalysisPanel } from './debug/PointerViewerPage';
 import { TypeFactsAnalysisPanel } from './debug/TypeFactsPage';
 import { AuthAnalysisPanel } from './debug/AuthAnalysisPage';
-import type { TreeEntry, FlowStep, FindingView } from '../api/types';
+import type {
+  TreeEntry,
+  SymbolEntry,
+  FindingView,
+  ExplorerFinding,
+} from '../api/types';
 
 type ExplorerMode = 'tree' | 'symbols' | 'hotspots';
+const ANALYSIS_GROUPS = [
+  {
+    label: 'File analysis',
+    views: [
+      { id: 'summaries', label: 'Summaries' },
+      { id: 'auth', label: 'Authorization' },
+    ],
+  },
+  {
+    label: 'Function analysis',
+    views: [
+      { id: 'cfg', label: 'Control-flow graph (CFG)' },
+      { id: 'ssa', label: 'Static single assignment (SSA)' },
+      { id: 'taint', label: 'Taint flow' },
+      { id: 'abstract-interp', label: 'Abstract interpretation' },
+      { id: 'symex', label: 'Symbolic execution' },
+      { id: 'pointer', label: 'Pointer analysis' },
+      { id: 'type-facts', label: 'Type facts' },
+    ],
+  },
+] as const;
+
 type ExplorerView =
-  | 'code'
-  | 'cfg'
-  | 'ssa'
-  | 'taint'
-  | 'summaries'
-  | 'abstract-interp'
-  | 'symex'
-  | 'pointer'
-  | 'type-facts'
-  | 'auth';
-
-const FLOW_KIND_COLORS: Record<string, string> = {
-  source: 'var(--success)',
-  assignment: 'var(--accent)',
-  call: 'var(--sev-medium)',
-  phi: 'var(--text-tertiary)',
-  sink: 'var(--sev-high)',
-};
-
-const FLOW_KIND_LABELS: Record<string, string> = {
-  source: 'Source',
-  assignment: 'Assign',
-  call: 'Call',
-  phi: 'Phi',
-  sink: 'Sink',
-};
-
-const VIEW_CONFIG: Array<{
-  id: ExplorerView;
-  label: string;
-  requiresFunction?: boolean;
-  supportsFunction?: boolean;
-}> = [
-  { id: 'code', label: 'Code' },
-  { id: 'cfg', label: 'CFG', requiresFunction: true, supportsFunction: true },
-  { id: 'ssa', label: 'SSA', requiresFunction: true, supportsFunction: true },
-  {
-    id: 'taint',
-    label: 'Taint',
-    requiresFunction: true,
-    supportsFunction: true,
-  },
-  { id: 'summaries', label: 'Summaries', supportsFunction: true },
-  {
-    id: 'abstract-interp',
-    label: 'Abstract Interp',
-    requiresFunction: true,
-    supportsFunction: true,
-  },
-  {
-    id: 'symex',
-    label: 'Symex',
-    requiresFunction: true,
-    supportsFunction: true,
-  },
-  {
-    id: 'pointer',
-    label: 'Pointer',
-    requiresFunction: true,
-    supportsFunction: true,
-  },
-  {
-    id: 'type-facts',
-    label: 'Type Facts',
-    requiresFunction: true,
-    supportsFunction: true,
-  },
-  { id: 'auth', label: 'Auth' },
-];
-
-const VIEW_CONFIG_BY_ID = new Map(VIEW_CONFIG.map((view) => [view.id, view]));
+  'code' | (typeof ANALYSIS_GROUPS)[number]['views'][number]['id'];
 
 export function ExplorerPage() {
   usePageTitle('Explorer');
-  const [params, setParams] = useSearchParams();
-  const [explorerMode, setExplorerMode] = useState<ExplorerMode>('tree');
-  const [showClosures, setShowClosures] = useState(false);
-  const [highlightLine, setHighlightLine] = useState<number | undefined>();
-  const [selectedFindingIndex, setSelectedFindingIndex] = useState<
-    number | null
-  >(null);
-  const [invalidFunctionNotice, setInvalidFunctionNotice] = useState<
-    string | null
-  >(null);
+  const [params, updateExplorerParams] = useViewSearchParams();
+  const location = useLocation();
+  const requestedPanel = params.get('panel');
+  const showClosures = params.get('closures') === '1';
   const codeScrollPositionsRef = useRef<Record<string, number>>({});
 
   const rawView = params.get('view');
-  const rawFile = params.get('file') || null;
   const rawFunction = params.get('function') || null;
+  const selectedIndex = params.get('finding');
+  const scope = {
+    target_id: params.get('target_id') || undefined,
+    scan_id: params.get('scan_id') || undefined,
+  };
+  const { data: targets, isLoading: loadingTargets } = useTargets();
+  const activeTarget = targets?.find((target) => target.active);
+  const sameTarget = !scope.target_id || activeTarget?.id === scope.target_id;
+  const rawFile = sameTarget ? params.get('file') : null;
+  const line = Number(params.get('line'));
+  const highlightLine =
+    sameTarget && Number.isSafeInteger(line) && line > 0 ? line : undefined;
   const currentView: ExplorerView = isExplorerView(rawView) ? rawView : 'code';
-  const currentViewConfig = VIEW_CONFIG_BY_ID.get(currentView)!;
   const isCodeView = currentView === 'code';
-
-  const updateExplorerParams = useCallback(
-    (
-      updates: Partial<Record<'file' | 'view' | 'function', string | null>>,
-      replace = false,
-    ) => {
-      setParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          for (const [key, value] of Object.entries(updates)) {
-            if (value) {
-              next.set(key, value);
-            } else {
-              next.delete(key);
-            }
-          }
-          return next;
-        },
-        { replace },
-      );
-    },
-    [setParams],
-  );
+  const supportsFunction = !isCodeView && currentView !== 'auth';
 
   useEffect(() => {
     if (rawView !== currentView) {
@@ -150,8 +102,15 @@ export function ExplorerPage() {
     }
   }, [currentView, rawView, updateExplorerParams]);
 
-  const { data: symbolEntries, error: symbolsError } =
-    useExplorerSymbols(rawFile);
+  const { data: indexedSymbols, error: symbolsError } = useExplorerSymbols(
+    loadingTargets ? null : rawFile,
+    activeTarget?.id,
+  );
+
+  const symbolEntries = useMemo(
+    () => indexedSymbols && labelSymbols(indexedSymbols),
+    [indexedSymbols],
+  );
 
   const closureSymbolCount = useMemo(
     () => symbolEntries?.filter((s) => s.func_kind === 'closure').length ?? 0,
@@ -170,14 +129,28 @@ export function ExplorerPage() {
   const hasFileLookupError = Boolean(
     rawFile && symbolsError && !hasInvalidFile,
   );
-  const selectedFile = rawFile && !hasInvalidFile ? rawFile : null;
+  const { data: fullFinding, isError: findingUnavailable } = useFinding(
+    sameTarget ? (selectedIndex ?? '') : '',
+    scope,
+  );
+  const codeHighlights =
+    isCodeView && fullFinding && rawFile
+      ? highlightsForFile(fullFinding, rawFile)
+      : undefined;
+  const selectedFile =
+    rawFile && (!hasInvalidFile || codeHighlights?.trace) ? rawFile : null;
 
   const handleFileSelect = useCallback(
     (path: string) => {
-      setHighlightLine(undefined);
-      setSelectedFindingIndex(null);
-      setInvalidFunctionNotice(null);
-      updateExplorerParams({ file: path, function: null });
+      updateExplorerParams({
+        file: path,
+        function: null,
+        symbol: null,
+        finding: null,
+        target_id: null,
+        scan_id: null,
+        line: null,
+      });
     },
     [updateExplorerParams],
   );
@@ -185,6 +158,9 @@ export function ExplorerPage() {
   const {
     rootEntries,
     isLoading: treeLoading,
+    isError: treeFailed,
+    retryTree,
+    failedFolders,
     expandedPaths,
     loadedChildren,
     selectedPath,
@@ -192,46 +168,37 @@ export function ExplorerPage() {
     handleSelectFile,
   } = useFileTree(selectedFile, handleFileSelect);
 
-  const { data: functions, isLoading: functionsLoading } =
-    useDebugFunctions(selectedFile);
-  const selectedFunction =
-    rawFunction && functions?.some((fn) => fn.name === rawFunction)
-      ? rawFunction
-      : null;
-  const hasFunctionOptions = (functions?.length ?? 0) > 0;
+  const explorerMode: ExplorerMode =
+    requestedPanel === 'hotspots' ||
+    (requestedPanel === 'symbols' && selectedFile)
+      ? requestedPanel
+      : 'tree';
+  const setExplorerMode = (mode: ExplorerMode) =>
+    updateExplorerParams({ panel: mode === 'tree' ? null : mode });
 
-  useEffect(() => {
-    if (!rawFunction) {
-      return;
+  const { data: functions, isLoading: functionsLoading } = useDebugFunctions(
+    supportsFunction ? selectedFile : null,
+  );
+  const functionNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const fn of functions ?? []) {
+      counts.set(fn.name, (counts.get(fn.name) ?? 0) + 1);
     }
+    return counts;
+  }, [functions]);
+  const { data: findings, isError: findingsUnavailable } =
+    useExplorerFindings(selectedFile);
 
-    if (!selectedFile) {
-      setInvalidFunctionNotice(
-        `Function "${rawFunction}" was cleared because no valid file is selected.`,
-      );
-      updateExplorerParams({ function: null }, true);
-      return;
-    }
-
-    if (!functions) {
-      return;
-    }
-
-    if (!functions.some((fn) => fn.name === rawFunction)) {
-      setInvalidFunctionNotice(
-        `Function "${rawFunction}" was not found in ${selectedFile}.`,
-      );
-      updateExplorerParams({ function: null }, true);
-    }
-  }, [functions, rawFunction, selectedFile, updateExplorerParams]);
-
-  const { data: findings } = useExplorerFindings(selectedFile);
-  const { data: fullFinding } = useFinding(selectedFindingIndex ?? '');
-
-  const handleSelectFinding = useCallback((index: number, line: number) => {
-    setSelectedFindingIndex(index);
-    setHighlightLine(line);
-  }, []);
+  function handleSelectFinding(row: ExplorerFinding) {
+    updateExplorerParams({
+      finding: String(row.index),
+      target_id: row.target_id || null,
+      scan_id: row.scan_id || null,
+      line: String(row.line),
+      symbol: null,
+      function: null,
+    });
+  }
 
   const handleViewSelect = useCallback(
     (view: ExplorerView) => {
@@ -242,29 +209,62 @@ export function ExplorerPage() {
 
   const handleFunctionChange = useCallback(
     (fnName: string | null) => {
-      setInvalidFunctionNotice(null);
-      updateExplorerParams({ function: fnName });
+      updateExplorerParams({ function: fnName, symbol: null });
     },
     [updateExplorerParams],
   );
 
+  const symbolId = params.get('symbol');
+  // Debug views select by bare name. Only reuse that selection in Code
+  // when the index identifies one declaration unambiguously.
+  const namedMatches =
+    rawFunction && !symbolId
+      ? symbolEntries?.filter((s) => s.name === rawFunction)
+      : undefined;
+  const selectedSymbol = symbolId
+    ? symbolEntries?.find((s) => s.summary_id === symbolId)
+    : namedMatches?.length === 1
+      ? namedMatches[0]
+      : undefined;
+
+  // The analysis endpoints accept bare names. Reuse an indexed declaration
+  // only when both the index and the current file identify one matching body.
+  const ambiguousSymbol =
+    symbolId &&
+    selectedSymbol &&
+    symbolEntries?.some(
+      (s) => s.name === selectedSymbol.name && s.summary_id !== symbolId,
+    );
+  const requestedFunction = rawFunction ?? selectedSymbol?.name;
+  const selectedFunction =
+    requestedFunction &&
+    !ambiguousSymbol &&
+    functionNameCounts.get(requestedFunction) === 1
+      ? requestedFunction
+      : null;
+  const unresolvedFunction =
+    supportsFunction && functions && requestedFunction && !selectedFunction;
+
+  function handleSymbolSelect(symbol: SymbolEntry) {
+    const selected =
+      isCodeView && selectedSymbol?.summary_id === symbol.summary_id;
+    updateExplorerParams({
+      view: 'code',
+      symbol: selected ? null : symbol.summary_id,
+      function: null,
+      finding: null,
+      line: !selected && symbol.line ? String(symbol.line) : null,
+      scan_id: null,
+      target_id: activeTarget?.id ?? null,
+    });
+  }
+
   const selectedEntry = findEntry(rootEntries, loadedChildren, selectedFile);
   const language = selectedEntry?.language || '';
-  const hotspotFiles = useMemo(
-    () => buildHotspotList(rootEntries, loadedChildren),
-    [loadedChildren, rootEntries],
+  const hotspots = useExplorerHotspots(
+    explorerMode === 'hotspots' && !loadingTargets,
+    activeTarget?.id,
   );
-
-  const sevBreakdown = findings
-    ? findings.reduce(
-        (acc, finding) => {
-          const key = finding.severity.toUpperCase();
-          acc[key] = (acc[key] || 0) + 1;
-          return acc;
-        },
-        {} as Record<string, number>,
-      )
-    : {};
 
   const evidence = fullFinding?.evidence;
   const flowSteps = evidence?.flow_steps;
@@ -272,44 +272,29 @@ export function ExplorerPage() {
   const hasStateEvidence =
     fullFinding?.rule_id.startsWith('state-') && evidence?.state;
 
-  const codeHighlights =
-    selectedFindingIndex != null && evidence
-      ? {
-          sourceLine: evidence.source?.line,
-          sinkLine: evidence.sink?.line,
-          findingLine: fullFinding?.line,
-        }
-      : undefined;
-
-  const flowLineSet = new Set<number>();
-  if (hasFlow) {
-    for (const step of flowSteps) {
-      if (step.line) {
-        flowLineSet.add(step.line);
-      }
-    }
-  }
-
-  const analysisContent = renderAnalysisContent({
-    currentView,
-    currentViewLabel: currentViewConfig.label,
-    selectedFile,
-    selectedFunction,
-    functions,
-    functionsLoading,
-    onBrowseFiles: () => handleViewSelect('code'),
-  });
+  const showInspector =
+    isCodeView &&
+    Boolean(
+      fullFinding ||
+      (sameTarget && selectedIndex) ||
+      (selectedFile && (symbolId || rawFunction || findings?.length)),
+    );
 
   return (
-    <div
-      className={`explorer-page ${isCodeView ? 'explorer-page-code' : 'explorer-page-analysis'}`}
-    >
+    <div className={`explorer-page${isCodeView ? ' explorer-page-code' : ''}`}>
       <div className="explorer-left">
         <div className="explorer-left-header">
-          <div className="explorer-mode-toggle">
-            {(['tree', 'symbols', 'hotspots'] as ExplorerMode[]).map((mode) => (
+          <div
+            className="explorer-mode-toggle"
+            role="group"
+            aria-label="Browse project"
+          >
+            {(['tree', 'symbols', 'hotspots'] as const).map((mode) => (
               <button
                 key={mode}
+                type="button"
+                aria-pressed={explorerMode === mode}
+                disabled={mode === 'symbols' && !selectedFile}
                 className={`mode-btn${explorerMode === mode ? ' active' : ''}`}
                 onClick={() => setExplorerMode(mode)}
               >
@@ -326,6 +311,18 @@ export function ExplorerPage() {
           {explorerMode === 'tree' && (
             <>
               {treeLoading && <LoadingState message="Loading files..." />}
+              {treeFailed && (
+                <div className="explorer-tree-status" role="alert">
+                  Could not load files.
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={retryTree}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {rootEntries && (
                 <FileTree
                   entries={rootEntries}
@@ -334,27 +331,34 @@ export function ExplorerPage() {
                   onToggleExpand={handleToggleExpand}
                   onSelectFile={handleSelectFile}
                   loadedChildren={loadedChildren}
+                  failedFolders={failedFolders}
                 />
               )}
             </>
           )}
 
-          {explorerMode === 'symbols' && (
+          {explorerMode === 'symbols' && selectedFile && (
             <div className="explorer-symbol-list">
-              {!selectedFile && (
-                <div className="explorer-hint">
-                  Select a file to view symbols
+              {!symbolEntries && (
+                <div className="explorer-hint" role="status">
+                  {symbolsError
+                    ? 'Could not load indexed symbols.'
+                    : 'Loading symbols…'}
                 </div>
               )}
-              {selectedFile && symbolEntries && symbolEntries.length === 0 && (
-                <div className="explorer-hint">No symbols found</div>
+              {symbolEntries && symbolEntries.length === 0 && (
+                <div className="explorer-hint">No indexed symbols</div>
               )}
-              {selectedFile && closureSymbolCount > 0 && (
+              {closureSymbolCount > 0 && (
                 <label className="explorer-symbol-toggle">
                   <input
                     type="checkbox"
                     checked={showClosures}
-                    onChange={(e) => setShowClosures(e.target.checked)}
+                    onChange={(e) =>
+                      updateExplorerParams({
+                        closures: e.target.checked ? '1' : null,
+                      })
+                    }
                   />
                   <span>
                     Show {closureSymbolCount} anonymous closure
@@ -362,107 +366,132 @@ export function ExplorerPage() {
                   </span>
                 </label>
               )}
-              {selectedFile &&
-                visibleSymbolEntries?.map((sym, index) => (
-                  <div
-                    key={`${sym.name}-${index}`}
-                    className="explorer-symbol-item"
-                  >
-                    <span className={`symbol-kind symbol-kind-${sym.kind}`}>
-                      {sym.kind === 'function' ? 'ƒ' : 'm'}
-                    </span>
-                    <span className="symbol-name">{sym.name}</span>
-                    {sym.arity !== undefined && sym.arity !== null && (
-                      <span className="symbol-arity">({sym.arity})</span>
-                    )}
-                    {sym.func_kind === 'closure' && (
-                      <span
-                        className="text-secondary"
-                        style={{ marginLeft: 6, fontSize: '0.85em' }}
-                      >
-                        {sym.container
-                          ? `[closure in ${sym.container}]`
-                          : '[closure]'}
-                      </span>
-                    )}
-                    {sym.finding_count > 0 && (
-                      <span className="tree-node-badge">
-                        {sym.finding_count}
-                      </span>
-                    )}
-                  </div>
-                ))}
+              {visibleSymbolEntries?.map((sym, index) => (
+                <IndexedSymbolButton
+                  key={sym.summary_id ?? index}
+                  symbol={sym}
+                  selected={
+                    !!selectedSymbol &&
+                    selectedSymbol.summary_id === sym.summary_id
+                  }
+                  onSelect={handleSymbolSelect}
+                />
+              ))}
             </div>
           )}
 
           {explorerMode === 'hotspots' && (
             <div className="explorer-hotspot-list">
-              {hotspotFiles.length === 0 && (
-                <div className="explorer-hint">
-                  No findings in scanned files
+              {hotspots.isLoading && (
+                <LoadingState message="Loading hotspots…" />
+              )}
+              {hotspots.isError && (
+                <div className="explorer-hint" role="alert">
+                  Couldn’t load hotspots.{' '}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => hotspots.refetch()}
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
-              {hotspotFiles.map((entry) => (
-                <div
+              {hotspots.data?.length === 0 && (
+                <div className="explorer-hint">No files with findings</div>
+              )}
+              {hotspots.data?.map((entry) => (
+                <button
+                  type="button"
                   key={entry.path}
                   className={`hotspot-item${selectedFile === entry.path ? ' selected' : ''}`}
+                  aria-current={
+                    selectedFile === entry.path ? 'true' : undefined
+                  }
                   onClick={() => handleSelectFile(entry.path)}
                 >
                   <span className="hotspot-name" title={entry.path}>
-                    {entry.name}
+                    {entry.path}
                   </span>
                   <span className="hotspot-count">
                     <span
-                      className={`badge badge-sev badge-sev-${(entry.severity_max || 'low').toLowerCase()}`}
+                      className={`badge badge-sev badge-sev-${entry.severity_max?.toLowerCase()}`}
+                      aria-label={`${entry.finding_count} finding${entry.finding_count === 1 ? '' : 's'}, highest severity ${entry.severity_max}`}
                     >
                       {entry.finding_count}
                     </span>
                   </span>
-                </div>
+                </button>
               ))}
             </div>
           )}
         </div>
       </div>
 
-      <div className="explorer-main-shell">
+      <div
+        className={`explorer-workspace${showInspector ? ' explorer-workspace-with-inspector' : ''}`}
+      >
         <div className="explorer-file-header">
-          <div className="explorer-file-header-top">
-            <div className="explorer-file-header-copy">
-              <span className="explorer-file-label">File</span>
-              <span className="explorer-file-path">
-                {selectedFile || 'Select a file in Explorer'}
-              </span>
+          {selectedFile && (
+            <div className="explorer-file-header-top">
+              <div className="explorer-file-header-copy">
+                <span className="explorer-file-path" title={selectedFile}>
+                  {selectedFile}
+                </span>
+                {isCodeView && !selectedIndex && findings?.length === 0 && (
+                  <span className="explorer-file-status">No findings</span>
+                )}
+                {isCodeView && findingsUnavailable && (
+                  <span className="explorer-file-status" role="status">
+                    Findings unavailable
+                  </span>
+                )}
+              </div>
+              <div className="explorer-analysis-controls">
+                {!isCodeView && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleViewSelect('code')}
+                  >
+                    View code
+                  </button>
+                )}
+                <select
+                  className="explorer-analysis-select"
+                  aria-label="Analysis"
+                  value={isCodeView ? '' : currentView}
+                  onChange={(event) =>
+                    handleViewSelect(event.target.value as ExplorerView)
+                  }
+                >
+                  <option value="" disabled hidden>
+                    Analysis…
+                  </option>
+                  {ANALYSIS_GROUPS.map((group) => (
+                    <optgroup key={group.label} label={group.label}>
+                      {group.views.map((view) => (
+                        <option key={view.id} value={view.id}>
+                          {view.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
             </div>
-            {selectedFile && currentViewConfig.supportsFunction && (
-              <FunctionSelector
-                file={selectedFile}
-                selectedFunction={selectedFunction}
-                onFunctionChange={handleFunctionChange}
-                showFilePath={false}
-              />
-            )}
-          </div>
-          <div
-            className="explorer-view-tabs"
-            role="tablist"
-            aria-label="File views"
-          >
-            {VIEW_CONFIG.map((view) => (
-              <button
-                key={view.id}
-                className={`explorer-view-tab${currentView === view.id ? ' active' : ''}`}
-                onClick={() => handleViewSelect(view.id)}
-                type="button"
-              >
-                {view.label}
-              </button>
-            ))}
-          </div>
+          )}
+          {!sameTarget && !loadingTargets && selectedIndex && (
+            <div className="explorer-inline-notice">
+              This trace belongs to another project.{' '}
+              <FindingLink to={findingPath(selectedIndex, scope)}>
+                Open finding
+              </FindingLink>
+            </div>
+          )}
           {hasInvalidFile && rawFile && (
             <div className="explorer-inline-notice">
               The requested file <code>{rawFile}</code> could not be found.
-              Choose another file in Explorer.
             </div>
           )}
           {hasFileLookupError && (
@@ -470,199 +499,234 @@ export function ExplorerPage() {
               Explorer could not validate the selected file right now.
             </div>
           )}
-          {invalidFunctionNotice && (
-            <div className="explorer-inline-notice">
-              {invalidFunctionNotice}
-            </div>
-          )}
         </div>
 
-        <div className="explorer-main-body">
-          {isCodeView ? (
-            <>
-              {!selectedFile && (
-                <EmptyState
-                  icon={<ExplorerIcon size={48} />}
-                  message={
-                    hasInvalidFile
-                      ? 'Choose a file from the Explorer to continue.'
-                      : 'Select a file from the tree to view its contents.'
-                  }
-                />
-              )}
-              {selectedFile && (
-                <CodeViewer
-                  filePath={selectedFile}
-                  findings={findings || undefined}
-                  highlights={codeHighlights}
-                  highlightLine={highlightLine}
-                  flowLines={flowLineSet.size > 0 ? flowLineSet : undefined}
-                  language={language}
-                  initialScrollTop={
-                    codeScrollPositionsRef.current[selectedFile]
-                  }
-                  onScrollPositionChange={(scrollTop) => {
-                    codeScrollPositionsRef.current[selectedFile] = scrollTop;
-                  }}
-                />
-              )}
-            </>
-          ) : (
-            analysisContent
-          )}
-        </div>
-      </div>
-
-      {isCodeView && (
-        <div className="explorer-right">
-          {!selectedFile && (
-            <div className="explorer-right-section">
-              <div className="explorer-hint">
-                Select a file to view analysis details
-              </div>
-            </div>
-          )}
-
-          {selectedFile && (
-            <>
-              <div className="explorer-right-section">
-                <h3>File Summary</h3>
-                <div className="explorer-file-meta">
-                  {language && <span className="badge">{language}</span>}
-                  <span className="meta-text">
-                    {findings ? findings.length : 0} finding
-                    {findings?.length !== 1 ? 's' : ''}
-                  </span>
-                </div>
-                {findings && findings.length > 0 && (
-                  <div className="explorer-sev-breakdown">
-                    {Object.entries(sevBreakdown)
-                      .sort(([a], [b]) => sevOrder(a) - sevOrder(b))
-                      .map(([sev, count]) => (
-                        <span
-                          key={sev}
-                          className={`badge badge-sev badge-sev-${sev.toLowerCase()}`}
-                        >
-                          {sev}: {count}
-                        </span>
-                      ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="explorer-right-section">
-                <h3>Symbols</h3>
-                {symbolEntries && symbolEntries.length === 0 && (
-                  <div className="explorer-hint">No symbols found</div>
-                )}
-                {visibleSymbolEntries?.map((sym, index) => (
-                  <div
-                    key={`${sym.name}-${index}`}
-                    className="explorer-symbol-item compact"
-                  >
-                    <span className={`symbol-kind symbol-kind-${sym.kind}`}>
-                      {sym.kind === 'function' ? 'ƒ' : 'm'}
-                    </span>
-                    <span className="symbol-name">{sym.name}</span>
-                    {sym.func_kind === 'closure' && (
-                      <span
-                        className="text-secondary"
-                        style={{ marginLeft: 6, fontSize: '0.85em' }}
-                      >
-                        [closure]
-                      </span>
-                    )}
-                  </div>
-                ))}
-                {!showClosures && closureSymbolCount > 0 && (
-                  <button
-                    className="explorer-symbol-toggle-link"
-                    type="button"
-                    onClick={() => setShowClosures(true)}
-                  >
-                    Show {closureSymbolCount} closure
-                    {closureSymbolCount === 1 ? '' : 's'}
-                  </button>
-                )}
-              </div>
-
-              <div className="explorer-right-section">
-                <h3>Findings</h3>
-                {findings && findings.length === 0 && (
-                  <div className="explorer-hint">No findings in this file</div>
-                )}
-                <div className="explorer-findings-list">
-                  {findings?.map((finding) => (
-                    <div
-                      key={`${finding.line}-${finding.rule_id}`}
-                      className={`explorer-finding-item${selectedFindingIndex === finding.index ? ' active' : ''}`}
-                      onClick={() =>
-                        handleSelectFinding(finding.index, finding.line)
-                      }
-                    >
-                      <span
-                        className={`finding-sev-dot sev-${finding.severity.toLowerCase()}`}
-                      />
-                      <span className="finding-line">L{finding.line}</span>
-                      <span className="finding-rule">{finding.rule_id}</span>
-                      {finding.message && (
-                        <span className="finding-msg" title={finding.message}>
-                          {finding.message}
-                        </span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {hasFlow && (
-                <div className="explorer-right-section">
-                  <h3>Taint Flow</h3>
-                  <ExplorerFlowTimeline
-                    steps={flowSteps}
-                    onStepClick={(line) => setHighlightLine(line)}
+        <div className="explorer-main-shell">
+          <div className="explorer-main-body">
+            {!selectedFile ? (
+              (explorerMode === 'tree'
+                ? !!rootEntries
+                : !!hotspots.data?.length) && (
+                <EmptyState icon={<ExplorerIcon size={48} />}>
+                  <p>
+                    {explorerMode === 'tree' && rootEntries?.length === 0
+                      ? 'No files to browse.'
+                      : 'Select a file.'}
+                  </p>
+                </EmptyState>
+              )
+            ) : isCodeView ? (
+              <CodeViewer
+                filePath={selectedFile}
+                findings={
+                  selectedIndex && !fullFinding
+                    ? undefined
+                    : findings || undefined
+                }
+                highlights={codeHighlights}
+                highlightLine={
+                  selectedIndex && !fullFinding ? undefined : highlightLine
+                }
+                scrollRequestKey={location.key}
+                targetId={activeTarget?.id}
+                language={language}
+                initialScrollTop={codeScrollPositionsRef.current[selectedFile]}
+                onScrollPositionChange={(scrollTop) => {
+                  codeScrollPositionsRef.current[selectedFile] = scrollTop;
+                }}
+              />
+            ) : (
+              <>
+                {supportsFunction && !!functions?.length && (
+                  <FunctionSelector
+                    functions={functions}
+                    functionNameCounts={functionNameCounts}
+                    selectedFunction={selectedFunction}
+                    onFunctionChange={handleFunctionChange}
+                    allowAll={currentView === 'summaries'}
                   />
+                )}
+                {unresolvedFunction && (
+                  <div className="explorer-inline-notice" role="status">
+                    {ambiguousSymbol ||
+                    functionNameCounts.has(requestedFunction)
+                      ? `“${requestedFunction}” matches multiple declarations. Function analysis requires a unique name.`
+                      : `“${requestedFunction}” was not found in this file.`}
+                  </div>
+                )}
+                <div className="explorer-analysis-results">
+                  {renderAnalysisContent({
+                    currentView,
+                    selectedFile,
+                    selectedFunction,
+                    functions,
+                    functionsLoading,
+                    functionRequested: Boolean(rawFunction || symbolId),
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {showInspector && (
+          <aside className="explorer-right" aria-label="File details">
+            {selectedFile && selectedSymbol?.summary_id && (
+              <ReturnInputsPanel
+                path={selectedFile}
+                targetId={activeTarget?.id}
+                symbol={selectedSymbol}
+              />
+            )}
+            {selectedFile &&
+              symbolEntries &&
+              (symbolId || rawFunction) &&
+              !selectedSymbol && (
+                <div className="explorer-right-section explorer-hint">
+                  {namedMatches?.length
+                    ? `Multiple declarations match ${rawFunction}. Choose one in Symbols.`
+                    : 'This symbol is absent from the current index.'}
                 </div>
               )}
+            {fullFinding && (
+              <div className="explorer-right-section explorer-selected-finding">
+                <h3>{findingTitle(fullFinding)}</h3>
+                <FindingLink to={findingPath(fullFinding.index, fullFinding)}>
+                  View finding
+                </FindingLink>
+              </div>
+            )}
+            {sameTarget && selectedIndex && !fullFinding && (
+              <div
+                className="explorer-right-section explorer-hint"
+                role="status"
+              >
+                {findingUnavailable
+                  ? 'Could not load the selected finding.'
+                  : 'Loading finding…'}
+              </div>
+            )}
+            {hasFlow && (
+              <div className="explorer-right-section">
+                <h3>Taint Flow</h3>
+                <FlowTimeline
+                  steps={flowSteps}
+                  scanRoot={fullFinding?.scan_root}
+                  compact
+                  onOpenLocation={({ path, line }) =>
+                    updateExplorerParams({
+                      file: path,
+                      line: String(line),
+                      function: null,
+                      symbol: null,
+                    })
+                  }
+                />
+              </div>
+            )}
 
-              {hasStateEvidence && fullFinding && (
-                <ExplorerStateDetail finding={fullFinding} />
-              )}
-            </>
-          )}
-        </div>
-      )}
+            {hasStateEvidence && fullFinding && (
+              <ExplorerStateDetail finding={fullFinding} />
+            )}
+            {selectedFile && !!findings?.length && (
+              <section
+                className="explorer-right-section explorer-file-findings"
+                aria-labelledby="explorer-findings-heading"
+              >
+                <h3 id="explorer-findings-heading">
+                  Findings <span>{findings.length}</span>
+                </h3>
+                <div className="explorer-findings-list">
+                  {findings.map((finding) => {
+                    const active =
+                      sameTarget &&
+                      selectedIndex === String(finding.index) &&
+                      scope.scan_id === finding.scan_id;
+                    return (
+                      <button
+                        type="button"
+                        key={finding.index}
+                        aria-pressed={active}
+                        className={`explorer-finding-item${active ? ' active' : ''}`}
+                        onClick={() => handleSelectFinding(finding)}
+                      >
+                        <span className="explorer-finding-title">
+                          {findingTitle(finding)}
+                        </span>
+                        <span className="explorer-finding-meta">
+                          <span
+                            className={`badge badge-sev badge-sev-${finding.severity.toLowerCase()}`}
+                          >
+                            {finding.severity}
+                          </span>
+                          <span>Line {finding.line}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </aside>
+        )}
+      </div>
     </div>
   );
 }
 
+function labelSymbols(symbols: SymbolEntry[]): LabeledSymbol[] {
+  const groups = new Map<string, LabeledSymbol[]>();
+  const entries = symbols.map((symbol) => {
+    const owner = symbol.container ? symbol.container + '::' : '';
+    const arity = symbol.arity == null ? '' : `(${symbol.arity})`;
+    const kind =
+      symbol.func_kind === 'getter'
+        ? 'get '
+        : symbol.func_kind === 'setter'
+          ? 'set '
+          : '';
+    const closure =
+      symbol.func_kind === 'closure' && !symbol.name.startsWith('<anon')
+        ? ' · closure'
+        : '';
+    const label = kind + owner + symbol.name + arity + closure;
+    const entry = { ...symbol, label };
+    const group = groups.get(label);
+    if (group) group.push(entry);
+    else groups.set(label, [entry]);
+    return entry;
+  });
+  // Declarations can still collide within an owner and arity. Their index
+  // order includes structural kind and discriminator; row IDs select them.
+  for (const [label, group] of groups) {
+    if (group.length > 1) {
+      group.forEach((entry, i) => {
+        entry.label = `${label} · ${i + 1} of ${group.length}`;
+      });
+    }
+  }
+  return entries;
+}
+
 function renderAnalysisContent({
   currentView,
-  currentViewLabel,
   selectedFile,
   selectedFunction,
   functions,
   functionsLoading,
-  onBrowseFiles,
+  functionRequested,
 }: {
   currentView: ExplorerView;
-  currentViewLabel: string;
-  selectedFile: string | null;
+  selectedFile: string;
   selectedFunction: string | null;
   functions: Array<{ name: string }> | undefined;
   functionsLoading: boolean;
-  onBrowseFiles: () => void;
+  functionRequested: boolean;
 }) {
-  if (!selectedFile) {
-    return (
-      <EmptyState
-        icon={<ExplorerIcon size={48} />}
-        message="Select a file from the tree to view its contents."
-      />
-    );
-  }
-
   if (currentView === 'summaries') {
+    if (functionRequested && functionsLoading) {
+      return <LoadingState message="Loading functions..." />;
+    }
     return (
       <div className="explorer-analysis-content">
         <SummaryAnalysisPanel
@@ -686,22 +750,16 @@ function renderAnalysisContent({
     return <LoadingState message="Loading functions..." />;
   }
 
-  if ((functions?.length ?? 0) === 0) {
-    return (
-      <AnalysisEmptyState
-        title="No functions found"
-        message="This file does not expose any functions for function-scoped analysis."
-      />
-    );
+  if (!functions) {
+    return <EmptyState message="Could not load functions for this file." />;
+  }
+
+  if (functions.length === 0) {
+    return <EmptyState message="No functions found in this file." />;
   }
 
   if (!selectedFunction) {
-    return (
-      <AnalysisEmptyState
-        title={`Select a function to inspect ${currentViewLabel}`}
-        message={`Choose a function in the header to view ${currentViewLabel.toLowerCase()} for this file.`}
-      />
-    );
+    return <EmptyState message="Select a function above." />;
   }
 
   switch (currentView) {
@@ -766,79 +824,6 @@ function renderAnalysisContent({
     case 'code':
       return null;
   }
-}
-
-function AnalysisEmptyState({
-  title,
-  message,
-  onBrowseFiles,
-}: {
-  title: string;
-  message: string;
-  onBrowseFiles?: () => void;
-}) {
-  return (
-    <EmptyState>
-      <h3>{title}</h3>
-      <p>{message}</p>
-      {onBrowseFiles && (
-        <button className="btn btn-primary btn-sm" onClick={onBrowseFiles}>
-          Browse Files
-        </button>
-      )}
-    </EmptyState>
-  );
-}
-
-function ExplorerFlowTimeline({
-  steps,
-  onStepClick,
-}: {
-  steps: FlowStep[];
-  onStepClick: (line: number) => void;
-}) {
-  return (
-    <div className="flow-timeline explorer-flow">
-      {steps.map((step, index) => {
-        const color = FLOW_KIND_COLORS[step.kind] || 'var(--text-secondary)';
-        const label = FLOW_KIND_LABELS[step.kind] || step.kind;
-        const isLast = index === steps.length - 1;
-
-        return (
-          <div
-            key={index}
-            className={`flow-step${step.is_cross_file ? ' flow-step-cross-file' : ''}`}
-            onClick={() => step.line && onStepClick(step.line)}
-          >
-            <div className="flow-step-connector">
-              <div className="flow-step-dot" style={{ background: color }} />
-              {!isLast && <div className="flow-step-line" />}
-            </div>
-            <div className="flow-step-card">
-              <div className="flow-step-header">
-                <span className="flow-step-badge" style={{ color }}>
-                  {label}
-                </span>
-                {step.variable && (
-                  <span className="flow-step-var">{step.variable}</span>
-                )}
-                {step.callee && (
-                  <span className="flow-step-callee">{step.callee}</span>
-                )}
-              </div>
-              <div className="flow-step-loc">
-                L{step.line}:{step.col}
-                {step.function ? ` in ${step.function}` : ''}
-              </div>
-              {step.snippet && (
-                <div className="flow-step-snippet">{step.snippet}</div>
-              )}
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 const STATE_REMEDIATION_HINTS: Record<string, string> = {
@@ -926,48 +911,13 @@ function findEntry(
   return undefined;
 }
 
-function buildHotspotList(
-  rootEntries: TreeEntry[] | undefined,
-  loadedChildren: Map<string, TreeEntry[]>,
-): TreeEntry[] {
-  const files: TreeEntry[] = [];
-
-  function collect(entries: TreeEntry[]) {
-    for (const entry of entries) {
-      if (entry.entry_type === 'file' && entry.finding_count > 0) {
-        files.push(entry);
-      }
-      if (entry.entry_type === 'dir') {
-        const children = loadedChildren.get(entry.path);
-        if (children) {
-          collect(children);
-        }
-      }
-    }
-  }
-
-  if (rootEntries) {
-    collect(rootEntries);
-  }
-  files.sort((a, b) => b.finding_count - a.finding_count);
-  return files;
-}
-
-function sevOrder(sev: string): number {
-  switch (sev) {
-    case 'HIGH':
-      return 0;
-    case 'MEDIUM':
-      return 1;
-    case 'LOW':
-      return 2;
-    default:
-      return 3;
-  }
-}
-
 function isExplorerView(value: string | null): value is ExplorerView {
-  return VIEW_CONFIG_BY_ID.has(value as ExplorerView);
+  return (
+    value === 'code' ||
+    ANALYSIS_GROUPS.some((group) =>
+      group.views.some((view) => view.id === value),
+    )
+  );
 }
 
 function isPathResolutionError(error: unknown): boolean {

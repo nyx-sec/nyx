@@ -2,7 +2,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+#[path = "tools/static_fixture_tree.rs"]
+mod static_fixture_tree;
+
 fn main() {
+    static_fixture_tree::prepare().expect("prepare build-specific static test data");
     // Phase 17 (Track E.1): always emit the seccomp policy table to
     // OUT_DIR.  Gated runtime via `#[cfg(target_os = "linux")]`, but the
     // codegen runs on every host so `cargo check` on macOS still emits

@@ -7,7 +7,7 @@ export function useToggleRule() {
     mutationFn: (id: string) =>
       apiPost<void>(`/rules/${encodeURIComponent(id)}/toggle`),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['rules'] });
+      return qc.invalidateQueries({ queryKey: ['rules'] });
     },
   });
 }
@@ -15,10 +15,10 @@ export function useToggleRule() {
 export function useCloneRule() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { rule_id: string }) =>
+    mutationFn: (body: { rule_id: string; cap?: string }) =>
       apiPost<void>('/rules/clone', body),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['rules'] });
+      return qc.invalidateQueries({ queryKey: ['rules'] });
     },
   });
 }

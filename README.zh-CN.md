@@ -7,12 +7,12 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org)
 [![CI](https://img.shields.io/github/actions/workflow/status/nyx-sec/nyx/ci.yml?branch=master)](https://github.com/nyx-sec/nyx/actions)
-[![Docs](https://img.shields.io/badge/docs-nyxscan.dev%2Fdocs-blue)](https://nyxscan.dev/docs/)
+[![Docs](https://img.shields.io/badge/docs-nyxsec.dev%2Fdocs%2Fnyx-blue)](https://nyxsec.dev/docs/nyx/)
 
 [English](./README.md) · 简体中文
 </div>
 
-<p align="center"><img src="assets/screenshots/demo.gif" alt="Nyx 浏览器界面演示：发起扫描，查看一条告警的证据并记录审查结论" width="900"/></p>
+<p align="center"><img src="assets/screenshots/demo.gif" alt="审查者在 Nyx 中追踪从请求参数到 readFile 的数据流，查看源码，并将这条告警标记为调查中。" width="900"/></p>
 
 ## Nyx 能发现哪些问题
 
@@ -24,7 +24,7 @@
 
 ## 快速开始
 
-可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以使用 Rust 1.89 或更高版本，通过 Cargo 安装。
+可以为 Linux、macOS 或 Windows 下载[预编译版本](https://github.com/nyx-sec/nyx/releases)，也可以通过 Cargo 安装已发布的版本。[从源码构建](docs/installation.md#build-from-source)
 
 ```sh
 cargo install --locked nyx-scanner
@@ -46,7 +46,7 @@ nyx scan . --no-verify
 nyx serve .
 ```
 
-Nyx 会在浏览器中打开本地界面 `http://localhost:9700`。点击 **Start scan**，再打开一条告警，即可查看相关源码，沿着数据流追踪一个值的来源和去向。[浏览器界面指南](docs/serve.md)
+默认情况下，Nyx 会在浏览器中打开本地界面 `http://127.0.0.1:9700`。点击 **Start scan**，核对目标后开始扫描。打开一条告警，即可查看相关源码，沿着数据流追踪一个值的来源和去向。[浏览器界面指南](docs/serve.md)
 
 ## 如何判读告警
 
@@ -64,7 +64,7 @@ Nyx 会在浏览器中打开本地界面 `http://localhost:9700`。点击 **Star
 
 ## 在 CI 中使用
 
-<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="Nyx 终端扫描演示：定位告警，并查看从输入来源到相关操作的数据流" width="820"/></p>
+<p align="center"><img src="assets/screenshots/cli-scan.gif" alt="在终端中运行 Nyx 扫描 ledger-service，查看告警及其所在文件和行号。" width="820"/></p>
 
 在本地审查时可以直接查看终端输出，脚本可以读取 JSON，代码扫描平台可以导入 SARIF。下面的命令会写入一份 SARIF 报告。如果存在处于活动状态的 High 级告警，退出码为 1。
 
@@ -117,7 +117,7 @@ flowchart TB
 
 Nyx 在第一次扫描时建立本地 SQLite 索引。再次扫描时，如果文件内容、分析设置和上次分析所依赖的跨文件信息都没有变化，就可以复用该文件的结果。
 
-以上图为例，在 `storage.py` 末尾添加一行注释后，两个调用方通常都能复用已有结果。如果修改的是函数逻辑，例如开始把某个参数传给数据库查询，Nyx 就会重新检查依赖这部分摘要的调用方，即使调用方的源码没有改动。使用 `--index off` 可以单次跳过索引，使用 `--index rebuild` 可以重建索引。
+以上图为例，在 `storage.py` 末尾添加一行注释后，两个调用方通常都能复用已有结果。如果修改的是函数逻辑，例如开始把某个参数传给数据库查询，Nyx 就会重新检查依赖这部分摘要的调用方，即使调用方的源码没有改动。运行 `nyx index status .` 可查看数据库在本机数据目录中的路径。使用 `--index off` 可以单次跳过索引，使用 `--index rebuild` 可以重建索引。
 
 ## 语言支持
 

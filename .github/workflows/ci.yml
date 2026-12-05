@@ -14,14 +14,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Warm dependency caches on master so sibling PRs can restore them. Each shared
+# key has one writer per OS and Rust toolchain, both included by rust-cache.
 jobs:
   frontend:
     name: frontend
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -55,17 +57,26 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      - name: Share frontend dist with package verification
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: src/server/assets/dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   rustfmt:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           components: rustfmt
-          cache: true
+          cache: false
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -74,27 +85,34 @@ jobs:
     name: clippy-stable
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           components: clippy
-          cache: true
+          cache-shared-key: clippy-stable
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Lint (Clippy)
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Compact Z3 dependency cache
+        if: github.ref == 'refs/heads/master'
+        run: python3 .github/scripts/compact-z3-cache.py
 
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: registry
+          cache-targets: false
+          cache-save-if: false
 
       - uses: taiki-e/install-action@cargo-deny
 
@@ -105,20 +123,22 @@ jobs:
     name: unused-deps
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: bnjbvr/cargo-machete@v0.9.2
+      - uses: bnjbvr/cargo-machete@v0.10.1
 
   third-party-licenses:
     name: third-party-licenses
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: registry
+          cache-targets: false
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: taiki-e/install-action@v2
         with:
@@ -137,12 +157,12 @@ jobs:
     name: docs-fresh
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Regenerate rule reference
         run: cargo run --features docgen --bin nyx-docgen
@@ -158,12 +178,13 @@ jobs:
     name: rustdoc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: clippy-stable
+          cache-save-if: false
 
       - name: Check rustdoc links
         env:
@@ -174,12 +195,13 @@ jobs:
     name: rust-beta-build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: beta
-          cache: true
+          cache-shared-key: rust-beta-test
+          cache-save-if: false
 
       - name: Beta compile compatibility check
         run: cargo check --all-features --tests
@@ -188,42 +210,151 @@ jobs:
     name: msrv
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: "1.89"
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Compile check at MSRV
         run: cargo check --all-features --tests
 
-  rust-stable-test-linux-without-docker:
-    name: rust-stable-test / linux-without-docker
+      - name: Compact Z3 dependency cache
+        if: github.ref == 'refs/heads/master'
+        run: python3 .github/scripts/compact-z3-cache.py
+
+  linux-test-dependency:
+    name: Prepare Linux test dependency (Z3)
     runs-on: ubuntu-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      source: ${{ steps.lookup.outputs.cache-hit == 'true' && 'cache' || steps.share.outcome == 'success' && 'artifact' || '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache: false
+
+      - id: key
+        run: |
+          key=$(python3 .github/scripts/shared_z3.py key)
+          echo "key=linux-test-z3-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Look for the native library built on master
+        id: lookup
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/shared-z3
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - name: Reuse Cargo dependencies on a cold native-cache run
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.1, same as setup-rust-toolchain
+        with:
+          shared-key: clippy-stable
+          save-if: false
+
+      - name: Build bundled Z3 for both Linux test toolchains
+        if: steps.lookup.outputs.cache-hit != 'true'
+        id: native
+        run: |
+          python3 .github/scripts/shared_z3.py build "$RUNNER_TEMP/shared-z3"
+          if [[ -f "$RUNNER_TEMP/shared-z3/manifest.json" ]]; then
+            echo 'built=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Share the native library with this run
+        if: steps.native.outputs.built == 'true'
+        id: share
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-test-z3
+          path: ${{ runner.temp }}/shared-z3
+          compression-level: 1
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Save the native library for future PRs
+        if: github.ref == 'refs/heads/master' && steps.native.outputs.built == 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ runner.temp }}/shared-z3
+
+  stable-linux-test-shards:
+    name: Stable Linux tests (shard ${{ matrix.shard }})
+    needs: linux-test-dependency
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      CHANNEL: stable
+    strategy: &linux-shards
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps: &linux-test-steps
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.CHANNEL }}
+          cache-shared-key: ${{ env.CHANNEL == 'beta' && 'rust-beta-test' || 'rust-stable-test-linux-without-docker' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && matrix.shard == 1 }}
 
       - uses: taiki-e/install-action@nextest
 
-      - name: Rust tests (stable, no docker)
-        run: cargo nextest run --no-fail-fast --all-features
+      - name: Restore bundled Z3
+        if: needs.linux-test-dependency.outputs.source == 'cache'
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ needs.linux-test-dependency.outputs.key }}
+          path: ${{ runner.temp }}/shared-z3
+
+      - name: Download bundled Z3
+        if: needs.linux-test-dependency.outputs.source == 'artifact'
+        # Failed-job retries can outlive an artifact. Cargo can always build Z3 itself.
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-test-z3
+          path: ${{ runner.temp }}/shared-z3
+
+      - name: Build and run this shard's tests
+        run: python3 .github/scripts/test-shard.py ${{ matrix.shard }} ${{ strategy.job-total }} --all-features --shared-z3 "$RUNNER_TEMP/shared-z3"
+
+      - name: Compact Z3 dependency cache
+        if: github.ref == 'refs/heads/master' && matrix.shard == 1
+        run: python3 .github/scripts/compact-z3-cache.py
+
+  rust-stable-test-linux-without-docker:
+    name: rust-stable-test / linux-without-docker
+    needs: stable-linux-test-shards
+    if: ${{ always() }}
+    runs-on: ubuntu-slim
+    steps: &require-linux-shards
+      - name: Require all test shards to pass
+        env:
+          SHARD_RESULT: ${{ join(needs.*.result) }}
+        run: |
+          echo "Linux test shards: $SHARD_RESULT"
+          test "$SHARD_RESULT" = success
 
   rust-stable-test-linux-with-docker:
     name: rust-stable-test / linux-with-docker
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: rust-stable-test-linux-without-docker
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -248,12 +379,13 @@ jobs:
     name: escape-positive-control
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: rust-stable-test-linux-without-docker
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 
@@ -265,52 +397,97 @@ jobs:
           cargo nextest run --no-fail-fast --all-features --test dynamic_sandbox_escape \
             -- --include-ignored positive_control_cap_sys_admin
 
-  cross-platform-smoke:
-    name: cross-platform-smoke
-    strategy:
+  macos-build:
+    name: macOS / ${{ matrix.profile }}
+    runs-on: macos-latest
+    strategy: &platform-profiles
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
+        # Master warms both profiles in the cache that parallel PR builds restore.
+        profile: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/master' && '["both"]' || '["release", "debug"]') }}
+    steps: &platform-steps
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: cross-platform-smoke
+          cache-save-if: ${{ matrix.profile == 'both' }}
+          cache-on-failure: false
 
       - uses: taiki-e/install-action@nextest
+        if: matrix.profile != 'release'
 
-      - name: Build
+      - name: Release build
+        if: matrix.profile != 'debug'
         run: cargo build --release --all-features
 
-      - name: Smoke tests
+      - name: Debug smoke tests
+        if: matrix.profile != 'release'
         run: cargo nextest run --no-fail-fast --all-features --test integration_tests --test pattern_tests --test cli_validation_tests
+
+      - name: Compact Z3 dependency cache
+        if: matrix.profile == 'both'
+        run: python3 .github/scripts/compact-z3-cache.py
+
+  windows-build:
+    name: Windows / ${{ matrix.profile }}
+    runs-on: windows-latest
+    strategy: *platform-profiles
+    steps: *platform-steps
+
+  macos-smoke:
+    name: cross-platform-smoke (macos-latest)
+    needs: macos-build
+    if: always()
+    runs-on: ubuntu-slim
+    steps: &platform-gate
+      - name: Require release build and debug smoke tests
+        env:
+          RESULT: ${{ join(needs.*.result) }}
+        run: test "$RESULT" = success
+
+  windows-smoke:
+    name: cross-platform-smoke (windows-latest)
+    needs: windows-build
+    if: always()
+    runs-on: ubuntu-slim
+    steps: *platform-gate
+
+  beta-linux-test-shards:
+    name: Beta Linux tests (shard ${{ matrix.shard }})
+    needs: linux-test-dependency
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      CHANNEL: beta
+    strategy: *linux-shards
+    steps: *linux-test-steps
 
   rust-beta-test:
     name: rust-beta-test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: beta
-          cache: true
-
-      - uses: taiki-e/install-action@nextest
-
-      - name: Rust tests (beta)
-        run: cargo nextest run --no-fail-fast --all-features
+    needs: beta-linux-test-shards
+    if: always()
+    runs-on: ubuntu-slim
+    steps: *require-linux-shards
 
   cargo-package:
     name: cargo-package
+    needs: frontend
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6
+      - name: Download the tested frontend
+        if: needs.frontend.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: frontend-dist
+          path: src/server/assets/dist
+
+      - uses: actions/setup-node@v7
+        if: needs.frontend.result != 'success'
         with:
           node-version: 20
           cache: npm
@@ -319,9 +496,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: Build frontend
+      - name: Build frontend when its checks failed
+        if: needs.frontend.result != 'success'
         working-directory: frontend
         run: |
           npm ci
@@ -339,30 +517,39 @@ jobs:
       - name: cargo package (verify build)
         run: cargo package --allow-dirty
 
+      - name: Verify CLI-only build
+        run: cargo run --locked --no-default-features --bin nyx -- --version
+
   benchmark-gate:
     name: benchmark-gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-save-if: ${{ github.ref == 'refs/heads/master' }}
           cache-key: benchmark-gate-release
 
       - uses: taiki-e/install-action@nextest
 
       - name: Build benchmark + perf test binaries
-        run: cargo nextest run --release --all-features --test benchmark_test --test perf_tests --no-run
+        run: |
+          cargo nextest list --release --all-features --test benchmark_test --test perf_tests \
+            --list-type binaries-only --message-format json > "$RUNNER_TEMP/benchmark-binaries.json"
 
       - name: Accuracy regression gate (P/R/F1)
-        run: cargo nextest run --no-fail-fast --release --all-features --test benchmark_test --run-ignored only --no-capture benchmark_evaluation
+        run: |
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/benchmark-binaries.json" \
+            -E 'binary(=benchmark_test)' --run-ignored only --no-fail-fast --no-capture benchmark_evaluation
 
       - name: Performance regression gate
         env:
           NYX_CI_BENCH: "1"
-        run: cargo nextest run --no-fail-fast --release --all-features --test perf_tests --no-capture
+        run: |
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/benchmark-binaries.json" \
+            -E 'binary(=perf_tests)' --no-fail-fast --no-capture
 
       - name: Upload benchmark results
         if: always()
@@ -372,13 +559,17 @@ jobs:
           path: tests/benchmark/results/latest.json
           if-no-files-found: warn
 
+      - name: Compact Z3 dependency cache
+        if: github.ref == 'refs/heads/master'
+        run: python3 .github/scripts/compact-z3-cache.py
+
   corpus-marker-audit:
     name: corpus-marker-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -391,7 +582,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          cache: true
+          cache-shared-key: linux-process-only
+          cache-save-if: false
 
       - uses: taiki-e/install-action@nextest
 

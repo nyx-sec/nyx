@@ -203,6 +203,21 @@ gate_5_layering() {
     echo "  PASS"
 }
 
+# Gates 6–8 accept a prebuilt release CLI from the eval workflow.
+prepare_eval_binary() {
+    if [[ -n "${NYX_EVAL_BINARY:-}" ]]; then
+        eval_binary="${NYX_EVAL_BINARY}"
+    else
+        local target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+        cargo build --release --quiet --features dynamic --bin nyx --target-dir "${target_dir}" || return 1
+        eval_binary="${target_dir}/release/nyx"
+    fi
+    if [[ ! -f "${eval_binary}" || ! -x "${eval_binary}" ]]; then
+        echo "Eval CLI is missing or not executable: ${eval_binary}" >&2
+        return 1
+    fi
+}
+
 # ── Gate 6: Java OWASP-scale ratio ────────────────────────────────────────────
 
 # Phase 22 + Phase 27 jointly own this gate.  The wall-clock budgets
@@ -244,7 +259,7 @@ gate_6_owasp_scale() {
     local gate_build_pool="${TMPDIR:-/tmp}/nyx_m7_gate6_build_pool"
     local wallclock
 
-    cargo build --release --quiet --features dynamic
+    prepare_eval_binary || return 1
     mkdir -p "${gate_home}" "${gate_build_pool}"
     rm -f "${scan_report}" "${results_report}" "${wallclock_report}"
 
@@ -252,7 +267,7 @@ gate_6_owasp_scale() {
     HOME="${gate_home}" \
     NYX_BUILD_POOL_DIR="${gate_build_pool}" \
     python3 - "${GATE6_WALLCLOCK_BUDGET}" "${scan_report}" "${wallclock_report}" \
-        "${REPO_ROOT}/target/release/nyx" scan \
+        "${eval_binary}" scan \
         --verify \
         --index off \
         --format json \
@@ -374,7 +389,7 @@ _run_corpus_acceptance() {
     HOME="${gate_home}" \
     NYX_BUILD_POOL_DIR="${gate_build_pool}" \
     python3 - "${wallclock_budget}" "${scan_report}" "${wallclock_report}" \
-        "${REPO_ROOT}/target/release/nyx" scan \
+        "${eval_binary}" scan \
         --verify \
         --index off \
         --format json \
@@ -482,7 +497,7 @@ GATE7_BUDGET="${NYX_JSTS_BUDGET:-${REPO_ROOT}/tests/eval_corpus/budget.toml}"
 
 gate_7_jsts_scale() {
     echo "── Gate 7: JS/TS real-corpus (NodeGoat + Juice Shop) verify acceptance ──"
-    cargo build --release --quiet --features dynamic
+    prepare_eval_binary || return 1
 
     # name : env var holding the corpus dir : committed ground-truth file
     local rows=(
@@ -547,7 +562,7 @@ GATE8_BUDGET="${NYX_POLYGLOT_BUDGET:-${REPO_ROOT}/tests/eval_corpus/budget.toml}
 
 gate_8_polyglot_scale() {
     echo "── Gate 8: polyglot real-corpus (RailsGoat/DVWA/DVPWA/gosec/RustSec) verify acceptance ──"
-    cargo build --release --quiet --features dynamic
+    prepare_eval_binary || return 1
 
     # name : env var holding the corpus dir : committed ground-truth file :
     # target language (tabulation is scoped to it so incidental other-language

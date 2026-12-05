@@ -3,49 +3,78 @@ name: Fuzz
 on:
   pull_request:
     branches: ["master"]
-    paths:
-      - "src/**"
-      - "fuzz/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/fuzz.yml"
   schedule:
     # Long-form weekly run, Sundays at 06:00 UTC.
     - cron: "0 6 * * 0"
+    # Nightly rustc changes the dependency cache key each day. Sunday already
+    # populates it during the full run.
+    - cron: "25 9 * * 1-6"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.schedule == '25 9 * * 1-6' && 'warm-nightly' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  fuzz:
-    name: fuzz-${{ matrix.target }}
+  changes:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/pr-paths.yml
+    with:
+      paths: |-
+        src/
+        fuzz/
+        Cargo.toml
+        Cargo.lock
+        .github/workflows/fuzz.yml
+        .github/workflows/pr-paths.yml
+
+  warm-dependencies:
+    name: Warm nightly compiler dependencies
+    if: github.event_name == 'schedule' && github.event.schedule == '25 9 * * 1-6'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [scan_bytes, extract_summaries, cross_file_taint]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: nightly
+          cache-shared-key: fuzz
+          cache-workspaces: &fuzz-workspaces |
+            .
+            fuzz
+          cache-on-failure: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Compile with the PR instrumentation
+        run: cargo fuzz build --target x86_64-unknown-linux-gnu scan_bytes
+
+  scan-bytes:
+    name: fuzz-scan_bytes
+    needs: changes
+    if: &run-target ${{ !cancelled() && github.event.schedule != '25 9 * * 1-6' && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_TARGET: scan_bytes
+    steps: &fuzz-steps
+      - uses: actions/checkout@v7
 
       # cargo-fuzz needs nightly for the libFuzzer codegen flags.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: nightly
           cache: true
-          cache-workspaces: |
-            .
-            fuzz
+          cache-shared-key: fuzz
+          cache-workspaces: *fuzz-workspaces
+          cache-save-if: ${{ github.ref == 'refs/heads/master' && env.FUZZ_TARGET == 'scan_bytes' }}
 
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -58,12 +87,12 @@ jobs:
           npm run build
 
       - name: Restore fuzz corpus
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.sha }}
+          path: fuzz/corpus/${{ env.FUZZ_TARGET }}
+          key: fuzz-corpus-${{ env.FUZZ_TARGET }}-${{ github.sha }}
           restore-keys: |
-            fuzz-corpus-${{ matrix.target }}-
+            fuzz-corpus-${{ env.FUZZ_TARGET }}-
 
       # The harness reads inputs as <lang_idx_byte><source>, so we prefix
       # each seed with its language index here at stage time. Files in
@@ -72,7 +101,7 @@ jobs:
       - name: Layer seed corpus
         run: |
           set -euo pipefail
-          target=${{ matrix.target }}
+          target=${{ env.FUZZ_TARGET }}
           dest="fuzz/corpus/$target"
           mkdir -p "$dest"
           ext_to_idx() {
@@ -119,7 +148,7 @@ jobs:
                     -o -name '*.rb' -o -name '*.php' -o -name '*.c' \
                     -o -name '*.cpp' \))
           fi
-          echo "Corpus dir: $(ls "$dest" | wc -l) files"
+          echo "Corpus dir: $(find "$dest" -maxdepth 1 -type f -printf . | wc -c) files"
 
       - name: Choose fuzz duration
         id: budget
@@ -132,7 +161,7 @@ jobs:
 
       - name: Run fuzz target
         run: |
-          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- \
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ env.FUZZ_TARGET }} -- \
             -max_total_time=${{ steps.budget.outputs.seconds }} \
             -max_len=65536 \
             -timeout=60 \
@@ -143,17 +172,35 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.target }}-${{ github.run_id }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          name: fuzz-artifacts-${{ env.FUZZ_TARGET }}-${{ github.run_id }}
+          path: fuzz/artifacts/${{ env.FUZZ_TARGET }}/
           if-no-files-found: ignore
           retention-days: 14
+
+  extract-summaries:
+    name: fuzz-extract_summaries
+    needs: changes
+    if: *run-target
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_TARGET: extract_summaries
+    steps: *fuzz-steps
+
+  cross-file-taint:
+    name: fuzz-cross_file_taint
+    needs: changes
+    if: *run-target
+    runs-on: ubuntu-latest
+    env:
+      FUZZ_TARGET: cross_file_taint
+    steps: *fuzz-steps
 
   harness-fuzz:
     name: harness-fuzz-${{ matrix.cap }}
     runs-on: ubuntu-latest
     # Run only on schedule and manual dispatch — 50 k iterations per cap is
     # too slow for PR checks but is the right cadence for weekly corpus growth.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 6 * * 0' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -169,7 +216,7 @@ jobs:
           - cap: html_escape
             harness: tests/dynamic_fixtures/python/xss_positive.py
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -178,7 +225,7 @@ jobs:
             .
             fuzz/dynamic_corpus
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -194,7 +241,7 @@ jobs:
         working-directory: fuzz/dynamic_corpus
         run: cargo build
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 

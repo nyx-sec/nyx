@@ -21,7 +21,7 @@ use nyx_scanner::utils::config::Config;
 /// basename) — useful for fixture areas where each test owns its own file
 /// and the directory-wide rescan would multiply wall time on cold caches.
 pub fn scan_fixture(rel_path: &str) -> Vec<Finding> {
-    let src: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let src: PathBuf = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests/fixtures/realistic")
         .join(rel_path);
     assert!(src.exists(), "recall fixture not found: {}", src.display());

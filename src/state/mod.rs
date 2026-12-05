@@ -467,6 +467,97 @@ fn push_param_release_summaries(
     }
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Java: a method that returns a handle it acquired into a local
+/// (`is = new FileInputStream(p); return is;`) gets a `ReturnsAcquired`
+/// summary, so a caller binding the result owns the handle.  Handles whose
+/// lifetime something else owns (managed scopes, borrowed connections, a
+/// statement's `ResultSet`) do not count.
+fn push_returned_acquire_summary(
+    body: &crate::cfg::BodyCfg,
+    method_name: &str,
+    class_group: crate::cfg::BodyId,
+    out: &mut Vec<transfer::ResourceMethodSummary>,
+) {
+    use petgraph::visit::IntoNodeReferences;
+
+    let pairs = rules::resource_pairs(Lang::Java);
+    let graph = &body.graph;
+    let acquire_of = |var: &str| {
+        graph.node_references().find_map(|(_, info)| {
+            if info.kind != crate::cfg::StmtKind::Call
+                || info.taint.defines.as_deref() != Some(var)
+                || info.managed_resource
+                || info.borrowed_resource
+                || info.call.callee_nesting != crate::cfg::CalleeNesting::Own
+            {
+                return None;
+            }
+            let callee = info.call.callee.as_deref()?.to_ascii_lowercase();
+            if callee.ends_with("executequery") || callee.ends_with("getresultset") {
+                return None;
+            }
+            pairs
+                .iter()
+                .any(|pair| {
+                    pair.acquire
+                        .iter()
+                        .any(|a| transfer::acquire_callee_matches(Lang::Java, &callee, a))
+                        && !pair
+                            .exclude_acquire
+                            .iter()
+                            .any(|e| transfer::acquire_callee_matches(Lang::Java, &callee, e))
+                })
+                .then_some(info.ast.span)
+        })
+    };
+    for (_, info) in graph.node_references() {
+        if info.kind != crate::cfg::StmtKind::Return {
+            continue;
+        }
+        let [var] = info.returned_idents.as_slice() else {
+            continue;
+        };
+        if var.contains('.') || handle_escapes(graph, var) {
+            continue;
+        }
+        if let Some(span) = acquire_of(var) {
+            out.push(transfer::ResourceMethodSummary {
+                method_name: method_name.to_string(),
+                effect: transfer::ResourceEffect::ReturnsAcquired,
+                class_group,
+                original_span: span,
+            });
+            return;
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the local `var` is handed to something besides its own method
+/// calls and the return: passed as a call argument (`cache.put(k, is)`) or
+/// stored into another name or a field (`this.in = is`).  The method then
+/// may have given the handle a second owner, so its caller is not proven
+/// the only one.  Wrapping it into the same name (`is = new
+/// BufferedInputStream(is)`) keeps the single owner.
+fn handle_escapes(graph: &crate::cfg::Cfg, var: &str) -> bool {
+    use petgraph::visit::IntoNodeReferences;
+
+    graph.node_references().any(|(_, info)| {
+        if info.kind == crate::cfg::StmtKind::Return || info.taint.defines.as_deref() == Some(var) {
+            return false;
+        }
+        if info.kind == crate::cfg::StmtKind::Call {
+            return info
+                .call
+                .arg_uses
+                .iter()
+                .any(|arg| arg.iter().any(|u| u == var));
+        }
+        info.taint.defines.is_some() && info.taint.uses.iter().any(|u| u == var)
+    })
+}
+
 /// Build resource method summaries by pre-scanning all method bodies for known
 /// resource acquire/release operations. Only creates summaries for methods whose
 /// bodies actually contain matching operations, never infers from names alone.
@@ -499,6 +590,11 @@ pub fn build_resource_method_summaries(
             Some(pid) => pid,
             None => continue, // top-level functions are not class methods
         };
+        #[cfg(not(feature = "dynamic"))]
+        if lang == Lang::Java {
+            push_returned_acquire_summary(body, &method_name, class_group, &mut summaries);
+        }
+
         let locals = body_local_names(body);
         let is_receiver_state = |name: &str| names_receiver_state(lang, name, &locals);
 

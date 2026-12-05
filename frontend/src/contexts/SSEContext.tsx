@@ -79,6 +79,7 @@ export function SSEProvider({ children }: { children: ReactNode }) {
       queryClient.invalidateQueries({ queryKey: ['scans'] });
       queryClient.invalidateQueries({ queryKey: ['overview'] });
       queryClient.invalidateQueries({ queryKey: ['findings'] });
+      queryClient.invalidateQueries({ queryKey: ['explorer'] });
       queryClient.invalidateQueries({ queryKey: ['targets'] });
     });
 

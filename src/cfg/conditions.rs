@@ -1,12 +1,33 @@
 use super::helpers::first_member_label;
+#[cfg(feature = "dynamic")]
 use super::{
     AstMeta, Cfg, EdgeKind, MAX_COND_VARS, MAX_CONDITION_TEXT_LEN, NodeInfo, NullCheck, StmtKind,
     build_cond_arith, collect_idents, connect_all, detect_eq_with_const, detect_negation,
     has_call_descendant, member_expr_text, push_node, rmw_assignment, text_of,
     try_lower_jsx_dangerous_html,
 };
+
+#[cfg(feature = "dynamic")]
 use crate::cfg::fast_kind::FastKind;
+
+#[cfg(feature = "dynamic")]
 use crate::labels::{DataLabel, LangAnalysisRules, classify};
+
+#[cfg(not(feature = "dynamic"))]
+use super::{
+    AstMeta, Cfg, EdgeKind, MAX_COND_VARS, MAX_CONDITION_TEXT_LEN, NodeInfo, NullCheck,
+    PtrEquality, StmtKind, build_cond_arith, collect_idents, connect_all, detect_eq_with_const,
+    detect_negation, has_call_descendant, member_expr_text, push_node, rmw_assignment, text_of,
+    try_lower_jsx_dangerous_html,
+};
+
+#[cfg(not(feature = "dynamic"))]
+use crate::cfg::fast_kind::{FastKind, lookup_node};
+
+#[cfg(not(feature = "dynamic"))]
+use crate::labels::{DataLabel, Kind, LangAnalysisRules, classify};
+
+use super::MatchGuardBindings;
 use crate::utils::snippet::truncate_at_char_boundary;
 use petgraph::graph::NodeIndex;
 use smallvec::SmallVec;
@@ -40,12 +61,63 @@ pub(super) fn is_boolean_operator(node: Node) -> Option<BoolOp> {
 
 /// Strip parenthesized_expression wrappers.
 pub(super) fn unwrap_parens(node: Node) -> Node {
-    if node.fkind() == "parenthesized_expression" {
-        if let Some(inner) = node.named_child(0) {
-            return unwrap_parens(inner);
-        }
+    if node.fkind() == "parenthesized_expression"
+        && let Some(inner) = node
+            .named_children(&mut node.walk())
+            .find(|child| !child.is_extra())
+    {
+        return unwrap_parens(inner);
     }
     node
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// [`unwrap_parens`] for a branch or loop condition.  C++ wraps the condition
+/// of `if` / `while` in a `condition_clause`; one that holds only an
+/// expression (no `init;` statement, no declaration) is the same
+/// parenthesised expression C and the other languages have, so a `&&` / `||`
+/// inside it decomposes into short-circuit operands the same way.
+///
+/// A condition whose `&&` / `||` operators nest deeper than
+/// [`MAX_SPLIT_CONDITION_DEPTH`] stays whole: the operand chain is built
+/// recursively, and generated code can chain hundreds of operands.
+pub(super) fn unwrap_condition(node: Node) -> Node {
+    if node.fkind() == "condition_clause"
+        && node.child_by_field_name("initializer").is_none()
+        && let Some(value) = node.child_by_field_name("value")
+        && value.fkind() != "declaration"
+        && node.named_child_count() == 1
+        && boolean_depth_within(value, MAX_SPLIT_CONDITION_DEPTH)
+    {
+        return unwrap_parens(value);
+    }
+    unwrap_parens(node)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Deepest `&&` / `||` nesting of a C++ condition clause that
+/// [`unwrap_condition`] still splits into operands.
+const MAX_SPLIT_CONDITION_DEPTH: usize = 64;
+
+#[cfg(not(feature = "dynamic"))]
+/// True when no path through nested boolean operators (parentheses peeled)
+/// in `node` is longer than `limit`.  Iterative, so a very long chain costs
+/// no stack.
+fn boolean_depth_within(node: Node, limit: usize) -> bool {
+    let mut stack = vec![(unwrap_parens(node), 1usize)];
+    while let Some((n, depth)) = stack.pop() {
+        if is_boolean_operator(n).is_none() {
+            continue;
+        }
+        if depth > limit {
+            return false;
+        }
+        if let Some((l, r)) = get_boolean_operands(n) {
+            stack.push((unwrap_parens(l), depth + 1));
+            stack.push((unwrap_parens(r), depth + 1));
+        }
+    }
+    true
 }
 
 /// Extract `left` and `right` operands from a binary boolean node.
@@ -142,7 +214,10 @@ fn c_int_literal(node: Node, code: &[u8]) -> Option<i64> {
 /// `binary_expression` (C-family, Go, Java, JS/TS, PHP, Rust), Ruby
 /// `binary`, and a single Python `comparison_operator` (`f is None`;
 /// chained `a < b < c` is rejected).
-fn comparison_parts<'a>(node: Node<'a>, code: &[u8]) -> Option<(Node<'a>, String, Node<'a>)> {
+pub(super) fn comparison_parts<'a>(
+    node: Node<'a>,
+    code: &[u8],
+) -> Option<(Node<'a>, String, Node<'a>)> {
     match node.fkind() {
         "binary_expression" | "binary" => {
             let left = node.child_by_field_name("left")?;
@@ -252,6 +327,58 @@ pub(super) fn extract_null_check(cond: Node, lang: &str, code: &[u8]) -> Option<
     })
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// C / C++: a condition that compares two plain variable names for equality
+/// (`out == buf`, `data != raw`, `!(a == b)`), as [`PtrEquality`].  `None`
+/// for any other shape, and when either side is a null literal (that is a
+/// null check, see [`extract_null_check`]).
+pub(super) fn extract_ptr_equality(cond: Node, lang: &str, code: &[u8]) -> Option<PtrEquality> {
+    if !matches!(lang, "c" | "cpp") {
+        return None;
+    }
+    let mut node = cond;
+    let mut flip = false;
+    for _ in 0..16 {
+        if node.fkind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+            continue;
+        }
+        if node.fkind() == "condition_clause" {
+            node = node.child_by_field_name("value")?;
+            continue;
+        }
+        if let Some(inner) = peel_logical_not(node) {
+            node = inner;
+            flip = !flip;
+            continue;
+        }
+        break;
+    }
+    let (left, op, right) = comparison_parts(node, code)?;
+    let equal_on_true = match op.trim() {
+        "==" => true,
+        "!=" => false,
+        _ => return None,
+    };
+    let (left, right) = (unwrap_parens(left), unwrap_parens(right));
+    if left.fkind() != "identifier"
+        || right.fkind() != "identifier"
+        || is_null_like_literal(left, lang, code)
+        || is_null_like_literal(right, lang, code)
+    {
+        return None;
+    }
+    let (left, right) = (text_of(left, code)?, text_of(right, code)?);
+    if left == right {
+        return None;
+    }
+    Some(PtrEquality {
+        left,
+        right,
+        equal_on_true: equal_on_true ^ flip,
+    })
+}
+
 /// Create a `StmtKind::If` node for a sub-condition in a boolean chain.
 ///
 /// When the operand contains a classifiable call (`if (flag && cp.execSync(x))`),
@@ -286,6 +413,9 @@ pub(super) fn push_condition_node<'a>(
         Vec::new()
     };
     vars.extend(elem_reads.iter().map(|e| e.to_string()));
+    #[cfg(not(feature = "dynamic"))]
+    let tested = super::tested_condition_vars(inner, lang, code);
+
     let text = text_of(cond_ast, code)
         .map(|t| truncate_at_char_boundary(&t, MAX_CONDITION_TEXT_LEN).to_string());
     let span = (cond_ast.start_byte(), cond_ast.end_byte());
@@ -302,9 +432,15 @@ pub(super) fn push_condition_node<'a>(
     // `build_condition_chain`) didn't populate `taint.uses`.
     let uses_for_taint: Vec<String> = vars.clone();
 
+    #[cfg(feature = "dynamic")]
     // Operand containing a call → route through `push_node` for full
     // source/sink/sanitizer classification, then overlay branch metadata.
-    if has_call_descendant(inner, lang) {
+    if has_call_descendant(inner, lang)
+        || (lang == "java"
+            && (super::java_is_exists_call(inner, code)
+                || super::java_xpath::expression_sink(inner, code)))
+        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
+    {
         let ord = *call_ordinal;
         *call_ordinal += 1;
         let node = push_node(
@@ -351,23 +487,129 @@ pub(super) fn push_condition_node<'a>(
         return node;
     }
 
-    g.add_node(NodeInfo {
-        kind: StmtKind::If,
-        ast: AstMeta {
-            span,
-            enclosing_func: enclosing_func.map(|s| s.to_string()),
-        },
-        condition_text: text,
-        condition_vars: vars,
-        elem_reads,
-        condition_negated: negated,
-        null_check: extract_null_check(cond_ast, lang, code),
-        taint: crate::cfg::TaintMeta {
-            uses: uses_for_taint,
-            ..Default::default()
-        },
+    #[cfg(not(feature = "dynamic"))]
+    // Operand containing a call → route through `push_node` for full
+    // source/sink/sanitizer classification, then overlay branch metadata.
+    // A C++ operand that is itself the call (`std::getline(std::cin, line)`,
+    // `!fgets(buf, n, in)` once the negation is peeled) counts too: before
+    // C++ conditions were split, the condition header carried that call.
+    if has_call_descendant(inner, lang)
+        || (lang == "cpp" && inner.fkind() == "call_expression")
+        || (lang == "java"
+            && (super::java_is_exists_call(inner, code)
+                || super::java_xpath::expression_sink(inner, code)))
+        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
+    {
+        let ord = *call_ordinal;
+        *call_ordinal += 1;
+        let node = push_node(
+            g,
+            StmtKind::If,
+            inner,
+            lang,
+            code,
+            enclosing_func,
+            ord,
+            analysis_rules,
+        );
+        // Overlay the branch-condition metadata that the chain wiring depends
+        // on.  `push_node` set `defines`/`uses`/`labels`/`callee` from the call;
+        // keep those, but ensure the condition fields and the interned
+        // condition vars (for `apply_branch_predicates`) are present, and the
+        // span/enclosing_func point at the operand expression.
+        let info = &mut g[node];
+        info.kind = StmtKind::If;
+        info.ast.span = span;
+        info.ast.enclosing_func = enclosing_func.map(|s| s.to_string());
+        info.condition_text = text;
+        info.condition_vars = vars;
+        info.condition_tested_vars = Some(tested);
+        info.elem_reads = elem_reads;
+        info.condition_negated = negated;
+        info.null_check = extract_null_check(cond_ast, lang, code);
+        info.ptr_equality = extract_ptr_equality(cond_ast, lang, code).map(Box::new);
+        // Union the condition idents into `taint.uses` so branch-predicate
+        // lookup keeps working without clobbering the call's own arg uses.
+        // The target of a C / C++ condition assignment is overwritten here,
+        // so it is not a read of the node.
+        let overwritten = if matches!(lang, "c" | "cpp") {
+            info.taint.defines.clone()
+        } else {
+            None
+        };
+        for v in &uses_for_taint {
+            if overwritten.as_deref() == Some(v.as_str()) {
+                continue;
+            }
+            if !info.taint.uses.contains(v) {
+                info.taint.uses.push(v.clone());
+            }
+        }
+        return node;
+    }
+
+    // A Rust operand that is itself a call (`v.contains(&x)`) has no call
+    // below it and lands here; record what it may change, as `push_node`
+    // does for a header.
+    let call = crate::cfg::CallMeta {
+        rust_collection: (lang == "rust")
+            .then(|| super::rust_collections::header_writes(cond_ast, code)),
         ..Default::default()
-    })
+    };
+    // A C / C++ operand without a call still reads through the pointers
+    // it dereferences (`if (c && p->ok)`).
+    let pointer_reads = if matches!(lang, "c" | "cpp") {
+        super::literals::extract_c_pointer_reads(inner, false, lang, code)
+    } else {
+        None
+    };
+    #[cfg(feature = "dynamic")]
+    {
+        g.add_node(NodeInfo {
+            kind: StmtKind::If,
+            ast: AstMeta {
+                span,
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            condition_text: text,
+            condition_vars: vars,
+            elem_reads,
+            condition_negated: negated,
+            null_check: extract_null_check(cond_ast, lang, code),
+            pointer_reads,
+            call,
+            taint: crate::cfg::TaintMeta {
+                uses: uses_for_taint,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        g.add_node(NodeInfo {
+            kind: StmtKind::If,
+            ast: AstMeta {
+                span,
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            condition_text: text,
+            condition_vars: vars,
+            condition_tested_vars: Some(tested),
+            elem_reads,
+            condition_negated: negated,
+            null_check: extract_null_check(cond_ast, lang, code),
+            pointer_reads,
+            ptr_equality: extract_ptr_equality(cond_ast, lang, code).map(Box::new),
+            call,
+            taint: crate::cfg::TaintMeta {
+                uses: uses_for_taint,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
 }
 
 /// For a Rust `let <pattern> = match <scrutinee> { <arm> if <guard> => .., ... }`,
@@ -516,20 +758,88 @@ pub(super) fn emit_rust_match_guard_if<'a>(
     vars.sort();
     vars.dedup();
     vars.truncate(MAX_COND_VARS);
+    #[cfg(not(feature = "dynamic"))]
+    let tested = super::tested_condition_vars(guard, "rust", code);
+
     let text = text_of(guard, code)
         .map(|t| truncate_at_char_boundary(&t, MAX_CONDITION_TEXT_LEN).to_string());
     let span = (guard.start_byte(), guard.end_byte());
-    g.add_node(NodeInfo {
-        kind: StmtKind::If,
-        ast: AstMeta {
-            span,
-            enclosing_func: enclosing_func.map(|s| s.to_string()),
-        },
-        condition_text: text,
-        condition_vars: vars,
-        condition_negated: false,
-        ..Default::default()
-    })
+    #[cfg(feature = "dynamic")]
+    {
+        g.add_node(NodeInfo {
+            kind: StmtKind::If,
+            ast: AstMeta {
+                span,
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            condition_text: text,
+            condition_vars: vars,
+            condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
+            ..Default::default()
+        })
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    {
+        g.add_node(NodeInfo {
+            kind: StmtKind::If,
+            ast: AstMeta {
+                span,
+                enclosing_func: enclosing_func.map(|s| s.to_string()),
+            },
+            condition_text: text,
+            condition_vars: vars,
+            condition_tested_vars: Some(tested),
+            condition_negated: false,
+            match_guard_alias: rust_match_guard_alias(guard, let_name, code),
+            ..Default::default()
+        })
+    }
+}
+
+/// See [`NodeInfo::match_guard_alias`].
+fn rust_match_guard_alias(
+    guard: Node,
+    let_name: &str,
+    code: &[u8],
+) -> Option<Box<MatchGuardBindings>> {
+    let match_pattern = guard.parent()?;
+    let arm = match_pattern.parent()?;
+    let mut bound = Vec::new();
+    let mut cursor = match_pattern.walk();
+    for child in match_pattern.named_children(&mut cursor) {
+        if child != guard {
+            collect_idents(child, code, &mut bound);
+        }
+    }
+    bound.sort();
+    bound.dedup();
+    // An earlier arm can take the value without the guard running.
+    let first_arm = !arm
+        .prev_named_sibling()
+        .is_some_and(|p| matches!(p.fkind(), "match_arm" | "last_match_arm"));
+    let pattern = match_pattern.named_child(0)?;
+    let alias = if first_arm && pattern.fkind() == "identifier" {
+        let binding = text_of(pattern, code)?;
+        let value: String = text_of(arm.child_by_field_name("value")?, code)?
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let copies = [
+            binding.clone(),
+            format!("{binding}.to_string()"),
+            format!("{binding}.to_owned()"),
+            format!("{binding}.clone()"),
+            format!("String::from({binding})"),
+        ];
+        copies
+            .contains(&value)
+            .then(|| (binding, let_name.to_string()))
+    } else {
+        None
+    };
+    Some(Box::new(MatchGuardBindings { bound, alias }))
 }
 
 /// Decompose an assignment whose RHS is a ternary (`lhs = cond ? a : b`) into
@@ -638,6 +948,7 @@ pub(super) fn build_ternary_diamond<'a>(
     vec![join]
 }
 
+#[cfg(feature = "dynamic")]
 /// Emit the CFG shape for a single ternary branch. Three cases:
 ///
 /// 1. Branch is itself a ternary → recurse via `build_ternary_diamond` so nested
@@ -692,6 +1003,20 @@ pub(super) fn lower_ternary_branch<'a>(
         0
     };
 
+    let nested_xpath_sink = if lang == "java" {
+        crate::cfg::lower::calls::pre_emit_nested_sinks(
+            g,
+            branch_ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            preds,
+            pred_edge,
+        )
+    } else {
+        None
+    };
     let node = push_node(
         g,
         kind,
@@ -740,7 +1065,161 @@ pub(super) fn lower_ternary_branch<'a>(
         }
     }
 
-    connect_all(g, preds, node, pred_edge);
+    if let Some(nested) = nested_xpath_sink {
+        g.add_edge(nested, node, EdgeKind::Seq);
+    } else {
+        connect_all(g, preds, node, pred_edge);
+    }
+
+    // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis when the
+    // branch expression is itself a JSX element (or contains one as a
+    // descendant).  Without this, `cond ? <div dangerouslySetInnerHTML=...
+    // /> : null` and similar ternary-RHS shapes never reach the
+    // `Kind::Return` / `Kind::Assignment` arms that own the synthesis hook,
+    // because `build_ternary_diamond` lowers each branch directly.
+    let post_jsx = try_lower_jsx_dangerous_html(
+        branch_ast,
+        &[node],
+        g,
+        lang,
+        code,
+        enclosing_func,
+        call_ordinal,
+        analysis_rules,
+    );
+    post_jsx
+}
+#[cfg(not(feature = "dynamic"))]
+/// Emit the CFG shape for a single ternary branch. Three cases:
+///
+/// 1. Branch is itself a ternary → recurse via `build_ternary_diamond` so nested
+///    conditions also split cleanly (no `cond2` leakage into uses).
+/// 2. Branch is or contains a call → emit as `StmtKind::Call` via `push_node` so inner
+///    source/sanitizer/sink classification is preserved, then rewrite `defines`
+///    to the outer LHS and union in the LHS's sink labels.
+/// 3. Otherwise → emit as `StmtKind::Seq`, same override.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_ternary_branch<'a>(
+    branch_ast: Node<'a>,
+    preds: &[NodeIndex],
+    pred_edge: EdgeKind,
+    lhs_text: &str,
+    lhs_labels: &SmallVec<[DataLabel; 2]>,
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+) -> Vec<NodeIndex> {
+    // Case 1: nested ternary.
+    if ternary_parts(branch_ast).is_some() {
+        return build_ternary_diamond(
+            lhs_text.to_string(),
+            lhs_labels.clone(),
+            branch_ast,
+            preds,
+            pred_edge,
+            g,
+            lang,
+            code,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+        );
+    }
+
+    // Cases 2 and 3: leaf branch expression.  An arm that is itself a call
+    // (`c ? '-' : clean(x)`) must be a Call node too, or the callee's summary
+    // never applies and its arguments flow to the result unchanged.  Done
+    // for JS/TS; the other diamond languages still lower such an arm as a
+    // plain expression.
+    let call_arm = matches!(lang, "javascript" | "typescript" | "tsx")
+        && matches!(
+            lookup_node(lang, branch_ast),
+            Kind::CallFn | Kind::CallMethod | Kind::CallMacro
+        );
+    let has_call = call_arm || has_call_descendant(branch_ast, lang);
+    let kind = if has_call {
+        StmtKind::Call
+    } else {
+        StmtKind::Seq
+    };
+    let ord = if kind == StmtKind::Call {
+        let o = *call_ordinal;
+        *call_ordinal += 1;
+        o
+    } else {
+        0
+    };
+
+    let nested_xpath_sink = if lang == "java" {
+        crate::cfg::lower::calls::pre_emit_nested_sinks(
+            g,
+            branch_ast,
+            lang,
+            code,
+            enclosing_func,
+            analysis_rules,
+            preds,
+            pred_edge,
+        )
+    } else {
+        None
+    };
+    let node = push_node(
+        g,
+        kind,
+        branch_ast,
+        lang,
+        code,
+        enclosing_func,
+        ord,
+        analysis_rules,
+    );
+
+    // The branch expression's own `defines` (if any, typically None for a
+    // pure value expression) is replaced with the outer LHS so that both
+    // branches agree on the target, driving phi insertion at the join.
+    g[node].taint.defines = Some(lhs_text.to_string());
+    for label in lhs_labels {
+        if !g[node].taint.labels.contains(label) {
+            g[node].taint.labels.push(*label);
+        }
+    }
+
+    // Bridge source recognition to ternary branches.  push_node only does
+    // suffix/prefix matching on the branch text, so a source-shaped member
+    // expression like `req.query.lng` doesn't classify (the rule matcher
+    // is `req.query`, which neither suffix-matches nor prefix-matches
+    // `req.query.lng`).  Run the segment-strip-and-retry classifier on
+    // the branch AST to recover the source label, mirroring what
+    // `pre_emit_arg_source_nodes` does for call arguments and what the
+    // `Kind::CallWrapper | Kind::Assignment` gate at push_node:1827 does
+    // for whole declarations.  Without this, `let arr = cond ? req.query.lng
+    // : "";` lowers each branch to a labelless Assign-with-empty-uses, the
+    // join phi sees no taint, and downstream sinks miss the flow.
+    if !g[node]
+        .taint
+        .labels
+        .iter()
+        .any(|l| matches!(l, DataLabel::Source(_)))
+    {
+        let extra = analysis_rules
+            .map(|r| r.extra_labels.as_slice())
+            .filter(|s| !s.is_empty());
+        if let Some(found @ DataLabel::Source(_)) =
+            first_member_label(branch_ast, lang, code, extra)
+        {
+            g[node].taint.labels.push(found);
+        }
+    }
+
+    if let Some(nested) = nested_xpath_sink {
+        g.add_edge(nested, node, EdgeKind::Seq);
+    } else {
+        connect_all(g, preds, node, pred_edge);
+    }
 
     // React JSX `dangerouslySetInnerHTML={{__html: x}}` synthesis when the
     // branch expression is itself a JSX element (or contains one as a
@@ -929,7 +1408,11 @@ pub(super) fn build_condition_chain<'a>(
     call_ordinal: &mut u32,
     analysis_rules: Option<&LangAnalysisRules>,
 ) -> (Vec<NodeIndex>, Vec<NodeIndex>) {
+    #[cfg(feature = "dynamic")]
     let inner = unwrap_parens(cond_ast);
+
+    #[cfg(not(feature = "dynamic"))]
+    let inner = unwrap_condition(cond_ast);
 
     match is_boolean_operator(inner) {
         Some(BoolOp::And) => {

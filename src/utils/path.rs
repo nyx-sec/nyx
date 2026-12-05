@@ -27,6 +27,7 @@ pub struct ResolvedRepoPath {
 pub struct OpenedTextFile {
     pub resolved: ResolvedRepoPath,
     pub content: String,
+    pub modified_at: Option<jiff::Timestamp>,
 }
 
 fn contains_parent_traversal(path: &str) -> bool {
@@ -130,7 +131,17 @@ pub fn open_repo_text_file(
             _ => RepoPathError::Io,
         })?;
 
-    Ok(OpenedTextFile { resolved, content })
+    let modified_at = reader
+        .get_ref()
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|time| jiff::Timestamp::try_from(time).ok());
+    Ok(OpenedTextFile {
+        resolved,
+        content,
+        modified_at,
+    })
 }
 
 pub fn path_stays_within_root(scan_root: &Path, path: &Path) -> Result<bool, RepoPathError> {

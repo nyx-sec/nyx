@@ -84,8 +84,4 @@ For a real-host smoke test against a generated seed, run:
     NYX_SB_SEED_DIR="$(pwd)/tools/sb-trace" \
     cargo nextest run --features dynamic --test sandbox_hardening_macos
 
-When every cap profile has a seed that lets the python3 / node
-cold-start clear, the macOS strict-mode acceptance row in
-`.github/workflows/dynamic.yml` flips from "ships (allow default)" to
-"ships deny-default by default" — that's the closing condition for
-the Phase 18 follow-up.
+The deny-default profile is opt-in on macOS. The profile selection and seed handling live in [the macOS sandbox](../../src/dynamic/sandbox/process_macos.rs).

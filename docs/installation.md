@@ -1,6 +1,11 @@
 # Installation
 
-For the happy path (`cargo install nyx-scanner`, release binary on PATH), see the README. This page covers platform-specific notes and upgrade paths.
+Download a [prebuilt release archive](https://github.com/nyx-sec/nyx/releases) for your platform and add the executable to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can fetch and install the release binary.
+
+```bash
+cargo binstall nyx-scanner
+nyx --version
+```
 
 ## Supported platforms
 
@@ -9,52 +14,57 @@ Release binaries are published for:
 | Platform | Archive |
 |---|---|
 | Linux x86_64 | `nyx-x86_64-unknown-linux-gnu.zip` |
+| Linux ARM64 | `nyx-aarch64-unknown-linux-gnu.zip` |
 | macOS Intel | `nyx-x86_64-apple-darwin.zip` |
 | macOS Apple Silicon | `nyx-aarch64-apple-darwin.zip` |
 | Windows x86_64 | `nyx-x86_64-pc-windows-msvc.zip` |
 
-Build from source works on any stable Rust 1.89+ target (edition 2024).
+On Linux and macOS the archive contains `target/<target>/release/nyx`. Extract it and put that executable on your `PATH`. The Windows archive contains `nyx.exe` at its root.
 
 ## Verify the download
 
-Each release attaches a `SHA256SUMS` file. When the maintainer signs the release, a detached `SHA256SUMS.asc` is published alongside it.
+The release workflow publishes `SHA256SUMS`, Sigstore bundles, and GitHub build attestations. For example, verify the Linux x86_64 archive with GitHub CLI:
 
 ```bash
-# Verify the checksum file's signature (skip if .asc isn't present)
-gpg --verify SHA256SUMS.asc SHA256SUMS
-
-# Then check your archive against it
-sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify nyx-x86_64-unknown-linux-gnu.zip --repo nyx-sec/nyx
 ```
 
-If `sha256sum` is missing on macOS, `shasum -a 256 -c SHA256SUMS --ignore-missing` is equivalent.
+To check the download against `SHA256SUMS`, compare the line for your archive with the output of `sha256sum <archive>` on Linux, `shasum -a 256 <archive>` on macOS, or `Get-FileHash <archive> -Algorithm SHA256` in PowerShell.
 
 ## Windows
 
 ```powershell
 Expand-Archive -Path nyx-x86_64-pc-windows-msvc.zip -DestinationPath .
-Move-Item -Path .\nyx.exe -Destination "C:\Program Files\Nyx\"
-# Add C:\Program Files\Nyx to PATH in System Properties → Environment Variables
-nyx --version
+# Run from the extracted directory, or add it to your user PATH.
+.\nyx.exe --version
 ```
 
 ## Build from source
 
+Compiling Nyx 0.9.0 requires Rust 1.89 or later. To compile the published crate and install the executable with Cargo, run:
+
+```bash
+cargo install --locked nyx-scanner
+```
+
+To build from a checkout:
+
 ```bash
 git clone https://github.com/nyx-sec/nyx.git
 cd nyx
-cargo build --release
+cargo build --locked --release --bin nyx
 # Binary at target/release/nyx
 ```
 
-The frontend is built and embedded into the binary during `cargo build`, so there's no separate step for `nyx serve`. Node is only required if you're working on the frontend itself; see `CONTRIBUTING.md`.
+Release binaries and the published crate include the browser UI. In a source checkout, Cargo embeds the assets in `src/server/assets/dist/`. If they are missing, the build attempts to generate them with npm and otherwise embeds a placeholder. See [Contributing](https://github.com/nyx-sec/nyx/blob/master/CONTRIBUTING.md) for the frontend build.
 
 Optional features:
 
 | Flag | Adds |
 |---|---|
-| `--features smt` | Bundles Z3 for stronger path-constraint solving. MIT-licensed; distributors should include Z3's license in their attribution |
-| `--features smt-system-z3` | Links against a system-installed Z3 instead of bundling |
+| `--no-default-features` | Build the static-only CLI. Add `--features serve` to include the browser UI. This build uses the `nyx-static` local data directory for its index and target registry. |
+| `--features smt` | Builds vendored Z3 with CMake 3.26+ and a C++20 compiler for path-constraint solving. Distributors should include Z3's MIT license in their attribution. |
+| `--features smt-system-z3` | Links against a system-installed Z3 4.13.3 or newer |
 
 ## Upgrading
 
@@ -68,10 +78,4 @@ No flag needed. If you see this on *every* scan, the metadata row isn't being pe
 
 ## Corrupt database recovery
 
-If the SQLite file itself is damaged (killed scan, full disk), delete it and let the next scan rebuild from scratch:
-
-```bash
-rm "$(nyx config path)"/<project>.sqlite*
-```
-
-Only the named project's rows are affected.
+Run `nyx index status .` from the affected project to locate its SQLite database. Stop Nyx processes using it and back it up if you need its saved scan history. From the same project directory, `nyx clean` removes its database and the next indexed scan recreates it.

@@ -48,6 +48,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/nyx-{ target }{ archive-suffi
 pkg-fmt = "zip"
 bin-dir = "target/{ target }/release/{ bin }{ binary-ext }"
 
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+
 # docs.rs builds the `serve` feature (default) so the server module renders.
 # `smt` is left off — bundled Z3 takes too long on docs.rs builders, and
 # `smt-system-z3` needs a system library that isn't available there.
@@ -58,7 +61,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["serve", "dynamic"]
 serve = ["dep:axum", "dep:tokio", "dep:tokio-stream", "dep:tower-http"]
-smt = ["dep:z3", "z3/bundled"]
+# Both configurations enable the solver; `smt` also builds its native library.
+smt = ["smt-system-z3", "z3/vendored"]
 smt-system-z3 = ["dep:z3"]
 docgen = []
 # Dynamic verification layer: builds harnesses from findings, runs them in a
@@ -108,6 +112,10 @@ name = "dynamic_bench"
 harness = false
 required-features = []
 
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
@@ -137,7 +145,7 @@ tree-sitter-java = "0.23.5"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-javascript = "0.25.0"
 tree-sitter-go = "0.25.0"
-tree-sitter-php = "0.24.2"
+tree-sitter-php = "0.25.2"
 tree-sitter-python = "0.25.0"
 tree-sitter-ruby = "0.23.1"
 crossbeam-channel = "0.5.15"
@@ -167,7 +175,7 @@ prost = { version = "0.14.3", optional = true }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "signal", "sync", "net", "io-util"], optional = true }
 tokio-stream = { version = "0.1.18", features = ["sync"], optional = true }
 tower-http = { version = "0.6.11", features = ["cors", "compression-gzip", "trace", "set-header", "limit"], optional = true }
-z3 = { version = "0.20.0", optional = true}
+z3 = { version = "0.25.0", optional = true }
 tempfile = { version = "3.27.0", optional = true }
 
 [lints.clippy]

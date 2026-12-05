@@ -129,6 +129,7 @@ pub fn merge_return_paths(
     }
 }
 
+#[cfg(feature = "dynamic")]
 /// Precise per-parameter SSA-derived function summary.
 ///
 /// Produced by running SSA taint analysis with each parameter individually
@@ -219,6 +220,9 @@ pub struct SsaFuncSummary {
     /// abstract state for cross-procedural interval/string analysis.
     #[serde(default)]
     pub return_abstract: Option<AbstractValue>,
+    /// Qualified Java class declaring this method, when its returns are fixed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_constant_return_owner: Option<String>,
     /// Internal source taint flows to a call of parameter N with these caps.
     /// Detects callback patterns like `fn apply(f: F) { let x = source(); f(x); }`
     /// where the function invokes a callback parameter with tainted data.
@@ -486,6 +490,392 @@ pub struct SsaFuncSummary {
     /// point.  `None` for ordinary helpers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_kind: Option<crate::entry_points::EntryKind>,
+}
+#[cfg(not(feature = "dynamic"))]
+/// Precise per-parameter SSA-derived function summary.
+///
+/// Produced by running SSA taint analysis with each parameter individually
+/// seeded, then observing which caps survive to return/sink positions.
+/// This is more precise than the legacy `FuncSummary` bitmask approach
+/// because it can express per-parameter transforms (e.g., "param 0 flows
+/// to return but loses HTML_ESCAPE bits").
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SsaFuncSummary {
+    /// Per-parameter flows to return value: (param_index, transform).
+    pub param_to_return: Vec<(usize, TaintTransform)>,
+    /// Per-parameter flows to internal sinks: each entry binds a parameter
+    /// index to one or more [`SinkSite`]s inside this function's body.
+    ///
+    /// Carrying the callee's sink source-location through the summary
+    /// enables primary sink-location attribution: cross-file findings
+    /// attribute the finding to the actual dangerous instruction rather
+    /// than to the call site.  Each `SinkSite` records the bits (`cap`) it
+    /// contributes, so consumers deriving a coarse `Cap` union across all
+    /// sites for a given parameter remain behavior-compatible.
+    #[serde(default)]
+    pub param_to_sink: Vec<(usize, SmallVec<[SinkSite; 1]>)>,
+    /// Source caps introduced regardless of parameters (e.g., function reads env).
+    pub source_caps: Cap,
+    /// Per-parameter flows to specific internal sink argument positions:
+    /// (caller_param_index, sink_arg_position, sink_caps).
+    #[serde(default)]
+    pub param_to_sink_param: Vec<(usize, usize, Cap)>,
+    /// Per-parameter gate-filter cap masks lifted from inner multi-gate
+    /// sink call sites.
+    ///
+    /// When a function body contains a callee whose
+    /// [`crate::cfg::CallMeta::gate_filters`] carries more than one entry
+    /// (e.g. `fetch` is both an `SSRF` gate on the URL arg and a
+    /// `DATA_EXFIL` gate on the body arg), the multi-gate dispatch in
+    /// `collect_block_events` cap-narrows the event's
+    /// `sink_caps` to the specific gate's `label_caps`.  Each
+    /// `(param_idx, label_caps)` entry records that this function's
+    /// parameter `param_idx` flowed into a gated sink whose narrowed
+    /// caps were `label_caps`.
+    ///
+    /// Cross-file callers consume this list to preserve per-position cap
+    /// attribution through wrapper functions: a wrapper
+    /// `fn forward(url, body) { fetch(url, {body}) }` records
+    /// `[(0, SSRF), (1, DATA_EXFIL)]` so a caller of `forward` splits
+    /// URL-tainted SSRF findings from body-tainted DATA_EXFIL findings
+    /// instead of conflating both caps onto every parameter.
+    ///
+    /// `Vec<(param_idx, label_caps)>` is sufficient at cross-file
+    /// granularity, the corresponding `payload_args` and
+    /// `destination_uses` are intra-file context that does not survive
+    /// the function-summary boundary (field idents reference SSA
+    /// values from the callee body).
+    ///
+    /// Empty (the default) for callees whose internal sinks carry zero
+    /// or one gate filter, the existing
+    /// [`Self::param_to_sink`] /
+    /// [`Self::param_to_sink_param`] machinery already records those
+    /// cases without per-position cap conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_to_gate_filters: Vec<(usize, Cap)>,
+    /// Parameter indices whose container identity flows to the return value
+    /// (e.g., function returns the same container it received as input).
+    ///
+    /// Populated by
+    /// `extract_container_flow_summary`
+    /// and applied at cross-file call sites to propagate the caller's
+    /// points-to set for that argument onto the call's return SSA value.
+    #[serde(default)]
+    pub param_container_to_return: Vec<usize>,
+    /// `(src_param, container_param)` pairs: `src_param`'s taint is stored
+    /// into `container_param`'s container contents inside this function
+    /// (e.g., `fn storeInto(value, arr) { arr.push(value); }` → `[(0, 1)]`).
+    ///
+    /// Populated by
+    /// `extract_container_flow_summary`
+    /// and applied at cross-file call sites by writing the caller's taint on
+    /// the `src_param` argument into the heap objects pointed to by the
+    /// `container_param` argument.
+    #[serde(default)]
+    pub param_to_container_store: Vec<(usize, usize)>,
+    /// Inferred return type of the function, when determinable from constructor
+    /// calls or type annotations. Enables cross-file type-qualified resolution.
+    #[serde(default)]
+    pub return_type: Option<TypeKind>,
+    /// Abstract domain fact for the return value.
+    /// When present, callers can use this to seed the return SSA value's
+    /// abstract state for cross-procedural interval/string analysis.
+    #[serde(default)]
+    pub return_abstract: Option<AbstractValue>,
+    /// Qualified Java class declaring this method, when its returns are fixed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_constant_return_owner: Option<String>,
+    /// Internal source taint flows to a call of parameter N with these caps.
+    /// Detects callback patterns like `fn apply(f: F) { let x = source(); f(x); }`
+    /// where the function invokes a callback parameter with tainted data.
+    #[serde(default)]
+    pub source_to_callback: Vec<(usize, Cap)>,
+    /// How receiver (`self`/`this`) taint flows to the return value.
+    /// `None` when receiver taint does not reach the return.  Matches the
+    /// semantics of `param_to_return`'s `TaintTransform` for positional params.
+    #[serde(default)]
+    pub receiver_to_return: Option<TaintTransform>,
+    /// Caps that the receiver's taint reaches in internal sinks.
+    /// Empty when the receiver is not used as a sink payload inside the body.
+    #[serde(default)]
+    pub receiver_to_sink: Cap,
+    /// Per-parameter abstract-domain transfer channels.
+    ///
+    /// Each entry `(param_index, transfer)` describes how a caller-known
+    /// abstract value at that parameter maps to the function's return
+    /// abstract value.  At cross-file call sites the caller applies each
+    /// transfer to the corresponding argument's abstract state and joins
+    /// the results (then `meet`s with [`Self::return_abstract`]) to
+    /// synthesise the return abstract value, recovering interval bounds
+    /// and string prefixes that would otherwise be lost to the summary's
+    /// Top-seeded baseline.
+    ///
+    /// Empty when no parameter carries useful abstract flow.  Individual
+    /// entries are omitted when their transfer is "top" (no knowledge),
+    /// so on-disk size grows only when the callee really does propagate
+    /// abstract values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abstract_transfer: Vec<(usize, AbstractTransfer)>,
+    /// Per-parameter return-path decomposition.
+    ///
+    /// When non-empty, supplies finer-grained per-path data than
+    /// `param_to_return`.  Each parameter maps to up to
+    /// [`MAX_RETURN_PATHS`] [`ReturnPathTransform`] entries, one per
+    /// distinct path-predicate gate.  Callers consult their own predicate
+    /// state at the call site and apply only entries whose predicate is
+    /// consistent with the caller's validated set, joining the applicable
+    /// set into the effective call-site transform.
+    ///
+    /// Empty when the callee has a single return path, the aggregate
+    /// `param_to_return` is already precise, or when extraction
+    /// could not derive per-return state (e.g. early-exit probes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_return_paths: Vec<(usize, SmallVec<[ReturnPathTransform; 2]>)>,
+    /// Parameter-granularity points-to summary.
+    ///
+    /// Records bounded alias edges between parameter positions and the
+    /// return value, so summary-path cross-file resolution can spread
+    /// taint through object mutations that do not flow via the return.
+    /// Empty (the default) for functions whose parameters do not alias
+    /// each other or the return value.
+    #[serde(default, skip_serializing_if = "PointsToSummary::is_empty")]
+    pub points_to: PointsToSummary,
+    /// field-granularity per-parameter points-to
+    /// summary.  Records which fields the callee reads from / writes
+    /// to on each parameter, so cross-file resolution can spread
+    /// taint through field-level mutations the callee performs on
+    /// caller-supplied objects.
+    ///
+    /// Default-empty (most functions don't field-mutate their params)
+    /// and elided from serialised output via `skip_serializing_if` so
+    /// older summaries without this field deserialise cleanly without migration.
+    /// Built by extraction in `summary_extract.rs` when the per-body
+    /// [`crate::pointer::PointsToFacts`] are available
+    /// (`NYX_POINTER_ANALYSIS=1`); empty otherwise.
+    #[serde(default, skip_serializing_if = "FieldPointsToSummary::is_empty")]
+    pub field_points_to: FieldPointsToSummary,
+    /// Per-return-path abstract [`PathFact`] decomposition.
+    ///
+    /// When non-empty, supplies per-predicate-gate facts finer than the
+    /// aggregate `return_abstract.path` (which is the join over all
+    /// return blocks and loses narrowing on any block whose rv is Top).
+    /// Each entry records the fact on one distinct predicate gate and,
+    /// when the rv is a structural one-arg variant constructor, the
+    /// inner fact so match-arm-sensitive callers can pick the arm-
+    /// specific fact.
+    ///
+    /// Empty for callees whose return blocks produce no non-Top fact,
+    /// or whose single return path makes the aggregate already precise.
+    /// Cross-file callers that cannot pick a specific path fall back to
+    /// joining the entries, equivalent to the pre-decomposition
+    /// behaviour.
+    #[serde(default, skip_serializing_if = "SmallVec::is_empty")]
+    pub return_path_facts: SmallVec<[PathFactReturnEntry; 2]>,
+    /// Per-call-site receiver-type info: `(call_ordinal, container_name)`.
+    ///
+    /// Populated during SSA lowering (`lower_all_functions_from_bodies`)
+    /// when type-fact analysis can resolve a method call's receiver SSA
+    /// value to a concrete [`crate::ssa::type_facts::TypeKind`] with a
+    /// non-empty [`crate::ssa::type_facts::TypeKind::container_name`].
+    ///
+    /// Consumed by [`crate::callgraph::build_call_graph`] to feed
+    /// `CalleeQuery.receiver_type` for the matching ordinal, letting
+    /// the call graph narrow indirect method-call edges to only those
+    /// targets whose defining container matches the inferred type.
+    /// Strictly additive: an empty map means today's name-only
+    /// resolution applies unchanged.
+    ///
+    /// Ordinal here is the per-function `CallMeta.call_ordinal` shared
+    /// with [`crate::summary::CalleeSite::ordinal`] so the two tables
+    /// can be joined by ordinal at call-graph build time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed_call_receivers: Vec<(u32, String)>,
+    /// Java: `(call_ordinal, declared class)` for method calls whose
+    /// receiver has a declared field, local or formal type
+    /// ([`crate::cfg::CallMeta::receiver_decl_class`]) but no entry in
+    /// [`Self::typed_call_receivers`].  [`crate::callgraph::build_call_graph`]
+    /// adds class-hierarchy edges from it for calls that name-based
+    /// resolution leaves unresolved, so the implementations a call can
+    /// dispatch to are analysed before their caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_call_receivers: Vec<(u32, String)>,
+    /// Parameter indices whose taint flow to the return value is fully
+    /// validated by a dominating predicate (regex allowlist, type check,
+    /// validation call, etc.) on every return path inside the function.
+    ///
+    /// At a call site, each tainted argument passed to a position in
+    /// this list - and the call's own return value - are marked
+    /// `validated_must` / `validated_may` in the caller's SSA taint
+    /// state, the same way an inline `if (!regex.test(x)) throw` would
+    /// validate the surviving branch.  Sound because the call only
+    /// returns normally on the validating arm; if validation failed,
+    /// control would not reach the post-call instruction.
+    ///
+    /// Populated by
+    /// `extract_ssa_func_summary`
+    /// when a per-parameter probe shows the parameter's `var_name` in
+    /// `validated_must` at every return block of the helper.  Empty
+    /// (the default) for helpers that do not validate any parameter.
+    /// Closes the validated-flow propagation gap that left
+    /// CVE-2026-25544 (Payload `sanitizeValue` SQL injection) detecting
+    /// on both vulnerable and patched code.
+    #[serde(default, skip_serializing_if = "SmallVec::is_empty")]
+    pub validated_params_to_return: SmallVec<[usize; 2]>,
+
+    /// Parameter indices that the function's boolean return value confines
+    /// to a constant path prefix.
+    ///
+    /// Recognises a behaviour-based path-confinement predicate: a helper
+    /// whose return value is a constant-prefix containment check on a
+    /// parameter (`normalizePath(id).startsWith("/safe/")`,
+    /// `strings.HasPrefix(p, "/safe")`, Python `.startswith`, Ruby
+    /// `.start_with?`), where the checked subject traces back to formal
+    /// parameter `idx` and the prefix is a fixed value (not param-derived).
+    /// The predicate is `BooleanTrueIsValid`: a `true` result proves the
+    /// argument is contained under a known-safe directory.
+    ///
+    /// At a call site, when the caller branches on this helper's result
+    /// (`if (!isOptimizedDepFile(p)) return next()`), the argument passed
+    /// to a confined position has its `Cap::FILE_IO` stripped on the
+    /// surviving (confined) branch - the same cap-aware narrowing the
+    /// inline `if (x.startsWith("/safe/"))` check performs, lifted through
+    /// the wrapper helper.  Consumed by
+    /// `apply_summary_confinement_narrowing` in the SSA taint transfer.
+    ///
+    /// Closes the precision gap behind CVE-2026-39365 (Vite dev-server
+    /// sourcemap path traversal): the patched fix gates the read on a
+    /// custom `isOptimizedDepFile` confinement helper that nyx recognised
+    /// only by name before, false-positiving on the fixed code.  Empty
+    /// (the default) for helpers that do not confine any parameter.
+    #[serde(default, skip_serializing_if = "SmallVec::is_empty")]
+    pub confines_path_params: SmallVec<[usize; 2]>,
+
+    /// Formal-parameter indices confined by an *assert-guard* path check: a
+    /// `void` guard method whose body asserts a fixed-prefix containment on the
+    /// parameter and throws otherwise (`Assert.isTrue(canonical.startsWith(
+    /// base), msg)`, `Preconditions.checkArgument(p.startsWith(dir))`).  Any
+    /// normal return from such a method is a post-condition that the checked
+    /// parameter is contained under a known-safe directory, so a *call* to it
+    /// clears [`crate::labels::Cap::FILE_IO`] from the argument passed at each
+    /// confined position - **unconditionally**, with no caller branch (unlike
+    /// [`Self::confines_path_params`], a return-value boolean confiner the
+    /// caller must branch on).  Consumed by `apply_call_post_confinement` in
+    /// the SSA taint transfer.
+    ///
+    /// Closes the precision gap behind CVE-2021-21234 (spring-boot-actuator-
+    /// logview path traversal): the patched `securityCheck(Path base, String
+    /// filename)` canonicalises the resolved path and
+    /// `Assert.isTrue(canonicalLoggingPath.startsWith(baseCanonicalPath), …)` -
+    /// the canonical Java `getCanonicalPath().startsWith(base)` containment
+    /// idiom - which nyx false-positived on before.  Empty (the default) for
+    /// helpers that do not assert-confine any parameter.
+    #[serde(default, skip_serializing_if = "SmallVec::is_empty")]
+    pub asserts_path_confined_params: SmallVec<[usize; 2]>,
+
+    /// Formal parameters that reach an `Err(...)` construction in the body of a
+    /// `Result`-returning validator-guard - i.e. parameters this function
+    /// *rejects* (returns `Err` on) rather than transforms.  Recorded
+    /// name-independently by `detect_result_reject_guard_params`.
+    ///
+    /// Unlike [`Self::asserts_path_confined_params`] (self-proving assert
+    /// guards, confined unconditionally), this field is confined **only** at a
+    /// call site whose callee bare name matches the path-safety-validator
+    /// grammar (`ensure_safe_path_component`, `validate_safe_path`, …), via
+    /// `apply_path_validator_confinement`.  The structural gate proves the
+    /// callee is a rejection guard; the call-site name gate proves it is a
+    /// *path* rejection guard - the path-traversal sentinels (`".."`, `'/'`)
+    /// are collapsed out of the SSA by boolean-expression lowering, so the
+    /// callee name is the only surviving path-specificity signal.
+    ///
+    /// Closes the precision gap behind CVE-2026-53956 (rattler package-cache
+    /// path traversal): the patched cache-key path is routed through
+    /// `ensure_safe_path_component(&segment)?`, a `Result` guard that rejects
+    /// `..` / separators - which nyx false-positived on before.  Empty (the
+    /// default) for functions that construct no rejecting `Err`.
+    #[serde(default, skip_serializing_if = "SmallVec::is_empty")]
+    pub result_reject_guard_params: SmallVec<[usize; 2]>,
+
+    /// The function's return value is a *relative-URL confiner*: it
+    /// normalises its input and rejects protocol-relative (`//`) and
+    /// absolute-`scheme:` URLs before returning the confined, same-origin
+    /// value (returning a reject sentinel - `null`/`false`/`undefined` -
+    /// otherwise).  When such a helper's result is redirected to, the
+    /// redirect target is provably same-origin, so the call's return value
+    /// clears [`crate::labels::Cap::OPEN_REDIRECT`].
+    ///
+    /// Recognised structurally by `detect_open_redirect_normalizer`: the
+    /// body must contain both a `startsWith("//")` protocol-relative
+    /// rejection *and* a scheme rejection (a regex `.test(...)`), and at
+    /// least one return path must carry a parameter-derived (normalised)
+    /// value.  The *weak* form `!url.includes("//") && !url.includes(":/")`
+    /// misses backslash normalisation and checks for a substring. A redirect
+    /// guarded only by that check still produces a finding.
+    ///
+    /// Closes the precision gap behind CVE-2026-42259 (Saltcorn login
+    /// open redirect): the patched fix routes `dest` through a
+    /// `normalize_relative_url` confiner, which nyx false-positived on
+    /// before.  `false` (the default) for helpers that do not confine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sanitizes_open_redirect_return: bool,
+
+    /// The function's return value is a *path-prefix confiner*: every non-null
+    /// value it returns is guarded by a C prefix-containment check
+    /// (`strncmp(rv, prefix, strlen(prefix))`) on the *returned* value, so any
+    /// non-null path it returns is provably contained under a fixed directory
+    /// prefix.  A call to it clears [`crate::labels::Cap::FILE_IO`] from the
+    /// call result (`apply_call_return_confinement`).
+    ///
+    /// Distinct from [`Self::confines_path_params`] (a *boolean* return the
+    /// caller must branch on) and [`Self::asserts_path_confined_params`] (an
+    /// assert-guard that confines an *argument*): here the confined thing is
+    /// the *returned value itself*, and the caller needs no branch - the
+    /// function only ever returns NULL or a prefix-confined path.
+    ///
+    /// Recognised structurally by `detect_path_confined_return`: a
+    /// `PathPrefixConfined` branch (`strncmp(rpath, home, strlen(home))`)
+    /// whose confined edge leads to a `return rpath`, where the confined
+    /// subject matches the returned value's name.
+    ///
+    /// Closes the *interprocedural* precision gap behind CVE-2020-5221 (uftpd
+    /// directory traversal): the patched `compose_path` confines the
+    /// `realpath()`-resolved `rpath` before returning it to a `fopen()` sink
+    /// in a *separate* function (`handle_RETR`).  The returned `rpath` is a
+    /// `static` buffer disconnected from the tainted-parameter SSA chain, so
+    /// the intra-function `PathPrefixConfined` narrowing (which clears the
+    /// `rpath` value's `FILE_IO`) does not survive into the summary's return
+    /// caps - the summary's param-taint fallback re-attributes the source
+    /// parameter's `FILE_IO` to the return.  Recording the confinement as a
+    /// summary post-condition carries it across the return.  The vulnerable
+    /// form `strncmp(dir, home, …)` confines a *different* var (`dir`) than the
+    /// returned `rpath`, so subject != return-value name and this stays
+    /// `false` - the exact bug/fix discriminator.  `false` (the default) for
+    /// functions that do not confine their returned path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confines_path_return: bool,
+
+    /// Phase-10 Next.js entry-point classification.  Mirrors
+    /// [`crate::summary::FuncSummary::entry_kind`] - recorded on the
+    /// SSA summary so cross-file consumers don't have to consult the
+    /// coarse `FuncSummary` to know whether the callee is an entry
+    /// point.  `None` for ordinary helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_kind: Option<crate::entry_points::EntryKind>,
+
+    /// Accessor facts: receiver fields a setter stores, the field a getter
+    /// returns, and parameter-object fields that reach a sink through a
+    /// getter.  See [`crate::summary::field_flow`].
+    /// Boxed: most functions have none, and the summary stays small.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::summary::field_flow::FieldFlowSummary::is_empty_boxed"
+    )]
+    pub field_flow: Box<crate::summary::field_flow::FieldFlowSummary>,
+
+    /// The function returns PHP `filter_input` / `filter_var` applied with
+    /// its own parameter as the filter id; the call site evaluates the
+    /// filter it passes.  See [`crate::summary::field_flow::ForwardedFilter`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_filter: Option<crate::summary::field_flow::ForwardedFilter>,
 }
 
 /// A per-return-path [`PathFact`] entry.

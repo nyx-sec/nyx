@@ -1557,6 +1557,7 @@ mod tests {
 
         // Build GlobalSummaries with exactly one Identity(param 0)
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_summary(
             &mut gs,
             "passthrough",
@@ -1570,6 +1571,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1592,6 +1594,48 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_summary(
+            &mut gs,
+            "passthrough",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let ctx = make_summary_ctx(&gs);
 
         let inst = make_inst(
@@ -1633,6 +1677,7 @@ mod tests {
 
         // Two Identity entries, should fall back to mk_call, NOT pick one
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_summary(
             &mut gs,
             "ambig",
@@ -1646,6 +1691,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1668,6 +1714,48 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_summary(
+            &mut gs,
+            "ambig",
+            2,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity), (1, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let ctx = make_summary_ctx(&gs);
 
         let inst = make_inst(
@@ -1709,6 +1797,7 @@ mod tests {
         state.mark_tainted(SsaValue(0));
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_summary(
             &mut gs,
             "sanitize",
@@ -1722,6 +1811,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1744,6 +1834,48 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_summary(
+            &mut gs,
+            "sanitize",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::StripBits(Cap::SQL_QUERY))],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let ctx = make_summary_ctx(&gs);
 
         let inst = make_inst(
@@ -1780,6 +1912,7 @@ mod tests {
         let mut state = SymbolicState::new();
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_summary(
             &mut gs,
             "enrich",
@@ -1793,6 +1926,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1815,6 +1949,48 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_summary(
+            &mut gs,
+            "enrich",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::AddBits(Cap::ENV_VAR))],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let ctx = make_summary_ctx(&gs);
 
         let inst = make_inst(
@@ -1851,6 +2027,7 @@ mod tests {
         let mut state = SymbolicState::new();
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_summary(
             &mut gs,
             "readEnv",
@@ -1864,6 +2041,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -1886,6 +2064,48 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_summary(
+            &mut gs,
+            "readEnv",
+            0,
+            SsaFuncSummary {
+                param_to_return: vec![],
+                param_to_sink: vec![],
+                source_caps: Cap::ENV_VAR,
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         let ctx = make_summary_ctx(&gs);
 
         let inst = make_inst(
@@ -2057,6 +2277,7 @@ mod tests {
         state.set(SsaValue(1), SymbolicValue::Symbol(SsaValue(1)));
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_java_summary(
             &mut gs,
             "HttpClient.send",
@@ -2071,6 +2292,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2091,6 +2313,48 @@ mod tests {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_java_summary(
+            &mut gs,
+            "HttpClient.send",
+            "HttpClient.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         );
 
@@ -2143,6 +2407,7 @@ mod tests {
 
         // Register summary under bare name "passthrough" (Java, arity 1)
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         insert_java_summary(
             &mut gs,
             "passthrough",
@@ -2157,6 +2422,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2177,6 +2443,48 @@ mod tests {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_java_summary(
+            &mut gs,
+            "passthrough",
+            "helper.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         );
 
@@ -2229,6 +2537,7 @@ mod tests {
         state.set(SsaValue(1), SymbolicValue::Symbol(SsaValue(1)));
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         // First "send", generic, in ns A (Identity: passes through)
         insert_java_summary(
             &mut gs,
@@ -2244,6 +2553,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2266,6 +2576,51 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        // First "send", generic, in ns A (Identity: passes through)
+        insert_java_summary(
+            &mut gs,
+            "send",
+            "SocketClient.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
+        #[cfg(feature = "dynamic")]
         // Second "send", in ns B, also with same arity → ambiguous bare-name
         insert_java_summary(
             &mut gs,
@@ -2281,6 +2636,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2303,6 +2659,51 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        // Second "send", in ns B, also with same arity → ambiguous bare-name
+        insert_java_summary(
+            &mut gs,
+            "send",
+            "WebSocketClient.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
+        #[cfg(feature = "dynamic")]
         // Also register the type-qualified name so Attempt 1 can find it
         insert_java_summary(
             &mut gs,
@@ -2318,6 +2719,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2338,6 +2740,49 @@ mod tests {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        // Also register the type-qualified name so Attempt 1 can find it
+        insert_java_summary(
+            &mut gs,
+            "HttpClient.send",
+            "HttpClient.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![],
+                param_to_sink: vec![],
+                source_caps: Cap::ENV_VAR, // Source, distinct signal
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         );
 
@@ -2389,6 +2834,7 @@ mod tests {
         state.set(SsaValue(1), SymbolicValue::Symbol(SsaValue(1)));
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         // Summary under "DatabaseConnection.send", wrong type
         insert_java_summary(
             &mut gs,
@@ -2404,6 +2850,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2424,6 +2871,49 @@ mod tests {
                 confines_path_return: false,
                 param_to_gate_filters: vec![],
                 entry_kind: None,
+            },
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        // Summary under "DatabaseConnection.send", wrong type
+        insert_java_summary(
+            &mut gs,
+            "DatabaseConnection.send",
+            "DatabaseConnection.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![],
+                param_to_sink: vec![],
+                source_caps: Cap::ENV_VAR,
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
             },
         );
 
@@ -2477,6 +2967,7 @@ mod tests {
         state.set(SsaValue(1), SymbolicValue::Symbol(SsaValue(1)));
 
         let mut gs = GlobalSummaries::new();
+        #[cfg(feature = "dynamic")]
         // Two "send" summaries, different namespaces → ambiguous
         insert_java_summary(
             &mut gs,
@@ -2492,6 +2983,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2514,6 +3006,51 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        // Two "send" summaries, different namespaces → ambiguous
+        insert_java_summary(
+            &mut gs,
+            "send",
+            "ModuleA.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::Identity)],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
+        #[cfg(feature = "dynamic")]
         insert_java_summary(
             &mut gs,
             "send",
@@ -2528,6 +3065,7 @@ mod tests {
                 param_to_container_store: vec![],
                 return_type: None,
                 return_abstract: None,
+                java_constant_return_owner: None,
                 source_to_callback: vec![],
 
                 receiver_to_return: None,
@@ -2550,6 +3088,49 @@ mod tests {
                 entry_kind: None,
             },
         );
+
+        #[cfg(not(feature = "dynamic"))]
+        insert_java_summary(
+            &mut gs,
+            "send",
+            "ModuleB.java",
+            1,
+            SsaFuncSummary {
+                param_to_return: vec![(0, TaintTransform::StripBits(Cap::HTML_ESCAPE))],
+                param_to_sink: vec![],
+                source_caps: Cap::empty(),
+                param_to_sink_param: vec![],
+                param_container_to_return: vec![],
+                param_to_container_store: vec![],
+                return_type: None,
+                return_abstract: None,
+                java_constant_return_owner: None,
+                source_to_callback: vec![],
+
+                receiver_to_return: None,
+
+                receiver_to_sink: Cap::empty(),
+
+                abstract_transfer: vec![],
+                param_return_paths: vec![],
+                points_to: Default::default(),
+                field_points_to: Default::default(),
+                return_path_facts: smallvec::SmallVec::new(),
+                declared_call_receivers: Vec::new(),
+                typed_call_receivers: vec![],
+                validated_params_to_return: smallvec::SmallVec::new(),
+                confines_path_params: smallvec::SmallVec::new(),
+                asserts_path_confined_params: Default::default(),
+                result_reject_guard_params: Default::default(),
+                sanitizes_open_redirect_return: false,
+                confines_path_return: false,
+                param_to_gate_filters: vec![],
+                entry_kind: None,
+                field_flow: Default::default(),
+                forwarded_filter: None,
+            },
+        );
+
         // No "HttpClient.send" summary registered, disambiguation has 0 exact matches
 
         let tf = make_type_facts(vec![(SsaValue(1), TypeKind::HttpClient)]);

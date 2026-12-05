@@ -2,14 +2,30 @@ use crate::labels::{Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
     LabelRule {
-        matchers: &["std::cin", "std::getline", "fgets", "scanf", "gets"],
+        matchers: &["getenv"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
+        case_sensitive: false,
+    },
+    LabelRule {
+        matchers: &["std::cin", "std::getline"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    // The C stdio readers and their wide and bounds-checked twins.  `read`
+    // stays C only: in C++ it is mostly `std::istream::read(buf, n)`, whose
+    // buffer is arg 0, not the `read(fd, buf, n)` arg 1.
+    LabelRule {
+        matchers: super::c::STDIO_INPUT_SOURCES,
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
     },
@@ -18,6 +34,22 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["recv", "recvfrom"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // cjose JOSE header accessors.  A header is read to pick the key that
+    // verifies the token (`kid`, `jku`, `x5u`), so it is attacker text from
+    // the incoming JWT, before any signature check (CVE-2026-54430).
+    LabelRule {
+        matchers: &["cjose_header_get", "cjose_header_get_raw"],
+        label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // libarchive entry headers (same rule and rationale as `c::RULES`).
+    LabelRule {
+        matchers: &["archive_read_next_header", "archive_read_next_header2"],
+        label: DataLabel::Source(Cap::FILE_IO),
+        case_sensitive: true,
     },
     // ───────── Sanitizers ──────────
     // Generic `sanitize_*` prefix: clears the full cap mask.  A function
@@ -61,6 +93,14 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::all()),
         case_sensitive: false,
     },
+    #[cfg(not(feature = "dynamic"))]
+    // libcurl percent-encoding: the result is one opaque path or query
+    // component, so it cannot change the host or path structure of a URL.
+    LabelRule {
+        matchers: &["curl_easy_escape", "curl_escape"],
+        label: DataLabel::Sanitizer(Cap::SSRF.union(Cap::URL_ENCODE)),
+        case_sensitive: true,
+    },
     // ─────────── Sinks ─────────────
     LabelRule {
         matchers: &[
@@ -78,6 +118,15 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["fopen", "open"],
         label: DataLabel::Sink(Cap::FILE_IO),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Qt `QFile` / `QSaveFile::setFileName(path)`: names the file a later
+    // `open()` creates or reads.  The path set here is the traversal point;
+    // the `open(mode)` call carries only flags (CVE-2023-28371).
+    LabelRule {
+        matchers: &["setFileName"],
+        label: DataLabel::Sink(Cap::FILE_IO),
+        case_sensitive: true,
     },
     LabelRule {
         matchers: &["curl_easy_perform", "connect"],
@@ -286,24 +335,18 @@ pub static PARAM_CONFIG: ParamConfig = ParamConfig {
 
 /// Benchmark-driven output-parameter source positions for known C++ APIs.
 pub static OUTPUT_PARAM_SOURCES: &[(&str, &[usize])] = &[
-    ("getline", &[1]), // std::getline(stream, str), str receives input
+    ("getline", &[1]),
+    // std::getline(stream, str), str receives input
     ("std::getline", &[1]),
-    ("fgets", &[0]),
-    ("gets", &[0]),
+    // The C stdio readers come from `c::STDIO_INPUT_OUTPUT_PARAMS`.
     ("recv", &[1]),
     ("recvfrom", &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    // libarchive's C API, called the same way from C++.
+    ("archive_read_next_header", &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    ("archive_read_next_header2", &[1]),
 ];
 
-/// Arg-to-arg taint propagation for known C++ functions.
-pub static ARG_PROPAGATIONS: &[super::ArgPropagation] = &[
-    super::ArgPropagation {
-        callee: "inet_pton",
-        from_args: &[1],
-        to_args: &[2],
-    },
-    super::ArgPropagation {
-        callee: "inet_aton",
-        from_args: &[0],
-        to_args: &[1],
-    },
-];
+// Arg-to-arg propagations (`snprintf`, `strcat`, `memcpy`, `inet_pton`, ...)
+// are shared with C: see `c::ARG_PROPAGATIONS` and `labels::arg_propagation`.

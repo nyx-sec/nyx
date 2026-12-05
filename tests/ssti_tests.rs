@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 const RULE_PREFIX: &str = "taint-template-injection";
 
 fn fixture_dir(lang: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("ssti")
@@ -242,4 +242,19 @@ fn go_template_constant_source_does_not_fire() {
 #[test]
 fn go_template_parse_files_with_tainted_var_does_not_fire() {
     assert_clean("go", "safe_template_parsefiles.go");
+}
+
+#[test]
+fn go_aliased_template_parse_with_tainted_source_fires() {
+    assert_unsafe("go", "unsafe_template_parse_alias.go");
+}
+
+#[test]
+fn go_aliased_template_constant_source_does_not_fire() {
+    assert_clean("go", "safe_template_alias_constant.go");
+}
+
+#[test]
+fn go_local_shadowing_template_alias_does_not_fire() {
+    assert_clean("go", "safe_template_alias_shadowed.go");
 }

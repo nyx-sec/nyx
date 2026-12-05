@@ -7,6 +7,12 @@ use super::{
 use crate::cfg::fast_kind::{FastKind, lookup_node};
 use crate::labels::{DataLabel, Kind, LangAnalysisRules};
 use petgraph::graph::NodeIndex;
+#[cfg(not(feature = "dynamic"))]
+use petgraph::visit::EdgeRef;
+
+#[cfg(not(feature = "dynamic"))]
+use std::collections::{HashMap, HashSet};
+
 use tree_sitter::Node;
 
 /// True when the language's multi-way branch never falls through from one
@@ -295,7 +301,7 @@ fn collect_rust_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>
 /// Capture names of a Python `case` pattern.  A bare name captures; a dotted
 /// name (`Color.RED`), a class name, a keyword name and a mapping key are
 /// matched against, never bound.
-fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+pub(super) fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
         "dotted_name" => {
             if n.named_child_count() == 1
@@ -534,7 +540,33 @@ fn build_finally_paths<'a>(
     let normal_copy_built = abrupt.is_empty() || !normal_preds.is_empty();
 
     let normal_exits = if normal_copy_built {
-        build_sub(
+        #[cfg(feature = "dynamic")]
+        {
+            build_sub(
+                clause,
+                normal_preds,
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                throw_targets,
+                bodies,
+                next_body_id,
+                current_body_id,
+            )
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        let copy_first = g.node_count();
+
+        #[cfg(not(feature = "dynamic"))]
+        let exits = build_sub(
             clause,
             normal_preds,
             g,
@@ -551,7 +583,21 @@ fn build_finally_paths<'a>(
             bodies,
             next_body_id,
             current_body_id,
-        )
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        route_raising_calls_before_release(
+            g,
+            clause,
+            copy_first..g.node_count(),
+            enclosing_func,
+            throw_targets,
+        );
+
+        #[cfg(not(feature = "dynamic"))]
+        {
+            exits
+        }
     } else {
         Vec::new()
     };
@@ -584,6 +630,9 @@ fn build_finally_paths<'a>(
         }
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    let copy_first = g.node_count();
+
     let copy_exits = {
         let _guard = normal_copy_built.then(DuplicateFinallyCopy::enter);
         build_sub(
@@ -605,6 +654,15 @@ fn build_finally_paths<'a>(
             current_body_id,
         )
     };
+    #[cfg(not(feature = "dynamic"))]
+    route_raising_calls_before_release(
+        g,
+        clause,
+        copy_first..g.node_count(),
+        enclosing_func,
+        throw_targets,
+    );
+
     if !copy_exits.is_empty() {
         let tail = g.add_node(NodeInfo {
             kind: StmtKind::Return,
@@ -623,6 +681,943 @@ fn build_finally_paths<'a>(
         connect_all(g, &copy_exits, tail, EdgeKind::Seq);
     }
     normal_exits
+}
+
+#[cfg(not(feature = "dynamic"))]
+thread_local! {
+    /// Number of tries with a catch clause whose body is being lowered
+    /// around the current node, within the current function.  A raising
+    /// call can only be caught when this is non-zero; otherwise its
+    /// exception leaves the function, which the CFG does not model.
+    static CATCHING_TRY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Scope guard for [`CATCHING_TRY_DEPTH`].  `enter` counts one more
+/// enclosing catching try; `function_body` starts a nested function at zero
+/// (a try around a closure does not catch what the closure body raises).
+/// Both restore the previous depth on drop.
+pub(super) struct CatchingTryScope(u32);
+
+#[cfg(not(feature = "dynamic"))]
+impl CatchingTryScope {
+    fn enter() -> Self {
+        CATCHING_TRY_DEPTH.with(|d| {
+            let prev = d.get();
+            d.set(prev + 1);
+            CatchingTryScope(prev)
+        })
+    }
+
+    pub(super) fn function_body() -> Self {
+        CATCHING_TRY_DEPTH.with(|d| {
+            let prev = d.get();
+            d.set(0);
+            CatchingTryScope(prev)
+        })
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl Drop for CatchingTryScope {
+    fn drop(&mut self) {
+        CATCHING_TRY_DEPTH.with(|d| d.set(self.0));
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Names that belong to the function whose body is being lowered: its
+/// formal parameters, and the names its nodes define, collected from the
+/// body graph as it grows (`scanned` nodes read so far).
+struct FunctionNames {
+    params: Vec<String>,
+    scanned: usize,
+    defined: HashMap<Option<String>, HashSet<String>>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+thread_local! {
+    /// [`FunctionNames`] of the function body being lowered; `None` outside
+    /// any function body (top-level code).
+    static FUNCTION_NAMES: std::cell::RefCell<Option<FunctionNames>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Scope guard for [`FUNCTION_NAMES`]: set for one function body, whose
+/// graph starts empty, and the enclosing function's state restored on drop.
+pub(super) struct FunctionParamsScope(Option<FunctionNames>);
+
+#[cfg(not(feature = "dynamic"))]
+impl FunctionParamsScope {
+    pub(super) fn enter(params: &[String]) -> Self {
+        FUNCTION_NAMES.with(|p| {
+            FunctionParamsScope(p.replace(Some(FunctionNames {
+                params: params.to_vec(),
+                scanned: 0,
+                defined: HashMap::new(),
+            })))
+        })
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl Drop for FunctionParamsScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        FUNCTION_NAMES.with(|p| *p.borrow_mut() = prev);
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether `name` is a formal parameter of the function being lowered, or a
+/// name a node of `enclosing_func` in `g` defines: data of the function
+/// itself rather than a field, global or module (`log`, `logger`,
+/// `console`).  Inside a function body the defined names are read from `g`
+/// once per node, not once per question.
+fn is_function_own_name(g: &Cfg, name: &str, enclosing_func: Option<&str>) -> bool {
+    let scan_all = || {
+        g.node_weights().any(|n| {
+            n.taint.defines.as_deref() == Some(name)
+                && n.ast.enclosing_func.as_deref() == enclosing_func
+        })
+    };
+    FUNCTION_NAMES.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(names) = slot.as_mut() else {
+            return scan_all();
+        };
+        if names.params.iter().any(|p| p == name) {
+            return true;
+        }
+        if names.scanned > g.node_count() {
+            // Not the graph this scope started with.
+            return scan_all();
+        }
+        for raw in names.scanned..g.node_count() {
+            let n = &g[NodeIndex::new(raw)];
+            if let Some(def) = n.taint.defines.as_deref() {
+                names
+                    .defined
+                    .entry(n.ast.enclosing_func.clone())
+                    .or_default()
+                    .insert(def.to_string());
+            }
+        }
+        names.scanned = g.node_count();
+        names
+            .defined
+            .get(&enclosing_func.map(str::to_string))
+            .is_some_and(|set| set.contains(name))
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn inside_catching_try() -> bool {
+    CATCHING_TRY_DEPTH.with(|d| d.get() > 0)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Raising call nodes built in `range` for `enclosing_func`, except those an
+/// inner try already routes through its own `finally` clause.
+fn implicit_exception_sources(
+    g: &Cfg,
+    range: std::ops::Range<usize>,
+    enclosing_func: Option<&str>,
+) -> Vec<NodeIndex> {
+    range
+        .map(NodeIndex::new)
+        .filter(|&idx| {
+            is_exception_source(&g[idx])
+                && g[idx].ast.enclosing_func.as_deref() == enclosing_func
+                && !routed_through_inner_finally(g, idx)
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// True when `idx` already has an `Exception` edge into the exception copy
+/// of an inner `finally` clause, which hands the exception on once the
+/// clause has run.
+fn routed_through_inner_finally(g: &Cfg, idx: NodeIndex) -> bool {
+    g.edges(idx)
+        .any(|e| *e.weight() == EdgeKind::Exception && g[e.target()].finally_exc_entry)
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Lower the copy of a `finally` clause that runs when an exception leaves
+/// the try: from a call in the try or catch bodies that raises, from a
+/// `throw` the try does not catch, or from a `throw` in a catch body.
+///
+/// Each of `sources` gets an `Exception` edge into a synthetic entry node
+/// (`finally_exc_entry`), the clause is lowered after it, and its exits meet
+/// in a synthetic `throw` pushed onto `throw_targets`.  The exception thus
+/// continues to the enclosing handler, or to the function exit, only after
+/// the clause ran: a release in the clause holds on those paths too.
+/// Without this copy those paths skipped the clause and every handle it
+/// releases read as leaked.
+///
+/// Returns false when the copy was not built because of the nesting bound
+/// ([`ExceptionCopyDepth`]); the caller then hands the catch-body throws on
+/// directly, as when there is no copy at all.
+#[allow(clippy::too_many_arguments)]
+fn build_finally_exception_copy<'a>(
+    clause: Node<'a>,
+    sources: &[NodeIndex],
+    g: &mut Cfg,
+    lang: &str,
+    code: &'a [u8],
+    summaries: &mut FuncSummaries,
+    file_path: &str,
+    enclosing_func: Option<&str>,
+    call_ordinal: &mut u32,
+    analysis_rules: Option<&LangAnalysisRules>,
+    break_targets: &mut Vec<NodeIndex>,
+    continue_targets: &mut Vec<NodeIndex>,
+    throw_targets: &mut Vec<NodeIndex>,
+    bodies: &mut Vec<BodyCfg>,
+    next_body_id: &mut u32,
+    current_body_id: BodyId,
+) -> bool {
+    if sources.is_empty() {
+        return true;
+    }
+    // Each copy lowers the clause again, inner tries included, so copies
+    // nested inside copies multiply per level, and so do the copies a
+    // `finally` clause nested in this one makes for its own early exits.
+    // Past the bound, or for such a clause, the exception paths skip the
+    // clause, as they did before these copies.
+    if clause_holds_finally(clause) {
+        return false;
+    }
+    let Some(_depth) = ExceptionCopyDepth::enter(g.node_count()) else {
+        return false;
+    };
+    let entry = g.add_node(NodeInfo {
+        kind: StmtKind::Seq,
+        ast: AstMeta {
+            span: (clause.start_byte(), clause.start_byte()),
+            enclosing_func: enclosing_func.map(|s| s.to_string()),
+        },
+        finally_exc_entry: true,
+        ..Default::default()
+    });
+    for &src in sources {
+        if !g.contains_edge(src, entry) {
+            g.add_edge(src, entry, EdgeKind::Exception);
+        }
+    }
+    let copy_first = g.node_count();
+    let exits = {
+        let _guard = DuplicateFinallyCopy::enter();
+        build_sub(
+            clause,
+            &[entry],
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        )
+    };
+    route_raising_calls_before_release(
+        g,
+        clause,
+        copy_first..g.node_count(),
+        enclosing_func,
+        throw_targets,
+    );
+    if exits.is_empty() {
+        return true;
+    }
+    let rethrow = g.add_node(NodeInfo {
+        kind: StmtKind::Throw,
+        ast: AstMeta {
+            span: (clause.end_byte(), clause.end_byte()),
+            enclosing_func: enclosing_func.map(|s| s.to_string()),
+        },
+        ..Default::default()
+    });
+    connect_all(g, &exits, rethrow, EdgeKind::Seq);
+    throw_targets.push(rethrow);
+    true
+}
+
+#[cfg(not(feature = "dynamic"))]
+thread_local! {
+    /// Nesting depth of `finally` exception copies being lowered (see
+    /// [`build_finally_exception_copy`]).
+    static EXCEPTION_COPY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Deepest nesting of `finally` exception copies.  A try inside a clause
+/// that is itself being copied gets no copy of its own: each copy lowers
+/// its clause again, inner tries included, so copies inside copies would
+/// multiply per nesting level.
+const MAX_EXCEPTION_COPY_DEPTH: u32 = 1;
+
+#[cfg(not(feature = "dynamic"))]
+/// Graph size past which no further exception copy is built for a body.
+const EXCEPTION_COPY_NODE_BUDGET: usize = 20_000;
+
+#[cfg(not(feature = "dynamic"))]
+/// Scope guard for [`EXCEPTION_COPY_DEPTH`].
+struct ExceptionCopyDepth;
+
+#[cfg(not(feature = "dynamic"))]
+impl ExceptionCopyDepth {
+    /// `None` when one more nested copy, or a copy in a graph of
+    /// `node_count` nodes, is past the bound.
+    fn enter(node_count: usize) -> Option<Self> {
+        if node_count > EXCEPTION_COPY_NODE_BUDGET {
+            return None;
+        }
+        EXCEPTION_COPY_DEPTH.with(|d| {
+            let depth = d.get();
+            (depth < MAX_EXCEPTION_COPY_DEPTH).then(|| {
+                d.set(depth + 1);
+                ExceptionCopyDepth
+            })
+        })
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+impl Drop for ExceptionCopyDepth {
+    fn drop(&mut self) {
+        EXCEPTION_COPY_DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Words of a callee that gives a handle up (`close`, `closeQuietly`,
+/// `free`, `release`, `dispose`, ...), looked for in the last segment of the
+/// callee, case-insensitively.
+const RELEASE_CALL_WORDS: &[&str] = &[
+    "close",
+    "release",
+    "free",
+    "dispose",
+    "destroy",
+    "shutdown",
+    "cleanup",
+    "disconnect",
+    "unlock",
+];
+
+#[cfg(not(feature = "dynamic"))]
+fn is_release_like_call(info: &NodeInfo) -> bool {
+    if info.kind != StmtKind::Call {
+        return false;
+    }
+    let Some(callee) = info.call.callee.as_deref() else {
+        return false;
+    };
+    let leaf = callee.rsplit(['.', ':', '>']).next().unwrap_or(callee);
+    RELEASE_CALL_WORDS.iter().any(|w| {
+        leaf.as_bytes()
+            .windows(w.len())
+            .any(|win| win.eq_ignore_ascii_case(w.as_bytes()))
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A call in a `finally` clause that raises skips the rest of the clause.
+/// For each call of one lowered copy of `clause` (node indices `range`)
+/// that runs before a release in the same copy, is not a release itself,
+/// and that no handler inside the clause receives (it has no `Exception`
+/// edge yet), add an `Exception` edge into a synthetic `throw` pushed onto
+/// `throw_targets`: the exception continues to the enclosing handler, or
+/// to the function exit, without the later release.
+///
+/// Only method calls on the function's own data count: a receiver that is a
+/// parameter or a local of the function (`connection.setAutoCommit(..)`).
+/// Calls on fields, globals and modules (`log.debug(..)`,
+/// `logger.info(..)`, `System.out.println(..)`) and receiverless calls are
+/// left out, as are calls in a handler of a try nested in the clause: the
+/// clause already deals with the failure it guards there.
+///
+/// `finally { conn.setAutoCommit(prev); if (st != null) st.close(); }`
+/// leaves `st` open when `setAutoCommit` raises.  Neither
+/// `finally { try { conn.setAutoCommit(prev); } catch (E e) { log.warn(..); } st.close(); }`
+/// nor `finally { if (rs != null) rs.close(); st.close(); }` gets the edge.
+fn route_raising_calls_before_release(
+    g: &mut Cfg,
+    clause: Node,
+    range: std::ops::Range<usize>,
+    enclosing_func: Option<&str>,
+    throw_targets: &mut Vec<NodeIndex>,
+) {
+    let own = |g: &Cfg, idx: NodeIndex| g[idx].ast.enclosing_func.as_deref() == enclosing_func;
+    let Some(last_release) = range
+        .clone()
+        .rev()
+        .map(NodeIndex::new)
+        .find(|&idx| own(g, idx) && is_release_like_call(&g[idx]))
+    else {
+        return;
+    };
+    let mut raising: Vec<NodeIndex> = (range.start..last_release.index())
+        .map(NodeIndex::new)
+        .filter(|&idx| {
+            own(g, idx)
+                && is_exception_source(&g[idx])
+                && !is_release_like_call(&g[idx])
+                && !g.edges(idx).any(|e| *e.weight() == EdgeKind::Exception)
+                && g[idx]
+                    .call
+                    .receiver
+                    .as_deref()
+                    .is_some_and(|r| is_function_own_name(g, r, enclosing_func))
+        })
+        .collect();
+    if raising.is_empty() {
+        return;
+    }
+    let handlers = nested_handler_spans(clause);
+    if !handlers.is_empty() {
+        raising.retain(|&idx| {
+            let start = g[idx].ast.span.0;
+            !handlers.iter().any(|&(s, e)| s <= start && start < e)
+        });
+        if raising.is_empty() {
+            return;
+        }
+    }
+    push_implicit_raise(
+        g,
+        &raising,
+        clause.end_byte(),
+        enclosing_func,
+        throw_targets,
+    );
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn push_implicit_raise(
+    g: &mut Cfg,
+    raising: &[NodeIndex],
+    boundary: usize,
+    enclosing_func: Option<&str>,
+    throw_targets: &mut Vec<NodeIndex>,
+) {
+    let raised = g.add_node(NodeInfo {
+        kind: StmtKind::Throw,
+        ast: AstMeta {
+            span: (boundary, boundary),
+            enclosing_func: enclosing_func.map(|s| s.to_string()),
+        },
+        ..Default::default()
+    });
+    for &idx in raising {
+        g.add_edge(idx, raised, EdgeKind::Exception);
+    }
+    throw_targets.push(raised);
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn java_finally_closes(finally_clause: Node, receiver: &str, code: &[u8]) -> bool {
+    let Some(block) = finally_clause.named_child(0) else {
+        return false;
+    };
+    let mut cursor = block.walk();
+    block.named_children(&mut cursor).any(|stmt| {
+        if stmt.fkind() != "expression_statement" {
+            return false;
+        }
+        stmt.named_child(0).is_some_and(|call| {
+            call.fkind() == "method_invocation"
+                && call.child_by_field_name("object").is_some_and(|object| {
+                    object.fkind() == "identifier" && object.utf8_text(code) == Ok(receiver)
+                })
+                && call
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(code).ok())
+                    == Some("close")
+                && call
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| args.named_child_count() == 0)
+        })
+    })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// A declaration or an assignment to an already-declared local. A bare
+/// assignment to a field does not establish local ownership.
+fn java_acquire_binds_local(stmt: Node, receiver: &str, code: &[u8]) -> bool {
+    if stmt.fkind() == "local_variable_declaration" {
+        return super::java_decl_defines_var(stmt, receiver, code);
+    }
+    let simple_lhs = stmt
+        .named_child(0)
+        .filter(|n| n.fkind() == "assignment_expression")
+        .and_then(|n| n.child_by_field_name("left"))
+        .is_some_and(|lhs| lhs.fkind() == "identifier" && lhs.utf8_text(code) == Ok(receiver));
+    simple_lhs
+        && super::java_local_initializer(stmt, receiver, code)
+            .is_some_and(|initializer| initializer.end_byte() < stmt.start_byte())
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Recognize a straight-line Java local declaration and receiver calls immediately
+/// before the try that closes the local. A failure in those calls precedes
+/// entry into this try, so the enclosing scope must receive the exception.
+fn java_calls_before_protecting_try(
+    g: &Cfg,
+    preds: &[NodeIndex],
+    ast: Node,
+    finally_clause: Node,
+    code: &[u8],
+) -> Option<Vec<NodeIndex>> {
+    use crate::cfg_analysis::rules::resource_pairs;
+    use crate::state::transfer::{acquire_callee_matches, callee_matches_pub};
+    use crate::symbol::Lang;
+
+    let &[mut idx] = preds else { return None };
+    let receiver = g[idx].call.receiver.as_deref()?;
+    if !java_finally_closes(finally_clause, receiver, code) {
+        return None;
+    }
+    let mut sibling = ast;
+    let mut raising = Vec::new();
+    loop {
+        sibling = sibling.prev_named_sibling()?;
+        if sibling.is_extra() {
+            continue;
+        }
+        let info = &g[idx];
+        let (start, end) = info.ast.span;
+        if !is_exception_source(info)
+            || info.call.callee_nesting != super::CalleeNesting::Own
+            || start < sibling.start_byte()
+            || end > sibling.end_byte()
+        {
+            return None;
+        }
+        let callee = info.call.callee.as_deref()?.to_ascii_lowercase();
+        if info.taint.defines.as_deref() == Some(receiver) {
+            if !java_acquire_binds_local(sibling, receiver, code) {
+                return None;
+            }
+            if info.managed_resource || info.borrowed_resource || raising.is_empty() {
+                return None;
+            }
+            let pair = resource_pairs(Lang::Java).iter().find(|pair| {
+                pair.acquire
+                    .iter()
+                    .any(|pat| acquire_callee_matches(Lang::Java, &callee, pat))
+                    && !pair
+                        .exclude_acquire
+                        .iter()
+                        .any(|pat| callee_matches_pub(&callee, pat))
+            })?;
+            let known_uses = raising.iter().all(|&use_idx: &NodeIndex| {
+                let name = g[use_idx]
+                    .call
+                    .callee
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                pair.use_patterns
+                    .iter()
+                    .any(|pat| callee_matches_pub(&name, pat))
+            });
+            return known_uses.then_some(raising);
+        }
+        if sibling.fkind() != "expression_statement"
+            || sibling.named_child(0)?.fkind() != "method_invocation"
+            || info.call.receiver.as_deref() != Some(receiver)
+            || info.taint.defines.is_some()
+        {
+            return None;
+        }
+        raising.push(idx);
+        let mut incoming = g.edges_directed(idx, petgraph::Direction::Incoming);
+        let pred = incoming.next()?;
+        if *pred.weight() != EdgeKind::Seq || incoming.next().is_some() {
+            return None;
+        }
+        idx = pred.source();
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether a try nested in `clause` has a `finally` / `ensure` clause of
+/// its own.
+fn clause_holds_finally(clause: Node) -> bool {
+    let mut cursor = clause.walk();
+    let mut stack: Vec<Node> = clause.named_children(&mut cursor).collect();
+    while let Some(node) = stack.pop() {
+        if matches!(node.fkind(), "finally_clause" | "ensure") {
+            return true;
+        }
+        let mut c = node.walk();
+        stack.extend(node.named_children(&mut c));
+    }
+    false
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Byte spans of the catch / except clauses of tries nested in `clause`.
+fn nested_handler_spans(clause: Node) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut stack = vec![clause];
+    while let Some(node) = stack.pop() {
+        if matches!(node.fkind(), "catch_clause" | "except_clause") {
+            spans.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    spans
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Which explicit throws the catch clauses of one try receive.  The scanner
+/// does not resolve exception classes, so only clauses that receive every
+/// exception count; a typed clause may let the thrown class pass.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum CatchCoverage {
+    /// No clause is known to receive everything: a throw may leave the try.
+    Typed,
+    /// A clause receives every exception of the language's ordinary base
+    /// class (Java / PHP `Exception`, Python `Exception`).  A throw of a
+    /// class outside it (`throw new AssertionError(..)`, `throw new
+    /// \TypeError(..)`, `raise SystemExit`) may leave the try.
+    Ordinary,
+    /// A clause receives every exception: any JS / TS `catch`, Java
+    /// `Throwable`, PHP `Throwable`, a bare Python `except:` or `except
+    /// BaseException`, C++ `catch (...)`.
+    All,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The widest coverage among `clauses` (see [`CatchCoverage`]).
+fn catch_coverage(clauses: &[Node], lang: &str, code: &[u8]) -> CatchCoverage {
+    clauses
+        .iter()
+        .map(|c| clause_coverage(*c, lang, code))
+        .max()
+        .unwrap_or(CatchCoverage::Typed)
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn clause_coverage(clause: Node, lang: &str, code: &[u8]) -> CatchCoverage {
+    match lang {
+        "javascript" | "typescript" | "tsx" => CatchCoverage::All,
+        "java" => {
+            let mut cover = CatchCoverage::Typed;
+            let mut cursor = clause.walk();
+            for param in clause.named_children(&mut cursor) {
+                if param.fkind() != "catch_formal_parameter" {
+                    continue;
+                }
+                let mut pc = param.walk();
+                for ty in param.named_children(&mut pc) {
+                    if ty.fkind() != "catch_type" {
+                        continue;
+                    }
+                    let mut tc = ty.walk();
+                    for alt in ty.named_children(&mut tc) {
+                        let Some(text) = text_of(alt, code) else {
+                            continue;
+                        };
+                        let name = text.strip_prefix("java.lang.").unwrap_or(&text);
+                        let this = match name {
+                            "Throwable" => CatchCoverage::All,
+                            "Exception" => CatchCoverage::Ordinary,
+                            _ => continue,
+                        };
+                        // `Exception` is java.lang's unless the file
+                        // declares or imports another class of that name.
+                        if !text.contains('.')
+                            && java_file_rebinds_type(clause, name, code, |path| {
+                                path.starts_with("java.lang.")
+                            })
+                        {
+                            continue;
+                        }
+                        cover = cover.max(this);
+                    }
+                }
+            }
+            cover
+        }
+        "php" => {
+            let Some(types) = clause.child_by_field_name("type") else {
+                return CatchCoverage::Typed;
+            };
+            let mut cover = CatchCoverage::Typed;
+            let mut cursor = types.walk();
+            for ty in types.named_children(&mut cursor) {
+                let Some(text) = text_of(ty, code) else {
+                    continue;
+                };
+                let (global, name) = match text.strip_prefix('\\') {
+                    Some(rest) => (true, rest),
+                    None => (false, text.as_str()),
+                };
+                let this = match name {
+                    "Throwable" => CatchCoverage::All,
+                    "Exception" => CatchCoverage::Ordinary,
+                    _ => continue,
+                };
+                // An unqualified name inside a namespace names that
+                // namespace's class unless the file imports the global one.
+                if !global && !php_name_is_global(clause, name, code) {
+                    continue;
+                }
+                cover = cover.max(this);
+            }
+            cover
+        }
+        "python" => {
+            let mut values = Vec::new();
+            let mut cursor = clause.walk();
+            for v in clause.children_by_field_name("value", &mut cursor) {
+                values.push(v);
+            }
+            if values.is_empty() {
+                // `except:` receives everything.
+                return CatchCoverage::All;
+            }
+            let mut names = Vec::new();
+            for v in values {
+                collect_python_except_names(v, code, &mut names);
+            }
+            let mut cover = CatchCoverage::Typed;
+            for name in names {
+                let name = name.strip_prefix("builtins.").unwrap_or(&name).to_string();
+                let this = match name.as_str() {
+                    "BaseException" => CatchCoverage::All,
+                    "Exception" => CatchCoverage::Ordinary,
+                    _ => continue,
+                };
+                if python_file_rebinds_name(clause, &name, code) {
+                    continue;
+                }
+                cover = cover.max(this);
+            }
+            cover
+        }
+        "cpp" => {
+            let catches_any = clause
+                .child_by_field_name("parameters")
+                .and_then(|p| text_of(p, code))
+                .is_some_and(|t| {
+                    t.chars().filter(|c| !c.is_whitespace()).collect::<String>() == "(...)"
+                });
+            if catches_any {
+                CatchCoverage::All
+            } else {
+                CatchCoverage::Typed
+            }
+        }
+        _ => CatchCoverage::Typed,
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Exception class names an `except` value lists: a name, a dotted name, or
+/// a (parenthesised) tuple of them.  Anything else yields no name.
+fn collect_python_except_names(node: Node, code: &[u8], out: &mut Vec<String>) {
+    match node.fkind() {
+        "identifier" | "attribute" => {
+            if let Some(t) = text_of(node, code) {
+                out.push(t);
+            }
+        }
+        "tuple" | "parenthesized_expression" | "expression_list" => {
+            let mut cursor = node.walk();
+            for c in node.named_children(&mut cursor) {
+                collect_python_except_names(c, code, out);
+            }
+        }
+        // `except E as e` in grammars that wrap the pair.
+        "as_pattern" => {
+            if let Some(first) = node.named_child(0) {
+                collect_python_except_names(first, code, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The root of the tree `node` belongs to.
+fn tree_root(node: Node) -> Node {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        cur = p;
+    }
+    cur
+}
+
+/// Whether the Java file declares a top-level type named `name` or imports
+/// one from outside the expected library.
+pub(super) fn java_file_rebinds_type(
+    node: Node,
+    name: &str,
+    code: &[u8],
+    expected_import: impl Fn(&str) -> bool,
+) -> bool {
+    let root = tree_root(node);
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .any(|top| match top.fkind() {
+            "import_declaration" => text_of(top, code).is_some_and(|t| {
+                let path = t.trim_start_matches("import").trim_end_matches(';').trim();
+                path.rsplit(['.', ' ']).next() == Some(name) && !expected_import(path)
+            }),
+            "class_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "enum_declaration" => top
+                .child_by_field_name("name")
+                .and_then(|n| text_of(n, code))
+                .is_some_and(|n| n == name),
+            _ => false,
+        })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the unqualified PHP class name `name` in the file of `node`
+/// names the global class: the file has no namespace, or imports it
+/// (`use Exception;`, `use \Throwable;`).
+fn php_name_is_global(node: Node, name: &str, code: &[u8]) -> bool {
+    let root = tree_root(node);
+    let mut namespaced = false;
+    let mut imported = false;
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "namespace_definition" => {
+                namespaced = true;
+                // Braced namespaces hold their own `use` declarations.
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            "namespace_use_declaration" => {
+                let mut cursor = n.walk();
+                for clause in n.named_children(&mut cursor) {
+                    if clause.fkind() != "namespace_use_clause" {
+                        continue;
+                    }
+                    let has_alias = clause.child_by_field_name("alias").is_some();
+                    let text = text_of(clause, code).unwrap_or_default();
+                    if !has_alias && text.trim().trim_start_matches('\\') == name {
+                        imported = true;
+                    }
+                }
+            }
+            "program" | "compound_statement" => {
+                let mut cursor = n.walk();
+                stack.extend(n.named_children(&mut cursor));
+            }
+            _ => {}
+        }
+    }
+    !namespaced || imported
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the Python module binds `name` itself at top level (a class
+/// definition, an import of that name, or an assignment to it).
+fn python_file_rebinds_name(node: Node, name: &str, code: &[u8]) -> bool {
+    let root = tree_root(node);
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .any(|top| match top.fkind() {
+            "class_definition" => top
+                .child_by_field_name("name")
+                .and_then(|n| text_of(n, code))
+                .is_some_and(|n| n == name),
+            "import_from_statement" | "import_statement" => {
+                let mut c = top.walk();
+                top.named_children(&mut c).any(|item| {
+                    let bound = match item.fkind() {
+                        "aliased_import" => item.child_by_field_name("alias"),
+                        "dotted_name" => Some(item),
+                        _ => None,
+                    };
+                    bound
+                        .and_then(|b| text_of(b, code))
+                        .is_some_and(|b| b == name)
+                })
+            }
+            "expression_statement" => top
+                .named_child(0)
+                .filter(|a| a.fkind() == "assignment")
+                .and_then(|a| a.child_by_field_name("left"))
+                .and_then(|l| text_of(l, code))
+                .is_some_and(|l| l == name),
+            _ => false,
+        })
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Whether the explicit throw `info` may leave a try whose catch clauses
+/// have `coverage`.  Under [`CatchCoverage::Ordinary`], a throw of a class
+/// outside the ordinary base class leaves: Java / PHP classes named
+/// `...Error` or `Throwable` (`AssertionError`, `\TypeError`), Python
+/// `SystemExit`, `KeyboardInterrupt`, `GeneratorExit` and `BaseException`.
+/// Synthetic throws (the rethrow of a `finally` copy) carry no class and
+/// re-raise what the try body raised.
+fn throw_may_leave(coverage: CatchCoverage, info: &NodeInfo, lang: &str, code: &[u8]) -> bool {
+    match coverage {
+        CatchCoverage::Typed => true,
+        CatchCoverage::All => false,
+        CatchCoverage::Ordinary => {
+            let (s, e) = info.ast.span;
+            let Some(text) = code.get(s..e).and_then(|b| std::str::from_utf8(b).ok()) else {
+                return false;
+            };
+            let Some(class) = thrown_class_name(text) else {
+                return false;
+            };
+            match lang {
+                "python" => matches!(
+                    class,
+                    "SystemExit" | "KeyboardInterrupt" | "GeneratorExit" | "BaseException"
+                ),
+                _ => class.ends_with("Error") || class == "Throwable",
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// The last segment of the class a `throw new X(..)` / `raise X(..)` /
+/// `raise X` statement names, if it names one directly.
+fn thrown_class_name(stmt: &str) -> Option<&str> {
+    let after_word = |s: &'_ str, w: &str| -> Option<usize> {
+        s.strip_prefix(w)
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .map(|r| s.len() - r.len())
+    };
+    let stmt = stmt.trim_start();
+    let skip = after_word(stmt, "throw").or_else(|| after_word(stmt, "raise"))?;
+    let rest = stmt[skip..].trim_start();
+    let rest = match after_word(rest, "new") {
+        Some(n) => rest[n..].trim_start(),
+        None => rest,
+    };
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')))
+        .unwrap_or(rest.len());
+    let path = &rest[..end];
+    let last = path.rsplit(['.', '\\']).next()?;
+    (!last.is_empty()).then_some(last)
 }
 
 //    Ruby begin/rescue/ensure handler
@@ -1037,7 +2032,11 @@ fn push_binding_node(
 }
 
 /// Synthetic pass-through node giving a branch edge a concrete target.
-fn push_pass_node(g: &mut Cfg, at: usize, enclosing_func: Option<&str>) -> NodeIndex {
+pub(in crate::cfg) fn push_pass_node(
+    g: &mut Cfg,
+    at: usize,
+    enclosing_func: Option<&str>,
+) -> NodeIndex {
     g.add_node(NodeInfo {
         kind: StmtKind::Seq,
         ast: AstMeta {
@@ -1129,6 +2128,19 @@ pub(super) fn build_switch<'a>(
             }
             cases.push((case, is_default_case(lang, case, code)));
         }
+    }
+    if lang == "python"
+        && !cases.is_empty()
+        && let Some(selected) = super::python_match::select_case(ast, &cases, code)
+    {
+        let Some(selected) = selected else {
+            let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
+            connect_all(g, preds, pass, EdgeKind::Seq);
+            return vec![pass];
+        };
+        // The selected arm consumes dispatch unconditionally.
+        cases.clear();
+        cases.push((selected, true));
     }
 
     // `break` inside a case: a switch-scoped list, or the enclosing loop's.
@@ -1277,6 +2289,41 @@ pub(super) fn build_switch<'a>(
         let n = push_binding_node(g, span, go_alias, scrutinee_uses.clone(), enclosing_func);
         connect_all(g, &dispatch_preds, n, EdgeKind::Seq);
         dispatch_preds = vec![n];
+    }
+
+    if lang == "java"
+        && let Some(selected) = super::java_switch::select_case(ast, &cases, code)
+    {
+        let mut frontier = dispatch_preds;
+        if let Some(selected) = selected {
+            // Enter the matching label, but always keep the following colon
+            // groups reachable by normal fallthrough until an abrupt exit.
+            for &(case, _) in &cases[selected..] {
+                if frontier.is_empty() {
+                    break;
+                }
+                frontier = build_sub(
+                    case_body(case, lang),
+                    &frontier,
+                    g,
+                    lang,
+                    code,
+                    summaries,
+                    file_path,
+                    enclosing_func,
+                    call_ordinal,
+                    analysis_rules,
+                    &mut switch_breaks,
+                    continue_targets,
+                    throw_targets,
+                    bodies,
+                    next_body_id,
+                    current_body_id,
+                );
+            }
+        }
+        switch_breaks.extend(frontier);
+        return switch_breaks;
     }
 
     // Grammar didn't expose recognisable case nodes, fall back to a single
@@ -1461,6 +2508,9 @@ pub(super) fn build_switch<'a>(
             g[header].call.sink_payload_args = None;
             g[header].call.destination_uses = None;
             g[header].call.gate_filters.clear();
+            // Nor does it read the pointers the body reads: those reads
+            // happen at the body's own nodes, after any rebinding there.
+            g[header].pointer_reads = None;
             // For mutually-exclusive switch shapes with a single-ident
             // scrutinee, synthesize a `<scrutinee> == <case_literal>`
             // structured condition on the dispatch header so SSA lowering
@@ -1706,6 +2756,18 @@ pub(super) fn build_try<'a>(
             .find(|child| child.fkind() == "finally_clause")
     });
 
+    #[cfg(not(feature = "dynamic"))]
+    // An enclosing catch already receives the pre-try calls. Otherwise use
+    // the enclosing unwind targets so any outer finally still executes.
+    if lang == "java"
+        && ast.fkind() == "try_statement"
+        && !inside_catching_try()
+        && let Some(clause) = finally_clause
+        && let Some(raising) = java_calls_before_protecting_try(g, preds, ast, clause, code)
+    {
+        push_implicit_raise(g, &raising, ast.start_byte(), enclosing_func, throw_targets);
+    }
+
     // For Java try-with-resources: build resources as sequential predecessors
     let try_preds = if let Some(resources) = ast.child_by_field_name("resources") {
         let first_resource_idx = g.node_count();
@@ -1740,10 +2802,20 @@ pub(super) fn build_try<'a>(
         preds.to_vec()
     };
 
+    #[cfg(not(feature = "dynamic"))]
+    // Calls of this try that raise can reach the `finally` exception copy
+    // only when something around the try catches them (see
+    // `build_finally_exception_copy`).  Read before this try's own catch
+    // clauses count.
+    let route_raising_calls = finally_clause.is_some() && inside_catching_try();
+
     // 2. Build try body sub-CFG
     let try_body_first_idx = g.node_count();
     let mut try_throw_targets = Vec::new();
     let try_exits = if let Some(body) = try_body {
+        #[cfg(not(feature = "dynamic"))]
+        let _catching = (!catch_clauses.is_empty()).then(CatchingTryScope::enter);
+
         build_sub(
             body,
             &try_preds,
@@ -1767,19 +2839,36 @@ pub(super) fn build_try<'a>(
     };
     let try_body_last_idx = g.node_count();
 
+    #[cfg(feature = "dynamic")]
     // 3. Collect exception sources: implicit (calls) + explicit (throws)
     let mut exception_sources: Vec<NodeIndex> = Vec::new();
+
+    #[cfg(not(feature = "dynamic"))]
+    // 3. Collect exception sources: implicit (calls) + explicit (throws).
+    // A call an inner try routes through its `finally` clause reaches this
+    // try's handlers through that clause's rethrow, which is among the
+    // throw targets.
+    let mut exception_sources: Vec<NodeIndex> = Vec::new();
+
     for raw in try_body_first_idx..try_body_last_idx {
         let idx = NodeIndex::new(raw);
+        #[cfg(feature = "dynamic")]
         if is_exception_source(&g[idx]) {
+            exception_sources.push(idx);
+        }
+
+        #[cfg(not(feature = "dynamic"))]
+        if is_exception_source(&g[idx]) && !routed_through_inner_finally(g, idx) {
             exception_sources.push(idx);
         }
     }
     exception_sources.extend(&try_throw_targets);
 
+    #[cfg(feature = "dynamic")]
     // 4. Build each catch clause and wire exception edges
     let mut all_catch_exits: Vec<NodeIndex> = Vec::new();
 
+    #[cfg(feature = "dynamic")]
     if catch_clauses.is_empty() {
         // try/finally without catch: throws propagate outward after finally
         // (handled below in the finally section)
@@ -1857,6 +2946,7 @@ pub(super) fn build_try<'a>(
         }
     }
 
+    #[cfg(feature = "dynamic")]
     // 5. Build finally clause (if present)
     if let Some(finally_node) = finally_clause {
         // Finally predecessors = try normal exits + catch exits
@@ -1888,6 +2978,204 @@ pub(super) fn build_try<'a>(
             current_body_id,
         )
     } else {
+        // No finally: return try normal exits + catch exits
+        let mut exits = try_exits;
+        exits.extend(all_catch_exits);
+        exits
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    // 4. Build each catch clause and wire exception edges.  With a `finally`
+    // clause, a throw in a catch body runs the clause before it propagates,
+    // so it is collected here and handed on by the clause's exception copy.
+    let mut all_catch_exits: Vec<NodeIndex> = Vec::new();
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut catch_throw_targets: Vec<NodeIndex> = Vec::new();
+
+    #[cfg(not(feature = "dynamic"))]
+    let catches_first_idx = g.node_count();
+
+    #[cfg(not(feature = "dynamic"))]
+    if catch_clauses.is_empty() {
+        // try/finally without catch: throws propagate outward after finally
+        // (handled below in the finally section)
+    } else {
+        for catch_node in &catch_clauses {
+            let param_name = extract_catch_param_name(*catch_node, lang, code);
+
+            // If the catch has a named parameter, inject a synthetic node that
+            // defines it.  The taint transfer function will conservatively
+            // taint this variable (catch_param = true).
+            let catch_preds = if let Some(ref name) = param_name {
+                let synth = g.add_node(NodeInfo {
+                    kind: StmtKind::Seq,
+                    ast: AstMeta {
+                        span: (catch_node.start_byte(), catch_node.start_byte()),
+                        enclosing_func: enclosing_func.map(|s| s.to_string()),
+                    },
+                    taint: TaintMeta {
+                        defines: Some(name.clone()),
+                        ..Default::default()
+                    },
+                    call: CallMeta {
+                        callee: Some(format!("catch({name})")),
+                        ..Default::default()
+                    },
+                    catch_param: true,
+                    ..Default::default()
+                });
+
+                // Wire exception edges from every exception source → synthetic node
+                for &src in &exception_sources {
+                    g.add_edge(src, synth, EdgeKind::Exception);
+                }
+
+                vec![synth]
+            } else {
+                // No param name, wire exception edges directly to first catch body node
+                Vec::new()
+            };
+
+            let catch_first_idx = NodeIndex::new(g.node_count());
+            // Throws in a catch propagate to the enclosing try, through the
+            // `finally` clause when there is one.
+            let catch_throws = if finally_clause.is_some() {
+                &mut catch_throw_targets
+            } else {
+                &mut *throw_targets
+            };
+            let catch_exits = build_sub(
+                *catch_node,
+                &catch_preds,
+                g,
+                lang,
+                code,
+                summaries,
+                file_path,
+                enclosing_func,
+                call_ordinal,
+                analysis_rules,
+                break_targets,
+                continue_targets,
+                catch_throws,
+                bodies,
+                next_body_id,
+                current_body_id,
+            );
+
+            // If no param name, wire exception edges to the first catch body node
+            if param_name.is_none() {
+                let catch_entry = if catch_first_idx.index() < g.node_count() {
+                    catch_first_idx
+                } else {
+                    continue;
+                };
+                for &src in &exception_sources {
+                    g.add_edge(src, catch_entry, EdgeKind::Exception);
+                }
+            }
+
+            all_catch_exits.extend(catch_exits);
+        }
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    let catches_last_idx = g.node_count();
+
+    #[cfg(not(feature = "dynamic"))]
+    // Explicit throws of the try body that no catch clause is known to
+    // receive leave the try as well: through the `finally` clause when
+    // there is one, else straight to the enclosing try or the function exit.
+    let escaping_throws: Vec<NodeIndex> = if catch_clauses.is_empty() {
+        Vec::new()
+    } else {
+        let coverage = catch_coverage(&catch_clauses, lang, code);
+        try_throw_targets
+            .iter()
+            .copied()
+            .filter(|&t| throw_may_leave(coverage, &g[t], lang, code))
+            .collect()
+    };
+
+    #[cfg(not(feature = "dynamic"))]
+    // 5. Build finally clause (if present)
+    if let Some(finally_node) = finally_clause {
+        // Finally predecessors = try normal exits + catch exits
+        // For try/finally without catch, also include throw targets from try body
+        let mut finally_preds: Vec<NodeIndex> = Vec::new();
+        finally_preds.extend(&try_exits);
+        finally_preds.extend(&all_catch_exits);
+        if catch_clauses.is_empty() {
+            finally_preds.extend(&try_throw_targets);
+        }
+
+        // Exceptions that leave the try statement: raising calls of the try
+        // and catch bodies (when an enclosing try can catch them), throws
+        // the try does not catch, and throws in catch bodies.
+        let mut leaving: Vec<NodeIndex> = Vec::new();
+        if route_raising_calls {
+            leaving.extend(implicit_exception_sources(
+                g,
+                try_body_first_idx..try_body_last_idx,
+                enclosing_func,
+            ));
+            leaving.extend(implicit_exception_sources(
+                g,
+                catches_first_idx..catches_last_idx,
+                enclosing_func,
+            ));
+        }
+        if catch_clauses.is_empty() {
+            leaving.extend(&try_throw_targets);
+        }
+        leaving.extend(&escaping_throws);
+        leaving.extend(&catch_throw_targets);
+
+        let exits = build_finally_paths(
+            finally_node,
+            &finally_preds,
+            try_body_first_idx,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        let copied = build_finally_exception_copy(
+            finally_node,
+            &leaving,
+            g,
+            lang,
+            code,
+            summaries,
+            file_path,
+            enclosing_func,
+            call_ordinal,
+            analysis_rules,
+            break_targets,
+            continue_targets,
+            throw_targets,
+            bodies,
+            next_body_id,
+            current_body_id,
+        );
+        if !copied {
+            throw_targets.extend(escaping_throws);
+            throw_targets.extend(catch_throw_targets);
+        }
+        exits
+    } else {
+        throw_targets.extend(escaping_throws);
         // No finally: return try normal exits + catch exits
         let mut exits = try_exits;
         exits.extend(all_catch_exits);

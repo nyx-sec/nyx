@@ -36,8 +36,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "dynamic")]
 /// Bump when the payload layout or the meaning of a cached unit changes.
 const PAYLOAD_VERSION: u32 = 2;
+#[cfg(not(feature = "dynamic"))]
+/// Bump when the payload layout or the meaning of a cached unit changes.
+const PAYLOAD_VERSION: u32 = 3;
 
 /// `nyx_metadata` key holding [`cache_key`] of the stored units.
 const CACHE_KEY_META: &str = "pass2_cache_key";
@@ -91,7 +95,12 @@ impl GsOp {
         match self {
             GsOp::Func(k, s) => gs.insert(k, s),
             GsOp::Ssa(k, s) => gs.insert_ssa(k, s),
+            #[cfg(feature = "dynamic")]
             GsOp::Body(k, b) => gs.insert_body(k, b),
+
+            #[cfg(not(feature = "dynamic"))]
+            GsOp::Body(k, b) => gs.insert_scan_body(k, b),
+
             GsOp::Auth(k, a) => gs.insert_auth(k, a),
         }
     }
@@ -200,10 +209,6 @@ pub(crate) fn cache_key(cfg: &Config, scan_root: &Path, topo_refine: bool) -> St
     h.update(cfg.analysis_cache_key().as_bytes());
     h.update(scan_root.to_string_lossy().as_bytes());
     h.update(&[topo_refine as u8]);
-    let graph_fp = cfg.module_graph.as_deref().map_or(deps::ABSENT, |g| {
-        deps::fp_value(&(g.packages(), g.tsconfigs()))
-    });
-    h.update(&graph_fp.to_le_bytes());
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| k.starts_with("NYX_") && !NEUTRAL_ENV.contains(&k.as_str()))
         .collect();

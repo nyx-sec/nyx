@@ -24,7 +24,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::PathBuf;
 
 fn java_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("java")

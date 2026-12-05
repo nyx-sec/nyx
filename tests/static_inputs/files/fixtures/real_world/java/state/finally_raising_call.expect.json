@@ -1,0 +1,133 @@
+{
+  "description": "A call in a finally clause that raises before the release skips it; a guarded call or a release does not",
+  "tags": [
+    "state",
+    "resource-leak",
+    "exception-path",
+    "finally"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        13,
+        33
+      ],
+      "evidence_contains": [],
+      "notes": "migrate: setAutoCommit raises unguarded before ps.close() in the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        36,
+        56
+      ],
+      "evidence_contains": [],
+      "notes": "migrateGuarded: setAutoCommit has its own handler in the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        36,
+        56
+      ],
+      "evidence_contains": [],
+      "notes": "migrateGuarded: setAutoCommit has its own handler in the finally clause"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        36,
+        56
+      ],
+      "evidence_contains": [],
+      "notes": "migrateGuarded: setAutoCommit has its own handler in the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        59,
+        78
+      ],
+      "evidence_contains": [],
+      "notes": "count: only closes run in the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        59,
+        78
+      ],
+      "evidence_contains": [],
+      "notes": "count: only closes run in the finally clause"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        59,
+        78
+      ],
+      "evidence_contains": [],
+      "notes": "count: only closes run in the finally clause"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        81,
+        94
+      ],
+      "evidence_contains": [],
+      "notes": "touch: only a logger field call runs before the close"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        81,
+        94
+      ],
+      "evidence_contains": [],
+      "notes": "touch: only a logger field call runs before the close"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        81,
+        94
+      ],
+      "evidence_contains": [],
+      "notes": "touch: only a logger field call runs before the close"
+    }
+  ]
+}

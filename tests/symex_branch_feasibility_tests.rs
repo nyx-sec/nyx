@@ -22,7 +22,7 @@ use nyx_scanner::utils::config::AnalysisMode;
 use std::path::Path;
 
 fn scan_fixture(name: &str) -> Vec<Diag> {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("symex")

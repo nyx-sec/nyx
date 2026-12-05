@@ -317,6 +317,7 @@ impl CfgAnalysis for AuthGap {
             if !has_auth {
                 let callee_desc = info.call.callee.as_deref().unwrap_or("(sensitive op)");
 
+                #[cfg(feature = "dynamic")]
                 findings.push(CfgFinding {
                     rule_id: "cfg-auth-gap".to_string(),
                     severity: Severity::High,
@@ -328,6 +329,21 @@ impl CfgAnalysis for AuthGap {
                     ),
                     evidence: vec![idx],
                     score: None,
+                });
+
+                #[cfg(not(feature = "dynamic"))]
+                findings.push(CfgFinding {
+                    rule_id: "cfg-auth-gap".to_string(),
+                    severity: Severity::High,
+                    confidence: Confidence::Medium,
+                    span: info.ast.span,
+                    message: format!(
+                        "Sensitive operation `{callee_desc}` in web handler `{func_name}` \
+                         has no dominating authentication check"
+                    ),
+                    evidence: vec![idx],
+                    score: None,
+                    quality: false,
                 });
             }
         }

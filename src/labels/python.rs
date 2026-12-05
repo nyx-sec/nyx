@@ -1,14 +1,23 @@
 use crate::labels::{
-    Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, RuntimeLabelRule, SinkGate,
+    Cap, DataLabel, GateActivation, GateMatch, Kind, LabelRule, ParamConfig, RuntimeLabelRule,
+    SinkGate,
 };
 use crate::utils::project::{DetectedFramework, FrameworkContext};
 use phf::{Map, phf_map};
 
 pub static RULES: &[LabelRule] = &[
+    #[cfg(feature = "dynamic")]
     // ─────────── Sources ───────────
     LabelRule {
         matchers: &["os.getenv", "os.environ"],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // ─────────── Sources ───────────
+    LabelRule {
+        matchers: &["os.getenv", "os.environ"],
+        label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
     },
     LabelRule {
@@ -51,6 +60,12 @@ pub static RULES: &[LabelRule] = &[
             "input",
         ],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: false,
+    },
+    // The raw query is reflected when a Flask view writes it into HTML.
+    LabelRule {
+        matchers: &["request.query_string"],
+        label: DataLabel::Source(Cap::HTML_ESCAPE),
         case_sensitive: false,
     },
     // Session stores: session cookies / DRF / Django auth carry auth material
@@ -125,6 +140,12 @@ pub static RULES: &[LabelRule] = &[
             "FileHandle.write_text",
             "FileHandle.read_bytes",
             "FileHandle.write_bytes",
+            "PathlibPath.exists",
+            "PathlibPath.open",
+            "PathlibPath.read_text",
+            "PathlibPath.write_text",
+            "PathlibPath.read_bytes",
+            "PathlibPath.write_bytes",
             "aiofiles.open",
             "shutil.copy",
             "shutil.copy2",
@@ -212,6 +233,16 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sanitizer(Cap::FILE_IO),
         case_sensitive: false,
     },
+    // werkzeug's `secure_filename` keeps only ASCII letters, digits, `_`, `.`
+    // and `-`, so no path separator survives, and strips leading dots: its
+    // result is a single file name.  Matched on the qualified name only
+    // (`from werkzeug.utils import secure_filename` resolves to it), so a
+    // project's own `secure_filename` is not trusted.
+    LabelRule {
+        matchers: &["werkzeug.utils.secure_filename", "werkzeug.secure_filename"],
+        label: DataLabel::Sanitizer(Cap::FILE_IO),
+        case_sensitive: false,
+    },
     // ─────────── Sinks ─────────────
     // Flask sinks
     LabelRule {
@@ -251,6 +282,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::CODE_EXEC),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     LabelRule {
         matchers: &[
             "os.system",
@@ -260,6 +292,21 @@ pub static RULES: &[LabelRule] = &[
             // Both always run the command through /bin/sh.
             "subprocess.getoutput",
             "subprocess.getstatusoutput",
+        ],
+        label: DataLabel::Sink(Cap::SHELL_ESCAPE),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &[
+            "os.system",
+            "os.popen",
+            "subprocess.check_output",
+            "subprocess.check_call",
+            // Both always run the command through /bin/sh.
+            "subprocess.getoutput",
+            "subprocess.getstatusoutput",
+            "asyncio.create_subprocess_shell",
         ],
         label: DataLabel::Sink(Cap::SHELL_ESCAPE),
         case_sensitive: false,
@@ -274,6 +321,21 @@ pub static RULES: &[LabelRule] = &[
         matchers: &["objects.raw"],
         label: DataLabel::Sink(Cap::SQL_QUERY),
         case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    // Raw SQL text passed positionally or as `query=` / `sql=`; the bind
+    // values that follow are parameters.  Gated to arg 0 in `GATED_SINKS`.
+    // Prisma Client Python `query_raw` / `execute_raw` (CVE-2024-5225) and
+    // pandas `read_sql(sql, con, params=..)`.
+    LabelRule {
+        matchers: &[
+            "query_raw",
+            "execute_raw",
+            "pandas.read_sql",
+            "pandas.read_sql_query",
+        ],
+        label: DataLabel::Sink(Cap::SQL_QUERY),
+        case_sensitive: true,
     },
     // Phase 15 — receiver-typed ORM sinks. `SqlAlchemySession.execute`
     // / `SqlAlchemySession.scalar` / `SqlAlchemySession.scalars` etc.
@@ -350,6 +412,7 @@ pub static RULES: &[LabelRule] = &[
         label: DataLabel::Sink(Cap::SSRF),
         case_sensitive: false,
     },
+    #[cfg(feature = "dynamic")]
     LabelRule {
         matchers: &[
             "pickle.loads",
@@ -358,6 +421,33 @@ pub static RULES: &[LabelRule] = &[
             "yaml.unsafe_load",
             "yaml.full_load",
             "shelve.open",
+        ],
+        label: DataLabel::Sink(Cap::DESERIALIZE),
+        case_sensitive: false,
+    },
+    #[cfg(not(feature = "dynamic"))]
+    LabelRule {
+        matchers: &[
+            "pickle.loads",
+            "pickle.load",
+            "yaml.load", // unsafe unless SafeLoader
+            "yaml.unsafe_load",
+            "yaml.full_load",
+            "shelve.open",
+            // pickle-compatible loaders: each runs `__reduce__` payloads
+            // (`marshal` builds code objects).
+            "pickle.Unpickler",
+            "_pickle.loads",
+            "cPickle.loads",
+            "cloudpickle.loads",
+            "cloudpickle.load",
+            "dill.loads",
+            "dill.load",
+            "marshal.loads",
+            "marshal.load",
+            "jsonpickle.decode",
+            "joblib.load",
+            "pandas.read_pickle",
         ],
         label: DataLabel::Sink(Cap::DESERIALIZE),
         case_sensitive: false,
@@ -589,7 +679,33 @@ pub static RECEIVER_VALIDATORS: &[(&str, Cap)] = &[
     (".relative_to", Cap::FILE_IO),
 ];
 
+/// ElementPath accepts the expression after the XML root, or as `path=`.
+/// The caller supplies the callee resolved through a Python import binding.
+pub(crate) fn imported_elementpath_selector(qualified: &str) -> Option<GateMatch> {
+    (qualified == "elementpath.select").then_some(GateMatch {
+        label: DataLabel::Sink(Cap::XPATH_INJECTION),
+        payload_args: &[1],
+        object_destination_fields: &["path"],
+    })
+}
+
 pub static GATED_SINKS: &[SinkGate] = &[
+    // lxml's XPath expression is the first argument (`_path=`).
+    // Its options and keyword variable bindings are evaluated as data.
+    SinkGate {
+        callee_matcher: "xpath",
+        arg_index: 0,
+        dangerous_values: &[],
+        dangerous_prefixes: &[],
+        label: DataLabel::Sink(Cap::XPATH_INJECTION),
+        case_sensitive: true,
+        payload_args: &[0],
+        keyword_name: None,
+        dangerous_kwargs: &[],
+        activation: GateActivation::Destination {
+            object_destination_fields: &["_path"],
+        },
+    },
     // `Popen(cmd, shell=True)` after `from subprocess import Popen`.  Like the
     // qualified forms below, an absent `shell` keyword means argv form, which
     // never starts a shell; the shell-array shape `Popen(["bash", "-c", x])`
@@ -1640,6 +1756,95 @@ pub static GATED_SINKS: &[SinkGate] = &[
             object_destination_fields: &[],
         },
     },
+    #[cfg(not(feature = "dynamic"))]
+    // The `os.exec*` / `os.spawn*` / `posix_spawn` families and
+    // `asyncio.create_subprocess_exec` start the program they are given with
+    // no shell.  Only the program position is a sink: it picks which binary
+    // runs (`execvp(getenv("P"), ..)` in C is reported the same way).  The
+    // argv that follows is argv form, which `subprocess` without
+    // `shell=True` does not report either, and which the self-restart idiom
+    // `os.execv(sys.executable, [sys.executable] + sys.argv)` fills from the
+    // program's own command line.  `spawn*` take a constant `mode` first.
+    SinkGate::payload_positions("os.execl", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execle", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execlp", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execlpe", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execv", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execve", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execvp", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.execvpe", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnl", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnle", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnlp", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "os.spawnlpe",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[1],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnv", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnve", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("os.spawnvp", DataLabel::Sink(Cap::SHELL_ESCAPE), true, &[1]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "os.spawnvpe",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[1],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "os.posix_spawn",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "os.posix_spawnp",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "asyncio.create_subprocess_exec",
+        DataLabel::Sink(Cap::SHELL_ESCAPE),
+        true,
+        &[0],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("query_raw", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions("execute_raw", DataLabel::Sink(Cap::SQL_QUERY), true, &[0]),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "pandas.read_sql",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
+    #[cfg(not(feature = "dynamic"))]
+    SinkGate::payload_positions(
+        "pandas.read_sql_query",
+        DataLabel::Sink(Cap::SQL_QUERY),
+        true,
+        &[0],
+    ),
     SinkGate {
         callee_matcher: "DjangoQuerySet.raw",
         arg_index: 0,

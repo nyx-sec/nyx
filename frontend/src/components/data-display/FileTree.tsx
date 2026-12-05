@@ -8,6 +8,7 @@ interface FileTreeProps {
   onToggleExpand: (path: string) => void;
   onSelectFile: (path: string) => void;
   loadedChildren: Map<string, TreeEntry[]>;
+  failedFolders: Map<string, () => void>;
 }
 
 export function FileTree({
@@ -17,6 +18,7 @@ export function FileTree({
   onToggleExpand,
   onSelectFile,
   loadedChildren,
+  failedFolders,
 }: FileTreeProps) {
   return (
     <div className="file-tree">
@@ -30,6 +32,7 @@ export function FileTree({
           onToggleExpand={onToggleExpand}
           onSelectFile={onSelectFile}
           loadedChildren={loadedChildren}
+          failedFolders={failedFolders}
         />
       ))}
     </div>
@@ -44,6 +47,7 @@ interface FileTreeNodeProps {
   onToggleExpand: (path: string) => void;
   onSelectFile: (path: string) => void;
   loadedChildren: Map<string, TreeEntry[]>;
+  failedFolders: Map<string, () => void>;
 }
 
 function FileTreeNode({
@@ -54,11 +58,13 @@ function FileTreeNode({
   onToggleExpand,
   onSelectFile,
   loadedChildren,
+  failedFolders,
 }: FileTreeNodeProps) {
   const isDir = entry.entry_type === 'dir';
   const isExpanded = expandedPaths.has(entry.path);
   const isSelected = selectedPath === entry.path;
   const children = loadedChildren.get(entry.path);
+  const retry = failedFolders.get(entry.path);
 
   const sevClass =
     entry.finding_count > 0 && entry.severity_max
@@ -75,15 +81,21 @@ function FileTreeNode({
 
   return (
     <>
-      <div
+      <button
+        type="button"
+        aria-expanded={isDir ? isExpanded : undefined}
+        aria-current={isSelected ? 'location' : undefined}
         className={`tree-node${isSelected ? ' selected' : ''}${sevClass}`}
         style={{ paddingLeft: 8 + depth * 16 }}
         onClick={handleClick}
       >
-        <span className={`tree-chevron${isDir ? '' : ' invisible'}`}>
+        <span
+          aria-hidden="true"
+          className={`tree-chevron${isDir ? '' : ' invisible'}`}
+        >
           {isDir ? (isExpanded ? '▾' : '▸') : ''}
         </span>
-        <span className="tree-node-icon">
+        <span className="tree-node-icon" aria-hidden="true">
           {isDir ? (
             <FolderIcon size={14} />
           ) : (
@@ -96,10 +108,22 @@ function FileTreeNode({
         {entry.finding_count > 0 && (
           <span className="tree-node-badge">{entry.finding_count}</span>
         )}
-      </div>
-      {isDir && isExpanded && children && (
+      </button>
+      {isDir && isExpanded && (
         <div className="tree-children">
-          {children.map((child) => (
+          {retry ? (
+            <div className="explorer-tree-status" role="alert">
+              Could not load this folder.
+              <button type="button" className="btn btn-sm" onClick={retry}>
+                Retry
+              </button>
+            </div>
+          ) : !children || children.length === 0 ? (
+            <div className="explorer-tree-status" role="status">
+              {children ? 'Empty folder' : 'Loading folder…'}
+            </div>
+          ) : null}
+          {children?.map((child) => (
             <FileTreeNode
               key={child.path}
               entry={child}
@@ -109,6 +133,7 @@ function FileTreeNode({
               onToggleExpand={onToggleExpand}
               onSelectFile={onSelectFile}
               loadedChildren={loadedChildren}
+              failedFolders={failedFolders}
             />
           ))}
         </div>

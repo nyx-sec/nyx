@@ -134,6 +134,7 @@ pub fn reset_origins_observability() {
     ORIGINS_TRUNCATION_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(feature = "dynamic")]
 thread_local! {
     /// Per-body engine-note collector.  Cleared at the start of each
     /// `analyse_body_with_seed` invocation and drained after
@@ -178,6 +179,60 @@ thread_local! {
     /// `TaintSuppressionCtx::build`.
     static ALL_VALIDATED_SPANS: RefCell<std::collections::HashSet<(usize, usize)>> =
         RefCell::new(std::collections::HashSet::new());
+}
+
+#[cfg(not(feature = "dynamic"))]
+thread_local! {
+    /// Per-body engine-note collector.  Cleared at the start of each
+    /// `analyse_body_with_seed` invocation and drained after
+    /// `run_ssa_taint_full` returns, notes are then attached to every
+    /// finding emitted from that body.  Living as a thread-local avoids
+    /// threading a `&RefCell` through the nearly-10-argument transfer
+    /// struct; inline analysis recursion is intentionally allowed to
+    /// bubble callee-side cap hits up into the caller's collector.
+    static BODY_ENGINE_NOTES: RefCell<SmallVec<[crate::engine_notes::EngineNote; 2]>> =
+        RefCell::new(SmallVec::new());
+
+    /// File-level set of CFG sink spans whose path-traversal taint flow
+    /// was suppressed by an SSA-engine path-safety proof (PathFact
+    /// `dotdot=No && absolute=No`).  Populated by `is_path_safe_for_sink`
+    /// and consumed by the state-analysis pass to suppress
+    /// `state-unauthed-access` on the same sink, when the taint engine
+    /// has already proved the user-controlled input cannot escape into a
+    /// privileged location, the auth concern on that sink is reduced.
+    /// Reset at start of `analyse_file`, drained before state analysis.
+    static PATH_SAFE_SUPPRESSED_SPANS: RefCell<std::collections::HashSet<(usize, usize)>> =
+        RefCell::new(std::collections::HashSet::new());
+
+    /// File-level set of CFG sink spans where the SSA engine emitted an
+    /// `all_validated` event, every tainted input to the sink passed
+    /// through a recognised validation/sanitisation predicate before
+    /// reaching it.  Distinct from `PATH_SAFE_SUPPRESSED_SPANS`, which
+    /// is FILE_IO-scoped and feeds state analysis: this set is
+    /// cap-agnostic and feeds AST-pattern suppression, providing
+    /// positive evidence that the engine reached the sink and proved
+    /// safety so that downstream AST-pattern findings on the same line
+    /// can be safely silenced.
+    ///
+    /// Without this signal the suppression gate has to fall back to
+    /// "function emitted at least one taint-unsanitised-flow finding"
+    /// or "function contains a labelled Sanitizer node", both of
+    /// which miss validated/dominated/early-return safety where the
+    /// engine cleared the flow without firing or hitting an explicit
+    /// sanitiser.
+    ///
+    /// Reset at start of `analyse_file` (mirrors the existing
+    /// path-safe span lifecycle); drained inside
+    /// `TaintSuppressionCtx::build`.
+    static ALL_VALIDATED_SPANS: RefCell<std::collections::HashSet<(usize, usize)>> =
+        RefCell::new(std::collections::HashSet::new());
+
+    /// File-level map of sink CFG-node spans the SSA engine reached with no
+    /// attacker-capable taint but with operator-config taint
+    /// (`Cap::OPERATOR_CONFIG`, an environment read) in a payload position.
+    /// See [`OperatorSinkFact`].  Same lifecycle as `ALL_VALIDATED_SPANS`.
+    static OPERATOR_SINK_FACTS: RefCell<std::collections::HashMap<(usize, usize), OperatorSinkFact>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Record an engine note for the body currently being analysed.  Safe to
@@ -239,11 +294,65 @@ pub(crate) fn record_all_validated_span(span: (usize, usize)) {
     });
 }
 
+#[cfg(feature = "dynamic")]
 /// Reset the file-level all-validated sink-span set.  Called at the
 /// start of `analyse_file` alongside `reset_path_safe_suppressed_spans`
 /// so each file scan starts clean.
 pub fn reset_all_validated_spans() {
     ALL_VALIDATED_SPANS.with(|c| c.borrow_mut().clear());
+}
+#[cfg(not(feature = "dynamic"))]
+/// Reset the file-level all-validated sink-span set and the operator-only
+/// sink spans.  Called at the start of `analyse_file` alongside
+/// `reset_path_safe_suppressed_spans` so each file scan starts clean.
+pub fn reset_all_validated_spans() {
+    ALL_VALIDATED_SPANS.with(|c| c.borrow_mut().clear());
+    OPERATOR_SINK_FACTS.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// What the SSA engine saw at a sink that operator-config taint reached and
+/// no attacker taint did.
+#[derive(Clone, Debug)]
+pub struct OperatorSinkFact {
+    /// Sink caps evaluated at the span.
+    pub caps: crate::labels::Cap,
+    /// True when, in every evaluation, each payload input traced back to a
+    /// constant or a proven operator-config read.  False as soon as one
+    /// evaluation met any other value.
+    pub operator_only: bool,
+    /// True when, in some evaluation, the operator-config value reached the
+    /// payload without passing a sanitizer for the sink's caps: the case in
+    /// which an environment read produced a taint finding before.
+    pub unsanitized: bool,
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Record one evaluation of a sink reached only by operator-config taint
+/// (see `OPERATOR_SINK_FACTS`).  Repeated evaluations of the same span union
+/// their caps, and the span stays operator-only only when every evaluation
+/// proved it.  Cleared by [`reset_all_validated_spans`].
+pub(crate) fn record_operator_sink_fact(span: (usize, usize), fact: OperatorSinkFact) {
+    OPERATOR_SINK_FACTS.with(|c| {
+        let mut map = c.borrow_mut();
+        match map.get_mut(&span) {
+            Some(prev) => {
+                prev.caps |= fact.caps;
+                prev.operator_only &= fact.operator_only;
+                prev.unsanitized |= fact.unsanitized;
+            }
+            None => {
+                map.insert(span, fact);
+            }
+        }
+    });
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Copy of the file-level operator-config sink facts.  Read, not drained:
+/// both the structural dedup and AST-pattern suppression consult it.
+pub fn operator_sink_facts() -> std::collections::HashMap<(usize, usize), OperatorSinkFact> {
+    OPERATOR_SINK_FACTS.with(|c| c.borrow().clone())
 }
 
 /// Take the file-level all-validated sink-span set, leaving it empty.
@@ -416,6 +525,8 @@ pub struct SsaTaintState {
     /// `validated_must` / `validated_may` flags so validation flows
     /// through abstract field / element identity.
     pub field_taint: SmallVec<[(FieldTaintKey, FieldCell); 4]>,
+    /// Exact local ConfigParser options. Only allocated for modeled calls.
+    pub(super) config_options: Option<Arc<super::python_config::ConfigOptions>>,
 }
 
 impl SsaTaintState {
@@ -437,6 +548,7 @@ impl SsaTaintState {
                 None
             },
             field_taint: SmallVec::new(),
+            config_options: None,
         }
     }
 
@@ -544,6 +656,8 @@ impl Lattice for SsaTaintState {
             _ => None,
         };
         let field_taint = merge_join_field_taint(&self.field_taint, &other.field_taint);
+        let config_options =
+            super::python_config::join(self.config_options.as_ref(), other.config_options.as_ref());
         SsaTaintState {
             values,
             validated_must,
@@ -553,6 +667,7 @@ impl Lattice for SsaTaintState {
             path_env,
             abstract_state,
             field_taint,
+            config_options,
         }
     }
 
@@ -570,6 +685,12 @@ impl Lattice for SsaTaintState {
             return false;
         }
         if !field_taint_leq(&self.field_taint, &other.field_taint) {
+            return false;
+        }
+        if !super::python_config::leq(
+            self.config_options.as_deref(),
+            other.config_options.as_deref(),
+        ) {
             return false;
         }
         // path_env: None (Top) ≥ everything; Some(a) ≤ None only if a is Top-equivalent
@@ -924,17 +1045,8 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                if a[i].1.caps & b[j].1.caps != a[i].1.caps {
+                if !var_taint_leq(&a[i].1, &b[j].1) {
                     return false;
-                }
-                // uses_summary is monotone: a.uses_summary ≤ b.uses_summary
-                if a[i].1.uses_summary && !b[j].1.uses_summary {
-                    return false;
-                }
-                for orig in &a[i].1.origins {
-                    if !b[j].1.origins.iter().any(|o| o.node == orig.node) {
-                        return false;
-                    }
                 }
                 i += 1;
                 j += 1;
@@ -942,6 +1054,14 @@ fn ssa_vars_leq(a: &[(SsaValue, VarTaint)], b: &[(SsaValue, VarTaint)]) -> bool 
         }
     }
     true
+}
+
+pub(super) fn var_taint_leq(a: &VarTaint, b: &VarTaint) -> bool {
+    b.caps.contains(a.caps)
+        && (!a.uses_summary || b.uses_summary)
+        && a.origins
+            .iter()
+            .all(|origin| b.origins.iter().any(|other| other.node == origin.node))
 }
 
 /// Merge-join predicate summaries with intersection semantics.

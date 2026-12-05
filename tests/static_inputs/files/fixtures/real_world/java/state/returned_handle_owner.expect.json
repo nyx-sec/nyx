@@ -1,0 +1,132 @@
+{
+  "description": "A same-file method that returns a stream it acquired hands ownership to the caller that binds the result",
+  "tags": [
+    "state",
+    "resource-leak",
+    "ownership"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "firstByteLeak: the stream returned by openConfig is never closed"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        7,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "openConfig returns the stream; an acquire that throws binds nothing"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        23,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "firstByte closes the stream in finally"
+    },
+    {
+      "rule_id": "state-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        33,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "firstByteManaged uses try-with-resources"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        7,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "openConfig returns the stream; an acquire that throws binds nothing"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        23,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "firstByte closes the stream in finally"
+    },
+    {
+      "rule_id": "cfg-resource-leak",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        33,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "firstByteManaged uses try-with-resources"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        7,
+        15
+      ],
+      "evidence_contains": [],
+      "notes": "openConfig returns the stream; an acquire that throws binds nothing"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        23,
+        31
+      ],
+      "evidence_contains": [],
+      "notes": "firstByte closes the stream in finally"
+    },
+    {
+      "rule_id": "state-resource-leak-possible",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        33,
+        38
+      ],
+      "evidence_contains": [],
+      "notes": "firstByteManaged uses try-with-resources"
+    }
+  ]
+}

@@ -32,11 +32,7 @@ count. [Language rules](https://github.com/nyx-sec/nyx/tree/master/src/labels)
 | C | 6 | 66 | stdio, libcurl |
 | C++ | 6 | 38 | STL containers, libcurl |
 
-At `4a371611`, all ten languages scored 100% rule-level F1 on the enabled
-benchmark cases (1,265 scored, 14 disabled). The two earlier main-branch
-runs linked below recorded the same per-language results on the same corpus.
-These scores measure agreement with the fixture expectations.
-[Baseline accuracy job](https://github.com/nyx-sec/nyx/actions/runs/45284255732/job/138076328111) · [Run at `6c3bed9e`](https://github.com/nyx-sec/nyx/actions/runs/45205069187) · [Run at `8de5216d`](https://github.com/nyx-sec/nyx/actions/runs/45087189426)
+The 0.9.0 default-build benchmark had 1,265 scored cases and 14 disabled cases. At both file and rule level, Nyx flagged all 655 expected positives and kept all 610 expected negatives quiet. The separate static-only corpus had 1,557 scored cases, all passing at file and rule level, with three location-level misses. These figures measure agreement with fixture expectations. [Release benchmark results](https://github.com/nyx-sec/nyx/actions/runs/46314990388/job/141509741024) · [Static-only results](https://github.com/nyx-sec/nyx/pull/136)
 
 The SSA equivalence suite lowers fixtures in all ten languages and checks
 structural invariants. Each language also has a scored case that follows a
@@ -58,17 +54,14 @@ also model the shell option on Python subprocess calls.
 
 #### JavaScript
 
-Nyx tracks values between top-level code and functions. DOM rules such as
+Nyx scans `.js`, `.jsx`, `.mjs`, and `.cjs` files and tracks values between top-level code and functions. DOM rules such as
 `setAttribute` use the attribute name to decide how to check the value.
 Cross-file tests exercise callbacks and HTML sanitizers. Dynamic property
 names can make a trace less precise.
 
 #### TypeScript
 
-TSX and JSX grammars are wired, and discriminated-union narrowing, generic
-erasure, decorator flow, and interface dispatch are validated against
-adversarial type-system stressors. Fixtures: a dedicated `.ts` / `.tsx` set
-under `tests/fixtures/` plus the benchmark cases.
+Nyx scans `.ts`, `.tsx`, `.mts`, and `.cts` files. TSX uses its own grammar. Fixtures exercise discriminated unions, generics, decorated parameters, and interface dispatch.
 
 Blind spot: `as any` casts and `any`-typed flows are handled conservatively,
 treated as tainted.
@@ -168,8 +161,7 @@ still be unresolved. [Control-flow tests](https://github.com/nyx-sec/nyx/blob/ma
   included) and the C-stdlib forms (`atoi`, `atof`, `strtol`, etc.) clear all
   caps when called.
 - Extensions: `.cc`, `.cxx`, `.hpp`, `.hxx`, `.hh`, and `.h++` are recognized
-  as C++ alongside `.cpp` and `.c++`. `.h` still routes to C, intentionally,
-  since it's ambiguous without a build system.
+  as C++ alongside `.cpp` and `.c++`. Nyx skips plain `.h` files because the extension is ambiguous between C and C++.
 
 ---
 

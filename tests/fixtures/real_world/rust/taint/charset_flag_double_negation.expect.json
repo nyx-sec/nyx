@@ -1,0 +1,25 @@
+{
+  "description": "A bound chars().all flag tested as !!ok continues on the failing edge, so the file read is still reported.",
+  "tags": [
+    "taint",
+    "positive",
+    "path-traversal",
+    "charset-allowlist"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "line_range": [
+        16,
+        16
+      ],
+      "evidence_contains": [],
+      "must_match": true,
+      "notes": "The flow must be reported."
+    }
+  ]
+}

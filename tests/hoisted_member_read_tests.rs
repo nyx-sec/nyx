@@ -10,7 +10,7 @@ use std::path::Path;
 
 #[test]
 fn hoisted_member_read_does_not_bind_a_project_method() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let dir = Path::new(env!("NYX_TEST_DATA_ROOT"))
         .join("tests")
         .join("fixtures")
         .join("cross_file_js_hoisted_member_read");

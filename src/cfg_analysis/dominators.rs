@@ -20,6 +20,31 @@ pub fn compute_post_dominators(cfg: &Cfg) -> Option<Dominators<NodeIndex>> {
     Some(simple_fast(Reversed(cfg), exit))
 }
 
+#[cfg(not(feature = "dynamic"))]
+/// Post-dominators where every path that leaves the function counts as
+/// reaching Exit, including the paths that end in a call the CFG builder cut
+/// as never returning (`exit(1)`, `os.Exit(1)`), which have no edge to Exit.
+///
+/// Without those edges a node whose every path ends in such a call has no
+/// post-dominator at all, so an if statement in a function that always
+/// ends in `exit` has no join.  Node indices are the CFG's own.  Falls back
+/// to [`compute_post_dominators`] when the CFG has no dead end.
+pub fn compute_post_dominators_with_dead_ends(cfg: &Cfg) -> Option<Dominators<NodeIndex>> {
+    let exit = find_exit_node(cfg)?;
+    let dead_ends: Vec<NodeIndex> = cfg
+        .node_indices()
+        .filter(|&n| n != exit && cfg.neighbors(n).next().is_none())
+        .collect();
+    if dead_ends.is_empty() {
+        return Some(simple_fast(Reversed(cfg), exit));
+    }
+    let mut g = cfg.map(|_, _| (), |_, _| ());
+    for n in dead_ends {
+        g.add_edge(n, exit, ());
+    }
+    Some(simple_fast(Reversed(&g), exit))
+}
+
 /// Reachable node set via BFS from entry.
 pub fn reachable_set(cfg: &Cfg, entry: NodeIndex) -> HashSet<NodeIndex> {
     let mut set = HashSet::new();

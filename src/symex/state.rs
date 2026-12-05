@@ -197,6 +197,12 @@ impl SymbolicState {
     /// Looks up the sink's SSA value via `cfg_node_map`, retrieves its
     /// symbolic expression, and formats it. Returns `None` if the value
     /// is `Unknown` (no useful witness).
+    #[cfg(not(feature = "dynamic"))]
+    pub fn get_sink_witness(&self, _finding: &Finding, _ssa: &SsaBody) -> Option<String> {
+        None
+    }
+
+    #[cfg(feature = "dynamic")]
     pub fn get_sink_witness(&self, finding: &Finding, ssa: &SsaBody) -> Option<String> {
         let ssa_val = ssa.cfg_node_map.get(&finding.sink)?;
         let sym = self.get(*ssa_val);
@@ -357,6 +363,9 @@ mod tests {
         };
 
         let witness = state.get_sink_witness(&finding, &ssa);
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(witness, None);
+        #[cfg(feature = "dynamic")]
         assert_eq!(witness, Some("\"SELECT * FROM t\"".into()));
     }
 

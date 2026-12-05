@@ -2,7 +2,7 @@
 
 AST patterns are tree-sitter queries that match dangerous structural shapes in source. No dataflow, no CFG. A match means the construct is present, not that it is exploitable.
 
-Patterns run in every analysis mode. In `--mode ast` they're the only active detector.
+Patterns run in `full` and `ast` modes. Both modes also run standalone authorization checks. In full mode, taint evidence can suppress a redundant match.
 
 ## Rule IDs
 
@@ -12,14 +12,14 @@ Patterns run in every analysis mode. In `--mode ast` they're the only active det
 
 Examples: `js.code_exec.eval`, `py.deser.pickle_loads`, `c.memory.gets`, `java.sqli.execute_concat`.
 
-Full list: [rules.md](../rules.md).
+The separate EJS text scanner checks raw template output. The rule reference lists the EJS rule and the severity, tier, and confidence of each tree-sitter pattern. [Rule reference](../rules.md#ast-patterns-by-language)
 
 ## Tiers
 
 | Tier | Meaning |
 |---|---|
 | **A** | Structural presence alone is high-signal. `gets`, `eval`, `pickle.loads`, `mem::transmute` |
-| **B** | Pattern includes a tree-sitter heuristic guard. Example: `java.sqli.execute_concat` only fires when `executeQuery` receives a `binary_expression` (string concatenation), not a literal or a parameterized statement |
+| **B** | Pattern includes a tree-sitter heuristic guard. For example, `java.sqli.execute_concat` checks for concatenation in a SQL-shaped execution call |
 
 ## Categories
 
@@ -54,22 +54,16 @@ Full list: [rules.md](../rules.md).
 | Scenario | Why | Mitigation |
 |---|---|---|
 | `eval("hardcoded literal")` | Pattern matches structure | Run `--mode cfg` to drop AST patterns and rely on taint |
-| `unsafe` block with sound justification | Every `unsafe` matches `rs.quality.unsafe_block` | Filter `>=MEDIUM` (it's Medium) or accept the noise |
+| `unsafe` block with sound justification | Every `unsafe` matches `rs.quality.unsafe_block` | Review the documented safety conditions or use a scoped suppression |
 | `.unwrap()` in tests | Acceptable in test code | Default non-prod severity downgrade reduces it |
-| `md5` for non-cryptographic checksums | Pattern can't see intent in most languages | PHP recognises non-crypto consuming context structurally (cache keys, ETag, dedup, `getCacheKey()` returns) and suppresses. Other languages: `--severity ">=MEDIUM"` or per-line `nyx:ignore` |
+| `md5` for non-cryptographic checksums | Pattern can't see intent in most languages | PHP recognizes several cache and deduplication contexts. Static-only builds also track recognized uses of weak hashes for ETags or memoization and weak randomness used for timer jitter |
 | SQL concat with trusted data (Tier B) | Heuristic can't verify the source | Taint is more precise; or convert to a parameterized query |
 | C++ `reinterpret_cast<T>(...)` for byte-pointer / void* / `sockaddr` | Pattern fires on every cast regardless of target type | Suppressed when the target is well-defined by C++ aliasing rules: `char*`, `unsigned char*`, `signed char*`, `wchar_t*`, `uint8_t*`, `int8_t*`, `std::byte*`, `byte*`, `void*`, `uintptr_t` / `intptr_t` (and `std::` variants), and the BSD socket address family. User-defined struct or class pointer targets keep firing. |
 | JS / TS `secrets.fallback_secret` on `process.env.X \|\| ""` | Empty-string fallback satisfies non-undefined string types without committing a secret | Empty-string fallbacks are excluded from the rule. Non-empty literal fallbacks still fire. |
 
 ## Confidence levels
 
-Every AST pattern carries an explicit confidence:
-
-| Confidence | Use |
-|---|---|
-| High | Inherently dangerous construct with no safe usage. `gets`, `pickle.loads`, `eval` with no guard |
-| Medium | Likely issue, context may change the call. SQL concatenation (Tier B), `unsafe` blocks, `exec` |
-| Low | Heuristic. Often appears in safe code. Weak crypto for checksums, `unwrap` outside tests, `Math.random` |
+Confidence measures how reliably the structural match identifies the construct. For example, `c.memory.gets` has High confidence, `java.sqli.execute_concat` has Medium confidence, and the bare-name Python pattern `py.crypto.md5_bare` has Low confidence. Assess input, reachability, and runtime context separately.
 
 `--min-confidence medium` (or `output.min_confidence = "medium"`) drops Low-confidence matches.
 
@@ -77,7 +71,7 @@ Every AST pattern carries an explicit confidence:
 
 ```bash
 nyx scan . --severity ">=MEDIUM"        # drop Low-tier patterns
-nyx scan . --severity HIGH              # banned APIs and code-exec only
+nyx scan . --severity HIGH              # keep findings with High severity
 nyx scan . --mode cfg                   # drop AST patterns; keep taint + state + cfg
 ```
 

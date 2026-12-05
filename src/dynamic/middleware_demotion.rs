@@ -8,7 +8,7 @@
 //! but says nothing about whether the surrounding application carries a
 //! known protective layer.
 //!
-//! Framework adapters (`src/dynamic/framework/adapters/*`) populate
+//! Framework adapters under `src/dynamic/framework/adapters/` populate
 //! [`FrameworkBinding::middleware`] with the names of every middleware /
 //! decorator / interceptor / filter recorded at adapter time.  The
 //! [`crate::dynamic::framework::auth_markers`] registry then classifies
