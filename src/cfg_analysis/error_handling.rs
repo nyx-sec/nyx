@@ -1378,11 +1378,8 @@ impl CfgAnalysis for IncompleteErrorHandling {
         for idx in ctx.cfg.node_indices() {
             let info = &ctx.cfg[idx];
 
-            // Look for If nodes whose CONDITION involves "err" or "error".
-            // Use `info.condition_vars` (bare identifiers of the condition,
-            // from `extract_condition_raw`) rather than `info.taint.uses`,
-            // which also carries dotted paths and, on a switch dispatch
-            // header, the identifiers of the whole case.
+            // A branch can inspect a property of an error it already received
+            // without checking whether an operation failed.
             // A conditional expression (`msg = error > 0 ? ko : ok`) picks a
             // value on both arms; there is no branch that should have
             // returned.
@@ -1390,7 +1387,11 @@ impl CfgAnalysis for IncompleteErrorHandling {
                 continue;
             }
 
-            let mentions_err = info.condition_vars.iter().any(|u| is_error_var_ident(u));
+            let tested = info
+                .condition_tested_vars
+                .as_deref()
+                .unwrap_or(&info.condition_vars);
+            let mentions_err = tested.iter().any(|u| is_error_var_ident(u));
 
             if !mentions_err {
                 continue;

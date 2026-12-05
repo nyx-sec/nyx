@@ -153,8 +153,16 @@ pub(super) fn build_taint_diag(
             String::from_utf8_lossy(&rest[..end]).trim().to_string()
         })
         .filter(|t| !t.is_empty());
+    let reconstructed_source_callee = finding.flow_steps.first().and_then(|step| {
+        let node = cfg_graph.node_weight(step.cfg_node)?;
+        let name = node.call.callee.as_deref()?;
+        let is_source_read = node.taint.defines.as_deref().is_some_and(|binding| binding.starts_with("__nyx_src_"))
+            && node.taint.labels.iter().any(|label| matches!(label, crate::labels::DataLabel::Source(caps) if crate::labels::infer_source_kind(*caps, name) == finding.source_kind));
+        is_source_read.then_some(name)
+    });
     let source_callee = inline_source_callee
         .as_deref()
+        .or(reconstructed_source_callee)
         .or_else(|| source_info.and_then(|i| i.call.callee.as_deref()))
         .map(sanitize_desc)
         .or_else(|| {

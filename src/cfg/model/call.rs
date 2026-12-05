@@ -284,6 +284,9 @@ pub struct CallMeta {
     /// [`CalleeNesting`].
     #[serde(default)]
     pub callee_nesting: CalleeNesting,
+    /// This hoisted source reads a named variable from Node's global environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_env_read: bool,
     /// Bare variables whose ownership this constructor takes over: the
     /// arguments of a Java wrapper constructor (`new BufferedInputStream(in)`,
     /// nested wrappers included) and the initialiser of a C++ smart-pointer

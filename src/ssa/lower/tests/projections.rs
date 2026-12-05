@@ -523,6 +523,37 @@ fn phase2_e2e_javascript_chained_receiver_emits_field_proj() {
 }
 
 #[test]
+fn hoisted_member_read_does_not_create_a_method_receiver() {
+    for (lang, grammar, file) in [
+        ("javascript", tree_sitter_javascript::LANGUAGE, "test.js"),
+        (
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            "test.ts",
+        ),
+    ] {
+        let body = parse_to_first_body(
+            b"function f() { process.env.PORT = '3000'; consume({mode: process.env.MODE}); }",
+            lang,
+            tree_sitter::Language::from(grammar),
+            file,
+        );
+        assert!(
+            body.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .any(|inst| matches!(
+                    &inst.op,
+                    SsaOp::Call { callee, args, receiver: None, .. }
+                        if callee == "process.env.MODE" && !args.is_empty()
+                )),
+            "{:#?}",
+            body.blocks
+        );
+    }
+}
+
+#[test]
 fn phase2_e2e_java_chained_receiver_emits_field_proj() {
     // Java: `obj.config.handler.run()`, 3-segment receiver chain through
     // a parameter `obj`.  We avoid `this.…` because `this` is a Java
@@ -712,4 +743,49 @@ fn phase2_e2e_field_proj_chain_preserves_receiver_dataflow() {
         r_second, v_first,
         "second FieldProj must chain off the first's value"
     );
+}
+
+#[test]
+fn environment_arguments_skip_only_disjoint_global_stores() {
+    for (params, write, argument, keeps_write) in [
+        ("", "OTHER", "process.env.MODE", false),
+        ("", "MODE", "process.env.MODE", true),
+        ("process", "OTHER", "process.env.MODE", true),
+        ("", "OTHER", "process.env.MODE || useAll(process)", true),
+    ] {
+        let code = format!(
+            "function run({params}) {{ process.env.FIRST = initial; process.env.{write} = input; consume({{mode: {argument}}}); }}"
+        );
+        let body = parse_to_first_body(
+            code.as_bytes(),
+            "javascript",
+            tree_sitter_javascript::LANGUAGE.into(),
+            "test.js",
+        );
+        let args = body
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .find_map(|inst| match &inst.op {
+                SsaOp::Call { callee, args, .. }
+                    if callee == "process.env.MODE" && !args.is_empty() =>
+                {
+                    Some(args)
+                }
+                _ => None,
+            })
+            .expect("the outer call carries the hoisted mode read");
+        let roots: Vec<_> = args[0]
+            .iter()
+            .filter(|v| body.value_defs[v.0 as usize].var_name.as_deref() == Some("process"))
+            .collect();
+        assert!(!roots.is_empty(), "{code}");
+        assert_eq!(
+            roots.iter().any(|v| body.field_writes.contains_key(v)),
+            keeps_write,
+            "{code}\nroots {roots:?} writes {:?} blocks {:#?}",
+            body.field_writes,
+            body.blocks
+        );
+    }
 }

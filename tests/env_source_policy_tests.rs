@@ -29,12 +29,16 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn scan_under(policy: EnvSourcePolicy) -> Vec<Diag> {
+    scan_dir_under(&fixture_dir(), policy)
+}
+
+fn scan_dir_under(path: &Path, policy: EnvSourcePolicy) -> Vec<Diag> {
     let _turn = POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     analysis_options::reinstall(AnalysisOptions {
         env_sources: policy,
         ..AnalysisOptions::default()
     });
-    scan_fixture_dir(&fixture_dir(), AnalysisMode::Full)
+    scan_fixture_dir(path, AnalysisMode::Full)
 }
 
 /// Taint findings whose file name starts with `stem`.
@@ -135,4 +139,34 @@ fn default_policy_is_the_build_default() {
     assert_eq!(EnvSourcePolicy::BUILD_DEFAULT, EnvSourcePolicy::Attacker);
     #[cfg(not(feature = "dynamic"))]
     assert_eq!(EnvSourcePolicy::BUILD_DEFAULT, EnvSourcePolicy::Operator);
+}
+
+#[test]
+fn reported_environment_name_matches_the_read_on_its_source_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = r#"const fs = require('fs');
+function read({mode}) { return fs.readFileSync(mode); }
+async function run() {
+  process.env.FIRST = process.env.FIRST || '1';
+  process.env.SECOND = process.env.SECOND || process.env.FIRST;
+  const data = await read({mode: process.env.THIRD});
+  return data;
+}
+run();"#;
+    std::fs::write(dir.path().join("app.js"), code).unwrap();
+    for policy in [EnvSourcePolicy::Operator, EnvSourcePolicy::Attacker] {
+        let diags = scan_dir_under(dir.path(), policy);
+        let sources: Vec<_> = diags
+            .iter()
+            .filter(|d| d.line == 6 && d.id.starts_with("taint-"))
+            .filter_map(|d| d.evidence.as_ref()?.source.as_ref())
+            .filter(|s| s.line == 6)
+            .collect();
+        if policy == EnvSourcePolicy::Attacker {
+            assert!(!sources.is_empty());
+        }
+        for source in sources {
+            assert_eq!(source.snippet.as_deref(), Some("process.env.THIRD"));
+        }
+    }
 }

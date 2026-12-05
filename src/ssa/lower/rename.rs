@@ -13,6 +13,31 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// Distinct named environment variables cannot overwrite one another. Walk
+/// back only across known sibling stores. A write to the same key, a whole
+/// object replacement, a computed write, or a control-flow join ends the walk.
+fn env_before_sibling_writes(
+    mut root: SsaValue,
+    read: &str,
+    writes: &FxHashMap<SsaValue, (SsaValue, FieldId)>,
+    defs: &[ValueDef],
+    cfg: &Cfg,
+) -> SsaValue {
+    while let Some(&(prior, _)) = writes.get(&root) {
+        let Some(target) = cfg[defs[root.0 as usize].cfg_node].taint.defines.as_deref() else {
+            break;
+        };
+        let Some(key) = target.strip_prefix("process.env.") else {
+            break;
+        };
+        if target == read || key.is_empty() || key.contains('.') {
+            break;
+        }
+        root = prior;
+    }
+    root
+}
+
 /// Rename variables: dominator tree preorder walk with per-variable stacks.
 ///
 /// Returns (ssa_blocks, value_defs, cfg_node_map).
@@ -173,10 +198,34 @@ pub(super) fn rename_variables(
                         .arg_uses
                         .iter()
                         .map(|arg_idents| {
+                            // The root is also an operand of the property read.
+                            // It may be rebased only when this occurrence accounts
+                            // for the argument's sole use of `process`.
+                            let env_read = info.call.callee.as_deref().filter(|read| {
+                                info.call.global_env_read
+                                    && arg_idents.iter().any(|name| name == read)
+                                    && arg_idents
+                                        .iter()
+                                        .filter(|name| name.as_str() == "process")
+                                        .count()
+                                        == 1
+                            });
                             arg_idents
                                 .iter()
                                 .filter_map(|ident| {
-                                    var_stacks.get(ident).and_then(|s| s.last().copied())
+                                    let value = var_stacks.get(ident)?.last().copied()?;
+                                    if ident == "process"
+                                        && let Some(read) = env_read
+                                    {
+                                        return Some(env_before_sibling_writes(
+                                            value,
+                                            read,
+                                            field_writes,
+                                            value_defs,
+                                            cfg,
+                                        ));
+                                    }
+                                    Some(value)
                                 })
                                 .collect()
                         })
@@ -256,18 +305,27 @@ pub(super) fn rename_variables(
                 // so downstream consumers can read the receiver structure
                 // without re-parsing the callee text.  Bails to None on any
                 // non-chain receiver (current behaviour preserved).
-                let (final_callee, callee_text) = match try_lower_field_proj_chain(
-                    &callee,
-                    var_stacks,
-                    field_interner,
-                    block_idx,
-                    block_id,
-                    next_value,
-                    ssa_blocks,
-                    value_defs,
-                    node,
-                    info.ast.span,
-                ) {
+                // A member read hoisted from an argument is a source label. The
+                // enclosing call keeps its own receiver and positional arguments.
+                let projection = if info.call.callee_nesting == crate::cfg::CalleeNesting::Hoisted
+                    && !info.call.arg_uses.is_empty()
+                {
+                    None
+                } else {
+                    try_lower_field_proj_chain(
+                        &callee,
+                        var_stacks,
+                        field_interner,
+                        block_idx,
+                        block_id,
+                        next_value,
+                        ssa_blocks,
+                        value_defs,
+                        node,
+                        info.ast.span,
+                    )
+                };
+                let (final_callee, callee_text) = match projection {
                     Some((recv_v, bare_method)) => {
                         receiver = Some(recv_v);
                         // Strip the *implicit* chain-root arg group that
@@ -428,53 +486,6 @@ pub(super) fn rename_variables(
                     SsaOp::Nop
                 } else {
                     SsaOp::Assign(uses)
-                }
-            } else if matches!(
-                info.kind,
-                StmtKind::Entry
-                    | StmtKind::Exit
-                    | StmtKind::If
-                    | StmtKind::Loop
-                    | StmtKind::Break
-                    | StmtKind::Continue
-                    | StmtKind::Return
-                    | StmtKind::Throw
-            ) {
-                SsaOp::Nop
-            } else if info.call.callee.is_some() {
-                let callee = info.call.callee.as_deref().unwrap_or("").to_string();
-                let (mut args, mut receiver) = build_call_args(info, var_stacks);
-                // same FieldProj-chain decomposition as the primary
-                // Call branch above, kept in sync because this fallback
-                // path also constructs SSA Call ops (used for control-flow
-                // wrapper calls that landed past the earlier match arms).
-                let (final_callee, callee_text) = match try_lower_field_proj_chain(
-                    &callee,
-                    var_stacks,
-                    field_interner,
-                    block_idx,
-                    block_id,
-                    next_value,
-                    ssa_blocks,
-                    value_defs,
-                    node,
-                    info.ast.span,
-                ) {
-                    Some((recv_v, bare_method)) => {
-                        receiver = Some(recv_v);
-                        // Same implicit-chain-root strip as the primary Call
-                        // branch above; keep a genuine positional arg equal to
-                        // the chain root. See `strip_implicit_chain_root`.
-                        strip_implicit_chain_root(&callee, info, var_stacks, &mut args);
-                        (bare_method, Some(callee.clone()))
-                    }
-                    None => (callee, None),
-                };
-                SsaOp::Call {
-                    callee: final_callee,
-                    callee_text,
-                    args,
-                    receiver,
                 }
             } else {
                 SsaOp::Nop

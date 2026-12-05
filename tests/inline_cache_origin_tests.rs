@@ -188,6 +188,47 @@ fn inline_cache_reused_note_fires_on_second_call() {
 }
 
 #[test]
+fn imported_member_call_only_returns_values_from_returning_branches() {
+    for extension in ["js", "ts"] {
+        for (returned, expect_caller) in [("'/fixed'", false), ("req.query.color", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(format!("helpers.{extension}")),
+                format!(
+                    "exports.create = function create(req, res) {{\n\
+                     const q = req.query.color;\n\
+                     if (req.query.enabled) return {returned};\n\
+                     res.redirect(q);\n\
+                     }};\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join(format!("app.{extension}")),
+                "const app = require('express')();\n\
+                 const Object = require('./helpers');\n\
+                 function show(req, res) {\n\
+                     const value = Object.create(req, res);\n\
+                     res.redirect(value);\n\
+                 }\n\
+                 app.get('/show', show);\n",
+            )
+            .unwrap();
+            let diagnostics = scan_fixture_dir(dir.path(), AnalysisMode::Full);
+            let has_redirect = |file: &str, line| {
+                diagnostics.iter().any(|d| {
+                    d.path.ends_with(&format!("{file}.{extension}"))
+                        && d.line == line
+                        && d.id.starts_with("taint-open-redirect")
+                })
+            };
+            assert!(has_redirect("helpers", 4), "{diagnostics:#?}");
+            assert_eq!(has_redirect("app", 5), expect_caller, "{diagnostics:#?}");
+        }
+    }
+}
+
+#[test]
 fn returned_record_reads_selected_field() {
     for extension in ["js", "ts"] {
         for (initial, write, expected) in [
@@ -210,6 +251,27 @@ fn returned_record_reads_selected_field() {
             ("{log: {}, get route() {return req.query.color;}}", "", true),
             ("{log: {}, ...req.query}", "", true),
             ("{log: {}, ...req.query, route: 'fixed'}", "", false),
+            ("{log: {}, route: 'fixed', ...req.query}", "", true),
+            (
+                "{log: {}, ...req.query, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
+            (
+                "{log: {}, get route() {return req.query.color;}, route: 'fixed'}",
+                "",
+                false,
+            ),
+            (
+                "{log: {}, ...req.query, get route() {return req.query.color;}}",
+                "",
+                true,
+            ),
+            (
+                "{log: {}, get shade() {return req.query.color;}, route: 'fixed'}",
+                "record.route = req.query.color;",
+                true,
+            ),
             (
                 "{log: {}, get color() {return req.query.color;}, route: 'fixed'}",
                 "",

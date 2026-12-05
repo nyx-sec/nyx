@@ -24,6 +24,63 @@ fn js_cross_function_global_taint() {
 }
 
 #[test]
+fn js_member_store_keeps_lexical_names_distinct() {
+    let source = r#"const express = require('express');
+const app = express();
+const navigation = '/inbox';
+function remember(req, res) {
+    req.session.navigation = req.query.destination;
+    res.redirect(req.session.navigation);
+}
+function show(req, res) {
+    res.redirect(navigation);
+}
+app.get('/remember', remember);
+app.get('/inbox', show);"#;
+    let parenthesized = source.replace("req.session.navigation =", "(req.session.navigation) =");
+    for lang in ["javascript", "typescript"] {
+        for code in [source, &parenthesized] {
+            assert_eq!(lang_taint_sink_lines(code, lang), vec![6], "{lang}");
+        }
+    }
+}
+
+#[test]
+fn browser_member_flow_starts_at_the_read() {
+    let src = r#"const app = require('express')();
+function display(req, res) {
+    const previous = window.location.hash;
+    window.location.hash = '/fixed';
+    window.location.hash = previous;
+    res.redirect(previous);
+}
+app.get('/display', display);"#;
+    for lang in ["javascript", "typescript"] {
+        let (file, findings) = lang_taint_run(src, lang);
+        let finding = findings
+            .iter()
+            .find(|f| {
+                let graph = &file.bodies[f.body_id.0 as usize].graph;
+                graph[f.sink].call.callee.as_deref() == Some("res.redirect")
+            })
+            .expect("redirect flow");
+        let graph = &file.bodies[finding.body_id.0 as usize].graph;
+        let first = finding.flow_steps.first().expect("source step");
+        assert_eq!(first.cfg_node, finding.source, "{lang}");
+        assert!(matches!(
+            first.op_kind,
+            crate::evidence::FlowStepKind::Source
+        ));
+        let (start, end) = graph[first.cfg_node].ast.span;
+        assert_eq!(
+            &src[start..end],
+            "const previous = window.location.hash;",
+            "{lang}"
+        );
+    }
+}
+
+#[test]
 fn js_two_level_converges_no_mutation() {
     let src = b"let x = document.location();\nfunction f() { eval(x); }\nf();\n";
     let lang = tree_sitter::Language::from(tree_sitter_javascript::LANGUAGE);

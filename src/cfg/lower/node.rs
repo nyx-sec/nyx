@@ -2632,8 +2632,7 @@ pub(in crate::cfg) fn push_node<'a>(
         html_token_guard,
         arithmetic: cond_arith,
         null_check,
-        #[cfg(not(feature = "dynamic"))]
-            tested_vars: condition_tested_vars,
+        tested_vars: condition_tested_vars,
         #[cfg(not(feature = "dynamic"))]
         ptr_equality,
     } = condition_facts(ast, lang, code);
@@ -3324,6 +3323,7 @@ pub(in crate::cfg) fn push_node<'a>(
             is_constructor,
             java_empty_generic_map,
             callee_nesting,
+            global_env_read: false,
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
@@ -3363,6 +3363,7 @@ pub(in crate::cfg) fn push_node<'a>(
         condition_vars,
         condition_negated,
         html_token_guard,
+        condition_tested_vars,
         null_check,
         cond_call,
         returned_idents: return_escapes.idents,
@@ -3485,6 +3486,7 @@ pub(in crate::cfg) fn push_node<'a>(
             is_constructor,
             java_empty_generic_map,
             callee_nesting,
+            global_env_read: false,
             ctor_owned_args,
             produces_null_proto,
             argv_only_spawn,
