@@ -1,4 +1,4 @@
-//! SSA storage for fields populated by encoding/json on anonymous Go locals.
+//! SSA field storage for Go locals populated by encoding/json and its helper calls.
 use super::{BodyCfg, Kind, Model, Node, NodeInfo, TaintMeta, node_str};
 use crate::{abstract_interp::string_domain::go_literal_value, cfg::RhsArraySlot, labels::Cap};
 use regex::Regex;
@@ -39,6 +39,7 @@ struct Field {
 pub(super) struct Fields {
     // The declaration offset distinguishes shadowed locals with the same name.
     locals: HashMap<(usize, String), Vec<Field>>,
+    first_uses: HashMap<(usize, String), usize>,
     reads: BTreeMap<usize, (usize, String, String)>,
 }
 
@@ -56,19 +57,14 @@ impl Fields {
     pub(super) fn collect<'t>(root: Node<'t>, bodies: &[BodyCfg], model: &Model<'_, 't>) -> Self {
         let mut result = Self::default();
         for info in bodies.iter().flat_map(|b| b.graph.node_weights()) {
-            if !info
-                .call
-                .callee
-                .as_deref()
-                .is_some_and(|s| s.ends_with(".Decode"))
-            {
+            if !is_decode(info, model) {
                 continue;
             }
             let (lo, hi) = info.ast.span;
             if lo >= hi {
                 continue;
             }
-            let Some((owner, _)) = root
+            let Some((owner, input)) = root
                 .descendant_for_byte_range(lo, hi)
                 .and_then(|n| decode_owner(n, model))
             else {
@@ -79,7 +75,14 @@ impl Fields {
                     .locals
                     .contains_key(&(spec.end_byte(), name.to_owned()))
             {
-                result.declare(spec, name, model.code);
+                let Some(ty) = spec.child_by_field_name("type") else {
+                    continue;
+                };
+                if ty.kind() == "struct_type"
+                    || !matches!(input, Input::Decoder(_)) && plain_record(ty, model)
+                {
+                    result.declare(spec, name, model.resolved_type(ty), model);
+                }
             }
         }
         if result.locals.is_empty() {
@@ -89,6 +92,36 @@ impl Fields {
         let mut copies: HashMap<(usize, String), Vec<(Node, &str)>> = HashMap::new();
         let mut pending = vec![root];
         while let Some(n) = pending.pop() {
+            if n.kind() == "identifier"
+                && !n.parent().is_some_and(|p| {
+                    p.kind() == "selector_expression"
+                        && p.child_by_field_name("operand") == Some(n)
+                        && matches!(
+                            p.child_by_field_name("field")
+                                .and_then(|f| node_str(f, model.code)),
+                            Some(
+                                "Method"
+                                    | "Host"
+                                    | "RequestURI"
+                                    | "Proto"
+                                    | "ContentLength"
+                                    | "RemoteAddr"
+                            )
+                        )
+                })
+                && let Some(binding) = model.binding(n)
+                && let Some(ty) = binding.ty
+                && ty.parent().is_some_and(|p| {
+                    p.kind() == "parameter_declaration" && n.start_byte() >= p.end_byte()
+                })
+                && let Some(name) = node_str(n, model.code)
+            {
+                result
+                    .first_uses
+                    .entry((ty.id(), name.to_owned()))
+                    .and_modify(|b| *b = (*b).min(n.start_byte()))
+                    .or_insert(n.start_byte());
+            }
             if n.kind() == "selector_expression" {
                 selectors.push(n);
             } else if n.kind() == "assignment_statement" {
@@ -110,7 +143,11 @@ impl Fields {
             for (spec, name) in copies.remove(&owner).unwrap_or_default() {
                 let key = (spec.end_byte(), name.to_owned());
                 if !result.locals.contains_key(&key) {
-                    result.declare(spec, name, model.code);
+                    if let Some(ty) = spec.child_by_field_name("type")
+                        && plain_record(ty, model)
+                    {
+                        result.declare(spec, name, model.resolved_type(ty), model);
+                    }
                     if result.locals.contains_key(&key) {
                         owners.push(key);
                     }
@@ -134,17 +171,15 @@ impl Fields {
         result
     }
 
-    fn declare(&mut self, spec: Node, owner: &str, code: &[u8]) {
-        let Some(ty) = spec.child_by_field_name("type") else {
-            return;
-        };
+    fn declare(&mut self, spec: Node, owner: &str, ty: Node, model: &Model) {
+        let code = model.code;
         if ty.kind() != "struct_type" || spec.child_by_field_name("value").is_some() {
             return;
         }
         let Some(list) = ty.named_child(0) else {
             return;
         };
-        let mut candidates: BTreeMap<String, Vec<(&str, bool)>> = BTreeMap::new();
+        let mut candidates: BTreeMap<String, Vec<(&str, bool, bool)>> = BTreeMap::new();
         for field in list
             .named_children(&mut list.walk())
             .filter(|n| n.kind() == "field_declaration")
@@ -155,6 +190,35 @@ impl Fields {
             if names.is_empty() {
                 return;
             }
+            let named_destination = spec
+                .child_by_field_name("type")
+                .is_some_and(|t| t.kind() == "type_identifier");
+            let supported = !named_destination
+                || field.child_by_field_name("type").is_some_and(|t| {
+                    t.kind() == "type_identifier"
+                        && model.binding(t).is_none()
+                        && matches!(
+                            node_str(t, code),
+                            Some(
+                                "string"
+                                    | "bool"
+                                    | "int"
+                                    | "int8"
+                                    | "int16"
+                                    | "int32"
+                                    | "int64"
+                                    | "uint"
+                                    | "uint8"
+                                    | "uint16"
+                                    | "uint32"
+                                    | "uint64"
+                                    | "float32"
+                                    | "float64"
+                                    | "byte"
+                                    | "rune"
+                            )
+                        )
+                });
             let Some(tag) = json_tag(field.child_by_field_name("tag"), code) else {
                 return;
             };
@@ -174,7 +238,7 @@ impl Fields {
                 candidates
                     .entry(tagged_name.unwrap_or(name).to_owned())
                     .or_default()
-                    .push((name, tagged_name.is_some()));
+                    .push((name, tagged_name.is_some(), supported));
             }
         }
         // At this depth, one explicitly tagged field wins over untagged names.
@@ -183,11 +247,11 @@ impl Fields {
             .into_values()
             .filter_map(|group| {
                 if group.len() == 1 {
-                    return Some(group[0].0);
+                    return group[0].2.then_some(group[0].0);
                 }
-                let mut tagged = group.iter().filter(|(_, tagged)| *tagged);
-                let winner = tagged.next()?.0;
-                tagged.next().is_none().then_some(winner)
+                let mut tagged = group.iter().filter(|(_, tagged, _)| *tagged);
+                let &(winner, _, supported) = tagged.next()?;
+                (supported && tagged.next().is_none()).then_some(winner)
             })
             .collect();
         if writable.is_empty() {
@@ -210,9 +274,7 @@ impl Fields {
             return None;
         }
         let binding = model.binding(n)?;
-        if binding.ty?.kind() != "struct_type" {
-            return None;
-        }
+
         self.locals
             .get(&(
                 binding.ty?.parent()?.end_byte(),
@@ -404,48 +466,89 @@ impl Fields {
         if n.kind() == "assignment_statement" {
             return self.copy_store(n, info, model).into_iter().collect();
         }
-        if !info
-            .call
-            .callee
-            .as_deref()
-            .is_some_and(|s| s.ends_with(".Decode"))
-        {
+        if !is_decode(info, model) {
             return Vec::new();
         }
-        let Some((owner, receiver)) = decode_owner(n, model) else {
+        let Some((owner, input)) = decode_owner(n, model) else {
             return Vec::new();
         };
         let Some(fields) = self.for_owner(owner, model) else {
             return Vec::new();
         };
-        let mut inputs: Vec<_> = info
-            .taint
-            .uses
-            .iter()
-            .filter(|s| s.starts_with("__nyx_chainsrc_"))
-            .cloned()
-            .collect();
-        let input = if receiver.kind() == "call_expression" {
-            receiver
-                .child_by_field_name("arguments")
-                .and_then(|a| a.named_child(0))
-        } else {
-            Some(receiver)
+        let (mut inputs, actual, request) = match input {
+            Input::Decoder(receiver) => {
+                let chains = info
+                    .taint
+                    .uses
+                    .iter()
+                    .filter(|s| s.starts_with("__nyx_chainsrc_"))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let value = if receiver.kind() == "call_expression" {
+                    receiver
+                        .child_by_field_name("arguments")
+                        .and_then(|a| a.named_child(0))
+                } else {
+                    Some(receiver)
+                };
+                (chains, value, None)
+            }
+            Input::Reader(arg) => {
+                let req = (arg.kind() == "selector_expression"
+                    && arg
+                        .child_by_field_name("field")
+                        .and_then(|n| node_str(n, model.code))
+                        == Some("Body"))
+                .then(|| arg.child_by_field_name("operand"))
+                .flatten();
+                (Vec::new(), Some(arg), req)
+            }
+            Input::Request(arg) => (Vec::new(), None, Some(arg)),
         };
-        if let Some(input) = input
-            && matches!(input.kind(), "identifier" | "selector_expression")
-            && let Some(name) = node_str(input, model.code)
+        if let Some(actual) = actual
+            && matches!(actual.kind(), "identifier" | "selector_expression")
+            && let Some(name) = node_str(actual, model.code)
         {
             inputs.push(name.to_owned());
         }
-        fields
-            .iter()
-            .map(|f| {
-                let mut uses = inputs.clone();
-                uses.push(f.slot.clone());
-                field_store(f, uses, info)
-            })
-            .collect()
+        let inbound = request.filter(|arg| {
+            let Some(ty) = model.binding(*arg).and_then(|b| b.ty) else {
+                return false;
+            };
+            let Some(name) = node_str(*arg, model.code) else {
+                return false;
+            };
+            model.ty(ty) == Kind::Request
+                && self.first_uses.get(&(ty.id(), name.to_owned())) == Some(&arg.start_byte())
+        });
+        let mut stores = Vec::new();
+        if let Some(source) = inbound
+            && let Some(name) = node_str(source, model.code)
+        {
+            let slot = format!("@go.reader.{}", source.start_byte());
+            let mut read = NodeInfo {
+                kind: super::StmtKind::Call,
+                ast: info.ast.clone(),
+                ..Default::default()
+            };
+            read.ast.span = (source.start_byte(), source.end_byte());
+            read.call.callee = Some(format!("{name}.Body"));
+            read.taint.defines = Some(slot.clone());
+            read.taint
+                .labels
+                .push(crate::labels::DataLabel::Source(Cap::all()));
+            stores.push(read);
+            inputs.push(slot);
+        }
+        stores.extend(fields.iter().map(|f| {
+            let mut uses = inputs.clone();
+            uses.push(f.slot.clone());
+            field_store(f, uses, info)
+        }));
+        // insert_after places each new node directly after the call. Put the
+        // reader definition first in control-flow order, before its uses.
+        stores.reverse();
+        stores
     }
 }
 
@@ -455,7 +558,7 @@ fn declared_local<'a, 't>(n: Node<'t>, model: &Model<'a, 't>) -> Option<(Node<'t
     }
     let ty = model.binding(n)?.ty?;
     let spec = ty.parent()?;
-    (ty.kind() == "struct_type"
+    ((ty.kind() == "struct_type" || ty.kind() == "type_identifier")
         && spec.kind() == "var_spec"
         && model.parents.contains_key(model.scopes.get(&spec.id())?))
     .then_some((spec, node_str(n, model.code)?))
@@ -488,9 +591,63 @@ fn field_store(field: &Field, uses: Vec<String>, info: &NodeInfo) -> NodeInfo {
     }
 }
 
-fn decode_owner<'t>(n: Node<'t>, model: &Model<'_, 't>) -> Option<(Node<'t>, Node<'t>)> {
+fn is_decode(info: &NodeInfo, model: &Model) -> bool {
+    info.call
+        .callee
+        .as_deref()
+        .is_some_and(|s| s.ends_with(".Decode"))
+        || model
+            .globals
+            .is_some_and(|g| super::decoder_helpers::called_helper(&info.call, g))
+}
+
+fn plain_record(ty: Node, model: &Model) -> bool {
+    if ty.kind() == "struct_type" {
+        return true;
+    }
+    let Some(name) = node_str(ty, model.code) else {
+        return false;
+    };
+    let Some(record) = model.binding(ty).filter(|b| b.type_name).and_then(|b| b.ty) else {
+        return false;
+    };
+    ty.kind() == "type_identifier"
+        && record.kind() == "struct_type"
+        && record.parent().is_some_and(|d| d.kind() == "type_spec")
+        && model.globals.is_some_and(|g| !g.custom_json.contains(name))
+}
+
+enum Input<'t> {
+    Decoder(Node<'t>),
+    Reader(Node<'t>),
+    Request(Node<'t>),
+}
+
+fn decode_owner<'t>(n: Node<'t>, model: &Model<'_, 't>) -> Option<(Node<'t>, Input<'t>)> {
     let call = super::super::literals::find_call_node(n, "go")?;
     let callee = call.child_by_field_name("function")?;
+    if callee.kind() == "identifier" && model.binding(callee).is_none() {
+        let effect = model.globals?.decoders.get(node_str(callee, model.code)?)?;
+        let args: Vec<_> = call
+            .child_by_field_name("arguments")?
+            .named_children(&mut call.walk())
+            .filter(|n| !n.is_extra())
+            .collect();
+        let source = *args.get(effect.reader)?;
+        let dest = *args.get(effect.output)?;
+        if dest.kind() != "unary_expression" || dest.child(0)?.kind() != "&" {
+            return None;
+        }
+        let owner = dest.child_by_field_name("operand")?;
+        return (owner.kind() == "identifier").then_some((
+            owner,
+            if effect.request_body {
+                Input::Request(source)
+            } else {
+                Input::Reader(source)
+            },
+        ));
+    }
     let receiver = callee.child_by_field_name("operand")?;
     if node_str(callee.child_by_field_name("field")?, model.code)? != "Decode"
         || model.kind(receiver, 0) != Kind::JsonDecoder
@@ -508,5 +665,5 @@ fn decode_owner<'t>(n: Node<'t>, model: &Model<'_, 't>) -> Option<(Node<'t>, Nod
         return None;
     }
     let owner = arg.child_by_field_name("operand")?;
-    (owner.kind() == "identifier").then_some((owner, receiver))
+    (owner.kind() == "identifier").then_some((owner, Input::Decoder(receiver)))
 }

@@ -15,6 +15,9 @@ use tree_sitter::Node;
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
+#[path = "go_decoder_helpers.rs"]
+mod decoder_helpers;
+
 #[path = "go_fixed_fields.rs"]
 mod fixed_fields;
 
@@ -87,6 +90,8 @@ fn locals<'a>(root: Node<'_>, code: &'a [u8], imports: Imports) -> Vec<(&'a str,
 struct PackageBindings {
     collections: BTreeSet<String>,
     sessions: BTreeMap<String, Kind>,
+    decoders: BTreeMap<String, decoder_helpers::Effect>,
+    custom_json: BTreeSet<String>,
 }
 
 #[doc(hidden)]
@@ -170,17 +175,19 @@ impl MongoPackages {
             {
                 go_import_path(&dir, &root_dir, &mut import_paths);
             }
-            if !unconditional_go_filename(path) {
-                continue;
-            }
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
             let Ok(src) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            if !(src.contains(DRIVER) && src.contains("Collection") || src.contains(SESSIONS))
-                || has_build_constraint(src)
+            let unconditional = unconditional_go_filename(path) && !has_build_constraint(src);
+            let custom_json = src.contains("UnmarshalJSON") || src.contains("UnmarshalText");
+            if !custom_json
+                && !(unconditional
+                    && (src.contains(DRIVER) && src.contains("Collection")
+                        || src.contains(SESSIONS)
+                        || src.contains("encoding/json") && src.contains("NewDecoder")))
             {
                 continue;
             }
@@ -191,6 +198,22 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
+            if custom_json && let Some(dir) = path.parent().and_then(|p| p.canonicalize().ok()) {
+                let methods = decoder_helpers::custom_receivers(node, &bytes);
+                if !methods.is_empty() {
+                    found
+                        .bindings
+                        .entry(dir)
+                        .or_default()
+                        .entry(pkg.to_owned())
+                        .or_default()
+                        .custom_json
+                        .extend(methods);
+                }
+            }
+            if !unconditional {
+                continue;
+            }
             let im = imports(node, &bytes);
             if im.values().any(|p| p == SESSIONS)
                 && let Some(module) = fixed_fields::module(path)
@@ -200,8 +223,13 @@ impl MongoPackages {
                     .or_default()
                     .extend(im.values().cloned());
             }
+            let decoders = if im.values().any(|p| p == "encoding/json") {
+                decoder_helpers::collect(node, &bytes, im.clone())
+            } else {
+                BTreeMap::new()
+            };
             let names = locals(node, &bytes, im);
-            if !names.is_empty() {
+            if !names.is_empty() || !decoders.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
                 };
@@ -211,6 +239,7 @@ impl MongoPackages {
                     .or_default()
                     .entry(pkg.to_owned())
                     .or_default();
+                bindings.decoders.extend(decoders);
                 for (name, kind) in names {
                     if kind == Kind::Collection {
                         bindings.collections.insert(name.to_owned());
@@ -1200,15 +1229,24 @@ pub(super) fn annotate(
                 })
             })
     };
-    let json_locals = im.values().any(|p| p == "encoding/json")
-        && bodies.iter().any(|body| {
-            body.graph.node_weights().any(|info| {
-                info.call
-                    .callee
-                    .as_deref()
-                    .is_some_and(|s| s.ends_with(".Decode"))
+    let helper_calls = globals.is_some_and(|g| {
+        !g.decoders.is_empty()
+            && bodies.iter().any(|b| {
+                b.graph
+                    .node_weights()
+                    .any(|n| decoder_helpers::called_helper(&n.call, g))
             })
-        });
+    });
+    let json_locals = helper_calls
+        || im.values().any(|p| p == "encoding/json")
+            && bodies.iter().any(|body| {
+                body.graph.node_weights().any(|info| {
+                    info.call
+                        .callee
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(".Decode"))
+                })
+            });
     let method_names: std::collections::HashSet<String> = summaries
         .keys()
         .filter(|key| !key.container.is_empty())

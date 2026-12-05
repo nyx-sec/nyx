@@ -696,3 +696,66 @@ func (c *Catalog) Lookup(in string) (Choice,error) {
     );
     check(&format!("\u{feff}//go:build cgo\n\n{provider}"), 1);
 }
+
+#[test]
+fn go_decoder_helper_keeps_writes_scoped_to_serialized_fields() {
+    let _guard = lock();
+    let project = Project::empty();
+    project.write("go.mod", "module preview.local\n\ngo 1.22\n");
+    let handler = r#"package preview
+import "net/http"
+type Link struct { Target string; Ignored string `json:"-"`; private string }
+func preview(w http.ResponseWriter, req *http.Request) {
+    var next Link
+    if err := fill(req, &next); err != nil { return }
+    http.Redirect(w, req, next.Target, 302)
+    http.Redirect(w, req, next.Ignored, 302)
+    http.Redirect(w, req, next.private, 302)
+}
+"#;
+    let helper = r#"package preview
+import ("encoding/json"; "net/http")
+func fill(req *http.Request, out any) error {
+    reader := json.NewDecoder(req.Body)
+    return reader.Decode(out)
+}
+"#;
+    project.write("handler.go", handler);
+    let mut cfg = test_config(AnalysisMode::Full);
+    cfg.scanner.verify = false;
+    let check = |text: &str, lines: &[usize]| {
+        project.write("helper.go", text);
+        let indexed = scan_with_index_parallel(
+            "decoder",
+            Indexer::init(&project.db).unwrap(),
+            &cfg,
+            false,
+            &project.root,
+        )
+        .unwrap();
+        let full = nyx_scanner::scan_no_index(&project.root, &cfg).unwrap();
+        assert_same(&full, &indexed, &project.root, "Go helper output fields");
+        let mut found: Vec<_> = full
+            .iter()
+            .filter(|d| d.id.starts_with("taint-open-redirect"))
+            .map(|d| d.line)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, lines);
+    };
+    check(helper, &[7]);
+    check(&helper.replace("req.Body", "http.NoBody"), &[]);
+    check(helper, &[7]);
+    project.write(
+        "custom.go",
+        "package preview\nfunc (*Link) UnmarshalJSON([]byte) error { return nil }\n",
+    );
+    check(helper, &[]);
+    project.remove("custom.go");
+    check(helper, &[7]);
+    project.write(
+        "handler.go",
+        &handler.replace("var next Link", "req.Body = http.NoBody\n    var next Link"),
+    );
+    check(helper, &[]);
+}
