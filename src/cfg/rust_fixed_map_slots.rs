@@ -25,7 +25,9 @@ fn method<'t, 'c>(call: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str, 
 
 fn literal<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
     let text = node_str(node, code)?;
-    (node.fkind() == "string_literal" && !text.contains('\\')).then_some(text)
+    // Byte and C strings share this node kind. Rust normalizes CRLF before lexing.
+    (node.fkind() == "string_literal" && text.starts_with('"') && !text.contains(['\\', '\r']))
+        .then_some(text)
 }
 
 fn closed_value<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
@@ -87,6 +89,21 @@ pub(super) fn assignment_reads_literal<'a>(stmt: Node, code: &'a [u8]) -> Option
     if block.fkind() != "block"
         || func.fkind() != "function_item"
         || func.parent()?.fkind() != "source_file"
+    {
+        return None;
+    }
+
+    // An item from a statement macro is in scope throughout its block, even
+    // when the invocation follows this lookup. Bound the extra sibling walk.
+    if rust_std_names::map_block_macros()
+        && (block.named_child_count() > 64
+            || children(block).any(|n| {
+                n.fkind() == "macro_invocation"
+                    || n.fkind() == "expression_statement"
+                        && children(n)
+                            .next()
+                            .is_some_and(|e| e.fkind() == "macro_invocation")
+            }))
     {
         return None;
     }

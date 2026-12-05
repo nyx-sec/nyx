@@ -491,6 +491,52 @@ fn rust_fixed_map_lookup_requires_a_literal_at_the_selected_key() {
 }
 
 #[test]
+fn rust_fixed_map_requires_unambiguous_names_and_keys() {
+    let source = r#"use std::collections::HashMap;
+        use std::process::Command;
+        fn lookup(input: String) {
+            let mut slots = HashMap::new();
+            slots.insert("other", input.clone());
+            slots.insert("tag", "atlas".to_string());
+            let picked = slots.get("tag").unwrap();
+            let _ = Command::new(picked).status();
+        }"#;
+    assert!(rust_unguarded_sinks(source.as_bytes()).is_empty());
+
+    // A sibling module's macro can declare a block-local type named HashMap.
+    for place in ["let mut slots", "let _ = Command"] {
+        let scoped = source.replace(place, &format!("bindings::declare!(); {place}"));
+        assert!(!rust_unguarded_sinks(scoped.as_bytes()).is_empty());
+    }
+    // `::HashMap` can name an external crate even with a local type import.
+    let absolute = source.replace("= HashMap::new()", "= ::HashMap::new()");
+    assert!(!rust_unguarded_sinks(absolute.as_bytes()).is_empty());
+    // A custom trait's by-value get method can precede the map's borrowed method.
+    let shadowed = format!("mod core; use core::Pick; {source}");
+    assert!(!rust_unguarded_sinks(shadowed.as_bytes()).is_empty());
+
+    // Byte string keys can coerce to a trait object with custom equality.
+    let bytes = source
+        .replace(
+            "mut slots =",
+            "mut slots: HashMap<&dyn keys::Key, String> =",
+        )
+        .replace(r#""other""#, r#"b"alias""#)
+        .replace(r#""tag""#, r#"b"label""#)
+        .replace(
+            "let picked",
+            r#"slots.insert(b"other", input.clone()); let picked"#,
+        );
+    assert!(!rust_unguarded_sinks(bytes.as_bytes()).is_empty());
+
+    let mixed_endings = source.replace("tag", "tag\nkey").replace(
+        "let picked",
+        "slots.insert(\"tag\r\nkey\", input.clone()); let picked",
+    );
+    assert!(!rust_unguarded_sinks(mixed_endings.as_bytes()).is_empty());
+}
+
+#[test]
 fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
     // `Stdio` in `Stdio::piped()` and `to_string` in `"uptime".to_string()`
     // are recorded as uses, but they name a constant stream selector and a
