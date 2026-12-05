@@ -154,8 +154,19 @@ pub struct PythonLdapSearch {
     pub arguments_unknown: bool,
 }
 
+/// Contiguous CFG node ranges emitted while lowering the two arms of an if.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IfArms {
+    pub then_start: u32,
+    pub else_start: u32,
+    pub end: u32,
+    pub unless: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
     pub call: CallMeta,
     pub taint: TaintMeta,

@@ -3307,6 +3307,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)
@@ -3466,6 +3467,7 @@ pub(in crate::cfg) fn push_node<'a>(
             None
         },
         match_guard_alias: None,
+        if_arms: None,
         is_ternary_condition: false,
         index_read_key: if rmw.is_none() {
             plain_index_read_key(ast, code)

@@ -1085,6 +1085,132 @@ fn forward_reach(cfg: &crate::cfg::Cfg, seeds: Vec<NodeIndex>) -> HashSet<NodeIn
     visited
 }
 
+/// Follow the error arm to its actual continuation. A returning success arm has
+/// no common successor with it, and a success-only else can contain its own sinks.
+fn error_fallthrough(
+    cfg: &crate::cfg::Cfg,
+    idx: NodeIndex,
+    error_edge: EdgeKind,
+    join: impl FnOnce() -> Option<NodeIndex>,
+    calls: &LocalCalls,
+) -> Option<(Vec<NodeIndex>, HashSet<String>)> {
+    if let Some(arms) = cfg[idx].if_arms.as_ref() {
+        let end = arms.end as usize;
+        let then = arms.then_start as usize..arms.else_start as usize;
+        let otherwise = arms.else_start as usize..end;
+        let range = if (error_edge == EdgeKind::True) != arms.unless {
+            then
+        } else {
+            otherwise
+        };
+        let mut visit = Vec::new();
+        let mut after = Vec::new();
+        if range.is_empty() {
+            // An empty arm leaves a condition operand on the frontier. For a
+            // short-circuit test it may be a later operand of the same if.
+            for operand in idx.index()..arms.then_start as usize {
+                after.extend(
+                    cfg.edges(NodeIndex::new(operand))
+                        .filter(|edge| {
+                            *edge.weight() == EdgeKind::Seq && edge.target().index() >= end
+                        })
+                        .map(|edge| edge.target()),
+                );
+            }
+        } else {
+            visit.push(NodeIndex::new(range.start));
+        }
+        let mut visited = HashSet::new();
+        let mut recovered = HashSet::new();
+        let mut cut = false;
+        while let Some(n) = visit.pop() {
+            if !visited.insert(n) {
+                continue;
+            }
+            let info = &cfg[n];
+            if matches!(
+                info.kind,
+                StmtKind::Return | StmtKind::Break | StmtKind::Continue | StmtKind::Throw
+            ) || call_never_returns(info)
+                || calls.calls_noreturn(info)
+            {
+                continue;
+            }
+            recovered.extend(
+                info.taint
+                    .defines
+                    .iter()
+                    .chain(&info.taint.extra_defines)
+                    .cloned(),
+            );
+            let mut edges = cfg.edges(n).peekable();
+            if edges.peek().is_none()
+                && info.kind == StmtKind::Call
+                && calls.calls_returning_local(info)
+            {
+                cut = true;
+            }
+            for edge in
+                edges.filter(|edge| !matches!(edge.weight(), EdgeKind::Back | EdgeKind::Exception))
+            {
+                let target = edge.target();
+                if range.contains(&target.index()) {
+                    visit.push(target);
+                } else if target.index() >= end {
+                    after.push(target);
+                }
+            }
+        }
+        if cut {
+            // A returning local call cut by name has no outgoing CFG edge.
+            // Recover post-if calls from the other path, excluding its body.
+            let success = cfg
+                .edges(idx)
+                .filter(|edge| {
+                    *edge.weight() != error_edge
+                        && !matches!(edge.weight(), EdgeKind::Back | EdgeKind::Exception)
+                })
+                .map(|edge| edge.target())
+                .collect();
+            let mut sinks = collect_calls_from(cfg, after);
+            sinks.extend(
+                collect_calls_from(cfg, success)
+                    .into_iter()
+                    .filter(|n| n.index() >= end),
+            );
+            sinks.sort_unstable();
+            sinks.dedup();
+            return Some((sinks, recovered));
+        }
+        return (!after.is_empty()).then(|| (collect_calls_from(cfg, after), recovered));
+    }
+    // Synthetic condition nodes and hand-built graphs have no statement arms.
+    let join = join();
+    #[cfg(feature = "dynamic")]
+    let post = {
+        if error_branch_terminates(cfg, idx, error_edge, join, calls) {
+            return None;
+        }
+        if error_edge == EdgeKind::False {
+            collect_calls_from(cfg, vec![join?])
+        } else {
+            find_post_if_sinks(cfg, idx)
+        }
+    };
+    #[cfg(not(feature = "dynamic"))]
+    let post = {
+        let end = error_branch_end(cfg, idx, error_edge, join, calls);
+        if end == BranchEnd::Terminates {
+            return None;
+        }
+        find_post_if_sinks(cfg, idx, error_edge, end)
+    };
+    Some((
+        post,
+        collect_error_branch_defines(cfg, idx, error_edge, join),
+    ))
+}
+
 /// Sink and call nodes reachable from `seeds`, not following loop back
 /// edges or exception edges.
 fn collect_calls_from(cfg: &crate::cfg::Cfg, seeds: Vec<NodeIndex>) -> Vec<NodeIndex> {
@@ -1209,7 +1335,7 @@ impl CfgAnalysis for IncompleteErrorHandling {
         // Post-dominators bound both the error-branch termination walk and
         // the recovery-idiom walk; compute once per CFG rather than once per
         // error check.
-        let post_doms = super::dominators::compute_post_dominators(ctx.cfg);
+        let mut post_doms = None;
 
         // Names this body binds, which shadow the file's helpers; computed
         // on the first error check.
@@ -1259,9 +1385,12 @@ impl CfgAnalysis for IncompleteErrorHandling {
                 continue;
             }
 
-            let join = post_doms
-                .as_ref()
-                .and_then(|pd| pd.immediate_dominator(idx));
+            let join = || {
+                post_doms
+                    .get_or_insert_with(|| super::dominators::compute_post_dominators(ctx.cfg))
+                    .as_ref()
+                    .and_then(|pd| pd.immediate_dominator(idx))
+            };
 
             // Success check (`if err == nil { use(v) }`, `if (err ===
             // null)`): the TRUE branch is the happy path and the error path
@@ -1291,28 +1420,12 @@ impl CfgAnalysis for IncompleteErrorHandling {
                 EdgeKind::True
             };
 
-            // Check: does the error branch terminate?
             let bound = bound_names.get_or_insert_with(|| helper_shadowing_names(ctx));
-            if error_branch_terminates(
-                ctx.cfg,
-                idx,
-                error_edge,
-                join,
-                &LocalCalls::of_body(ctx, bound),
-            ) {
+            let calls = LocalCalls::of_body(ctx, bound);
+            let Some((post_sinks, recovered)) =
+                error_fallthrough(ctx.cfg, idx, error_edge, join, &calls)
+            else {
                 continue;
-            }
-
-            // Check: are there dangerous calls/sinks after this error check?
-            // For a success check the FALSE edge runs through the error
-            // handler itself, so start from the join instead.
-            let post_sinks = if success_check {
-                match join {
-                    Some(j) => collect_calls_from(ctx.cfg, vec![j]),
-                    None => continue,
-                }
-            } else {
-                find_post_if_sinks(ctx.cfg, idx)
             };
             let dangerous: Vec<NodeIndex> = post_sinks
                 .iter()
@@ -1333,7 +1446,6 @@ impl CfgAnalysis for IncompleteErrorHandling {
             // consumes a recovered variable — a sink reading a
             // non-recovered failed value (`if err != nil { log(err) };
             // sink(failed)`) still fires.
-            let recovered = collect_error_branch_defines(ctx.cfg, idx, error_edge, join);
             if !recovered.is_empty()
                 && dangerous
                     .iter()
@@ -1415,12 +1527,14 @@ impl CfgAnalysis for IncompleteErrorHandling {
                 continue;
             }
 
-            let join = post_doms
-                .get_or_insert_with(|| {
-                    super::dominators::compute_post_dominators_with_dead_ends(ctx.cfg)
-                })
-                .as_ref()
-                .and_then(|pd| pd.immediate_dominator(idx));
+            let join = || {
+                post_doms
+                    .get_or_insert_with(|| {
+                        super::dominators::compute_post_dominators_with_dead_ends(ctx.cfg)
+                    })
+                    .as_ref()
+                    .and_then(|pd| pd.immediate_dominator(idx))
+            };
 
             // Success check (`if err == nil { use(v) }`, `if (err ===
             // null)`): the TRUE branch is the happy path and the error path
@@ -1450,16 +1564,13 @@ impl CfgAnalysis for IncompleteErrorHandling {
                 EdgeKind::True
             };
 
-            // Check: does the error branch terminate?
             let bound = bound_names.get_or_insert_with(|| helper_shadowing_names(ctx));
             let calls = LocalCalls::of_body(ctx, bound);
-            let error_end = error_branch_end(ctx.cfg, idx, error_edge, join, &calls);
-            if error_end == BranchEnd::Terminates {
+            let Some((post_sinks, recovered)) =
+                error_fallthrough(ctx.cfg, idx, error_edge, join, &calls)
+            else {
                 continue;
-            }
-
-            // Check: are there dangerous calls/sinks after this error check?
-            let post_sinks = find_post_if_sinks(ctx.cfg, idx, error_edge, error_end);
+            };
             let dangerous: Vec<NodeIndex> = post_sinks
                 .iter()
                 .copied()
@@ -1479,7 +1590,6 @@ impl CfgAnalysis for IncompleteErrorHandling {
             // consumes a recovered variable - a sink reading a
             // non-recovered failed value (`if err != nil { log(err) };
             // sink(failed)`) still fires.
-            let recovered = collect_error_branch_defines(ctx.cfg, idx, error_edge, join);
             if !recovered.is_empty()
                 && dangerous
                     .iter()

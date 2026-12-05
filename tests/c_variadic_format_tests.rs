@@ -193,12 +193,37 @@ void report(const char *err, va_list ap) {
     va_end(ap);
 }
 void format_after(int err, const char *text, va_list ap) {
-    if (err) { fputc('?', stderr); }
+    if (err) { fputc('?', stderr); } // fallthrough
     vfprintf(stderr, text, ap);
 }
 void compound_after(int err, const char *text, va_list ap) {
-    if (err && text) { fputc('?', stderr); }
+    if (err && text) { fputc('?', stderr); } // fallthrough
     vfprintf(stderr, text, ap);
+}
+
+void success_body_only(int err, int flag, const char *text, va_list ap) {
+    if (err && flag) { fputc('?', stderr); }
+    else { vfprintf(stderr, text, ap); }
+}
+
+void only_error_continues(int err, const char *text, va_list ap) {
+    if (err) { fputc('?', stderr); } // fallthrough
+    else { return; }
+    vfprintf(stderr, text, ap);
+    return;
+}
+
+void empty_error_arm(int err, int flag, const char *text, va_list ap) {
+    if (err && flag) {} // fallthrough
+    else { return; }
+    vfprintf(stderr, text, ap);
+}
+
+void nested_error(int err, int error, const char *text, va_list ap) {
+    if (err) {
+        if (error) { fputc('?', stderr); } // fallthrough
+        vfprintf(stderr, text, ap);
+    }
 }
 "#;
     let directory = tempfile::tempdir().unwrap();
@@ -209,5 +234,11 @@ void compound_after(int err, const char *text, va_list ap) {
         .filter(|d| d.id == "cfg-error-fallthrough")
         .map(|d| d.line)
         .collect();
-    assert_eq!(lines, BTreeSet::from([8, 12]));
+    let expected = code
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("// fallthrough"))
+        .map(|(i, _)| i + 1)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(lines, expected);
 }
