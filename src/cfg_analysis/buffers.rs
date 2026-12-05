@@ -41,7 +41,7 @@ use crate::cfg::{BodyCfg, BodyKind, Cfg};
 use crate::patterns::Severity;
 use crate::ssa::{SsaBlock, SsaBody, SsaInst, SsaOp, SsaValue, Terminator};
 use crate::symbol::Lang;
-use lengths::{Lengths, Scope, Width};
+use lengths::{FileNames, Lengths, Scope, Width};
 use petgraph::graph::NodeIndex;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -207,21 +207,9 @@ fn copy_fn(name: &str) -> Option<&'static CopyFn> {
 /// Name a call expression calls: a plain identifier, or the last segment of
 /// a `std::` qualified name.
 fn callee_name<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
-    let f = call.child_by_field_name("function")?;
-    match f.kind() {
-        "identifier" => f.utf8_text(code).ok(),
-        "qualified_identifier" => {
-            let scope = f.child_by_field_name("scope")?.utf8_text(code).ok()?;
-            if scope != "std" {
-                return None;
-            }
-            let name = f.child_by_field_name("name")?;
-            (name.kind() == "identifier")
-                .then(|| name.utf8_text(code).ok())
-                .flatten()
-        }
-        _ => None,
-    }
+    crate::cfg::c_library_identifier(call, code)?
+        .utf8_text(code)
+        .ok()
 }
 
 fn call_args(call: Node) -> Vec<Node> {
@@ -517,12 +505,19 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 if !inner_is_name || self.has_storage_class(d.decl, &["extern"]) {
                     return LocalShape::Other;
                 }
-                let len = decl
-                    .child_by_field_name("size")
-                    .and_then(|s| self.eval(s))
-                    .filter(|q| q.unit.is_none())
-                    .and_then(|q| q.exact())
-                    .filter(|n| *n > 0);
+                let len = match decl.child_by_field_name("size") {
+                    Some(size) => self
+                        .eval(size)
+                        .filter(|q| q.unit.is_none())
+                        .and_then(|q| q.exact())
+                        .filter(|n| *n > 0),
+                    None => d
+                        .declarator
+                        .child_by_field_name("value")
+                        .and_then(|init| crate::cfg::c_string_literal(init, self.code))
+                        .filter(|s| Width::of(&base) == Some(Width::of_literal(s)))
+                        .map(|s| s.size),
+                };
                 match len {
                     Some(len) => LocalShape::Array { elem: base, len },
                     None => LocalShape::Other,
@@ -700,8 +695,7 @@ struct HiddenWrites<'t, 'c> {
     /// Names whose address is taken or that a C++ reference binds.
     aliased: HashSet<String>,
     /// Calls passing a name bare, with their callee.  A C++ reference
-    /// parameter or a C macro can rebind the name.  Library functions that
-    /// take pointers by value are left out.
+    /// parameter or a C macro can rebind the name.
     calls: Vec<(Node<'t>, &'c str, Vec<String>)>,
     /// Function-like macros the function body defines.
     local_macros: HashSet<&'c str>,
@@ -783,22 +777,15 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                 }
                 "lambda_expression" => out.has_lambda = true,
                 "call_expression" => {
-                    let callee = callee_name(n, code);
-                    let library = callee.is_some_and(|c| {
-                        copy_fn(c).is_some()
-                            || allocator_size_args(c).is_some()
-                            || is_c_library_reader(c)
-                    });
-                    if !library {
-                        let names: Vec<String> = call_args(n)
-                            .into_iter()
-                            .map(strip_parens)
-                            .filter(|a| a.kind() == "identifier")
-                            .map(text)
-                            .collect();
-                        if !names.is_empty() {
-                            out.calls.push((n, callee.unwrap_or(""), names));
-                        }
+                    let names: Vec<String> = call_args(n)
+                        .into_iter()
+                        .map(strip_parens)
+                        .filter(|a| a.kind() == "identifier")
+                        .map(text)
+                        .collect();
+                    if !names.is_empty() {
+                        out.calls
+                            .push((n, callee_name(n, code).unwrap_or(""), names));
                     }
                 }
                 _ => {}
@@ -825,13 +812,21 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
 
     /// Whether `name`, read at `at`, may hold a value its SSA definitions do
     /// not show.
-    fn may_change(&self, name: &str, at: Node) -> bool {
+    fn may_change(&self, name: &str, at: Node, lengths: &Lengths<'_, 't, 'c>) -> bool {
         self.has_lambda
             || self.aliased.contains(name)
             || self.calls.iter().any(|(call, callee, names)| {
                 names.iter().any(|n| n == name)
-                    && (call.start_byte() < at.start_byte() || shares_loop(*call, at))
+                    // A copy reads its own pointer argument before the call.
+                    // A different call in this loop may have run on an earlier iteration.
+                    && (call.end_byte() <= at.start_byte()
+                        || (shares_loop(*call, at)
+                            && !call_args(*call).iter().any(|arg| strip_parens(*arg).id() == at.id())))
                     && self.call_may_rebind(callee)
+                    && !((copy_fn(callee).is_some()
+                        || allocator_size_args(callee).is_some()
+                        || is_c_library_reader(callee))
+                        && lengths.library_call(self.root, *call, callee))
             })
     }
 
@@ -1017,7 +1012,7 @@ struct BodyFacts<'a, 't, 'c> {
     /// Per name, whether the SSA form has a definition for each statement
     /// that rebinds it.
     seen_writes: std::cell::RefCell<HashMap<String, bool>>,
-    lengths: Lengths<'t, 'c>,
+    lengths: Lengths<'a, 't, 'c>,
 }
 
 /// Values a walk over the definitions of one variable visits before it
@@ -1029,10 +1024,11 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
         body: &'a BodyCfg,
         ssa: &'a SsaBody,
         fn_body: Node<'t>,
-        root: Node<'t>,
-        code: &'c [u8],
-        lang: Lang,
+        file: &'a BufferFile<'t, 'c>,
     ) -> Self {
+        let BufferFile {
+            root, code, lang, ..
+        } = *file;
         BodyFacts {
             cfg: &body.graph,
             entry: body.entry,
@@ -1046,7 +1042,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
             root,
             cache: HashMap::new(),
             seen_writes: std::cell::RefCell::new(HashMap::new()),
-            lengths: Lengths::new(fn_body, code),
+            lengths: Lengths::new(fn_body, code, &file.names),
         }
     }
 
@@ -1185,7 +1181,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     /// and every statement rebinding it lowered to a definition at the CFG
     /// node holding it.
     fn follows_ssa(&self, name: &str, decl: LocalDecl<'t>, at: Node) -> bool {
-        if self.syn.is_static_or_extern(decl.decl) || self.hidden.may_change(name, at) {
+        if self.syn.is_static_or_extern(decl.decl)
+            || self.hidden.may_change(name, at, &self.lengths)
+        {
             return false;
         }
         if let Some(seen) = self.seen_writes.borrow().get(name) {
@@ -1521,6 +1519,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 let Some(idx) = allocator_size_args(callee) else {
                     return top;
                 };
+                if !self.lengths.library_call(self.root, v, callee) {
+                    return top;
+                }
                 let args = call_args(v);
                 let mut total: Option<Quantity> = None;
                 for i in idx {
@@ -1646,7 +1647,7 @@ fn lang_ok(lang: Lang) -> bool {
 }
 
 /// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
+fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
     let mut calls = Vec::new();
     let mut loops = Vec::new();
     let mut subtracts_literal = false;
@@ -1655,7 +1656,10 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bo
         match n.kind() {
             "lambda_expression" => continue,
             "call_expression" => {
-                if callee_name(n, code).and_then(copy_fn).is_some() {
+                if callee_name(n, code).is_some_and(|name| {
+                    copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat")
+                }) && evaluated_copy(n, code, lang)
+                {
                     calls.push(n);
                 }
             }
@@ -1675,6 +1679,32 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bo
     calls.sort_by_key(|n| n.start_byte());
     loops.sort_by_key(|n| n.start_byte());
     (calls, loops, subtracts_literal)
+}
+
+/// Type inquiries do not call a copy appearing in their operand. A C
+/// variably modified type can still evaluate its array bound.
+fn evaluated_copy(call: Node, code: &[u8], lang: Lang) -> bool {
+    let mut in_array_bound = false;
+    let mut parent = call.parent();
+    while let Some(n) = parent {
+        if n.kind().ends_with("_statement") || n.kind() == "function_definition" {
+            break;
+        }
+        if lang == Lang::C && matches!(n.kind(), "array_declarator" | "abstract_array_declarator") {
+            in_array_bound = true;
+        }
+        if !in_array_bound
+            && (crate::cfg::is_c_unevaluated_operand(n, code)
+                || (lang == Lang::Cpp
+                    && (matches!(n.kind(), "noexcept" | "requires_expression")
+                        || (n.kind() == "call_expression"
+                            && callee_name(n, code) == Some("noexcept")))))
+        {
+            return false;
+        }
+        parent = n.parent();
+    }
+    true
 }
 
 fn finding(
@@ -1699,13 +1729,39 @@ fn finding(
 /// Bounded copies and counted loop writes of `body` that write past the
 /// proven capacity of their destination.
 pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgFinding> {
+    findings_in_file(body, &BufferFile::new(root, code, lang))
+}
+
+/// File-wide declarations used by the per-body C and C++ buffer analysis.
+pub(crate) struct BufferFile<'t, 'c> {
+    root: Node<'t>,
+    code: &'c [u8],
+    lang: Lang,
+    names: std::cell::OnceCell<FileNames<'t, 'c>>,
+}
+
+impl<'t, 'c> BufferFile<'t, 'c> {
+    pub(crate) fn new(root: Node<'t>, code: &'c [u8], lang: Lang) -> Self {
+        Self {
+            root,
+            code,
+            lang,
+            names: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+pub(crate) fn findings_in_file(body: &BodyCfg, file: &BufferFile) -> Vec<CfgFinding> {
+    let BufferFile {
+        root, code, lang, ..
+    } = *file;
     if !lang_ok(lang) {
         return Vec::new();
     }
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops, subtracts_literal) = collect(fn_body, code);
+    let (calls, loops, subtracts_literal) = collect(fn_body, code, lang);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {
@@ -1718,6 +1774,12 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let calls: Vec<Node> = calls
         .into_iter()
         .filter(|c| {
+            if matches!(callee_name(*c, code), Some("wcscpy" | "wcscat")) {
+                return call_args(*c).first().is_some_and(|dest| {
+                    strip_parens(*dest).kind() == "identifier"
+                        && syn.element_unit(*dest) == Some(Unit::of_type("wchar_t"))
+                });
+            }
             copy_call(&syn, *c).is_some_and(|(dest, bound, spec)| {
                 syn.eval(bound)
                     .and_then(|q| q.as_size(&copy_unit(&syn, dest, spec)))
@@ -1748,7 +1810,7 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let Some(ssa) = super::go_values::lower_unpropagated(body) else {
         return Vec::new();
     };
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, file);
     let mut out = Vec::new();
     for call in calls {
         if let Some(f) = check_call(&mut facts, call) {
@@ -1857,6 +1919,9 @@ fn copy_unit(syn: &FnSyntax, dest: Node, spec: &CopyFn) -> Unit {
 
 fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<CfgFinding> {
     let name = callee_name(call, facts.syn.code)?;
+    if matches!(name, "wcscpy" | "wcscat") {
+        return check_wide_string_copy(facts, call, name);
+    }
     let (dest, bound, spec) = copy_call(&facts.syn, call)?;
     let unit = copy_unit(&facts.syn, dest, spec);
     if facts.syn.eval(bound).is_none()
@@ -1899,6 +1964,56 @@ fn check_call<'t>(facts: &mut BodyFacts<'_, 't, '_>, call: Node<'t>) -> Option<C
         node,
         confidence,
         message,
+    ))
+}
+
+/// An unbounded wide-string operation writes both the source and the final NUL.
+/// For concatenation the destination already holds a prefix. Compare the
+/// shortest possible result with the destination's capacity in wide elements.
+fn check_wide_string_copy<'t>(
+    facts: &mut BodyFacts<'_, 't, '_>,
+    call: Node<'t>,
+    name: &str,
+) -> Option<CfgFinding> {
+    let args = call_args(call);
+    let &[dest, src] = args.as_slice() else {
+        return None;
+    };
+    if !facts.lengths.unshadowed_call(facts.root, call, name)
+        || facts
+            .lengths
+            .redefined_unless(facts.root, call, name, |_| false)
+    {
+        return None;
+    }
+    let min_length = |value| {
+        let (length, initialized) = facts
+            .lengths
+            .source(facts.scope(), value, Width::Wide)?
+            .bounded()?;
+        initialized.then_some(length.lo).flatten()
+    };
+    let prefix = if name == "wcscat" {
+        min_length(dest)?
+    } else {
+        0
+    };
+    let count = prefix.checked_add(min_length(src)?)?.checked_add(1)?;
+    let need = Size::exact(Unit::of_type("wchar_t"), count)?;
+    let node = facts.node_covering(call)?;
+    let capacity = facts.extent_at(node, dest);
+    if !capacity.some_definition_too_small(&need) {
+        return None;
+    }
+    let smallest = capacity.smallest()?;
+    let destination = facts.syn.text(dest);
+    Some(finding(
+        (call.start_byte(), call.end_byte()),
+        node,
+        Confidence::High,
+        format!(
+            "{name} needs at least {need} including the terminator, but `{destination}` can point to a buffer of {smallest}"
+        ),
     ))
 }
 
@@ -2291,7 +2406,8 @@ pub fn string_copy_fits(
     if !super::go_values::branches_folded_on_literals_only(&body.graph, &ssa) {
         return false;
     }
-    let mut facts = BodyFacts::new(body, &ssa, fn_body, root, code, lang);
+    let file = BufferFile::new(root, code, lang);
+    let mut facts = BodyFacts::new(body, &ssa, fn_body, &file);
     let Some(node) = facts.node_covering(call) else {
         return false;
     };
