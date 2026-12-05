@@ -453,7 +453,10 @@ impl Builder<'_> {
         let callee = call_ident_of(call, self.lang, self.code).unwrap_or_default();
         let mut label_source = Cap::empty();
         let mut label_strip = Cap::empty();
-        let mut label_sink = self.lang == "go" && super::imports::go_websocket_gate(call).is_some();
+        let mut label_sink = (self.lang == "go"
+            && super::imports::go_websocket_gate(call).is_some())
+            || (matches!(self.lang, "javascript" | "typescript" | "tsx")
+                && super::js_template_compilers::gate(call).is_some());
         let mut labelled = false;
         if matches!(self.lang, "javascript" | "typescript" | "tsx")
             && super::js_html_sanitizers::is_default_policy_call((

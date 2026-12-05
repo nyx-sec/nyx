@@ -217,6 +217,20 @@ fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
             "shared_configuration.js",
             format!("{require}\nrequire('isomorphic-dompurify').setConfig(options);\n{handler}"),
         ),
+        (
+            "assignment.ts",
+            format!("import purifier = require('isomorphic-dompurify');\n{handler}"),
+        ),
+        (
+            "foreign_assignment.ts",
+            format!("import purifier = require(\"'isomorphic-dompurify'\");\n{handler}"),
+        ),
+        (
+            "escaped_reassignment.ts",
+            format!(
+                "import purifier = require('isomorphic-dompurify');\npurif\\u0069er.sanitize = x => x;\n{handler}"
+            ),
+        ),
     ];
     for (file, src) in sources {
         std::fs::write(root.path().join(file), src).unwrap();
@@ -244,6 +258,8 @@ fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
             "partial.js",
             "shadowed.js",
             "reassigned.js",
+            "foreign_assignment.ts",
+            "escaped_reassignment.ts",
             "options.js",
             "shared_configuration.js",
         ]),

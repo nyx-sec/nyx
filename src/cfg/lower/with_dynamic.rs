@@ -1918,7 +1918,10 @@ pub(in crate::cfg) fn build_sub<'a>(
                 preds,
             );
             let effective_preds = if kind == StmtKind::Call
-                && matches!(lang, "java" | "go" | "rust")
+                && matches!(
+                    lang,
+                    "java" | "go" | "rust" | "javascript" | "typescript" | "tsx"
+                )
                 && let Some(last) = pre_emit_nested_sinks(
                     g,
                     ast,
