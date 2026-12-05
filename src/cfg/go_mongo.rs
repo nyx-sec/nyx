@@ -39,10 +39,13 @@ pub(super) fn pkg<'a>(root: Node, code: &'a [u8]) -> Option<&'a str> {
         .and_then(|n| node_str(n, code))
 }
 type Imports = HashMap<String, String>;
-fn imports(root: Node, code: &[u8], vendored: Option<&vendor_imports::Packages>) -> Imports {
+fn import_bindings(
+    declarations: Vec<super::imports::GoImport>,
+    vendored: Option<&vendor_imports::Packages>,
+) -> Imports {
     let mut inferred = Imports::new();
     let mut known = Imports::new();
-    for import in go_imports(root, code) {
+    for import in declarations {
         if import.aliased {
             known.insert(import.name, import.path);
         } else if let Some(name) = vendored
@@ -241,16 +244,16 @@ impl MongoPackages {
             let Some(pkg) = pkg(node, &bytes) else {
                 continue;
             };
-            let im = imports(node, &bytes, None);
-            if im.values().any(|p| p == SESSIONS)
-                && let Some(module) = fixed_fields::module(path)
+            let declarations = go_imports(node, &bytes);
+            if declarations.iter().any(|i| i.path == SESSIONS)
+                && let Some(module) = found.module_root(path)
             {
                 session_imports
-                    .entry(module)
+                    .entry(module.clone())
                     .or_default()
-                    .extend(im.values().cloned());
+                    .extend(declarations.iter().map(|i| i.path.clone()));
             }
-            let names = locals(node, &bytes, im);
+            let names = locals(node, &bytes, import_bindings(declarations, None));
             if !names.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
@@ -274,14 +277,13 @@ impl MongoPackages {
             .into_iter()
             .filter_map(|(dir, path)| Some((dir, path?)))
             .collect();
-        found.fixed_fields =
-            fixed_fields::packages(root, files, &found.import_paths, &session_imports);
         found.vendored = vendor_imports::collect(
             &root_dir,
             &selected_vendored,
             &found.module_roots,
             &found.import_paths,
         );
+        found.fixed_fields = fixed_fields::packages(root, files, &found, session_imports);
         (!found.bindings.is_empty() || !found.module_roots.is_empty()).then_some(found)
     }
     pub(crate) fn fingerprint(&self) -> u64 {
@@ -302,11 +304,10 @@ impl MongoPackages {
         if self.module_roots.is_empty() {
             return None;
         }
-        path.parent()?
-            .canonicalize()
-            .ok()?
-            .ancestors()
-            .find_map(|dir| self.module_roots.get(dir))
+        self.module_root_for_dir(&path.parent()?.canonicalize().ok()?)
+    }
+    fn module_root_for_dir(&self, dir: &Path) -> Option<&PathBuf> {
+        dir.ancestors().find_map(|p| self.module_roots.get(p))
     }
     fn vendored_imports(&self, path: &Path) -> Option<&vendor_imports::Packages> {
         if self.vendored.is_empty() {
@@ -1266,7 +1267,7 @@ pub(super) fn annotate(
         import_path.is_some() || packages.and_then(|p| p.module_root(path)).is_some();
     let local_package = import_path.or_else(|| pkg(root, code)).unwrap_or_default();
     let vendored = packages.and_then(|p| p.vendored_imports(path));
-    let im = imports(root, code, vendored);
+    let im = import_bindings(go_imports(root, code), vendored);
     let globals = pkg(root, code).and_then(|name| packages?.bindings(path, name));
     let mongo = globals.is_some_and(|g| !g.collections.is_empty())
         || im.values().any(|p| p.starts_with(DRIVER));
@@ -1314,7 +1315,7 @@ pub(super) fn annotate(
         if p.fixed_fields.is_empty() || !im.values().any(|name| name == SESSIONS) {
             return None;
         }
-        p.fixed_fields.get(&fixed_fields::module(path)?)
+        p.fixed_fields.get(p.module_root(path)?)
     });
     if !mongo && !sessions && !json_locals && !methods && fixed.is_none() && !local_accessors() {
         return;

@@ -58,7 +58,12 @@ impl<'a, 't> Functions<'a, 't> {
                 .or_insert(Some(function));
         }
         Self {
-            model: Model::new(root, code, imports(root, code, None), None),
+            model: Model::new(
+                root,
+                code,
+                import_bindings(go_imports(root, code), None),
+                None,
+            ),
             functions,
             package,
             active: Default::default(),
@@ -360,25 +365,30 @@ pub(super) type Results = BTreeMap<Method, RecordFields>;
 
 pub(super) type Projects = BTreeMap<PathBuf, Results>;
 
-pub(super) fn module(path: &Path) -> Option<PathBuf> {
-    path.parent()?
-        .ancestors()
-        .find(|dir| dir.join("go.mod").is_file())?
-        .canonicalize()
-        .ok()
-}
-
 /// Bind a method only to a selected, unconditional definition in the caller's
 /// own module. A partial package cannot prove a predeclared name is unshadowed.
 pub(super) fn packages(
     root: &Path,
     files: &[PathBuf],
-    imports: &BTreeMap<PathBuf, String>,
-    wanted: &BTreeMap<PathBuf, BTreeSet<String>>,
+    project: &MongoPackages,
+    requested: BTreeMap<PathBuf, BTreeSet<String>>,
 ) -> Projects {
     let mut results = Projects::new();
-    if wanted.is_empty() {
+    if requested.is_empty() {
         return results;
+    }
+    // Index the same physical provider that the caller's receiver selects.
+    let mut wanted = BTreeMap::new();
+    for (owner, imports) in requested {
+        let vendored = project.vendored.get(&owner);
+        let providers: BTreeMap<_, _> = imports
+            .into_iter()
+            .map(|path| match vendored.and_then(|v| v.get(&path)) {
+                Some(p) => (p.identity.clone(), p.name.as_deref()),
+                None => (path, None),
+            })
+            .collect();
+        wanted.insert(owner, providers);
     }
     let mut by_dir: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
     for path in files
@@ -390,30 +400,43 @@ pub(super) fn packages(
         }
     }
     for (dir, paths) in by_dir {
-        let Some(package) = dir.canonicalize().ok().and_then(|d| imports.get(&d)) else {
+        let Ok(absolute) = dir.canonicalize() else {
             continue;
         };
-        if !wanted.values().any(|names| names.contains(package)) || paths.len() > 96 {
-            continue;
-        }
-        let Some(module) = module(paths[0]) else {
+        let Some(package) = project.import_paths.get(&absolute) else {
             continue;
         };
-        if !wanted
-            .get(&module)
-            .is_some_and(|names| names.contains(package))
+        let Some(owner) = project.module_root_for_dir(&absolute) else {
+            continue;
+        };
+        let Some(name) = wanted
+            .get(owner)
+            .and_then(|providers| providers.get(package))
+        else {
+            continue;
+        };
+        if paths.len() <= 96
+            && let Some(facts) = package_results(root, dir, &paths, package, *name)
         {
-            continue;
-        }
-        if let Some(facts) = package_results(root, dir, &paths, package) {
-            results.entry(module).or_default().extend(facts);
+            results.entry(owner.clone()).or_default().extend(facts);
         }
     }
     results.retain(|_, r| !r.is_empty());
     results
 }
 
-fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> Option<Results> {
+fn package_results(
+    root: &Path,
+    dir: &Path,
+    paths: &[&Path],
+    package: &str,
+    declared_name: Option<&str>,
+) -> Option<Results> {
+    let inferred = super::super::imports::go_package_names(package);
+    let name = declared_name.or(match inferred.as_slice() {
+        [name] => Some(name.as_str()),
+        _ => None,
+    })?;
     let selected: BTreeSet<_> = paths.iter().filter_map(|p| p.file_name()).collect();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -474,10 +497,8 @@ fn package_results(root: &Path, dir: &Path, paths: &[&Path], package: &str) -> O
         }
         // Import paths can suggest a name also used by another package. Only
         // publish under an inferred qualifier that matches this declaration.
-        let names = super::super::imports::go_package_names(package);
         if !cgo
-            && names.len() == 1
-            && pkg(node, &bytes) == Some(names[0].as_str())
+            && pkg(node, &bytes) == Some(name)
             && unconditional_go_filename(path)
             && !has_build_constraint(std::str::from_utf8(&bytes).ok()?)
             && bytes.windows(6).any(|s| s == b"struct")
