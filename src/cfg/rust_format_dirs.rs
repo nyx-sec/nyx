@@ -209,7 +209,7 @@ fn method<'a, 'c>(node: Node<'a>, code: &'c [u8]) -> Option<(Node<'a>, &'c str, 
     ))
 }
 
-fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
+pub(super) fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
     let (recv, method, _) = method(init, code)?;
     if recv.kind() != "identifier" {
         return None;
@@ -265,4 +265,48 @@ fn accessor(init: Node, code: &[u8]) -> Option<StringAccessor> {
         receiver_type: ty.to_owned(),
         method: method.to_owned(),
     })
+}
+
+/// Resolve inherent methods on a type from this file or an explicitly named
+/// sibling module. A same-name method in another module cannot vouch for the
+/// bytes an unknown `Display` implementation will write.
+pub(crate) fn accessor_returns_string(
+    accessor: &StringAccessor,
+    globals: Option<&crate::summary::GlobalSummaries>,
+    namespace: &str,
+) -> bool {
+    use crate::ssa::type_facts::TypeKind;
+    use std::path::Path;
+    let Some(global) = globals else {
+        return false;
+    };
+    let current = Path::new(namespace);
+    let mut components = accessor.receiver_type.rsplit("::");
+    let Some(owner) = components.next() else {
+        return false;
+    };
+    let qualified = format!("{owner}::{}", accessor.method);
+    let [key] = global.keys_qualified(crate::symbol::Lang::Rust, &qualified) else {
+        return false;
+    };
+    let method_file = Path::new(&key.namespace);
+    let expected_module = match (components.next(), components.next(), components.next()) {
+        (None, None, None) => method_file == current,
+        (Some(module), Some("super"), None)
+            if !matches!(
+                current.file_stem().and_then(|n| n.to_str()),
+                Some("lib" | "main" | "mod")
+            ) =>
+        {
+            current.parent().is_some_and(|dir| {
+                method_file == dir.join(module).with_extension("rs")
+                    || method_file == dir.join(module).join("mod.rs")
+            })
+        }
+        _ => false,
+    };
+    expected_module
+        && global
+            .get_ssa(key)
+            .is_some_and(|s| s.return_type == Some(TypeKind::String))
 }

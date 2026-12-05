@@ -53,6 +53,8 @@ pub enum BodyKind {
 /// Metadata for a single executable body.
 #[derive(Debug, Clone)]
 pub struct BodyMeta {
+    /// Direct request data displayed as a SQL value in this function's result.
+    pub returned_sql_text: Option<Box<crate::cfg::rust_sql_text::ReturnedSqlText>>,
     pub id: BodyId,
     pub kind: BodyKind,
     pub name: Option<String>,

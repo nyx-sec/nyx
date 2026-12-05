@@ -102,6 +102,7 @@ mod rust_receivers;
 mod rust_request;
 mod rust_shell_words;
 pub(crate) mod rust_spawn;
+pub(crate) mod rust_sql_text;
 mod rust_std_names;
 pub mod safe_fields;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
@@ -242,9 +243,9 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore, MatchGuardBindings,
-    MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
-    RhsShape, StmtKind,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore,
+    MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
+    PythonValue, RhsShape, StmtKind,
 };
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
