@@ -72,6 +72,7 @@ fn ssa_field_different_bases_no_alias() {
 
 #[test]
 fn ssa_python_attribute_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 // config.cmd = os.getenv("CMD"); os.system(config.cmd) → finding
     let src = b"import os\n\nclass Config:\n    pass\n\nconfig = Config()\nconfig.cmd = os.getenv(\"CMD\")\nos.system(config.cmd)\n";
@@ -191,6 +192,7 @@ fn rust_struct_literal_with_source_produces_source_caps() {
 
 #[test]
 fn rust_struct_constructor_source_flows_through_format_to_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env;
@@ -264,6 +266,7 @@ let src = br#"
 
 #[test]
 fn ssa_format_macro_propagates_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
         use std::env; use std::process::Command;

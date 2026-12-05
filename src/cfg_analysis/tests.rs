@@ -365,6 +365,7 @@ fn parse_and_analyse_with_ssa<A: CfgAnalysis>(
 
 #[test]
 fn ssa_const_prop_suppresses_sink_on_unused_source() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // rs-safe-003 regression: a tainted source binds a variable that is
     // never used; the sink's arg is a constant reassigned through a local
     // `let`.  SSA const-prop resolves `cmd` to a string literal, so the
@@ -397,6 +398,7 @@ fn ssa_const_prop_suppresses_sink_on_unused_source() {
 
 #[test]
 fn ssa_const_prop_preserves_sink_on_dynamic_source_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Positive case: even with SSA facts available, a sink whose argument
     // flows from a source must still raise the structural finding.
@@ -1692,6 +1694,7 @@ fn chained_rebind_sink_not_suppressed_by_misaligned_syntactic_const() {
 
 #[test]
 fn unguarded_sink_detected() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Sink with no validation, should be flagged
     let src = br#"
@@ -1726,6 +1729,7 @@ fn unguarded_sink_detected() {
 
 #[test]
 fn guarded_sink_with_sanitizer_not_flagged() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Sink with a sanitizer (shell_escape::unix::escape) before it.
     // The label rules in labels/rust.rs recognise this as a Sanitizer(SHELL_ESCAPE),
     // and the dominator check should suppress the "unguarded sink" finding.
@@ -2496,6 +2500,7 @@ fn shortest_distance_basic() {
 
 #[test]
 fn unguarded_sink_source_derived_is_high() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Sink with source-derived arg (env var → Command) in main → should be HIGH
     let src = br#"
@@ -3358,6 +3363,7 @@ int main() {
 
 #[test]
 fn cpp_system_with_getenv_produces_finding() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     let src = br#"
 #include <stdlib.h>
@@ -3645,6 +3651,7 @@ def check():
 
 #[test]
 fn exec_path_guard_suppresses_unguarded_sink() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // resolve_binary(&bin); Command::new(bin); → no finding
     let src = br#"
         use std::process::Command;
@@ -4030,6 +4037,7 @@ def run():
 
 #[test]
 fn js_template_literal_with_interpolation_produces_finding() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // exec(`ls ${dir}`) with interpolation must report
     let src = br#"
@@ -4150,6 +4158,7 @@ function run() {
 
 #[test]
 fn type_facts_suppress_int_typed_shell_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // rs-safe-011 fixture: a u16-typed port (parsed from env) flows into
     // Command::new("listener").arg(port.to_string()).  The taint engine
     // already suppresses the flow via type-aware analysis; the structural
@@ -4183,6 +4192,7 @@ fn type_facts_suppress_int_typed_shell_arg() {
 
 #[test]
 fn type_facts_preserve_untyped_string_shell_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Companion negative test: env::var() flows directly into a Command arg
     // with no int typing.  The sink argument is a String of unknown content,
@@ -4228,6 +4238,7 @@ fn type_facts_preserve_untyped_string_shell_arg() {
 
 #[test]
 fn type_facts_pathbuf_let_annotation_not_suppressed() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
     // Recall counterpart to `type_facts_suppress_int_typed_shell_arg`
     // (deep_engine_fixes #4-deep): a `let p: PathBuf = raw.parse()` binding

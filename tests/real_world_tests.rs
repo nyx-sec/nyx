@@ -19,6 +19,7 @@ mod common;
 
 use common::test_config;
 use nyx_scanner::commands::scan::Diag;
+use nyx_scanner::utils::analysis_options::{self, EnvSourcePolicy};
 use nyx_scanner::utils::config::AnalysisMode;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -120,12 +121,18 @@ struct Fixture {
     name: String,
     /// Path to the source fixture file.
     source_path: PathBuf,
+    /// Source policy declared by this corpus for the fixture.
+    env_sources: Option<EnvSourcePolicy>,
     /// Parsed expectations.
     expectations: RealWorldExpectations,
 }
 
 fn discover_fixtures() -> Vec<Fixture> {
     let base = Path::new(env!("NYX_TEST_DATA_ROOT")).join("tests/fixtures/real_world");
+    let mut policies: BTreeMap<String, EnvSourcePolicy> = serde_json::from_slice(
+        &std::fs::read(base.join("environment_sources.json")).expect("read fixture policies"),
+    )
+    .expect("parse fixture policies");
     let mut fixtures = Vec::new();
 
     let langs = [
@@ -185,12 +192,17 @@ fn discover_fixtures() -> Vec<Fixture> {
                     category: category.to_string(),
                     name: stem.to_string(),
                     source_path,
+                    env_sources: policies.remove(&format!("{lang}/{category}/{stem}")),
                     expectations,
                 });
             }
         }
     }
 
+    assert!(
+        policies.is_empty(),
+        "unknown fixtures in source policies: {policies:?}"
+    );
     // Sort for deterministic ordering.
     fixtures.sort_by(|a, b| {
         a.lang
@@ -588,8 +600,16 @@ fn real_world_fixture_suite() {
         }
     }
 
+    let defaults = analysis_options::current();
     for fixture in &active {
         let fixture_label = format!("{}/{}/{}", fixture.lang, fixture.category, fixture.name);
+        let policy = fixture.env_sources.unwrap_or(defaults.env_sources);
+        if analysis_options::env_source_policy() != policy {
+            analysis_options::reinstall(analysis_options::AnalysisOptions {
+                env_sources: policy,
+                ..defaults
+            });
+        }
 
         for mode_str in &fixture.expectations.modes {
             let mode = resolve_mode(mode_str);
@@ -712,6 +732,8 @@ fn real_world_fixture_suite() {
 
     // Print coverage matrix.
     print_coverage_matrix(fixtures);
+
+    analysis_options::reinstall(defaults);
 
     // Print summary.
     eprintln!("\n────────────────────────────────────────────────────");

@@ -9,6 +9,8 @@
 //!   NYX_BENCH_POSITIVE_ONLY=1
 //!   NYX_BENCH_NEGATIVE_ONLY=1
 //!   NYX_BENCH_TAG=express
+//!
+//! Set NYX_ENV_SOURCES to operator or attacker to override all fixture policies.
 
 mod common;
 
@@ -18,6 +20,7 @@ use nyx_scanner::evidence::Confidence;
 use nyx_scanner::labels::CAP_RULE_REGISTRY;
 use nyx_scanner::patterns::FindingCategory;
 use nyx_scanner::suppress::canonical_rule_id;
+use nyx_scanner::utils::analysis_options::{self, EnvSourcePolicy};
 use nyx_scanner::utils::config::AnalysisMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,6 +35,9 @@ struct GroundTruth {
     #[allow(dead_code)]
     metadata: Metadata,
     cases: Vec<Case>,
+    /// Fixtures whose source models an attacker-controlled process environment.
+    #[serde(default)]
+    environment_sources: BTreeMap<String, EnvSourcePolicy>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +112,7 @@ impl std::fmt::Display for Outcome {
 #[derive(Serialize)]
 struct CaseOutcome {
     case_id: String,
+    env_sources: EnvSourcePolicy,
     file: String,
     language: String,
     vuln_class: String,
@@ -649,7 +656,21 @@ fn benchmark_evaluation() {
     // Run each case.
     let mut outcomes: Vec<CaseOutcome> = Vec::with_capacity(cases_to_run.len());
 
+    let defaults = analysis_options::current();
+    let requested_policy = std::env::var("NYX_ENV_SOURCES").ok().map(|setting| {
+        EnvSourcePolicy::parse(setting.trim())
+            .expect("NYX_ENV_SOURCES must be operator or attacker")
+    });
     for case in &cases_to_run {
+        let policy = requested_policy
+            .or_else(|| gt.environment_sources.get(&case.case_id).copied())
+            .unwrap_or(defaults.env_sources);
+        if analysis_options::env_source_policy() != policy {
+            analysis_options::reinstall(analysis_options::AnalysisOptions {
+                env_sources: policy,
+                ..defaults
+            });
+        }
         let diags = scan_corpus_file(&corpus_root, &case.file);
 
         let security_count = diags.iter().filter(|d| is_security(d)).count();
@@ -662,6 +683,7 @@ fn benchmark_evaluation() {
 
         outcomes.push(CaseOutcome {
             case_id: case.case_id.clone(),
+            env_sources: policy,
             file: case.file.clone(),
             language: case.language.clone(),
             vuln_class: case.vuln_class.clone(),
@@ -677,6 +699,8 @@ fn benchmark_evaluation() {
             diags,
         });
     }
+
+    analysis_options::reinstall(defaults);
 
     // Score confidence thresholds while each diagnostic set is paired with its case.
     let by_confidence = score_by_confidence(&outcomes, &cases_to_run);

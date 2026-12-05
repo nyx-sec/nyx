@@ -6,6 +6,7 @@ use super::*;
 
 #[test]
 fn per_arg_propagation_tainted_param_propagates() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // transform(a, b) only propagates param 0. Tainted value at param 0 → finding.
@@ -79,6 +80,7 @@ fn per_arg_propagation_tainted_param_propagates() {
 
 #[test]
 fn per_arg_propagation_safe_at_propagating_position() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // transform(a, b) only propagates param 0. Tainted value at param 1 (non-propagating) → no finding.
@@ -140,6 +142,7 @@ fn per_arg_propagation_safe_at_propagating_position() {
 
 #[test]
 fn per_arg_propagation_legacy_backward_compat() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // legacy_pass has propagates_taint=true but empty propagating_params (legacy).
@@ -214,6 +217,7 @@ fn per_arg_propagation_legacy_backward_compat() {
 
 #[test]
 fn per_arg_propagation_both_params_propagate() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // concat(a, b) propagates both params 0 and 1. Tainted at param 1 → finding.
@@ -287,6 +291,7 @@ fn per_arg_propagation_both_params_propagate() {
 
 #[test]
 fn per_arg_propagation_literal_first_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // transform("literal", tainted) with only param 1 propagating → finding.
@@ -359,6 +364,7 @@ fn per_arg_propagation_literal_first_arg() {
 
 #[test]
 fn per_arg_propagation_nested_expr_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // transform(inner(x), tainted) with only param 1 propagating → finding.

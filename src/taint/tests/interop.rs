@@ -24,6 +24,7 @@ fn extract_lang_summaries(
 // ── Scenario 1: Python source function → JavaScript sink via interop ─────
 #[test]
 fn cross_lang_python_source_to_js_sink_via_interop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
@@ -93,6 +94,7 @@ fn cross_lang_python_source_to_js_sink_via_interop() {
 // ── Scenario 2: Go source function → Python sink via interop ─────────────
 #[test]
 fn cross_lang_go_source_to_python_sink_via_interop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
@@ -216,6 +218,7 @@ fn cross_lang_rust_sanitizer_in_js_via_interop() {
 // ── Scenario 4: C sink function called from Java via interop ─────────────
 #[test]
 fn cross_lang_c_sink_called_from_java_via_interop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
@@ -373,6 +376,7 @@ fn cross_lang_three_languages_merged_summaries_via_interop() {
 // ── Scenario 6: Same flow without sanitizer should flag via interop ──────
 #[test]
 fn cross_lang_three_languages_unsanitised_via_interop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 
@@ -750,6 +754,7 @@ fn cross_lang_summary_preserves_lang_metadata() {
 // ── Scenario 12: Full pipeline Python lib + JS caller via interop ────────
 #[test]
 fn cross_lang_full_pipeline_python_lib_js_caller_via_interop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::interop::CallSiteKey;
     use crate::summary::merge_summaries;
 

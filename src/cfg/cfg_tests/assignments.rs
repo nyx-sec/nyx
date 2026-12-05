@@ -489,6 +489,7 @@ fn left_assignment_list_indexed_bindings_recognise_ruby_destructure() {
 /// alignment (spread / list splat).
 #[test]
 fn rhs_array_literal_elements_recognise_per_language_shapes() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::cfg::RhsArraySlot;
     use crate::cfg::helpers::collect_rhs_array_literal_elements;
 
