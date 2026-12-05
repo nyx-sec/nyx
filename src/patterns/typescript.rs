@@ -7,6 +7,10 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// `innerHTML`, and `child_process.*` sinks. AST patterns here mirror JS
 /// patterns plus TS-specific `any` type-safety escapes.
 pub const PATTERNS: &[Pattern] = &[
+    Pattern {
+        id: "ts.config.nextjs_production_source_maps",
+        ..super::javascript::NEXTJS_PRODUCTION_SOURCE_MAPS
+    },
     // ── Tier A: Code execution ─────────────────────────────────────────
     Pattern {
         id: "ts.code_exec.eval",

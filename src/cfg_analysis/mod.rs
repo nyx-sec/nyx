@@ -20,6 +20,7 @@
 //! | `cfg-error-fallthrough` | High/Medium | Error path does not terminate before a dangerous call |
 //! | `cfg-resource-leak` | Medium | Resource acquired but not released on all exit paths |
 //! | `cfg-lock-not-released` | Medium | Lock acquired but not released on all exit paths |
+//! | `cfg-buffer-overflow` | High | C/C++ copy or counted loop writes more than the proven capacity of its destination |
 //!
 //! # Recognised guards
 //!
@@ -40,6 +41,7 @@
 //! # Submodules
 //!
 //! - [`auth`]: auth-gap detection, handler classification
+//! - [`buffers`]: bounded writes past a proven buffer capacity (C, C++)
 //! - [`dominators`]: dominator tree computation over CFG nodes
 //! - [`error_handling`]: error-fallthrough detection
 //! - [`guards`]: guard recognition and dominator queries
@@ -47,9 +49,13 @@
 //! - [`rules`]: finding construction and rule ID assignment
 
 pub mod auth;
+pub mod buffers;
 pub mod dominators;
 pub mod error_handling;
+pub(crate) mod go_spawn;
+pub(crate) mod go_values;
 pub mod guards;
+pub(crate) mod java_sql;
 #[cfg(not(feature = "dynamic"))]
 mod param_basis;
 
@@ -256,6 +262,10 @@ pub struct AnalysisContext<'a> {
     /// [`module_constant_collection_names`]).  The binder of such a loop is a
     /// constant.  `None` on call sites that have not threaded the set through.
     pub module_constant_collections: Option<&'a HashSet<String>>,
+    /// Free functions of this file that never return to their caller (see
+    /// [`error_handling::noreturn_function_names`]).  `None` on call sites
+    /// that have not threaded the facts through.
+    pub noreturn_functions: Option<&'a error_handling::LocalFunctionFacts>,
 }
 #[cfg(not(feature = "dynamic"))]
 pub struct AnalysisContext<'a> {
@@ -431,9 +441,17 @@ impl<'a> AnalysisContext<'a> {
     ///
     /// `func_summaries` cannot answer this: it covers the whole file, and a
     /// summary's `entry` indexes its own body's graph, not `self.cfg`.
+    ///
+    /// A Go blank formal (`_ string`, or an unnamed one, which formal
+    /// extraction names `_`) keeps its call position but binds nothing the
+    /// body can read, so no caller data enters through it and it is left out.
     pub fn scope_param_names(&self) -> impl Iterator<Item = &'a str> + use<'a> {
         let (own, captured) = (self.body_params, self.captured_params);
-        own.iter().chain(captured).map(String::as_str)
+        let blank_binds_nothing = self.lang == Lang::Go;
+        own.iter()
+            .chain(captured)
+            .map(String::as_str)
+            .filter(move |name| !(blank_binds_nothing && *name == "_"))
     }
 }
 

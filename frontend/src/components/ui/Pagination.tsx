@@ -22,6 +22,7 @@ export function Pagination({
       <div className="pagination-left">
         <span>Per page:</span>
         <select
+          aria-label="Per page"
           value={perPage}
           onChange={(e) => onPerPageChange?.(Number(e.target.value))}
         >

@@ -71,6 +71,8 @@ pub struct GlobPattern {
 pub struct TsConfigPaths {
     pub base_url: PathBuf,
     pub paths: Vec<(GlobPattern, Vec<PathBuf>)>,
+    #[serde(default)]
+    emits_decorator_metadata: bool,
 }
 
 /// One per-file resolved import binding.
@@ -176,6 +178,7 @@ pub struct ModuleGraph {
     /// overlapping scan roots) maps to its last entry.
     package_roots: rustc_hash::FxHashMap<PathBuf, usize>,
     tsconfigs: Vec<(PathBuf, TsConfigPaths)>,
+    pub(crate) source_paths_fingerprint: Option<u64>,
     builtins: HashSet<String>,
     imports: std::sync::RwLock<ImportTable>,
     canon: CanonCache,
@@ -228,6 +231,7 @@ impl ModuleGraph {
             packages: Vec::new(),
             package_roots: rustc_hash::FxHashMap::default(),
             tsconfigs: Vec::new(),
+            source_paths_fingerprint: None,
             builtins,
             imports: std::sync::RwLock::new(ImportTable::default()),
             canon: CanonCache::default(),
@@ -242,6 +246,25 @@ impl ModuleGraph {
     /// All discovered tsconfig `paths` mappings.
     pub fn tsconfigs(&self) -> &[(PathBuf, TsConfigPaths)] {
         &self.tsconfigs
+    }
+
+    /// Check the nearest TypeScript configuration for explicit legacy
+    /// decorator metadata emission, which Nest needs to resolve DTO classes.
+    pub(crate) fn emits_decorator_metadata(&self, importer: &Path) -> bool {
+        let importer = self.canon.canonical(importer);
+        self.tsconfigs
+            .iter()
+            .filter(|(path, _)| {
+                path.file_name().is_some_and(|name| name == "tsconfig.json")
+                    && path.parent().is_some_and(|dir| importer.starts_with(dir))
+            })
+            .max_by_key(|(path, _)| path.components().count())
+            .is_some_and(|(_, config)| config.emits_decorator_metadata)
+    }
+
+    /// Package metadata and aliases affect persisted imports and namespaces.
+    pub(crate) fn cache_fingerprint(&self) -> u64 {
+        crate::summary::deps::fp_value(&(self.packages(), self.tsconfigs()))
     }
 
     /// `true` when `spec` is a known node builtin (`node:fs`, `fs`,
@@ -503,8 +526,11 @@ pub struct RawJsImport {
 /// [`ModuleGraph`], so it can run at CFG-build time before the resolver
 /// has populated its tables.
 pub fn walk_js_top_level_imports(tree: &tree_sitter::Tree, code: &[u8]) -> Vec<RawJsImport> {
+    walk_js_root_imports(tree.root_node(), code)
+}
+
+pub(crate) fn walk_js_root_imports(root: tree_sitter::Node, code: &[u8]) -> Vec<RawJsImport> {
     let mut out = Vec::new();
-    let root = tree.root_node();
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match child.kind() {
@@ -749,6 +775,15 @@ pub fn build_module_graph(roots: &[PathBuf]) -> ModuleGraph {
     graph
 }
 
+/// UI scans also track filenames that can change an unchanged import's resolution.
+#[cfg(feature = "serve")]
+pub(crate) fn build_ui_module_graph(root: &Path) -> ModuleGraph {
+    let mut graph = ModuleGraph::empty();
+    graph.source_paths_fingerprint = Some(0);
+    walk_manifests(&canonicalize_or_owned(root), &mut graph);
+    graph
+}
+
 fn walk_manifests(root: &Path, graph: &mut ModuleGraph) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -773,6 +808,19 @@ fn walk_manifests(root: &Path, graph: &mut ModuleGraph) {
             }
             if !file_type.is_file() {
                 continue;
+            }
+            // An unchanged extensionless import may resolve differently after
+            // adding/removing a JS or TS file. Fold names independently of
+            // filesystem enumeration order, without touching file contents.
+            if let Some(fingerprint) = &mut graph.source_paths_fingerprint
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| RESOLVE_EXTENSIONS.contains(&ext))
+            {
+                let digest = blake3::hash(path.as_os_str().as_encoded_bytes());
+                let prefix = digest.as_bytes().first_chunk::<8>().unwrap();
+                *fingerprint = fingerprint.wrapping_add(u64::from_le_bytes(*prefix));
             }
             match name_lossy.as_ref() {
                 "package.json" => {
@@ -966,6 +1014,10 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
     Some(TsConfigPaths {
         base_url,
         paths: paths_out,
+        emits_decorator_metadata: path.file_name().is_some_and(|name| name == "tsconfig.json")
+            && ["experimentalDecorators", "emitDecoratorMetadata"]
+                .into_iter()
+                .all(|key| opts.get(key).and_then(|value| value.as_bool()) == Some(true)),
     })
 }
 

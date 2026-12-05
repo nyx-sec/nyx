@@ -301,7 +301,7 @@ fn collect_rust_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>
 /// Capture names of a Python `case` pattern.  A bare name captures; a dotted
 /// name (`Color.RED`), a class name, a keyword name and a mapping key are
 /// matched against, never bound.
-fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
+pub(super) fn collect_python_pattern_bindings(n: Node<'_>, code: &[u8], out: &mut Vec<String>) {
     match n.fkind() {
         "dotted_name" => {
             if n.named_child_count() == 1
@@ -1341,7 +1341,11 @@ fn clause_coverage(clause: Node, lang: &str, code: &[u8]) -> CatchCoverage {
                         };
                         // `Exception` is java.lang's unless the file
                         // declares or imports another class of that name.
-                        if !text.contains('.') && java_file_rebinds_type(clause, name, code) {
+                        if !text.contains('.')
+                            && java_file_rebinds_type(clause, name, code, |path| {
+                                path.starts_with("java.lang.")
+                            })
+                        {
                             continue;
                         }
                         cover = cover.max(this);
@@ -1450,7 +1454,6 @@ fn collect_python_except_names(node: Node, code: &[u8], out: &mut Vec<String>) {
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// The root of the tree `node` belongs to.
 fn tree_root(node: Node) -> Node {
     let mut cur = node;
@@ -1460,17 +1463,21 @@ fn tree_root(node: Node) -> Node {
     cur
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// Whether the Java file declares a top-level type named `name` or imports
-/// one (`import a.b.Exception;`), so the simple name is not java.lang's.
-fn java_file_rebinds_type(node: Node, name: &str, code: &[u8]) -> bool {
+/// one from outside the expected library.
+pub(super) fn java_file_rebinds_type(
+    node: Node,
+    name: &str,
+    code: &[u8],
+    expected_import: impl Fn(&str) -> bool,
+) -> bool {
     let root = tree_root(node);
     let mut cursor = root.walk();
     root.named_children(&mut cursor)
         .any(|top| match top.fkind() {
             "import_declaration" => text_of(top, code).is_some_and(|t| {
-                let t = t.trim_end_matches(';').trim();
-                t.rsplit(['.', ' ']).next() == Some(name) && !t.contains("java.lang.")
+                let path = t.trim_start_matches("import").trim_end_matches(';').trim();
+                path.rsplit(['.', ' ']).next() == Some(name) && !expected_import(path)
             }),
             "class_declaration"
             | "interface_declaration"
@@ -2025,7 +2032,11 @@ fn push_binding_node(
 }
 
 /// Synthetic pass-through node giving a branch edge a concrete target.
-fn push_pass_node(g: &mut Cfg, at: usize, enclosing_func: Option<&str>) -> NodeIndex {
+pub(in crate::cfg) fn push_pass_node(
+    g: &mut Cfg,
+    at: usize,
+    enclosing_func: Option<&str>,
+) -> NodeIndex {
     g.add_node(NodeInfo {
         kind: StmtKind::Seq,
         ast: AstMeta {
@@ -2117,6 +2128,19 @@ pub(super) fn build_switch<'a>(
             }
             cases.push((case, is_default_case(lang, case, code)));
         }
+    }
+    if lang == "python"
+        && !cases.is_empty()
+        && let Some(selected) = super::python_match::select_case(ast, &cases, code)
+    {
+        let Some(selected) = selected else {
+            let pass = push_pass_node(g, ast.end_byte(), enclosing_func);
+            connect_all(g, preds, pass, EdgeKind::Seq);
+            return vec![pass];
+        };
+        // The selected arm consumes dispatch unconditionally.
+        cases.clear();
+        cases.push((selected, true));
     }
 
     // `break` inside a case: a switch-scoped list, or the enclosing loop's.
@@ -2265,6 +2289,41 @@ pub(super) fn build_switch<'a>(
         let n = push_binding_node(g, span, go_alias, scrutinee_uses.clone(), enclosing_func);
         connect_all(g, &dispatch_preds, n, EdgeKind::Seq);
         dispatch_preds = vec![n];
+    }
+
+    if lang == "java"
+        && let Some(selected) = super::java_switch::select_case(ast, &cases, code)
+    {
+        let mut frontier = dispatch_preds;
+        if let Some(selected) = selected {
+            // Enter the matching label, but always keep the following colon
+            // groups reachable by normal fallthrough until an abrupt exit.
+            for &(case, _) in &cases[selected..] {
+                if frontier.is_empty() {
+                    break;
+                }
+                frontier = build_sub(
+                    case_body(case, lang),
+                    &frontier,
+                    g,
+                    lang,
+                    code,
+                    summaries,
+                    file_path,
+                    enclosing_func,
+                    call_ordinal,
+                    analysis_rules,
+                    &mut switch_breaks,
+                    continue_targets,
+                    throw_targets,
+                    bodies,
+                    next_body_id,
+                    current_body_id,
+                );
+            }
+        }
+        switch_breaks.extend(frontier);
+        return switch_breaks;
     }
 
     // Grammar didn't expose recognisable case nodes, fall back to a single
@@ -2449,6 +2508,9 @@ pub(super) fn build_switch<'a>(
             g[header].call.sink_payload_args = None;
             g[header].call.destination_uses = None;
             g[header].call.gate_filters.clear();
+            // Nor does it read the pointers the body reads: those reads
+            // happen at the body's own nodes, after any rebinding there.
+            g[header].pointer_reads = None;
             // For mutually-exclusive switch shapes with a single-ident
             // scrutinee, synthesize a `<scrutinee> == <case_literal>`
             // structured condition on the dispatch header so SSA lowering

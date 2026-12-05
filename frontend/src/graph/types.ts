@@ -82,6 +82,8 @@ export interface ElkLayoutPreset {
 }
 
 export interface GraphThemePalette {
+  font: string;
+  fontMono: string;
   background: string;
   backgroundSecondary: string;
   text: string;

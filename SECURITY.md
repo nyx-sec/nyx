@@ -33,15 +33,15 @@ Out of scope:
 - Anything requiring physical or local-account access to the user's machine.
 - Self-XSS and missing security headers on `127.0.0.1` endpoints. The UI is loopback-only.
 - Performance pathologies on hostile input (a 50 GB file, deeply nested grammars). We harden where we can.
-- Issues only reachable by a user editing their own `nyx.conf` to weaken defaults.
+- Issues only reachable by a user editing their own `nyx.local` to weaken defaults.
 
 ## Supported versions
 
 | Version | Status                |
 |---------|-----------------------|
-| 0.7.x   | Supported             |
-| 0.6.x   | Critical fixes only   |
-| < 0.6   | End of life           |
+| 0.9.x   | Full support          |
+| 0.8.x   | Critical fixes only   |
+| < 0.8   | End of life           |
 
 The project follows [Semantic Versioning](https://semver.org) once it reaches 1.0.0. Until then, breaking changes can land in any minor release.
 
@@ -85,4 +85,4 @@ There is no paid bug bounty program. Credit, a thank-you in the advisory, and a 
 
 ## Security model recap
 
-Nyx runs locally. The browser UI binds to `127.0.0.1` by default, requires a matching `Host` header, and uses a CSRF token on every mutating request. There is no login, no telemetry, and no remote control plane. If you find a way around any of those defaults, that's a security issue and we want to hear about it.
+Nyx runs locally. The browser UI binds to `127.0.0.1` by default, requires a matching `Host` header, and uses a CSRF token on every mutating request. Scan review and triage run locally without an account. If you find a way around any of those defaults, that's a security issue and we want to hear about it.

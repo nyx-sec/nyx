@@ -1,0 +1,49 @@
+{
+  "description": "os/exec imported under an alias: a request value as the program is a command, a request value after a fixed non-shell program is a plain argv entry",
+  "tags": [
+    "taint",
+    "cmdi",
+    "go"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "must_not_match": false,
+      "line_range": [
+        10,
+        10
+      ],
+      "evidence_contains": [],
+      "notes": "tainted program through the alias"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        13,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a fixed non-shell binary, as with the plain import"
+    },
+    {
+      "rule_id": "cfg-unguarded-sink",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        13,
+        18
+      ],
+      "evidence_contains": [],
+      "notes": "the program is a fixed non-shell binary, as with the plain import"
+    }
+  ]
+}

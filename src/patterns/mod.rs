@@ -50,19 +50,26 @@
 
 pub mod c;
 pub mod cpp;
-#[cfg(not(feature = "dynamic"))]
 pub(crate) mod crypto_purpose;
 
 pub mod ejs;
 mod go;
+pub(crate) mod go_cipher;
+pub(crate) mod go_cookie;
+pub(crate) mod go_jwt;
+pub(crate) mod go_rand;
+pub(crate) mod go_secrets;
 mod java;
 pub mod javascript;
 mod php;
-mod python;
+pub(crate) mod python;
+pub(crate) mod python_cookie;
 mod ruby;
 pub mod rust;
 pub mod rust_cast;
 pub mod typescript;
+
+pub(crate) use java::COOKIE_SECURE_RULE_ID;
 
 use crate::evidence::Confidence;
 use console::style;

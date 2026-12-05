@@ -1,33 +1,20 @@
-//! Snapshot-style tests for the `[DYN: ...]` annotation in console output.
+//! Snapshot-style tests for per-finding verification in console output.
 //!
-//! Each `VerifyStatus` variant must produce the correct dim annotation line
+//! Each `VerifyStatus` variant must produce the correct annotation line
 //! beneath the finding block when `evidence.dynamic_verdict` is set.
 
+use console::strip_ansi_codes;
 use nyx_scanner::commands::scan::Diag;
 use nyx_scanner::evidence::{
-    AttemptSummary, Evidence, InconclusiveReason, UnsupportedReason, VerifyResult, VerifyStatus,
+    AttemptSummary, Evidence, InconclusiveReason, SpecDerivationStrategy, UnsupportedReason,
+    VerifyResult, VerifyStatus,
 };
 use nyx_scanner::fmt::render_console;
+use nyx_scanner::output::json::build_findings_json;
 use nyx_scanner::patterns::{FindingCategory, Severity};
+use serde_json::json;
 
 // ── Helper ───────────────────────────────────────────────────────────────────
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_escape = false;
-    for ch in s.chars() {
-        if ch == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if ch == 'm' {
-                in_escape = false;
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
 
 fn base_diag() -> Diag {
     Diag {
@@ -165,10 +152,12 @@ fn diag_with_verdict(status: VerifyStatus) -> Diag {
 fn console_confirmed_shows_payload_id() {
     let diag = diag_with_verdict(VerifyStatus::Confirmed);
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        stripped.contains("[DYN: confirmed via sqli-tautology]"),
-        "expected DYN confirmed annotation, got:\n{stripped}"
+        stripped
+            .lines()
+            .any(|line| line.trim() == "Verification: confirmed via sqli-tautology"),
+        "expected confirmed verification, got:\n{stripped}"
     );
 }
 
@@ -176,10 +165,12 @@ fn console_confirmed_shows_payload_id() {
 fn console_not_confirmed_shows_annotation() {
     let diag = diag_with_verdict(VerifyStatus::NotConfirmed);
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        stripped.contains("[DYN: not confirmed]"),
-        "expected DYN not-confirmed annotation, got:\n{stripped}"
+        stripped
+            .lines()
+            .any(|line| line.trim() == "Verification: not confirmed"),
+        "expected verification without confirmation, got:\n{stripped}"
     );
 }
 
@@ -187,10 +178,12 @@ fn console_not_confirmed_shows_annotation() {
 fn console_partially_confirmed_shows_sink_reached() {
     let diag = diag_with_verdict(VerifyStatus::PartiallyConfirmed);
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        stripped.contains("[DYN: partially confirmed (sink reached)]"),
-        "expected DYN partially-confirmed annotation, got:\n{stripped}"
+        stripped
+            .lines()
+            .any(|line| line.trim() == "Verification: partially confirmed (sink reached)"),
+        "expected partial verification, got:\n{stripped}"
     );
 }
 
@@ -198,10 +191,12 @@ fn console_partially_confirmed_shows_sink_reached() {
 fn console_unsupported_shows_reason() {
     let diag = diag_with_verdict(VerifyStatus::Unsupported);
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        stripped.contains("[DYN: unsupported (no payloads for cap)]"),
-        "expected DYN unsupported annotation, got:\n{stripped}"
+        stripped
+            .lines()
+            .any(|line| line.trim() == "Verification: unsupported (no payloads for cap)"),
+        "expected unsupported verification, got:\n{stripped}"
     );
 }
 
@@ -209,10 +204,46 @@ fn console_unsupported_shows_reason() {
 fn console_inconclusive_shows_reason() {
     let diag = diag_with_verdict(VerifyStatus::Inconclusive);
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        stripped.contains("[DYN: inconclusive (build failed)]"),
-        "expected DYN inconclusive annotation, got:\n{stripped}"
+        stripped
+            .lines()
+            .any(|line| line.trim() == "Verification: inconclusive (build failed)"),
+        "expected inconclusive verification, got:\n{stripped}"
+    );
+}
+
+#[test]
+fn console_summarizes_harness_derivation_failure_and_json_retains_the_hint() {
+    let hint = "No source_function was available after checking flow steps, rule names, \
+                function summaries, and call graph entry points for a runnable verification harness.";
+    let mut diag = diag_with_verdict(VerifyStatus::Inconclusive);
+    let verdict = diag
+        .evidence
+        .as_mut()
+        .unwrap()
+        .dynamic_verdict
+        .as_mut()
+        .unwrap();
+    verdict.inconclusive_reason = Some(InconclusiveReason::SpecDerivationFailed {
+        tried: vec![SpecDerivationStrategy::FromFlowSteps],
+        hint: hint.into(),
+    });
+
+    let diags = &[diag];
+    let output = render_console(diags, "proj", None, &[]);
+    let stripped = strip_ansi_codes(&output);
+    assert!(
+        stripped.lines().any(|line| line.trim()
+            == "Verification: inconclusive (could not derive a verification harness)"),
+        "expected a short harness derivation outcome, got:\n{stripped}"
+    );
+    assert!(!stripped.contains("source_function"), "{stripped}");
+
+    let json = build_findings_json(diags, &[], None);
+    assert_eq!(
+        json["findings"][0]["evidence"]["dynamic_verdict"]["inconclusive_reason"],
+        json!({"SpecDerivationFailed": {"tried": ["FromFlowSteps"], "hint": hint}}),
     );
 }
 
@@ -220,10 +251,10 @@ fn console_inconclusive_shows_reason() {
 fn console_no_annotation_when_no_dynamic_verdict() {
     let diag = base_diag();
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        !stripped.contains("[DYN:"),
-        "expected no DYN annotation when evidence is None:\n{stripped}"
+        !stripped.contains("Verification:"),
+        "expected no verification annotation when evidence is None:\n{stripped}"
     );
 }
 
@@ -232,9 +263,9 @@ fn console_no_annotation_when_evidence_has_no_verdict() {
     let mut diag = base_diag();
     diag.evidence = Some(Evidence::default());
     let output = render_console(&[diag], "proj", None, &[]);
-    let stripped = strip_ansi(&output);
+    let stripped = strip_ansi_codes(&output);
     assert!(
-        !stripped.contains("[DYN:"),
-        "expected no DYN annotation when dynamic_verdict is None:\n{stripped}"
+        !stripped.contains("Verification:"),
+        "expected no verification annotation when dynamic_verdict is None:\n{stripped}"
     );
 }

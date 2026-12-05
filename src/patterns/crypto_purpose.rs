@@ -60,6 +60,9 @@ pub(crate) enum WeakCryptoKind {
 /// does not cover.
 pub(crate) fn weak_crypto_rule_kind(rule_id: &str) -> Option<WeakCryptoKind> {
     match rule_id {
+        "java.crypto.math_random" | "py.crypto.insecure_random" => Some(WeakCryptoKind::Random),
+        "py.crypto.weak_digest" => Some(WeakCryptoKind::Hash),
+        #[cfg(not(feature = "dynamic"))]
         "go.crypto.md5"
         | "go.crypto.sha1"
         | "java.crypto.weak_algorithm"
@@ -74,6 +77,7 @@ pub(crate) fn weak_crypto_rule_kind(rule_id: &str) -> Option<WeakCryptoKind> {
         | "py.crypto.md5_bare"
         | "py.crypto.sha1_bare"
         | "rb.crypto.md5" => Some(WeakCryptoKind::Hash),
+        #[cfg(not(feature = "dynamic"))]
         "java.crypto.insecure_random"
         | "js.crypto.math_random"
         | "ts.crypto.math_random"
@@ -249,17 +253,27 @@ const MAX_CLIMB: usize = 48;
 const NODE_BUDGET: u32 = 5_000;
 const MAX_WORD_TEXT: usize = 256;
 
-/// Whether the value produced at `value` (the matched call, or the
-/// `Digest::MD5` constant for Ruby) may serve a security purpose.  `false`
+pub(crate) enum ValueSource<'tree> {
+    Expression(Node<'tree>),
+    Collection(Node<'tree>),
+    MutatedCollection(Node<'tree>),
+}
+
+/// Whether the value produced or changed by `source` may serve a security purpose. `false`
 /// only when every place the value reaches is shown to be a non-security
 /// use (see the module docs).
 pub(crate) fn has_security_purpose(
     kind: WeakCryptoKind,
     lang: Lang,
-    value: Node<'_>,
+    source: ValueSource<'_>,
     bytes: &[u8],
     index: &NameIndex,
 ) -> bool {
+    let value = match source {
+        ValueSource::Expression(node)
+        | ValueSource::Collection(node)
+        | ValueSource::MutatedCollection(node) => node,
+    };
     if is_cipher_choice(value, bytes) {
         return true;
     }
@@ -288,7 +302,18 @@ pub(crate) fn has_security_purpose(
             walk.keep = true;
         }
     }
-    walk.work.push((value, Track::Value, 0));
+    match source {
+        ValueSource::Expression(_) => walk.work.push((value, Track::Value, 0)),
+        ValueSource::Collection(_) => walk.work.push((value, Track::OwnedCollection, 0)),
+        ValueSource::MutatedCollection(_) => {
+            // Python's shuffle mutates its argument and returns None.
+            // A fresh list literal has no observer of the shuffled order.
+            if value.kind() != "list" {
+                walk.words_of(value);
+                walk.follow(value, Track::Container, 0);
+            }
+        }
+    }
     while let Some((node, track, hop)) = walk.work.pop() {
         if walk.keep {
             break;
@@ -303,9 +328,17 @@ pub(crate) fn has_security_purpose(
 enum Track {
     /// The weak value itself, or something computed from it.
     Value,
+    /// A new collection containing the weak value, such as a random sample.
+    OwnedCollection,
     /// An in-memory collection or builder the value was written into
     /// (`sb.append(v)`, `arr[i] = v`).  Its other inputs are not followed.
     Container,
+}
+
+impl Track {
+    fn is_collection(self) -> bool {
+        self != Track::Value
+    }
 }
 
 /// How a path continues after a call.
@@ -471,7 +504,7 @@ impl<'t, 'b> Walk<'t, 'b> {
                 self.keep = true;
                 return;
             }
-            if track == Track::Container
+            if track.is_collection()
                 && member_parts(parent)
                     .is_some_and(|(obj, field)| obj == cur && is_size_name(self.name_text(field)))
                 && !parent.parent().is_some_and(|p| is_call(p.kind()))
@@ -558,7 +591,7 @@ impl<'t, 'b> Walk<'t, 'b> {
                         parent.named_child(parent.named_child_count().saturating_sub(1) as u32);
                     let memo = match (left, right) {
                         (Some(l), Some(r)) if l == cur && r != cur => self.memo_table(r, cur),
-                        (Some(l), Some(r)) if r == cur && l != cur && track == Track::Container => {
+                        (Some(l), Some(r)) if r == cur && l != cur && track.is_collection() => {
                             self.memo_table(cur, l)
                         }
                         _ => false,
@@ -661,7 +694,7 @@ impl<'t, 'b> Walk<'t, 'b> {
             // A delay: jitter.
             return Step::End;
         }
-        if track == Track::Container
+        if track.is_collection()
             && receiver.is_none()
             && list.len() == 1
             && matches!(name.as_str(), "len" | "count" | "sizeof")
@@ -738,7 +771,7 @@ impl<'t, 'b> Walk<'t, 'b> {
             self.keep = true;
             return Step::End;
         }
-        if track == Track::Container {
+        if track.is_collection() {
             if is_membership_method(name) {
                 // `allowed.includes(v)`: the argument is compared with the
                 // held values, harmless only for a memo table keyed by it.
@@ -756,7 +789,7 @@ impl<'t, 'b> Walk<'t, 'b> {
                 return Step::Go(Track::Value);
             }
             if is_store_name(name) {
-                return Step::Go(Track::Container);
+                return Step::Go(track);
             }
             self.keep = true;
             return Step::End;
@@ -1353,7 +1386,14 @@ impl<'t, 'b> Walk<'t, 'b> {
                         return false;
                     }
                 }
-                Def::Init(Some(v)) if is_collection_init(v, self.bytes) => defs += 1,
+                Def::Init(Some(v))
+                    if is_collection_init(v, self.bytes)
+                        || (self.lang == Lang::Python
+                            && self.kind == WeakCryptoKind::Random
+                            && v.kind() == "list") =>
+                {
+                    defs += 1;
+                }
                 Def::Init(None) if go_builder_var(occ, self.bytes) => defs += 1,
                 Def::Init(_) | Def::Binding => return false,
             }
@@ -2124,7 +2164,7 @@ const SECURITY_SUBSTRINGS: &[&str] = &[
 /// Segments naming what a one-time code is for.  Together with a following
 /// credential noun (`resetCode`, `activation_key`, `inviteCode`,
 /// `magicLink`) they name a code that grants access.
-const PURPOSE_SEGMENTS: &[&str] = &[
+pub(crate) const PURPOSE_SEGMENTS: &[&str] = &[
     "reset",
     "recover",
     "recovery",
@@ -2268,7 +2308,7 @@ fn identifier_has_security_word(ident: &str, kind: WeakCryptoKind, bare_key: boo
 
 /// Split an identifier into lowercase words at `_`, digits and case changes
 /// (`getHTTPSessionId` -> get, http, session, id).
-fn segments(ident: &str) -> Vec<String> {
+pub(crate) fn segments(ident: &str) -> Vec<String> {
     let chars: Vec<char> = ident.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -2437,7 +2477,10 @@ fn is_pair(kind: &str) -> bool {
 }
 
 fn is_binary(kind: &str) -> bool {
-    matches!(kind, "binary_expression" | "comparison_operator" | "binary")
+    matches!(
+        kind,
+        "binary_expression" | "binary_operator" | "comparison_operator" | "binary"
+    )
 }
 
 /// The literal text directly in front of `cur` inside `parent`: the left
@@ -3440,7 +3483,13 @@ mod tests {
             node = node.parent().expect("anchor node");
         }
         let index = NameIndex::build(tree.root_node(), src.as_bytes());
-        has_security_purpose(kind, Lang::from_slug(slug), node, src.as_bytes(), &index)
+        has_security_purpose(
+            kind,
+            Lang::from_slug(slug),
+            ValueSource::Expression(node),
+            src.as_bytes(),
+            &index,
+        )
     }
 
     use WeakCryptoKind::{Hash, Random};

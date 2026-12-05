@@ -1,65 +1,56 @@
-import { useMemo, useState } from 'react';
-import { useDebugFunctions } from '../../api/queries/debug';
+import { useId, useState } from 'react';
 import type { FunctionInfo } from '../../api/types';
 
 interface Props {
-  file: string;
+  functions: FunctionInfo[];
+  functionNameCounts: Map<string, number>;
   selectedFunction: string | null;
-  onFunctionChange: (fn_name: string | null) => void;
-  showFilePath?: boolean;
+  onFunctionChange: (name: string | null) => void;
+  allowAll: boolean;
 }
 
 export function FunctionSelector({
-  file,
+  functions,
+  functionNameCounts,
   selectedFunction,
   onFunctionChange,
-  showFilePath = true,
+  allowAll,
 }: Props) {
-  const { data: functions, isLoading } = useDebugFunctions(file || null);
+  const id = useId();
   const [showClosures, setShowClosures] = useState(false);
-
-  const closureCount = useMemo(
-    () => functions?.filter((fn) => fn.func_kind === 'closure').length ?? 0,
-    [functions],
+  const closureCount = functions.filter(
+    (fn) => fn.func_kind === 'closure',
+  ).length;
+  const selectedClosure = functions.some(
+    (fn) => fn.name === selectedFunction && fn.func_kind === 'closure',
   );
-
-  const visible = useMemo(() => {
-    if (!functions) return functions;
-    return showClosures
-      ? functions
-      : functions.filter((fn) => fn.func_kind !== 'closure');
-  }, [functions, showClosures]);
+  const closuresVisible = showClosures || selectedClosure;
+  const visible = closuresVisible
+    ? functions
+    : functions.filter((fn) => fn.func_kind !== 'closure');
 
   return (
-    <div
-      className={`function-selector${showFilePath ? '' : ' function-selector-flat'}`}
-    >
-      {showFilePath && (
-        <div className="function-selector-path">
-          <span className="function-selector-path-label">File:</span>
-          <code className="function-selector-path-value">
-            {file || 'No file selected'}
-          </code>
-        </div>
-      )}
+    <div className="explorer-function-control">
       <div className="function-selector-field">
-        <label>Function</label>
+        <label htmlFor={id}>Function</label>
         <select
+          id={id}
           value={selectedFunction ?? ''}
           onChange={(e) => onFunctionChange(e.target.value || null)}
-          disabled={!visible || visible.length === 0}
+          disabled={visible.length === 0}
           className="function-selector-select"
         >
           <option value="">
-            {isLoading
-              ? 'Loading...'
-              : !visible || visible.length === 0
-                ? 'No functions found'
-                : 'Select function'}
+            {allowAll ? 'All functions' : 'Select a function'}
           </option>
-          {visible?.map((fn: FunctionInfo) => (
-            <option key={fn.name} value={fn.name}>
+          {visible.map((fn, index) => (
+            <option
+              key={`${fn.name}-${fn.line}-${index}`}
+              value={fn.name}
+              disabled={functionNameCounts.get(fn.name)! > 1}
+            >
               {formatFunctionLabel(fn)}
+              {functionNameCounts.get(fn.name)! > 1 && ' · ambiguous name'}
               {fn.source_caps.length > 0 &&
                 ` [src: ${fn.source_caps.join(',')}]`}
               {fn.sink_caps.length > 0 && ` [sink: ${fn.sink_caps.join(',')}]`}
@@ -71,8 +62,11 @@ export function FunctionSelector({
         <label className="function-selector-toggle">
           <input
             type="checkbox"
-            checked={showClosures}
-            onChange={(e) => setShowClosures(e.target.checked)}
+            checked={closuresVisible}
+            onChange={(e) => {
+              if (!e.target.checked && selectedClosure) onFunctionChange(null);
+              setShowClosures(e.target.checked);
+            }}
           />
           <span>
             Show {closureCount} anonymous closure
@@ -92,5 +86,5 @@ function formatFunctionLabel(fn: FunctionInfo): string {
   if (fn.func_kind === 'closure') {
     return `${fn.name} [closure] ${sig}`;
   }
-  return `${fn.name}${sig}`;
+  return `${fn.container ? fn.container + '::' : ''}${fn.name}${sig}`;
 }

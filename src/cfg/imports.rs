@@ -39,11 +39,14 @@ pub(super) fn extract_local_import_view(tree: &Tree, code: &[u8]) -> HashMap<Str
 ///   to `html.escape`.
 /// - `import numpy.linalg as la` binds `la` to `numpy.linalg`.
 ///
-/// A plain `import os` or `import os.path` binds a name that already spells
-/// its own path, so it gets no entry. Relative imports and `*` imports are
-/// skipped: the first is project code resolved through summaries, the second
-/// binds nothing nameable. Imports inside functions, classes and conditional
-/// blocks are collected too; the view is per file, not per scope.
+/// - A plain `import os` or `import os.path` binds `os` to itself, so the
+///   taint engine can tell an imported module name from any other free name.
+///   A `from` or aliased import of the same name takes precedence.
+///
+/// Relative imports and `*` imports are skipped: the first is project code
+/// resolved through summaries, the second binds nothing nameable. Imports
+/// inside functions, classes and conditional blocks are collected too; the
+/// view is per file, not per scope.
 ///
 /// Label rules are keyed on module-qualified callees (`os.system`,
 /// `html.escape`, `pickle.loads`), so classification consults this view to
@@ -56,6 +59,12 @@ pub(super) fn extract_python_import_paths(tree: &Tree, code: &[u8]) -> HashMap<S
             "import_statement" => {
                 let mut cursor = node.walk();
                 for item in node.children_by_field_name("name", &mut cursor) {
+                    if item.fkind() == "dotted_name" {
+                        if let Some(root) = item.named_child(0).and_then(|n| text_of(n, code)) {
+                            out.entry(root.clone()).or_insert(root);
+                        }
+                        continue;
+                    }
                     if item.fkind() != "aliased_import" {
                         continue;
                     }
@@ -782,6 +791,406 @@ pub(super) fn collect_python_noreturn_imports(root: Node, code: &[u8]) -> HashSe
     out
 }
 
+// ── Go import view ──────────────────────────────────────────────────────────
+//
+// Go label rules, gates and pattern rules are keyed on the name a package
+// gets by default (`template.New.Parse`, `exec.Command`), so a file that
+// imports `text_template "text/template"` spells every call differently and
+// matched nothing.  The view maps each name a file's imports bind to the
+// import path, so callers can resolve a qualifier by path and rewrite an
+// alias to the default name.
+//
+// Blank imports (`_ "image/png"`) bind no name.  Dot imports (`. "pkg"`) put
+// the package's exported names into file scope unqualified; telling them from
+// the file's own functions needs the package's export list, so they are not
+// resolved and their calls keep only the labels of the bare name.
+
+/// One name a Go file's imports bind: `name` is how the file spells the
+/// package, `path` the import path, `aliased` whether the import names it
+/// explicitly (`text_template "text/template"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GoImport {
+    pub name: String,
+    pub path: String,
+    pub aliased: bool,
+}
+
+/// Every name the import declarations of a Go file bind.  An import without
+/// an alias binds each of [`go_package_names`] of its path, since the package
+/// clause that really names it is not in the file.
+pub(crate) fn go_imports(root: Node, code: &[u8]) -> Vec<GoImport> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for decl in root.named_children(&mut cursor) {
+        match decl.fkind() {
+            "import_declaration" => {}
+            "package_clause" | "comment" => continue,
+            // Go requires imports before every other declaration.
+            _ => break,
+        }
+        let mut specs = Vec::new();
+        let mut dw = decl.walk();
+        for child in decl.named_children(&mut dw) {
+            match child.fkind() {
+                "import_spec" => specs.push(child),
+                "import_spec_list" => {
+                    let mut lw = child.walk();
+                    specs.extend(
+                        child
+                            .named_children(&mut lw)
+                            .filter(|s| s.fkind() == "import_spec"),
+                    );
+                }
+                _ => {}
+            }
+        }
+        for spec in specs {
+            let Some(path) = spec
+                .child_by_field_name("path")
+                .and_then(|p| text_of(p, code))
+            else {
+                continue;
+            };
+            let path = path.trim_matches(|c| c == '"' || c == '`').to_string();
+            match spec.child_by_field_name("name") {
+                Some(n) if n.fkind() == "package_identifier" => {
+                    if let Some(name) = text_of(n, code) {
+                        out.push(GoImport {
+                            name,
+                            path,
+                            aliased: true,
+                        });
+                    }
+                }
+                // `_` and `.` imports.
+                Some(_) => {}
+                None => {
+                    for name in go_package_names(&path) {
+                        out.push(GoImport {
+                            name,
+                            path: path.clone(),
+                            aliased: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Candidate package names for a Go import path.  The package clause is not
+/// in the path, so this takes the last element, drops a `/vN` major suffix
+/// and a `gopkg.in` style `.vN`, and also yields the usual `go-foo` /
+/// `foo-go` spellings without the `go` part.  The first entry is the name the
+/// label rules use for the package.
+pub(crate) fn go_package_names(path: &str) -> Vec<String> {
+    let mut elems: Vec<&str> = path.split('/').collect();
+    if let Some(last) = elems.last().copied()
+        && elems.len() > 1
+        && last.len() > 1
+        && last.starts_with('v')
+        && last[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        elems.pop();
+    }
+    let Some(last) = elems.last().copied() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let base = last.split(".v").next().unwrap_or(last);
+    let mut push = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    push(base.replace(['-', '.'], "_"));
+    if let Some(rest) = base
+        .strip_prefix("go-")
+        .or_else(|| base.strip_prefix("go_"))
+    {
+        push(rest.replace(['-', '.'], "_"));
+    }
+    if let Some(rest) = base
+        .strip_suffix("-go")
+        .or_else(|| base.strip_suffix("_go"))
+    {
+        push(rest.replace(['-', '.'], "_"));
+    }
+    names
+}
+
+/// The import the Go identifier `ident` names when it qualifies a selector
+/// (`ident.F`): the file imports a package under that name and no declaration
+/// in scope at `ident` rebinds it (a local, parameter, receiver or result
+/// named like the package is not the package).  For AST rules that hold the
+/// node; label classification uses the published view instead.
+pub(crate) fn go_import_at(ident: Node, code: &[u8]) -> Option<GoImport> {
+    if ident.fkind() != "identifier" && ident.fkind() != "package_identifier" {
+        return None;
+    }
+    let name = text_of(ident, code)?;
+    let mut root = ident;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let import = go_imports(root, code)
+        .into_iter()
+        .find(|i| i.name == name)?;
+    (!crate::labels::go_name_bound_locally(ident, &name, code)).then_some(import)
+}
+
+/// Per-thread state of the Go view while a file's CFG is built: the file's
+/// imports, and the byte span of the top-level function being built with the
+/// import names it rebinds somewhere.
+#[derive(Default)]
+struct GoImportState {
+    imports: Vec<GoImport>,
+    function: Option<(usize, usize, Vec<String>)>,
+}
+
+thread_local! {
+    static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
+        std::cell::RefCell::new(GoImportState::default());
+}
+
+/// Run `f` with the Go file's imports published to label classification.
+/// The previous state comes back on drop, so a nested build composes.
+pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<GoImportState>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                GO_IMPORT_VIEW.with(|v| *v.borrow_mut() = prev);
+            }
+        }
+    }
+    let prev = GO_IMPORT_VIEW.with(|v| {
+        std::mem::replace(
+            &mut *v.borrow_mut(),
+            GoImportState {
+                imports,
+                function: None,
+            },
+        )
+    });
+    let _restore = Restore(Some(prev));
+    f()
+}
+
+/// Enter the Go function or function literal `func` while its CFG is built.
+/// The record covers the outermost function around `func`, whose locals its
+/// closures see.  Every selector operand in it named like an import that the
+/// function also declares somewhere is checked with the scope rules of
+/// [`crate::labels::go_name_bound_locally`]; a name some use binds locally is
+/// shadowed for the whole function, so `tpl := load(); tpl.Parse(s)` never
+/// reads as the package.  A package name is never an operand of anything
+/// but a selector, so a name the function never spells outside one cannot
+/// be rebound in it and needs no scope walk.  A nested function is already
+/// covered.  No guard: functions are built one after the other, so the next
+/// one replaces the record, which keeps the recursive builder free of a new
+/// local.
+#[inline(never)]
+pub(crate) fn enter_go_function(func: Node, code: &[u8]) {
+    GO_IMPORT_VIEW.with(|v| {
+        let mut state = v.borrow_mut();
+        if state.imports.is_empty() {
+            return;
+        }
+        let mut outer = func;
+        let mut up = func.parent();
+        while let Some(p) = up {
+            if matches!(
+                p.fkind(),
+                "function_declaration" | "method_declaration" | "func_literal"
+            ) {
+                outer = p;
+            }
+            up = p.parent();
+        }
+        if state
+            .function
+            .as_ref()
+            .is_some_and(|(start, end, _)| *start <= outer.start_byte() && outer.end_byte() <= *end)
+        {
+            return;
+        }
+        let is_import = |name: &str| state.imports.iter().any(|i| i.name == name);
+        let mut operands: Vec<(Node, &str)> = Vec::new();
+        let mut declared: Vec<&str> = Vec::new();
+        let mut stack = vec![outer];
+        while let Some(node) = stack.pop() {
+            let mut cursor = node.walk();
+            let operand = (node.fkind() == "selector_expression")
+                .then(|| node.child_by_field_name("operand"))
+                .flatten()
+                .filter(|o| o.fkind() == "identifier");
+            if let Some(op) = operand
+                && let Ok(name) = op.utf8_text(code)
+                && is_import(name)
+            {
+                operands.push((op, name));
+            }
+            if matches!(node.fkind(), "identifier" | "type_identifier")
+                && let Ok(name) = node.utf8_text(code)
+                && is_import(name)
+                && !declared.contains(&name)
+            {
+                declared.push(name);
+            }
+            stack.extend(
+                node.named_children(&mut cursor)
+                    .filter(|c| operand.is_none_or(|o| o.id() != c.id())),
+            );
+        }
+        let mut shadowed: Vec<String> = Vec::new();
+        for (op, name) in operands {
+            if declared.contains(&name)
+                && !shadowed.iter().any(|s| s == name)
+                && crate::labels::go_name_bound_locally(op, name, code)
+            {
+                shadowed.push(name.to_string());
+            }
+        }
+        state.function = Some((outer.start_byte(), outer.end_byte(), shadowed));
+    })
+}
+
+/// The import the published Go view binds `name` to, unless the function
+/// being built rebinds `name` ([`enter_go_function`]).  `None` outside a Go
+/// CFG build.
+pub(crate) fn go_import_binding(name: &str) -> Option<GoImport> {
+    GO_IMPORT_VIEW.with(|v| {
+        let state = v.borrow();
+        if state
+            .function
+            .as_ref()
+            .is_some_and(|(_, _, shadowed)| shadowed.iter().any(|n| n == name))
+        {
+            return None;
+        }
+        state.imports.iter().find(|i| i.name == name).cloned()
+    })
+}
+
+#[cfg(test)]
+mod go_import_view_tests {
+    use super::*;
+
+    fn parse(src: &str) -> Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter::Language::from(tree_sitter_go::LANGUAGE))
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn top_functions(tree: &Tree) -> Vec<Node<'_>> {
+        let root = tree.root_node();
+        let mut c = root.walk();
+        root.named_children(&mut c)
+            .filter(|n| n.kind() == "function_declaration")
+            .collect()
+    }
+
+    #[test]
+    fn binds_aliases_default_names_and_skips_blank_and_dot() {
+        let src = "package p\n\nimport (\n\ttext_template \"text/template\"\n\t\"os/exec\"\n\t_ \"image/png\"\n\t. \"strings\"\n\t\"gopkg.in/yaml.v3\"\n\t\"github.com/labstack/echo/v4\"\n)\n\nfunc f() {}\n";
+        let tree = parse(src);
+        let imports = go_imports(tree.root_node(), src.as_bytes());
+        let named: Vec<(&str, &str, bool)> = imports
+            .iter()
+            .map(|i| (i.name.as_str(), i.path.as_str(), i.aliased))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("text_template", "text/template", true),
+                ("exec", "os/exec", false),
+                ("yaml", "gopkg.in/yaml.v3", false),
+                ("echo", "github.com/labstack/echo/v4", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn package_names_drop_version_and_go_affixes() {
+        assert_eq!(go_package_names("text/template"), vec!["template"]);
+        assert_eq!(go_package_names("github.com/go-chi/chi/v5"), vec!["chi"]);
+        assert_eq!(
+            go_package_names("github.com/mattn/go-sqlite3"),
+            vec!["go_sqlite3", "sqlite3"]
+        );
+    }
+
+    #[test]
+    fn identifier_resolves_unless_a_local_rebinds_it() {
+        let src = "package p\n\nimport tpl \"text/template\"\n\nfunc a(s string) { tpl.New(\"a\").Parse(s) }\n\nfunc b(tpl fake, s string) { tpl.Parse(s) }\n";
+        let tree = parse(src);
+        let mut operands = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "selector_expression"
+                && let Some(o) = n.child_by_field_name("operand")
+                && o.kind() == "identifier"
+            {
+                operands.push(o);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        operands.sort_by_key(|o| o.start_byte());
+        let resolved: Vec<Option<String>> = operands
+            .iter()
+            .map(|o| go_import_at(*o, src.as_bytes()).map(|i| i.path))
+            .collect();
+        assert_eq!(resolved, vec![Some("text/template".to_string()), None]);
+    }
+
+    #[test]
+    fn function_that_rebinds_an_import_name_shadows_it() {
+        let src = "package p\n\nimport tpl \"text/template\"\n\nfunc a(s string) { tpl.New(\"a\").Parse(s) }\n\nfunc b(s string) { tpl := load(); tpl.Parse(s) }\n";
+        let tree = parse(src);
+        let code = src.as_bytes();
+        let funcs = top_functions(&tree);
+        with_go_imports(go_imports(tree.root_node(), code), || {
+            enter_go_function(funcs[0], code);
+            assert_eq!(
+                go_import_binding("tpl").map(|i| i.path),
+                Some("text/template".to_string())
+            );
+            enter_go_function(funcs[1], code);
+            assert_eq!(go_import_binding("tpl"), None);
+            enter_go_function(funcs[0], code);
+            assert!(go_import_binding("tpl").is_some());
+        });
+        assert_eq!(go_import_binding("tpl"), None);
+    }
+
+    #[test]
+    fn closure_entered_alone_sees_the_locals_of_its_function() {
+        let src = "package p\n\nimport osexec \"os/exec\"\n\nfunc a(c string) {\n\tosexec := runner{}\n\tgo func() { osexec.Command(c) }()\n}\n\nfunc b(c string) { osexec.Command(c) }\n";
+        let tree = parse(src);
+        let code = src.as_bytes();
+        let funcs = top_functions(&tree);
+        let mut closure = None;
+        let mut stack = vec![funcs[0]];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "func_literal" {
+                closure = Some(n);
+            }
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+        with_go_imports(go_imports(tree.root_node(), code), || {
+            enter_go_function(funcs[1], code);
+            assert!(go_import_binding("osexec").is_some());
+            enter_go_function(closure.unwrap(), code);
+            assert_eq!(go_import_binding("osexec"), None);
+        });
+    }
+}
+
 #[cfg(test)]
 mod python_import_path_tests {
     use super::*;
@@ -806,11 +1215,25 @@ mod python_import_path_tests {
     }
 
     #[test]
-    fn only_aliased_module_imports_are_bound() {
-        let p = paths("import os\nimport os.path\nimport numpy.linalg as la\nimport yaml as y\n");
-        assert_eq!(p.len(), 2);
+    fn plain_module_imports_bind_their_root_name_to_itself() {
+        let p = paths(
+            "import os\nimport os.path\nimport posixpath\nimport numpy.linalg as la\nimport yaml as y\n",
+        );
+        assert_eq!(p.len(), 4);
+        assert_eq!(p["os"], "os");
+        assert_eq!(p["posixpath"], "posixpath");
         assert_eq!(p["la"], "numpy.linalg");
         assert_eq!(p["y"], "yaml");
+    }
+
+    #[test]
+    fn a_from_import_keeps_its_path_next_to_a_plain_import() {
+        for src in [
+            "import path\nfrom os import path\n",
+            "from os import path\nimport path\n",
+        ] {
+            assert_eq!(paths(src)["path"], "os.path", "{src}");
+        }
     }
 
     #[test]

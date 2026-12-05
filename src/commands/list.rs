@@ -2,51 +2,57 @@ use crate::errors::NyxResult;
 use bytesize::ByteSize;
 use console::style;
 use std::fs;
+use std::path::Path;
 
-pub fn handle(verbose: bool, database_dir: &std::path::Path) -> NyxResult<()> {
-    println!("{}", style("Indexed projects").bold());
-
-    if !database_dir.exists() {
-        println!("  {}", style("(none)").dim());
-        std::process::exit(0);
+pub fn handle(verbose: bool, database_dir: &Path) -> NyxResult<()> {
+    let mut entries = Vec::new();
+    if database_dir.exists() {
+        let directory = fs::read_dir(database_dir).map_err(|error| {
+            format!(
+                "Could not list indexes in {} ({error})",
+                database_dir.display()
+            )
+        })?;
+        entries.extend(
+            directory
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sqlite")),
+        );
     }
-
-    let mut entries: Vec<_> = fs::read_dir(database_dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sqlite"))
-        .collect();
-    entries.sort();
 
     if entries.is_empty() {
-        println!("  {}", style("(none)").dim());
+        println!("No indexed projects.");
         std::process::exit(0);
     }
 
-    for path in &entries {
+    entries.sort();
+    println!(
+        "{}",
+        style(format!("Indexed projects ({})", entries.len())).bold()
+    );
+    for path in entries {
         let name = path
             .file_stem()
-            .and_then(|s| s.to_str())
+            .and_then(|stem| stem.to_str())
             .unwrap_or("unknown");
+        println!("  {}", style(name).bold());
 
         if verbose {
-            let meta = fs::metadata(path)?;
-            let size = ByteSize::b(meta.len());
-            let mtime = crate::utils::time::local_datetime(meta.modified()?);
-            println!(
-                "  {} {} {}",
-                style(name).white().bold(),
-                style(format!("({size})")).dim(),
-                style(format!("· {mtime}")).dim()
-            );
-            println!("    {}", style(path.display()).dim().underlined());
-        } else {
-            println!("  {}", style(name).white().bold());
+            let metadata = fs::metadata(&path)
+                .map_err(|error| format!("Could not read index {} ({error})", path.display()))?;
+            let size = ByteSize::b(metadata.len());
+            let modified = metadata.modified().map_err(|error| {
+                format!(
+                    "Could not read modification time for {} ({error})",
+                    path.display()
+                )
+            })?;
+            let updated = crate::utils::time::local_datetime(modified);
+            println!("    {}", path.display());
+            println!("    {}", style(format!("{size} · Updated {updated}")).dim());
         }
     }
-
-    println!();
-    println!("{}", style(format!("{} project(s)", entries.len())).dim());
 
     std::process::exit(0);
 }

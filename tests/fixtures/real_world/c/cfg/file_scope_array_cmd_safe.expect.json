@@ -1,0 +1,29 @@
+{
+  "description": "A file-scope command buffer initialised from a literal and never written keeps its constant value at system().",
+  "tags": [
+    "cmdi",
+    "cfg",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "cfg-unguarded-sink",
+    "taint-unsanitised-flow"
+  ],
+  "expected": [
+    {
+      "rule_id": "c.cmdi.system",
+      "severity": null,
+      "must_match": false,
+      "line_range": [
+        8,
+        8
+      ],
+      "evidence_contains": [],
+      "notes": "AST pattern"
+    }
+  ]
+}

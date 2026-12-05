@@ -40,7 +40,7 @@
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.14.0",
     "jsdom": "^29.1.1",
-    "license-checker-rseidelsohn": "^5.0.1",
+    "license-checker-rseidelsohn": "4.4.2",
     "prettier": "^3.10.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.74.0",
@@ -48,7 +48,8 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "glob@13": "^14.0.7",
-    "minimatch@10": "^11.0.9"
+    "read-package-json@6": {
+      "glob": "^14.0.7"
+    }
   }
 }

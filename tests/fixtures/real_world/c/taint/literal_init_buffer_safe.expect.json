@@ -1,0 +1,16 @@
+{
+  "description": "A char array initialised from a literal, extended only with literals or overwritten whole with constant text after a read, stays untainted at the sink.",
+  "tags": [
+    "taint",
+    "path_traversal",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

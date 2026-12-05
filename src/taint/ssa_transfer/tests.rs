@@ -5161,6 +5161,7 @@ mod confinement_gate_tests {
     use super::super::*;
     use crate::summary::ssa_summary::SsaFuncSummary;
     use crate::symbol::{FuncKey, FuncKind};
+    use crate::taint::ssa_transfer::calls::confinement::CONFINEMENT_GATES_TLS;
 
     use smallvec::smallvec;
 
@@ -5616,7 +5617,7 @@ mod resolve_memo_tests {
         let ls: FuncSummaries = std::collections::HashMap::new();
         let (sums, cbs) = fixtures();
         let t = transfer_with(&interner, &ls, &sums, &cbs);
-        let depth = || RESOLVE_MEMO.with(|m| m.borrow().len());
+        use crate::taint::ssa_transfer::calls::resolve::resolve_memo_depth as depth;
         let base = depth();
         {
             let _a = ResolveMemoScope::enter(&t);

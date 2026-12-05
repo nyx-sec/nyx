@@ -1,0 +1,282 @@
+.finding-review-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+.finding-review-title h1 {
+  flex: 1;
+  min-width: 0;
+  font: var(--weight-semibold) clamp(1.15rem, 2vw, 1.55rem)/1.28 var(--font);
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.finding-review-title > button {
+  flex: none;
+  align-self: flex-start;
+}
+.finding-location-link {
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  background: none;
+  border: 0;
+  color: var(--accent);
+  padding: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.finding-location-link:hover {
+  text-decoration: underline;
+}
+.finding-review-header > .finding-location-link {
+  margin-block: var(--space-2);
+}
+.finding-detail .finding-review-header .status-control {
+  margin: var(--space-2) 0 var(--space-4);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.finding-review-header .status-trigger {
+  min-width: 7.25rem;
+}
+.finding-diagnostic {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.finding-record,
+.finding-disclosure {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.finding-record-heading {
+  padding: 12px 16px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  gap: var(--space-3);
+}
+.finding-detail .finding-record-heading h2,
+.finding-detail .finding-fix h2 {
+  margin: 0;
+  color: var(--text-secondary);
+  font: var(--weight-semibold) var(--text-xs)/1.5 var(--font);
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+}
+.finding-record-heading > span,
+.finding-disclosure > summary > span,
+.related-reason {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: normal;
+}
+.finding-record .flow-timeline {
+  padding: 12px;
+}
+.finding-record .flow-timeline .flow-step {
+  padding: 0;
+  gap: 6px;
+  text-align: left;
+  align-items: stretch;
+}
+.finding-record .flow-step-connector {
+  position: relative;
+  width: 20px;
+  align-self: stretch;
+}
+.finding-record .flow-step-dot {
+  position: relative;
+  top: 14px;
+  width: 8px;
+  height: 8px;
+  box-shadow: none;
+  z-index: 1;
+}
+.finding-record .flow-step-line {
+  position: absolute;
+  left: calc(50% - 1px);
+  top: 18px;
+  height: 100%;
+  background: var(--line);
+}
+.finding-record .flow-step .flow-step-card {
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+  background: transparent;
+  padding: 8px 4px 12px 0;
+}
+.finding-record .flow-step:last-of-type .flow-step-card {
+  padding-bottom: 4px;
+}
+.finding-record .flow-step-header {
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  row-gap: 2px;
+}
+.finding-record .flow-step .flow-step-badge {
+  background: transparent;
+  padding: 0;
+  color: var(--text-secondary) !important;
+  font-family: var(--font);
+}
+.finding-record .flow-step-header .flow-step-loc {
+  font: normal var(--text-xs)/1.5 var(--font-mono);
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+.finding-record .flow-step:is(:hover, :focus-visible) .flow-step-loc {
+  text-decoration: underline;
+}
+.finding-record .flow-step .flow-step-snippet {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 6px 9px;
+  margin-top: 5px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.finding-transition {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 12px;
+  padding: 16px 16px 0;
+  overflow-wrap: anywhere;
+}
+.finding-transition:last-child {
+  padding-bottom: 16px;
+}
+.finding-detail .finding-fix {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.finding-detail .finding-fix h2 {
+  margin-bottom: 3px;
+}
+.finding-fix p,
+.finding-diagnostic {
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+.finding-disclosure {
+  margin: 8px 0;
+  min-width: 0;
+}
+.finding-disclosure > summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+.finding-disclosure > summary > span {
+  margin-inline-start: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.finding-disclosure[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
+.finding-disclosure-body {
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+.finding-disclosure-body h3 {
+  margin-block: 14px 4px;
+  font: var(--weight-semibold) var(--text-sm)/1.5 var(--font);
+}
+.finding-disclosure-body ul {
+  padding-inline-start: 1.25rem;
+}
+.finding-facts {
+  display: grid;
+  grid-template-columns: minmax(7.5rem, auto) 1fr;
+  align-items: baseline;
+  gap: 6px 16px;
+}
+.finding-facts dt {
+  color: var(--text-secondary);
+}
+.finding-facts dd {
+  min-width: 0;
+  margin: 0;
+}
+.finding-fact-code {
+  display: block;
+  white-space: pre-wrap;
+}
+.finding-related-list {
+  list-style: none;
+  padding: 0;
+}
+.finding-related-list li + li {
+  border-top: 1px solid var(--line);
+}
+.finding-related-list a {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  color: var(--text);
+  text-decoration: none;
+}
+.finding-related-list a:hover strong {
+  text-decoration: underline;
+}
+.related-identity {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+.related-identity code {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+.finding-disclosure > .code-block {
+  overflow: auto;
+}
+@media (max-width: 600px) {
+  .finding-review-title {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 8px;
+  }
+  .finding-review-title > .severity-pill {
+    justify-self: start;
+  }
+  .finding-review-title > button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .finding-review-title h1 {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .finding-review-header .status-control-row {
+    gap: 8px;
+  }
+  .finding-record .flow-timeline {
+    padding: 8px;
+  }
+  .finding-facts {
+    grid-template-columns: minmax(5.6rem, 30%) minmax(0, 1fr);
+    gap: 6px 10px;
+  }
+  .finding-related-list a {
+    flex-wrap: wrap;
+    gap: 5px 8px;
+  }
+  .related-reason {
+    flex-basis: 100%;
+  }
+}
