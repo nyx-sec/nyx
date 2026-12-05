@@ -1011,6 +1011,53 @@ pub(super) enum GoDatabaseHandle {
     Prepared,
 }
 
+/// The direct value of an import-resolved sqlx database constructor. The
+/// package name alone is insufficient because a local can shadow the import.
+pub(in crate::cfg) fn go_sqlx_result(mut node: Node, code: &[u8]) -> Option<TypeKind> {
+    if !super::imports::go_imports_database_driver() {
+        return None;
+    }
+    loop {
+        node = match node.fkind() {
+            "call_expression" => break,
+            "short_var_declaration" | "assignment_statement" => {
+                node.child_by_field_name("right")?
+            }
+            "var_spec" => node.child_by_field_name("value")?,
+            "expression_list"
+            | "return_statement"
+            | "parenthesized_expression"
+            | "var_declaration"
+            | "expression_statement" => super::go_http::only_child(node)?,
+            _ => return None,
+        };
+    }
+    let (package, method) = super::go_http::selector_call(node, code)?;
+    if package.fkind() != "identifier"
+        || !matches!(
+            method,
+            "Connect"
+                | "MustConnect"
+                | "Open"
+                | "MustOpen"
+                | "NewDb"
+                | "ConnectContext"
+                | "MustConnectContext"
+        )
+    {
+        return None;
+    }
+    let name = node_str(package, code)?;
+    if !matches!(
+        super::imports::go_database_type(name, "DB"),
+        Some(GoDatabaseHandle::Queries(TypeKind::SqlxDb))
+    ) || super::imports::go_database_local_binding(package, name, code).is_some()
+    {
+        return None;
+    }
+    Some(TypeKind::SqlxDb)
+}
+
 /// A concrete SQL handle bound at the receiver, including a local copy whose
 /// initializer has that same concrete type.
 pub(in crate::cfg) fn go_database_receiver(call: Node, code: &[u8]) -> Option<GoDatabaseHandle> {

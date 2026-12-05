@@ -1031,13 +1031,6 @@ pub(crate) fn constructor_type(lang: Lang, callee: &str) -> Option<TypeKind> {
                 // `*gorm.DB`.  Tagging it as `GormDb` lets the type-qualified
                 // resolver rewrite `db.Raw(...)` → `GormDb.Raw` etc.
                 Some(TypeKind::GormDb)
-            } else if callee.starts_with("sqlx.")
-                && matches!(suffix, "Connect" | "MustConnect" | "Open" | "MustOpen")
-            {
-                // Phase 15 — sqlx: `sqlx.Connect("postgres", dsn)` returns
-                // `*sqlx.DB`; tagging it as `SqlxDb` lets `db.NamedExec(...)`
-                // / `db.NamedQuery(...)` rewrite to `SqlxDb.<method>`.
-                Some(TypeKind::SqlxDb)
             } else {
                 None
             }
