@@ -58,7 +58,7 @@ impl Width {
         }
     }
 
-    fn of_literal(lit: &CStringLiteral) -> Width {
+    pub(super) fn of_literal(lit: &CStringLiteral) -> Width {
         if lit.wide { Width::Wide } else { Width::Narrow }
     }
 }
@@ -204,6 +204,7 @@ pub(super) struct Lengths<'t, 'c> {
     has_lambda: bool,
     idents: OnceCell<HashMap<&'c str, Vec<Node<'t>>>>,
     first_macro: OnceCell<Option<usize>>,
+    library_calls: RefCell<HashMap<usize, bool>>,
     macros: OnceCell<FileNames<'t, 'c>>,
     solved: RefCell<HashMap<usize, Option<Rc<Solved<'t>>>>>,
     busy: RefCell<HashSet<usize>>,
@@ -385,6 +386,7 @@ impl<'t, 'c> Lengths<'t, 'c> {
             idents: OnceCell::new(),
             macros: OnceCell::new(),
             first_macro: OnceCell::new(),
+            library_calls: RefCell::new(HashMap::new()),
             solved: RefCell::new(HashMap::new()),
             busy: RefCell::new(HashSet::new()),
         }
@@ -559,6 +561,17 @@ impl<'t, 'c> Lengths<'t, 'c> {
         self.redefined_unless(root, call, name, |callee| {
             callee != name && callee.eq_ignore_ascii_case(name)
         })
+    }
+
+    /// Resolve lexical bindings and macro overrides once per modeled call.
+    pub(super) fn library_call(&self, root: Node<'t>, call: Node<'t>, name: &str) -> bool {
+        if let Some(known) = self.library_calls.borrow().get(&call.id()) {
+            return *known;
+        }
+        let library = !self.redefined(root, call, name)
+            && crate::cfg::c_library_callee(call, name, self.code);
+        self.library_calls.borrow_mut().insert(call.id(), library);
+        library
     }
 
     /// A direct object-like alias may preserve the property being checked
@@ -894,7 +907,10 @@ impl<'t, 'c> Lengths<'t, 'c> {
             return escape;
         };
         // An upper case spelling is a macro of unknown body.
-        if name.bytes().any(|b| b.is_ascii_uppercase()) || self.redefined(sc.root, call, name) {
+        if name.bytes().any(|b| b.is_ascii_uppercase())
+            || !(reads_only(name) || name == "free" || writes_arg(name).is_some())
+            || !self.library_call(sc.root, call, name)
+        {
             return escape;
         }
         let args = call_args(call);

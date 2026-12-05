@@ -207,21 +207,9 @@ fn copy_fn(name: &str) -> Option<&'static CopyFn> {
 /// Name a call expression calls: a plain identifier, or the last segment of
 /// a `std::` qualified name.
 fn callee_name<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
-    let f = call.child_by_field_name("function")?;
-    match f.kind() {
-        "identifier" => f.utf8_text(code).ok(),
-        "qualified_identifier" => {
-            let scope = f.child_by_field_name("scope")?.utf8_text(code).ok()?;
-            if scope != "std" {
-                return None;
-            }
-            let name = f.child_by_field_name("name")?;
-            (name.kind() == "identifier")
-                .then(|| name.utf8_text(code).ok())
-                .flatten()
-        }
-        _ => None,
-    }
+    crate::cfg::c_library_identifier(call, code)?
+        .utf8_text(code)
+        .ok()
 }
 
 fn call_args(call: Node) -> Vec<Node> {
@@ -517,12 +505,19 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 if !inner_is_name || self.has_storage_class(d.decl, &["extern"]) {
                     return LocalShape::Other;
                 }
-                let len = decl
-                    .child_by_field_name("size")
-                    .and_then(|s| self.eval(s))
-                    .filter(|q| q.unit.is_none())
-                    .and_then(|q| q.exact())
-                    .filter(|n| *n > 0);
+                let len = match decl.child_by_field_name("size") {
+                    Some(size) => self
+                        .eval(size)
+                        .filter(|q| q.unit.is_none())
+                        .and_then(|q| q.exact())
+                        .filter(|n| *n > 0),
+                    None => d
+                        .declarator
+                        .child_by_field_name("value")
+                        .and_then(|init| crate::cfg::c_string_literal(init, self.code))
+                        .filter(|s| Width::of(&base) == Some(Width::of_literal(s)))
+                        .map(|s| s.size),
+                };
                 match len {
                     Some(len) => LocalShape::Array { elem: base, len },
                     None => LocalShape::Other,
@@ -700,8 +695,7 @@ struct HiddenWrites<'t, 'c> {
     /// Names whose address is taken or that a C++ reference binds.
     aliased: HashSet<String>,
     /// Calls passing a name bare, with their callee.  A C++ reference
-    /// parameter or a C macro can rebind the name.  Library functions that
-    /// take pointers by value are left out.
+    /// parameter or a C macro can rebind the name.
     calls: Vec<(Node<'t>, &'c str, Vec<String>)>,
     /// Function-like macros the function body defines.
     local_macros: HashSet<&'c str>,
@@ -783,22 +777,15 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
                 }
                 "lambda_expression" => out.has_lambda = true,
                 "call_expression" => {
-                    let callee = callee_name(n, code);
-                    let library = callee.is_some_and(|c| {
-                        copy_fn(c).is_some()
-                            || allocator_size_args(c).is_some()
-                            || is_c_library_reader(c)
-                    });
-                    if !library {
-                        let names: Vec<String> = call_args(n)
-                            .into_iter()
-                            .map(strip_parens)
-                            .filter(|a| a.kind() == "identifier")
-                            .map(text)
-                            .collect();
-                        if !names.is_empty() {
-                            out.calls.push((n, callee.unwrap_or(""), names));
-                        }
+                    let names: Vec<String> = call_args(n)
+                        .into_iter()
+                        .map(strip_parens)
+                        .filter(|a| a.kind() == "identifier")
+                        .map(text)
+                        .collect();
+                    if !names.is_empty() {
+                        out.calls
+                            .push((n, callee_name(n, code).unwrap_or(""), names));
                     }
                 }
                 _ => {}
@@ -825,13 +812,21 @@ impl<'t, 'c> HiddenWrites<'t, 'c> {
 
     /// Whether `name`, read at `at`, may hold a value its SSA definitions do
     /// not show.
-    fn may_change(&self, name: &str, at: Node) -> bool {
+    fn may_change(&self, name: &str, at: Node, lengths: &Lengths<'t, 'c>) -> bool {
         self.has_lambda
             || self.aliased.contains(name)
             || self.calls.iter().any(|(call, callee, names)| {
                 names.iter().any(|n| n == name)
-                    && (call.start_byte() < at.start_byte() || shares_loop(*call, at))
+                    // A copy reads its own pointer argument before the call.
+                    // A different call in this loop may have run on an earlier iteration.
+                    && (call.end_byte() <= at.start_byte()
+                        || (shares_loop(*call, at)
+                            && !call_args(*call).iter().any(|arg| strip_parens(*arg).id() == at.id())))
                     && self.call_may_rebind(callee)
+                    && !((copy_fn(callee).is_some()
+                        || allocator_size_args(callee).is_some()
+                        || is_c_library_reader(callee))
+                        && lengths.library_call(self.root, *call, callee))
             })
     }
 
@@ -1185,7 +1180,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     /// and every statement rebinding it lowered to a definition at the CFG
     /// node holding it.
     fn follows_ssa(&self, name: &str, decl: LocalDecl<'t>, at: Node) -> bool {
-        if self.syn.is_static_or_extern(decl.decl) || self.hidden.may_change(name, at) {
+        if self.syn.is_static_or_extern(decl.decl)
+            || self.hidden.may_change(name, at, &self.lengths)
+        {
             return false;
         }
         if let Some(seen) = self.seen_writes.borrow().get(name) {
@@ -1521,6 +1518,9 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                 let Some(idx) = allocator_size_args(callee) else {
                     return top;
                 };
+                if !self.lengths.library_call(self.root, v, callee) {
+                    return top;
+                }
                 let args = call_args(v);
                 let mut total: Option<Quantity> = None;
                 for i in idx {
@@ -1646,7 +1646,7 @@ fn lang_ok(lang: Lang) -> bool {
 }
 
 /// Calls and loop writes of a function body, without entering lambdas.
-fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
+fn collect<'t>(body: Node<'t>, code: &[u8], lang: Lang) -> (Vec<Node<'t>>, Vec<Node<'t>>, bool) {
     let mut calls = Vec::new();
     let mut loops = Vec::new();
     let mut subtracts_literal = false;
@@ -1657,7 +1657,8 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bo
             "call_expression" => {
                 if callee_name(n, code).is_some_and(|name| {
                     copy_fn(name).is_some() || matches!(name, "wcscpy" | "wcscat")
-                }) {
+                }) && evaluated_copy(n, code, lang)
+                {
                     calls.push(n);
                 }
             }
@@ -1677,6 +1678,32 @@ fn collect<'t>(body: Node<'t>, code: &[u8]) -> (Vec<Node<'t>>, Vec<Node<'t>>, bo
     calls.sort_by_key(|n| n.start_byte());
     loops.sort_by_key(|n| n.start_byte());
     (calls, loops, subtracts_literal)
+}
+
+/// Type inquiries do not call a copy appearing in their operand. A C
+/// variably modified type can still evaluate its array bound.
+fn evaluated_copy(call: Node, code: &[u8], lang: Lang) -> bool {
+    let mut in_array_bound = false;
+    let mut parent = call.parent();
+    while let Some(n) = parent {
+        if n.kind().ends_with("_statement") || n.kind() == "function_definition" {
+            break;
+        }
+        if lang == Lang::C && matches!(n.kind(), "array_declarator" | "abstract_array_declarator") {
+            in_array_bound = true;
+        }
+        if !in_array_bound
+            && (crate::cfg::is_c_unevaluated_operand(n, code)
+                || (lang == Lang::Cpp
+                    && (matches!(n.kind(), "noexcept" | "requires_expression")
+                        || (n.kind() == "call_expression"
+                            && callee_name(n, code) == Some("noexcept")))))
+        {
+            return false;
+        }
+        parent = n.parent();
+    }
+    true
 }
 
 fn finding(
@@ -1707,7 +1734,7 @@ pub fn findings(body: &BodyCfg, root: Node, code: &[u8], lang: Lang) -> Vec<CfgF
     let Some(fn_body) = function_body(body, root) else {
         return Vec::new();
     };
-    let (calls, loops, subtracts_literal) = collect(fn_body, code);
+    let (calls, loops, subtracts_literal) = collect(fn_body, code, lang);
     // Only writes with a constant length into a local array or pointer can
     // be proven; the SSA form is built only when there is one.
     let syn = FnSyntax {

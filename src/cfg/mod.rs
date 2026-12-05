@@ -158,6 +158,7 @@ use literals::has_sql_placeholders;
 use literals::literal_scalar_collection_rhs;
 pub(crate) use literals::{
     CStringLiteral, c_char_literal, c_define_string_literal, c_string_literal,
+    is_c_unevaluated_operand,
 };
 use literals::{
     ParamQueryShape, call_has_arg_at, call_ident_of, def_use, destination_field_reading_source,
@@ -183,7 +184,7 @@ mod context;
 mod expressions;
 mod file;
 mod language;
-pub(crate) use language::c_printf::c_library_callee;
+pub(crate) use language::c_printf::{c_library_callee, c_library_identifier};
 pub(crate) use language::nest::DecoratorMetadataScope;
 mod lower;
 mod model;
