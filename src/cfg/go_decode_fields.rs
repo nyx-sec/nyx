@@ -43,6 +43,16 @@ pub(super) struct Fields {
 }
 
 impl Fields {
+    pub(super) fn fixed_read(&mut self, node: Node, owner: &str, field: &str, declaration: usize) {
+        self.reads.insert(
+            node.start_byte(),
+            (
+                node.end_byte(),
+                format!("{owner}.{field}"),
+                format!("@go.fixed.{declaration}.{field}"),
+            ),
+        );
+    }
     pub(super) fn collect<'t>(root: Node<'t>, bodies: &[BodyCfg], model: &Model<'_, 't>) -> Self {
         let mut result = Self::default();
         for info in bodies.iter().flat_map(|b| b.graph.node_weights()) {
