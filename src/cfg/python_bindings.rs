@@ -11,7 +11,9 @@ thread_local! {
 pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -> R {
     let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
     let track_ldap_values = mentions(b"ldap") || mentions(b"search");
-    let bindings = (track_ldap_values
+    let bindings = (mentions(b"if")
+        || mentions(b"while")
+        || track_ldap_values
         || [
             b"flask".as_slice(),
             b"make_response",
@@ -36,6 +38,29 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
     }
     let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
     f()
+}
+
+/// An unlabelled predicate can invoke a project helper. Only accept a direct
+/// bound name, so a call hidden inside a conditional, lambda or iterable
+/// cannot acquire the header's arguments or source location.
+pub(super) fn condition_helper<'tree>(node: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
+    let mut call = unparen(node);
+    while call.kind() == "not_operator" {
+        call = unparen(call.child_by_field_name("argument")?);
+    }
+    if call.kind() != "call" || call.has_error() {
+        return None;
+    }
+    let name = call.child_by_field_name("function")?;
+    if name.kind() != "identifier" {
+        return None;
+    }
+    BINDINGS.with_borrow(|active| {
+        let bindings = active.as_ref()?;
+        (bindings.module_function(name, code).is_some()
+            || bindings.qualify_imported_alias(name, code).is_some())
+        .then_some(call)
+    })
 }
 
 type Span = (usize, usize);

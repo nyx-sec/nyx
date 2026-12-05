@@ -301,6 +301,34 @@ fn changing_a_callee_updates_its_caller() {
 }
 
 #[test]
+fn python_condition_helper_summary_reads_only_its_selected_argument() {
+    let _guard = lock();
+    let project = Project::empty();
+    let mut config = test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    project.write(
+        "catalog.py",
+        "def available(name, note):\n    return bool(open(name))\n",
+    );
+    for (condition, expected) in [
+        ("if not available(entry, 'memo'):", true),
+        ("while available(entry, 'memo'):", true),
+        ("if active and available(entry, 'memo'):", true),
+        ("if available('catalog', entry):", false),
+        ("if available('catalog', 'memo'):", false),
+        ("if active:", false),
+    ] {
+        project.write("reader.py", &format!("from catalog import available\ndef read(active):\n    entry = input()\n    {condition}\n        return True\n"));
+        let findings = nyx_scanner::scan_no_index(&project.root, &config).unwrap();
+        let flows: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id.starts_with("taint-unsanitised-flow"))
+            .collect();
+        assert_eq!(!flows.is_empty(), expected, "{condition} {flows:?}");
+    }
+}
+
+#[test]
 fn new_definition_resolves_a_previously_unresolved_call() {
     let _g = lock();
     let p = Project::empty();

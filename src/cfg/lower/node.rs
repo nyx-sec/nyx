@@ -2436,6 +2436,29 @@ pub(in crate::cfg) fn push_node<'a>(
         header_call_propagates = true;
     }
 
+    let python_condition_call =
+        if lang == "python" && labels.is_empty() && matches!(kind, StmtKind::If | StmtKind::Loop) {
+            match header {
+                Some(HeaderExpr::Condition(condition)) => {
+                    super::super::python_bindings::condition_helper(condition, code)
+                }
+                None if kind == StmtKind::If => {
+                    super::super::python_bindings::condition_helper(ast, code)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+    if let Some(call) = python_condition_call
+        && let Some((name, span)) = call_node_ident_with_span(call, lang, code)
+    {
+        text = name;
+        inner_text_span = Some(span);
+        call_ast = Some(call);
+        header_call_propagates = true;
+    }
+
     // A receiver-qualified File.exists() in a condition or return receives
     // its sink label after SSA resolves the receiver type.
     let java_exists_call =
@@ -2704,6 +2727,7 @@ pub(in crate::cfg) fn push_node<'a>(
     } else if kind == StmtKind::Call
         || sink_payload_args.is_some()
         || c_header_call
+        || python_condition_call.is_some()
         || python_config_access.is_some()
         || python_imported_method.is_some()
         || flask_html_body_uses.is_some()
@@ -2855,13 +2879,15 @@ pub(in crate::cfg) fn push_node<'a>(
     // Extract keyword / named arguments for Call and gated-sink nodes.
     // Languages whose grammar doesn't produce `keyword_argument` / `named_argument`
     // children return an empty Vec, so this costs nothing for C/Java/Go/etc.
-    let kwargs = if kind == StmtKind::Call || sink_payload_args.is_some() {
-        call_ast
-            .map(|cn| extract_kwargs(cn, code))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let kwargs =
+        if kind == StmtKind::Call || sink_payload_args.is_some() || python_condition_call.is_some()
+        {
+            call_ast
+                .map(|cn| extract_kwargs(cn, code))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
     let kw_arg_positions = if lang == "ruby" && kind == StmtKind::Call {
         call_ast
@@ -2874,7 +2900,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Check whether all arguments are syntactic literals (for taint sink suppression).
     // A Go template sink has a non-literal input somewhere in the statement,
     // not necessarily in the outer call.
-    let all_args_literal = if kind == StmtKind::Call
+    let all_args_literal = if (kind == StmtKind::Call || python_condition_call.is_some())
         && !rust_call_rebound
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()
