@@ -456,13 +456,8 @@ pub(crate) fn has_handler_shape(function: Node<'_>, code: &[u8]) -> bool {
         return false;
     }
     let is_response = |ty: Node<'_>| {
-        let Ok(text) = ty.utf8_text(code) else {
-            return false;
-        };
-        let name = text.strip_prefix("impl ").unwrap_or(text);
-        has_http_type_name(function, name, |leaf| {
-            leaf.ends_with("Response") || leaf.ends_with("Responder") || leaf.ends_with("Reply")
-        })
+        ty.utf8_text(code)
+            .is_ok_and(|name| is_handler_response_type(function, name))
     };
     if function
         .child_by_field_name("return_type")
@@ -596,6 +591,14 @@ fn has_http_type_name(function: Node, text: &str, accepts: impl Fn(&str) -> bool
         }
         accepts(resolved.rsplit("::").next().unwrap_or_default())
     })
+}
+
+pub(super) fn is_handler_response_type(function: Node, text: &str) -> bool {
+    has_http_type_name(
+        function,
+        text.strip_prefix("impl ").unwrap_or(text),
+        |leaf| leaf.ends_with("Response") || leaf.ends_with("Responder") || leaf.ends_with("Reply"),
+    )
 }
 
 pub(super) fn is_handler_request_type(function: Node, text: &str) -> bool {

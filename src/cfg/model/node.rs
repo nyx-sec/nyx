@@ -154,8 +154,19 @@ pub struct PythonLdapSearch {
     pub arguments_unknown: bool,
 }
 
+/// Contiguous CFG node ranges emitted while lowering the two arms of an if.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IfArms {
+    pub then_start: u32,
+    pub else_start: u32,
+    pub end: u32,
+    pub unless: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,
     pub call: CallMeta,
     pub taint: TaintMeta,
@@ -416,6 +427,9 @@ pub struct NodeInfo {
     /// An inherent Rust method returns request field text or stores its text argument.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rust_forwards_text: bool,
+    /// A string-preserving constructor stores its argument as the response body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rust_stores_response_body: bool,
     /// Rust only: this node binds the final component of a `std::path::Path`
     /// (`Path::new(s).file_name()`), at most converted to a string or
     /// defaulted to a plain-name literal.  Set by
@@ -653,6 +667,22 @@ pub struct MembershipLookup {
 }
 
 impl NodeInfo {
+    pub(crate) fn arg_propagation(
+        &self,
+        lang: &str,
+        callee: &str,
+    ) -> Option<&'static crate::labels::ArgPropagation> {
+        let prop = crate::labels::arg_propagation(lang, callee)?;
+        let format = self.call.c_va_format.filter(|_| {
+            self.call
+                .callee
+                .as_deref()
+                .and_then(|name| name.rsplit("::").next())
+                .is_some_and(|name| name.eq_ignore_ascii_case(prop.callee))
+        });
+        crate::labels::format_builder_at(prop, format)
+    }
+
     pub(crate) fn bson_inline_structure_source(&self, roles: &[String]) -> bool {
         self.taint
             .labels

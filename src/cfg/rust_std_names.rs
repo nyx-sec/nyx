@@ -16,6 +16,7 @@ struct Names {
     scalar_rebound: bool,
     match_methods_ambiguous: bool,
     match_glob_import: bool,
+    opaque_redirect_scope: bool,
 }
 
 thread_local! {
@@ -81,6 +82,17 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
                 }
                 continue;
             }
+            // Item and statement macros can introduce traits or rebind a name.
+            // An attribute can rewrite the checked code or remove the guard.
+            "attribute_item" | "inner_attribute_item" => names.opaque_redirect_scope = true,
+            "macro_invocation" => {
+                names.opaque_redirect_scope |= n.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.fkind(),
+                        "source_file" | "declaration_list" | "block" | "expression_statement"
+                    )
+                });
+            }
             "extern_crate_declaration" => names.match_methods_ambiguous = true,
             "struct_item" | "enum_item" | "type_item" | "mod_item" | "trait_item"
             | "union_item" | "type_parameter" | "associated_type" | "macro_definition" => {
@@ -122,6 +134,11 @@ fn primitive(s: &str) -> bool {
 
 pub(super) fn match_methods_available() -> bool {
     !NAMES.get().match_methods_ambiguous
+}
+
+pub(super) fn redirect_methods_available() -> bool {
+    let names = NAMES.get();
+    !names.match_methods_ambiguous && !names.opaque_redirect_scope
 }
 
 pub(super) fn match_format_available() -> bool {

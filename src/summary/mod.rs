@@ -3307,7 +3307,7 @@ impl GlobalSummaries {
         self.hierarchy.as_ref()
     }
 
-    fn supers_list(&self, lang: Lang, container: &str) -> &[String] {
+    pub(crate) fn direct_supertypes_of(&self, lang: Lang, container: &str) -> &[String] {
         let list = self
             .hierarchy
             .as_ref()
@@ -3346,7 +3346,7 @@ impl GlobalSummaries {
         let mut next = 0;
         let mut current = container.to_string();
         loop {
-            for sup in self.supers_list(lang, &current) {
+            for sup in self.direct_supertypes_of(lang, &current) {
                 if sup != container && !out.contains(sup) && out.len() < MAX_SUPERTYPES {
                     out.push(sup.clone());
                 }
