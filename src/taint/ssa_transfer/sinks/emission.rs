@@ -257,6 +257,15 @@ pub(in crate::taint::ssa_transfer) fn collect_block_events(
         }
 
         let sink_info = resolve_sink_info(info, transfer);
+        #[cfg(not(feature = "dynamic"))]
+        if sink_info.caps.is_empty()
+            && matches!(
+                info.python_value,
+                Some(crate::cfg::PythonValue::Predicate(_))
+            )
+        {
+            continue;
+        }
         let mut sink_caps = sink_info.caps;
 
         // Nested-expression open-redirect confiner (CVE-2022-24776).  When the

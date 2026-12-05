@@ -11,9 +11,7 @@ thread_local! {
 pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -> R {
     let mentions = |word: &[u8]| code.windows(word.len()).any(|chunk| chunk == word);
     let track_ldap_values = mentions(b"ldap") || mentions(b"search");
-    let bindings = (mentions(b"if")
-        || mentions(b"while")
-        || track_ldap_values
+    let bindings = (track_ldap_values
         || [
             b"flask".as_slice(),
             b"make_response",
@@ -37,30 +35,12 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
         }
     }
     let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
+    #[cfg(not(feature = "dynamic"))]
+    {
+        super::python_predicate::with_file(f)
+    }
+    #[cfg(feature = "dynamic")]
     f()
-}
-
-/// An unlabelled predicate can invoke a project helper. Only accept a direct
-/// bound name, so a call hidden inside a conditional, lambda or iterable
-/// cannot acquire the header's arguments or source location.
-pub(super) fn condition_helper<'tree>(node: Node<'tree>, code: &[u8]) -> Option<Node<'tree>> {
-    let mut call = unparen(node);
-    while call.kind() == "not_operator" {
-        call = unparen(call.child_by_field_name("argument")?);
-    }
-    if call.kind() != "call" || call.has_error() {
-        return None;
-    }
-    let name = call.child_by_field_name("function")?;
-    if name.kind() != "identifier" {
-        return None;
-    }
-    BINDINGS.with_borrow(|active| {
-        let bindings = active.as_ref()?;
-        (bindings.module_function(name, code).is_some()
-            || bindings.qualify_imported_alias(name, code).is_some())
-        .then_some(call)
-    })
 }
 
 type Span = (usize, usize);
@@ -85,6 +65,7 @@ struct Binding {
 }
 
 enum BindingKind {
+    ModuleImport(String),
     Import(String),
     RelativeImport(String),
     Value(Span),
@@ -382,7 +363,7 @@ impl PythonBindings {
         let expression = unparen(expression);
         match expression.kind() {
             "identifier" => match &self.resolve(expression, code)?.kind {
-                BindingKind::Import(path) => Some(path.clone()),
+                BindingKind::Import(path) | BindingKind::ModuleImport(path) => Some(path.clone()),
                 _ => None,
             },
             "attribute" => {
@@ -428,7 +409,9 @@ impl PythonBindings {
                 return None;
             }
             match &bindings.resolve(expression, code)?.kind {
-                BindingKind::Import(path) | BindingKind::RelativeImport(path) => Some(path.clone()),
+                BindingKind::ModuleImport(path)
+                | BindingKind::Import(path)
+                | BindingKind::RelativeImport(path) => Some(path.clone()),
                 BindingKind::Value(span) => {
                     let value = node_at_span(expression, *span)?;
                     resolve(bindings, value, code, remaining - 1)
@@ -441,6 +424,49 @@ impl PythonBindings {
             return None;
         }
         resolve(self, expression, code, 8)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn imported_callable(&self, mut expression: Node, code: &[u8]) -> Option<String> {
+        for _ in 0..8 {
+            expression = unparen(expression);
+            if expression.kind() == "attribute" {
+                let attr = expression
+                    .child_by_field_name("attribute")?
+                    .utf8_text(code)
+                    .ok()?;
+                if self.attributes_may_be_written(&[attr]) {
+                    return None;
+                }
+                return self.qualify_imported_alias(expression, code);
+            }
+            match &self.resolve(expression, code)?.kind {
+                BindingKind::Import(_) | BindingKind::RelativeImport(_) => {
+                    return self.qualify_imported_alias(expression, code);
+                }
+                BindingKind::Value(span) => expression = node_at_span(expression, *span)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn exported_function<'t>(&self, root: Node<'t>, name: &str) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers || self.external_writes.contains(name) {
+            return None;
+        }
+        let bindings = self.scopes.get(&root.id())?;
+        if bindings.contains_key("*") {
+            return None;
+        }
+        let [binding] = bindings.get(name)?.as_slice() else {
+            return None;
+        };
+        let BindingKind::ModuleFunction(span) = binding.kind else {
+            return None;
+        };
+        node_at_span(root, span)
     }
 
     /// A statically visible module-level function, with its original name.
@@ -631,7 +657,7 @@ impl PythonBindings {
                     let module = path.split('.').next().unwrap_or(path);
                     self.imports.insert(module.to_owned());
                     let bound = if alias.is_some() { path } else { module };
-                    BindingKind::Import(bound.to_owned())
+                    BindingKind::ModuleImport(bound.to_owned())
                 }
             };
             self.record(

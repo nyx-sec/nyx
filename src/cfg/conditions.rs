@@ -439,8 +439,7 @@ pub(super) fn push_condition_node<'a>(
         || (lang == "java"
             && (super::java_is_exists_call(inner, code)
                 || super::java_xpath::expression_sink(inner, code)))
-        || (lang == "python"
-            && (super::python_pathlib::is_path_sink_call(inner, code) || inner.fkind() == "call"))
+        || (lang == "python" && super::python_pathlib::is_path_sink_call(inner, code))
     {
         let ord = *call_ordinal;
         *call_ordinal += 1;
@@ -500,7 +499,8 @@ pub(super) fn push_condition_node<'a>(
             && (super::java_is_exists_call(inner, code)
                 || super::java_xpath::expression_sink(inner, code)))
         || (lang == "python"
-            && (super::python_pathlib::is_path_sink_call(inner, code) || inner.fkind() == "call"))
+            && (super::python_pathlib::is_path_sink_call(inner, code)
+                || matches!(inner.fkind(), "call" | "await")))
     {
         let ord = *call_ordinal;
         *call_ordinal += 1;

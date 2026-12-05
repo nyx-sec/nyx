@@ -44,6 +44,15 @@ pub(super) fn transfer_call(
     args: &[SmallVec<[SsaValue; 2]>],
     receiver: &Option<SsaValue>,
 ) -> ControlFlow<(), Option<crate::abstract_interp::AbstractValue>> {
+    #[cfg(not(feature = "dynamic"))]
+    if matches!(
+        info.python_value,
+        Some(crate::cfg::PythonValue::Predicate(_))
+    ) {
+        // The branch consumes the result. Only effects from the bound helper
+        // belong here; a same-named ordinary call cannot validate its inputs.
+        return ControlFlow::Break(());
+    }
     let mut callee_return_abstract = None;
 
     let text_facts = call_text_facts(

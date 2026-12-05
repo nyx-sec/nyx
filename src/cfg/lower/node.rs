@@ -2436,26 +2436,29 @@ pub(in crate::cfg) fn push_node<'a>(
         header_call_propagates = true;
     }
 
-    let python_condition_call =
+    #[cfg(not(feature = "dynamic"))]
+    let python_predicate =
         if lang == "python" && labels.is_empty() && matches!(kind, StmtKind::If | StmtKind::Loop) {
             match header {
                 Some(HeaderExpr::Condition(condition)) => {
-                    super::super::python_bindings::condition_helper(condition, code)
+                    super::super::python_predicate::bound(condition, code)
                 }
-                None if kind == StmtKind::If => {
-                    super::super::python_bindings::condition_helper(ast, code)
-                }
+                None if kind == StmtKind::If => super::super::python_predicate::bound(ast, code),
                 _ => None,
             }
         } else {
             None
         };
-    if let Some(call) = python_condition_call
-        && let Some((name, span)) = call_node_ident_with_span(call, lang, code)
-    {
-        text = name;
-        inner_text_span = Some(span);
-        call_ast = Some(call);
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(predicate) = &python_predicate {
+        text = match &predicate.call.target {
+            super::super::python_predicate::Target::Local(name, _) => name.to_string(),
+            super::super::python_predicate::Target::Import(path) => {
+                path.rsplit('.').next().unwrap_or(path).to_owned()
+            }
+        };
+        inner_text_span = Some((predicate.node.start_byte(), predicate.node.end_byte()));
+        call_ast = Some(predicate.node);
         header_call_propagates = true;
     }
 
@@ -2727,7 +2730,6 @@ pub(in crate::cfg) fn push_node<'a>(
     } else if kind == StmtKind::Call
         || sink_payload_args.is_some()
         || c_header_call
-        || python_condition_call.is_some()
         || python_config_access.is_some()
         || python_imported_method.is_some()
         || flask_html_body_uses.is_some()
@@ -2740,6 +2742,13 @@ pub(in crate::cfg) fn push_node<'a>(
             .unwrap_or_default()
     } else {
         Vec::new()
+    };
+    #[cfg(not(feature = "dynamic"))]
+    let python_value = if let Some(predicate) = python_predicate {
+        arg_uses = predicate.arg_uses;
+        Some(PythonValue::Predicate(Box::new(predicate.call)))
+    } else {
+        python_value
     };
     // Only the first compiler argument is template source. A later spread
     // leaves that position intact. Static member names are not variable reads.
@@ -2879,15 +2888,13 @@ pub(in crate::cfg) fn push_node<'a>(
     // Extract keyword / named arguments for Call and gated-sink nodes.
     // Languages whose grammar doesn't produce `keyword_argument` / `named_argument`
     // children return an empty Vec, so this costs nothing for C/Java/Go/etc.
-    let kwargs =
-        if kind == StmtKind::Call || sink_payload_args.is_some() || python_condition_call.is_some()
-        {
-            call_ast
-                .map(|cn| extract_kwargs(cn, code))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let kwargs = if kind == StmtKind::Call || sink_payload_args.is_some() {
+        call_ast
+            .map(|cn| extract_kwargs(cn, code))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let kw_arg_positions = if lang == "ruby" && kind == StmtKind::Call {
         call_ast
@@ -2900,7 +2907,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // Check whether all arguments are syntactic literals (for taint sink suppression).
     // A Go template sink has a non-literal input somewhere in the statement,
     // not necessarily in the outer call.
-    let all_args_literal = if (kind == StmtKind::Call || python_condition_call.is_some())
+    let all_args_literal = if kind == StmtKind::Call
         && !rust_call_rebound
         && pathlib_operand.is_none()
         && go_template_inputs.is_none()

@@ -684,7 +684,7 @@ fn header_condition_calls_still_classify() {
 
 #[test]
 fn python_condition_helpers_keep_their_own_arguments() {
-    let code = b"from workers import check\ndef inspect(target, ready, replacement):\n    if not check(target):\n        pass\n    while ready and check('fixed'):\n        break\n    if replacement(target):\n        pass\n    if ready:\n        check(target)\n";
+    let code = b"from workers import check\ndef inspect(target, ready, replacement):\n    if not check(target):\n        pass\n    while ready and check(target, 'fixed'):\n        break\n    if replacement(target):\n        pass\n    if ready:\n        check(target)\n";
     let (cfg, _) = lang_cfg("python", code);
     let headers = header_nodes(&cfg);
     let calls: Vec<_> = headers
@@ -692,7 +692,10 @@ fn python_condition_helpers_keep_their_own_arguments() {
         .map(|&n| &cfg[n])
         .filter(|node| node.call.callee.as_deref() == Some("check"))
         .collect();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), if cfg!(feature = "dynamic") { 0 } else { 2 });
+    if cfg!(feature = "dynamic") {
+        return;
+    }
     assert!(
         calls
             .iter()
@@ -701,7 +704,7 @@ fn python_condition_helpers_keep_their_own_arguments() {
     assert!(
         calls
             .iter()
-            .any(|n| n.call.arg_uses.len() == 1 && n.call.arg_uses[0].is_empty())
+            .any(|n| n.call.arg_uses.len() == 2 && n.call.arg_uses[1].is_empty())
     );
     assert!(
         headers

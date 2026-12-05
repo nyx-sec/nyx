@@ -175,6 +175,7 @@ pub(crate) fn export_summaries(
                 lang: lang.to_owned(),
                 param_count: local.param_count,
                 variadic_min_arity: key.variadic_min_arity,
+                python_predicate_signature: local.python_predicate_signature.clone(),
                 param_names: local.param_names.clone(),
                 source_caps: local.source_caps.bits(),
                 sanitizer_caps: local.sanitizer_caps.bits(),
