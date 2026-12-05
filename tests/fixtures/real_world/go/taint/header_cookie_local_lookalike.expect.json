@@ -1,0 +1,23 @@
+{
+  "description": "A local named HttpCookie uses its own String method.",
+  "tags": [
+    "taint",
+    "go",
+    "header"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "notes": "The local returns the request field unchanged."
+    }
+  ]
+}

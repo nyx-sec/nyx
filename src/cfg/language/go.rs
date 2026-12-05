@@ -178,3 +178,310 @@ pub(in crate::cfg) fn append_go_session_store_sink(
     connect_all(g, &[n], sink, EdgeKind::Seq);
     sink
 }
+
+/// The template sink of a Go statement (see [`go_template_sink_uses`]).
+pub(in crate::cfg) struct GoTemplateSink {
+    /// Multiple parser calls are emitted independently to preserve each source.
+    pub(in crate::cfg) separate_calls: bool,
+    /// `SSTI`, with `FILE_IO` when a link loads template files.
+    pub(in crate::cfg) caps: Cap,
+    /// The names in the template inputs, and the source placeholder of each
+    /// input that is an argument of the statement's outer call.
+    pub(in crate::cfg) uses: Vec<String>,
+    /// Byte spans of the inputs that are not literals.  A source call
+    /// nested in the statement reaches the sink only from inside one.
+    pub(in crate::cfg) input_spans: Vec<(usize, usize)>,
+}
+
+/// The template inputs a Go statement hands to a template engine of
+/// [`crate::labels::GO_TEMPLATE_APIS`]: the caps of the sink and the
+/// identifiers of every argument that is template text or a template file,
+/// at any link of any chain in the statement.  `None` when the statement
+/// calls no such engine, when every input is a literal, and when another
+/// call of the statement is a sink of its own (`http.Post(u, ct,
+/// strings.NewReader(raymond.MustRender(t, nil)))`): the node has one set of
+/// sink operands, which then stays that call's.  The package of a chain is
+/// read from the file's imports, so `t := store{}; t.New("x").Parse(s)` is
+/// no template.
+///
+/// A chain is `pkg.New(..)`, `pkg.Must(<chain>)` or a package loader,
+/// followed only by the engine's builder, text and file calls:
+/// `template.Must(template.New("n").Funcs(fm).Parse(a)).Parse(b)` hands in
+/// both `a` and `b`, never `fm` or the name.
+#[inline(never)]
+pub(in crate::cfg) fn go_template_sink_uses(
+    stmt: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<GoTemplateSink> {
+    let calls = go_template_calls(stmt, code, extra)?;
+    if !calls.competitors.is_empty() {
+        return None;
+    }
+    let caps = calls.caps;
+    let inputs = calls.inputs;
+    let mut idents = Vec::new();
+    let mut paths = Vec::new();
+    let mut input_spans = Vec::new();
+    // A source read written straight into an argument of the statement's
+    // outer call is bound to a synthetic variable before the node; the
+    // placeholder of its position resolves to that variable.
+    let outer_positions: HashMap<_, _> = find_call_node(stmt, "go")
+        .into_iter()
+        .flat_map(|call| go_call_args(call.child_by_field_name("arguments")))
+        .enumerate()
+        .map(|(pos, arg)| (arg.id(), pos))
+        .collect();
+    for arg in inputs {
+        let before = idents.len() + paths.len();
+        collect_idents_with_paths(arg, code, &mut idents, &mut paths);
+        // A literal names nothing, so no source read sits in it.
+        if idents.len() + paths.len() == before {
+            continue;
+        }
+        input_spans.push((arg.start_byte(), arg.end_byte()));
+        if let Some(&pos) = outer_positions.get(&arg.id()) {
+            paths.push(crate::cfg::lower::calls::arg_source_placeholder(pos));
+        }
+    }
+    paths.extend(idents);
+    // Only constant template text and paths: nothing an attacker can reach.
+    if paths.is_empty() {
+        return None;
+    }
+    Some(GoTemplateSink {
+        separate_calls: calls.parsers.len() > 1,
+        caps,
+        uses: paths,
+        input_spans,
+    })
+}
+
+struct GoTemplateCalls<'a> {
+    caps: Cap,
+    inputs: SmallVec<[Node<'a>; 4]>,
+    parsers: Vec<Node<'a>>,
+    competitors: Vec<Node<'a>>,
+}
+
+fn go_template_calls<'a>(
+    stmt: Node<'a>,
+    code: &'a [u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<GoTemplateCalls<'a>> {
+    let apis = crate::labels::GO_TEMPLATE_APIS;
+    let stmt_text = std::str::from_utf8(code.get(stmt.start_byte()..stmt.end_byte())?).ok()?;
+    if !apis
+        .iter()
+        .flat_map(|api| api.text.iter().chain(api.files))
+        .any(|name| stmt_text.contains(name))
+    {
+        return None;
+    }
+    let mut caps = Cap::empty();
+    let mut inputs: SmallVec<[Node; 4]> = SmallVec::new();
+    let mut chain_calls = HashSet::new();
+    let mut input_ids = HashSet::new();
+    let mut parsers = Vec::new();
+    let mut other_calls: SmallVec<[Node; 4]> = SmallVec::new();
+    // Explicit stack: function literals and blocks are lowered as their own
+    // nodes.
+    let mut stack = vec![stmt];
+    while let Some(n) = stack.pop() {
+        match n.fkind() {
+            "func_literal" | "block" => continue,
+            "call_expression" => match go_template_chain_inputs(n, code) {
+                Some(chain) => {
+                    caps |= chain.caps;
+                    chain_calls.extend(chain.calls);
+                    let args = n.child_by_field_name("arguments");
+                    if chain.inputs.iter().any(|input| input.parent() == args) {
+                        parsers.push(n);
+                    }
+                    for arg in chain.inputs {
+                        if input_ids.insert(arg.id()) {
+                            inputs.push(arg);
+                        }
+                    }
+                }
+                None => other_calls.push(n),
+            },
+            _ => {}
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    if caps.is_empty() {
+        return None;
+    }
+    let competitors = other_calls
+        .into_iter()
+        .filter(|call| !chain_calls.contains(&call.id()) && go_call_is_sink(*call, code, extra))
+        .collect();
+    Some(GoTemplateCalls {
+        caps,
+        inputs,
+        parsers,
+        competitors,
+    })
+}
+
+/// A statement with both a template input and an independent sink needs
+/// separate CFG nodes so that each keeps its own input operands.
+pub(in crate::cfg) fn mixed_go_template_sinks<'a>(
+    stmt: Node<'a>,
+    code: &'a [u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Vec<Node<'a>> {
+    let Some(calls) = go_template_calls(stmt, code, extra) else {
+        return Vec::new();
+    };
+    if calls.competitors.is_empty() && calls.parsers.len() < 2 {
+        return Vec::new();
+    }
+    let mut sinks = calls.parsers;
+    sinks.extend(calls.competitors);
+    sinks.retain(|call| *call != stmt);
+    sinks.sort_unstable_by_key(|call| (call.end_byte(), call.start_byte()));
+    sinks
+}
+
+/// A Go call with a sink of its own: a `Sink` label or a gated sink.
+fn go_call_is_sink(
+    call: Node,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> bool {
+    let Some(callee) = crate::cfg::literals::call_ident_of(call, "go", code) else {
+        return false;
+    };
+    crate::labels::classify_all("go", &callee, extra)
+        .iter()
+        .any(|l| matches!(l, crate::labels::DataLabel::Sink(_)))
+        || !crate::labels::classify_gated_sink("go", &callee, |_| None, |_| None, |_| false)
+            .is_empty()
+}
+
+/// Calls one template chain may pass through.  Real chains are a few calls;
+/// the bound keeps a statement of deeply nested chains linear.
+const GO_TEMPLATE_CHAIN_LIMIT: usize = 32;
+
+/// One call of a template chain above its root.
+enum GoTemplateLink<'a> {
+    /// A method on the template the chain built so far: name and arguments.
+    Method(&'a str, Option<Node<'a>>),
+    /// A package wrapper such as `template.Must(<chain>)`.
+    Wrapper(&'static crate::labels::GoTemplateApi),
+}
+
+/// One template chain: its sink caps, the arguments that are template text
+/// or template files, and the ids of the calls it is made of.
+struct GoTemplateChain<'a> {
+    caps: Cap,
+    inputs: SmallVec<[Node<'a>; 2]>,
+    calls: SmallVec<[usize; 4]>,
+}
+
+/// The chain whose last call is `call`, when it is a chain of one template
+/// engine with at least one link that takes template text or files.
+fn go_template_chain_inputs<'a>(call: Node<'a>, code: &'a [u8]) -> Option<GoTemplateChain<'a>> {
+    let text_caps = Cap::SSTI;
+    let file_caps = Cap::SSTI | Cap::FILE_IO;
+    let mut links: SmallVec<[GoTemplateLink<'a>; 4]> = SmallVec::new();
+    let mut calls: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut cur = call;
+    for _ in 0..GO_TEMPLATE_CHAIN_LIMIT {
+        let c = unwrap_parens(cur);
+        if c.fkind() != "call_expression" {
+            return None;
+        }
+        calls.push(c.id());
+        let func = c.child_by_field_name("function")?;
+        if func.fkind() != "selector_expression" {
+            return None;
+        }
+        let operand = func.child_by_field_name("operand")?;
+        let field = func.child_by_field_name("field")?.utf8_text(code).ok()?;
+        let args = c.child_by_field_name("arguments");
+        let Some(api) = go_template_package(operand, code) else {
+            // A method on the template that `operand` builds.
+            links.push(GoTemplateLink::Method(field, args));
+            cur = operand;
+            continue;
+        };
+        if api.wrappers.contains(&field) {
+            links.push(GoTemplateLink::Wrapper(api));
+            cur = go_call_args(args).into_iter().next()?;
+            continue;
+        }
+        // The root: a package function that starts a template.
+        let mut caps = Cap::empty();
+        let mut inputs: SmallVec<[Node<'a>; 2]> = SmallVec::new();
+        if api.text.contains(&field) {
+            caps |= text_caps;
+            inputs.extend(go_call_args(args).into_iter().take(1));
+        } else if api.files.contains(&field) {
+            caps |= file_caps;
+            inputs.extend(go_call_args(args));
+        } else if !api.constructors.contains(&field) {
+            return None;
+        }
+        for link in &links {
+            match *link {
+                GoTemplateLink::Wrapper(w) if std::ptr::eq(w, api) => {}
+                GoTemplateLink::Wrapper(_) => return None,
+                GoTemplateLink::Method(name, _) if api.builders.contains(&name) => {}
+                GoTemplateLink::Method(name, margs) if api.text.contains(&name) => {
+                    caps |= text_caps;
+                    inputs.extend(go_call_args(margs).into_iter().take(1));
+                }
+                GoTemplateLink::Method(name, margs) if api.files.contains(&name) => {
+                    caps |= file_caps;
+                    inputs.extend(go_call_args(margs));
+                }
+                GoTemplateLink::Method(..) => return None,
+            }
+        }
+        return (!caps.is_empty()).then_some(GoTemplateChain {
+            caps,
+            inputs,
+            calls,
+        });
+    }
+    None
+}
+
+/// The engine `operand` names when it is a package identifier the file
+/// imports from one of the engines' import paths and no local rebinds.
+fn go_template_package(
+    operand: Node,
+    code: &[u8],
+) -> Option<&'static crate::labels::GoTemplateApi> {
+    if operand.fkind() != "identifier" {
+        return None;
+    }
+    let import = go_import_binding(operand.utf8_text(code).ok()?)?;
+    crate::labels::GO_TEMPLATE_APIS.iter().find(|api| {
+        api.import_paths.iter().any(|p| {
+            import.path == *p
+                || import
+                    .path
+                    .strip_prefix(p)
+                    .and_then(|rest| rest.strip_prefix("/v"))
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+/// The positional arguments of a Go argument list, comments left out.
+fn go_call_args(args: Option<Node>) -> SmallVec<[Node; 2]> {
+    let mut out = SmallVec::new();
+    if let Some(args) = args {
+        let mut cursor = args.walk();
+        out.extend(
+            args.named_children(&mut cursor)
+                .filter(|a| a.fkind() != "comment"),
+        );
+    }
+    out
+}

@@ -4,7 +4,7 @@
 //! These are the release-grade knobs that used to live as ad-hoc `NYX_*`
 //! environment variables (`NYX_CONSTRAINT`, `NYX_ABSTRACT_INTERP`, `NYX_SYMEX`,
 //! `NYX_CROSS_FILE_SYMEX`, `NYX_SYMEX_INTERPROC`, `NYX_CONTEXT_SENSITIVE`,
-//! `NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`).  They are now a single struct loaded
+//! `NYX_PARSE_TIMEOUT_MS`, `NYX_SMT`, `NYX_ENV_SOURCES`).  They are now a single struct loaded
 //! from the `[analysis.engine]` section of `nyx.conf` and overridable by CLI
 //! flags.
 //!
@@ -80,6 +80,60 @@ impl Default for SymexOptions {
     }
 }
 
+/// Whether a read of the process environment is untrusted input.
+///
+/// The label tables of every language carry both readings of an
+/// environment read (`getenv`, `os.Getenv`, `os.environ`, `process.env`,
+/// `System.getenv`, `ENV`, `$_ENV`, `env::var`); this setting picks one at
+/// run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvSourcePolicy {
+    /// Environment reads are inputs of whoever runs the program, not
+    /// attacker sources.  A read keeps that standing only when it names
+    /// its variable with a literal that no web server or CI runner fills
+    /// from remote input (CGI request variables, `HTTP_*`, pull request
+    /// metadata); any other read stays an attacker source.  The value can
+    /// still hold a secret, so sending it out of the process is reported.
+    Operator,
+    /// Every environment read is an attacker source.
+    Attacker,
+}
+
+impl EnvSourcePolicy {
+    /// The policy of this build when nothing selects one: attacker sources
+    /// in builds with the `dynamic` feature, operator inputs without it.
+    pub const BUILD_DEFAULT: EnvSourcePolicy = if cfg!(feature = "dynamic") {
+        EnvSourcePolicy::Attacker
+    } else {
+        EnvSourcePolicy::Operator
+    };
+
+    /// Parse the config and `NYX_ENV_SOURCES` spelling, ignoring ASCII case.
+    pub fn parse(s: &str) -> Option<EnvSourcePolicy> {
+        if s.eq_ignore_ascii_case("operator") {
+            Some(EnvSourcePolicy::Operator)
+        } else if s.eq_ignore_ascii_case("attacker") {
+            Some(EnvSourcePolicy::Attacker)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvSourcePolicy::Operator => "operator",
+            EnvSourcePolicy::Attacker => "attacker",
+        }
+    }
+}
+
+impl Default for EnvSourcePolicy {
+    fn default() -> Self {
+        EnvSourcePolicy::BUILD_DEFAULT
+    }
+}
+
 /// Stable configuration for the analysis engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -128,6 +182,9 @@ pub struct AnalysisOptions {
     /// only when points-to width is a measured bottleneck.  See
     /// [`DEFAULT_MAX_POINTSTO`].
     pub max_pointsto: u32,
+    /// Whether environment reads are attacker sources.  See
+    /// [`EnvSourcePolicy`]; the default depends on the build.
+    pub env_sources: EnvSourcePolicy,
 }
 
 impl Default for AnalysisOptions {
@@ -141,6 +198,7 @@ impl Default for AnalysisOptions {
             parse_timeout_ms: DEFAULT_PARSE_TIMEOUT_MS,
             max_origins: DEFAULT_MAX_ORIGINS,
             max_pointsto: DEFAULT_MAX_POINTSTO,
+            env_sources: EnvSourcePolicy::BUILD_DEFAULT,
         }
     }
 }
@@ -191,7 +249,8 @@ pub fn reinstall(opts: AnalysisOptions) {
 /// `constraint_solving`, bit 2 = `abstract_interpretation`.  Writers
 /// (`install` / `reinstall`) update the mirror while holding the write
 /// lock, with `HOT_FLAGS` stored last (Release) so a reader that sees the
-/// installed bit also sees the scalar fields.
+/// installed bit also sees the scalar fields.  Bit 3 = `env_sources` is
+/// [`EnvSourcePolicy::Attacker`].
 static HOT_FLAGS: AtomicU8 = AtomicU8::new(0);
 static HOT_MAX_ORIGINS: AtomicU32 = AtomicU32::new(0);
 static HOT_MAX_POINTSTO: AtomicU32 = AtomicU32::new(0);
@@ -201,7 +260,8 @@ fn publish_hot(opts: &AnalysisOptions) {
     HOT_MAX_POINTSTO.store(opts.max_pointsto, Ordering::Relaxed);
     let flags = 1u8
         | (u8::from(opts.constraint_solving) << 1)
-        | (u8::from(opts.abstract_interpretation) << 2);
+        | (u8::from(opts.abstract_interpretation) << 2)
+        | (u8::from(opts.env_sources == EnvSourcePolicy::Attacker) << 3);
     HOT_FLAGS.store(flags, Ordering::Release);
 }
 
@@ -235,6 +295,7 @@ pub fn current() -> AnalysisOptions {
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
             .max(MIN_MAX_POINTSTO),
+        env_sources: env_policy_default("NYX_ENV_SOURCES"),
     }
 }
 
@@ -253,6 +314,7 @@ fn env_fallback() -> &'static AnalysisOptions {
         max_origins: env_u32_default("NYX_MAX_ORIGINS", DEFAULT_MAX_ORIGINS).max(MIN_MAX_ORIGINS),
         max_pointsto: env_u32_default("NYX_MAX_POINTSTO", DEFAULT_MAX_POINTSTO)
             .max(MIN_MAX_POINTSTO),
+        env_sources: env_policy_default("NYX_ENV_SOURCES"),
         ..AnalysisOptions::default()
     })
 }
@@ -281,6 +343,35 @@ pub fn max_pointsto() -> u32 {
         || env_fallback().max_pointsto,
         |_| HOT_MAX_POINTSTO.load(Ordering::Relaxed),
     )
+}
+
+/// Same value as `current().env_sources`, without the per-call env scan.
+/// Read by label classification on every node.
+pub fn env_source_policy() -> EnvSourcePolicy {
+    hot_flags().map_or_else(
+        || env_fallback().env_sources,
+        |f| {
+            if f & 8 != 0 {
+                EnvSourcePolicy::Attacker
+            } else {
+                EnvSourcePolicy::Operator
+            }
+        },
+    )
+}
+
+/// True when environment reads are operator inputs (see
+/// [`EnvSourcePolicy::Operator`]).
+#[inline]
+pub fn env_reads_are_operator_input() -> bool {
+    env_source_policy() == EnvSourcePolicy::Operator
+}
+
+fn env_policy_default(key: &str) -> EnvSourcePolicy {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| EnvSourcePolicy::parse(v.trim()))
+        .unwrap_or(EnvSourcePolicy::BUILD_DEFAULT)
 }
 
 fn env_bool_default(key: &str, default: bool) -> bool {
@@ -322,6 +413,36 @@ mod tests {
         assert_eq!(opts.parse_timeout_ms, DEFAULT_PARSE_TIMEOUT_MS);
         assert_eq!(opts.max_origins, DEFAULT_MAX_ORIGINS);
         assert_eq!(opts.max_pointsto, DEFAULT_MAX_POINTSTO);
+        assert_eq!(opts.env_sources, EnvSourcePolicy::BUILD_DEFAULT);
+    }
+
+    #[test]
+    fn env_source_policy_default_follows_the_build() {
+        // A build with the dynamic verifier treats environment reads as
+        // attacker sources unless told otherwise; a static build treats
+        // them as operator input.
+        #[cfg(feature = "dynamic")]
+        assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Attacker);
+        #[cfg(not(feature = "dynamic"))]
+        assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Operator);
+    }
+
+    #[test]
+    fn env_source_policy_parses_both_spellings() {
+        assert_eq!(
+            EnvSourcePolicy::parse("Operator"),
+            Some(EnvSourcePolicy::Operator)
+        );
+        assert_eq!(
+            EnvSourcePolicy::parse("ATTACKER"),
+            Some(EnvSourcePolicy::Attacker)
+        );
+        assert_eq!(EnvSourcePolicy::parse("trusted"), None);
+        let opts: AnalysisOptions = toml::from_str("env_sources = \"operator\"").unwrap();
+        assert_eq!(opts.env_sources, EnvSourcePolicy::Operator);
+        let opts: AnalysisOptions = toml::from_str("env_sources = \"attacker\"").unwrap();
+        assert_eq!(opts.env_sources, EnvSourcePolicy::Attacker);
+        assert!(toml::from_str::<AnalysisOptions>("env_sources = \"trusted\"").is_err());
     }
 
     #[test]
@@ -340,6 +461,7 @@ mod tests {
             parse_timeout_ms: 5_000,
             max_origins: 64,
             max_pointsto: 48,
+            env_sources: EnvSourcePolicy::Operator,
         };
         let s = toml::to_string(&opts).unwrap();
         let back: AnalysisOptions = toml::from_str(&s).unwrap();

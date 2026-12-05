@@ -1,6 +1,7 @@
 use super::super::matching::{CalleeView, match_suffix_cs, starts_with_cs, unpack_matcher};
-use super::super::registry::{GATED_REGISTRY, REGISTRY};
+use super::super::registry::{GATED_REGISTRY, registry, registry_for};
 use super::*;
+use crate::utils::analysis_options::EnvSourcePolicy;
 use smallvec::SmallVec;
 
 /// Reference (pre-index) linear built-in `classify`: walks every matcher of
@@ -16,9 +17,9 @@ fn ref_classify(lang: &str, text: &str) -> Option<DataLabel> {
     }
     let full = normalize_chained_call(text);
     let fb = full.as_bytes();
-    let rules = REGISTRY.get(lang).or_else(|| {
+    let rules = registry().get(lang).or_else(|| {
         let k = lang.to_ascii_lowercase();
-        REGISTRY.get(k.as_str())
+        registry().get(k.as_str())
     })?;
     for rule in *rules {
         for raw in rule.matchers {
@@ -64,9 +65,9 @@ fn ref_classify_all(lang: &str, text: &str) -> SmallVec<[DataLabel; 2]> {
             out.push(l);
         }
     };
-    if let Some(rules) = REGISTRY.get(lang).or_else(|| {
+    if let Some(rules) = registry().get(lang).or_else(|| {
         let k = lang.to_ascii_lowercase();
-        REGISTRY.get(k.as_str())
+        registry().get(k.as_str())
     }) {
         for rule in *rules {
             for raw in rule.matchers {
@@ -135,7 +136,7 @@ fn label_index_matches_linear_scan_over_full_registry() {
         "Foo::<T>::new",
     ];
     for lang in langs {
-        let rules = match REGISTRY.get(lang) {
+        let rules = match registry().get(lang) {
             Some(r) => *r,
             None => continue,
         };
@@ -194,6 +195,7 @@ fn cap_rule_registry_emission_active_set_is_pinned() {
         Cap::SSTI,
         Cap::XXE,
         Cap::PROTOTYPE_POLLUTION,
+        Cap::NOSQL_QUERY,
     ];
     for c in expected {
         assert!(
@@ -308,6 +310,130 @@ fn gate_index_finds_every_matching_gate() {
                 })
                 .collect();
             assert_eq!(linear, indexed, "{lang} {text}");
+        }
+    }
+}
+
+/// Each language's environment-read rules, per [`EnvSourcePolicy`].
+fn env_source_rules(lang: &str) -> &'static EnvSourceRules {
+    match lang {
+        "c" => &super::super::c::ENV_SOURCES,
+        "cpp" => &super::super::cpp::ENV_SOURCES,
+        "go" => &super::super::go::ENV_SOURCES,
+        "java" => &super::super::java::ENV_SOURCES,
+        "javascript" => &super::super::javascript::ENV_SOURCES,
+        "typescript" => &super::super::typescript::ENV_SOURCES,
+        "php" => &super::super::php::ENV_SOURCES,
+        "python" => &super::super::python::ENV_SOURCES,
+        "ruby" => &super::super::ruby::ENV_SOURCES,
+        "rust" => &super::super::rust::ENV_SOURCES,
+        other => panic!("no environment rules for {other}"),
+    }
+}
+
+const ENV_LANGS: [&str; 10] = [
+    "c",
+    "cpp",
+    "go",
+    "java",
+    "javascript",
+    "typescript",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+];
+
+/// First built-in label for `text` in one policy's table, by the same
+/// linear suffix walk as `ref_classify`.
+fn first_label_under(policy: EnvSourcePolicy, lang: &str, text: &str) -> Option<DataLabel> {
+    registry_for(policy)[lang].iter().find_map(|rule| {
+        rule.matchers
+            .iter()
+            .any(|m| match_suffix_cs(text.as_bytes(), m.as_bytes(), rule.case_sensitive))
+            .then_some(rule.label)
+    })
+}
+
+/// Both policies are compiled into every build: the attacker set makes an
+/// environment read a source for every cap, the operator set marks it
+/// operator config, which `cfg::env_reads` then checks read by read.
+#[test]
+fn env_reads_take_the_label_of_the_policy() {
+    use crate::utils::analysis_options::EnvSourcePolicy::{Attacker, Operator};
+    let reads = [
+        ("c", "getenv"),
+        ("cpp", "std::getenv"),
+        ("go", "os.Getenv"),
+        ("go", "os.LookupEnv"),
+        ("java", "System.getenv"),
+        ("javascript", "process.env"),
+        ("typescript", "process.env"),
+        ("php", "_ENV"),
+        ("python", "os.environ"),
+        ("python", "os.getenv"),
+        ("ruby", "ENV"),
+        ("rust", "std::env::var"),
+    ];
+    for (lang, text) in reads {
+        assert_eq!(
+            first_label_under(Attacker, lang, text),
+            Some(DataLabel::Source(Cap::all())),
+            "{lang} {text} under the attacker policy"
+        );
+        assert_eq!(
+            first_label_under(Operator, lang, text),
+            Some(DataLabel::Source(Cap::OPERATOR_CONFIG)),
+            "{lang} {text} under the operator policy"
+        );
+    }
+    // Ruby's lowercase `env` is the Rack request hash under the operator
+    // policy, and request data is a source under both.
+    assert_eq!(
+        first_label_under(Operator, "ruby", "env"),
+        Some(DataLabel::Source(Cap::all()))
+    );
+    assert_eq!(
+        first_label_under(Attacker, "ruby", "env"),
+        Some(DataLabel::Source(Cap::all()))
+    );
+}
+
+/// The registry puts a language's environment-read rules in front of its
+/// other rules.  That keeps every classification what it would be with the
+/// reads anywhere else in the table only while no other built-in matcher of
+/// the language can match a text one of them matches: two suffix matchers
+/// share a text exactly when one matches the other's text, and a prefix
+/// matcher shares one when the environment matcher starts with it.
+#[test]
+fn env_read_matchers_share_no_text_with_other_rules() {
+    use crate::utils::analysis_options::EnvSourcePolicy::{Attacker, Operator};
+    for lang in ENV_LANGS {
+        let env = env_source_rules(lang);
+        for policy in [Attacker, Operator] {
+            let own = env.for_policy(policy);
+            let rest = &registry_for(policy)[lang][own.len()..];
+            for env_rule in own {
+                for e in env_rule.matchers {
+                    let (e_text, _) = unpack_matcher(e.as_bytes());
+                    for rule in rest {
+                        for o in rule.matchers {
+                            let ob = o.as_bytes();
+                            let shared = if ob.last() == Some(&b'_') {
+                                starts_with_cs(e_text, ob, rule.case_sensitive)
+                            } else {
+                                let (o_text, _) = unpack_matcher(ob);
+                                match_suffix_cs(e_text, ob, rule.case_sensitive)
+                                    || match_suffix_cs(o_text, e.as_bytes(), false)
+                            };
+                            assert!(
+                                !shared,
+                                "{lang}: environment matcher {e:?} shares text with {o:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

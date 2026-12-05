@@ -1,21 +1,25 @@
-use crate::labels::{Cap, DataLabel, GateActivation, Kind, LabelRule, ParamConfig, SinkGate};
+use crate::labels::{
+    Cap, DataLabel, EnvSourceRules, GateActivation, Kind, LabelRule, ParamConfig, SinkGate,
+};
 use phf::{Map, phf_map};
 
-pub static RULES: &[LabelRule] = &[
-    #[cfg(feature = "dynamic")]
-    // ─────────── Sources ───────────
-    LabelRule {
+/// Environment reads (`getenv`), one rule set per environment source policy
+/// (`EnvSourcePolicy`).  The registry puts the active set in front of [`RULES`].
+pub static ENV_SOURCES: EnvSourceRules = EnvSourceRules {
+    attacker: &[LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::all()),
         case_sensitive: false,
-    },
-    #[cfg(not(feature = "dynamic"))]
-    // ─────────── Sources ───────────
-    LabelRule {
+    }],
+    operator: &[LabelRule {
         matchers: &["getenv"],
         label: DataLabel::Source(Cap::OPERATOR_CONFIG),
         case_sensitive: false,
-    },
+    }],
+};
+
+pub static RULES: &[LabelRule] = &[
+    // ─────────── Sources ───────────
     LabelRule {
         matchers: &["std::cin", "std::getline"],
         label: DataLabel::Source(Cap::all()),
@@ -175,37 +179,8 @@ pub static GATED_SINKS: &[SinkGate] = &[
         dangerous_kwargs: &[],
         activation: GateActivation::ValueMatch,
     },
-    // Format-string sinks: only the format parameter is dangerous. Tainted
-    // data arguments paired with a literal format string are not format-string
-    // vulnerabilities.
-    SinkGate {
-        callee_matcher: "printf",
-        arg_index: 0,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::FMT_STRING),
-        case_sensitive: false,
-        payload_args: &[0],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
-    SinkGate {
-        callee_matcher: "fprintf",
-        arg_index: 1,
-        dangerous_values: &[],
-        dangerous_prefixes: &[],
-        label: DataLabel::Sink(Cap::FMT_STRING),
-        case_sensitive: false,
-        payload_args: &[1],
-        keyword_name: None,
-        dangerous_kwargs: &[],
-        activation: GateActivation::Destination {
-            object_destination_fields: &[],
-        },
-    },
+    // The format-string gates of the printf family are shared with C:
+    // `c::PRINTF_FORMAT_GATES`.
     SinkGate {
         callee_matcher: "execv",
         arg_index: 1,

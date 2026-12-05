@@ -58,6 +58,14 @@ pub(crate) fn go_package_tree(bytes: &[u8], path: &std::path::Path) -> Option<tr
     (source.lang_slug == "go").then_some(source.tree)
 }
 
+pub(crate) fn go_declaration_tree(
+    bytes: &[u8],
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> Option<tree_sitter::Tree> {
+    let source = source::ParsedSource::try_new(bytes, path, Some(root)).ok()??;
+    (source.lang_slug == "go").then_some(source.tree)
+}
 pub(crate) fn js_http_route_tree(
     bytes: &[u8],
     path: &std::path::Path,

@@ -335,6 +335,7 @@ mod tests {
             authorization_scoped_vars: HashSet::new(),
             admin_gated_spans: Vec::new(),
             closure_args: Vec::new(),
+            client_role_decisions: Vec::new(),
         }
     }
 

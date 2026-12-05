@@ -354,6 +354,129 @@ fn go_exec_command_needs_the_exec_package_operand() {
     assert!(!hit("package main\nfunc f() { rdb.Command(ctx) }\n"));
 }
 
+#[test]
+fn go_hardcoded_connection_values() {
+    for (value, expected) in [
+        ("redis://:copper42@cache.internal/2", true),
+        ("redis://:north@pine7@cache.internal:6380/3", true),
+        ("https://visitor@local@store.internal/", false),
+        ("https://worker:silv%40pine@[::1]:8443/app", true),
+        (
+            "host=db.internal dbname=inventory password='violet quartz'",
+            true,
+        ),
+        ("Server=srv;UID=reader;PWD=pine7;Database=books", true),
+        ("https://reader@store.internal:8443/path", false),
+        ("redis://:password@cache.internal", false),
+        ("https://user:pass%77ord@store.internal", false),
+        ("https://example.org/r?next=reader:pines7@data", false),
+        ("redis://:%s@cache.internal", false),
+        ("postgres://reader:pine7@", false),
+        ("host=dsn.internal password=%s", false),
+        ("host=notes.internal password=%[1]s", false),
+        ("host=notes.internal password=%04s", false),
+        ("host=notes.internal password=%.*s", false),
+        ("host=notes.internal password=fern%2", true),
+        ("https://viewer[broken]:cobalt49@data.invalid", false),
+        ("host=dsn.internal password=${DB_PASSWORD}", false),
+        ("reset password=pine7 user=admin", false),
+        ("password=pine7", false),
+        ("host=unit.invalid pwd=REPLACE_ME", false),
+        ("https://unit%not:seed74@unit.invalid", false),
+        ("https://a%40b:seed74@unit.invalid", true),
+        ("host=unit.invalid pwd=%UNIT_PASSWORD%", false),
+        ("host=db password=pine7 password=''", false),
+    ] {
+        let src = format!("package record\nfunc connection() {{ connect(`{value}`) }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/adapter.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|diag| diag.id == "go.secrets.hardcoded_key")
+                .count(),
+            usize::from(expected),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_decodes_source_before_reading_fields() {
+    for (stmt, expected) in [
+        (r#"read("host=unit.invalid password=\"\"")"#, false),
+        (r#"read("host=unit.invalid password=\"password\"")"#, false),
+        (r#"read("host=unit.invalid password=\"seed 74\"")"#, true),
+        (r#"read("host=unit.invalid password=\x24RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\044RUNTIME")"#, false),
+        (r#"read("host=unit.invalid password=\u0024RUNTIME")"#, false),
+        (
+            r#"read("host=unit.invalid password=\U00000024RUNTIME")"#,
+            false,
+        ),
+        (r#"read(`https://u:%20s@unit.invalid`)"#, true),
+        (
+            r#"fmt.Sprintf(`https://u:%20s@unit.invalid`, value)"#,
+            false,
+        ),
+        (
+            r#"fmt.Sprintf(`https://%s:seed74@unit.invalid`, value)"#,
+            true,
+        ),
+    ] {
+        let src = format!("package record\nimport \"fmt\"\nfunc f() {{ {stmt} }}");
+        let findings = nyx_scanner::ast::bench_run_ast_queries(
+            src.as_bytes(),
+            Path::new("src/transport.go"),
+            &nyx_scanner::utils::config::Config::default(),
+        );
+        assert_eq!(
+            findings.iter().any(|d| d.id == "go.secrets.hardcoded_key"),
+            expected,
+            "{stmt}"
+        );
+    }
+}
+
+#[test]
+fn go_hardcoded_connection_only_treats_std_fmt_format_slots_as_templates() {
+    let src = r#"package transport
+import render "fmt"
+type archive struct{}
+func (archive) Sprintf(raw string, n string) string { return raw }
+func format(n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func method(v archive, n string) string { return v.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func shadow(render archive, n string) string { return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func data() string { return render.Sprintf("%s", `pg://u:%20s@unit.invalid`) }
+type literal string
+func (s literal) Sprintf(n string) string { return string(s) }
+func methodExpression(n string) string { type render = literal; return render.Sprintf(`pg://u:%20s@unit.invalid`, n) }
+func nested(n string) {
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    {
+        render := archive{}
+        _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+    }
+    _ = render.Sprintf(`pg://u:%20s@unit.invalid`, n)
+}
+"#;
+    let findings = nyx_scanner::ast::bench_run_ast_queries(
+        src.as_bytes(),
+        Path::new("src/transport.go"),
+        &nyx_scanner::utils::config::Config::default(),
+    );
+    let mut lines: Vec<_> = findings
+        .iter()
+        .filter(|d| d.id == "go.secrets.hardcoded_key")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [6, 7, 8, 11, 16]);
+}
+
 /// Each binding form of a hardcoded Go credential, next to its safe twin.
 #[test]
 fn go_hardcoded_secret_binding_forms() {
@@ -465,6 +588,95 @@ fn go_hardcoded_secret_binding_forms() {
         )
         .is_empty()
     );
+}
+
+/// Go `math/rand` output reports only when the value is followed to a
+/// secret; each vulnerable shape is next to a safe twin.
+#[test]
+fn go_insecure_random_security_uses() {
+    let run = |src: &str, path: &str| {
+        nyx_scanner::ast::bench_run_ast_queries(
+            format!("package main\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"time\"\n)\n{src}\n")
+                .as_bytes(),
+            Path::new(path),
+            &nyx_scanner::utils::config::Config::default(),
+        )
+        .iter()
+        .any(|diag| diag.id == "go.crypto.insecure_random")
+    };
+    let reported = |src: &str| run(src, "src/auth.go");
+    let pairs = [
+        // The value two statements before the secret binding.
+        (
+            "import \"math/rand\"\nfunc f() { n := rand.Int63(); sessionToken := fmt.Sprintf(\"%x\", n); use(sessionToken) }",
+            "import \"math/rand\"\nfunc f() { n := rand.Int63(); requestID := fmt.Sprintf(\"%x\", n); use(requestID) }",
+        ),
+        // Package identity comes from the import, not the name `rand`.
+        (
+            "import mathrand \"math/rand\"\nfunc f() []byte { nonce := make([]byte, 12); mathrand.Read(nonce); return nonce }",
+            "import \"crypto/rand\"\nfunc f() []byte { nonce := make([]byte, 12); rand.Read(nonce); return nonce }",
+        ),
+        (
+            "import \"math/rand/v2\"\nfunc f() string { otp := fmt.Sprintf(\"%06d\", rand.IntN(1000000)); return otp }",
+            "import \"math/rand/v2\"\nfunc f() { rand := fake{}; otp := rand.IntN(10); use(otp) }",
+        ),
+        // The last word decides: `tokenCount` and a jitter are not secrets.
+        (
+            "import \"math/rand\"\nfunc f() { csrfToken := rand.Int(); use(csrfToken) }",
+            "import \"math/rand\"\nfunc f() { tokenCount := rand.Intn(5); sessionTimeoutJitter := rand.Intn(9); use(tokenCount, sessionTimeoutJitter) }",
+        ),
+        // Characters picked from an alphabet carry randomness, an element
+        // picked from a list of values is a selection.
+        (
+            "import \"math/rand\"\nconst letters = \"abcdef0123\"\nfunc f(n int) string { b := make([]byte, n); for i := range b { b[i] = letters[rand.Intn(len(letters))] }; apiKey := string(b); return apiKey }",
+            "import \"math/rand\"\nfunc f(sessions []*Session) *Session { session := sessions[rand.Intn(len(sessions))]; return session }",
+        ),
+        // Cookie value against another cookie attribute.
+        (
+            "import \"math/rand\"\nfunc f(w http.ResponseWriter) { v := fmt.Sprint(rand.Uint64()); http.SetCookie(w, &http.Cookie{Name: \"sid\", Value: v}) }",
+            "import \"math/rand\"\nfunc f(w http.ResponseWriter) { http.SetCookie(w, &http.Cookie{Name: \"theme\", Value: \"dark\", MaxAge: rand.Intn(60)}) }",
+        ),
+        // The SQL column a bind value is written to.
+        (
+            "import \"math/rand\"\nfunc f(id string) { v := rand.Int63(); db.Exec(\"UPDATE users SET reset_token = ? WHERE id = ?\", v, id) }",
+            "import \"math/rand\"\nfunc f() { off := rand.Intn(5); db.Query(\"SELECT id FROM products LIMIT 10 OFFSET ?\", off) }",
+        ),
+        // A seeded generator in a local; a custom source may read crypto/rand.
+        (
+            "import \"math/rand\"\nfunc f() { rng := rand.New(rand.NewSource(time.Now().UnixNano())); iv := make([]byte, 16); rng.Read(iv); use(iv) }",
+            "import \"math/rand\"\nfunc f() { rng := rand.New(cryptoSource{}); iv := make([]byte, 16); rng.Read(iv); use(iv) }",
+        ),
+        // A generator in a struct field, used by a method whose callers
+        // name the value.
+        (
+            "import \"math/rand\"\ntype gen struct{ rng *rand.Rand }\nvar g = gen{rng: rand.New(rand.NewSource(1))}\nfunc (g gen) next() string { return fmt.Sprint(g.rng.Int63()) }\nfunc f() { inviteCode := g.next(); use(inviteCode) }",
+            "import \"math/rand\"\ntype gen struct{ rng *rand.Rand }\nvar g = gen{rng: rand.New(rand.NewSource(1))}\nfunc (g gen) next() string { return fmt.Sprint(g.rng.Int63()) }\nfunc f() { backend := g.next(); use(backend) }",
+        ),
+        // Through a channel.
+        (
+            "import \"math/rand\"\nfunc f() { ch := make(chan int64, 1); go func() { ch <- rand.Int63() }(); token := <-ch; use(token) }",
+            "import \"math/rand\"\nfunc f() { ch := make(chan int64, 1); go func() { ch <- rand.Int63() }(); delay := <-ch; time.Sleep(time.Duration(delay)) }",
+        ),
+        // A shuffled alphabet against a shuffled display list.
+        (
+            "import \"math/rand\"\nfunc f() string { b := []byte(\"abcdef\"); rand.Shuffle(len(b), func(i, j int) { b[i], b[j] = b[j], b[i] }); salt := string(b); return salt }",
+            "import \"math/rand\"\nfunc f(items []string) []string { rand.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] }); shown := items; return shown }",
+        ),
+        // A key for a crypto API against a sampling comparison.
+        (
+            "import (\n\t\"crypto/hmac\"\n\t\"crypto/sha256\"\n\t\"math/rand\"\n)\nfunc f() { k := make([]byte, 32); rand.Read(k); hmac.New(sha256.New, k) }",
+            "import \"math/rand\"\nfunc f() bool { session := rand.Float64() < 0.5; return session }",
+        ),
+    ];
+    for (vulnerable, safe) in pairs {
+        assert!(reported(vulnerable), "not reported: {vulnerable}");
+        assert!(!reported(safe), "reported: {safe}");
+    }
+    // Test modules use math/rand for fixtures.
+    assert!(!run(
+        "import \"math/rand\"\nfunc f() { sessionToken := rand.Int63(); use(sessionToken) }",
+        "src/auth_test.go",
+    ));
 }
 
 #[test]

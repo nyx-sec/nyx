@@ -236,7 +236,7 @@ fn count_rust_format_macro_confined(
 /// commas are invisible here), while turbofish `::<…>` angle brackets are flat
 /// tokens — track angle-bracket depth so a generic `parse::<HashMap<K, V>>`
 /// comma does not split an argument.  The surrounding `(`/`)` are dropped.
-fn split_format_macro_segments(tt: Node) -> Vec<Vec<Node>> {
+pub(in crate::cfg) fn split_format_macro_segments(tt: Node) -> Vec<Vec<Node>> {
     let mut segments: Vec<Vec<Node>> = vec![Vec::new()];
     let mut angle_depth: i32 = 0;
     let mut cursor = tt.walk();
@@ -263,7 +263,7 @@ fn split_format_macro_segments(tt: Node) -> Vec<Vec<Node>> {
 /// `fn _nyx_fmt_arg(){let _=<expr>;}` tree: the `value` field of the first
 /// `let_declaration`.  Falls back to the whole root (harmless — the synthetic
 /// wrapper identifiers are never numeric-confined).
-fn format_arg_value_node(root: Node) -> Option<Node> {
+pub(in crate::cfg) fn format_arg_value_node(root: Node) -> Option<Node> {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if n.fkind() == "let_declaration"

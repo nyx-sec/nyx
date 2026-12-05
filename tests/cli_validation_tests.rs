@@ -528,6 +528,32 @@ fn scan_engine_profile_is_overridden_by_individual_flag() {
         .stdout(predicate::str::contains("Backwards taint:         on"));
 }
 
+/// `--env-sources` picks the environment source policy and survives an
+/// engine profile, which leaves the policy alone.
+#[test]
+fn scan_env_sources_flag_sets_the_policy() {
+    for policy in ["operator", "attacker"] {
+        let home = tempfile::tempdir().unwrap();
+        let target = prepare_scan_target();
+        let (mut cmd, _) = scan_cmd(home.path(), target.path());
+        cmd.args(["--env-sources", policy, "--engine-profile", "deep"]);
+        cmd.arg("--explain-engine");
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "Environment reads:       {policy}"
+            )));
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let target = prepare_scan_target();
+    let (mut cmd, _) = scan_cmd(home.path(), target.path());
+    cmd.args(["--env-sources", "trusted"]);
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("env-sources"));
+}
+
 /// A scan that encounters C source reports its Preview coverage gaps on stderr.
 #[test]
 fn scan_c_file_emits_preview_tier_banner() {

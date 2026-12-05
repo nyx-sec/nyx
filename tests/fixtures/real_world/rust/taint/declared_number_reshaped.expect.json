@@ -1,0 +1,58 @@
+{
+  "description": "A declared number reshaped into other text, a hole after a dash, or a parameter named like the macro still carries caller data",
+  "tags": [
+    "taint",
+    "cmdi",
+    "sqli",
+    "rust"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "the cast to char turns the number into any character, shell syntax included"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "char::from_u32 turns the number into any character"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        26,
+        26
+      ],
+      "evidence_contains": [],
+      "notes": "a negative amount after balance- starts a -- comment that drops the WHERE clause"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [
+        36,
+        36
+      ],
+      "evidence_contains": [],
+      "notes": "the format parameter carries the header value into the query text"
+    }
+  ]
+}
