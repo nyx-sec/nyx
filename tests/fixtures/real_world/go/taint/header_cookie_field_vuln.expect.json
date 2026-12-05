@@ -1,0 +1,14 @@
+{
+  "description": "Only the cookie serialiser is a header sanitizer: a request value read back from the cookie's Value field is still raw.",
+  "tags": ["taint", "go", "header"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-header-injection",
+      "severity": null,
+      "must_match": true,
+      "line_range": [9, 9],
+      "notes": "c.Value is the request value"
+    }
+  ]
+}
