@@ -1,0 +1,235 @@
+mod common;
+
+use common::scan_fixture_dir;
+use nyx_scanner::labels::Cap;
+use nyx_scanner::utils::config::AnalysisMode;
+use std::collections::BTreeSet;
+
+#[test]
+fn go_declared_handles_use_only_the_sql_text_argument() {
+    let cases = [
+        (
+            "formal",
+            "database/sql",
+            "*store.DB",
+            "handle.Query(value)",
+            true,
+        ),
+        (
+            "context",
+            "database/sql",
+            "*store.Conn",
+            "handle.QueryRowContext(r.Context(), value)",
+            true,
+        ),
+        (
+            "txn",
+            "database/sql",
+            "*store.Tx",
+            "handle.Exec(value)",
+            true,
+        ),
+        (
+            "local",
+            "database/sql",
+            "any",
+            "var session *store.Tx = load(); session.Exec(value)",
+            true,
+        ),
+        (
+            "orm",
+            "gorm.io/gorm",
+            "*store.DB",
+            "handle.Raw(value)",
+            true,
+        ),
+        (
+            "sqlx",
+            "github.com/jmoiron/sqlx",
+            "*store.DB",
+            "handle.Get(&row, value)",
+            true,
+        ),
+        (
+            "bound",
+            "database/sql",
+            "*store.DB",
+            "handle.Query(\"SELECT ?\", value)",
+            false,
+        ),
+        (
+            "prepared",
+            "database/sql",
+            "*store.Stmt",
+            "handle.Exec(value)",
+            false,
+        ),
+        (
+            "similar",
+            "example.org/other/sql",
+            "*store.DB",
+            "handle.Query(value)",
+            false,
+        ),
+        (
+            "inner",
+            "database/sql",
+            "*store.DB",
+            "{ handle := local{}; handle.Query(value) }",
+            false,
+        ),
+        (
+            "local_inner",
+            "database/sql",
+            "*store.DB",
+            "var h *store.DB = handle; { var h local; h.Query(value) }",
+            false,
+        ),
+        (
+            "outer_after",
+            "database/sql",
+            "*store.DB",
+            "{ handle := local{}; _ = handle }; handle.Query(value)",
+            true,
+        ),
+        (
+            "outer_before",
+            "database/sql",
+            "*store.DB",
+            "handle.Query(value); { handle := local{}; _ = handle }",
+            true,
+        ),
+        (
+            "copy",
+            "database/sql",
+            "*store.DB",
+            "var h *store.DB = handle; inner := h; inner.Query(value)",
+            true,
+        ),
+        (
+            "assigned",
+            "database/sql",
+            "*store.DB",
+            "handle = other(); handle.Exec(value)",
+            true,
+        ),
+        (
+            "grouped",
+            "database/sql",
+            "*store.DB",
+            "var (h *store.DB = handle; prepared *store.Stmt); h.Query(value); _ = prepared",
+            true,
+        ),
+        (
+            "dest",
+            "github.com/jmoiron/sqlx",
+            "*store.Tx",
+            "handle.Select(&value, \"SELECT title\")",
+            false,
+        ),
+        (
+            "statement_chain",
+            "database/sql",
+            "*store.Tx",
+            "handle.Stmt(prepared).Query(value)",
+            false,
+        ),
+        (
+            "redeclared",
+            "database/sql",
+            "*store.DB",
+            "handle, err := load(); _ = err; handle.Exec(value)",
+            true,
+        ),
+        (
+            "labeled_shadow",
+            "database/sql",
+            "*store.DB",
+            "{ again: var handle local; handle.Query(value); goto again }",
+            false,
+        ),
+        (
+            "expanded",
+            "database/sql",
+            "...*store.DB",
+            "observe(handle, value)",
+            false,
+        ),
+        (
+            "list",
+            "database/sql",
+            "[]*store.DB",
+            "observe(handle, value)",
+            false,
+        ),
+        (
+            "staged",
+            "github.com/jmoiron/sqlx",
+            "*store.Stmt",
+            "handle.Query(value)",
+            false,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = BTreeSet::new();
+    for (name, pkg, ty, call, found) in cases {
+        let file = format!("{name}.go");
+        let source = format!(
+            "package catalog\nimport store \"{pkg}\"\nimport \"net/http\"\nfunc {name}(r *http.Request, handle {ty}) {{\nvalue := r.FormValue(\"query\")\n{call}\n}}"
+        );
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if found {
+            expected.insert(file);
+        }
+    }
+    for (file, imports, params, found) in [
+        (
+            "signature.go",
+            "store \"database/sql\"",
+            "store *http.Request, handle *store.DB",
+            true,
+        ),
+        (
+            "ambiguous.go",
+            "store \"database/sql\"; store \"example.org/other\"",
+            "handle *store.DB",
+            false,
+        ),
+        (
+            "otherfirst.go",
+            "store \"example.org/other\"; store \"database/sql\"",
+            "handle *store.DB",
+            false,
+        ),
+        (
+            "defaultname.go",
+            "\"database/sql\"; \"example.org/go-sql\"",
+            "handle *sql.DB",
+            true,
+        ),
+    ] {
+        let source = format!(
+            "package catalog\nimport ({imports}; \"net/http\")\nfunc lookup(r *http.Request, {params}) {{\nvalue := r.FormValue(\"query\")\nhandle.Query(value)\n}}"
+        );
+        std::fs::write(dir.path().join(file), source).unwrap();
+        if found {
+            expected.insert(file.to_owned());
+        }
+    }
+    let actual = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| {
+            d.evidence
+                .as_ref()
+                .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
+}

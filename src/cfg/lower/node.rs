@@ -3070,6 +3070,9 @@ pub(in crate::cfg) fn push_node<'a>(
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
         }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
+            call_ast.and_then(|n| params::go_database_receiver(n, code))
+        }
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
         }
@@ -3097,6 +3100,9 @@ pub(in crate::cfg) fn push_node<'a>(
         }
         "python" if pathlib_operand.is_some() => {
             Some(crate::ssa::type_facts::TypeKind::PathlibPath)
+        }
+        "go" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
+            call_ast.and_then(|n| params::go_database_receiver(n, code))
         }
         "rust" if !labels.iter().any(|l| matches!(l, DataLabel::Sink(_))) => {
             call_ast.and_then(|cn| rust_receivers::call_receiver_decl_type(cn, code))
