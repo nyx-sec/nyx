@@ -1863,6 +1863,14 @@ pub(in crate::cfg) fn push_node<'a>(
         }
     }
 
+    if lang == "c"
+        && text == "strcat"
+        && let Some(call) = call_ast
+        && language::c_strings::is_bounded_append(call, code)
+    {
+        labels.retain(|label| *label != DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
+
     let rust_shell_sink = lang == "rust"
         && labels
             .iter()

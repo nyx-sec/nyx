@@ -244,3 +244,76 @@ static void collect(FILE *src) {
         }
     }
 }
+
+#[test]
+fn c_variadic_output_and_format_operands_remain_distinct() {
+    use nyx_scanner::{commands::index::build_index, database::index::Indexer};
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("sources");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("report.c"),
+        r#"#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+void bounded(char *out, size_t total, const char *fmt, va_list rest) {
+    vsnprintf(out, total, fmt, rest);
+}
+const char *diagnostic(const char *selector) {
+#ifdef VERBOSE
+    switch (*selector) { case 0: return "empty"; default: break; }
+    return "other";
+#else
+    if (*selector) return "some"; else return "none";
+#endif
+}
+const char *forward(const char *data) { return data; }
+void report(FILE *in) {
+    char title[48];
+    char out[64] = "";
+    fgets(title, sizeof title, in);
+    printf("%s", diagnostic(title));
+    printf("%s", forward(title));
+    size_t end = 15;
+    if (title[end] != '\0') strncat(out, title, end);
+    else strcat(out, title);
+    printf("%s", out);
+    if (title[end] != '\0') strncat(out, title, end);
+    else { title[end] = 'x'; strcat(out, title); }
+}
+"#,
+    )
+    .unwrap();
+    let db = data.path().join("slots.sqlite");
+    let mut cfg = Config::default();
+    cfg.scanner.verify = false;
+    build_index("slots", &root, &db, &cfg, false).unwrap();
+    let pool = Indexer::init(&db).unwrap();
+    let idx = Indexer::from_pool("slots", &pool).unwrap();
+    let summaries = idx.load_all_summaries().unwrap();
+    assert_eq!(
+        summaries
+            .iter()
+            .find(|s| s.name == "bounded")
+            .unwrap()
+            .tainted_sink_params,
+        vec![2]
+    );
+    let source = fs::read_to_string(root.join("report.c")).unwrap();
+    let findings = scan_no_index(&root, &cfg).unwrap();
+    let output = |stmt: &str| {
+        let line = source.lines().position(|s| s.trim() == stmt).unwrap() + 1;
+        findings.iter().any(|f| {
+            f.line == line
+                && f.id.starts_with("taint-")
+                && f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        })
+    };
+    assert!(!output("printf(\"%s\", diagnostic(title));"));
+    assert!(output("printf(\"%s\", forward(title));"));
+    assert!(!output("else strcat(out, title);"));
+    assert!(output("printf(\"%s\", out);"));
+    assert!(output("else { title[end] = 'x'; strcat(out, title); }"));
+}

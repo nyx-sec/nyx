@@ -1,5 +1,28 @@
 use crate::cfg::*;
 
+/// A format sink consumes the format argument. The early body summary is
+/// available before SSA and must not attribute this capability to a buffer,
+/// output size or va_list passed alongside the format.
+pub(super) fn reads_sink_operand(info: &NodeInfo, lang: &str, caps: Cap, name: &str) -> bool {
+    if matches!(lang, "c" | "cpp")
+        && caps == Cap::FMT_STRING
+        && let Some(positions) = info.call.sink_payload_args.as_deref()
+        && !positions.is_empty()
+        && info
+            .call
+            .gate_filters
+            .iter()
+            .all(|gate| gate.label_caps == caps && gate.payload_args == positions)
+    {
+        return positions
+            .iter()
+            .filter_map(|&p| info.call.arg_uses.get(p))
+            .flatten()
+            .any(|n| n == name);
+    }
+    true
+}
+
 /// Build a `CalleeSite` carrying the richer per-call-site metadata for a
 /// CFG node.
 ///

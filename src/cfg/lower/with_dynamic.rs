@@ -1313,7 +1313,8 @@ pub(in crate::cfg) fn build_sub<'a>(
                         DataLabel::Sink(bits) => {
                             fn_sink_bits |= bits;
                             for u in &info.taint.uses {
-                                if let Some(pos) = param_names.iter().position(|p| p == u)
+                                if crate::cfg::summaries::reads_sink_operand(info, lang, bits, u)
+                                    && let Some(pos) = param_names.iter().position(|p| p == u)
                                     && !tainted_sink_params.contains(&pos)
                                 {
                                     tainted_sink_params.push(pos);

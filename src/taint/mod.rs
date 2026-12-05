@@ -2670,6 +2670,14 @@ fn lower_all_functions_from_bodies_inner(
             // recorded even on empty summaries so caller-side resolution
             // sees the entry classification through cross-file lookups.
             let mut summary = summary;
+            if file_cfg.c_literal_returns.contains(&body.meta.id) {
+                // A selector can affect which literal is returned, never the
+                // bytes of a literal. Account for all preprocessor arms even
+                // when SSA represents an arm as an implicit exit.
+                summary.param_to_return.clear();
+                summary.param_return_paths.clear();
+                summary.source_caps = crate::labels::Cap::empty();
+            }
             summary.entry_kind = file_cfg.entry_kinds.get(&body.meta.span).cloned();
             summary.java_constant_return_owner = file_cfg
                 .java_constant_return_owners
