@@ -1005,6 +1005,7 @@ pub(in crate::cfg) fn push_node<'a>(
     let only_hoisted_source = text_from_member_label
         && !labels.is_empty()
         && labels.iter().all(|l| matches!(l, DataLabel::Source(_)));
+    let mut resolved_value_callbacks: Vec<String> = Vec::new();
     if (labels.is_empty() || only_hoisted_source || member_sink_in_callback)
         && let Some(outer) = call_ast
         && let Some((inner, inner_callee_text)) = find_chained_gated_sink_call(outer, lang, code)
@@ -1012,6 +1013,9 @@ pub(in crate::cfg) fn push_node<'a>(
         && (!member_sink_in_callback || inner.id() != outer.id())
         && literals::chain_level_is_gated(lang, &inner_callee_text, inner, code)
     {
+        if matches!(lang, "javascript" | "typescript" | "tsx") && inner.id() != outer.id() {
+            resolved_value_callbacks = promise_chain_callbacks(inner, outer, lang, code);
+        }
         call_ast = Some(inner);
         if member_sink_in_callback {
             labels.clear();
@@ -1109,6 +1113,19 @@ pub(in crate::cfg) fn push_node<'a>(
     // implicit "all args" would flag `process.env` flowing into the options
     // object's `env` field.  The gate's labels themselves are deduped so a
     // single capability never double-attributes.
+    let page_markup = matches!(lang, "javascript" | "typescript" | "tsx")
+        && js_remote_content::writes_page_markup(ast, code);
+    // A browser Document's write also appears behind an optional chain on
+    // an iframe's contentDocument. The structural recognizer checks both
+    // the operation and receiver before supplying the ordinary HTML sink.
+    if page_markup
+        && call_ast.is_some()
+        && !labels
+            .iter()
+            .any(|l| matches!(l,DataLabel::Sink(c) if c.contains(Cap::HTML_ESCAPE)))
+    {
+        labels.push(DataLabel::Sink(Cap::HTML_ESCAPE));
+    }
     let has_sink_label = labels.iter().any(|l| matches!(l, DataLabel::Sink(_)));
     {
         let gate_call = call_ast.or_else(|| scope.and_then(|s| find_call_node_deep(s, lang, 4)));
@@ -3007,12 +3024,25 @@ pub(in crate::cfg) fn push_node<'a>(
     // actually narrows against `ast.span`, storing a redundant copy would
     // just bloat every labeled Call node.
     let callee_span = inner_callee_span.or(inner_text_span).filter(|s| *s != span);
-    let callee_nesting =
-        if text_from_member_label && inner_callee_span.is_none() && outer_callee.is_some() {
-            CalleeNesting::Hoisted
-        } else {
-            callee_span.map_or(CalleeNesting::Own, |cs| call_arg_nesting(ast, cs))
-        };
+    let callee_nesting = if inner_callee_span.is_none()
+        && (text_from_member_label
+            && (outer_callee.is_some()
+                || (matches!(lang, "javascript" | "typescript" | "tsx")
+                    && call_ast
+                        .and_then(|call| call.child_by_field_name("function"))
+                        .and_then(|func| func.utf8_text(code).ok())
+                        .is_none_or(|name| name != text)))
+            || matches!(lang, "javascript" | "typescript" | "tsx")
+                && super::super::helpers::single_binding_name_value(ast).is_some_and(
+                    |(_, value)| {
+                        value.kind() == "member_expression"
+                            && value.utf8_text(code).ok() == Some(text.as_str())
+                    },
+                )) {
+        CalleeNesting::Hoisted
+    } else {
+        callee_span.map_or(CalleeNesting::Own, |cs| call_arg_nesting(ast, cs))
+    };
 
     // Constructor detection: a `new X(...)` call carries different cap
     // semantics than a plain function call. The SSA Call transfer uses
@@ -3200,6 +3230,14 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            resolved_value_callbacks,
+            same_origin_http_instance: false,
+            raw_fetch_response: false,
+            returned_fetch_parameter: None,
+            js_response_call: None,
+            js_response_query: None,
+            page_markup,
+            fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),
         },
         taint: TaintMeta {
@@ -3355,6 +3393,14 @@ pub(in crate::cfg) fn push_node<'a>(
             constant_call_uses: Vec::new(),
             rust_collection,
             receiver_decl_type,
+            resolved_value_callbacks,
+            same_origin_http_instance: false,
+            raw_fetch_response: false,
+            returned_fetch_parameter: None,
+            js_response_call: None,
+            js_response_query: None,
+            page_markup,
+            fetch_metadata_read: false,
             go_decode_target: go_decode_sink.map(|d| d.target),
             receiver_decl_class,
         },
@@ -3507,6 +3553,83 @@ fn ruby_other_call_outside(stmt: Node, block_call: Node) -> bool {
         stack.extend(n.named_children(&mut c));
     }
     false
+}
+
+/// Callbacks of the `.then(cb)` links between the chain head `head` and the
+/// outermost call `outer` of a JS/TS promise chain, in chain order
+/// (`fetch(u).then(a).catch(e).then(b)` gives `a` and `b`).  The head's
+/// resolved value reaches their first parameter.  A link whose callback is
+/// neither an inline function nor a plain name is skipped.
+fn promise_chain_callbacks(head: Node, outer: Node, lang: &str, code: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = head;
+    while cur.id() != outer.id() {
+        let Some(member) = cur
+            .parent()
+            .filter(|p| p.fkind() == "member_expression")
+            .filter(|p| {
+                p.child_by_field_name("object")
+                    .is_some_and(|o| o.id() == cur.id())
+            })
+        else {
+            break;
+        };
+        let Some(call) = member.parent().filter(|p| {
+            p.fkind() == "call_expression"
+                && p.child_by_field_name("function")
+                    .is_some_and(|f| f.id() == member.id())
+        }) else {
+            break;
+        };
+        if member
+            .child_by_field_name("property")
+            .and_then(|p| p.utf8_text(code).ok())
+            == Some("then")
+        {
+            // An inline function has the name `extract_arg_callees` gives
+            // it; a named callback (`.then(render)`) is its identifier.
+            let named = || {
+                call.child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .filter(|a| a.fkind() == "identifier")
+                    .and_then(|a| a.utf8_text(code).ok())
+                    .map(str::to_string)
+            };
+            if let Some(cb) = extract_arg_callees(call, lang, code)
+                .into_iter()
+                .next()
+                .flatten()
+                .or_else(named)
+            {
+                out.push(cb);
+            }
+            // A fulfillment callback returning a literal replaces the resolved
+            // value passed to the next link. It still receives the head value.
+            if call
+                .child_by_field_name("arguments")
+                .and_then(|args| args.named_child(0))
+                .and_then(|cb| cb.child_by_field_name("body"))
+                .is_some_and(|body| {
+                    let value = if body.kind() == "statement_block" {
+                        (body.named_child_count() == 1)
+                            .then(|| body.named_child(0))
+                            .flatten()
+                            .filter(|s| s.kind() == "return_statement")
+                            .and_then(|s| s.named_child(0))
+                    } else {
+                        Some(body)
+                    };
+                    value.is_some_and(|v| {
+                        matches!(v.kind(), "string" | "number" | "true" | "false" | "null")
+                    })
+                })
+            {
+                break;
+            }
+        }
+        cur = call;
+    }
+    out
 }
 
 /// `let ok = name.chars().all(|c| ...);` with a plain identifier pattern and

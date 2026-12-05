@@ -321,7 +321,9 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // ImportedFromModule gate fires.
     let local_imports = if matches!(lang, "javascript" | "typescript" | "tsx") {
         let local_imports = extract_local_import_view(tree, code);
-        if !local_imports.is_empty() {
+        // The global `fetch` response source needs no import, so a file
+        // without one still takes the pass when it calls `fetch`.
+        if !local_imports.is_empty() || code.windows(5).any(|w| w == b"fetch") {
             apply_gated_label_rules(&mut bodies, lang, extra, &local_imports, tree, code);
             #[cfg(not(feature = "dynamic"))]
             if local_imports
@@ -346,6 +348,14 @@ pub(crate) fn build_cfg_with_mongo<'a>(
         {
             js_destination_sinks::suppress_confined_unlinks(&mut bodies, tree, lang, code);
         }
+        js_remote_content::drop_same_origin_response_sources(
+            &mut bodies,
+            tree,
+            lang,
+            code,
+            extra,
+            &local_imports,
+        );
         local_imports
     } else {
         // Empty for every language but Python, whose view holds dotted paths.

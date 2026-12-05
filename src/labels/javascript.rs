@@ -25,8 +25,9 @@ pub static RULES: &[LabelRule] = &[
     // ─────────── Sources ───────────
     // The page's own origin components (`window.location.origin`, `.host`,
     // ...) name the site being served, not request text the visitor
-    // chose, so a redirect built from them stays same-origin.  They remain
-    // sources for every other cap (DOM XSS, SSRF).  `pathname`, `search`,
+    // chose, so a redirect built from them stays same-origin. Serialized
+    // URL components have no markup delimiters and cannot supply DOM HTML.
+    // They remain sources for other sinks such as SSRF. `pathname`, `search`,
     // `hash` and `href` stay full sources: `//evil.com` and `?next=` reach
     // the redirect through them.  This rule precedes the `window.location`
     // source below so the longer spelling wins.
@@ -43,7 +44,7 @@ pub static RULES: &[LabelRule] = &[
             "document.location.protocol",
             "document.location.port",
         ],
-        label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT)),
+        label: DataLabel::Source(Cap::all().difference(Cap::OPEN_REDIRECT.union(Cap::HTML_ESCAPE))),
         case_sensitive: false,
     },
     LabelRule {
@@ -81,6 +82,13 @@ pub static RULES: &[LabelRule] = &[
             "Request.headers.get",
         ],
         label: DataLabel::Source(Cap::all()),
+        case_sensitive: true,
+    },
+    // Responses of typed HTTP client instances, a source for HTML output
+    // only (`Cap::REMOTE_CONTENT`).  See `HTTP_RESPONSE_SOURCE_MATCHERS`.
+    LabelRule {
+        matchers: HTTP_RESPONSE_SOURCE_MATCHERS,
+        label: DataLabel::Source(Cap::REMOTE_CONTENT),
         case_sensitive: true,
     },
     // ───────── Sanitizers ──────────
@@ -1051,6 +1059,65 @@ pub(crate) const FS_PROMISES_IMPORT_PATH_PAIR_RULE: GatedLabelRule = GatedLabelR
     payload_args: &[0, 1],
 };
 
+/// Requests on client instances typed `HttpClient` (`axios.create()`,
+/// `ky.create()`, see `ssa::type_facts::constructor_type`), labelled
+/// `Source(Cap::REMOTE_CONTENT)` in the flat rules.  Type-qualified
+/// resolution names them `HttpClient.<verb>`.
+pub(crate) const HTTP_RESPONSE_SOURCE_MATCHERS: &[&str] = &[
+    "HttpClient.get",
+    "HttpClient.post",
+    "HttpClient.put",
+    "HttpClient.patch",
+    "HttpClient.delete",
+    "HttpClient.head",
+    "HttpClient.options",
+    "HttpClient.request",
+];
+
+/// The global `fetch`: its `Response` carries the body on through
+/// `.json()` / `.text()`.  `=fetch` leaves `store.fetch(...)` and other
+/// same-named methods alone.  Applied in the CFG post-pass (see
+/// [`LabelGate::Always`]) so the builder treats the call exactly as an
+/// unlabelled URL sink.
+pub(crate) const GLOBAL_FETCH_RESPONSE_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &["=fetch", "=window.fetch", "=globalThis.fetch"],
+    label: DataLabel::Source(Cap::REMOTE_CONTENT),
+    case_sensitive: true,
+    gate: LabelGate::Always,
+    payload_args: &[],
+};
+
+/// Browser HTTP client packages through an import binding (`import axios
+/// from 'axios'`, `const request = require('superagent')`): the package
+/// call itself and its request verbs resolve to the fetched response, so
+/// they are `Source(Cap::REMOTE_CONTENT)` like `fetch`.  The gate checks
+/// the call's leading identifier, so `api.get(...)` on an unrelated object
+/// and `axios.create(...)` stay unlabelled.
+pub(crate) const HTTP_CLIENT_RESPONSE_RULE: GatedLabelRule = GatedLabelRule {
+    matchers: &[
+        "axios",
+        "ky",
+        "superagent",
+        "ofetch",
+        "$fetch",
+        "request",
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "head",
+        "options",
+        "postForm",
+        "putForm",
+        "patchForm",
+    ],
+    label: DataLabel::Source(Cap::REMOTE_CONTENT),
+    case_sensitive: true,
+    gate: LabelGate::ImportedFromModule(&["axios", "ky", "superagent", "ofetch"]),
+    payload_args: &[],
+};
+
 /// Phase 05 — `node:fs/promises` path-traversal sinks. The matcher list
 /// holds the bare-name and `<ns>.<method>` member-access shapes; the
 /// [`LabelGate::ImportedFromModule`] gate suppresses bare-name matches
@@ -1111,6 +1178,8 @@ pub static GATED_LABEL_RULES: &[GatedLabelRule] = &[
         gate: LabelGate::ImportedFromModule(&["next/headers"]),
         payload_args: &[],
     },
+    GLOBAL_FETCH_RESPONSE_RULE,
+    HTTP_CLIENT_RESPONSE_RULE,
 ];
 
 pub static GATED_SINKS: &[SinkGate] = &[

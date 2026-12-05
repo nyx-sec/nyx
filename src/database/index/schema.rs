@@ -355,4 +355,13 @@ pub(super) const SCHEMA: &str = r#"
 ///   "not summarised", so the bump makes unchanged files fill it.
 /// * `10` (`9` in dynamic builds), C and C++ parameter summaries identify
 ///   exact aggregate elements and definite heap releases.
-pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") { "9" } else { "10" };
+/// * `12` (`11` in dynamic builds), JavaScript fetch wrappers record which URL
+///   formal determines the response. Re-extract unchanged functions so callers
+///   receive the same origin information on an upgraded and a fresh index.
+/// * `14` (`13` in dynamic builds), HTTP response callers retain URL operands
+///   that appear exclusively in a query or fragment after the authority.
+pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
+    "13"
+} else {
+    "14"
+};

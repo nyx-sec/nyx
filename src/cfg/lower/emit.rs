@@ -339,6 +339,7 @@ pub(in crate::cfg) fn pre_emit_sink_assignment_sources(
             kind: StmtKind::Seq,
             call: CallMeta {
                 callee: Some(source_text),
+                callee_nesting: CalleeNesting::Hoisted,
                 ..Default::default()
             },
             taint: TaintMeta {

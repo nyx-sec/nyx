@@ -1,0 +1,27 @@
+{
+  "description": "Fetched response bodies that never reach an HTML sink unescaped: textContent, DOMPurify output, requests for paths on the page's own origin, a redirect (not an HTML sink), and a fetch method of an object that is no HTTP client.",
+  "tags": [
+    "taint",
+    "xss",
+    "remote-content",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow",
+    "taint-open-redirect"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        1,
+        45
+      ],
+      "notes": "no response body reaches an HTML sink as markup"
+    }
+  ]
+}

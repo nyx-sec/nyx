@@ -318,6 +318,41 @@ fn js_import_gated_chain_head_sink_checks_head_payload() {
 }
 
 #[test]
+fn js_http_client_response_is_an_html_only_source() {
+    // The package call and its verbs are sources only through the import
+    // binding; a same-named method on another object is not.  The global
+    // `fetch` is matched bare.
+    let src = b"import axios from 'axios';\n\
+                const http = require('superagent');\n\
+                function f(u, store, client) {\n\
+                  axios.get(u);\n\
+                  http.post(u);\n\
+                  fetch(u);\n\
+                  client.get(u);\n\
+                  store.fetch(u);\n\
+                  axios.create({ baseURL: u });\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let source_of = |callee: &str| -> Vec<Cap> {
+        js_call_nodes(&file_cfg, callee)
+            .iter()
+            .flat_map(|n| n.taint.labels.iter())
+            .filter_map(|l| match l {
+                DataLabel::Source(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    };
+    for callee in ["axios.get", "http.post", "fetch"] {
+        assert_eq!(source_of(callee), vec![Cap::REMOTE_CONTENT], "{callee}");
+    }
+    for callee in ["client.get", "store.fetch", "axios.create"] {
+        assert!(source_of(callee).is_empty(), "{callee}");
+    }
+}
+
+#[test]
 fn js_require_member_call_uses_module_callee() {
     let src = b"function f(x) { require('node:child_process').exec(x, { cwd: x }); }";
     let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
@@ -640,6 +675,26 @@ fn member_source_wrapper_has_no_hoisted_sink() {
             );
         }
     }
+}
+
+#[test]
+fn a_member_call_with_a_request_field_remains_callable() {
+    let src = b"function accept(req) { telemetry.record(req.body.value); const value = window.location.origin; }";
+    let lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let cfg = parse_to_file_cfg(src, "javascript", lang);
+    let nodes: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .collect();
+    assert!(nodes.iter().any(|node| {
+        node.call.callee.as_deref() == Some("telemetry.record")
+            && node.call.callee_nesting == CalleeNesting::Own
+    }));
+    assert!(nodes.iter().any(|node| {
+        node.call.callee.as_deref() == Some("window.location.origin")
+            && node.call.callee_nesting == CalleeNesting::Hoisted
+    }));
 }
 
 /// A chained call must not inherit `HoistedSink` provenance from a sink nested
@@ -1361,6 +1416,278 @@ fn go_constant_index_reads_are_recorded() {
         "{reads:?}"
     );
     assert_eq!(reads.len(), 3, "{reads:?}");
+}
+
+fn remote_source_nodes(file_cfg: &FileCfg) -> Vec<&NodeInfo> {
+    file_cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter(|n| {
+            n.taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+        })
+        .collect()
+}
+
+#[test]
+fn js_same_origin_response_is_not_a_source() {
+    // A path on the page's own origin returns the program's data; an
+    // absolute URL or one the builder cannot read keeps the label.
+    let src = b"import axios from 'axios';\n\
+                async function f(u, id) {\n\
+                  const a = await fetch('/api/notice');\n\
+                  const b = await axios.get(`/api/pages/${id}`);\n\
+                  const c = await fetch('https://cms.example.com/x');\n\
+                  const d = await axios.get(u);\n\
+                  const e = await fetch('//cms.example.com/x');\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let defined: Vec<_> = remote_source_nodes(&file_cfg)
+        .iter()
+        .filter_map(|n| n.taint.defines.clone())
+        .collect();
+    assert_eq!(defined, vec!["c", "d", "e"]);
+}
+
+#[test]
+fn js_promise_chain_head_keeps_then_callbacks() {
+    // The chain is rebound to its head so the URL sink sees the head's
+    // arguments; the `.then` callbacks, not the `.catch` one, receive the
+    // resolved value.
+    let src = b"import axios from 'axios';\n\
+                function f(u, show, report) {\n\
+                  axios.get(u).then(show).catch(report).then((r) => r);\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = js_call_nodes(&file_cfg, "axios.get");
+    assert_eq!(nodes.len(), 1);
+    assert!(has_sink(nodes[0], Cap::SSRF));
+    assert!(
+        nodes[0]
+            .taint
+            .labels
+            .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+    );
+    let cbs = &nodes[0].call.resolved_value_callbacks;
+    assert_eq!(cbs.len(), 2, "{cbs:?}");
+    assert_eq!(cbs[0], "show");
+}
+
+#[test]
+fn js_response_call_with_encoded_url_keeps_its_source() {
+    // The sanitizer in the URL does not stand in for the client call.
+    let src = b"import ky from 'ky';\n\
+                async function f(id) {\n\
+                  const a = await ky.get(`https://cms.example.com/a/${encodeURIComponent(id)}`).json();\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    let nodes = remote_source_nodes(&file_cfg);
+    assert_eq!(nodes.len(), 1);
+    assert!(
+        nodes[0]
+            .call
+            .callee
+            .as_deref()
+            .is_some_and(|c| c.starts_with("ky.get("))
+    );
+    assert!(
+        !nodes[0]
+            .taint
+            .labels
+            .iter()
+            .any(|l| matches!(l, DataLabel::Sanitizer(_)))
+    );
+}
+
+#[test]
+fn js_fetch_in_file_without_imports_is_a_source() {
+    // The global `fetch` needs no import binding; a `.then` chain whose
+    // callback holds the sink keeps the source on its head.
+    let src = b"function f(u) {\n\
+                  fetch(u).then((r) => r.text()).then((h) => { document.write(h); });\n\
+                }";
+    let ts_lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let file_cfg = parse_to_file_cfg(src, "javascript", ts_lang);
+    assert_eq!(remote_source_nodes(&file_cfg).len(), 1);
+}
+
+#[test]
+fn js_response_sources_follow_bindings_and_base_urls() {
+    let src = br#"import axios from 'axios';
+      function local(fetch, axios) {
+        const a = fetch('https://example.invalid');
+        const b = axios.get('https://example.invalid');
+      }
+      function global() {
+        const c = fetch /* comment */ ('https://example.invalid');
+        const d = axios.get('/article', {baseURL: 'https://example.invalid'});
+        const e = axios({url: '/article', ...options});
+        const f = axios({url: '/article', url: 'https://example.invalid'});
+        const g = axios.get('/article', {baseURL: '/api'});
+      }"#;
+    let file = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let mut names: Vec<_> = remote_source_nodes(&file)
+        .iter()
+        .filter_map(|n| n.taint.defines.as_deref())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["c", "d", "e", "f"]);
+}
+
+#[test]
+fn js_receivers_replaced_before_the_render_callback() {
+    let src = br#"import DOMPurify from "dompurify";
+        function example() {
+            fetch("https://example.invalid").then(() => "local").then(markup => { document.write(markup); });
+            const resp = window.fetch("https://example.invalid");
+        }"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let nodes: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .collect();
+    assert!(nodes.iter().any(|n| {
+        n.call.raw_fetch_response
+            && n.call.callee.as_deref() == Some("window.fetch")
+            && n.taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT))
+    }));
+    assert!(
+        nodes
+            .iter()
+            .filter(|n| n
+                .call
+                .callee
+                .as_deref()
+                .is_some_and(|c| c.ends_with("then")))
+            .all(|n| !n
+                .taint
+                .labels
+                .contains(&DataLabel::Source(Cap::REMOTE_CONTENT)))
+    );
+}
+
+#[test]
+fn js_private_dom_writes_require_an_unescaped_node() {
+    let src = br#"function render(html, iframe) {
+        const detached = document.createElement("div");
+        const privateAlias = detached;
+        privateAlias.innerHTML = html;
+        const later = document.createElement("div");
+        later.innerHTML = html;
+        document.body.appendChild(later);
+        const early = document.createElement("div");
+        opaque(early);
+        early.innerHTML = html;
+        iframe.contentDocument?.write(html);
+    }"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let snippets: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|b| b.graph.node_weights())
+        .filter(|n| n.call.page_markup)
+        .map(|n| std::str::from_utf8(&src[n.ast.span.0..n.ast.span.1]).unwrap())
+        .collect();
+    assert!(snippets.iter().any(|s| s.starts_with("later.innerHTML")));
+    assert!(snippets.iter().any(|s| s.starts_with("early.innerHTML")));
+    assert!(
+        snippets
+            .iter()
+            .any(|s| s.starts_with("iframe.contentDocument"))
+    );
+    assert!(
+        snippets
+            .iter()
+            .all(|s| !s.starts_with("privateAlias.innerHTML"))
+    );
+}
+
+#[test]
+fn js_http_default_base_is_shared_by_client_aliases() {
+    let src = br#"import axios from "axios";
+        const proxy=axios;
+        const defaults=proxy.defaults;
+        defaults.baseURL="https://content.example.invalid";
+        async function render() {const received = await axios.get("/notice");}"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    assert!(
+        remote_source_nodes(&cfg)
+            .iter()
+            .any(|n| n.taint.defines.as_deref() == Some("received"))
+    );
+}
+
+#[test]
+fn js_detached_dom_names_repeat_in_disjoint_functions() {
+    let src=br#"function privatePane(html) {const target=document.createElement('div');target.innerHTML=html;return target.textContent;}
+    function visiblePane(html) {const target=document.createElement('article');target.innerHTML=html;document.body.append(target);}"#;
+    let cfg = parse_to_file_cfg(
+        src,
+        "javascript",
+        Language::from(tree_sitter_javascript::LANGUAGE),
+    );
+    let writers: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .filter(|n| n.call.page_markup)
+        .filter_map(|n| n.ast.enclosing_func.as_deref())
+        .collect();
+    assert_eq!(writers, ["visiblePane"]);
+}
+
+#[test]
+fn js_mutations_resolve_to_the_declared_client() {
+    for (setup, external) in [
+        (
+            "let copy; {copy=axios;} copy.defaults.baseURL='https://docs.example.invalid';",
+            true,
+        ),
+        (
+            "function configure(axios){ axios.defaults.baseURL='https://docs.example.invalid'; }",
+            false,
+        ),
+    ] {
+        let src = format!(
+            "import axios from 'axios'; {setup} export async function read(){{const response=await axios.get('/article');}}"
+        );
+        let cfg = parse_to_file_cfg(
+            src.as_bytes(),
+            "javascript",
+            Language::from(tree_sitter_javascript::LANGUAGE),
+        );
+        assert_eq!(
+            remote_source_nodes(&cfg)
+                .into_iter()
+                .any(|n| n.taint.defines.as_deref() == Some("response")),
+            external,
+            "{setup}"
+        );
+    }
 }
 
 #[test]

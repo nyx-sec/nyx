@@ -119,6 +119,7 @@ mod tests {
             snippet: "Template(x).render()".into(),
             cap: Cap::SSTI,
             from_chain: false,
+            page_markup: false,
         };
         let summary = FuncSummary {
             name: "render".into(),

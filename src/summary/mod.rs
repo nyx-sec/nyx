@@ -72,6 +72,9 @@ pub struct SinkSite {
     /// the function's own locator span.  See struct docs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub from_chain: bool,
+    /// The sink writes markup into a document. Preserved through summary hops.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub page_markup: bool,
 }
 
 impl SinkSite {
@@ -93,6 +96,7 @@ impl SinkSite {
             snippet: String::new(),
             cap,
             from_chain: false,
+            page_markup: false,
         }
     }
 }
@@ -113,7 +117,7 @@ pub struct SinkSiteLocator<'a> {
 impl<'a> SinkSiteLocator<'a> {
     /// Resolve a span to a [`SinkSite`]. Coordinates fall back to
     /// `(0, 0)` and the snippet to empty when out of range.
-    pub fn site_for_span(&self, span: (usize, usize), cap: Cap) -> SinkSite {
+    pub fn site_for_span(&self, span: (usize, usize), cap: Cap, page_markup: bool) -> SinkSite {
         let byte = span.0;
         let point = self
             .tree
@@ -129,6 +133,7 @@ impl<'a> SinkSiteLocator<'a> {
             snippet,
             cap,
             from_chain: false,
+            page_markup,
         }
     }
 }
@@ -144,6 +149,7 @@ pub(crate) fn union_sink_sites(existing: &mut SmallVec<[SinkSite; 1]>, incoming:
     for site in incoming {
         let key = site.dedup_key();
         if let Some(ex) = existing.iter_mut().find(|s| s.dedup_key() == key) {
+            ex.page_markup |= site.page_markup;
             if site.from_chain && !ex.from_chain {
                 ex.from_chain = true;
             }
@@ -4170,6 +4176,7 @@ fn synthesize_ssa_disambig(summary: &SsaFuncSummary) -> u32 {
     summary.param_to_return.len().hash(&mut h);
     summary.param_to_sink.len().hash(&mut h);
     summary.source_caps.bits().hash(&mut h);
+    summary.returned_fetch_parameter.hash(&mut h);
     summary.param_to_sink_param.len().hash(&mut h);
     summary.param_container_to_return.len().hash(&mut h);
     summary.param_to_container_store.len().hash(&mut h);

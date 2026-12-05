@@ -40,11 +40,12 @@ use crate::symbol::Lang;
 ///
 /// Phase 11 (Track J.9) carved `CRYPTO`, `JSON_PARSE`,
 /// `UNAUTHORIZED_ID`, and `DATA_EXFIL` corpora; the remaining caps
-/// here (`ENV_VAR`, `SHELL_ESCAPE`, `URL_ENCODE`) are pure
+/// here (`RESPONSE_ORIGIN`, `ENV_VAR`, `SHELL_ESCAPE`, `URL_ENCODE`) are pure
 /// sources / sanitizers with no sink behaviour and route through
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable`]
 /// at run time.
-pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
+pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::RESPONSE_ORIGIN.bits()
+    | Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
     | Cap::TRUST_BOUNDARY.bits()
@@ -59,7 +60,8 @@ pub const CORPUS_UNSUPPORTED_LANG_NEUTRAL: u32 = Cap::ENV_VAR.bits()
 /// distinct constant so future caps that legitimately cannot be
 /// oracled (e.g. side-channel timing) can land here without
 /// expanding the lang-neutral unsupported set.
-pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
+pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::RESPONSE_ORIGIN.bits()
+    | Cap::ENV_VAR.bits()
     | Cap::SHELL_ESCAPE.bits()
     | Cap::URL_ENCODE.bits()
     | Cap::TRUST_BOUNDARY.bits();
@@ -68,7 +70,9 @@ pub const CORPUS_SOUND_ORACLE_UNAVAILABLE: u32 = Cap::ENV_VAR.bits()
 /// caps, surfaced via
 /// [`crate::evidence::UnsupportedReason::SoundOracleUnavailable::hint`].
 pub fn sound_oracle_unavailable_hint(cap: Cap) -> &'static str {
-    if cap == Cap::ENV_VAR {
+    if cap == Cap::RESPONSE_ORIGIN {
+        "HTTP response origin is source metadata with no sink behavior."
+    } else if cap == Cap::ENV_VAR {
         "ENV_VAR is a source cap with no externally-observable sink behaviour"
     } else if cap == Cap::SHELL_ESCAPE {
         "SHELL_ESCAPE is a sanitizer cap whose effect is observed at the wrapping sink"

@@ -232,6 +232,7 @@ fn cross_file_sink_finding_carries_primary_location() {
         snippet: "Command::new(\"sh\").arg(cmd).status().unwrap();".into(),
         cap: Cap::SHELL_ESCAPE,
         from_chain: false,
+        page_markup: false,
     };
     global.insert(
         key,

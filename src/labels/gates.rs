@@ -197,6 +197,7 @@ fn gate_satisfied(
     ctx: Option<&ClassificationContext<'_>>,
 ) -> bool {
     match gate {
+        LabelGate::Always => true,
         LabelGate::ImportedFromModule(modules) => {
             let leading = leading_identifier(callee_head);
             for m in modules.iter() {

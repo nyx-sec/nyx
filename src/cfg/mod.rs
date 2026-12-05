@@ -65,11 +65,14 @@ mod java_xpath;
 
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
+mod js_current_url;
 mod js_destination_sinks;
+mod js_detached_dom;
 mod js_host_guard;
 mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
+mod js_remote_content;
 #[doc(hidden)]
 pub use js_http_context::JsHttpContracts;
 pub(crate) use js_http_context::{
@@ -231,8 +234,9 @@ use lower::stores::go_body_takes_address_of_name;
 use lower::with_dynamic::build_sub;
 pub(crate) use model::call::PythonReturnedClosure;
 pub use model::call::{
-    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, PythonConfigAccess,
-    PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod, RustCollectionCall,
+    CallMeta, CalleeNesting, GoDecodeTarget, HoistedSink, JsResponseCall, JsResponseQuery,
+    PythonConfigAccess, PythonConfigInterpolation, PythonConfigKey, PythonImportedMethod,
+    RustCollectionCall,
 };
 #[cfg(not(feature = "dynamic"))]
 pub use model::condition::PtrEquality;

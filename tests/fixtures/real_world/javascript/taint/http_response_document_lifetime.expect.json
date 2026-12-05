@@ -1,0 +1,37 @@
+{
+  "description": "Remote response markup is rendered only when its DOM reaches a document.",
+  "tags": [
+    "taint",
+    "xss",
+    "remote-content"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_not_match": true,
+      "line_range": [
+        6,
+        6
+      ]
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        7,
+        7
+      ]
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        15,
+        15
+      ]
+    }
+  ]
+}

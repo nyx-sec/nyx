@@ -425,6 +425,7 @@ mod tests {
                     None,
                     crate::symbol::FuncKind::Function,
                     SsaFuncSummary {
+                        returned_fetch_parameter: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::all(),
@@ -717,6 +718,7 @@ mod tests {
                     None,
                     crate::symbol::FuncKind::Function,
                     SsaFuncSummary {
+                        returned_fetch_parameter: None,
                         param_to_return: vec![],
                         param_to_sink: vec![],
                         source_caps: Cap::ENV_VAR,
