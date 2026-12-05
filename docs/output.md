@@ -6,12 +6,12 @@ Nyx supports three output formats, selected with `--format` or `output.default_f
 
 Human-readable, color-coded output to stdout. Status messages go to stderr.
 
-For example, `--include-quality` includes this finding from the [quick start](quickstart.md#what-a-finding-looks-like). The file path is shortened here.
+File headings use paths relative to the scan root when possible. This finding appears when you run the quick start scan with `--include-quality`. [Quick start](quickstart.md#what-a-finding-looks-like)
 
 ```text
-/work/ledger/lib.rs
-  2:11  ● [LOW] rs.quality.unwrap  (Score: 14, Confidence: High)
-      .unwrap() panics on None/Err
+lib.rs
+  ● [LOW] .unwrap() panics on None/Err
+      2:11  rs.quality.unwrap  ·  Score 14  ·  Confidence High
 ```
 
 ### Severity indicators
@@ -20,7 +20,7 @@ For example, `--include-quality` includes this finding from the [quick start](qu
 |-----|-------|---------|
 | `[HIGH]` | Red, bold | Critical, likely exploitable |
 | `[MEDIUM]` | Orange, bold | Important, may be exploitable |
-| `[LOW]` | Muted blue-gray | Informational: code quality or weak signal |
+| `[LOW]` | Blue, bold | Informational: code quality or weak signal |
 
 ### Evidence fields
 
@@ -32,6 +32,16 @@ Taint and state findings carry structured evidence:
 | Sink | Where the dangerous operation happens |
 | Path guard | Type of validation predicate protecting the path |
 
+### Dynamic verification
+
+A failed harness derivation can appear as an inconclusive verdict.
+
+```text
+      Verification: inconclusive (could not derive a verification harness)
+```
+
+JSON includes the full verification result. [Dynamic verdict fields](#dynamic-verdict-object)
+
 ### Score
 
 With attack-surface ranking enabled (the default), higher scores indicate higher review priority. The score combines severity with available evidence, including route exposure when known. [Detector overview](detectors.md)
@@ -40,28 +50,32 @@ With attack-surface ranking enabled (the default), higher scores indicate higher
 
 High-frequency LOW Quality findings (e.g. `rs.quality.unwrap`) are grouped by `(file, rule)`:
 
-```
-  21:10  ● [LOW]   rs.quality.unwrap
-      rs.quality.unwrap (38 occurrences)
+```text
+  ● [LOW] rs.quality.unwrap (38 occurrences)
+      21:10  ·  Confidence High
       Examples: 21:10, 50:10, 79:10, 105:10, 134:10
       Run: nyx scan --show-instances rs.quality.unwrap
 ```
 
 A rollup counts as one finding toward the LOW budgets. For a Quality rule, pass `--include-quality --show-instances <RULE>` to expand the group. The LOW budgets still apply. Use `--all` to disable both budgets and rollups.
 
-### Suppression footer
+### Scan summary
 
-When the prioritization pipeline suppresses findings, a footer is shown:
+The final lines count displayed findings by severity and show how many findings the output filters hid.
 
+```text
+ledger: 3 issues  ·  1 high  ·  2 medium
+Output filters  ·  195 hidden  ·  195 quality  ·  Show with --all
 ```
-Suppressed 195 LOW/Quality findings.
-Active filters:
-  include_quality = false
-  max_low = 20
-  max_low_per_file = 1
-  max_low_per_rule = 10
 
-Use --include-quality, --max-low, or --all to adjust.
+### Baseline comparison
+
+With `--baseline`, the comparison counts each kind of change and lists changed findings by location. New findings and regressions appear in red, and resolutions appear in green. The text carries the same distinctions in plain output. JSON includes the full comparison under `verdict_diff`. SARIF sends the human-readable comparison to stderr.
+
+```text
+Baseline comparison  ·  1 new  ·  1 resolved  ·  4 unchanged
+  src/import.rs:82  ·  rs.quality.unwrap  ·  + new (no verdict)
+  src/ledger.rs  ·  rs.quality.unwrap  ·  - resolved (no verdict → removed)
 ```
 
 ---
@@ -235,13 +249,14 @@ emitted as artifacts.
 
 ### GitHub Code Scanning integration
 
-Save this workflow under `.github/workflows/nyx.yml` in a repository with GitHub Code Scanning enabled.
+Save this workflow as `.github/workflows/nyx.yml` in a repository with GitHub Code Scanning enabled. The Nyx action downloads the prebuilt release binary, runs the scan, and exposes the SARIF file for the upload step.
 
 ```yaml
 name: Nyx
 on: [push, pull_request]
 
 permissions:
+  actions: read
   contents: read
   security-events: write
 
@@ -250,14 +265,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Nyx
-        run: cargo install --locked nyx-scanner
-      - name: Scan
-        run: nyx scan . --no-verify --format sarif > results.sarif
+      - name: Scan with Nyx
+        id: nyx
+        uses: nyx-sec/nyx@v0.9.0
+        with:
+          args: --no-verify
       - name: Upload SARIF
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: results.sarif
+          sarif_file: ${{ steps.nyx.outputs.sarif-file }}
 ```
 
 ---
@@ -364,7 +380,7 @@ Matching is case-sensitive and exact after canonicalization.
 
 ### Console behavior
 
-Suppressed findings are hidden entirely by default. With `--show-suppressed` they appear dimmed with a `[SUPPRESSED]` tag, and the summary includes the suppressed/triaged count.
+Suppressed findings are hidden entirely by default. With `--show-suppressed` they appear with a `[SUPPRESSED]` tag, and the summary includes the suppressed/triaged count.
 
 ### JSON / SARIF behavior
 

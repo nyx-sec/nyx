@@ -33,6 +33,8 @@ These changes apply to builds compiled without the `dynamic` Cargo feature. The 
 - **Findings come out in a stable order.** Output order, which duplicate flow survives and `max_results` truncation no longer depend on the run's call-graph batch order.
 - **Existing default indexes rebuild their cached summaries on upgrade.** The default build uses schema 7. Indexed scans also drop cached summaries when analysis settings change. Adding a custom sink in `nyx.conf`, a framework to a manifest, or switching mode no longer leaves unchanged files on stale summaries.
 - **Finding chains now have distinct IDs for distinct sinks.** If two chains share the same findings but end at different sinks, both are reported. Saved chain IDs from 0.8.0 can change.
+- `nyx scan` leads with finding messages, shows paths relative to the scan root, and summarizes verification outcomes in the console.
+- **CLI output.** Scan summaries give counts for hidden findings, and baseline comparisons put file locations first. Surface reports identify their source and coverage, and rule listings include copyable IDs. Help, status, and error messages use clearer labels.
 
 ### Performance
 
@@ -90,6 +92,7 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 ### Fixes
 
 - The GitHub Action installs Nyx 0.9.0 by default.
+- `cargo install --no-default-features` builds the static-only CLI. Windows installs through `cargo binstall` use the executable at the root of the release archive.
 - Builds using `--features smt-system-z3` now enable the constraint solver with a system-installed Z3 4.13.3 or newer.
 - Symbolic analysis now gives consistent verdicts on repeated scans. A Go value with a known type can still be nil, and the two sides of a boolean branch are checked separately. These fixes prevent incorrect confidence downgrades on reachable paths. [Path analysis fix](https://github.com/nyx-sec/nyx/pull/132)
 - AST-pattern rules fire on both `.ts` and `.tsx` files. The two share a language slug but not a grammar, and the compiled query cache was keyed by slug only, so one of the two file types got no AST-rule hits.
@@ -98,7 +101,8 @@ CVE-2022-48624, CVE-2024-23819, CVE-2024-32461, CVE-2024-42352, CVE-2024-49760, 
 
 ### Dependencies
 
-- The frontend development lockfile updates `cross-spawn` to 7.1.0.
+- The frontend development lockfile updates `cross-spawn` to 7.1.2 for Windows command injection fixes.
+- Removed the affected `tar` dependency from the frontend development toolchain. [CVE-2026-140252](https://github.com/advisories/GHSA-25mm-r35j-6hgm)
 - `chrono` is replaced by `jiff` 1.0 (timestamps keep the `+00:00` RFC 3339 format). `rusqlite` 0.41 (with `r2d2_sqlite` 0.36), `tokio` 1.54, and `h2` 0.4.20 for RUSTSEC-2026-0258.
 
 ### Known limitations

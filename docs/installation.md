@@ -1,9 +1,9 @@
 # Installation
 
-Download a [release archive](https://github.com/nyx-sec/nyx/releases) for your platform, or install the published crate with Cargo. Run `nyx --version` to check which version you installed. This guide follows the 0.9.0 source tree, which requires Rust 1.89 or later.
+Download a [prebuilt release archive](https://github.com/nyx-sec/nyx/releases) for your platform and add the executable to your `PATH`. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), it can fetch and install the release binary.
 
 ```bash
-cargo install --locked nyx-scanner
+cargo binstall nyx-scanner
 nyx --version
 ```
 
@@ -40,6 +40,14 @@ Expand-Archive -Path nyx-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
 ## Build from source
+
+Compiling Nyx 0.9.0 requires Rust 1.89 or later. To compile the published crate and install the executable with Cargo, run:
+
+```bash
+cargo install --locked nyx-scanner
+```
+
+To build from a checkout:
 
 ```bash
 git clone https://github.com/nyx-sec/nyx.git

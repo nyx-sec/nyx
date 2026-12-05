@@ -41,6 +41,71 @@ fn rust_module_path_resolution() {
 }
 
 #[test]
+fn rust_bounded_maps_preserve_html_findings_outside_the_output_alphabet() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.7\"\n",
+    )
+    .unwrap();
+    let handler = |escape: &str| {
+        format!(
+            "use axum::extract::Path;\nuse axum::response::Html;\n\
+             pub async fn show(Path(name): Path<String>) -> Html<String> {{\n\
+             \x20   let shown = {escape};\n\
+             \x20   let page = format!(\"<p title='{{}}'>{{}}</p>\", shown, shown);\n\
+             \x20   Html(page)\n}}\n"
+        )
+    };
+    let entity_chain = r#"name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")"#;
+    let percent_map = |extra: &str| {
+        format!(
+            "name.bytes().map(|b| match b {{ b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' {extra} \
+             => (b as char).to_string(), _ => format!(\"%{{:02X}}\", b) }}).collect::<String>()"
+        )
+    };
+    let bounded_chars =
+        "name.chars().map(|c| match c { 'a'..='z' => c, _ => '_' }).collect::<String>()";
+    let sources = [
+        ("bounded_chars.rs", handler(bounded_chars)),
+        (
+            "raw_chars.rs",
+            handler(&bounded_chars.replace("'a'..='z'", "'a'..='z' | '<'")),
+        ),
+        ("bounded.rs", handler(&percent_map(""))),
+        ("quote.rs", handler(&percent_map("| b'\\\''"))),
+        (
+            "unquoted.rs",
+            handler(entity_chain).replace("title='{}'", "title={}"),
+        ),
+    ];
+    for (file, src) in sources {
+        std::fs::write(root.path().join(file), src).unwrap();
+    }
+    let findings = scan_fixture_dir(root.path(), AnalysisMode::Full);
+    let flagged: HashSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence.as_ref().is_some_and(|evidence| {
+                evidence.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0
+            })
+        })
+        .map(|diag| {
+            std::path::Path::new(&diag.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        HashSet::from(["quote.rs", "unquoted.rs", "raw_chars.rs"]),
+        "{findings:#?}",
+    );
+}
+
+#[test]
 fn express_app() {
     let dir = fixture_path("express_app");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
@@ -52,6 +117,102 @@ fn koa_app() {
     let dir = fixture_path("koa_app");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
+}
+
+#[test]
+fn isomorphic_dompurify_requires_the_unmodified_default_policy() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("package.json"),
+        r#"{"dependencies":{"koa":"2.16.4","isomorphic-dompurify":"2.36.0"}}"#,
+    )
+    .unwrap();
+    let require = "const purifier = require('isomorphic-dompurify');";
+    let handler = r#"function handle(ctx) {
+    const html = purifier.sanitize(ctx.query.name);
+    ctx.body = "<div>" + html + "</div>";
+}"#;
+    let sources = [
+        ("commonjs.js", format!("{require}\n{handler}")),
+        (
+            "inline.js",
+            format!(
+                "{require}\nfunction handle(ctx) {{ ctx.body = purifier.sanitize(ctx.query.name); }}"
+            ),
+        ),
+        (
+            "partial.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("ctx.query.name);", "ctx.query.name) + ctx.query.other;")
+            ),
+        ),
+        (
+            "default_import.ts",
+            format!("import purifier from 'isomorphic-dompurify';\n{handler}"),
+        ),
+        (
+            "namespace_import.ts",
+            format!("import * as purifier from 'isomorphic-dompurify';\n{handler}"),
+        ),
+        (
+            "unrelated.js",
+            format!("const purifier = require('other-package');\n{handler}"),
+        ),
+        (
+            "shadowed.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("handle(ctx)", "handle(ctx, purifier)")
+            ),
+        ),
+        (
+            "reassigned.js",
+            format!("{require}\npurifier.sanitize = value => value;\n{handler}"),
+        ),
+        (
+            "options.js",
+            format!(
+                "{require}\n{}",
+                handler.replace("ctx.query.name)", "ctx.query.name, options)")
+            ),
+        ),
+        (
+            "shared_configuration.js",
+            format!("{require}\nrequire('isomorphic-dompurify').setConfig(options);\n{handler}"),
+        ),
+    ];
+    for (file, src) in sources {
+        std::fs::write(root.path().join(file), src).unwrap();
+    }
+    let findings = scan_fixture_dir(root.path(), AnalysisMode::Full);
+    let flagged: HashSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence.as_ref().is_some_and(|evidence| {
+                evidence.sink_caps & nyx_scanner::labels::Cap::HTML_ESCAPE.bits() != 0
+            })
+        })
+        .map(|diag| {
+            std::path::Path::new(&diag.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flagged,
+        HashSet::from([
+            "unrelated.js",
+            "partial.js",
+            "shadowed.js",
+            "reassigned.js",
+            "options.js",
+            "shared_configuration.js",
+        ]),
+        "{findings:#?}",
+    );
 }
 
 #[test]
@@ -153,6 +314,25 @@ fn flask_app() {
 #[test]
 fn go_server() {
     let dir = fixture_path("go_server");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+// A zero-argument `Group()` (slog's `Value.Group()`) once panicked the gin and
+// echo route extractors and aborted the whole scan.
+#[test]
+fn go_zero_arg_group() {
+    let dir = fixture_path("go_zero_arg_group");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+// `func f(dir, name string)` declares two formals.  Only the first was kept,
+// so a two-argument call never reached the helper's summary.  An unnamed
+// formal keeps its position but gives the body nothing to read.
+#[test]
+fn go_grouped_params() {
+    let dir = fixture_path("go_grouped_params");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
 }
@@ -353,6 +533,562 @@ fn cross_file_java_sqli() {
     validate_expectations(&diags, &dir);
 }
 
+#[test]
+fn java_jdbc_statement_batch_tracks_only_sql_text() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
+
+class BatchQueries {
+    Statement jdbcField;
+    WorkQueue queueField;
+
+    void queue(java.sql.Statement qualified, Statement imported, PreparedStatement prepared,
+               Connection connection, WorkQueue workQueue, OtherConnection other) throws SQLException {
+        String value = System.getenv("STATIC_ANALYSIS_INPUT");
+        qualified.addBatch(value); // SQL sink
+        imported.addBatch(/* SQL text */ System.getenv("STATIC_ANALYSIS_INPUT")); // SQL sink
+        imported.addBatch("SELECT 1");
+        prepared.setString(1, value);
+        prepared.addBatch();
+        workQueue.addBatch(value);
+        connection.createStatement().addBatch(value); // SQL sink
+        var inferred = connection.createStatement(1003, 1007);
+        inferred.addBatch(value); // SQL sink
+        ((java.sql.Statement) qualified).addBatch(value); // SQL sink
+        other.createStatement().addBatch(value);
+        var otherInferred = other.createStatement();
+        otherInferred.addBatch(value);
+
+        jdbcField.addBatch(value); // SQL sink
+        queueField.addBatch(value);
+        WorkQueue jdbcField = workQueue;
+        java.sql.Statement queueField = qualified;
+        jdbcField.addBatch(value);
+        queueField.addBatch(value); // SQL sink
+
+        {
+            class Statement {}
+            imported.addBatch(value); // SQL sink
+        }
+    }
+
+    interface WorkQueue {
+        void addBatch(String item);
+    }
+
+    interface OtherConnection {
+        WorkQueue createStatement();
+    }
+
+    static class Custom {
+        interface Statement {
+            void addBatch(String item);
+        }
+
+        void queue(Statement statement) {
+            statement.addBatch(System.getenv("STATIC_ANALYSIS_INPUT"));
+        }
+    }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("BatchQueries.java"), source).unwrap();
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let mut sql_lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    sql_lines.sort_unstable();
+    sql_lines.dedup();
+
+    let expected: Vec<_> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| text.ends_with("// SQL sink").then_some(line + 1))
+        .collect();
+    assert_eq!(sql_lines, expected);
+}
+
+#[test]
+fn java_fixed_char_switch_keeps_dynamic_and_fallthrough_flows() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"class SwitchQueries {
+    void fixed(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = "😀B";
+        char chosen = text.charAt(2);
+        switch (chosen) {
+            case 'A': value = request.getParameter("alternate"); break;
+            case 'B': value = "fixed"; break;
+            case 'C': case 'D': value = request.getParameter("alternate"); break;
+            default: value = request.getParameter("default");
+        }
+        statement.addBatch(value);
+    }
+
+    void dynamic(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = request.getParameter("selector");
+        char chosen = text.charAt(0);
+        switch (chosen) {
+            case 'A': break;
+            case 'B': value = "fixed"; break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+
+    void fallthrough(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value;
+        String text = "AB";
+        char chosen = text.charAt(1);
+        switch (chosen) {
+            case 'B': value = "fixed";
+            case 'C': value = request.getParameter("value"); break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+
+    void rewritten(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getParameter("value");
+        String text = "AB";
+        char chosen = text.charAt(0);
+        chosen++;
+        switch (chosen) {
+            case 'A': value = "fixed"; break;
+            case 'B': break;
+            default: value = "other";
+        }
+        statement.addBatch(value); // SQL finding
+    }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("SwitchQueries.java"), source).unwrap();
+    let findings = scan_no_index(project.path(), &Config::default()).unwrap();
+    let actual: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| line.ends_with("// SQL finding").then_some(i + 1))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn java_jdbc_batch_proves_exact_private_static_helper() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let source = r#"class BatchQueries extends Base {
+    private static String fixedChoice(java.lang.String input) {
+        String result;
+        int offset = 106;
+        result = (7 * 18) + offset > 200 ? "fixed" : input;
+        return /* fixed after arithmetic */ (/* value */ result);
+    }
+
+    private static String dynamicChoice(String input) {
+        return input.length() > 5 ? "fixed" : input;
+    }
+
+    private static String overloaded(String input) { return "fixed"; }
+    private static String overloaded(CharSequence input) { return input.toString(); }
+    private static String choose(String input) { return "fixed"; }
+
+    void queue(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String value = request.getHeader("value");
+        {
+            class String {}
+            java.lang.String choice = fixedChoice(value);
+            java.lang.String fixedSql = "SELECT " + choice;
+            statement.addBatch(/* SQL text */ fixedSql);
+        }
+
+        String changing = dynamicChoice(value);
+        String dynamicSql = "SELECT " + changing;
+        statement.addBatch(/* SQL text */ dynamicSql); // SQL sink
+
+        CharSequence other = request.getHeader("other");
+        String selected = overloaded(other);
+        String overloadedSql = "SELECT " + selected;
+        statement.addBatch(overloadedSql); // SQL sink
+
+        String values[] = request.getParameterValues("values");
+        String arrayChoice = choose(values);
+        String arraySql = "SELECT " + arrayChoice;
+        statement.addBatch(arraySql); // SQL sink
+    }
+
+    static class Nested {
+        private static String choose(String input) { return input; }
+
+        void queue(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+            String value = request.getHeader("nested");
+            String selected = choose(value);
+            String nestedSql = "SELECT " + selected;
+            statement.addBatch(nestedSql); // SQL sink
+        }
+    }
+}
+
+class Base {
+    static String choose(String[] input) { return input[0]; }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("BatchQueries.java"), source).unwrap();
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let reported: std::collections::BTreeSet<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    let expected = source
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| text.ends_with("// SQL sink").then_some(line + 1))
+        .collect();
+    assert_eq!(reported, expected);
+}
+
+#[test]
+fn java_sql_constant_helper_and_feasible_branch() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("FixedText.java"),
+        r#"package sample.helpers;
+public class FixedText {
+    public String text(String name) { return "constant"; }
+}
+"#,
+    )
+    .unwrap();
+    let main = r#"class Queries {
+    org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+    private class Choice {
+        public String select(String input) {
+            int offset = 106;
+            String value = (7 * 18) + offset > 200 ? "fixed" : input;
+            return value;
+        }
+    }
+    void query(javax.servlet.http.HttpServletRequest request) {
+        sample.helpers.FixedText fixed = new sample.helpers.FixedText();
+        String part = fixed.text("word");
+        String choice;
+        int offset = 196;
+        if ((500 / 42) + offset > 200) choice = part;
+        else choice = request.getParameter("column");
+        try {
+            String externalSql = "SELECT " + choice;
+            jdbcTemplate.batchUpdate(externalSql);
+        } catch (RuntimeException error) {
+            return;
+        }
+        String selected = new Choice().select(request.getHeader("name"));
+        String nestedSql = "SELECT " + selected;
+        jdbcTemplate.execute(nestedSql);
+        String row = jdbcTemplate.queryForObject(nestedSql, String.class);
+    }
+    void requestQuery(javax.servlet.http.HttpServletRequest request) {
+        java.util.Map<String, String[]> map = request.getParameterMap();
+        String selected = "fixed";
+        if (!map.isEmpty()) {
+            String[] values = map.get("column");
+            if (values != null) selected = values[0];
+        }
+        String requestSql = "SELECT " + selected;
+        jdbcTemplate.execute(requestSql);
+        String row = jdbcTemplate.queryForObject(requestSql, String.class);
+    }
+    void unknownQuery(javax.servlet.http.HttpServletRequest request, UnknownChooser chooser) {
+        String part = chooser.select(request.getParameter("column"));
+        String unresolvedSql = "SELECT " + part;
+        jdbcTemplate.execute(unresolvedSql);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Queries.java"), main).unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let sql_findings: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+                && (diag.id.starts_with("taint-") || diag.id == "cfg-unguarded-sink")
+        })
+        .collect();
+    let line = |call| main.lines().position(|l| l.contains(call)).unwrap() + 1;
+    assert!(
+        sql_findings
+            .iter()
+            .all(|d| d.line != line("batchUpdate(externalSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .all(|d| d.line != line("execute(nestedSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .all(|d| d.line != line("queryForObject(nestedSql,")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("execute(requestSql)")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("queryForObject(requestSql,")),
+        "{sql_findings:?}"
+    );
+    assert!(
+        sql_findings
+            .iter()
+            .any(|d| d.line == line("execute(unresolvedSql)")),
+        "{sql_findings:?}"
+    );
+}
+
+#[test]
+fn java_map_get_is_not_resolved_to_an_unrelated_project_method() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("Other.java"),
+        r#"package sample.other;
+public class Other {
+    public String get(int index) { return "constant"; }
+}
+"#,
+    )
+    .unwrap();
+    let queries = r#"package sample;
+class Queries {
+    void query(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String input = request.getParameter("input");
+        java.util.HashMap<String,Object> map = new java.util.HashMap<>();
+        map.put("clean", "constant");
+        map.put("input", input);
+        String value = (String) map.get("input");
+        statement.executeQuery("SELECT " + value);
+        value = (String) map.get("clean");
+        statement.executeQuery("SELECT " + value);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Queries.java"), queries).unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    let sql_lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| diag.id.starts_with("taint-"))
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    assert_eq!(sql_lines, vec![9]);
+}
+
+#[test]
+fn java_map_helper_summary_follows_same_key_builder_write() {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("Handler.java"),
+        r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, javax.servlet.http.HttpServletResponse response) throws Exception {
+        String input = request.getParameter("input");
+        String value = transform(input);
+        response.getWriter().write("Parameter: " + value);
+    }
+
+    private static String transform(String input) throws Exception {
+        StringBuilder builder = new StringBuilder(input);
+        java.util.HashMap<String, Object> map = new java.util.HashMap<>();
+        map.put("same", builder.toString());
+        String value = (String) map.get("same");
+        Behavior behavior = BehaviorFactory.create();
+        String result = behavior.transform(value);
+        return result;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let diagnostics = scan_no_index(project.path(), &Config::default()).unwrap();
+    assert!(
+        diagnostics.iter().any(|diag| {
+            diag.line == 5
+                && diag.id.starts_with("taint-")
+                && diag
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|ev| ev.sink_caps & Cap::HTML_ESCAPE.bits() != 0)
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn java_array_list_reads_track_shifted_slots_in_helper_returns() {
+    let project = tempfile::tempdir().unwrap();
+    let source = r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement) throws Exception {
+        String input = request.getParameter("term");
+        String clean = cleanValue(input);
+        statement.executeQuery("SELECT " + clean);
+        String tainted = new Values().requestValue(input);
+        statement.executeQuery("SELECT " + tainted);
+    }
+
+    private static String cleanValue(String input) {
+        String result = "default";
+        if (input != null) {
+            java.util.List<String> values = new java.util.ArrayList<>();
+            values.add("first");
+            values.add(input);
+            values.add("last");
+            values.remove(0);
+            result = values.get(1);
+        }
+        return result;
+    }
+
+    private static class Values {
+        String requestValue(String input) {
+            String result = "default";
+            if (input != null) {
+                java.util.List<String> values = new java.util.ArrayList<>();
+                values.add("first");
+                values.add(input);
+                values.add("last");
+                values.remove(0);
+                result = values.get(0);
+            }
+            return result;
+        }
+    }
+}
+"#;
+    std::fs::write(project.path().join("Handler.java"), source).unwrap();
+
+    assert_eq!(java_list_sql_taint_lines(project.path()), vec![7]);
+}
+
+#[test]
+fn java_array_list_reads_keep_coarse_taint_when_operations_are_unknown() {
+    let project = tempfile::tempdir().unwrap();
+    let source = r#"class Handler {
+    void handle(javax.servlet.http.HttpServletRequest request, java.sql.Statement statement, int index) throws Exception {
+        String input = request.getParameter("term");
+        java.util.List<String> shifted = new java.util.ArrayList<>();
+        shifted.add("first");
+        shifted.add(input);
+        shifted.add("last");
+        shifted.remove(0);
+        String unknownIndex = shifted.get(index);
+        statement.executeQuery("SELECT " + unknownIndex);
+
+        java.util.List<String> aliased = new java.util.ArrayList<>();
+        aliased.add("first");
+        aliased.add(input);
+        aliased.add("last");
+        aliased.remove(0);
+        java.util.List<String> alias = aliased;
+        alias.set(1, input);
+        String aliasedValue = aliased.get(1);
+        statement.executeQuery("SELECT " + aliasedValue);
+
+        java.util.List<String> byValue = new java.util.ArrayList<>();
+        byValue.add(input);
+        byValue.add("last");
+        byValue.add("0");
+        byValue.remove("0");
+        String remaining = byValue.get(0);
+        statement.executeQuery("SELECT " + remaining);
+
+        java.util.List<String> escaped = new java.util.ArrayList<>();
+        escaped.add(input);
+        escaped.add("last");
+        escaped.remove(0);
+        replaceFirst(escaped, input);
+        String escapedValue = escaped.get(0);
+        statement.executeQuery("SELECT " + escapedValue);
+
+    }
+
+    private static void replaceFirst(java.util.List<String> values, String input) {
+        values.set(0, input);
+    }
+}
+"#;
+    std::fs::write(project.path().join("Handler.java"), source).unwrap();
+
+    assert_eq!(
+        java_list_sql_taint_lines(project.path()),
+        vec![10, 20, 28, 36]
+    );
+}
+
+fn java_list_sql_taint_lines(path: &std::path::Path) -> Vec<usize> {
+    use nyx_scanner::{labels::Cap, scan_no_index, utils::Config};
+
+    let diagnostics = scan_no_index(path, &Config::default()).unwrap();
+    let mut lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|diag| diag.id.starts_with("taint-"))
+        .filter(|diag| {
+            diag.evidence
+                .as_ref()
+                .is_some_and(|ev| ev.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|diag| diag.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
 /// TypeScript: router.ts reads req.query.url and forwards it to
 /// fetchRemote() in httpClient.ts, which passes it to fetch(), SSRF.
 #[test]
@@ -393,6 +1129,18 @@ fn cross_file_js_sqli() {
     validate_expectations(&diags, &dir);
 }
 
+/// JavaScript: a helper passes `path.join(dir, name)` to res.sendFile.  The
+/// imported `path` module is not a container, so the join keeps the taint of
+/// `name` and the helper's summary records the sink.  The same helper shape
+/// reports nothing when called with a constant, or when it runs the name
+/// through `sanitize-filename` first.
+#[test]
+fn cross_file_js_path_join() {
+    let dir = fixture_path("cross_file_js_path_join");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
 /// JS: helpers in lib.js have parameter names the handler-param seed treats
 /// as user input, but route.js calls both.  The call graph shows the
 /// callers, so the seed stays off: the tainted call is reported at the call
@@ -420,12 +1168,59 @@ fn cross_file_js_seed_named_helper() {
     );
 }
 
+/// JS: zero-argument helpers in query.js return a value read from
+/// `window.location.search` through `new URLSearchParams(..)`.  The captured
+/// `window` also flows to the return, and its transform once claimed to strip
+/// the bits the source carries, so callers cancelled the helper's own source.
+/// The four innerHTML sinks in page.js must be reported.  Helpers that return
+/// a constant, discard the read, overwrite it, sanitize it, only test it to
+/// pick between two literals, or log a caught exception and fall off the end
+/// of the function stay quiet.  In track.js a request body that carries the
+/// URL-derived value is not a leak, while one that carries an environment
+/// secret read by a helper is.
+#[test]
+fn cross_file_js_zero_param_source() {
+    let dir = fixture_path("cross_file_js_zero_param_source");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+    let page_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-unsanitised-flow") && d.path.ends_with("page.js"))
+        .map(|d| d.line)
+        .collect();
+    assert!(
+        [5, 9, 13, 17].iter().all(|l| page_lines.contains(l)),
+        "every innerHTML sink in page.js must be reported, got lines {page_lines:?}"
+    );
+    let exfil_lines: HashSet<usize> = diags
+        .iter()
+        .filter(|d| d.id.starts_with("taint-data-exfiltration") && d.path.ends_with("track.js"))
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        exfil_lines,
+        HashSet::from([14]),
+        "only the environment secret is reported as leaked"
+    );
+}
+
 /// Python: 3-file chain, os.environ in input_reader.py → passthrough in
 /// transform.py → subprocess.call in executor.py.  Taint must survive two
 /// inter-file hops with no sanitisation.
 #[test]
 fn cross_file_py_nested_chain() {
     let dir = fixture_path("cross_file_py_nested_chain");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    validate_expectations(&diags, &dir);
+}
+
+/// Python: a helper opens `os.path.join(dir, name)`.  `os.path` is an
+/// imported module, not a container, so the join keeps the taint of `name`.
+/// The same helper shape reports nothing when called with a constant, or when
+/// it runs the name through werkzeug's `secure_filename` first.
+#[test]
+fn cross_file_py_path_join() {
+    let dir = fixture_path("cross_file_py_path_join");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
 }
@@ -1589,6 +2384,94 @@ fn fp_guard_c_buffer_literal_src() {
     let dir = fixture_path("fp_guards/c_buffer_literal_src");
     let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
     validate_expectations(&diags, &dir);
+}
+
+/// Bounded copies and counted loop writes past the proven capacity of their
+/// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
+/// no other line does.  The safe files hold the same writes with enough
+/// room, and destinations whose size is unknown (a runtime length, a
+/// parameter, a struct hack, a pointer whose address escapes, a C++
+/// reference parameter, a loop that may stop early, a platform-sized type,
+/// a shadowed name, a macro or a condition that replaces the pointer).
+#[test]
+fn c_buffer_capacity_overflow_and_safe_twins() {
+    let dir = fixture_path("c_buffer_capacity");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    for name in ["overflow.c", "safe.c", "overflow.cpp", "safe.cpp"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        let expected: HashSet<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("VULN"))
+            .map(|(i, _)| i + 1)
+            .collect();
+        let reported: HashSet<usize> = diags
+            .iter()
+            .filter(|d| d.id == "cfg-buffer-overflow" && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(reported, expected, "cfg-buffer-overflow lines in {name}");
+    }
+    // `strcpy` from a 32 byte array into another 32 byte array fits; from a
+    // 64 byte array into a 16 byte one it does not.  A destination replaced
+    // where the SSA form does not show it keeps the finding.
+    let strcpy_in = |name: &str| {
+        diags
+            .iter()
+            .filter(|d| d.id == "c.memory.strcpy" && d.path.ends_with(name))
+            .count()
+    };
+    assert_eq!(strcpy_in("strcpy_fits.c"), 0);
+    assert_eq!(strcpy_in("strcpy_overflow.c"), 1);
+    assert_eq!(strcpy_in("strcpy_rebound.c"), 2);
+}
+
+/// String lengths drive copy bounds.  A copy sized from `strlen` of a
+/// buffer whose contents are known (a literal, a fill and terminator, a
+/// `snprintf`) is checked against the destination.  Lengths the analysis
+/// cannot follow (an escape, a write through an alias, a lambda capture,
+/// a macro) leave the copy unreported.
+#[test]
+fn c_string_length_overflow_and_safe_twins() {
+    let dir = fixture_path("c_string_length");
+    let diags = scan_fixture_dir(&dir, AnalysisMode::Full);
+    let marked = |name: &str, marker: &str| -> HashSet<usize> {
+        std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(marker))
+            .map(|(i, _)| i + 1)
+            .collect()
+    };
+    let reported = |name: &str, ids: &[&str]| -> HashSet<usize> {
+        diags
+            .iter()
+            .filter(|d| ids.contains(&d.id.as_str()) && d.path.ends_with(name))
+            .map(|d| d.line)
+            .collect()
+    };
+    for name in [
+        "overflow.c",
+        "safe.c",
+        "overflow.cpp",
+        "safe.cpp",
+        "macro_bindings.c",
+    ] {
+        assert_eq!(
+            reported(name, &["cfg-buffer-overflow"]),
+            marked(name, "VULN"),
+            "cfg-buffer-overflow lines in {name}"
+        );
+    }
+    // `strcpy` and `strcat` are dropped only when the source length is
+    // proven to fit; unterminated or possibly unset sources keep them.
+    let copies = ["c.memory.strcpy", "c.memory.strcat"];
+    assert!(reported("copy_fits.c", &copies).is_empty());
+    assert_eq!(
+        reported("copy_overflow.c", &copies),
+        marked("copy_overflow.c", "KEEP")
+    );
 }
 
 /// FP guard, `cpp.memory.reinterpret_cast` over-fires on every

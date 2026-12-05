@@ -1,0 +1,38 @@
+{
+  "description": "exec.Command reads a variable that holds a literal on every path: overwritten after a request read, set in a branch that always runs, or chosen between literals",
+  "tags": [
+    "ast",
+    "cmdi",
+    "go",
+    "safe"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "go.cmdi.exec_command",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        41
+      ],
+      "evidence_contains": [],
+      "notes": "every definition of the command that reaches the call is a string literal"
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": false,
+      "must_not_match": true,
+      "line_range": [
+        1,
+        41
+      ],
+      "evidence_contains": [],
+      "notes": "every definition of the command that reaches the call is a string literal"
+    }
+  ]
+}

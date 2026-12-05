@@ -2,7 +2,7 @@ name: Release build & publish
 
 on:
   release:
-    types: [created]
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -97,7 +97,7 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
+        run: cargo build --locked --release --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
 
       - name: Package (Linux & macOS)
         if: runner.os != 'Windows'
@@ -184,12 +184,12 @@ jobs:
           export SOURCE_DATE_EPOCH
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 
-          cargo build --release --bin "$BIN" --target "$TARGET"
+          cargo build --locked --release --bin "$BIN" --target "$TARGET"
           HASH1=$(sha256sum "$BIN_PATH" | awk '{print $1}')
           echo "first build:  $HASH1"
 
           cargo clean --release --target "$TARGET"
-          cargo build --release --bin "$BIN" --target "$TARGET"
+          cargo build --locked --release --bin "$BIN" --target "$TARGET"
           HASH2=$(sha256sum "$BIN_PATH" | awk '{print $1}')
           echo "second build: $HASH2"
 
@@ -236,22 +236,22 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           ls -lh
-          sha256sum *.zip > SHA256SUMS
+          sha256sum -- *.zip > SHA256SUMS
           cat SHA256SUMS
 
       # Sigstore keyless signing. Verify with:
       #   cosign verify-blob --bundle <file>.bundle \
-      #     --certificate-identity-regexp 'https://github.com/elicpeter/nyx/.*' \
+      #     --certificate-identity-regexp '^https://github\.com/nyx-sec/nyx/\.github/workflows/release-build\.yml@refs/' \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       #     <file>
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Cosign keyless sign release artifacts
         shell: bash
         run: |
           set -euo pipefail
-          SBOM="nyx-${{ env.RELEASE_TAG }}.cdx.json"
+          SBOM="nyx-${RELEASE_TAG}.cdx.json"
           (
             cd release-artifacts
             for f in *.zip SHA256SUMS; do

@@ -94,7 +94,7 @@ jobs:
     needs: &corpus-dependencies [changes, build]
     # Only a successful classification can skip the required corpus checks.
     if: &run-corpus ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.changed != 'false') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Gate 6 self-skips unless this points at a real checkout.
       NYX_OWASP_CORPUS: ${{ github.workspace }}/.eval-corpus/owasp_benchmark_v1.2
@@ -128,12 +128,12 @@ jobs:
           echo "NYX_EVAL_BINARY=$RUNNER_TEMP/eval-cli/nyx" >> "$GITHUB_ENV"
 
       # The Phase 22 Java compile pool drives `com.sun.tools.javac` out of a
-      # warm JDK; temurin 21 ships the compiler module the pool loads.
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
+      # warm JDK. Select the runner's preinstalled JDK 21.
+      - name: Select JDK 21
+        run: |
+          jdk_home=${JAVA_HOME_21_X64:?JDK 21 is missing from the runner image}
+          printf 'JAVA_HOME=%s\n' "$jdk_home" >> "$GITHUB_ENV"
+          printf '%s\n' "$jdk_home/bin" >> "$GITHUB_PATH"
 
       - name: Cache OWASP BenchmarkJava (1.2beta)
         id: cache-owasp

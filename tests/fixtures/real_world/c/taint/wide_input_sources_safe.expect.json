@@ -1,0 +1,16 @@
+{
+  "description": "Wide buffers built only from literals, overwritten whole with a literal after a read, or parsed from a fixed string stay untainted; the stream and input string arguments of the readers are not filled.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "c"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

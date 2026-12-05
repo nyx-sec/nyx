@@ -951,6 +951,18 @@ pub struct Config {
     /// pre-resolver behaviour" rather than as a hard error.
     #[serde(skip)]
     pub module_graph: Option<std::sync::Arc<crate::resolve::ModuleGraph>>,
+    /// Request contracts tied to the selected JavaScript route files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Package declarations visible across the selected Go source files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
+    /// Literal Java classpath resources discovered in the current scan.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub java_resources: Option<std::sync::Arc<crate::utils::java_resources::JavaResources>>,
 }
 
 impl Config {
@@ -993,6 +1005,9 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
+            "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
+            "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });
         blake3::hash(inputs.to_string().as_bytes())
             .to_hex()
@@ -1001,9 +1016,7 @@ impl Config {
 
     /// Load config and return `(config, optional_note)`.
     ///
-    /// The note is a formatted status message about which config file was
-    /// loaded (or that defaults are in use).  The caller decides whether to
-    /// print it based on output format / quiet mode.
+    /// The note identifies the user configuration file, when present.
     pub fn load(config_dir: &Path) -> NyxResult<(Self, Option<String>)> {
         let mut config = Config::default();
 
@@ -1020,23 +1033,12 @@ impl Config {
             config = merge_configs(config, user_config);
 
             Some(format!(
-                "{}: Loaded user config from: {}\n",
-                style("note").green().bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
+                "{} {}\n",
+                style("Config:").cyan().bold().for_stderr(),
+                user_config_path.display()
             ))
         } else {
-            Some(format!(
-                "{}: Using {} configuration.\n      Create file in '{}' to customize.\n",
-                style("note").green().bold(),
-                style("default").bold(),
-                style(user_config_path.display())
-                    .underlined()
-                    .white()
-                    .bold()
-            ))
+            None
         };
 
         config

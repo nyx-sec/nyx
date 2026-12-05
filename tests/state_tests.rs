@@ -1978,6 +1978,126 @@ fn c_preproc_group_contents_raise_no_reliability_findings() {
     assert!(hits.is_empty(), "unexpected findings: {hits:?}");
 }
 
+#[test]
+fn c_preproc_group_wrapping_a_whole_function_keeps_double_close() {
+    // `#ifdef`, `#if defined() && ..`, `#else` and nested guards around a
+    // whole function leave its paths intact.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_wrapped_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![11, 22, 33, 43], "double-close lines");
+    assert_has(
+        "c_preproc_wrapped_use_after_close.c",
+        "state-use-after-close",
+    );
+}
+
+#[test]
+fn c_preproc_constant_group_silences_only_the_arm_never_compiled() {
+    // `#if 0` and the alternatives of `#if 1` are dead code; the `#else` of
+    // `#if 0` and the arm of `#if 1` are compiled in every build.
+    let mut lines: Vec<usize> = state_diags_for("c_preproc_constant_group.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![17, 26], "double-close lines");
+}
+
+#[test]
+fn c_out_param_rebind_and_sizeof_are_no_use_of_freed_memory() {
+    // `asprintf(&msg, ..)` stores a new value into `msg`, and `sizeof(*p)`
+    // reads nothing; `memcpy(dst, p, sizeof(*p))` reads the freed block.
+    assert_absent("c_out_param_rebind_clean.c", "state-use-after-close");
+    assert_absent("c_out_param_rebind_clean.c", "state-double-close");
+    let lines: Vec<usize> = state_diags_for("c_read_freed_beside_sizeof.c")
+        .iter()
+        .filter(|d| d.id == "state-use-after-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![15], "use-after-close lines");
+}
+
+#[test]
+fn c_use_after_free_counts_reads_hand_offs_and_returns() {
+    // A read or write through a freed pointer (`*n`, `v[2]`, `it->id`,
+    // `buf[i] = ..`, also in a short-circuit operand or a switch case), the
+    // pointer handed to a call whole or as an element address, and its
+    // return all use freed memory, in C and C++ and inside a function a
+    // feature guard wraps.  A read after a hand-off is not reported again,
+    // but a hand-off repeated by a loop still is.  A hand-off to a function
+    // this file defines counts when some definition of it reads the
+    // parameter, in any build.
+    for (file, want) in [
+        ("c_use_after_free_read.c", vec![20, 29, 39]),
+        ("c_use_after_free_escape.c", vec![21, 30, 40]),
+        ("cpp_use_after_delete.cpp", vec![16, 23, 31]),
+        ("c_use_after_free_store.c", vec![21, 31, 42, 54, 66]),
+        ("c_use_after_free_local_helper.c", vec![46, 55, 64, 73]),
+    ] {
+        let mut lines: Vec<usize> = state_diags_for(file)
+            .iter()
+            .filter(|d| d.id == "state-use-after-close")
+            .map(|d| d.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, want, "use-after-close lines in {file}");
+    }
+}
+
+#[test]
+fn c_freed_pointer_rebound_nulled_or_unread_is_no_use_after_free() {
+    // A new value from a call or another pointer (also on a loop's back
+    // edge or on the only path that reads it), `NULL`, a store through `&p`
+    // or a by-reference lambda capture, a free-and-null macro, a release on
+    // another branch or inside a callee that frees on some paths only, a
+    // shadowing local, operands of `sizeof` / `alignof` / `offsetof` and
+    // `&p->f`, and a hand-off to a function this file defines that never
+    // evaluates the parameter or only tests it leave no read of freed memory.
+    for file in [
+        "c_use_after_free_rebound_clean.c",
+        "c_use_after_free_scoped_clean.c",
+        "cpp_use_after_delete_clean.cpp",
+        "cpp_use_after_delete_captured_clean.cpp",
+        "c_use_after_free_local_helper_clean.c",
+    ] {
+        assert_absent(file, "state-use-after-close");
+        assert_absent(file, "state-double-close");
+    }
+}
+
+#[test]
+fn c_preproc_group_inside_a_body_or_alternative_definition_stays_silent() {
+    // A group inside the body chooses between closes, and alternative
+    // definitions of one function share a name.
+    assert_absent("c_preproc_body_group_clean.c", "state-double-close");
+    assert_absent("c_preproc_body_group_clean.c", "state-use-after-close");
+}
+
+#[test]
+fn c_member_free_then_owner_free_is_one_release_each() {
+    // `free(c->hash); free(c);` and two different members are not a second
+    // release of `c`; the same member freed twice is.
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-double-close",
+    );
+    assert_absent(
+        "c_preproc_wrapped_member_free_clean.c",
+        "state-use-after-close",
+    );
+    let lines: Vec<usize> = state_diags_for("c_preproc_wrapped_member_double_free.c")
+        .iter()
+        .filter(|d| d.id == "state-double-close")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, vec![14], "double-close lines");
+}
+
 #[cfg(not(feature = "dynamic"))]
 // ── Cursor aliases, realloc hand-off, non-owning lock objects ──────────────
 #[test]
@@ -2279,4 +2399,135 @@ fn java_calls_before_protecting_try_leak_on_exception() {
         );
     }
     assert_eq!(leaks.len(), 2, "{leaks:?}");
+}
+
+fn state_lines(file: &str, rule: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| d.id == rule)
+        .map(|d| d.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn c_callee_lifetime_summary_releases_and_reads_the_argument() {
+    // A callee that frees its parameter on every path, on some paths, through
+    // the address it is handed, further down a call chain or through
+    // recursion frees the caller's already freed pointer again; one that
+    // reads through the address reads freed memory.
+    let file = "c_lifetime_callee_release.c";
+    assert_eq!(
+        state_lines(file, "state-double-close"),
+        vec![46, 53, 60, 74, 81],
+        "double-close lines in {file}"
+    );
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        vec![67],
+        "use-after-close lines in {file}"
+    );
+    let may: Vec<usize> = state_diags_for(file)
+        .iter()
+        .filter(|d| {
+            d.id == "state-double-close"
+                && d.message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("may be closed twice")
+        })
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(
+        may,
+        vec![53, 81],
+        "a release on some paths is a possible one"
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_clears_callees_that_never_touch_the_argument() {
+    // A callee that never evaluates the pointer, directly or through the
+    // address or a chain, a single release in a callee, and a callee that
+    // frees its own new value of the parameter.
+    assert_no_state_findings("c_lifetime_callee_release_clean.c");
+}
+
+#[test]
+fn c_callee_lifetime_summary_follows_arrays_and_structs() {
+    // `a[2] = p; f(a)` and `s.first = p; f(s)` after `free(p)` reach the
+    // freed pointer when `f` loads and frees that element.
+    let file = "c_lifetime_aggregate_release.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![30, 39]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_crosses_files() {
+    let file = "c_lifetime_cross_file_caller.c";
+    assert_eq!(state_lines(file, "state-double-close"), vec![11]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_covers_namespaces_and_delete() {
+    let file = "cpp_lifetime_namespace_delete.cpp";
+    assert_eq!(state_lines(file, "state-double-close"), vec![18]);
+    assert_eq!(
+        state_lines(file, "state-use-after-close"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn c_callee_lifetime_summary_requires_reaching_slots_and_definite_aliases() {
+    for file in [
+        "stored_too_late.c",
+        "sibling_field.c",
+        "conditional_owner.c",
+        "read_before_helper.c",
+        "replaced_field.c",
+        "conditional_field.c",
+        "sibling_index.c",
+        "replaced_index.c",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
+    for file in [
+        "stored_before_call.c",
+        "selected_field.c",
+        "selected_index.c",
+    ] {
+        assert_has(file, "state-double-close");
+    }
+    assert_message_contains(
+        "possibly_freed_owner.c",
+        "state-double-close",
+        "may be closed twice",
+    );
+    for file in ["read_after_helper.c", "read_by_next_helper.c"] {
+        assert_has(file, "state-use-after-close");
+    }
+}
+
+#[test]
+fn cpp_callee_lifetime_summary_distinguishes_values_from_references() {
+    assert_has("value_read_after.cpp", "state-use-after-close");
+    assert_has("different_reset_target.cpp", "state-double-close");
+    for file in [
+        "reference_reset.cpp",
+        "same_reset_target.cpp",
+        "value_read_before.cpp",
+    ] {
+        assert_absent(file, "state-double-close");
+        assert_absent(file, "state-use-after-close");
+    }
 }

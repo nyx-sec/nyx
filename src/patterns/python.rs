@@ -1,5 +1,8 @@
+use crate::cfg::python_bindings::{PythonBindings, unparen};
 use crate::evidence::Confidence;
+use crate::patterns::crypto_purpose::ValueSource;
 use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
+use tree_sitter::Node;
 
 /// Python AST patterns.
 ///
@@ -8,6 +11,7 @@ use crate::patterns::{Pattern, PatternCategory, PatternTier, Severity};
 /// **subprocess shell=True** (Tier B, taint doesn't check keyword args), and
 /// **code execution** sinks that taint cannot structurally verify.
 pub const PATTERNS: &[Pattern] = &[
+    super::python_cookie::PATTERN,
     // ── Tier A: Code execution ─────────────────────────────────────────
     Pattern {
         id: "py.code_exec.eval",
@@ -221,6 +225,36 @@ pub const PATTERNS: &[Pattern] = &[
         category: PatternCategory::Crypto,
         confidence: Confidence::Low,
     },
+    Pattern {
+        id: "py.crypto.weak_digest",
+        description: "hashlib.new() selects a weak digest algorithm",
+        query: r#"(call
+                     function: [(identifier) (attribute)]
+                     arguments: (argument_list
+                       . [(string) (concatenated_string) (parenthesized_expression)
+                          (keyword_argument) (comment)])) @vuln"#,
+        severity: Severity::Low,
+        tier: PatternTier::A,
+        category: PatternCategory::Crypto,
+        confidence: Confidence::Medium,
+    },
+    Pattern {
+        id: "py.crypto.insecure_random",
+        description: "Python's random module generates a predictable value for a security use",
+        // A directly imported function can have any local name. Restrict
+        // attribute calls to the method names classified by weak_random_source.
+        query: r#"(call function: (identifier) @fn) @vuln
+                   (call function: (attribute attribute: (identifier) @fn)
+                     (#any-of? @fn "random" "getrandbits" "randbytes" "randint" "randrange"
+                       "choice" "choices" "sample" "shuffle" "uniform" "triangular"
+                       "betavariate" "binomialvariate" "expovariate" "gammavariate" "gauss"
+                       "lognormvariate" "normalvariate" "paretovariate" "vonmisesvariate"
+                       "weibullvariate")) @vuln"#,
+        severity: Severity::Medium,
+        tier: PatternTier::A,
+        category: PatternCategory::Crypto,
+        confidence: Confidence::Medium,
+    },
     // ── Tier A: Template injection ─────────────────────────────────────
     Pattern {
         id: "py.xss.jinja_from_string",
@@ -257,3 +291,160 @@ pub const PATTERNS: &[Pattern] = &[
         confidence: Confidence::Medium,
     },
 ];
+
+pub(crate) fn matches_weak_digest_factory(
+    call: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> bool {
+    if !bindings.imports_module("hashlib") {
+        return false;
+    }
+    let Some(callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if callee.kind() == "attribute"
+        && !callee
+            .child_by_field_name("attribute")
+            .is_some_and(|name| python_text_is(name, b"new", code))
+    {
+        return false;
+    }
+    if bindings.qualify_imported(callee, code).as_deref() != Some("hashlib.new") {
+        return false;
+    }
+
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut algorithm = None;
+    let mut first_positional = true;
+    for arg in args.named_children(&mut cursor) {
+        match arg.kind() {
+            "comment" => {}
+            "keyword_argument" => {
+                let (Some(name), Some(value)) = (
+                    arg.child_by_field_name("name"),
+                    arg.child_by_field_name("value"),
+                ) else {
+                    continue;
+                };
+                if python_text_is(name, b"usedforsecurity", code)
+                    && unparen(value).kind() == "false"
+                {
+                    return false;
+                }
+                if python_text_is(name, b"name", code) {
+                    algorithm = Some(value);
+                }
+            }
+            "list_splat" | "dictionary_splat" => first_positional = false,
+            _ if first_positional => {
+                algorithm = Some(arg);
+                first_positional = false;
+            }
+            _ => {}
+        }
+    }
+    let Some(algorithm) = algorithm else {
+        return false;
+    };
+    let mut name = String::new();
+    append_digest_literal(unparen(algorithm), code, &mut name)
+        && ["md5", "sha1"]
+            .iter()
+            .any(|weak| name.eq_ignore_ascii_case(weak))
+}
+
+fn append_digest_literal(node: Node, code: &[u8], out: &mut String) -> bool {
+    let mut cursor = node.walk();
+    if node.kind() == "concatenated_string" {
+        return node
+            .named_children(&mut cursor)
+            .all(|part| part.kind() == "comment" || append_digest_literal(part, code, out));
+    }
+    if node.kind() != "string" || node.has_error() {
+        return false;
+    }
+    for part in node.named_children(&mut cursor) {
+        let Ok(text) = part.utf8_text(code) else {
+            return false;
+        };
+        match part.kind() {
+            "string_start" if text.starts_with(['\'', '"', 'r', 'R', 'u', 'U']) => {}
+            "string_end" => {}
+            "string_content"
+                // The longest supported digest name is four ASCII characters.
+                if out.len() + text.len() <= 4
+                    && text.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+            {
+                out.push_str(text);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn weak_random_source<'tree>(
+    call: Node<'tree>,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> Option<ValueSource<'tree>> {
+    if !bindings.imports_module("random") {
+        return None;
+    }
+    let callee = call.child_by_field_name("function")?;
+    let qualified = bindings.qualify_imported(callee, code);
+    let method = if let Some(qualified) = &qualified {
+        qualified.strip_prefix("random.")?
+    } else {
+        // Methods on a stdlib Random instance can be written inline or
+        // called through a name bound to the constructor result.
+        let receiver = unparen(callee.child_by_field_name("object")?);
+        let value = if receiver.kind() == "identifier" {
+            unparen(bindings.assigned_value(receiver, code)?)
+        } else {
+            receiver
+        };
+        if value.kind() != "call"
+            || bindings
+                .qualify_imported(value.child_by_field_name("function")?, code)
+                .as_deref()
+                != Some("random.Random")
+        {
+            return None;
+        }
+        callee
+            .child_by_field_name("attribute")?
+            .utf8_text(code)
+            .ok()?
+    };
+
+    match method {
+        "sample" | "choices" => Some(ValueSource::Collection(call)),
+        "shuffle" => {
+            let args = call.child_by_field_name("arguments")?;
+            let mut cursor = args.walk();
+            let list = args
+                .named_children(&mut cursor)
+                .find(|arg| arg.kind() != "comment")?;
+            let list = if list.kind() == "keyword_argument" {
+                list.child_by_field_name("value")?
+            } else {
+                list
+            };
+            Some(ValueSource::MutatedCollection(unparen(list)))
+        }
+        "random" | "getrandbits" | "randbytes" | "randint" | "randrange" | "choice" | "uniform"
+        | "triangular" | "betavariate" | "binomialvariate" | "expovariate" | "gammavariate"
+        | "gauss" | "lognormvariate" | "normalvariate" | "paretovariate" | "vonmisesvariate"
+        | "weibullvariate" => Some(ValueSource::Expression(call)),
+        _ => None,
+    }
+}
+
+fn python_text_is(node: Node, expected: &[u8], code: &[u8]) -> bool {
+    code.get(node.byte_range()) == Some(expected)
+}

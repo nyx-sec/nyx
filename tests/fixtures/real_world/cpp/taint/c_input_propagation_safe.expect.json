@@ -1,0 +1,16 @@
+{
+  "description": "C++ string builders given only literals stay clean, and the stream or input string of a C reader is not filled.",
+  "tags": [
+    "taint",
+    "cmdi",
+    "negative",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

@@ -15,6 +15,7 @@ const SECURITY_TYPES = new Set([
   'HttpResponse',
   'DatabaseConnection',
   'FileHandle',
+  'JavaIoFile',
   'Url',
   'LocalCollection',
 ]);

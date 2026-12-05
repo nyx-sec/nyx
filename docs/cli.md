@@ -107,9 +107,9 @@ console, JSON, or SARIF output with their `triage_state` and optional
 
 <p align="center"><img src="assets/screenshots/docs/cli-failon.png" alt="Nyx reports high-severity findings in ledger-service. The shell shows exit status 1 for --fail-on HIGH." width="900"/></p>
 
-Quality-category and rollup-prone Low findings are filtered down by default. The footer tells you exactly what got dropped and which knob to turn:
+Nyx groups recurring Low findings and limits how many it displays. The console summary counts findings hidden by the output filters. [Scan summary](output.md#scan-summary)
 
-<p align="center"><img src="assets/screenshots/docs/cli-rollup-tail.png" alt="nyx scan tail: warning '*' generated 57 issues; Suppressed 92 LOW/Quality findings; Active filters max_low=20, max_low_per_file=1, max_low_per_rule=10; Use --include-quality, --max-low, or --all to adjust" width="900"/></p>
+<p align="center"><img src="assets/screenshots/docs/cli-rollup-tail.png" alt="The reading-list scan reports zero issues and three hidden Quality findings. The Output filters line suggests --all to display them." width="900"/></p>
 
 ### Analysis Engine Toggles
 
@@ -187,6 +187,16 @@ Default builds include the `dynamic` feature. Builds compiled without it run sta
 
 To use a full JSON report, extract the array with `jq '.findings' report.json > findings.json` and pass `--baseline findings.json`. Use the same checkout path for both scans. The baseline hash includes the reported file path, rule ID, location, and sink capabilities.
 
+```bash
+nyx scan . --no-verify --include-quality --baseline-write baseline.json
+# Edit the source, then compare against the saved baseline.
+nyx scan . --no-verify --include-quality --baseline baseline.json
+```
+
+In this Rust example, `author.rs` replaces `unwrap()` with `unwrap_or_default()`, `title.rs` adds an `unwrap()`, and `genre.rs` keeps its original call.
+
+<p align="center"><img src="assets/screenshots/docs/cli-baseline.png" alt="Baseline comparison counts one new, one resolved, and one unchanged finding. The changed rows identify src/author.rs as resolved and src/title.rs line 2 as new." width="900"/></p>
+
 ### Examples
 
 ```bash
@@ -235,7 +245,7 @@ nyx repro (--finding <ID> | --spec-hash <HASH> | --bundle <DIR>) [OPTIONS]
 ```
 
 Nyx writes repro bundles under the platform cache directory and keys them by
-`spec_hash`. The browser UI and scan output show `finding_id`, so
+`spec_hash`. The browser UI and `nyx scan --format json` show `finding_id`, so
 `--finding` scans cached bundle manifests and replays the newest match.
 
 | Flag | Description |
@@ -285,7 +295,7 @@ Build an index for the given path (default `.`). With an existing index, the com
 nyx index status [PATH]
 ```
 
-Display the database path, whether it exists, and its size and modification time when present.
+Show whether the project is indexed, the database path, and its size and modification time when present.
 
 <p align="center"><img src="assets/screenshots/docs/cli-idxstatus.png" alt="Nyx shows the ledger-service SQLite index path, last indexed time, and file size." width="900"/></p>
 
@@ -301,7 +311,7 @@ List all indexed projects.
 
 | Flag | Description |
 |------|-------------|
-| `-v, --verbose` | Show detailed information per project |
+| `-v, --verbose` | Show the database path, size, and modification time for each project |
 
 ---
 
@@ -328,12 +338,14 @@ Print the project's attack-surface map.
 nyx surface [PATH] [--format <FMT>] [--build]
 ```
 
-Loads the `SurfaceMap` persisted by the most recent indexed scan when available; otherwise runs the per-language framework probes against the on-disk source to produce an entry-points-only map. Pass `--build` to recompute the map from current source, including pass-1 summaries, the call graph and reachable sinks.
+Loads the `SurfaceMap` persisted by the most recent indexed scan when available; otherwise runs the per-language framework probes against the on-disk source to produce an entry-points-only map. Pass `--build` to recompute the map from current source, including pass-1 summaries, the call graph and reachable sinks. The text report identifies its source and includes coverage when Nyx builds the map from source.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format <FMT>` | `text` | Output format: `text` (indented tree), `json` (canonical SurfaceMap), `dot` (Graphviz source), or `svg` (spawns `dot` locally) |
+| `--format <FMT>` | `text` | Output format: `text` (source, coverage, and route inventory), `json` (canonical SurfaceMap), `dot` (Graphviz source), or `svg` (spawns `dot` locally) |
 | `--build` | off | Build from current source even when a persisted map exists |
+
+<p align="center"><img src="assets/screenshots/docs/cli-surface.png" alt="Nyx builds a surface map from the current source. One Flask file was parsed, with GET /health and GET /books listed by handler and line." width="900"/></p>
 
 Pipe `dot` output through `dot -Tsvg` for a renderable graph, or use `--format svg` for a one-step render when graphviz is installed.
 
@@ -351,7 +363,7 @@ nyx serve [PATH] [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-p, --port <PORT>` | *(from config)* | Port to bind to (overrides `[server].port`) |
+| `-p, --port <PORT>` | *(from config)* | Port to bind to (overrides `[server].port`). Pass `0` to let the OS choose a port. |
 | `--host <HOST>` | *(from config)* | Host to bind to (overrides `[server].host`) |
 | `--no-browser` | off | Skip opening the browser automatically |
 
@@ -369,7 +381,7 @@ nyx verify-feedback <FINDING_ID> [--wrong <REASON> | --right] [--upload]
 
 | Argument/Flag | Description |
 |---------------|-------------|
-| `FINDING_ID` | Stable 16-char hex id shown in `nyx scan --verify` output |
+| `FINDING_ID` | Stable finding ID shown in the JSON scan report or web UI |
 | `--wrong <REASON>` | Mark the verdict wrong and record the reason. Conflicts with `--right` |
 | `--right` | Confirm the verdict. Conflicts with `--wrong` |
 | `--upload` | Reserved; uploading to Nyx telemetry is not yet implemented |
@@ -419,7 +431,7 @@ Add a terminator function (e.g. `process.exit`). Written to `nyx.local`.
 
 ## `nyx rules`
 
-Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, and any custom rules from your config.
+Browse the built-in rule registry from the terminal. Same dataset the dashboard's Rules page reads from: cap-class entries (one per `Cap` with a canonical rule id), per-language label rules (sink / source / sanitizer), gated sinks, and custom rules from your config. The text report shows the exact IDs used by `analysis.disabled_rules`.
 
 ### `nyx rules list`
 
@@ -434,6 +446,8 @@ nyx rules list [--lang <SLUG>] [--kind <KIND>] [--class-only|--no-class] [--json
 | `--class-only` | Show only the cap-class registry entries, suppressing per-language label rules and gated sinks. |
 | `--no-class` | Suppress cap-class registry entries, show only per-language label rules and gated sinks. Conflicts with `--class-only`. |
 | `--json` | Emit JSON instead of the human-readable table. Returns an array of rule records. Finding counts and suppression rates are available through the browser API. |
+
+<p align="center"><img src="assets/screenshots/docs/cli-rules-list.png" alt="Nyx lists two C sanitizer rules with full IDs and matchers. The rule c.sanitizer.e0e384b5 matches atoi, atol, strtol, and strtoul." width="900"/></p>
 
 Examples:
 

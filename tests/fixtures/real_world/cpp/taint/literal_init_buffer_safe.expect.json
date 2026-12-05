@@ -1,0 +1,16 @@
+{
+  "description": "A C++ char array overwritten whole with constant text after a read stays untainted at fopen.",
+  "tags": [
+    "taint",
+    "path_traversal",
+    "negative",
+    "cpp"
+  ],
+  "modes": [
+    "full"
+  ],
+  "strict_unexpected": [
+    "taint-unsanitised-flow"
+  ],
+  "expected": []
+}

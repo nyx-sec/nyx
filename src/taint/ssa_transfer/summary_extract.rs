@@ -18,9 +18,11 @@ use super::{
 };
 use crate::taint::path_state::is_redirect_safety_predicate_name;
 
-use crate::cfg::{BodyId, Cfg, FuncSummaries};
+use crate::cfg::{BodyId, Cfg, FuncSummaries, PythonValue, StmtKind};
 use crate::labels::{Cap, SourceKind};
+use crate::ssa::heap::{HeapObjectId, HeapSlot};
 use crate::ssa::ir::{SsaBody, SsaOp, SsaValue, Terminator};
+use crate::ssa::pointsto::{ContainerOp, classify_container_op};
 use crate::ssa::type_facts::{TypeFactResult, TypeKind, analyze_types_with_param_types};
 use crate::summary::GlobalSummaries;
 use crate::symbol::Lang;
@@ -98,6 +100,53 @@ fn return_carries_input(
     !found.is_empty() || budget == 0
 }
 
+/// Return blocks of a JS / TS / Python function that end by falling off the
+/// end of a statement body, which returns `undefined` / `None`.
+///
+/// SSA gives such a block the last value computed in it as its return value.
+/// That models an arrow or lambda expression body, but in a statement body
+/// it is whatever the last statement happened to compute (`console.warn(e)`
+/// in a `catch`).  Expression bodies have no `return` statement, so a body
+/// with one is a statement body and only its blocks holding a `return`
+/// return a value.  A body with no `return` at all is left alone.
+fn void_fall_off_blocks(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    lang: Lang,
+    return_blocks: &[usize],
+) -> SmallVec<[usize; 2]> {
+    if !matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Python) {
+        return SmallVec::new();
+    }
+    let mut with_return: SmallVec<[usize; 4]> = SmallVec::new();
+    for idx in cfg.node_indices() {
+        if cfg[idx].kind == StmtKind::Return
+            && let Some(&v) = ssa.cfg_node_map.get(&idx)
+            && let Some(def) = ssa.value_defs.get(v.0 as usize)
+        {
+            with_return.push(def.block.0 as usize);
+        }
+    }
+    if with_return.is_empty() {
+        return SmallVec::new();
+    }
+    return_blocks
+        .iter()
+        .copied()
+        .filter(|b| !with_return.contains(b))
+        .collect()
+}
+
+/// True when every origin is plain user input (see
+/// [`crate::labels::Sensitivity::Plain`]) and the origin bound dropped none.
+fn origins_are_plain_input(origins: &[TaintOrigin]) -> bool {
+    !origins.is_empty()
+        && origins.len() < super::state::effective_max_origins()
+        && origins
+            .iter()
+            .all(|o| o.source_kind.sensitivity() == crate::labels::Sensitivity::Plain)
+}
+
 /// Walk the def-use closure of `v`, collecting the set of formal-parameter
 /// indices it depends on.
 ///
@@ -163,6 +212,31 @@ struct ReturnReach {
     through_sanitizers: Option<HashSet<SsaValue>>,
 }
 
+#[derive(Default)]
+struct ReturnSideEffects {
+    receiver_calls: HashMap<SsaValue, SmallVec<[SsaValue; 2]>>,
+    map_calls: HashMap<SsaValue, (HeapObjectId, HeapSlot)>,
+    map_writes: HashMap<HeapObjectId, Vec<(HeapSlot, SsaValue)>>,
+}
+
+impl ReturnSideEffects {
+    fn extend_dependencies(&self, value: SsaValue, work: &mut Vec<SsaValue>) {
+        if let Some(calls) = self.receiver_calls.get(&value) {
+            work.extend(calls.iter().copied());
+        }
+        if let Some(&(object, key)) = self.map_calls.get(&value)
+            && let Some(writes) = self.map_writes.get(&object)
+        {
+            work.extend(writes.iter().filter_map(|&(written_key, store)| {
+                (key == written_key
+                    || key == HeapSlot::Elements
+                    || written_key == HeapSlot::Elements)
+                    .then_some(store)
+            }));
+        }
+    }
+}
+
 /// Node budget for [`return_reaching_param_values`].
 const RETURN_REACH_BUDGET: u32 = 512;
 
@@ -180,11 +254,12 @@ const RETURN_REACH_BUDGET: u32 = 512;
 /// The walk follows `Assign` and `Phi` operands, `FieldProj` receivers and
 /// `Call` receiver plus arguments.  It does not descend through a call whose
 /// CFG node carries a `Sanitizer` label: that call is a deliberate kill, the
-/// same one the intra-procedural transfer applies.  Two edges SSA does not
-/// carry as operands are added: a call made on a reached value as its receiver
+/// same one the intra-procedural transfer applies. It also follows edges SSA
+/// does not carry as operands: a call made on a reached value as its receiver
 /// (`sb.append(tail)` then `sb.toString()`, `lst.append(x)` then `lst`), and
 /// the prior object of a synthetic field-write base update (`obj.f = v` then
-/// `return obj`).
+/// `return obj`). For a modeled local Java map, it follows stores to the
+/// same object and a potentially equal key.
 ///
 /// With `stop_at_sanitizers` off the walk crosses sanitizer calls too, giving
 /// every parameter the value is built from at all.  The difference between the
@@ -198,7 +273,7 @@ fn return_reaching_param_values(
     cfg: &Cfg,
     rv: SsaValue,
     all_param_values: &HashSet<SsaValue>,
-    calls_by_receiver: &HashMap<SsaValue, SmallVec<[SsaValue; 2]>>,
+    side_effects: &ReturnSideEffects,
     stop_at_sanitizers: bool,
 ) -> Option<HashSet<SsaValue>> {
     let mut reached: HashSet<SsaValue> = HashSet::new();
@@ -244,9 +319,7 @@ fn return_reaching_param_values(
         if let Some((prior, _)) = ssa.field_writes.get(&v) {
             work.push(*prior);
         }
-        if let Some(calls) = calls_by_receiver.get(&v) {
-            work.extend(calls.iter().copied());
-        }
+        side_effects.extend_dependencies(v, &mut work);
     }
     Some(reached)
 }
@@ -1442,12 +1515,27 @@ pub fn extract_ssa_func_summary_full(
     // Assign/Phi propagation are sufficient for the JDBC chain
     // `Statement s = conn.createStatement(); s.execute(q);` to type `s`
     // as `DatabaseConnection`.
-    let local_type_facts: Option<TypeFactResult> = param_types.map(|pt| {
-        let empty_consts = crate::ssa::const_prop::ConstValues::default();
-        analyze_types_with_param_types(ssa, cfg, &empty_consts, Some(lang), pt)
-    });
+    let has_ldap_constructor = lang == Lang::Python
+        && cfg.node_weights().any(|node| {
+            node.python_value
+                .as_ref()
+                .and_then(PythonValue::ldap_constructor_type)
+                .is_some()
+        });
+    let local_type_facts: Option<TypeFactResult> = (param_types.is_some() || has_ldap_constructor)
+        .then(|| {
+            let empty_consts = crate::ssa::const_prop::ConstValues::default();
+            analyze_types_with_param_types(
+                ssa,
+                cfg,
+                &empty_consts,
+                Some(lang),
+                param_types.unwrap_or_default(),
+            )
+        });
     let local_type_facts_ref: Option<&TypeFactResult> = local_type_facts.as_ref();
-    let probe_const_values = crate::ssa::const_prop::const_propagate(ssa).values;
+    let probe_const_prop = crate::ssa::const_prop::const_propagate(ssa);
+    let probe_const_values = probe_const_prop.values;
     let probe_points_to = crate::ssa::heap::analyze_points_to(ssa, cfg, Some(lang));
     use crate::summary::SinkSite;
     use crate::summary::ssa_summary::{SsaFuncSummary, TaintTransform};
@@ -1476,6 +1564,7 @@ pub fn extract_ssa_func_summary_full(
         .filter(|(_, b)| matches!(b.terminator, Terminator::Return(_)))
         .map(|(i, _)| i)
         .collect();
+    let void_fall_off = void_fall_off_blocks(ssa, cfg, lang, &return_blocks);
 
     // Collect all param SSA values to exclude from return cap collection.
     // Param values persist with their seeded taint throughout the function ,
@@ -1489,14 +1578,49 @@ pub fn extract_ssa_func_summary_full(
     // then crossing them.  Independent of the probe seed, so computed once.
     // `None` for a walk means it ran out of budget.
     let reach_by_block: HashMap<usize, ReturnReach> = {
-        let mut calls_by_receiver: HashMap<SsaValue, SmallVec<[SsaValue; 2]>> = HashMap::new();
+        let mut side_effects = ReturnSideEffects::default();
         for block in &ssa.blocks {
             for inst in &block.body {
                 if let SsaOp::Call {
-                    receiver: Some(r), ..
+                    callee,
+                    receiver: Some(r),
+                    ..
                 } = &inst.op
                 {
-                    calls_by_receiver.entry(*r).or_default().push(inst.value);
+                    // Use key-aware edges on known local maps. The original
+                    // receiver edges remain for all other calls.
+                    if lang == Lang::Java
+                        && let Some(objects) = probe_points_to.get(*r)
+                        && objects.len() == 1
+                        && let Some(&object) = objects.iter().next()
+                        && probe_points_to.is_local_java_map(*r, ssa, cfg)
+                        && let Some(op) = classify_container_op(callee, lang)
+                        && let Some(info) = cfg.node_weight(inst.cfg_node)
+                    {
+                        let (index_arg, is_store) = match op {
+                            ContainerOp::Store { index_arg, .. } => (index_arg, true),
+                            ContainerOp::Load { index_arg } => (index_arg, false),
+                            ContainerOp::Writeback { .. } => (None, true),
+                        };
+                        let key = index_arg
+                            .and_then(|index| info.call.arg_string_literals.get(index))
+                            .and_then(Option::as_deref)
+                            .map_or(HeapSlot::Elements, super::java_literal_slot);
+                        side_effects.map_calls.insert(inst.value, (object, key));
+                        if is_store {
+                            side_effects
+                                .map_writes
+                                .entry(object)
+                                .or_default()
+                                .push((key, inst.value));
+                        }
+                        continue;
+                    }
+                    side_effects
+                        .receiver_calls
+                        .entry(*r)
+                        .or_default()
+                        .push(inst.value);
                 }
             }
         }
@@ -1510,7 +1634,7 @@ pub fn extract_ssa_func_summary_full(
                             cfg,
                             *rv,
                             &all_param_values,
-                            &calls_by_receiver,
+                            &side_effects,
                             stop,
                         )
                     };
@@ -1564,6 +1688,9 @@ pub fn extract_ssa_func_summary_full(
         /// validated on this path.  Drives
         /// `validated_params_to_return` summary extraction.
         param_validated_must: bool,
+        /// `true` when the block returns an explicit value and every source
+        /// origin on it, and on any tainted parameter, is plain user input.
+        plain_input_return: bool,
     }
 
     #[cfg(feature = "dynamic")]
@@ -1718,6 +1845,12 @@ pub fn extract_ssa_func_summary_full(
                         }
                     }
                 }
+                // A statement body that falls off its end returns `undefined`
+                // / `None`, not the last value it computed.
+                if void_fall_off.contains(&bid) {
+                    block_derived_caps = Cap::empty();
+                    block_param_caps = Cap::empty();
+                }
 
                 total_derived_caps |= block_derived_caps;
                 total_param_caps |= block_param_caps;
@@ -1775,6 +1908,12 @@ pub fn extract_ssa_func_summary_full(
                     }),
                     None => false,
                 };
+                let plain_input_return = ret_val.is_some()
+                    && exit.values.iter().all(|(val, t)| {
+                        t.caps.is_empty()
+                            || (Some(*val) != ret_val && !all_param_values.contains(val))
+                            || origins_are_plain_input(&t.origins)
+                    });
                 per_return.push(ReturnBlockObs {
                     derived_caps: block_derived_caps,
                     param_caps: block_param_caps,
@@ -1785,6 +1924,7 @@ pub fn extract_ssa_func_summary_full(
                     path_fact: block_path_fact,
                     variant_inner_fact: block_variant_inner,
                     param_validated_must,
+                    plain_input_return,
                 });
             }
         }
@@ -1982,6 +2122,12 @@ pub fn extract_ssa_func_summary_full(
                         }
                     }
                 }
+                // A statement body that falls off its end returns `undefined`
+                // / `None`, not the last value it computed.
+                if void_fall_off.contains(&bid) {
+                    block_derived_caps = Cap::empty();
+                    block_param_caps = Cap::empty();
+                }
 
                 total_derived_caps |= block_derived_caps;
                 total_param_caps |= block_param_caps;
@@ -2039,6 +2185,12 @@ pub fn extract_ssa_func_summary_full(
                     }),
                     None => false,
                 };
+                let plain_input_return = ret_val.is_some()
+                    && exit.values.iter().all(|(val, t)| {
+                        t.caps.is_empty()
+                            || (Some(*val) != ret_val && !all_param_values.contains(val))
+                            || origins_are_plain_input(&t.origins)
+                    });
                 per_return.push(ReturnBlockObs {
                     derived_caps: block_derived_caps,
                     param_caps: block_param_caps,
@@ -2049,6 +2201,7 @@ pub fn extract_ssa_func_summary_full(
                     path_fact: block_path_fact,
                     variant_inner_fact: block_variant_inner,
                     param_validated_must,
+                    plain_input_return,
                 });
             }
         }
@@ -2275,7 +2428,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
@@ -2416,7 +2576,7 @@ pub fn extract_ssa_func_summary_full(
         // surfaced by Novu CVE GHSA-4x48-cgf9-q33f.
         let mut param_sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
         for event in &events {
-            if event.all_validated {
+            if event.all_validated || confined_go_cookie_param(cfg, event, var_name) {
                 continue;
             }
             for pos in extract_sink_arg_positions(event, ssa) {
@@ -2587,7 +2747,14 @@ pub fn extract_ssa_func_summary_full(
         let param_return_caps = return_caps & !source_caps;
 
         if !param_return_caps.is_empty() {
-            let stripped = Cap::all() & !param_return_caps;
+            // The baseline already carries `source_caps`, so the probe cannot
+            // tell whether the parameter keeps those bits.  Do not claim them
+            // as stripped: a caller with no argument positions strips the
+            // call's result after adding `source_caps`, which would cancel the
+            // helper's own source (`const p = new URLSearchParams(
+            // window.location.search); return p.get(k)`, where the captured
+            // `window` also reaches the return).
+            let stripped = Cap::all() & !param_return_caps & !source_caps;
             let transform = if stripped.is_empty() {
                 TaintTransform::Identity
             } else {
@@ -2728,7 +2895,7 @@ pub fn extract_ssa_func_summary_full(
         // surfaced by Novu CVE GHSA-4x48-cgf9-q33f.
         let mut param_sites: SmallVec<[SinkSite; 1]> = SmallVec::new();
         for event in &events {
-            if event.all_validated {
+            if event.all_validated || confined_go_cookie_param(cfg, event, var_name) {
                 continue;
             }
             for pos in extract_sink_arg_positions(event, ssa) {
@@ -2847,7 +3014,15 @@ pub fn extract_ssa_func_summary_full(
     );
 
     // Infer return type: scan return-reaching blocks for constructor calls.
-    let return_type = infer_summary_return_type(ssa, lang);
+    let return_type = local_type_facts_ref
+        .filter(|_| has_ldap_constructor)
+        .and_then(|facts| {
+            python_ldap_return_type(ssa, cfg, facts, &probe_const_prop.unreachable_blocks)
+        })
+        .or_else(|| {
+            infer_summary_return_type(ssa, lang)
+                .filter(|kind| lang != Lang::Python || !kind.is_ldap_connection())
+        });
 
     // Detect source_to_callback: internal source taint flowing to calls of
     // parameter functions (e.g., `fn apply(f) { let x = source(); f(x); }`).
@@ -3018,6 +3193,20 @@ pub fn extract_ssa_func_summary_full(
         }
     }
 
+    // A caller names the helper's source after the helper, which says nothing
+    // about how sensitive the value is.  When every origin the helper returns
+    // is plain user input, which the `DATA_EXFIL` sensitivity gate never
+    // reports at a direct flow, the published source drops that cap so a
+    // caller does not report the value as leaked.
+    let source_caps = if baseline_obs
+        .iter()
+        .all(|o| (o.derived_caps | o.param_caps).is_empty() || o.plain_input_return)
+    {
+        source_caps & !Cap::DATA_EXFIL
+    } else {
+        source_caps
+    };
+
     #[cfg(feature = "dynamic")]
     {
         SsaFuncSummary {
@@ -3030,6 +3219,7 @@ pub fn extract_ssa_func_summary_full(
             param_to_container_store,
             return_type,
             return_abstract,
+            java_constant_return_owner: None,
             source_to_callback,
             receiver_to_return: None,
             receiver_to_sink: Cap::empty(),
@@ -3073,6 +3263,7 @@ pub fn extract_ssa_func_summary_full(
             param_to_container_store,
             return_type,
             return_abstract,
+            java_constant_return_owner: None,
             source_to_callback,
             receiver_to_return: None,
             receiver_to_sink: Cap::empty(),
@@ -3106,6 +3297,14 @@ pub fn extract_ssa_func_summary_full(
             forwarded_filter,
         }
     }
+}
+
+/// This summary pass probes one formal at a time. Keep the independent
+/// metadata formals and any other sink reached by the same value.
+fn confined_go_cookie_param(cfg: &Cfg, event: &SsaTaintEvent, param: &str) -> bool {
+    event.sink_caps == Cap::HEADER_INJECTION && cfg[event.sink_node].call.nested_calls.as_ref().is_some_and(|tree| {
+        matches!(&tree.confined_go_cookie_value, Some(crate::cfg::GoCookieValue::SummaryParameter(name)) if name.as_ref() == param)
+    })
 }
 
 #[cfg(not(feature = "dynamic"))]
@@ -3455,6 +3654,48 @@ fn detect_source_to_callback_from_states(
     }
 
     result
+}
+
+/// A Python factory provides an LDAP receiver only when every normal exit
+/// returns a trusted construction or a binding with that SSA type.
+fn python_ldap_return_type(
+    ssa: &SsaBody,
+    cfg: &Cfg,
+    facts: &TypeFactResult,
+    unreachable: &HashSet<crate::ssa::ir::BlockId>,
+) -> Option<TypeKind> {
+    let mut proven_type = None;
+    for block in &ssa.blocks {
+        let Terminator::Return(value) = block.terminator else {
+            continue;
+        };
+        // SCCP does not visit exception edges. Keep catch returns in the
+        // proof when the function has an exception handler.
+        if ssa.exception_edges.is_empty() && unreachable.contains(&block.id) {
+            continue;
+        }
+        let shape = block.body.iter().rev().find_map(|inst| {
+            let info = cfg.node_weight(inst.cfg_node)?;
+            (info.kind == StmtKind::Return)
+                .then_some(info.python_value.as_ref())
+                .flatten()
+        });
+        let returned_type = match shape? {
+            PythonValue::Name => facts
+                .get_type(value?)
+                .filter(|kind| kind.is_ldap_connection())
+                .cloned(),
+            constructor => constructor.ldap_constructor_type(),
+        }?;
+        if proven_type
+            .as_ref()
+            .is_some_and(|kind| *kind != returned_type)
+        {
+            return None;
+        }
+        proven_type = Some(returned_type);
+    }
+    proven_type
 }
 
 /// Infer the return type of a function from its SSA body by checking whether

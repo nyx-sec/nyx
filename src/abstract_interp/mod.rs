@@ -6,6 +6,10 @@
 //! - [`StringFact`]: string prefix + suffix with concatenation transfer
 //! - [`BitFact`]: known-zero/known-one bit masks for bitwise transfer
 //!
+//! [`extent`] is a separate domain over C and C++ pointer values: the proven
+//! capacity of the object a pointer refers to.  It is solved on demand by the
+//! buffer checks in `cfg_analysis::buffers`, not carried in [`AbstractValue`].
+//!
 //! Abstract values are stored per-SSA-value in [`AbstractState`], which is
 //! carried through the taint analysis worklist in `SsaTaintState`. The framework
 //! propagates abstract values forward through SSA operations, joins at CFG
@@ -17,6 +21,7 @@
 //! = false` in `nyx.conf` or the `--no-abstract-interp` CLI flag.
 
 pub mod bit_domain;
+pub mod extent;
 pub mod interval;
 pub mod path_domain;
 pub mod sentinel;

@@ -1,0 +1,14 @@
+{
+  "description": "The net.Dial address gate matches the package call only.  A field named net with a one-argument Dial keeps the flat SSRF sink on its argument.",
+  "tags": ["taint", "go", "ssrf"],
+  "modes": ["full"],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "severity": null,
+      "must_match": true,
+      "line_range": [19, 19],
+      "notes": "the form value reaches the only argument of p.net.Dial"
+    }
+  ]
+}

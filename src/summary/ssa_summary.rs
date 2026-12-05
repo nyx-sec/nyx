@@ -220,6 +220,9 @@ pub struct SsaFuncSummary {
     /// abstract state for cross-procedural interval/string analysis.
     #[serde(default)]
     pub return_abstract: Option<AbstractValue>,
+    /// Qualified Java class declaring this method, when its returns are fixed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_constant_return_owner: Option<String>,
     /// Internal source taint flows to a call of parameter N with these caps.
     /// Detects callback patterns like `fn apply(f: F) { let x = source(); f(x); }`
     /// where the function invokes a callback parameter with tainted data.
@@ -579,6 +582,9 @@ pub struct SsaFuncSummary {
     /// abstract state for cross-procedural interval/string analysis.
     #[serde(default)]
     pub return_abstract: Option<AbstractValue>,
+    /// Qualified Java class declaring this method, when its returns are fixed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_constant_return_owner: Option<String>,
     /// Internal source taint flows to a call of parameter N with these caps.
     /// Detects callback patterns like `fn apply(f: F) { let x = source(); f(x); }`
     /// where the function invokes a callback parameter with tainted data.
