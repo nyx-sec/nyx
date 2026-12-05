@@ -55,7 +55,7 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             .github/ui-preview/package-lock.json
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           cache-key: ui-preview
       - name: Build PR frontend and API
