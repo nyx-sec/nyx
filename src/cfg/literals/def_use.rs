@@ -5,6 +5,7 @@ use crate::cfg::helpers::{
     RmwAssign, collect_array_pattern_bindings_indexed, collect_assign_targets, collect_idents,
     collect_idents_with_paths, collect_rhs_array_literal_elements, find_condition_subtree,
     for_each_parts, rmw_assignment, rmw_target_define, rmw_target_reads,
+    unwrap_ts_expression_wrappers,
 };
 use crate::labels::Kind;
 use smallvec::SmallVec;
@@ -193,6 +194,10 @@ pub(in crate::cfg) fn def_use(
                         if let Some(name_node) = child_name
                             && defs.is_none()
                         {
+                            let member = (is_assign
+                                && crate::cfg::lower::stores::is_js_ts_lang(lang))
+                            .then(|| unwrap_ts_expression_wrappers(name_node))
+                            .filter(|target| target.fkind() == "member_expression");
                             let bindings = collect_array_pattern_bindings_indexed(name_node, code);
                             if !bindings.is_empty() {
                                 let mut iter = bindings.into_iter();
@@ -204,13 +209,10 @@ pub(in crate::cfg) fn def_use(
                                     extra_defs.push(name);
                                     pattern_indices.push(idx);
                                 }
-                            } else if is_assign
-                                && matches!(lang, "javascript" | "typescript" | "tsx")
-                                && name_node.fkind() == "member_expression"
-                            {
+                            } else if let Some(member) = member {
                                 // A property write defines the member path. Its individual
                                 // property names do not bind variables in this scope.
-                                defs = crate::cfg::helpers::member_expr_text(name_node, code);
+                                defs = crate::cfg::helpers::member_expr_text(member, code);
                             } else if java_or_php {
                                 let (d, extra) = assign_targets(name_node, code);
                                 defs = d;

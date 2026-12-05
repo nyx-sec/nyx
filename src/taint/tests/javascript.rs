@@ -37,8 +37,11 @@ function show(req, res) {
 }
 app.get('/remember', remember);
 app.get('/inbox', show);"#;
+    let parenthesized = source.replace("req.session.navigation =", "(req.session.navigation) =");
     for lang in ["javascript", "typescript"] {
-        assert_eq!(lang_taint_sink_lines(source, lang), vec![6], "{lang}");
+        for code in [source, &parenthesized] {
+            assert_eq!(lang_taint_sink_lines(code, lang), vec![6], "{lang}");
+        }
     }
 }
 
