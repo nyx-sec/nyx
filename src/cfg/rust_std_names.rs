@@ -28,7 +28,12 @@ thread_local! {
     static NAMES: Cell<Names> = Cell::new(Names::default());
 }
 
-pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -> R) -> R {
+pub(super) fn with_file_scope<R>(
+    root: Node,
+    code: &[u8],
+    standard_map_scope: bool,
+    build: impl FnOnce() -> R,
+) -> R {
     struct Restore(Names);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -37,7 +42,7 @@ pub(super) fn with_file_scope<R>(root: Node, code: &[u8], build: impl FnOnce() -
     }
     let mut names = Names {
         paths: std_path_names(root, code),
-        map_scope_available: !root.has_error(),
+        map_scope_available: standard_map_scope && !root.has_error(),
         match_methods_ambiguous: code.windows(9).any(|w| w == b"macro_use"),
         ..Names::default()
     };

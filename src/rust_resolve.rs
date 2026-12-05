@@ -73,8 +73,12 @@ pub(crate) fn rust_source_scopes(
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        uses_crate_scopes |= std::str::from_utf8(&bytes)
-            .is_ok_and(|s| s.contains("assume_init") || (s.contains("as") && s.contains('*')));
+        uses_crate_scopes |= std::str::from_utf8(&bytes).is_ok_and(|s| {
+            s.contains("HashMap")
+                || s.contains("BTreeMap")
+                || s.contains("assume_init")
+                || (s.contains("as") && s.contains('*'))
+        });
         let tree = if INCLUDE.is_match(&bytes) {
             Some(crate::ast::rust_include_tree(&bytes, path, root)?)
         } else {

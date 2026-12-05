@@ -575,14 +575,9 @@ pub(crate) fn with_source_contracts(
     let cpp_defaults = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::CppVariadicDefaults::collect(files))
         .flatten();
-    let (rust_includes, rust_crates) = matches!(
-        cfg.scanner.mode,
-        crate::utils::config::AnalysisMode::Full | crate::utils::config::AnalysisMode::Ast
-    )
-    .then(|| crate::rust_resolve::rust_source_scopes(root, files))
-    .flatten()
-    .map(|(includes, crates)| (Some(includes), crates))
-    .unwrap_or_default();
+    let (rust_includes, rust_crates) = crate::rust_resolve::rust_source_scopes(root, files)
+        .map(|(includes, crates)| (Some(includes), crates))
+        .unwrap_or_default();
     if rust_includes.is_none()
         && cfg.rust_include_paths.is_none()
         && cfg.rust_crate_scopes.is_none()
