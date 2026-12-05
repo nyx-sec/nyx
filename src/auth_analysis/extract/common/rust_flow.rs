@@ -8,6 +8,8 @@
 //! the name is bound exactly as the fact needs, so shadowing cannot carry a
 //! fact over to another value.
 
+mod local_rows;
+
 use super::ownership::{
     binary_operands, binary_operator_text, chain_terms, is_owner_field_name,
     is_owner_field_subject, is_self_actor_subject, unwrap_parens_local,
@@ -25,6 +27,8 @@ pub(super) struct FileFacts {
     bools: HashMap<String, bool>,
     resolvers: HashSet<String>,
     always_none: HashSet<String>,
+    row_selectors: HashMap<String, (usize, usize)>,
+    prelude_wrappers: bool,
 }
 
 impl FileFacts {
@@ -38,6 +42,19 @@ impl FileFacts {
         // A lexical import can supply a different root crate name. Absolute
         // paths still resolve through the extern prelude.
         let has_imports = items.iter().any(|n| n.kind() == "use_declaration");
+        let extern_alias = items.iter().any(|n| n.kind() == "extern_crate_declaration");
+        facts.prelude_wrappers = !has_imports
+            && !extern_alias
+            && !items.iter().any(|n| n.kind() == "macro_invocation")
+            && !["Ok", "Some", "r#Ok", "r#Some"]
+                .iter()
+                .any(|n| declared.contains(*n));
+        let plain_sqlx = !has_imports
+            && !declared.contains("sqlx")
+            && !declared.contains("r#sqlx")
+            && !items
+                .iter()
+                .any(|item| matches!(item.kind(), "extern_crate_declaration" | "macro_invocation"));
         let mut seen = HashSet::new();
         let mut ambiguous = HashSet::new();
         let mut attributed = false;
@@ -77,6 +94,12 @@ impl FileFacts {
                     let Some(value) = body.named_child(0) else {
                         continue;
                     };
+                    if !extern_alias
+                        && !name.starts_with("r#")
+                        && let Some(selector) = sqlx_row_selector(item, value, bytes, plain_sqlx)
+                    {
+                        facts.row_selectors.insert(name.clone(), selector);
+                    }
                     if resolver_reads_identity(item, value, bytes, &declared, has_imports) {
                         facts.resolvers.insert(name);
                     } else if value.kind() == "identifier"
@@ -94,6 +117,9 @@ impl FileFacts {
                 _ => {}
             }
         }
+        facts.row_selectors.retain(|name, _| {
+            !ambiguous.contains(name) && !declared.contains(&format!("r#{name}"))
+        });
         facts.bools.retain(|name, _| !ambiguous.contains(name));
         facts.resolvers.retain(|name| !ambiguous.contains(name));
         if has_imports || ["None", "Some", "Option"].iter().any(|n| seen.contains(*n)) {
@@ -103,6 +129,81 @@ impl FileFacts {
         }
         facts
     }
+}
+
+/// A direct SQLx fetch whose only filter bind is a formal parameter. The
+/// caller must await this helper before it performs the operation.
+fn sqlx_row_selector(
+    item: Node,
+    tail: Node,
+    bytes: &[u8],
+    plain_sqlx: bool,
+) -> Option<(usize, usize)> {
+    if tail.kind() != "await_expression" {
+        return None;
+    }
+    let fetch = tail.named_child(0)?;
+    let field = fetch.child_by_field_name("function")?;
+    let method = field.child_by_field_name("field")?.utf8_text(bytes).ok()?;
+    if !matches!(method, "fetch_one" | "fetch_optional" | "fetch_all") {
+        return None;
+    }
+    let bind = field.child_by_field_name("value")?;
+    let field = bind.child_by_field_name("function")?;
+    let args = bind.child_by_field_name("arguments")?;
+    if field.child_by_field_name("field")?.utf8_text(bytes).ok()? != "bind"
+        || args.named_child_count() != 1
+    {
+        return None;
+    }
+    let bound = args.named_child(0)?;
+    if bound.kind() != "identifier" {
+        return None;
+    }
+    let query = field.child_by_field_name("value")?;
+    let mut function = query.child_by_field_name("function")?;
+    if function.kind() == "generic_function" {
+        function = function.child_by_field_name("function")?;
+    }
+    let source = function.utf8_text(bytes).ok()?;
+    if !(source.starts_with("::")
+        || (plain_sqlx && item.child_by_field_name("type_parameters").is_none()))
+        || !matches!(
+            source.trim_start_matches("::"),
+            "sqlx::query" | "sqlx::query_as" | "sqlx::query_scalar"
+        )
+    {
+        return None;
+    }
+    let args = query.child_by_field_name("arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let literal = args.named_child(0)?;
+    if !matches!(literal.kind(), "string_literal" | "raw_string_literal")
+        || literal.named_child_count() != 1
+    {
+        return None;
+    }
+    let content = literal.named_child(0)?;
+    if content.kind() != "string_content" {
+        return None;
+    }
+    let sql = content.utf8_text(bytes).ok()?;
+    if !crate::auth_analysis::sql_semantics::selects_unscoped_row(
+        sql,
+        source.ends_with("::query_scalar"),
+    ) {
+        return None;
+    }
+    let parameters = item.child_by_field_name("parameters")?;
+    let name = bound.utf8_text(bytes).ok()?;
+    let mut cur = parameters.walk();
+    let slot = parameters.named_children(&mut cur).position(|p| {
+        p.child_by_field_name("pattern")
+            .is_some_and(|n| n.kind() == "identifier" && n.utf8_text(bytes).ok() == Some(name))
+    })?;
+    Some((slot, parameters.named_child_count()))
 }
 
 fn literal_item(item: Node<'_>, bytes: &[u8]) -> Option<bool> {
@@ -221,6 +322,9 @@ pub(super) fn scan_rust_unit<'a>(
     let file = file.filter(|_| unit.parent().is_some_and(|n| n.kind() == "source_file"));
     let mut has_item_scope = false;
     let mut terminal_matches = Vec::new();
+    let mut row_calls = HashMap::new();
+    let mut row_returns = Vec::new();
+    let mut opaque_calls = false;
     let mut candidates = Vec::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
     let mut resolver_lets: HashMap<String, u32> = HashMap::new();
@@ -229,6 +333,33 @@ pub(super) fn scan_rust_unit<'a>(
     let mut stack = vec![unit];
     while let Some(node) = stack.pop() {
         match node.kind() {
+            "macro_invocation" | "extern_crate_declaration" => opaque_calls = true,
+            "await_expression" if file.is_some_and(|f| !f.row_selectors.is_empty()) => {
+                if let Some(call) = node.named_child(0)
+                    && let Some(callee) = call.child_by_field_name("function")
+                    && callee.kind() == "identifier"
+                    && let Ok(name) = callee.utf8_text(bytes)
+                    && let Some(&(slot, arity)) = file.and_then(|f| f.row_selectors.get(name))
+                    && call
+                        .child_by_field_name("arguments")
+                        .is_some_and(|a| a.named_child_count() == arity)
+                {
+                    row_calls.insert(call.id(), (name, slot));
+                }
+            }
+            "return_expression" if file.is_some_and(|f| !f.row_selectors.is_empty()) => {
+                if std::iter::successors(node.parent(), |n| n.parent())
+                    .find(|n| {
+                        matches!(
+                            n.kind(),
+                            "function_item" | "closure_expression" | "async_block"
+                        )
+                    })
+                    .is_some_and(|parent| parent == unit)
+                {
+                    row_returns.push(node);
+                }
+            }
             "let_declaration" => {
                 if let Some(callee) = file.and_then(|facts| none_match_returns(node, bytes, facts))
                 {
@@ -319,6 +450,18 @@ pub(super) fn scan_rust_unit<'a>(
             state.self_actor_vars.insert(name.clone());
             state.self_actor_id_vars.insert(name);
         }
+    }
+
+    if !row_calls.is_empty() && !has_item_scope && !opaque_calls {
+        state.rust_row_selectors = local_rows::find_returned_calls(
+            unit,
+            bytes,
+            &row_calls,
+            &counts,
+            &const_lets,
+            row_returns,
+            file.is_some_and(|f| f.prelude_wrappers),
+        );
     }
 
     let mut env = ConstEnv {
