@@ -136,6 +136,7 @@ fn assert_ssa_integration(src: &[u8]) {
 
 #[test]
 fn equiv_env_to_arg() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::env; use std::process::Command;
@@ -148,6 +149,7 @@ fn equiv_env_to_arg() {
 
 #[test]
 fn equiv_taint_through_if_else() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::env; use std::process::Command;
@@ -165,6 +167,7 @@ fn equiv_taint_through_if_else() {
 
 #[test]
 fn equiv_taint_through_while_loop() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::{env, process::Command};
@@ -180,6 +183,7 @@ fn equiv_taint_through_while_loop() {
 
 #[test]
 fn equiv_killed_by_matching_sanitizer() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::{env, process::Command};
@@ -193,6 +197,7 @@ fn equiv_killed_by_matching_sanitizer() {
 
 #[test]
 fn equiv_wrong_sanitizer_preserves_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::{env, process::Command};
@@ -318,6 +323,7 @@ fn integ_php_echo_simple_var() {
 
 #[test]
 fn integ_c_curl_handle_ssrf() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::state::symbol::SymbolInterner;
     let src = b"#include <stdlib.h>\n#include <curl/curl.h>\n\
         void fetch() {\n  char *url = getenv(\"TARGET\");\n  \
@@ -434,6 +440,7 @@ fn integ_c_curl_handle_ssrf() {
 
 #[test]
 fn equiv_validate_and_early_return() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     assert_ssa_integration(
         br#"
         use std::env; use std::process::Command;

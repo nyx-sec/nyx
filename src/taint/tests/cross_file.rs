@@ -62,6 +62,7 @@ fn cross_file_source_resolved_via_global_summaries() {
 
 #[test]
 fn cross_file_sanitizer_resolved_via_global_summaries() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // File B gets tainted data and passes it through `my_sanitize()` from file A.
@@ -122,6 +123,7 @@ fn cross_file_sanitizer_resolved_via_global_summaries() {
 
 #[test]
 fn cross_file_sink_resolved_via_global_summaries() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     #[cfg(feature = "dynamic")]
@@ -188,6 +190,7 @@ fn cross_file_sink_resolved_via_global_summaries() {
 
 #[test]
 fn cross_file_sink_finding_carries_primary_location() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Primary sink-location attribution: when a callee summary carries a
     // [`SinkSite`] with resolved coordinates, the emitted Finding must
     // expose those coordinates via `primary_location`.  This guards the
@@ -283,6 +286,7 @@ fn cross_file_sink_finding_carries_primary_location() {
 
 #[test]
 fn cross_file_sink_cap_only_site_leaves_primary_location_none() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     // Cap-only SinkSites (line == 0) must not surface as Finding.primary_location,
     // otherwise the formatter would claim a (0, 0) position as authoritative.
     use crate::summary::FuncSummary;
@@ -356,6 +360,7 @@ fn cross_file_sink_cap_only_site_leaves_primary_location_none() {
 
 #[test]
 fn multi_file_source_to_sink_detected() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::merge_summaries;
 
     #[cfg(feature = "dynamic")]
@@ -409,6 +414,7 @@ fn multi_file_source_to_sink_detected() {
 
 #[test]
 fn multi_file_sanitizer_neutralises_cross_file_source() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::merge_summaries;
 
     // File A: source + matching shell sanitizer.
@@ -458,6 +464,7 @@ fn multi_file_sanitizer_neutralises_cross_file_source() {
 
 #[test]
 fn multi_file_wrong_sanitizer_preserves_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::merge_summaries;
 
     #[cfg(feature = "dynamic")]
@@ -518,6 +525,7 @@ fn multi_file_wrong_sanitizer_preserves_taint() {
 
 #[test]
 fn multi_file_sink_in_another_file() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::merge_summaries;
 
     // File A: defines exec_cmd() which internally calls Command::new (a sink).
@@ -568,6 +576,7 @@ fn multi_file_sink_in_another_file() {
 
 #[test]
 fn multi_file_passthrough_preserves_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     // identity() just returns its argument, it propagates taint but has no
@@ -642,6 +651,7 @@ fn multi_file_passthrough_preserves_taint() {
 
 #[test]
 fn multi_file_chain_source_sanitize_sink_across_files() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::merge_summaries;
 
     // Library file defines all three roles: source, sanitizer, sink.
@@ -692,6 +702,7 @@ fn multi_file_chain_source_sanitize_sink_across_files() {
 
 #[test]
 fn local_summary_takes_precedence_over_global() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     use crate::summary::FuncSummary;
 
     #[cfg(feature = "dynamic")]
@@ -774,6 +785,7 @@ fn local_summary_takes_precedence_over_global() {
 
 #[test]
 fn empty_global_summaries_same_as_none() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"
         use std::{env, process::Command};
         fn main() {

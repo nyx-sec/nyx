@@ -1807,6 +1807,7 @@ mod tests {
 
     #[test]
     fn taint_debug_uses_exit_states_for_single_block_flows() {
+        let _policy = crate::utils::analysis_options::attacker_environment_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.js");
         #[cfg(feature = "dynamic")]
@@ -1875,6 +1876,7 @@ function demo() {
 
     #[test]
     fn taint_view_without_global_summaries_marks_no_cross_file_context() {
+        let _policy = crate::utils::analysis_options::attacker_environment_fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("local.js");
         #[cfg(feature = "dynamic")]

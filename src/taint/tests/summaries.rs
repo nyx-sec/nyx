@@ -977,6 +977,7 @@ function schedule(label) {
 /// env read is the only thing reaching it.
 #[test]
 fn augment_does_not_attribute_closure_own_flow_to_parent_param() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = br#"
 const cp = require('child_process');
 function schedule(label) {
@@ -1389,6 +1390,7 @@ fn getter_returning_a_constant_or_plain_param_has_no_source_caps() {
 
 #[test]
 fn mixed_return_helper_inlines_the_unsanitized_path() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     #[cfg(feature = "dynamic")]
 // One path returns shlex.quote(b), the other returns b.  The copy behind
     // `return b` used to be a Nop in the inline body, so inline analysis only
@@ -1411,6 +1413,7 @@ fn mixed_return_helper_inlines_the_unsanitized_path() {
 
 #[test]
 fn fully_quoting_helper_stays_clean_when_inlined() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let src = b"import os, shlex\n\ndef quote_it(b):\n    return shlex.quote(b)\n\ndef h():\n    c = os.environ[\"C\"]\n    s = quote_it(c)\n    os.system(\"ls \" + s)\n";
     assert!(analyse_src(src, Lang::Python).is_empty());
 }
@@ -1659,6 +1662,7 @@ fn rust_literal_tail_helper_returns_no_parameter() {
 
 #[test]
 fn rust_literal_tail_helper_drops_caller_taint() {
+    let _policy = crate::utils::analysis_options::attacker_environment_fixture();
     let safe = br#"
         use std::env; use std::process::Command;
         fn main() {
