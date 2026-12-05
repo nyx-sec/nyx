@@ -183,3 +183,31 @@ void render(FILE *stream, va_list args) {
 "#,
     );
 }
+
+#[test]
+fn format_calls_inside_an_error_handler_are_not_fallthrough() {
+    let code = r#"#include <stdarg.h>
+#include <stdio.h>
+void report(const char *err, va_list ap) {
+    if (err && *err) { vfprintf(stderr, err, ap); }
+    va_end(ap);
+}
+void format_after(int err, const char *text, va_list ap) {
+    if (err) { fputc('?', stderr); }
+    vfprintf(stderr, text, ap);
+}
+void compound_after(int err, const char *text, va_list ap) {
+    if (err && text) { fputc('?', stderr); }
+    vfprintf(stderr, text, ap);
+}
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("report.c"), code).unwrap();
+    let lines: BTreeSet<_> = scan_no_index(directory.path(), &Config::default())
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "cfg-error-fallthrough")
+        .map(|d| d.line)
+        .collect();
+    assert_eq!(lines, BTreeSet::from([8, 12]));
+}

@@ -995,11 +995,25 @@ fn find_post_if_sinks(cfg: &crate::cfg::Cfg, if_node: NodeIndex) -> Vec<NodeInde
     // edge (some CFG shapes omit it for one-branch ifs), fall back to
     // Seq edges from the if node, but never follow True edges, which
     // lead into the body.
-    let seeds: Vec<NodeIndex> = cfg
+    let mut seeds: Vec<_> = cfg
         .edges(if_node)
-        .filter(|e| matches!(e.weight(), EdgeKind::False | EdgeKind::Seq))
-        .map(|e| e.target())
+        .filter(|edge| *edge.weight() == EdgeKind::False)
+        .map(|edge| edge.target())
         .collect();
+    if seeds.is_empty() {
+        let true_targets: HashSet<_> = cfg
+            .edges(if_node)
+            .filter(|edge| *edge.weight() == EdgeKind::True)
+            .map(|edge| edge.target())
+            .collect();
+        seeds.extend(
+            cfg.edges(if_node)
+                .filter(|edge| {
+                    *edge.weight() == EdgeKind::Seq && !true_targets.contains(&edge.target())
+                })
+                .map(|edge| edge.target()),
+        );
+    }
     collect_calls_from(cfg, seeds)
 }
 #[cfg(not(feature = "dynamic"))]
