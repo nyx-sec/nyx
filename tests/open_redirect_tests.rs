@@ -811,3 +811,83 @@ func page(w http.ResponseWriter,r *http.Request) {
             .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(found, [13, 15].into_iter().collect());
 }
+
+#[test]
+fn go_forwarded_returns_prove_the_callee_before_dropping_inputs() {
+    let cases = [
+        (
+            "parameter",
+            r#"func choose(x string) string { return "/help" }
+func copyValue(x string) string { return x }
+func route(x string, choose func(string) string) string { return choose(x) }"#,
+            "route(raw, copyValue)",
+            true,
+        ),
+        (
+            "local",
+            r#"func choose(x string) string { return "/help" }
+func route(x string) string {
+    choose := func(v string) string { return v }
+    return choose(x)
+}"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "deferred",
+            r#"func choose(x string) (out string) {
+    defer func() { out = x }()
+    return "/help"
+}
+func route(x string) string { return choose(x) }"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "deferred forwarder",
+            r#"func leaf(x string) string { return "/help" }
+func route(x string) (out string) {
+    defer func() { out = x }()
+    return leaf(x)
+}"#,
+            "route(raw)",
+            true,
+        ),
+        (
+            "variadic chain",
+            r#"func leaf(values ...string) (string) { return "/help" }
+func forward(x string) string { return leaf("/docs", x) }
+func route(x string) string { return forward(x) }"#,
+            "route(raw)",
+            false,
+        ),
+    ];
+    for (name, helpers, call, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            r#"package site
+import "net/http"
+{helpers}
+func page(w http.ResponseWriter, r *http.Request) {{
+    raw := r.URL.Query().Get("target")
+    destination := {call}
+    http.Redirect(w, r, destination, http.StatusFound)
+}}"#
+        );
+        let sink = source
+            .lines()
+            .position(|line| line.contains("http.Redirect"))
+            .unwrap()
+            + 1;
+        std::fs::write(dir.path().join("routes.go"), source).unwrap();
+        let found =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        assert_eq!(
+            found
+                .iter()
+                .any(|d| d.id.starts_with("taint-open-redirect") && d.line == sink),
+            expected,
+            "{name}"
+        );
+    }
+}
