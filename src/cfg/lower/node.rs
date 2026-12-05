@@ -3026,7 +3026,12 @@ pub(in crate::cfg) fn push_node<'a>(
     let callee_span = inner_callee_span.or(inner_text_span).filter(|s| *s != span);
     let callee_nesting = if inner_callee_span.is_none()
         && (text_from_member_label
-            && (outer_callee.is_some() || matches!(lang, "javascript" | "typescript" | "tsx"))
+            && (outer_callee.is_some()
+                || (matches!(lang, "javascript" | "typescript" | "tsx")
+                    && call_ast
+                        .and_then(|call| call.child_by_field_name("function"))
+                        .and_then(|func| func.utf8_text(code).ok())
+                        .is_none_or(|name| name != text)))
             || matches!(lang, "javascript" | "typescript" | "tsx")
                 && super::super::helpers::single_binding_name_value(ast).is_some_and(
                     |(_, value)| {

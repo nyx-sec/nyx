@@ -677,6 +677,26 @@ fn member_source_wrapper_has_no_hoisted_sink() {
     }
 }
 
+#[test]
+fn a_member_call_with_a_request_field_remains_callable() {
+    let src = b"function accept(req) { telemetry.record(req.body.value); const value = window.location.origin; }";
+    let lang = Language::from(tree_sitter_javascript::LANGUAGE);
+    let cfg = parse_to_file_cfg(src, "javascript", lang);
+    let nodes: Vec<_> = cfg
+        .bodies
+        .iter()
+        .flat_map(|body| body.graph.node_weights())
+        .collect();
+    assert!(nodes.iter().any(|node| {
+        node.call.callee.as_deref() == Some("telemetry.record")
+            && node.call.callee_nesting == CalleeNesting::Own
+    }));
+    assert!(nodes.iter().any(|node| {
+        node.call.callee.as_deref() == Some("window.location.origin")
+            && node.call.callee_nesting == CalleeNesting::Hoisted
+    }));
+}
+
 /// A chained call must not inherit `HoistedSink` provenance from a sink nested
 /// in its RECEIVER's callback.  In
 /// `http.get(target, res => { res.send('ok') }).on('error', cb)` the `.on` node
