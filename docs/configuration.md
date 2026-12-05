@@ -286,7 +286,7 @@ cap = "html_escape"       # "env_var" | "html_escape" | "shell_escape" |
                           # "unauthorized_id" | "ldap_injection" |
                           # "xpath_injection" | "header_injection" |
                           # "open_redirect" | "ssti" | "xxe" |
-                          # "prototype_pollution" | "all"
+                          # "prototype_pollution" | "trust_boundary" | "all"
 ```
 
 Aliases accepted by `parse_cap` and `[..rules].cap`: `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.

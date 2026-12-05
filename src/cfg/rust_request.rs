@@ -121,6 +121,7 @@ const CREDENTIAL_EXTRACTOR_TYPES: &[&str] = &[
 #[derive(Default)]
 struct FileScope {
     uses: RustUseMap,
+    may_shadow_format: bool,
     /// Names of the types and modules the file defines itself, in any of its
     /// inline modules.  Such a name shadows a glob import of the same name,
     /// and a path that starts at one of the file's modules is the project's
@@ -153,12 +154,76 @@ pub(super) fn populate(tree: &Tree, code: &[u8], frameworks: Option<&[DetectedFr
     let mut own_items = BTreeSet::new();
     collect_own_items(tree.root_node(), code, &mut own_items);
     let scope = FileScope {
+        may_shadow_format: !uses.wildcards.is_empty()
+            || uses.aliases.contains_key("format")
+            || code.windows(11).any(|w| w == b"macro_rules")
+            || code.windows(9).any(|w| w == b"macro_use"),
         manifest_actix: has(DetectedFramework::ActixWeb),
         rocket,
         uses,
         own_items,
     };
     FILE_SCOPE.with(|c| *c.borrow_mut() = scope);
+}
+
+/// Imports of known concrete request types cannot introduce an extension
+/// trait. Unknown imports can change how a match scrutinee or arm is read.
+pub(super) fn known_match_import(path: &str) -> bool {
+    let Some((root, _)) = path.split_once("::") else {
+        return false;
+    };
+    FILE_SCOPE.with(|c| {
+        let scope = c.borrow();
+        !scope.own_items.contains(root)
+            && (REQUEST_EXTRACTOR_TYPES.contains(&path)
+                || SERVER_REQUEST_TYPES.contains(&path)
+                || matches!(
+                    path,
+                    "std::string::String"
+                        | "alloc::string::String"
+                        | "std::format"
+                        | "alloc::format"
+                ))
+    })
+}
+
+/// A single `format!("...{}...", value)`. The macro identifier occupies
+/// no operand position and the format string reads no implicit variable.
+pub(super) fn plain_format_macro(node: Node<'_>, code: &[u8]) -> bool {
+    if node.kind() != "macro_invocation"
+        || FILE_SCOPE.with(|c| c.borrow().may_shadow_format)
+        || !super::rust_std_names::match_format_available()
+        || node
+            .child_by_field_name("macro")
+            .and_then(|n| n.utf8_text(code).ok())
+            != Some("format")
+    {
+        return false;
+    }
+    let Some(tokens) = node.named_child(1).filter(|n| n.kind() == "token_tree") else {
+        return false;
+    };
+    if tokens.named_child_count() != 2 {
+        return false;
+    }
+    let Some(literal) = tokens
+        .named_child(0)
+        .filter(|n| n.kind() == "string_literal")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some(arg) = tokens
+        .named_child(1)
+        .filter(|n| n.kind() == "identifier")
+        .and_then(|n| n.utf8_text(code).ok())
+    else {
+        return false;
+    };
+    let Some((left, right)) = literal.split_once("{}") else {
+        return false;
+    };
+    arg != "format" && !left.contains(['{', '}', '\\']) && !right.contains(['{', '}', '\\'])
 }
 
 /// Names of the type and module items declared in `scope` and in the inline

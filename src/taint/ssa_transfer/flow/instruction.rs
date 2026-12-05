@@ -318,7 +318,36 @@ pub(in crate::taint) fn transfer_inst(
     state: &mut SsaTaintState,
 ) {
     let info = &cfg[inst.cfg_node];
+    transfer_inst_value(inst, info, cfg, ssa, transfer, state);
+    if let Some(proof) = info.literal_arm_value {
+        if proof.supported_at(inst, ssa, cfg, transfer.type_facts) {
+            // The choice can still carry an authorization or confidentiality
+            // decision. Only its spelling is restricted to program literals.
+            super::super::branch::validation::clear_value_cap(
+                state,
+                inst.value,
+                Cap::SQL_QUERY
+                    | Cap::SHELL_ESCAPE
+                    | Cap::CODE_EXEC
+                    | Cap::HTML_ESCAPE
+                    | Cap::FMT_STRING
+                    | Cap::LDAP_INJECTION
+                    | Cap::XPATH_INJECTION
+                    | Cap::HEADER_INJECTION
+                    | Cap::SSTI,
+            );
+        }
+    }
+}
 
+fn transfer_inst_value(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
     kill_redefined_symbol_facts(inst, info, ssa, transfer, state);
     kill_elem_facts_on_index_store(info, transfer, state);
 

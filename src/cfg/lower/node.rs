@@ -3123,6 +3123,8 @@ pub(in crate::cfg) fn push_node<'a>(
         Vec::new()
     };
 
+    let plain_rust_format_macro = lang == "rust"
+        && crate::cfg::rust_request::plain_format_macro(assignment_rhs_or_self(ast), code);
     let elem_reads = if lang == "go" {
         go_elem_read_scope(ast, matches!(lookup_node(lang, ast), Kind::If))
             .map(|n| go_const_index_reads(n, code))
@@ -3236,6 +3238,7 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
+        literal_arm_value: None,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3282,6 +3285,7 @@ pub(in crate::cfg) fn push_node<'a>(
         decl_type,
         numeric_confined_uses,
         format_macro_method_idents,
+        plain_rust_format_macro,
         membership_lookup: if lang == "go" {
             extract_go_membership_lookup(ast, code)
         } else {
@@ -3391,6 +3395,7 @@ pub(in crate::cfg) fn push_node<'a>(
         pointer_reads,
         aliased_def: false,
         value_arm: false,
+        literal_arm_value: None,
         cond_arith,
         all_args_literal,
         catch_param: false,
@@ -3438,6 +3443,7 @@ pub(in crate::cfg) fn push_node<'a>(
         decl_type,
         numeric_confined_uses,
         format_macro_method_idents,
+        plain_rust_format_macro,
         membership_lookup: if lang == "go" {
             extract_go_membership_lookup(ast, code)
         } else {

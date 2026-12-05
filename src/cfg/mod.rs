@@ -242,7 +242,7 @@ pub use model::file::{
     ImportBindings, LocalFuncSummary, PromisifyAlias, PromisifyAliases,
 };
 pub use model::node::{
-    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, MapStore, MatchGuardBindings,
+    AggregateSlot, AstMeta, CharsetBinding, EdgeKind, LiteralArmValue, MapStore, MatchGuardBindings,
     MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch, PythonValue,
     RhsShape, StmtKind,
 };
