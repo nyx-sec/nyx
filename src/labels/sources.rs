@@ -5,22 +5,23 @@ use super::Cap;
 use super::is_status_return_output_source;
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(feature = "dynamic"))]
 /// Source caps for a label matched by name alone, where the variable an
 /// environment read takes cannot be seen.  The environment rules label
 /// reads [`Cap::OPERATOR_CONFIG`]; that holds only once the CFG builder has
 /// checked the name (`cfg::env_reads`), so without it the read keeps the
-/// attacker caps.
+/// attacker caps.  Under the attacker policy every read keeps its caps.
 #[inline]
 pub fn unproven_source_caps(caps: Cap) -> Cap {
-    if caps.contains(Cap::OPERATOR_CONFIG) && caps != Cap::all() {
+    if caps.contains(Cap::OPERATOR_CONFIG)
+        && caps != Cap::all()
+        && crate::utils::analysis_options::env_reads_are_operator_input()
+    {
         Cap::all()
     } else {
         caps
     }
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// True when the environment variable `name` holds input a remote party
 /// chose, so a read of it stays an attacker source rather than operator
 /// config.  These are variables a server or CI runner fills from what it
@@ -143,7 +144,6 @@ pub enum Sensitivity {
 }
 
 impl Cap {
-    #[cfg(not(feature = "dynamic"))]
     /// Capabilities of a value the operator controls: an environment
     /// variable read by a literal name that no server or CI runner fills
     /// from remote input.  Whoever runs the program sets it, so it cannot
@@ -164,6 +164,7 @@ impl Cap {
     /// exception object, and are masked out.
     pub const CAUGHT_EXCEPTION: Cap = Cap::all()
         .difference(Cap::PROTOTYPE_POLLUTION)
+        .difference(Cap::NOSQL_QUERY)
         .difference(Cap::OPEN_REDIRECT)
         .difference(Cap::SSRF)
         .difference(Cap::FILE_IO)

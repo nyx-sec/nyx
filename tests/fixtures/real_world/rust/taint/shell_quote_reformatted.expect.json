@@ -1,0 +1,33 @@
+{
+  "description": "Quoted words retain their input flow in an unsafe template or an option position",
+  "tags": [
+    "rust",
+    "taint",
+    "cmdi"
+  ],
+  "modes": [
+    "full"
+  ],
+  "expected": [
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        12,
+        12
+      ],
+      "evidence_contains": [],
+      "notes": "The receiving template changes the word context."
+    },
+    {
+      "rule_id": "taint-unsanitised-flow",
+      "must_match": true,
+      "line_range": [
+        19,
+        19
+      ],
+      "evidence_contains": [],
+      "notes": "The quoted word may still start with a dash."
+    }
+  ]
+}

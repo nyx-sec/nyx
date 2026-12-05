@@ -82,6 +82,7 @@ pub enum CapName {
     Ssti,
     Xxe,
     PrototypePollution,
+    TrustBoundary,
     All,
 }
 
@@ -110,6 +111,7 @@ impl CapName {
             Self::Ssti => Cap::SSTI,
             Self::Xxe => Cap::XXE,
             Self::PrototypePollution => Cap::PROTOTYPE_POLLUTION,
+            Self::TrustBoundary => Cap::TRUST_BOUNDARY,
             Self::All => Cap::all(),
         }
     }
@@ -139,6 +141,7 @@ impl fmt::Display for CapName {
             Self::Ssti => write!(f, "ssti"),
             Self::Xxe => write!(f, "xxe"),
             Self::PrototypePollution => write!(f, "prototype_pollution"),
+            Self::TrustBoundary => write!(f, "trust_boundary"),
             Self::All => write!(f, "all"),
         }
     }
@@ -169,13 +172,14 @@ impl FromStr for CapName {
             "ssti" | "template_injection" => Ok(Self::Ssti),
             "xxe" => Ok(Self::Xxe),
             "prototype_pollution" | "proto_pollution" => Ok(Self::PrototypePollution),
+            "trust_boundary" => Ok(Self::TrustBoundary),
             "all" => Ok(Self::All),
             _ => Err(format!(
                 "invalid cap name: {s:?} (expected env_var, html_escape, shell_escape, \
                  url_encode, json_parse, file_io, fmt_string, sql_query, deserialize, \
                  ssrf, code_exec, crypto, unauthorized_id, data_exfil, ldap_injection, \
                  xpath_injection, header_injection, open_redirect, ssti, xxe, \
-                 prototype_pollution, all)"
+                 prototype_pollution, trust_boundary, all)"
             )),
         }
     }
@@ -955,6 +959,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Package declarations visible across the selected Go source files.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub go_mongo_packages: Option<std::sync::Arc<crate::cfg::MongoPackages>>,
     /// Literal Java classpath resources discovered in the current scan.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1001,6 +1009,7 @@ impl Config {
             "frameworks": frameworks,
             "inspected_langs": inspected,
             "module_resolution": self.module_graph.as_deref().map(|graph| graph.cache_fingerprint()),
+            "go_mongo_packages": self.go_mongo_packages.as_deref().map(|p|p.fingerprint()),
             "js_http_contracts": self.js_http_contracts.as_deref().map(|routes| routes.fingerprint()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });

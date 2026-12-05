@@ -226,7 +226,7 @@ impl Attrs {
 /// Names of session and auth cookies.  CSRF tokens are read by page
 /// scripts on purpose (double-submit), and so is session metadata such as
 /// an expiry time, so they never count.
-fn is_session_name(name: &str) -> bool {
+pub(super) fn is_session_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if ["csrf", "xsrf", "expir", "timeout"]
         .iter()

@@ -200,3 +200,34 @@ class Foo {
     );
     crate::cfg::LOCAL_RECEIVER_TYPES.with(|cell| cell.borrow_mut().clear());
 }
+
+#[test]
+fn rust_constant_helper_requires_an_active_unshadowed_binding() {
+    let helper = r#"fn choose(v: &str) -> &str { if v.is_empty() { "blue" } else { "green" } }"#;
+    for (source, marked) in [
+        (
+            format!("#[inline] {helper} fn caller(input: &str) {{ observe(choose(input)); }}"),
+            true,
+        ),
+        (
+            format!(
+                "{helper} fn caller(input: &str) {{ let r#choose = |v| v; observe(choose(input)); }}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "use colors::*; fn caller(input: &str) {{ #[cfg(any())] /* reason */ #[inline] {helper} observe(choose(input)); }}"
+            ),
+            false,
+        ),
+    ] {
+        let file = parse_to_file_cfg(source.as_bytes(), "rust", tree_sitter_rust::LANGUAGE.into());
+        let input_excluded = file
+            .bodies
+            .iter()
+            .flat_map(|b| b.graph.node_weights())
+            .any(|n| n.call.constant_call_uses.iter().any(|name| name == "input"));
+        assert_eq!(input_excluded, marked, "{source}");
+    }
+}

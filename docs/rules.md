@@ -33,6 +33,8 @@ Nyx emits a dedicated ID for the capability classes listed below. Other taint fl
 | `taint-open-redirect` | `open_redirect` | Medium |
 | `taint-template-injection` | `ssti` | High |
 | `taint-xxe` | `xxe` | High |
+| `taint-nosql-injection` | `nosql_query` | High |
+| `taint-trust-boundary` | `trust_boundary` | Low |
 | `taint-prototype-pollution` | `prototype_pollution` | High |
 | `taint-data-exfiltration` | `data_exfil` | High / Medium |
 | `rs.auth.missing_ownership_check.taint` | `unauthorized_id` | High |
@@ -71,12 +73,13 @@ Standalone authorization IDs use `rs.auth`, `py.auth`, `go.auth`, `rb.auth`, `ja
 | Rule suffix | Base severity |
 |---|---|
 | `admin_route_missing_admin_check` | High |
+| `client_controlled_authorization` | High |
 | `missing_ownership_check` | High |
 | `partial_batch_authorization` | High |
 | `stale_authorization` | Medium |
 | `token_override_without_validation` | High |
 
-These structural findings have Low confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
+These structural findings have Low confidence, except `client_controlled_authorization` (Go only), which has Medium confidence. The separate Rust rule `rs.auth.missing_ownership_check.taint` requires `scanner.enable_auth_as_taint = true`. [Auth analysis](auth.md)
 
 ## AST patterns by language
 
@@ -115,7 +118,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `cpp.memory.const_cast` | Medium | A | High |
 | `cpp.memory.reinterpret_cast` | Medium | A | High |
 
-### Go: 15 patterns
+### Go: 16 patterns
 
 | Rule ID | Severity | Tier | Confidence |
 |---|---|---|---|
@@ -132,6 +135,7 @@ In static-only builds, `--all` includes the Quality advisories `rs.memory.narrow
 | `go.sqli.query_concat` | Medium | B | Medium |
 | `go.config.insecure_cookie_httponly` | Low | A | Medium |
 | `go.config.insecure_cookie_secure` | Low | A | High |
+| `go.crypto.insecure_random` | Low | A | Medium |
 | `go.crypto.md5` | Low | A | Medium |
 | `go.crypto.sha1` | Low | A | Medium |
 
@@ -294,7 +298,7 @@ The separate text-based rule `js.xss.ejs_unescaped` reports raw EJS output at Me
 
 `nyx config add-rule --cap <name>` and `[[analysis.languages.<language>.rules]]` in config accept:
 
-`env_var`, `html_escape`, `shell_escape`, `url_encode`, `json_parse`, `file_io`, `fmt_string`, `sql_query`, `deserialize`, `ssrf`, `code_exec`, `crypto`, `unauthorized_id`, `data_exfil`, `ldap_injection`, `xpath_injection`, `header_injection`, `open_redirect`, `ssti`, `xxe`, `prototype_pollution`, `all`
+`env_var`, `html_escape`, `shell_escape`, `url_encode`, `json_parse`, `file_io`, `fmt_string`, `sql_query`, `deserialize`, `ssrf`, `code_exec`, `crypto`, `unauthorized_id`, `data_exfil`, `ldap_injection`, `xpath_injection`, `header_injection`, `open_redirect`, `ssti`, `xxe`, `prototype_pollution`, `nosql_query`, `all`
 
 The CLI also accepts `data_exfiltration` for `data_exfil`, `ldapi` for `ldap_injection`, `xpathi` for `xpath_injection`, `crlf` and `response_splitting` for `header_injection`, `redirect` for `open_redirect`, `template_injection` for `ssti`, `proto_pollution` for `prototype_pollution`.
 

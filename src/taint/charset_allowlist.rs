@@ -696,7 +696,7 @@ fn char_lit_len(s: &str) -> Option<usize> {
         .then(|| 1 + c.len_utf8() + 1)
 }
 
-fn parse_char_lit(text: &str) -> Option<char> {
+pub(crate) fn parse_char_lit(text: &str) -> Option<char> {
     let t = text.trim();
     let t = t.strip_prefix('b').unwrap_or(t);
     let inner = t.strip_prefix('\'')?.strip_suffix('\'')?;
@@ -729,7 +729,7 @@ fn unescape(esc: &str) -> Option<char> {
 }
 
 /// Characters of a plain or raw string literal.
-fn parse_str_lit(text: &str) -> Option<Vec<char>> {
+pub(crate) fn parse_str_lit(text: &str) -> Option<Vec<char>> {
     let t = text.trim();
     if let Some(raw) = t.strip_prefix('r') {
         let hashes = raw.len() - raw.trim_start_matches('#').len();

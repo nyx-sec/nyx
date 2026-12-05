@@ -318,7 +318,36 @@ pub(in crate::taint) fn transfer_inst(
     state: &mut SsaTaintState,
 ) {
     let info = &cfg[inst.cfg_node];
+    transfer_inst_value(inst, info, cfg, ssa, transfer, state);
+    if let Some(proof) = info.literal_arm_value {
+        if proof.supported_at(inst, ssa, cfg, transfer.type_facts) {
+            // The choice can still carry an authorization or confidentiality
+            // decision. Only its spelling is restricted to program literals.
+            super::super::branch::validation::clear_value_cap(
+                state,
+                inst.value,
+                Cap::SQL_QUERY
+                    | Cap::SHELL_ESCAPE
+                    | Cap::CODE_EXEC
+                    | Cap::HTML_ESCAPE
+                    | Cap::FMT_STRING
+                    | Cap::LDAP_INJECTION
+                    | Cap::XPATH_INJECTION
+                    | Cap::HEADER_INJECTION
+                    | Cap::SSTI,
+            );
+        }
+    }
+}
 
+fn transfer_inst_value(
+    inst: &SsaInst,
+    info: &NodeInfo,
+    cfg: &Cfg,
+    ssa: &SsaBody,
+    transfer: &SsaTaintTransfer,
+    state: &mut SsaTaintState,
+) {
     kill_redefined_symbol_facts(inst, info, ssa, transfer, state);
     kill_elem_facts_on_index_store(info, transfer, state);
 
@@ -972,6 +1001,25 @@ pub(in crate::taint) fn transfer_inst(
         }
     }
 
+    if let Some(names) = info.bson_structure.as_deref()
+        && !info.bson_inline_structure_source(names)
+        && state
+            .get(inst.value)
+            .is_some_and(|t| t.caps.contains(Cap::NOSQL_QUERY))
+        && !inst_use_values(inst).iter().any(|v| {
+            ssa.value_defs
+                .get(v.0 as usize)
+                .and_then(|d| d.var_name.as_deref())
+                .is_some_and(|n| names.binary_search_by(|s| s.as_str().cmp(n)).is_ok())
+                && state
+                    .get(*v)
+                    .is_some_and(|t| t.caps.contains(Cap::NOSQL_QUERY))
+        })
+        && let Some(mut taint) = state.get(inst.value).cloned()
+    {
+        taint.caps.remove(Cap::NOSQL_QUERY);
+        state.set(inst.value, taint);
+    }
     // Container read counterpart, post-match. Also invoked inline
     // before container-handled early-returns inside the Call arm.
     if matches!(&inst.op, SsaOp::Call { .. }) {

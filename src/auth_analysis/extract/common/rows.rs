@@ -131,6 +131,13 @@ pub(super) fn collect_row_population(node: Node<'_>, bytes: &[u8], state: &mut U
     if var_name.is_empty() || var_name == "_" {
         return;
     }
+    // Rust `let row = match fetch(id) { Some(r) => r, None => return .. };`
+    // binds the fetched row or leaves.
+    let value = if node.kind() == "let_declaration" {
+        super::rust_flow::passthrough_match_scrutinee(value, bytes).unwrap_or(value)
+    } else {
+        value
+    };
     for call_node in row_fetch_calls(value) {
         record_row_binding(&var_name, call_node, bytes, state);
     }

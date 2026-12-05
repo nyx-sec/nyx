@@ -12,8 +12,9 @@ use super::domain::{AuthLevel, ChainProxyState, ProductState, ResourceLifecycle,
 
 use super::engine::Transfer;
 use super::symbol::{SymbolId, SymbolInterner};
-use crate::cfg::{CalleeNesting, EdgeKind, NodeInfo, RhsShape, StmtKind};
+use crate::cfg::{CalleeNesting, EdgeKind, NodeInfo, PassedPointer, RhsShape, StmtKind};
 use crate::cfg_analysis::rules::{self, ResourcePair};
+use crate::summary::lifetime::{Release, SlotEffect};
 use crate::symbol::Lang;
 use petgraph::graph::NodeIndex;
 use std::collections::BTreeSet;
@@ -392,12 +393,18 @@ pub struct TransferEvent {
 pub enum TransferEventKind {
     UseAfterClose,
     DoubleClose,
+    /// A call to a function that releases the closed handle on some paths
+    /// only.
+    MayDoubleClose,
 }
 #[cfg(not(feature = "dynamic"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferEventKind {
     UseAfterClose,
     DoubleClose,
+    /// A call to a function that releases the closed handle on some paths
+    /// only.
+    MayDoubleClose,
     /// A new acquire rebound the variable while the handle acquired at
     /// `acquired_at` was still open on every path, so that handle leaks.
     OverwrittenOpen {
@@ -561,6 +568,10 @@ pub struct DefaultTransfer<'a> {
     /// one of these (`new BufferedInputStream(in)`) is owned by the wrapper
     /// from then on.  `None` disables the handoff.
     pub closeable_wrappers: Option<&'a CloseableWrappers>,
+    /// C / C++: what the functions this body calls do to the pointers they
+    /// receive (see [`super::lifetime::CallLifetimes`]).  `None` leaves calls
+    /// to the same-file release wrappers of `resource_method_summaries`.
+    pub lifetimes: Option<&'a super::lifetime::CallLifetimes<'a>>,
 }
 
 impl Transfer<ProductState> for DefaultTransfer<'_> {
@@ -590,6 +601,25 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
             self.emit_dangling_uses(node_idx, info, &state, &mut events);
         }
         let plain_release = self.plain_release_operand(info, &state);
+        // A pointer passed by value still names the allocation the helper freed.
+        let mut freed_by_callee = smallvec::SmallVec::<[SymbolId; 2]>::new();
+        if matches!(self.lang, Lang::C | Lang::Cpp) && info.kind == StmtKind::Call && !info.in_defer
+        {
+            for passed in info.pointer_reads.iter().flat_map(|r| &r.passed) {
+                if passed.whole
+                    && info.call.callee.as_deref() == Some(&passed.callee)
+                    && info.taint.defines.as_ref() != Some(&passed.name)
+                    && !info.call.out_param_names.contains(&passed.name)
+                    && let Some(sym) = self.get_sym(info, &passed.name)
+                    && state.resource.get(sym).contains(ResourceLifecycle::OPEN)
+                    && self
+                        .callee_effect(info, passed.arg, false)
+                        .is_some_and(|e| e.frees_memory)
+                {
+                    freed_by_callee.push(sym);
+                }
+            }
+        }
 
         // C++ smart pointer adopting a raw pointer (`std::unique_ptr<T>
         // p(raw)`): RAII now owns `raw`.  Runs before the assignment
@@ -735,7 +765,15 @@ impl Transfer<ProductState> for DefaultTransfer<'_> {
         }
 
         if matches!(self.lang, Lang::C | Lang::Cpp) {
+            self.update_aggregate_slots(info, &mut state);
             self.update_dangling(info, plain_release, &mut state);
+            for sym in freed_by_callee {
+                if self.closed_whole(sym, &state) {
+                    state.dangling.insert(sym);
+                    state.rewritten.remove(&sym);
+                    state.handed_on.remove(&sym);
+                }
+            }
         }
 
         (state, events)
@@ -1051,12 +1089,14 @@ impl DefaultTransfer<'_> {
     /// handle the call works on counts: the receiver of the matched method,
     /// a handle passed whole as an argument (`fwrite($fh, ..)`,
     /// `fmt.Fprintf(f, ..)`), or the receiver of a nested use call
-    /// (`out.write(f.read())`).
+    /// (`out.write(f.read())`).  A handle the callee's lifetime summary
+    /// released at this call (`released`) is not used after its close.
     fn emit_use_after_close(
         &self,
         node_idx: NodeIndex,
         info: &NodeInfo,
         state: &ProductState,
+        released: &[SymbolId],
         events: &mut Vec<TransferEvent>,
     ) {
         let any_mention = matches!(self.lang, Lang::C | Lang::Cpp | Lang::Rust);
@@ -1092,6 +1132,7 @@ impl DefaultTransfer<'_> {
             }
             if let Some(sym) = self.get_sym(info, used)
                 && !reported.contains(&sym)
+                && !released.contains(&sym)
                 && state.resource.get(sym) == ResourceLifecycle::CLOSED
             {
                 // Only members were freed through the owner: a use reads
@@ -1401,6 +1442,7 @@ impl DefaultTransfer<'_> {
             .passed
             .iter()
             .filter(|p| !reads.addressed.contains(&p.name) && !self.is_pair_call(&p.callee))
+            .filter(|p| !self.handoff_reads_nothing(info, p))
             .map(|p| &p.name);
         for name in reads
             .deref
@@ -1454,6 +1496,7 @@ impl DefaultTransfer<'_> {
                 r.passed
                     .iter()
                     .filter(|p| p.whole && !self.is_pair_call(&p.callee))
+                    .filter(|p| self.lang != Lang::C || !self.handoff_reads_nothing(info, p))
                     .map(|p| &p.name)
             });
             for name in handed_whole {
@@ -1652,7 +1695,9 @@ impl DefaultTransfer<'_> {
 
     /// A call to a function of this file that releases one of its
     /// parameters: the OPEN handle passed at that position is released.
-    fn apply_release_wrappers(&self, info: &NodeInfo, state: &mut ProductState) {
+    /// Positions set in `summarised` were handled by the callee's lifetime
+    /// summary.
+    fn apply_release_wrappers(&self, info: &NodeInfo, summarised: u64, state: &mut ProductState) {
         if self.lang != Lang::C {
             return;
         }
@@ -1670,6 +1715,7 @@ impl DefaultTransfer<'_> {
             // and the call must not rebind that same variable
             // (`fd = wrapper(fd)`): the result replaces the handle.
             if k < 64
+                && summarised & (1u64 << k) == 0
                 && info.call.arg_bare_names & (1u64 << k) != 0
                 && let Some([arg]) = info.call.arg_uses.get(k).map(Vec::as_slice)
                 && info.taint.defines.as_deref() != Some(arg.as_str())
@@ -1678,6 +1724,251 @@ impl DefaultTransfer<'_> {
             {
                 state.resource.set(sym, ResourceLifecycle::CLOSED);
             }
+        }
+    }
+
+    /// The effect of this node's own call on the pointer it hands over at
+    /// `arg` (`inner`: on what the callee loads through it), from the
+    /// callee's lifetime summary.  `None` without one.
+    fn callee_effect(&self, info: &NodeInfo, arg: usize, inner: bool) -> Option<SlotEffect> {
+        let lifetimes = self.lifetimes?;
+        if !matches!(self.lang, Lang::C | Lang::Cpp)
+            || info.kind != StmtKind::Call
+            || info.call.callee_nesting != CalleeNesting::Own
+        {
+            return None;
+        }
+        let callee = info.call.callee.as_deref()?;
+        lifetimes.resolver.effect(
+            lifetimes.container,
+            callee,
+            info.call.arg_uses.len(),
+            arg,
+            inner,
+        )
+    }
+
+    /// A pointer handed whole to a function whose summary shows it neither
+    /// reads, keeps nor passes on that parameter: the call is no use of the
+    /// memory.  A release there is reported by `apply_callee_lifetimes`.
+    fn handoff_reads_nothing(&self, info: &NodeInfo, passed: &PassedPointer) -> bool {
+        passed.whole
+            && info.call.callee.as_deref() == Some(passed.callee.as_str())
+            && self
+                .callee_effect(info, passed.arg, false)
+                .is_some_and(|e| !e.deref && !e.escape && !e.unknown)
+    }
+
+    /// C / C++: apply the lifetime summary of the called function to the
+    /// handles it receives, whole (`f(p)`), by address (`f(&p)`, the callee
+    /// loading `*pp`) or inside a local aggregate (`s.f = p; f(s)`).  A
+    /// release of a closed handle is a double close (a possible one when the
+    /// callee releases on some paths only); a release of an open one closes
+    /// it, or hands it over when only some paths release it.  A read through
+    /// the address of a closed handle is a use after close.  Returns the
+    /// argument positions the summary covered.
+    fn apply_callee_lifetimes(
+        &self,
+        node_idx: NodeIndex,
+        info: &NodeInfo,
+        released: &mut smallvec::SmallVec<[SymbolId; 4]>,
+        state: &mut ProductState,
+        events: &mut Vec<TransferEvent>,
+    ) -> u64 {
+        let Some(lifetimes) = self.lifetimes else {
+            return 0;
+        };
+        let Some(callee) = info.call.callee.as_deref() else {
+            return 0;
+        };
+        if self.is_pair_call(callee) {
+            return 0;
+        }
+        let mut summarised = 0u64;
+        let mut replaced = smallvec::SmallVec::<[SymbolId; 2]>::new();
+        for (j, arg) in info.call.arg_uses.iter().enumerate().take(64) {
+            let [name] = arg.as_slice() else {
+                continue;
+            };
+            // `p = f(p)`: the result replaces the handle.
+            if info.taint.defines.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let Some(sym) = self.get_sym(info, name) else {
+                continue;
+            };
+            let bit = 1u64 << j;
+            let whole = info.call.arg_bare_names & bit != 0
+                || info.pointer_reads.as_deref().is_some_and(|r| {
+                    r.passed
+                        .iter()
+                        .any(|p| p.whole && p.arg == j && &p.name == name)
+                });
+            let address = !whole
+                && info.call.arg_projection_mask & bit == 0
+                && info.call.out_param_names.iter().any(|n| n == name);
+            let was_open = state.resource.get(sym).contains(ResourceLifecycle::OPEN);
+            if whole {
+                if let Some(effect) = self.callee_effect(info, j, false) {
+                    summarised |= bit;
+                    if effect.may_replace {
+                        replaced.push(sym);
+                    }
+                    self.apply_slot_effect(node_idx, sym, effect, false, state, events);
+                }
+                if !state.aggregate_slots.is_empty()
+                    && let Some(path) = lifetimes.resolver.projection(
+                        lifetimes.container,
+                        callee,
+                        info.call.arg_uses.len(),
+                        j,
+                    )
+                    && let Some(&value) = state.aggregate_slots.get(&(sym, path.to_owned()))
+                    && let Some(effect) = self.callee_effect(info, j, true)
+                    && self.closed_whole(value, state)
+                    && (effect.release != Release::None
+                        || effect.deref && state.dangling.contains(&value))
+                {
+                    self.apply_slot_effect(node_idx, value, effect, true, state, events);
+                }
+            } else if address && let Some(effect) = self.callee_effect(info, j, true) {
+                summarised |= bit;
+                self.apply_slot_effect(node_idx, sym, effect, true, state, events);
+            }
+            // Released by this call: its own use of the handle came first
+            // (`session_destroy(s)` also reads as a use by name).
+            if was_open
+                && !state.resource.get(sym).contains(ResourceLifecycle::OPEN)
+                && !released.contains(&sym)
+            {
+                released.push(sym);
+            }
+        }
+        // A second parameter can designate the very same C++ pointer
+        // variable, and may have reset it after the allocation was freed.
+        for sym in replaced {
+            if self.closed_whole(sym, state) {
+                state.resource.set(sym, ResourceLifecycle::MOVED);
+                state.dangling.remove(&sym);
+                state.handed_on.remove(&sym);
+            }
+        }
+        summarised
+    }
+
+    /// Whether `sym` holds a handle released on every path here, with no
+    /// part of it released alone and no pending `realloc`.
+    fn closed_whole(&self, sym: SymbolId, state: &ProductState) -> bool {
+        #[cfg(not(feature = "dynamic"))]
+        if realloc_pending(state, sym) {
+            return false;
+        }
+        state.resource.get(sym) == ResourceLifecycle::CLOSED
+            && !state.member_released.contains_key(&sym)
+    }
+
+    fn apply_slot_effect(
+        &self,
+        node_idx: NodeIndex,
+        sym: SymbolId,
+        effect: SlotEffect,
+        through_address: bool,
+        state: &mut ProductState,
+        events: &mut Vec<TransferEvent>,
+    ) {
+        let reported = events.iter().any(|e| e.node == node_idx && e.var == sym);
+        let lc = state.resource.get(sym);
+        if self.closed_whole(sym, state) {
+            let kind = match effect.release {
+                Release::Must => Some(TransferEventKind::DoubleClose),
+                Release::May => Some(TransferEventKind::MayDoubleClose),
+                // `f(&p)` with `f` reading `*pp`, or handing it to code the
+                // summary cannot follow, as a whole-pointer hand-off would.
+                Release::None
+                    if through_address && (effect.deref || effect.escape || effect.unknown) =>
+                {
+                    Some(TransferEventKind::UseAfterClose)
+                }
+                Release::None => None,
+            };
+            if let Some(kind) = kind
+                && !reported
+            {
+                events.push(TransferEvent {
+                    kind,
+                    node: node_idx,
+                    var: sym,
+                });
+            }
+        } else if lc.contains(ResourceLifecycle::OPEN) {
+            match effect.release {
+                Release::Must if effect.may_replace => {
+                    state.resource.set(sym, ResourceLifecycle::MOVED)
+                }
+                Release::Must => state.resource.set(sym, ResourceLifecycle::CLOSED),
+                // Released on some paths, kept by the callee on none we can
+                // see: the caller no longer owns it alone.
+                Release::May => state.resource.set(sym, ResourceLifecycle::MOVED),
+                Release::None => {}
+            }
+        }
+    }
+
+    /// Keep the last unambiguous field or constant-index store on this path.
+    /// Writes to the source variable break its association with the slot.
+    fn update_aggregate_slots(&self, info: &NodeInfo, state: &mut ProductState) {
+        let Some(lifetimes) = self.lifetimes else {
+            return;
+        };
+        let reads = info.pointer_reads.as_deref();
+        let store = reads.and_then(|r| r.stored.as_ref());
+        if !state.aggregate_slots.is_empty() {
+            for name in info
+                .taint
+                .defines
+                .iter()
+                .chain(&info.taint.extra_defines)
+                .chain(&info.call.out_param_names)
+                .chain(reads.into_iter().flat_map(|r| &r.addressed))
+            {
+                if let Some(sym) = self.get_sym(info, name) {
+                    state
+                        .aggregate_slots
+                        .retain(|(owner, _), source| *owner != sym && *source != sym);
+                }
+            }
+            // A call receiving an array may change its elements.
+            if info.kind == StmtKind::Call && info.call.callee.as_deref() != Some("__index_set__") {
+                for arg in info.call.arg_uses.iter().flatten() {
+                    if let Some(sym) = self.get_sym(info, arg) {
+                        state.aggregate_slots.retain(|(owner, _), _| *owner != sym);
+                    }
+                }
+            }
+        }
+        let Some(slot) = store else { return };
+        if lifetimes.aliased.contains(&slot.owner) {
+            return;
+        }
+        let Some(owner) = self.get_sym(info, &slot.owner) else {
+            return;
+        };
+        let Some(key) = &slot.key else {
+            state.aggregate_slots.retain(|(id, _), _| *id != owner);
+            return;
+        };
+        let key = (owner, key.clone());
+        if let Some(source) = reads
+            .and_then(|r| r.copied.as_ref())
+            .and_then(|v| self.get_sym(info, v))
+        {
+            if state.aggregate_slots.len() < super::engine::MAX_TRACKED_VARS
+                || state.aggregate_slots.contains_key(&key)
+            {
+                state.aggregate_slots.insert(key, source);
+            }
+        } else {
+            state.aggregate_slots.remove(&key);
         }
     }
 
@@ -1957,6 +2248,8 @@ impl DefaultTransfer<'_> {
         };
 
         let mut released: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
+        // Handles a callee's lifetime summary released at this call.
+        let mut by_summary: smallvec::SmallVec<[SymbolId; 4]> = smallvec::SmallVec::new();
 
         let direct_release = self.apply_release(
             false,
@@ -2016,9 +2309,13 @@ impl DefaultTransfer<'_> {
             }
         }
 
-        // ── Call to a same-file function that frees its parameter ────────
+        // ── Call to a function that releases or reads its parameter ──────
         if !direct_acquire && !direct_release && !info.in_defer {
-            self.apply_release_wrappers(info, state);
+            let summarised =
+                self.apply_callee_lifetimes(node_idx, info, &mut by_summary, state, events);
+            #[cfg(not(feature = "dynamic"))]
+            released.extend_from_slice(&by_summary);
+            self.apply_release_wrappers(info, summarised, state);
         }
         // ── Value stored through a call result ───────────────────────────
         // `get(l, k)->util = item;` / `*slot_at(c) = name;`: the target is
@@ -2238,7 +2535,7 @@ impl DefaultTransfer<'_> {
 
         #[cfg(feature = "dynamic")]
         if self.is_use_callee(&callee) {
-            self.emit_use_after_close(node_idx, info, state, events);
+            self.emit_use_after_close(node_idx, info, state, &by_summary, events);
         }
 
         #[cfg(feature = "dynamic")]
@@ -3454,6 +3751,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let mut state = ProductState::initial();
         state.resource.set(sym_f, ResourceLifecycle::OPEN);
@@ -3492,6 +3790,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: Some(&closeable),
+            lifetimes: None,
         };
         let ungated = DefaultTransfer {
             closeable_wrappers: Some(&empty),
@@ -3569,6 +3868,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let info = NodeInfo {
@@ -3607,6 +3907,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3647,6 +3948,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3688,6 +3990,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3727,6 +4030,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let mut state = ProductState::initial();
         state.resource.set(sym, ResourceLifecycle::CLOSED);
@@ -3832,6 +4136,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3884,6 +4189,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3923,6 +4229,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -3984,6 +4291,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -4044,6 +4352,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let mut state = ProductState::initial();
         state.resource.set(sym_f, ResourceLifecycle::OPEN);
@@ -4068,6 +4377,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         }
     }
 
@@ -4510,6 +4820,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let info = NodeInfo {
@@ -4581,6 +4892,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let lock_info = NodeInfo {
@@ -4644,6 +4956,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mk_call = |callee: &str| NodeInfo {
@@ -4701,6 +5014,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let info = NodeInfo {
             kind: StmtKind::Call,
@@ -4754,6 +5068,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         for callee in ["c.writer.header().Lock", "Foo::bar::Lock", "c[i].mu.Lock"] {
             let info = NodeInfo {
@@ -4876,6 +5191,7 @@ mod tests {
             ptr_proxy_hints: Some(&hints),
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let info = NodeInfo {
@@ -4945,6 +5261,7 @@ mod tests {
             ptr_proxy_hints: Some(&hints),
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let lock_info = NodeInfo {
@@ -5000,6 +5317,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let info = NodeInfo {
             kind: StmtKind::Call,
@@ -5044,6 +5362,7 @@ mod tests {
             ptr_proxy_hints: Some(&hints),
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
         let info = NodeInfo {
             kind: StmtKind::Call,
@@ -5072,6 +5391,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -5113,6 +5433,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -5153,6 +5474,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let mut state = ProductState::initial();
@@ -5193,6 +5515,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let info = NodeInfo {
@@ -5229,6 +5552,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         };
 
         let info = NodeInfo {
@@ -5261,6 +5585,7 @@ mod tests {
             ptr_proxy_hints: None,
             nonescaping_field_containers: None,
             closeable_wrappers: None,
+            lifetimes: None,
         }
     }
 

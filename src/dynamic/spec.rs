@@ -2679,6 +2679,7 @@ mod tests {
             rust_wildcards: None,
             hierarchy_edges: vec![],
             entry_kind: None,
+            param_lifetimes: None,
         };
         let spec = derive_from_func_summary(&diag, &evidence, Some(&summary))
             .expect("summary strategy must fire");
@@ -2784,6 +2785,7 @@ mod tests {
             rust_wildcards: None,
             hierarchy_edges: vec![],
             entry_kind,
+            param_lifetimes: None,
         }
     }
 
