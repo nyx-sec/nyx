@@ -355,6 +355,7 @@ mod tests {
                     String::new(),
                     None,
                     crate::symbol::FuncKind::Function,
+                    false,
                     Default::default(),
                 )],
             )
@@ -402,6 +403,7 @@ mod tests {
                 container.into(),
                 disambig,
                 FuncKind::Method,
+                false,
                 SsaFuncSummary {
                     param_to_return: vec![(1, Identity), (1, Identity)],
                     receiver_to_return: Some(Identity),
@@ -576,6 +578,7 @@ mod tests {
                     container.into(),
                     None,
                     crate::symbol::FuncKind::Method,
+                    false,
                     Default::default(),
                 )
             },

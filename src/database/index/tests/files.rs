@@ -211,6 +211,7 @@ fn multiple_projects_isolated() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        false,
         make_test_ssa_summary(),
     )];
     idx1.replace_ssa_summaries_for_file(&f1, &hash1, &sums1)
@@ -227,6 +228,7 @@ fn multiple_projects_isolated() {
         String::new(),
         None,
         crate::symbol::FuncKind::Function,
+        false,
         make_test_ssa_summary(),
     )];
     idx2.replace_ssa_summaries_for_file(&f2, &hash2, &sums2)

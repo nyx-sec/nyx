@@ -420,7 +420,8 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         Some(param_count),
         fn_disambig,
         fn_kind,
-    );
+    )
+    .with_variadic(params::c_variadic_params(ast, lang).is_some());
     let body_func_key = key.clone();
     summaries.insert(
         key,

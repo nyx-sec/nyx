@@ -3835,12 +3835,13 @@ pub(crate) enum UnindexedCalleeBody {
 }
 
 #[cfg(not(feature = "dynamic"))]
-fn structural_key(key: &FuncKey) -> (Lang, &str, &str, Option<usize>, Option<u32>, FuncKind) {
+fn structural_key(key: &FuncKey) -> (Lang, &str, &str, Option<usize>, bool, Option<u32>, FuncKind) {
     (
         key.lang,
         &key.container,
         &key.name,
         key.arity,
+        key.variadic,
         key.disambig,
         key.kind,
     )
@@ -3950,6 +3951,7 @@ pub(crate) fn build_eligible_bodies(
                         && k.container == key.container
                         && k.name == key.name
                         && k.arity == key.arity
+                        && k.variadic == key.variadic
                         && k.disambig == key.disambig
                         && k.kind == key.kind
                 })

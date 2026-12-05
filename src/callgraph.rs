@@ -630,13 +630,8 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     Some(container),
                     leaf,
                 );
-                let arity_filtered: Vec<&FuncKey> = widened
-                    .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
-                    .collect();
+                let fits = crate::symbol::preferred_arity(arity_hint, widened.iter(), false);
+                let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
                         graph.add_edge(
@@ -665,10 +660,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 let direct_matches: Vec<&FuncKey> = method_index
                     .resolve(caller_key.lang, Some(container), leaf)
                     .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
+                    .filter(|k| fits(k))
                     .collect();
                 if !arity_filtered.is_empty() && arity_filtered.len() > direct_matches.len() {
                     // Hierarchy fan-out path: add an edge per
@@ -939,13 +931,8 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                     Some(container),
                     leaf,
                 );
-                let arity_filtered: Vec<&FuncKey> = widened
-                    .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
-                    .collect();
+                let fits = crate::symbol::preferred_arity(arity_hint, widened.iter(), false);
+                let arity_filtered: Vec<&FuncKey> = widened.iter().filter(|k| fits(k)).collect();
                 if arity_filtered.len() == 1 {
                     if let Some(&target_node) = index.get(arity_filtered[0]) {
                         graph.add_edge(
@@ -974,10 +961,7 @@ pub fn build_call_graph(summaries: &GlobalSummaries, interop_edges: &[InteropEdg
                 let direct_matches: Vec<&FuncKey> = method_index
                     .resolve(caller_key.lang, Some(container), leaf)
                     .iter()
-                    .filter(|k| match arity_hint {
-                        Some(a) => k.arity == Some(a),
-                        None => true,
-                    })
+                    .filter(|k| fits(k))
                     .collect();
                 if !arity_filtered.is_empty() && arity_filtered.len() > direct_matches.len() {
                     // Hierarchy fan-out path: add an edge per

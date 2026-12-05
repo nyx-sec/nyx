@@ -52,6 +52,72 @@ pub(super) fn c_function_declarator(func_node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// Only the last direct parameter may mark the function as variadic. Nested
+/// callback declarators and C++ template packs have their own parameter lists.
+pub(super) fn c_variadic_params<'a>(node: Node<'a>, lang: &str) -> Option<Node<'a>> {
+    if !matches!(lang, "c" | "cpp") {
+        return None;
+    }
+    let decl = if node.fkind() == "lambda_expression" {
+        node.child_by_field_name("declarator")?
+    } else {
+        c_function_declarator(node)?
+    };
+    let params = decl.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    let mut terminal_ellipsis = false;
+    for child in params
+        .children(&mut cursor)
+        .filter(|n| !n.is_extra() && n.fkind() != ")")
+    {
+        // A C++ template pack has no statically known number of slots.
+        if child.fkind() == "variadic_parameter_declaration" {
+            return None;
+        }
+        terminal_ellipsis = matches!(child.fkind(), "variadic_parameter" | "...");
+    }
+    terminal_ellipsis.then_some(params)
+}
+
+fn c_fixed_params(
+    params: Node<'_>,
+    lang: &str,
+    code: &[u8],
+) -> Vec<(String, Option<TypeKind>, Vec<String>)> {
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter(|n| {
+            matches!(
+                n.fkind(),
+                "parameter_declaration" | "optional_parameter_declaration"
+            )
+        })
+        .enumerate()
+        .map(|(slot, param)| {
+            let mut decl = param.child_by_field_name("declarator");
+            while let Some(node) = decl {
+                if node.fkind() == "identifier"
+                    && let Some(name) = node_str(node, code)
+                {
+                    return (
+                        name.to_owned(),
+                        classify_param_type(param, lang, code),
+                        Vec::new(),
+                    );
+                }
+                decl = node.child_by_field_name("declarator").or_else(|| {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .find(|n| n.fkind() == "identifier" || n.fkind().ends_with("_declarator"))
+                });
+            }
+            // An unnamed formal occupies its position but cannot be referenced.
+            (format!("<unnamed:{slot}>"), None, Vec::new())
+        })
+        .collect()
+}
+
 #[cfg(not(feature = "dynamic"))]
 /// Extract parameter names + per-position [`TypeKind`] from a function
 /// AST node.  Each entry's second slot is `Some(TypeKind)` when the
@@ -106,6 +172,9 @@ pub(super) fn extract_param_meta<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<TypeKind>, Vec<String>)> {
+    if let Some(params) = c_variadic_params(func_node, lang) {
+        return c_fixed_params(params, lang, code);
+    }
     let cfg = param_config(lang);
     let mut out: Vec<(String, Option<TypeKind>, Vec<String>)> = Vec::new();
     // A FastAPI route binds its plain annotated formals from the request, so
@@ -286,6 +355,9 @@ pub(super) fn extract_param_meta<'a>(
     lang: &str,
     code: &'a [u8],
 ) -> Vec<(String, Option<TypeKind>, Vec<String>)> {
+    if let Some(params) = c_variadic_params(func_node, lang) {
+        return c_fixed_params(params, lang, code);
+    }
     let cfg = param_config(lang);
     let mut out: Vec<(String, Option<TypeKind>, Vec<String>)> = Vec::new();
     // A FastAPI route binds its plain annotated formals from the request, so

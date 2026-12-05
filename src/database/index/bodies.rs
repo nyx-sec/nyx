@@ -2,7 +2,7 @@ use super::Indexer;
 use crate::errors::{NyxError, NyxResult};
 
 /// One `ssa_function_bodies` row as the write paths take it:
-/// `(name, arity, lang, namespace, container, disambig, kind, body)`.
+/// `(name, arity, lang, namespace, container, disambig, kind, variadic, body)`.
 pub type SsaBodyRow = (
     String,
     usize,
@@ -11,6 +11,7 @@ pub type SsaBodyRow = (
     String,
     Option<u32>,
     crate::symbol::FuncKind,
+    bool,
     crate::summary::EncodedBody,
 );
 
@@ -38,6 +39,7 @@ pub fn encode_ssa_body_rows(
                 key.container,
                 key.disambig,
                 key.kind,
+                key.variadic,
                 encoded,
             ))
         })
@@ -45,7 +47,7 @@ pub fn encode_ssa_body_rows(
 }
 
 /// A loaded `ssa_function_bodies` row:
-/// `(file_path, name, lang, arity, namespace, container, disambig, kind, body)`.
+/// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic, body)`.
 pub type SsaBodyLoadRow<B> = (
     String,
     String,
@@ -55,6 +57,7 @@ pub type SsaBodyLoadRow<B> = (
     String,
     Option<u32>,
     crate::symbol::FuncKind,
+    bool,
     B,
 );
 
@@ -62,7 +65,7 @@ impl Indexer {
     /// Load every SSA callee body for this project, decoded.
     ///
     /// Returns rows with full metadata for `FuncKey` reconstruction:
-    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, CalleeSsaBody)`.
+    /// `(file_path, name, lang, arity, namespace, container, disambig, kind, variadic, CalleeSsaBody)`.
     /// Rows whose body does not decode are skipped with a warning.
     pub fn load_all_ssa_bodies(
         &self,
@@ -72,11 +75,15 @@ impl Indexer {
         Ok(rows
             .into_par_iter()
             .filter_map(
-                |(fp, name, lang, arity, ns, container, disambig, kind, body)| {
+                |(fp, name, lang, arity, ns, container, disambig, kind, variadic, body)| {
                     body.decode()
                         .map_err(|e| tracing::warn!("failed to deserialize SSA body: {e}"))
                         .ok()
-                        .map(|b| (fp, name, lang, arity, ns, container, disambig, kind, b))
+                        .map(|b| {
+                            (
+                                fp, name, lang, arity, ns, container, disambig, kind, variadic, b,
+                            )
+                        })
                 },
             )
             .collect())
@@ -90,7 +97,7 @@ impl Indexer {
     ) -> NyxResult<Vec<SsaBodyLoadRow<crate::summary::EncodedBody>>> {
         let mut stmt = self.c().prepare(
             "SELECT file_path, name, lang, arity, namespace, container, disambig,
-                    kind, body, param_count, block_count, body_fp, shape_fp
+                    kind, body, param_count, block_count, body_fp, shape_fp, variadic
              FROM ssa_function_bodies WHERE project = ?1",
         )?;
         let rows = stmt
@@ -104,6 +111,7 @@ impl Indexer {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<i64>>(6)?.map(|d| d as u32),
                     crate::symbol::FuncKind::from_slug(&row.get::<_, String>(7)?),
+                    row.get::<_, bool>(13)?,
                     crate::summary::EncodedBody {
                         bytes: row.get::<_, Vec<u8>>(8)?,
                         param_count: row.get::<_, i64>(9)? as usize,

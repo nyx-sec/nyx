@@ -218,7 +218,7 @@ impl FuncKind {
 
 /// Uniquely identifies a function across the entire project.
 ///
-/// Identity is a 6-tuple: `(lang, namespace, container, name, arity, disambig)`
+/// Identity is `(lang, namespace, container, name, arity, variadic, disambig)`
 /// plus a structural `kind` tag.  Every field is deliberately narrow so
 /// legitimately-distinct definitions never collide:
 ///
@@ -248,12 +248,12 @@ impl FuncKind {
 /// `HashMap<FuncKey, _>`.  A derived `Hash` re-walked all bytes of the three
 /// `String` identity fields on every lookup — measured 44.7% of all SipHash
 /// self-time (~3.8% active CPU) on mattermost.  We now cache a `u64` FxHash of
-/// the seven identity fields, computed once at construction, and the manual
+/// the identity fields, computed once at construction, and the manual
 /// `Hash` impl writes that single `u64`: `O(identity len)` → `O(1)` per hash.
 ///
 /// ## Soundness invariant
 ///
-/// The cached `hash` MUST stay consistent with the seven identity fields.  It
+/// The cached `hash` MUST stay consistent with the identity fields.  It
 /// is recomputed at every construction path ([`FuncKey::from_parts`],
 /// [`FuncKey::new_function`], `Default`, serde `Deserialize`) and after any
 /// identity mutation via the [`FuncKey::set_namespace`] /
@@ -275,18 +275,20 @@ pub struct FuncKey {
     pub container: String,
     pub name: String,
     pub arity: Option<usize>,
+    /// A C-style ellipsis follows the fixed parameters counted by `arity`.
+    pub variadic: bool,
     /// Numeric discriminator for same-name siblings (closures, duplicate defs).
     /// Typically the function node's start byte offset.
     pub disambig: Option<u32>,
     /// Structural role, Function, Method, Constructor, Closure, etc.
     pub kind: FuncKind,
-    /// Precomputed FxHash of the seven identity fields above.  Never
+    /// Precomputed FxHash of the identity fields above.  Never
     /// serialized (see `FuncKeyData`); recomputed on load.  Kept in sync by
     /// [`FuncKey::recompute_hash`] — see the type-level soundness note.
     hash: u64,
 }
 
-/// Wire form of [`FuncKey`] — the seven identity fields, no cached `hash`.
+/// Wire form of [`FuncKey`] — the identity fields, no cached `hash`.
 ///
 /// `FuncKey` serializes through this (`#[serde(into/from)]`) so the on-disk /
 /// on-wire JSON is byte-for-byte identical to the old derived form (same field
@@ -301,6 +303,8 @@ struct FuncKeyData {
     container: String,
     name: String,
     arity: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    variadic: bool,
     #[serde(default)]
     disambig: Option<u32>,
     #[serde(default)]
@@ -318,6 +322,7 @@ impl From<FuncKeyData> for FuncKey {
             d.disambig,
             d.kind,
         )
+        .with_variadic(d.variadic)
     }
 }
 
@@ -329,6 +334,7 @@ impl From<FuncKey> for FuncKeyData {
             container: k.container,
             name: k.name,
             arity: k.arity,
+            variadic: k.variadic,
             disambig: k.disambig,
             kind: k.kind,
         }
@@ -347,15 +353,7 @@ impl Hash for FuncKey {
         #[cfg(test)]
         assert_eq!(
             self.hash,
-            FuncKey::compute_hash(
-                self.lang,
-                &self.namespace,
-                &self.container,
-                &self.name,
-                self.arity,
-                self.disambig,
-                self.kind,
-            ),
+            self.compute_hash(),
             "FuncKey identity hash is stale — a field was mutated without recompute_hash()"
         );
         state.write_u64(self.hash);
@@ -371,6 +369,7 @@ impl PartialEq for FuncKey {
         self.hash == other.hash
             && self.lang == other.lang
             && self.arity == other.arity
+            && self.variadic == other.variadic
             && self.disambig == other.disambig
             && self.kind == other.kind
             && self.name == other.name
@@ -396,7 +395,7 @@ impl Default for FuncKey {
 }
 
 impl FuncKey {
-    /// Deterministic FxHash of the seven identity fields, in a fixed order.
+    /// Deterministic FxHash of the identity fields, in a fixed order.
     ///
     /// FxHash (not SipHash) so the precompute is cheap and stable across
     /// processes — a key reconstructed from a persisted summary hashes
@@ -404,23 +403,18 @@ impl FuncKey {
     /// source of truth: `recompute_hash`, `from_parts`, and the debug integrity
     /// check in `Hash` all route through this function.
     #[inline]
-    fn compute_hash(
-        lang: Lang,
-        namespace: &str,
-        container: &str,
-        name: &str,
-        arity: Option<usize>,
-        disambig: Option<u32>,
-        kind: FuncKind,
-    ) -> u64 {
+    fn compute_hash(&self) -> u64 {
         let mut h = FxHasher::default();
-        lang.hash(&mut h);
-        namespace.hash(&mut h);
-        container.hash(&mut h);
-        name.hash(&mut h);
-        arity.hash(&mut h);
-        disambig.hash(&mut h);
-        kind.hash(&mut h);
+        self.lang.hash(&mut h);
+        self.namespace.hash(&mut h);
+        self.container.hash(&mut h);
+        self.name.hash(&mut h);
+        self.arity.hash(&mut h);
+        if self.variadic {
+            true.hash(&mut h);
+        }
+        self.disambig.hash(&mut h);
+        self.kind.hash(&mut h);
         h.finish()
     }
 
@@ -438,21 +432,19 @@ impl FuncKey {
         disambig: Option<u32>,
         kind: FuncKind,
     ) -> Self {
-        let namespace = namespace.into();
-        let container = container.into();
-        let name = name.into();
-        let hash =
-            FuncKey::compute_hash(lang, &namespace, &container, &name, arity, disambig, kind);
-        FuncKey {
+        let mut key = FuncKey {
             lang,
-            namespace,
-            container,
-            name,
+            namespace: namespace.into(),
+            container: container.into(),
+            name: name.into(),
             arity,
+            variadic: false,
             disambig,
             kind,
-            hash,
-        }
+            hash: 0,
+        };
+        key.recompute_hash();
+        key
     }
 
     /// Recompute and store the cached identity hash from the current fields.
@@ -460,15 +452,25 @@ impl FuncKey {
     /// through a setter (see the type-level soundness note).
     #[inline]
     pub fn recompute_hash(&mut self) {
-        self.hash = FuncKey::compute_hash(
-            self.lang,
-            &self.namespace,
-            &self.container,
-            &self.name,
-            self.arity,
-            self.disambig,
-            self.kind,
-        );
+        self.hash = self.compute_hash();
+    }
+
+    /// Set the C-style variadic signature while preserving the cached hash.
+    pub fn with_variadic(mut self, variadic: bool) -> Self {
+        let variadic = variadic && matches!(self.lang, Lang::C | Lang::Cpp);
+        if self.variadic != variadic {
+            self.variadic = variadic;
+            self.recompute_hash();
+        }
+        self
+    }
+
+    /// Whether this signature accepts the positional arguments at a call.
+    pub(crate) fn accepts_arity(&self, supplied: Option<usize>) -> bool {
+        supplied.is_none_or(|n| {
+            self.arity
+                .is_some_and(|p| p == n || (self.variadic && p < n))
+        })
     }
 
     /// Set `namespace`, keeping the cached hash consistent.
@@ -523,6 +525,31 @@ impl FuncKey {
     }
 }
 
+/// Within one lookup scope, prefer a fixed overload that takes exactly this
+/// many arguments. C-style ellipses consume only arguments past the fixed slots.
+pub(crate) fn preferred_arity<'a>(
+    arity: Option<usize>,
+    scope: impl Iterator<Item = &'a FuncKey> + Clone,
+    allow_defaults: bool,
+) -> impl Fn(&FuncKey) -> bool {
+    move |key| {
+        if key.variadic
+            && arity.is_some()
+            && scope.clone().any(|other| {
+                !other.variadic && other.container == key.container && other.arity == arity
+            })
+        {
+            return false;
+        }
+        key.accepts_arity(arity)
+            || (allow_defaults
+                && !key.variadic
+                && arity
+                    .zip(key.arity)
+                    .is_some_and(|(given, declared)| given < declared))
+    }
+}
+
 impl fmt::Display for FuncKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}::{}::", self.lang, self.namespace)?;
@@ -532,6 +559,9 @@ impl fmt::Display for FuncKey {
         write!(f, "{}", self.name)?;
         if let Some(a) = self.arity {
             write!(f, "/{a}")?;
+            if self.variadic {
+                f.write_str("+")?;
+            }
         }
         if let Some(d) = self.disambig {
             write!(f, "#{d}")?;

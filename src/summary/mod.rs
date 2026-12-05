@@ -323,6 +323,9 @@ pub struct FuncSummary {
     /// Total number of parameters (including `self`/`&self` for methods).
     pub param_count: usize,
 
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
+
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
 
@@ -499,6 +502,9 @@ pub struct FuncSummary {
     // ── Signature information ────────────────────────────────────────────
     /// Total number of parameters (including `self`/`&self` for methods).
     pub param_count: usize,
+
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variadic: bool,
 
     /// Parameter names in declaration order.
     pub param_names: Vec<String>,
@@ -702,6 +708,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
+        .with_variadic(self.variadic)
     }
 
     /// Phase-04 [`FuncKey`] builder that consults a project-wide
@@ -727,6 +734,7 @@ impl FuncSummary {
             self.disambig,
             self.kind,
         )
+        .with_variadic(self.variadic)
     }
 }
 
@@ -1820,6 +1828,7 @@ impl GlobalSummaries {
                 && k.container == key.container
                 && k.name == key.name
                 && k.arity == key.arity
+                && k.variadic == key.variadic
                 && k.kind == key.kind
         });
         let first = matches.next()?;
@@ -2583,8 +2592,19 @@ impl GlobalSummaries {
                 // Smallest by the structural fields that tell same-leaf
                 // siblings apart, so the pick does not depend on map order.
                 Some((bk, _)) => {
-                    (&key.namespace, &key.container, &key.arity, &key.disambig)
-                        < (&bk.namespace, &bk.container, &bk.arity, &bk.disambig)
+                    (
+                        &key.namespace,
+                        &key.container,
+                        &key.arity,
+                        &key.variadic,
+                        &key.disambig,
+                    ) < (
+                        &bk.namespace,
+                        &bk.container,
+                        &bk.arity,
+                        &bk.variadic,
+                        &bk.disambig,
+                    )
                 }
             };
             if better {
@@ -3068,7 +3088,12 @@ impl GlobalSummaries {
             // to the caller-container step below.
             if !matches!(nq, "Self" | "self") {
                 let leaf = self.keys_same_lang(lang, q.name);
-                let is_free = |k: &FuncKey| k.container.is_empty() && arity_matches(q, k);
+                let free_arity = crate::symbol::preferred_arity(
+                    q.arity,
+                    leaf.iter().filter(|k| k.container.is_empty()),
+                    false,
+                );
+                let is_free = |k: &FuncKey| k.container.is_empty() && free_arity(k);
                 let (free, first) = tally(leaf, is_free);
                 return match (free, first) {
                     (1, Some(only)) => Resolved(only),
@@ -3104,120 +3129,9 @@ impl GlobalSummaries {
             CallReceiver::Other => {}
         }
 
-        #[cfg(feature = "dynamic")]
-        // ── Step 4: same-namespace unique leaf ──────────────────────
         let all = self.keys_same_lang(lang, q.name);
-
-        #[cfg(not(feature = "dynamic"))]
-        let all = self.keys_same_lang(lang, q.name);
-
-        if all.is_empty() {
-            return NotFound;
-        }
         #[cfg(feature = "dynamic")]
-        let mut widened = false;
-
-        #[cfg(feature = "dynamic")]
-        let (mut arity_n, mut arity_first) = tally(all, |k| arity_ok(q, k, widened));
-
-        #[cfg(feature = "dynamic")]
-        if arity_n == 0 && q.arity.is_some() && q.caller_lang.allows_under_application() {
-            // Exact-arity match found nothing. Tolerate under-application:
-            // `FuncKey::arity` is the *total* parameter count, so a call
-            // supplying `a` arguments to a function declared with more
-            // parameters (the surplus being default-valued / optional) is a
-            // routine, valid call shape in Python, JS/TS, PHP, and Ruby. Retry
-            // with `param_count >= call_arity` so these calls still resolve.
-            //
-            // This only ever WIDENS the candidate set, and resolution below
-            // still requires a unique candidate, so a genuinely ambiguous name
-            // degrades to `Ambiguous`, never a wrong `Resolved`. Exact-arity
-            // matches always take precedence (this branch runs only when none
-            // exist), so no existing exact-match resolution regresses.
-            widened = true;
-            (arity_n, arity_first) = tally(all, |k| arity_ok(q, k, true));
-        }
-
-        #[cfg(feature = "dynamic")]
-        if arity_n == 0 {
-            return NotFound;
-        }
-
-        #[cfg(feature = "dynamic")]
-        let in_arity = |k: &FuncKey| arity_ok(q, k, widened);
-
-        #[cfg(feature = "dynamic")]
-        let in_caller_ns = |k: &FuncKey| in_arity(k) && k.namespace == q.caller_namespace;
-
-        #[cfg(feature = "dynamic")]
-        let (same_ns_n, same_ns_first) = tally(all, in_caller_ns);
-
-        #[cfg(feature = "dynamic")]
-        if same_ns_n == 1
-            && let Some(only) = same_ns_first
-        {
-            return Resolved(only);
-        }
-
-        #[cfg(feature = "dynamic")]
-        // ── Step 5: receiver_var tie-break (soft) ───────────────────
-        if let Some(rv) = q.receiver_var
-            && let Some(key) = self.qualified_unique(q, rv)
-        {
-            return Resolved(key);
-        }
-
-        #[cfg(feature = "dynamic")]
-        // ── Step 5.5: bare-call free-function preference ────────────
-        // A call with no receiver, no namespace qualifier, and no
-        // authoritative receiver type is syntactically a free-function
-        // invocation: a class method cannot be invoked that way from
-        // outside its own class (intra-class self-calls were already
-        // resolved by step 3).  When the same-namespace candidate set
-        // contains exactly one empty-container entry, it is the
-        // unambiguous target, returning Ambiguous here would be a
-        // silent false negative whenever a top-level helper happens to
-        // share a name with some method elsewhere in the file.
-        let syntactic_bare = q.receiver_type.is_none()
-            && q.namespace_qualifier.is_none()
-            && q.receiver_var.is_none();
-
-        #[cfg(feature = "dynamic")]
-        if syntactic_bare {
-            let (n, first) = tally(all, |k| in_caller_ns(k) && k.container.is_empty());
-            if n == 1
-                && let Some(only) = first
-            {
-                return Resolved(only);
-            }
-        }
-
-        #[cfg(feature = "dynamic")]
-        // ── Step 6: leaf fallback ───────────────────────────────────
-        if arity_n == 1
-            && let Some(only) = arity_first
-        {
-            return Resolved(only);
-        }
-
-        #[cfg(feature = "dynamic")]
-        // Multiple arity-matched candidates remain.  When a qualified
-        // hint was supplied but missed, refuse to guess, a silent
-        // leaf-name pick would defeat the point of qualified-first
-        // resolution.  (`receiver_type` is handled in Step 1 and never
-        // reaches here; `namespace_qualifier` / `caller_container`
-        // missing their target flow through as a soft miss.)
-        if q.has_qualified_hint() {
-            return Ambiguous(gather(all, &in_arity));
-        }
-
-        #[cfg(feature = "dynamic")]
-        // No qualified hints whatsoever, tolerate namespace narrowing.
-        match (same_ns_n, same_ns_first) {
-            (1, Some(only)) => Resolved(only),
-            (0, _) => Ambiguous(gather(all, &in_arity)),
-            _ => Ambiguous(gather(all, &in_caller_ns)),
-        }
+        return self.resolve_leaf_steps(q, all, want_candidates);
 
         #[cfg(not(feature = "dynamic"))]
         match self.resolve_leaf_steps(q, all, want_candidates) {
@@ -3240,7 +3154,6 @@ impl GlobalSummaries {
         }
     }
 
-    #[cfg(not(feature = "dynamic"))]
     /// Steps 4 to 6 of [`Self::resolve_callee_steps`]: leaf lookup over
     /// `all`, the same-language functions named `q.name`.
     fn resolve_leaf_steps<'s>(
@@ -3254,30 +3167,21 @@ impl GlobalSummaries {
             |keys, keep: &dyn Fn(&FuncKey) -> bool| gather_candidates(want_candidates, keys, keep);
 
         // ── Step 4: same-namespace unique leaf ──────────────────────
-        let mut widened = false;
-        let (mut arity_n, mut arity_first) = tally(all, |k| arity_ok(q, k, widened));
-        if arity_n == 0 && q.arity.is_some() && q.caller_lang.allows_under_application() {
-            // Exact-arity match found nothing. Tolerate under-application:
-            // `FuncKey::arity` is the *total* parameter count, so a call
-            // supplying `a` arguments to a function declared with more
-            // parameters (the surplus being default-valued / optional) is a
-            // routine, valid call shape in Python, JS/TS, PHP, and Ruby. Retry
-            // with `param_count >= call_arity` so these calls still resolve.
-            //
-            // This only ever WIDENS the candidate set, and resolution below
-            // still requires a unique candidate, so a genuinely ambiguous name
-            // degrades to `Ambiguous`, never a wrong `Resolved`. Exact-arity
-            // matches always take precedence (this branch runs only when none
-            // exist), so no existing exact-match resolution regresses.
-            widened = true;
-            (arity_n, arity_first) = tally(all, |k| arity_ok(q, k, true));
-        }
+        let allow_defaults = q.arity.is_some()
+            && q.caller_lang.allows_under_application()
+            && !all.iter().any(|k| k.accepts_arity(q.arity));
+        let in_arity = crate::symbol::preferred_arity(q.arity, all.iter(), allow_defaults);
+        let (arity_n, arity_first) = tally(all, &in_arity);
         if arity_n == 0 {
             return NotFound;
         }
-        let in_arity = |k: &FuncKey| arity_ok(q, k, widened);
-
-        let in_caller_ns = |k: &FuncKey| in_arity(k) && k.namespace == q.caller_namespace;
+        let same_namespace = |k: &FuncKey| k.namespace == q.caller_namespace;
+        let local_arity = crate::symbol::preferred_arity(
+            q.arity,
+            all.iter().filter(|k| same_namespace(k)),
+            allow_defaults,
+        );
+        let in_caller_ns = |k: &FuncKey| same_namespace(k) && local_arity(k);
         let (same_ns_n, same_ns_first) = tally(all, in_caller_ns);
         if same_ns_n == 1
             && let Some(only) = same_ns_first
@@ -3348,12 +3252,11 @@ impl GlobalSummaries {
         }
         let qual = format!("{container}::{}", q.name);
         let keys = self.keys_qualified(q.caller_lang, &qual);
-        match tally(keys, |k| arity_matches(q, k)) {
+        let fits = crate::symbol::preferred_arity(q.arity, keys.iter(), false);
+        match tally(keys, &fits) {
             (0, _) => None,
             (1, first) => first,
-            _ => match tally(keys, |k| {
-                arity_matches(q, k) && k.namespace == q.caller_namespace
-            }) {
+            _ => match tally(keys, |k| fits(k) && k.namespace == q.caller_namespace) {
                 (1, only) => only,
                 _ => None,
             },
@@ -3368,7 +3271,7 @@ impl GlobalSummaries {
             let a = q.arity?;
             let qual = format!("{sup}::{}", q.name);
             let keys = self.keys_qualified(q.caller_lang, &qual);
-            match tally(keys, |k| matches!(k.arity, Some(p) if p > a)) {
+            match tally(keys, |k| !k.variadic && matches!(k.arity, Some(p) if p > a)) {
                 (1, only) => only,
                 _ => None,
             }
@@ -3677,11 +3580,6 @@ impl GlobalSummaries {
 
     /// The steps behind [`Self::resolve_callee_widened`].
     fn resolve_callee_widened_steps(&self, q: &CalleeQuery<'_>) -> Vec<FuncKey> {
-        let arity_matches = |k: &FuncKey| match q.arity {
-            Some(a) => k.arity == Some(a),
-            None => true,
-        };
-
         let single_fallback =
             || -> Vec<FuncKey> { self.resolve_callee_unique(q).into_iter().collect() };
 
@@ -3714,8 +3612,9 @@ impl GlobalSummaries {
         };
         let qualified_lookup = |container: &str| -> Vec<FuncKey> {
             let qual = format!("{container}::{}", q.name);
-            self.keys_qualified(q.caller_lang, &qual)
-                .iter()
+            let keys = self.keys_qualified(q.caller_lang, &qual);
+            let arity_matches = crate::symbol::preferred_arity(q.arity, keys.iter(), false);
+            keys.iter()
                 .filter(|k| self.by_key.contains_key(*k) && arity_matches(k))
                 .cloned()
                 .collect()
@@ -3947,19 +3846,7 @@ fn gather_candidates<'a>(
 
 /// Hard arity filter: with no call arity every key passes.
 fn arity_matches(q: &CalleeQuery<'_>, k: &FuncKey) -> bool {
-    match q.arity {
-        Some(a) => k.arity == Some(a),
-        None => true,
-    }
-}
-
-/// [`arity_matches`], or with `widened` the under-application rule
-/// (`param_count >= call_arity`) used when no exact-arity match exists.
-fn arity_ok(q: &CalleeQuery<'_>, k: &FuncKey, widened: bool) -> bool {
-    match (q.arity, widened) {
-        (Some(a), true) => matches!(k.arity, Some(p) if p >= a),
-        _ => arity_matches(q, k),
-    }
+    k.accepts_arity(q.arity)
 }
 
 /// How many of `keys` satisfy `keep`, counted up to 2 (every decision in the
@@ -4259,6 +4146,54 @@ mod arity_leniency_tests {
             ..Default::default()
         };
         (key, summary)
+    }
+
+    #[test]
+    fn c_variadic_resolution_respects_scope_and_overload_rank() {
+        let mut gs = GlobalSummaries::new();
+        let mut add = |owner: &str, fixed: usize, variadic: bool| {
+            let s = FuncSummary {
+                name: "report".into(),
+                file_path: "reports.cpp".into(),
+                lang: "cpp".into(),
+                container: owner.into(),
+                param_count: fixed,
+                variadic,
+                ..Default::default()
+            };
+            let key = s.func_key(None);
+            gs.insert(key.clone(), s);
+            key
+        };
+        let variadic = add("Report", 1, true);
+        let fixed = add("Report", 2, false);
+        let other = add("Other", 3, false);
+        let free = add("", 1, true);
+        assert_eq!(
+            gs.resolve_callee_key_unique("report", Lang::Cpp, "reports.cpp", Some(3)),
+            Some(free)
+        );
+        let query = |owner, given| {
+            gs.resolve_callee_unique(&CalleeQuery {
+                name: "report",
+                caller_lang: Lang::Cpp,
+                caller_namespace: "main.cpp",
+                caller_container: None,
+                receiver_type: None,
+                namespace_qualifier: Some(owner),
+                receiver_var: None,
+                arity: Some(given),
+                #[cfg(not(feature = "dynamic"))]
+                caller_name: None,
+                #[cfg(not(feature = "dynamic"))]
+                receiver_class: None,
+            })
+        };
+        assert_eq!(query("Report", 2), Some(fixed));
+        assert_eq!(query("Report", 3), Some(variadic.clone()));
+        assert_eq!(query("Report", 1), Some(variadic));
+        assert_eq!(query("Report", 0), None);
+        assert_eq!(query("Other", 3), Some(other));
     }
 
     /// `run_cmd(cmd, opts=None)` (param_count 2) called as `run_cmd(user)`

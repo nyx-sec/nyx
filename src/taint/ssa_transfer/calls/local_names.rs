@@ -242,146 +242,6 @@ pub(crate) fn resolve_local_func_key_query(
 /// Shared by the indexed (borrowed refs) and linear-scan fallback paths of
 /// [`resolve_local_func_key_query`] so neither clones the candidate list.
 fn resolve_lfk_query_from(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncKey> {
-    #[cfg(feature = "dynamic")]
-    if all.is_empty() {
-        return None;
-    }
-
-    #[cfg(feature = "dynamic")]
-    // Exact arity first.  When no candidate has the call's arity, tolerate
-    // under-application (`param_count >= call_arity`): the surplus parameters
-    // are default-valued or optional, a routine call shape in Python, JS/TS,
-    // PHP and Ruby.  Mirrors the global resolver's widening so a same-file
-    // callee with optional parameters resolves like a cross-file one.
-    let widened = q.caller_lang.allows_under_application()
-        && q.arity
-            .is_some_and(|a| !all.iter().any(|k| k.arity == Some(a)));
-
-    #[cfg(feature = "dynamic")]
-    let arity_matches = |k: &FuncKey| match q.arity {
-        Some(a) if widened => matches!(k.arity, Some(p) if p >= a),
-        Some(a) => k.arity == Some(a),
-        None => true,
-    };
-
-    #[cfg(feature = "dynamic")]
-    let pick_with_container = |container: &str| -> Option<FuncKey> {
-        if container.is_empty() {
-            return None;
-        }
-        let narrowed: Vec<&FuncKey> = all
-            .iter()
-            .copied()
-            .filter(|k| k.container == container)
-            .filter(|k| arity_matches(k))
-            .collect();
-        if narrowed.len() == 1 {
-            Some(narrowed[0].clone())
-        } else {
-            None
-        }
-    };
-
-    #[cfg(feature = "dynamic")]
-    if let Some(rt) = q.receiver_type {
-        if let Some(k) = pick_with_container(rt) {
-            return Some(k);
-        }
-        // Authoritative miss, do not silently pick a different container.
-        return None;
-    }
-
-    #[cfg(feature = "dynamic")]
-    if let Some(nq) = q.namespace_qualifier {
-        if let Some(k) = pick_with_container(nq) {
-            return Some(k);
-        }
-        // A `::`-qualified callee (`Type::method` / `module::func`) names a
-        // concrete type or module.  When no local definition has
-        // `container == <qualifier>`, the call is an external associated
-        // function (stdlib / third-party crate) or a module-path free
-        // function - never a same-leaf METHOD living in a different,
-        // unrelated container.  Refuse to fall through to the
-        // caller-container / arity-only / receiver-var heuristics below,
-        // which would otherwise bind the stdlib `File::open` to
-        // `impl V5Reader { fn open }` (caller-container self-collision) or
-        // `BufReader::new` to a unique-arity `UpdateFile::new` (arity-only
-        // leaf collision).  The one legitimate fall-through is a unique
-        // same-leaf FREE function (empty container, e.g.
-        // `crate::util::sanitize` → top-level `fn sanitize`).  `Self::` /
-        // `self::` is a genuine self-call and defers to caller_container.
-        if !matches!(nq, "Self" | "self") {
-            let free: Vec<&FuncKey> = all
-                .iter()
-                .copied()
-                .filter(|k| k.container.is_empty() && arity_matches(k))
-                .collect();
-            return if free.len() == 1 {
-                Some(free[0].clone())
-            } else {
-                None
-            };
-        }
-    }
-
-    #[cfg(feature = "dynamic")]
-    // Mirrors `GlobalSummaries::resolve_callee` step 3: only a call on the
-    // caller's own instance resolves through the caller's container.  A
-    // `super` / `parent` call targets a supertype, which this file-local
-    // index cannot see, so it is left to the global resolver.
-    match q.receiver() {
-        CallReceiver::Own => {
-            if let Some(cc) = q.caller_container
-                && let Some(k) = pick_with_container(cc)
-            {
-                return Some(k);
-            }
-        }
-        CallReceiver::Super => return None,
-        CallReceiver::Other => {}
-    }
-
-    #[cfg(feature = "dynamic")]
-    let arity_filtered: Vec<&FuncKey> = all.iter().copied().filter(|k| arity_matches(k)).collect();
-
-    #[cfg(feature = "dynamic")]
-    if arity_filtered.len() == 1 {
-        return Some(arity_filtered[0].clone());
-    }
-
-    #[cfg(feature = "dynamic")]
-    if let Some(rv) = q.receiver_var {
-        if let Some(k) = pick_with_container(rv) {
-            return Some(k);
-        }
-    }
-
-    #[cfg(feature = "dynamic")]
-    // Bare-call free-function preference, mirrors
-    // `GlobalSummaries::resolve_callee` step 5.5.  When the call is
-    // syntactically bare (no receiver, no namespace qualifier, no
-    // authoritative receiver type) and exactly one arity-matched local
-    // candidate is a free function (empty container), it is the
-    // unambiguous target: class methods cannot be invoked with
-    // bare-call syntax from outside their own class (self-calls are
-    // handled by the `caller_container` branch above).
-    if q.receiver_type.is_none() && q.namespace_qualifier.is_none() && q.receiver_var.is_none() {
-        let empty: Vec<&FuncKey> = arity_filtered
-            .iter()
-            .copied()
-            .filter(|k| k.container.is_empty())
-            .collect();
-        if empty.len() == 1 {
-            return Some(empty[0].clone());
-        }
-    }
-
-    #[cfg(feature = "dynamic")]
-    {
-        None
-    }
-
-    #[cfg(not(feature = "dynamic"))]
     let key = resolve_lfk_query_steps(all, q)?;
 
     #[cfg(not(feature = "dynamic"))]
@@ -392,13 +252,9 @@ fn resolve_lfk_query_from(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncK
         return None;
     }
 
-    #[cfg(not(feature = "dynamic"))]
-    {
-        Some(key)
-    }
+    Some(key)
 }
 
-#[cfg(not(feature = "dynamic"))]
 /// The lookup steps behind [`resolve_lfk_query_from`].
 fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<FuncKey> {
     if all.is_empty() {
@@ -411,29 +267,20 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
     // PHP and Ruby.  Mirrors the global resolver's widening so a same-file
     // callee with optional parameters resolves like a cross-file one.
     let widened = q.caller_lang.allows_under_application()
-        && q.arity
-            .is_some_and(|a| !all.iter().any(|k| k.arity == Some(a)));
-    let arity_matches = |k: &FuncKey| match q.arity {
-        Some(a) if widened => matches!(k.arity, Some(p) if p >= a),
-        Some(a) => k.arity == Some(a),
-        None => true,
+        && q.arity.is_some()
+        && !all.iter().any(|k| k.accepts_arity(q.arity));
+    let pick_scope = |in_scope: &dyn Fn(&FuncKey) -> bool| {
+        let scope = all.iter().copied().filter(|k| in_scope(k));
+        let fits = crate::symbol::preferred_arity(q.arity, scope.clone(), widened);
+        let mut matching = scope.filter(|k| fits(k));
+        let first = matching.next()?;
+        matching.next().is_none().then(|| first.clone())
     };
-
     let pick_with_container = |container: &str| -> Option<FuncKey> {
         if container.is_empty() {
             return None;
         }
-        let narrowed: Vec<&FuncKey> = all
-            .iter()
-            .copied()
-            .filter(|k| k.container == container)
-            .filter(|k| arity_matches(k))
-            .collect();
-        if narrowed.len() == 1 {
-            Some(narrowed[0].clone())
-        } else {
-            None
-        }
+        pick_scope(&|k| k.container == container)
     };
 
     if let Some(rt) = q.receiver_type {
@@ -463,16 +310,7 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
         // `crate::util::sanitize` → top-level `fn sanitize`).  `Self::` /
         // `self::` is a genuine self-call and defers to caller_container.
         if !matches!(nq, "Self" | "self") {
-            let free: Vec<&FuncKey> = all
-                .iter()
-                .copied()
-                .filter(|k| k.container.is_empty() && arity_matches(k))
-                .collect();
-            return if free.len() == 1 {
-                Some(free[0].clone())
-            } else {
-                None
-            };
+            return pick_scope(&|k| k.container.is_empty());
         }
     }
 
@@ -492,9 +330,8 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
         CallReceiver::Other => {}
     }
 
-    let arity_filtered: Vec<&FuncKey> = all.iter().copied().filter(|k| arity_matches(k)).collect();
-    if arity_filtered.len() == 1 {
-        return Some(arity_filtered[0].clone());
+    if let Some(key) = pick_scope(&|_| true) {
+        return Some(key);
     }
 
     if let Some(rv) = q.receiver_var {
@@ -512,14 +349,7 @@ fn resolve_lfk_query_steps(all: &[&FuncKey], q: &CalleeQuery<'_>) -> Option<Func
     // bare-call syntax from outside their own class (self-calls are
     // handled by the `caller_container` branch above).
     if q.receiver_type.is_none() && q.namespace_qualifier.is_none() && q.receiver_var.is_none() {
-        let empty: Vec<&FuncKey> = arity_filtered
-            .iter()
-            .copied()
-            .filter(|k| k.container.is_empty())
-            .collect();
-        if empty.len() == 1 {
-            return Some(empty[0].clone());
-        }
+        return pick_scope(&|k| k.container.is_empty());
     }
 
     None
@@ -533,28 +363,19 @@ pub(in crate::taint::ssa_transfer) fn c_preproc_alternatives(
     name: &str,
     arity: Option<usize>,
 ) -> Vec<FuncKey> {
-    let pick = |k: &FuncKey| {
-        k.container.is_empty()
-            && k.lang == Lang::C
-            && match arity {
-                Some(a) => k.arity == Some(a),
-                None => true,
-            }
+    let select = |keys: &[&FuncKey]| {
+        let free = keys.iter().copied().filter(|k| k.container.is_empty());
+        let fits = crate::symbol::preferred_arity(arity, free.clone(), false);
+        free.filter(|k| fits(k)).cloned().collect()
     };
-    if let Some(res) = with_indexed_local_candidates(name, Lang::C, |keys| {
-        keys.iter()
-            .copied()
-            .filter(|k| pick(k))
-            .cloned()
-            .collect::<Vec<_>>()
-    }) {
+    if let Some(res) = with_indexed_local_candidates(name, Lang::C, select) {
         return res;
     }
-    local_summaries
+    let keys: SmallVec<[&FuncKey; 2]> = local_summaries
         .keys()
-        .filter(|k| k.name == name && pick(k))
-        .cloned()
-        .collect()
+        .filter(|k| k.name == name && k.lang == Lang::C)
+        .collect();
+    select(&keys)
 }
 
 pub(crate) fn resolve_local_func_key(

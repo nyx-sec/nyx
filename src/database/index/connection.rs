@@ -354,14 +354,12 @@ impl Indexer {
                 tracing::info!(
                     "db schema version changed ({old} → {current}), clearing summary caches"
                 );
-                // Drop ssa_function_bodies entirely: column type changed
-                // to BLOB in v3 and `CREATE TABLE IF NOT EXISTS` will
-                // not migrate the column on an existing table.
+                // Recreate the summary tables to refresh their identity constraints.
                 conn.execute_batch(
                     "DROP TABLE IF EXISTS ssa_function_bodies;
-                     DELETE FROM function_summaries;
-                     DELETE FROM ssa_function_summaries;
-                     DELETE FROM auth_check_summaries;
+                     DROP TABLE IF EXISTS function_summaries;
+                     DROP TABLE IF EXISTS ssa_function_summaries;
+                     DROP TABLE IF EXISTS auth_check_summaries;
                      DELETE FROM files;
                      DROP TABLE IF EXISTS cross_package_imports;
                      DROP TABLE IF EXISTS caller_scope_edges;
