@@ -158,6 +158,7 @@ pub(super) struct ParsedSource<'a> {
     pub(super) go_rand: std::cell::OnceCell<crate::patterns::go_rand::GoRandIndex>,
     pub(super) go_fixed_ivs: std::cell::OnceCell<crate::patterns::go_cipher::FixedIvs>,
     pub(super) go_imports_testing: std::cell::OnceCell<bool>,
+    pub(super) rust_parsed_addresses: crate::patterns::rust::parsed_addresses::ParsedAddresses,
     pub(super) rust_bounds: crate::patterns::rust_bounds::RustBounds<'a>,
     pub(super) go_fmt_receivers: crate::patterns::go_secrets::FmtReceivers,
     python_bindings: std::cell::OnceCell<crate::cfg::python_bindings::PythonBindings>,
@@ -272,6 +273,7 @@ impl<'a> ParsedSource<'a> {
             go_imports_testing: std::cell::OnceCell::new(),
             go_fmt_receivers: Default::default(),
             rust_bounds: Default::default(),
+            rust_parsed_addresses: Default::default(),
             #[cfg(not(feature = "dynamic"))]
             java_method_locals: Default::default(),
             #[cfg(not(feature = "dynamic"))]
