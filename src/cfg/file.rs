@@ -43,6 +43,7 @@ pub(crate) fn build_cfg_with_mongo<'a>(
     // Node kinds and their classes for this file's grammar, read by
     // `fkind()` / `lookup_node()` until the scope drops at the end.
     let _kind_table = fast_kind::install(&tree.language(), lang);
+    let _object_projections = is_js_ts_lang(lang).then(js_object_projection::FileScope::enter);
     let _session_fields = is_js_ts_lang(lang)
         .then(|| js_http_route_proof::session_fields::FileScope::enter(tree.root_node(), code));
     let _rust_fs = (lang == "rust").then(|| rust_fs::Scope::enter(tree.root_node(), code));

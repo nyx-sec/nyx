@@ -72,10 +72,12 @@ mod java_xpath;
 #[cfg(not(feature = "dynamic"))]
 mod js_command_output;
 mod js_destination_sinks;
+mod js_export_uses;
 mod js_host_guard;
 mod js_html_sanitizers;
 mod js_http_context;
 mod js_http_route_proof;
+mod js_object_projection;
 mod js_returned_records;
 #[doc(hidden)]
 pub use js_http_context::JsHttpContracts;
