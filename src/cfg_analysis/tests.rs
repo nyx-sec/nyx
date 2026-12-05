@@ -456,6 +456,41 @@ fn rust_unguarded_sinks(src: &[u8]) -> Vec<CfgFinding> {
 }
 
 #[test]
+fn rust_fixed_map_lookup_requires_a_literal_at_the_selected_key() {
+    let check = |import: &str, middle: &str, key: &str| {
+        let src = format!(
+            r#"{import}
+            use std::process::Command;
+            fn run(input: String) {{
+                let mut catalog = HashMap::new();
+                catalog.insert("visible", input.clone());
+                catalog.insert("local", "calendar".to_string());
+                {middle}
+                let selected = catalog.get("{key}").unwrap();
+                let _ = Command::new(selected).output();
+            }}"#
+        );
+        rust_unguarded_sinks(src.as_bytes())
+    };
+    let run = |middle, key| check("use std::collections::HashMap;", middle, key);
+    assert!(!check("use custom::HashMap;", "", "local").is_empty());
+    assert!(
+        !check(
+            "use std::collections::HashMap; use custom::Extension;",
+            "",
+            "local"
+        )
+        .is_empty()
+    );
+    assert!(!run("mutate!();", "local").is_empty());
+    assert!(run("", "local").is_empty());
+    assert!(!run("", "visible").is_empty());
+    assert!(!run(r#"catalog.insert("local", input.clone());"#, "local").is_empty());
+    assert!(!run("update(&mut catalog);", "local").is_empty());
+    assert!(!run(r#"catalog.insert(input.as_str(), input.clone());"#, "local").is_empty());
+}
+
+#[test]
 fn rust_path_qualifier_and_method_names_are_not_sink_operands() {
     // `Stdio` in `Stdio::piped()` and `to_string` in `"uptime".to_string()`
     // are recorded as uses, but they name a constant stream selector and a

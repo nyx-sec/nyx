@@ -2375,20 +2375,24 @@ pub(in crate::cfg) fn push_node<'a>(
         labels.retain(|l| !matches!(l, DataLabel::Source(_)));
     }
 
-    let java_list_literal = if lang == "java"
+    let collection_literal = if matches!(lang, "java" | "rust")
         && labels.is_empty()
         && defines.is_some()
         && extra_defines.is_empty()
         && rmw.is_none()
     {
-        java_literal_lists::assignment_reads_literal(ast, code)
+        if lang == "rust" {
+            crate::cfg::rust_fixed_map_slots::assignment_reads_literal(ast, code)
+        } else {
+            java_literal_lists::assignment_reads_literal(ast, code)
+        }
     } else {
         None
     };
     // Preserve literal text for constant assignments and returns. The SSA
     // constant operation also exposes the literal to collection analysis.
-    let const_text = if let Some(literal) = java_list_literal {
-        // This definition observes one literal slot. The list and all its
+    let const_text = if let Some(literal) = collection_literal {
+        // This definition observes one literal slot. The collection and all its
         // writes retain their existing data flow.
         uses.clear();
         Some(literal.to_owned())
@@ -2468,7 +2472,7 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
-    let mut callee = (java_list_literal.is_none()
+    let mut callee = (collection_literal.is_none()
         && (kind == StmtKind::Call
             || !labels.is_empty()
             || header_call_propagates

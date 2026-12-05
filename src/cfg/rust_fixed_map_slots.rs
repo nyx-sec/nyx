@@ -1,0 +1,148 @@
+//! Read one literal key from a fresh standard map in a straight-line block.
+
+use super::{fast_kind::FastKind, helpers::node_str, rust_std_names};
+use tree_sitter::Node;
+
+fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    std::iter::successors(node.named_child(0), |child| child.next_named_sibling())
+        .filter(|n| !n.is_extra())
+}
+
+fn method<'t, 'c>(call: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str, Node<'t>)> {
+    if call.fkind() != "call_expression" {
+        return None;
+    }
+    let member = call.child_by_field_name("function")?;
+    if member.fkind() != "field_expression" {
+        return None;
+    }
+    Some((
+        member.child_by_field_name("value")?,
+        node_str(member.child_by_field_name("field")?, code)?,
+        call.child_by_field_name("arguments")?,
+    ))
+}
+
+fn literal<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    let text = node_str(node, code)?;
+    (node.fkind() == "string_literal" && !text.contains('\\')).then_some(text)
+}
+
+fn closed_value<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    if let Some(value) = literal(node, code) {
+        return Some(value);
+    }
+    let (recv, name, args) = method(node, code)?;
+    if name != "to_string" || children(args).next().is_some() {
+        return None;
+    }
+    literal(recv, code)
+}
+
+// Hidden mutations in a macro can refer to an identifier absent at its call.
+// Rust normalizes identifiers to NFC. Keep the general data flow for non-ASCII names.
+fn mentions(node: Node, target: &str, code: &[u8], budget: &mut usize) -> Option<bool> {
+    let mut stack = vec![node];
+    let mut found = false;
+    while let Some(n) = stack.pop() {
+        *budget = budget.checked_sub(1)?;
+        match n.fkind() {
+            "macro_invocation" | "macro_definition" | "attribute_item" | "unsafe_block" => {
+                return None;
+            }
+            "identifier" => {
+                let name = node_str(n, code)?;
+                if !name.is_ascii() {
+                    return None;
+                }
+                found |= name.strip_prefix("r#").unwrap_or(name) == target;
+            }
+            _ => {}
+        }
+        stack.extend(children(n));
+    }
+    Some(found)
+}
+
+pub(super) fn assignment_reads_literal<'a>(stmt: Node, code: &'a [u8]) -> Option<&'a str> {
+    if stmt.fkind() != "let_declaration" || !rust_std_names::map_scope_available() {
+        return None;
+    }
+    let (get, unwrap, args) = method(stmt.child_by_field_name("value")?, code)?;
+    if unwrap != "unwrap" || children(args).next().is_some() {
+        return None;
+    }
+    let (recv, name, args) = method(get, code)?;
+    let mut keys = children(args);
+    let key = literal(keys.next()?, code)?;
+    if recv.fkind() != "identifier" || name != "get" || keys.next().is_some() {
+        return None;
+    }
+    let binding = node_str(recv, code)?;
+    if !binding.is_ascii() || binding.starts_with("r#") {
+        return None;
+    }
+    let block = stmt.parent()?;
+    let func = block.parent()?;
+    if block.fkind() != "block"
+        || func.fkind() != "function_item"
+        || func.parent()?.fkind() != "source_file"
+    {
+        return None;
+    }
+
+    let mut previous = stmt.prev_named_sibling();
+    let mut slot = None;
+    let mut budget = 1024;
+    for _ in 0..64 {
+        let prior = previous?;
+        previous = prior.prev_named_sibling();
+        if stmt.end_byte() - prior.start_byte() > 16 * 1024 {
+            return None;
+        }
+        if prior.is_extra() {
+            continue;
+        }
+        if prior.fkind() == "let_declaration"
+            && prior
+                .child_by_field_name("pattern")
+                .and_then(|p| node_str(p, code))
+                == Some(binding)
+        {
+            let init = prior.child_by_field_name("value")?;
+            let arg = init.child_by_field_name("arguments")?;
+            if init.fkind() != "call_expression"
+                || children(arg).next().is_some()
+                || !rust_std_names::map_constructor(node_str(
+                    init.child_by_field_name("function")?,
+                    code,
+                )?)
+            {
+                return None;
+            }
+            return slot;
+        }
+        if !mentions(prior, binding, code, &mut budget)? {
+            continue;
+        }
+        if prior.fkind() != "expression_statement" {
+            return None;
+        }
+        let (target, insert, args) = method(children(prior).next()?, code)?;
+        let mut operands = children(args);
+        let entry = literal(operands.next()?, code)?;
+        let value = operands.next()?;
+        if target.fkind() != "identifier"
+            || node_str(target, code)? != binding
+            || insert != "insert"
+            || operands.next().is_some()
+            || mentions(value, binding, code, &mut budget)?
+        {
+            return None;
+        }
+        if entry == key && slot.is_none() {
+            slot = Some(closed_value(value, code)?);
+        }
+    }
+    None
+}
