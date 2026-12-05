@@ -217,14 +217,16 @@ pub(super) fn collect_call(
         (None, None)
     };
 
-    let is_auth = rules.is_authorization_check(&callee);
+    let is_auth = row_selector.is_none() && rules.is_authorization_check(&callee);
 
     // `subjects` (call receiver ++ flattened argument value-refs) is consumed
     // ONLY by an auth check or a sensitive operation.  Build it lazily so
     // ordinary calls skip the receiver-chain walk and the per-ref clones
     // entirely.  Order is identical to the old eager form: receiver refs first,
     // then each argument's refs in argument order.
-    let (subjects, receiver_subjects): (Vec<ValueRef>, usize) = if is_auth || op_kind.is_some() {
+    let (subjects, receiver_subjects): (Vec<ValueRef>, usize) = if let Some(slot) = row_selector {
+        (args_value_refs.get(slot).cloned().unwrap_or_default(), 0)
+    } else if is_auth || op_kind.is_some() {
         let mut subjects = call_receiver_subjects(node, bytes, state.request_roots.as_ref());
         let receiver_subjects = subjects.len();
         subjects.reserve(args_value_refs.iter().map(Vec::len).sum());
@@ -264,15 +266,6 @@ pub(super) fn collect_call(
     }
 
     if let Some(kind) = op_kind {
-        let subjects = match row_selector {
-            Some(slot) => state
-                .call_sites
-                .last()
-                .and_then(|call| call.args_value_refs.get(slot))
-                .cloned()
-                .unwrap_or_default(),
-            None => subjects,
-        };
         // Go driver calls take a context first (`UpdateOne(ctx, filter, update)`),
         // so positions differ there; Go carries `request_roots`.
         let payload_subjects_start = if state.request_roots.is_none()

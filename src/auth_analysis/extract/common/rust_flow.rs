@@ -8,6 +8,8 @@
 //! the name is bound exactly as the fact needs, so shadowing cannot carry a
 //! fact over to another value.
 
+mod local_rows;
+
 use super::ownership::{
     binary_operands, binary_operator_text, chain_terms, is_owner_field_name,
     is_owner_field_subject, is_self_actor_subject, unwrap_parens_local,
@@ -26,6 +28,7 @@ pub(super) struct FileFacts {
     resolvers: HashSet<String>,
     always_none: HashSet<String>,
     row_selectors: HashMap<String, (usize, usize)>,
+    prelude_wrappers: bool,
 }
 
 impl FileFacts {
@@ -39,8 +42,16 @@ impl FileFacts {
         // A lexical import can supply a different root crate name. Absolute
         // paths still resolve through the extern prelude.
         let has_imports = items.iter().any(|n| n.kind() == "use_declaration");
+        let extern_alias = items.iter().any(|n| n.kind() == "extern_crate_declaration");
+        facts.prelude_wrappers = !has_imports
+            && !extern_alias
+            && !items.iter().any(|n| n.kind() == "macro_invocation")
+            && !["Ok", "Some", "r#Ok", "r#Some"]
+                .iter()
+                .any(|n| declared.contains(*n));
         let plain_sqlx = !has_imports
             && !declared.contains("sqlx")
+            && !declared.contains("r#sqlx")
             && !items
                 .iter()
                 .any(|item| matches!(item.kind(), "extern_crate_declaration" | "macro_invocation"));
@@ -83,7 +94,10 @@ impl FileFacts {
                     let Some(value) = body.named_child(0) else {
                         continue;
                     };
-                    if let Some(selector) = sqlx_row_selector(item, value, bytes, plain_sqlx) {
+                    if !extern_alias
+                        && !name.starts_with("r#")
+                        && let Some(selector) = sqlx_row_selector(item, value, bytes, plain_sqlx)
+                    {
                         facts.row_selectors.insert(name.clone(), selector);
                     }
                     if resolver_reads_identity(item, value, bytes, &declared, has_imports) {
@@ -103,9 +117,9 @@ impl FileFacts {
                 _ => {}
             }
         }
-        facts
-            .row_selectors
-            .retain(|name, _| !ambiguous.contains(name));
+        facts.row_selectors.retain(|name, _| {
+            !ambiguous.contains(name) && !declared.contains(&format!("r#{name}"))
+        });
         facts.bools.retain(|name, _| !ambiguous.contains(name));
         facts.resolvers.retain(|name| !ambiguous.contains(name));
         if has_imports || ["None", "Some", "Option"].iter().any(|n| seen.contains(*n)) {
@@ -125,7 +139,6 @@ fn sqlx_row_selector(
     bytes: &[u8],
     plain_sqlx: bool,
 ) -> Option<(usize, usize)> {
-    use crate::auth_analysis::sql_semantics::{SqlClause, SqlVerb, parse_sql_statement};
     if tail.kind() != "await_expression" {
         return None;
     }
@@ -153,7 +166,8 @@ fn sqlx_row_selector(
         function = function.child_by_field_name("function")?;
     }
     let source = function.utf8_text(bytes).ok()?;
-    if !(plain_sqlx || source.starts_with("::"))
+    if !(source.starts_with("::")
+        || (plain_sqlx && item.child_by_field_name("type_parameters").is_none()))
         || !matches!(
             source.trim_start_matches("::"),
             "sqlx::query" | "sqlx::query_as" | "sqlx::query_scalar"
@@ -165,19 +179,21 @@ fn sqlx_row_selector(
     if args.named_child_count() != 1 {
         return None;
     }
-    let sql = super::string_literal_value(args.named_child(0)?, bytes)?;
-    let stmt = parse_sql_statement(&sql)?;
-    let [filter] = stmt.placeholders.as_slice() else {
-        return None;
-    };
-    if stmt.verb != SqlVerb::Select
-        || stmt.tables.len() != 1
-        || filter.ordinal != 0
-        || filter.clause != SqlClause::Where
-        || filter.column.is_none()
-        || stmt.is_session_lookup()
-        || stmt.is_secret_keyed()
+    let literal = args.named_child(0)?;
+    if !matches!(literal.kind(), "string_literal" | "raw_string_literal")
+        || literal.named_child_count() != 1
     {
+        return None;
+    }
+    let content = literal.named_child(0)?;
+    if content.kind() != "string_content" {
+        return None;
+    }
+    let sql = content.utf8_text(bytes).ok()?;
+    if !crate::auth_analysis::sql_semantics::selects_unscoped_row(
+        sql,
+        source.ends_with("::query_scalar"),
+    ) {
         return None;
     }
     let parameters = item.child_by_field_name("parameters")?;
@@ -306,7 +322,8 @@ pub(super) fn scan_rust_unit<'a>(
     let file = file.filter(|_| unit.parent().is_some_and(|n| n.kind() == "source_file"));
     let mut has_item_scope = false;
     let mut terminal_matches = Vec::new();
-    let mut row_calls = Vec::new();
+    let mut row_calls = HashMap::new();
+    let mut row_returns = Vec::new();
     let mut opaque_calls = false;
     let mut candidates = Vec::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
@@ -327,7 +344,20 @@ pub(super) fn scan_rust_unit<'a>(
                         .child_by_field_name("arguments")
                         .is_some_and(|a| a.named_child_count() == arity)
                 {
-                    row_calls.push((call.id(), name, slot));
+                    row_calls.insert(call.id(), (name, slot));
+                }
+            }
+            "return_expression" if file.is_some_and(|f| !f.row_selectors.is_empty()) => {
+                if std::iter::successors(node.parent(), |n| n.parent())
+                    .find(|n| {
+                        matches!(
+                            n.kind(),
+                            "function_item" | "closure_expression" | "async_block"
+                        )
+                    })
+                    .is_some_and(|parent| parent == unit)
+                {
+                    row_returns.push(node);
                 }
             }
             "let_declaration" => {
@@ -422,6 +452,18 @@ pub(super) fn scan_rust_unit<'a>(
         }
     }
 
+    if !row_calls.is_empty() && !has_item_scope && !opaque_calls {
+        state.rust_row_selectors = local_rows::find_returned_calls(
+            unit,
+            bytes,
+            &row_calls,
+            &counts,
+            &const_lets,
+            row_returns,
+            file.is_some_and(|f| f.prelude_wrappers),
+        );
+    }
+
     let mut env = ConstEnv {
         locals: HashMap::new(),
         counts: &counts,
@@ -449,13 +491,6 @@ pub(super) fn scan_rust_unit<'a>(
         };
         if let Some(dead) = dead {
             state.rust_dead_branches.insert(dead.id());
-        }
-    }
-    if !has_item_scope && !opaque_calls {
-        for (id, name, slot) in row_calls {
-            if !counts.contains_key(name) {
-                state.rust_row_selectors.insert(id, slot);
-            }
         }
     }
     state.rust_binding_counts = counts;

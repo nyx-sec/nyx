@@ -43,3 +43,33 @@ pub async fn shadow(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
     async fn lookup(_: &::sqlx::PgPool, _: &str) -> RowResult { Ok(String::new()) }
     lookup(pool, &notebook_id).await
 }
+
+async fn visible(pool: &::sqlx::PgPool, key: &str) -> RowResult {
+    ::sqlx::query_scalar("SELECT title FROM notebooks WHERE id = $1 AND is_public = true").bind(key).fetch_one(pool).await
+}
+async fn echo(pool: &::sqlx::PgPool, key: &str) -> RowResult {
+    ::sqlx::query_scalar("SELECT id FROM notebooks WHERE id = $1").bind(key).fetch_one(pool).await
+}
+pub async fn published(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    visible(pool, &notebook_id).await
+}
+pub async fn echo_key(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    echo(pool, &notebook_id).await
+}
+pub async fn ignore_result(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    let _row = lookup(pool, &notebook_id).await;
+    Ok(String::new())
+}
+pub async fn return_result(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    let row = lookup(pool, &notebook_id).await?;
+    Ok(row)
+}
+pub async fn replaced_id(req: &InboxRequest, pool: &::sqlx::PgPool) -> RowResult {
+    let notebook_id = req.param("notebook_id");
+    let notebook_id = String::from("catalog");
+    lookup(pool, &notebook_id).await
+}

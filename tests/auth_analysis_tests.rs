@@ -2004,6 +2004,6 @@ fn rust_local_row_fetch_uses_only_the_sql_filter_argument() {
     assert_lines(
         "rs_local_row_fetch.rs",
         "rs.auth.missing_ownership_check",
-        &[23],
+        &[23, 68],
     );
 }
