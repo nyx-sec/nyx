@@ -345,9 +345,33 @@ pub fn max_pointsto() -> u32 {
     )
 }
 
-/// Same value as `current().env_sources`, without the per-call env scan.
+#[cfg(test)]
+thread_local! {
+    static ATTACKER_ENV_FIXTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Select attacker-controlled environment inputs for one source-analysis fixture.
+/// The override lasts until the last guard on this thread drops.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn attacker_environment_fixture() -> impl Drop {
+    struct Guard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ATTACKER_ENV_FIXTURES.with(|active| active.set(active.get() - 1));
+        }
+    }
+    ATTACKER_ENV_FIXTURES.with(|active| active.set(active.get() + 1));
+    Guard(std::marker::PhantomData)
+}
+
+/// The active environment policy without the per-call env scan.
 /// Read by label classification on every node.
 pub fn env_source_policy() -> EnvSourcePolicy {
+    #[cfg(test)]
+    if ATTACKER_ENV_FIXTURES.get() > 0 {
+        return EnvSourcePolicy::Attacker;
+    }
     hot_flags().map_or_else(
         || env_fallback().env_sources,
         |f| {
@@ -425,6 +449,16 @@ mod tests {
         assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Attacker);
         #[cfg(not(feature = "dynamic"))]
         assert_eq!(EnvSourcePolicy::default(), EnvSourcePolicy::Operator);
+    }
+
+    #[test]
+    fn attacker_environment_fixture_lasts_until_the_last_guard_drops() {
+        let first = attacker_environment_fixture();
+        let second = attacker_environment_fixture();
+        drop(first);
+        assert_eq!(env_source_policy(), EnvSourcePolicy::Attacker);
+        drop(second);
+        assert_eq!(ATTACKER_ENV_FIXTURES.get(), 0);
     }
 
     #[test]
