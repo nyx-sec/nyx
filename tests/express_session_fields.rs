@@ -84,6 +84,48 @@ fn registration_aliases_and_prior_routes_preserve_only_the_matching_writer() {
         format!("{setup}const other = (_req, res) => res.end();\n{writer}REGISTRATION\n{reader}");
     for (name, from, to, expected) in [
         (
+            "matching method arm",
+            "bag['note'] = value;",
+            "if (incoming.method === 'GET') {bag.note = value;} else {bag.note = '/local';}",
+            true,
+        ),
+        (
+            "wrapped comparison and commented alternative",
+            "bag['note'] = value;",
+            "if ((/* read */ incoming.method) !== (/* verb */ 'GET')) { bag.note = '/local'; } else /* saved */ { ((bag.note) = value); }",
+            true,
+        ),
+        (
+            "other method arm",
+            "bag['note'] = value;",
+            "if ('POST' !== incoming.method) bag.note = '/local'; else bag.note = value;",
+            false,
+        ),
+        (
+            "head handled by get",
+            "bag['note'] = value;",
+            "if (incoming.method === 'HEAD') {bag.note = value;} else {bag.note = '/local';}",
+            true,
+        ),
+        (
+            "distinct sources for get and head",
+            "bag['note'] = value;",
+            "if (incoming.method === 'HEAD') bag.note = incoming.query.fallback; else bag.note = value;",
+            true,
+        ),
+        (
+            "other slot on alternative",
+            "bag['note'] = value;",
+            "if (incoming.method === 'GET') bag.other = value; else bag.note = '/local';",
+            false,
+        ),
+        (
+            "condition on other object",
+            "bag['note'] = value;",
+            "if (unused.method === 'GET') bag.note = value; else bag.note = '/local';",
+            false,
+        ),
+        (
             "disjoint",
             "REGISTRATION",
             "site.get('/else', other);",

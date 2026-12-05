@@ -952,6 +952,7 @@ struct GoDeclaration {
 /// import names it rebinds somewhere.
 #[derive(Default)]
 struct GoImportState {
+    package: String,
     imports: Vec<GoImport>,
     has_database_driver: bool,
     // First declaration in each statement list, cached by receiver name.
@@ -962,6 +963,11 @@ struct GoImportState {
 thread_local! {
     static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
         std::cell::RefCell::new(GoImportState::default());
+}
+
+/// The Go package and named type together identify a method receiver.
+pub(super) fn go_method_container(name: &str) -> String {
+    GO_IMPORT_VIEW.with(|v| format!("{}::{name}", v.borrow().package))
 }
 
 pub(super) fn go_imports_database_driver() -> bool {
@@ -1018,6 +1024,15 @@ pub(super) fn go_database_local_binding<'t>(
 /// Run `f` with the Go file's imports published to label classification.
 /// The previous state comes back on drop, so a nested build composes.
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
+    with_go_file_imports(imports, "", f)
+}
+
+/// Publish the file's imports and package identity for the duration of a CFG build.
+pub(super) fn with_go_file_imports<R>(
+    imports: Vec<GoImport>,
+    package: &str,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore(Option<GoImportState>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1034,6 +1049,7 @@ pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) 
                     .iter()
                     .any(|i| super::params::database_handle_kind(&i.path, "DB").is_some()),
                 imports,
+                package: package.to_owned(),
                 ..GoImportState::default()
             },
         )

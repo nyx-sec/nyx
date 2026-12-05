@@ -548,3 +548,170 @@ fn go_call_args(args: Option<Node>) -> SmallVec<[Node; 2]> {
     }
     out
 }
+
+fn only_named_value(n: Node) -> Option<Node> {
+    let mut cursor = n.walk();
+    let mut children = n.named_children(&mut cursor).filter(|c| !c.is_extra());
+    let value = children.next()?;
+    children.next().is_none().then_some(value)
+}
+
+/// The only expression in a Go return, including transparent parentheses.
+fn returned_expression(ret: Node) -> Option<Node> {
+    let list = only_named_value(ret)?;
+    (list.fkind() == "expression_list").then_some(())?;
+    let mut value = only_named_value(list)?;
+    while value.fkind() == "parenthesized_expression" {
+        value = only_named_value(value)?;
+    }
+    Some(value)
+}
+
+fn has_unnamed_result(function: Node) -> bool {
+    let Some(result) = function.child_by_field_name("result") else {
+        return false;
+    };
+    result.fkind() != "parameter_list"
+        || only_named_value(result).is_some_and(|param| {
+            param.fkind() == "parameter_declaration" && param.child_by_field_name("name").is_none()
+        })
+}
+
+/// A package function reached by this plain call. A parameter or local can
+/// have the same name and return a completely different value.
+fn returned_function<'a>(call: Node, code: &'a [u8]) -> Option<&'a str> {
+    if call.fkind() != "call_expression" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    if function.fkind() != "identifier" {
+        return None;
+    }
+    let name = node_str(function, code)?;
+    (!crate::labels::go_name_bound_locally(function, name, code)).then_some(name)
+}
+
+/// Dependencies of a function whose every return is a literal or forwards
+/// a package function. A deferred closure can change a named result after
+/// its return expression is evaluated.
+fn fixed_return_dependencies<'a>(function: Node, code: &'a [u8]) -> Option<Vec<&'a str>> {
+    if !has_unnamed_result(function) {
+        return None;
+    }
+    let body = function.child_by_field_name("body")?;
+    let mut returned = false;
+    let mut calls = Vec::new();
+    let mut work = vec![body];
+    while let Some(node) = work.pop() {
+        match node.fkind() {
+            "func_literal" => {}
+            "return_statement" => {
+                returned = true;
+                let value = returned_expression(node)?;
+                match value.fkind() {
+                    "interpreted_string_literal"
+                    | "raw_string_literal"
+                    | "rune_literal"
+                    | "int_literal"
+                    | "float_literal"
+                    | "imaginary_literal" => {}
+                    _ => calls.push(returned_function(value, code)?),
+                }
+            }
+            _ => work.extend(node.named_children(&mut node.walk())),
+        }
+    }
+    returned.then_some(calls)
+}
+
+/// Resolve chains from literal-returning leaves. Cycles and calls outside
+/// this file have no proved result.
+fn fixed_return_functions<'a>(root: Node, code: &'a [u8]) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    let mut ready = Vec::new();
+    let mut pending = HashMap::new();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for function in root
+        .named_children(&mut root.walk())
+        .filter(|f| f.fkind() == "function_declaration")
+    {
+        let Some(name) = function
+            .child_by_field_name("name")
+            .and_then(|n| node_str(n, code))
+        else {
+            continue;
+        };
+        if !seen.insert(name) {
+            ambiguous.insert(name);
+            continue;
+        }
+        let Some(calls) = fixed_return_dependencies(function, code) else {
+            continue;
+        };
+        if calls.is_empty() {
+            ready.push(name);
+        } else {
+            pending.insert(name, calls.len());
+            for callee in calls {
+                callers.entry(callee).or_default().push(name);
+            }
+        }
+    }
+    let mut fixed = HashSet::new();
+    while let Some(callee) = ready.pop() {
+        if ambiguous.contains(callee) {
+            continue;
+        }
+        fixed.insert(callee);
+        for caller in callers.remove(callee).unwrap_or_default() {
+            if let Some(count) = pending.get_mut(caller) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(caller);
+                }
+            }
+        }
+    }
+    fixed
+}
+
+/// A return of a proved literal-valued helper reads none of the call's
+/// inputs. The separate Call node still evaluates its arguments and keeps
+/// their sources and sinks.
+pub(in crate::cfg) fn mark_fixed_return_calls(bodies: &mut [BodyCfg], root: Node, code: &[u8]) {
+    let fixed = fixed_return_functions(root, code);
+    if fixed.is_empty() {
+        return;
+    }
+    for body in bodies {
+        // A deferred call can also overwrite the result of the forwarding function.
+        let (start, end) = body.meta.span;
+        if !root
+            .descendant_for_byte_range(start, end)
+            .is_some_and(has_unnamed_result)
+        {
+            continue;
+        }
+        for info in body.graph.node_weights_mut() {
+            if info.kind != StmtKind::Return
+                || info.taint.uses.is_empty()
+                || !info.taint.labels.is_empty()
+            {
+                continue;
+            }
+            let (start, end) = info.ast.span;
+            let Some(stmt) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            if stmt.fkind() == "return_statement"
+                && stmt.byte_range() == (start..end)
+                && returned_expression(stmt)
+                    .and_then(|v| returned_function(v, code))
+                    .is_some_and(|name| fixed.contains(name))
+            {
+                info.taint.uses.clear();
+            }
+        }
+    }
+}

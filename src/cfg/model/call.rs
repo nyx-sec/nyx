@@ -376,6 +376,9 @@ pub struct CallMeta {
     /// `java_declared_receiver_kind` for the kinds that qualify.
     #[serde(default)]
     pub receiver_decl_type: Option<crate::ssa::type_facts::TypeKind>,
+    /// Concrete Go method receiver established by a declared struct or pointer field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_receiver_type: Option<String>,
     /// Go: this call's `DESERIALIZE` sink is a decode into a dynamic target,
     /// and which kind (see `cfg::go_decode_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

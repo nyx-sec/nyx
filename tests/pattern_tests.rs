@@ -7,6 +7,8 @@
 //! 4. Positive fixtures trigger expected patterns.
 //! 5. Negative fixtures do NOT trigger security patterns.
 
+mod common;
+
 use nyx_scanner::patterns::{self, PatternTier, Severity};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -293,6 +295,12 @@ fn rust_memory_patterns_match_every_path_spelling() {
         ),
         ("std::mem::zeroed();", "rs.memory.mem_zeroed"),
         ("mem::zeroed::<u64>();", "rs.memory.mem_zeroed"),
+        ("mem::transmute_copy(&value);", "rs.memory.transmute"),
+        ("::std::mem::transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "core::mem::transmute_copy::<[u8; 4], u32>(&value);",
+            "rs.memory.transmute",
+        ),
         ("std::ptr::read(p);", "rs.memory.ptr_read"),
         ("ptr::read_volatile::<u8>(p);", "rs.memory.ptr_read"),
         ("core::mem::forget(v);", "rs.memory.mem_forget"),
@@ -310,6 +318,11 @@ fn rust_memory_patterns_match_every_path_spelling() {
             "rs.memory.copy_nonoverlapping",
         ),
         ("other::transmute(y);", "rs.memory.transmute"),
+        ("decoder.transmute_copy(&value);", "rs.memory.transmute"),
+        (
+            "mem::transmute_copy_checked(&value);",
+            "rs.memory.transmute",
+        ),
         ("read(p);", "rs.memory.ptr_read"),
         ("forget(v);", "rs.memory.mem_forget"),
         ("zeroed();", "rs.memory.mem_zeroed"),
@@ -318,6 +331,139 @@ fn rust_memory_patterns_match_every_path_spelling() {
     ] {
         assert!(!hits(call).contains(id), "{call} must not match {id}");
     }
+}
+
+#[test]
+fn rust_transmute_copy_reports_standard_module_calls() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let cases = [
+        ("absolute", "mod std {}", "::std::mem", true),
+        ("qualified", "", "core::mem", true),
+        ("imported", "use core::mem;", "mem", true),
+        ("grouped", "use std::{mem, fmt};", "mem", true),
+        ("module_alias", "use core::{mem as memory};", "memory", true),
+        ("crate_alias", "use core as library;", "library::mem", true),
+        (
+            "alias_chain",
+            "use core as library; use library::mem as memory;",
+            "memory",
+            true,
+        ),
+        ("spaced", "", "core /* crate */ :: mem", true),
+        (
+            "raw_call",
+            "use r#core::r#mem as storage;",
+            "r#storage",
+            true,
+        ),
+        ("absolute_import", "mod std {} use ::std::mem;", "mem", true),
+        (
+            "absolute_group",
+            "mod std {} use ::{std::{mem}};",
+            "mem",
+            true,
+        ),
+        ("extern_core", "extern crate core;", "core::mem", true),
+        (
+            "extern_alias",
+            "extern crate core as library;",
+            "::library::mem",
+            true,
+        ),
+        (
+            "custom_alias",
+            "use crate::codec as r#core;",
+            "core::mem",
+            false,
+        ),
+        ("raw_glob", "use crate::aliases::{*};", "core::mem", false),
+        ("other", "mod other {}", "other", false),
+        ("trait_name", "trait mem {}", "mem", false),
+        (
+            "external_shadow",
+            "#![no_std] extern crate self as std;",
+            "::std::mem",
+            false,
+        ),
+        (
+            "cyclic",
+            "use second as first; use first as second;",
+            "first",
+            false,
+        ),
+        (
+            "conditional",
+            "#[cfg(feature=\"alt\")] use core::mem as memory;",
+            "memory",
+            false,
+        ),
+        (
+            "conditional_extern",
+            "#[cfg(feature = \"alt\")] extern crate core as library; #[cfg(not(feature = \"alt\"))] extern crate self as library;",
+            "::library::mem",
+            false,
+        ),
+        ("custom", "mod mem {}", "mem", false),
+        ("renamed", "use crate::custom as mem;", "mem", false),
+        ("nested", "mod std { pub mod mem {} }", "std::mem", false),
+        ("raw", "mod r#mem {}", "mem", false),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for (name, declarations, path, matched) in cases {
+        let file = format!("{name}.rs");
+        let source = format!(
+            "{declarations}\nfn read(word: &u32) -> u32 {{ unsafe {{ {path}::transmute_copy(word) }} }}"
+        );
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if matched {
+            expected.insert(file);
+        }
+    }
+    for (name, source, matched) in [
+        (
+            "generic_shadow",
+            "use core::mem; fn f<mem: Codec>(x: &u32) { mem::transmute_copy(x); }",
+            false,
+        ),
+        (
+            "outer_import",
+            "use std::mem; fn f<std>(x: &u32) -> u32 { unsafe { mem::transmute_copy::<u32, u32>(x) } }",
+            true,
+        ),
+        (
+            "block_qualifier",
+            "use core::mem as memory; fn f(x: &u32) { use crate::other as memory; memory::transmute_copy(x); }",
+            false,
+        ),
+        (
+            "inline_module",
+            "use core::mem as memory; mod local { fn f(x: &u32) { memory::transmute_copy(x); } }",
+            false,
+        ),
+    ] {
+        let file = format!("{name}.rs");
+        std::fs::write(dir.path().join(&file), source).unwrap();
+        if matched {
+            expected.insert(file);
+        }
+    }
+    let mut config = common::test_config(AnalysisMode::Ast);
+    config.scanner.verify = false;
+    let actual = nyx_scanner::scan_no_index(dir.path(), &config)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.id == "rs.memory.transmute")
+        .map(|d| {
+            Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(expected, actual);
 }
 
 #[test]
