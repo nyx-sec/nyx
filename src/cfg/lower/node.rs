@@ -2231,6 +2231,17 @@ pub(in crate::cfg) fn push_node<'a>(
     // text, template prefix, member-field type, `.length` Int) do not
     // describe the result.
     let rmw = rmw_statement(ast, lang);
+    let index_read_key = rmw
+        .is_none()
+        .then(|| plain_index_read_key(ast, code))
+        .flatten();
+    if lang == "go"
+        && let Some(key) = index_read_key.as_deref()
+    {
+        // Summaries and local SSA must agree that only the container supplies
+        // the data in a lookup result. An index supplies a selection.
+        uses.retain(|v| v != key);
+    }
 
     // `$n = (int) $_GET['n']`: the stored value is a number, so a source read
     // on the right-hand side does not label the node as a source.
@@ -3060,6 +3071,18 @@ pub(in crate::cfg) fn push_node<'a>(
     } else {
         None
     };
+    let go_file_function = if lang == "go" && !arg_uses.is_empty() {
+        call_ast
+            .and_then(|call| call.child_by_field_name("function"))
+            .filter(|f| f.kind() == "identifier" && f.utf8_text(code).ok() == callee.as_deref())
+            .and_then(|f| crate::labels::go_file_function(f, code))
+            .map(|decl| {
+                crate::cfg::context::fn_dfs_index(decl.start_byte())
+                    .unwrap_or(decl.start_byte() as u32)
+            })
+    } else {
+        None
+    };
     #[cfg(feature = "dynamic")]
     let idx = g.add_node(NodeInfo {
         kind,
@@ -3099,6 +3122,7 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_file_function,
             go_log_record,
         },
         taint: TaintMeta {
@@ -3186,11 +3210,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         match_guard_alias: None,
         is_ternary_condition: false,
-        index_read_key: if rmw.is_none() {
-            plain_index_read_key(ast, code)
-        } else {
-            None
-        },
+        index_read_key,
         elem_reads,
         elem_base_unstable: false,
         map_stores,
@@ -3238,6 +3258,7 @@ pub(in crate::cfg) fn push_node<'a>(
             rust_collection,
             receiver_decl_type,
             go_decode_target: go_decode_sink.map(|d| d.target),
+            go_file_function,
             go_log_record,
             receiver_decl_class,
         },
@@ -3329,11 +3350,7 @@ pub(in crate::cfg) fn push_node<'a>(
         },
         match_guard_alias: None,
         is_ternary_condition: false,
-        index_read_key: if rmw.is_none() {
-            plain_index_read_key(ast, code)
-        } else {
-            None
-        },
+        index_read_key,
         elem_reads,
         elem_base_unstable: false,
         map_stores,

@@ -217,6 +217,7 @@ struct ReturnSideEffects {
     receiver_calls: HashMap<SsaValue, SmallVec<[SsaValue; 2]>>,
     map_calls: HashMap<SsaValue, (HeapObjectId, HeapSlot)>,
     map_writes: HashMap<HeapObjectId, Vec<(HeapSlot, SsaValue)>>,
+    input_independent_calls: HashSet<SsaValue>,
 }
 
 impl ReturnSideEffects {
@@ -275,6 +276,7 @@ fn return_reaching_param_values(
     all_param_values: &HashSet<SsaValue>,
     side_effects: &ReturnSideEffects,
     stop_at_sanitizers: bool,
+    lang: Lang,
 ) -> Option<HashSet<SsaValue>> {
     let mut reached: HashSet<SsaValue> = HashSet::new();
     let mut seen: HashSet<SsaValue> = HashSet::new();
@@ -307,9 +309,42 @@ fn return_reaching_param_values(
             continue;
         }
         match op {
+            Some(SsaOp::Assign(uses))
+                if lang == Lang::Go
+                    && ssa
+                        .value_defs
+                        .get(v.0 as usize)
+                        .is_some_and(|def| cfg[def.cfg_node].index_read_key.is_some())
+                    && uses.len() == 1
+                    && matches!(op_for_value(ssa, uses[0]), Some(SsaOp::Param { .. })) =>
+            {
+                let base = &uses[0];
+                // The value of a map element may have been written via the
+                // container, but a key passed to a store is not that value.
+                if all_param_values.contains(base) {
+                    reached.insert(*base);
+                }
+                if let Some(calls) = side_effects.receiver_calls.get(base) {
+                    for call in calls {
+                        if let Some(SsaOp::Call { callee, args, .. }) = op_for_value(ssa, *call)
+                            && callee == "__index_set__"
+                            && args.len() == 2
+                            && ssa
+                                .value_defs
+                                .get(call.0 as usize)
+                                .is_some_and(|d| !cfg[d.cfg_node].map_stores.is_empty())
+                        {
+                            work.extend(args[1].iter().copied());
+                        } else {
+                            work.push(*call);
+                        }
+                    }
+                }
+            }
             Some(SsaOp::Assign(uses)) => work.extend(uses.iter().copied()),
             Some(SsaOp::Phi(operands)) => work.extend(operands.iter().map(|&(_, u)| u)),
             Some(SsaOp::FieldProj { receiver, .. }) => work.push(*receiver),
+            Some(SsaOp::Call { .. }) if side_effects.input_independent_calls.contains(&v) => {}
             Some(SsaOp::Call { receiver, args, .. }) => {
                 work.extend(receiver.iter().copied());
                 work.extend(args.iter().flatten().copied());
@@ -1581,6 +1616,29 @@ pub fn extract_ssa_func_summary_full(
         let mut side_effects = ReturnSideEffects::default();
         for block in &ssa.blocks {
             for inst in &block.body {
+                let info = &cfg[inst.cfg_node];
+                if let Some(disambig) = info.call.go_file_function
+                    && let SsaOp::Call {
+                        callee,
+                        receiver: None,
+                        ..
+                    } = &inst.op
+                    && let Some(summaries) = ssa_summaries
+                {
+                    let mut key = crate::symbol::FuncKey::new_function(
+                        Lang::Go,
+                        namespace,
+                        callee,
+                        Some(info.call.arg_uses.len()),
+                    );
+                    key.set_disambig(Some(disambig));
+                    if summaries.get(&key).is_some_and(|summary| {
+                        summary.param_to_return.is_empty()
+                            && summary.param_container_to_return.is_empty()
+                    }) {
+                        side_effects.input_independent_calls.insert(inst.value);
+                    }
+                }
                 if let SsaOp::Call {
                     callee,
                     receiver: Some(r),
@@ -1636,6 +1694,7 @@ pub fn extract_ssa_func_summary_full(
                             &all_param_values,
                             &side_effects,
                             stop,
+                            lang,
                         )
                     };
                     Some((
