@@ -432,7 +432,7 @@ fn indexed_request_member_names_the_read_in_the_static_report() {
         .filter(|finding| finding.id.starts_with("taint-open-redirect") && finding.line == 4)
         .filter_map(|finding| finding.evidence.as_ref()?.source.as_ref())
         .filter(|source| source.snippet.as_deref() == Some("req.query"))
-        .map(|source| source.line)
+        .map(|source| (source.line, source.col))
         .collect();
-    assert_eq!(reads, vec![3]);
+    assert_eq!(reads, vec![(3, 18)]);
 }

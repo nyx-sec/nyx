@@ -86,6 +86,59 @@ pub(super) fn resolve_file_rel(
     }
 }
 
+/// A source read can follow the acquisition of its receiver or arguments.
+#[cfg(not(feature = "dynamic"))]
+fn traced_source_byte(
+    finding: &crate::taint::Finding,
+    cfg: &crate::cfg::Cfg,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<usize> {
+    let first = finding.flow_steps.first()?.cfg_node;
+    let origin = cfg.node_weight(finding.source)?;
+    let callee = origin.call.callee.as_deref()?;
+    if first == finding.source
+        || finding.sink == finding.source
+        || cfg.node_weight(first)?.ast.enclosing_func.as_ref()?
+            != origin.ast.enclosing_func.as_ref()?
+        || !origin
+            .taint
+            .labels
+            .iter()
+            .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+        || !finding.flow_steps.iter().any(|step| {
+            step.cfg_node == finding.source
+                && matches!(step.op_kind, crate::evidence::FlowStepKind::Call)
+        })
+    {
+        return None;
+    }
+    if let Some((start, _)) = origin.call.callee_span {
+        return Some(start);
+    }
+    // A JavaScript member source can be hoisted onto its declaration.
+    // Follow only the evaluated value, retaining the actual member column.
+    let (start, end) = origin.ast.span;
+    let mut expr = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    loop {
+        expr = match expr.kind() {
+            "member_expression" if expr.utf8_text(src).ok()? == callee => {
+                return Some(expr.start_byte());
+            }
+            "lexical_declaration" | "variable_declaration" | "parenthesized_expression"
+                if expr.named_child_count() == 1 =>
+            {
+                expr.named_child(0)?
+            }
+            "variable_declarator" => expr.child_by_field_name("value")?,
+            "subscript_expression" => expr.child_by_field_name("object")?,
+            _ => return None,
+        };
+    }
+}
+
 /// Build a [`Diag`] from a taint [`Finding`], the CFG that produced it,
 /// the parsed tree (for byte→line/col conversion) and the file path.
 ///
@@ -128,32 +181,8 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
-    // A local source call may follow the acquisition of its receiver or
-    // arguments. When the trace contains that classified call in the same
-    // function, place the static finding's source label on the call it names.
     #[cfg(not(feature = "dynamic"))]
-    let source_byte = source_info
-        .filter(|info| {
-            finding.source != finding.sink
-                && info.call.callee.is_some()
-                && info
-                    .taint
-                    .labels
-                    .iter()
-                    .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
-                && finding.flow_steps.first().is_some_and(|first| {
-                    first.cfg_node != finding.source
-                        && info.ast.enclosing_func.is_some()
-                        && cfg_graph.node_weight(first.cfg_node).is_some_and(|start| {
-                            start.ast.enclosing_func == info.ast.enclosing_func
-                        })
-                })
-                && finding.flow_steps.iter().any(|step| {
-                    step.cfg_node == finding.source
-                        && matches!(step.op_kind, crate::evidence::FlowStepKind::Call)
-                })
-        })
-        .map_or(source_byte, |info| info.classification_span().0);
+    let source_byte = traced_source_byte(finding, cfg_graph, tree, src).unwrap_or(source_byte);
     let source_point = byte_offset_to_point(tree, source_byte);
 
     // Prefer the source CFG node's callee string when it's a call expression
