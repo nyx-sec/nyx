@@ -269,8 +269,20 @@ impl ParsedFile<'_> {
         } else {
             Some(&cross_package_imports)
         };
+        #[cfg(not(feature = "dynamic"))]
+        let refined = super::rust_format_input::with_sources(
+            self,
+            cfg,
+            global_summaries,
+            &namespace,
+            scan_root,
+        );
+        #[cfg(not(feature = "dynamic"))]
+        let taint_cfg = refined.as_ref();
+        #[cfg(feature = "dynamic")]
+        let taint_cfg = self.file_cfg.as_ref();
         let taint_results = crate::taint::analyse_file_with_lowered(
-            &self.file_cfg,
+            taint_cfg,
             self.local_summaries(),
             global_summaries,
             caller_lang,
@@ -465,7 +477,7 @@ impl ParsedFile<'_> {
 
         #[cfg(not(feature = "dynamic"))]
         for finding in &taint_results {
-            let body_cfg = &self.file_cfg.body(finding.body_id).graph;
+            let body_cfg = &taint_cfg.body(finding.body_id).graph;
 
             // Suppress internal redirect taint findings: res.redirect(`/path/...`)
             // with an origin-locking prefix is server-relative, not an open

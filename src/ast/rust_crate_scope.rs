@@ -30,6 +30,8 @@ pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
     uncertain_vector_modules: BTreeSet<PathBuf>,
     #[cfg(not(feature = "dynamic"))]
+    inherited_macro_packages: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
     relocated_borrow_files: BTreeSet<PathBuf>,
@@ -190,6 +192,17 @@ impl RustCrateScopes {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return;
         };
+        // A child module can export a macro into its parent using an inner
+        // macro_use attribute. The attribute need not appear in the parent.
+        #[cfg(not(feature = "dynamic"))]
+        if text.contains("#!")
+            && text.contains("macro_use")
+            && let Some(package) = file
+                .ancestors()
+                .find(|p| self.dependencies.contains_key(*p))
+        {
+            self.inherited_macro_packages.insert(package.to_owned());
+        }
         if !(entrypoint || text.contains("extern") && text.contains("mod")) {
             return;
         }
@@ -287,6 +300,14 @@ impl RustCrateScopes {
         crate::summary::deps::fp_value(self)
     }
 
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn standard_format_scope(&self, file: &Path) -> bool {
+        !file
+            .ancestors()
+            .any(|p| self.inherited_macro_packages.contains(p))
+            && self.standard_map_scope(file)
+    }
+
     pub(crate) fn standard_vector_scope(&self, file: &Path) -> bool {
         !file
             .ancestors()
@@ -337,7 +358,7 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 // A dependency's local name is the name Cargo enters in the external prelude.
-fn cargo_manifest(path: &Path) -> Option<toml::Table> {
+pub(super) fn cargo_manifest(path: &Path) -> Option<toml::Table> {
     let bytes = read_bounded(path, 1024 * 1024)?;
     std::str::from_utf8(&bytes).ok()?.parse().ok()
 }

@@ -51,7 +51,7 @@ pub(crate) fn uncertain_module_body(scope: Node, code: &[u8]) -> bool {
             .any(|item| item.kind() == "inner_attribute_item" && uncertain_attribute(item, code))
 }
 
-fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
+pub(crate) fn uncertain_attribute(item: Node, code: &[u8]) -> bool {
     !matches!(
         item.named_child(0)
             .and_then(|a| a.named_child(0))
@@ -107,6 +107,7 @@ pub(crate) fn rust_source_scopes(
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
     let mut uses_vector_arguments = false;
+    let mut uses_format_input = false;
 
     #[cfg(not(feature = "dynamic"))]
     let mut borrow_redirects = Vec::new();
@@ -125,6 +126,11 @@ pub(crate) fn rust_source_scopes(
             }
             uses_vector_arguments =
                 uses_vector_arguments || text.contains("args") && text.contains("vec");
+            uses_format_input = uses_format_input
+                || cfg!(not(feature = "dynamic"))
+                    && text.contains("super::")
+                    && text.contains("Request")
+                    && text.contains("format");
             uses_crate_scopes = uses_crate_scopes
                 || text.contains("HashMap")
                 || text.contains("BTreeMap")
@@ -201,8 +207,9 @@ pub(crate) fn rust_source_scopes(
     if uses_vector_arguments {
         crate_scopes.collect_vector_modules(root, &macro_files);
     }
-    let crates = ((uses_crate_scopes || uses_vector_arguments) && crate_scopes.has_bindings())
-        .then_some(crate_scopes);
+    let crates = ((uses_crate_scopes || uses_vector_arguments || uses_format_input)
+        && crate_scopes.has_bindings())
+    .then_some(crate_scopes);
     if included.is_empty() {
         return Some((included, crates));
     }

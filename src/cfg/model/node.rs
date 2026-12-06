@@ -443,6 +443,9 @@ pub struct NodeInfo {
     /// Rust format of a trusted directory followed by one checked string operand.
     #[serde(default)]
     pub directory_format: Option<Box<crate::cfg::rust_format_dirs::DirectoryFormat>>,
+    #[cfg(not(feature = "dynamic"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) format_input: Option<Box<crate::cfg::rust_format_input::FormatInput>>,
     /// On a Rust entry, an explicitly declared standard string return.
     #[serde(default)]
     pub declares_string_return: bool,

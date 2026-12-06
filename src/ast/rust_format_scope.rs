@@ -204,6 +204,88 @@ pub(crate) fn unambiguous_response_module(
     false
 }
 
+/// Both siblings must be declared by the same compiled library. A source
+/// directory by itself cannot establish which macro its caller inherits.
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn direct_library_siblings(file: &Path, getter: &Path, root: &Path) -> bool {
+    crate::summary::deps::note_opaque();
+    let Some(package) = crate::rust_resolve::find_crate_root(file, Some(root)) else {
+        return false;
+    };
+    let src = package.join("src");
+    let Some(parent) = file.parent().and_then(|p| p.strip_prefix(&src).ok()) else {
+        return false;
+    };
+    let (Some(route), Some(owner)) = (
+        file.file_stem().and_then(|s| s.to_str()),
+        getter.file_stem().and_then(|s| s.to_str()),
+    ) else {
+        return false;
+    };
+    if !package.starts_with(root)
+        || matches!(route, "lib" | "main" | "mod")
+        || !getter.is_file()
+        || getter.with_extension("").join("mod.rs").exists()
+        || src.join("lib.rs") == getter
+    {
+        return false;
+    }
+    let Some(manifest) = super::rust_crate_scope::cargo_manifest(&package.join("Cargo.toml"))
+    else {
+        return false;
+    };
+    let Some(pkg) = manifest.get("package") else {
+        return false;
+    };
+    let lib = manifest.get("lib");
+    if lib.is_none() && pkg.get("autolib").and_then(toml::Value::as_bool) == Some(false)
+        || lib
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+            .is_some_and(|path| package.join(path) != src.join("lib.rs"))
+    {
+        return false;
+    }
+    let mut names = vec![route];
+    for part in parent.iter().rev() {
+        let Some(name) = part.to_str() else {
+            return false;
+        };
+        names.push(name);
+    }
+    let mut both = false;
+    check_source(
+        &src.join("lib.rs"),
+        |_| true,
+        |scope, bytes| {
+            if !unknown_attribute(scope, bytes)
+                && declaration(scope, &names, bytes) == Declaration::External
+            {
+                names[0] = owner;
+                both = declaration(scope, &names, bytes) == Declaration::External;
+            }
+            false
+        },
+    );
+    // The stored method summary describes source syntax. An attribute can
+    // replace or remove that implementation before the compiler selects it.
+    both && !check_source(getter, |bytes| bytes.contains(&b'#'), unknown_attribute)
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn unknown_attribute(root: Node, bytes: &[u8]) -> bool {
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if matches!(node.kind(), "attribute_item" | "inner_attribute_item")
+            && crate::rust_resolve::uncertain_attribute(node, bytes)
+        {
+            return true;
+        }
+        nodes.extend(node.named_children(&mut node.walk()));
+    }
+    false
+}
+
 fn check_source(
     path: &Path,
     relevant: impl Fn(&[u8]) -> bool,
