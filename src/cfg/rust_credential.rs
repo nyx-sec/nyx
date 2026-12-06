@@ -30,26 +30,15 @@ pub(super) fn method_role(
     function: Node,
     code: &[u8],
     string: bool,
-    response: bool,
+    status: Option<u16>,
 ) -> Option<ResponseOrHeader> {
     if has_uncertain_attribute(function, code)
         || has_uncertain_attribute(function.parent()?.parent()?, code)
     {
         return None;
     }
-    let value = one(function.child_by_field_name("body")?)?;
-    if response {
-        let fields = value.child_by_field_name("body")?;
-        let mut cursor = fields.walk();
-        let status = fields
-            .named_children(&mut cursor)
-            .find(|f| {
-                f.child_by_field_name("field")
-                    .and_then(|n| node_str(n, code))
-                    == Some("status")
-            })?
-            .child_by_field_name("value")?;
-        return match node_str(status, code)?.parse::<u16>().ok()? {
+    if let Some(status) = status {
+        return match status {
             401 | 403 => Some(ResponseOrHeader::Denial),
             200..=299 => Some(ResponseOrHeader::Success),
             _ => None,
@@ -66,7 +55,7 @@ pub(super) fn method_role(
     if key.kind() != "identifier" {
         return None;
     }
-    let mut read = value;
+    let mut read = one(function.child_by_field_name("body")?)?;
     while read.kind() == "call_expression" {
         let (receiver, name, args) = method(read, code)?;
         match name {

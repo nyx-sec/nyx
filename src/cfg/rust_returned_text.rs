@@ -565,55 +565,58 @@ fn markup_text_position(mut before: &str, mut after: &str) -> bool {
     !after.contains(['<', '>'])
 }
 
+pub(in crate::cfg) struct ResponseBody {
+    pub status: Option<u16>,
+}
+
 /// Restrict a response body's construction proof to an ordinary body field and
 /// an optional literal HTTP status. Explicit media, encodings and other response
 /// metadata require their own semantics.
-pub(in crate::cfg) fn stores_response_body(function: Node, code: &[u8]) -> bool {
-    let get = || {
-        let params = function.child_by_field_name("parameters")?;
-        let param = identifier(params.named_child(0)?.child_by_field_name("pattern")?, code)?;
-        let body = function.child_by_field_name("body")?;
-        let value = body.named_child(0)?;
-        if value.kind() != "struct_expression" {
-            return None;
+pub(in crate::cfg) fn response_body(function: Node, code: &[u8]) -> Option<ResponseBody> {
+    let params = function.child_by_field_name("parameters")?;
+    let param = identifier(params.named_child(0)?.child_by_field_name("pattern")?, code)?;
+    let body = function.child_by_field_name("body")?;
+    let value = body.named_child(0)?;
+    if value.kind() != "struct_expression" {
+        return None;
+    }
+    let fields = value.child_by_field_name("body")?;
+    let mut found = false;
+    let mut status = None;
+    for field in fields
+        .named_children(&mut fields.walk())
+        .filter(|n| !n.is_extra())
+    {
+        if field.kind() == "shorthand_field_initializer" {
+            if node_str(field, code)? != "body" || param != "body" {
+                return None;
+            }
+            found = true;
+            continue;
         }
-        let fields = value.child_by_field_name("body")?;
-        let mut found = false;
-        for field in fields
-            .named_children(&mut fields.walk())
-            .filter(|n| !n.is_extra())
-        {
-            if field.kind() == "shorthand_field_initializer" {
-                if node_str(field, code)? != "body" || param != "body" {
+        let key = node_str(field.child_by_field_name("field")?, code)?;
+        let value = field.child_by_field_name("value")?;
+        match key {
+            "body" => {
+                let stored = if value.kind() == "call_expression" {
+                    copy_receiver(value, code)?
+                } else {
+                    value
+                };
+                if identifier(stored, code)? != param {
                     return None;
                 }
                 found = true;
-                continue;
             }
-            let key = node_str(field.child_by_field_name("field")?, code)?;
-            let value = field.child_by_field_name("value")?;
-            match key {
-                "body" => {
-                    let stored = if value.kind() == "call_expression" {
-                        copy_receiver(value, code)?
-                    } else {
-                        value
-                    };
-                    if identifier(stored, code)? != param {
-                        return None;
-                    }
-                    found = true;
+            "status" => {
+                let code = node_str(value, code)?.parse::<u16>().ok()?;
+                if !(200..600).contains(&code) {
+                    return None;
                 }
-                "status" => {
-                    let status = node_str(value, code)?.parse::<u16>().ok()?;
-                    if !(200..600).contains(&status) || matches!(status, 204 | 205 | 304) {
-                        return None;
-                    }
-                }
-                _ => return None,
+                status = Some(code);
             }
+            _ => return None,
         }
-        Some(found)
-    };
-    get() == Some(true)
+    }
+    found.then_some(ResponseBody { status })
 }

@@ -1129,6 +1129,7 @@ pub struct DeskResponse { pub status: u16, pub body: String }
 impl DeskResponse {
     pub fn close(msg: &str) -> Self { Self { status: 401, body: msg.to_owned() } }
     pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+    pub fn empty(msg: &str) -> Self { Self { status: 204, body: msg.to_owned() } }
 }
 "#).unwrap();
     for (name, getter, key, comparison, rejected) in [
@@ -1201,6 +1202,7 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
             );
             for (case, text) in [
                 ("wrapped_success", wrapped),
+                ("no_content_success", source.replace(success, r#"super::review::DeskResponse::empty("")"#)),
                 (
                     "wrapped_refusal",
                     format!("fn decline() -> super::review::DeskResponse {{ super::review::DeskResponse::close(\"deny\") }}\n{}",
@@ -1274,6 +1276,7 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
             BTreeSet::from([
                 "membership".into(),
                 "other_order".into(),
+                "no_content_success".into(),
                 "wrapped_success".into(),
                 "wrapped_refusal".into()
             ])

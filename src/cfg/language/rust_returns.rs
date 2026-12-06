@@ -117,16 +117,21 @@ pub(in crate::cfg) fn mark_tail_returns(
             code,
             entry.declares_string_return,
         );
-        entry.rust_stores_response_body = entry.rust_forwards_text
-            && !entry.declares_string_return
-            && super::super::rust_returned_text::stores_response_body(func, code);
+        let response = if entry.rust_forwards_text && !entry.declares_string_return {
+            super::super::rust_returned_text::response_body(func, code)
+        } else {
+            None
+        };
+        entry.rust_stores_response_body = response
+            .as_ref()
+            .is_some_and(|r| !matches!(r.status, Some(204 | 205 | 304)));
         #[cfg(not(feature = "dynamic"))]
         if entry.rust_forwards_text {
             entry.rust_credential_role = super::super::rust_credential::method_role(
                 func,
                 code,
                 entry.declares_string_return,
-                entry.rust_stores_response_body,
+                response.and_then(|r| r.status),
             );
         }
     }
