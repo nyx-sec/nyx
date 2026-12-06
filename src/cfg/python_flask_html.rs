@@ -591,6 +591,10 @@ pub(super) fn lower_return(
             && is_flask_view(ret, code, bindings)
             && !returns_checked_response(ret, expr, preds, graph, code)
         {
+            #[cfg(not(feature = "dynamic"))]
+            if super::python_flask_fields::returns_json_field(ret, expr, code, bindings) {
+                return;
+            }
             let extra = analysis_rules.map(|rules| rules.extra_labels.as_slice());
             payload.read_response(expr, code, bindings, extra);
         }

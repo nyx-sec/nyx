@@ -6,6 +6,9 @@ use super::python_literal_collections::string_key;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
+mod hooks;
+pub(super) use hooks::ParserHooks;
+
 fn call_path(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<String> {
     let path = bindings.imported_callable(call.child_by_field_name("function")?, code)?;
     if path
@@ -22,6 +25,9 @@ fn input_field(field: Node, code: &[u8], bindings: &PythonBindings) -> Option<bo
     let path = call_path(field, code, bindings)?;
     let (module, kind) = path.rsplit_once('.')?;
     if !matches!(module, "marshmallow.fields" | "webargs.fields") {
+        return None;
+    }
+    if ParserHooks::get(field, code, bindings).field_changed(kind) {
         return None;
     }
     let mut args = named(field.child_by_field_name("arguments")?);
@@ -77,11 +83,11 @@ fn route(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
     .then_some(())
 }
 
-fn request_fields<'a>(
-    func: Node,
-    code: &'a [u8],
+fn decorators<'a>(
+    func: Node<'a>,
+    code: &[u8],
     bindings: &PythonBindings,
-) -> Option<HashSet<&'a str>> {
+) -> Option<(Node<'a>, String)> {
     let decorated = func.parent()?;
     if decorated.kind() != "decorated_definition" || decorated.parent()?.kind() != "module" {
         return None;
@@ -94,6 +100,16 @@ fn request_fields<'a>(
         return None;
     }
     let path = call_path(parser, code, bindings)?;
+    route(register, code, bindings)?;
+    Some((parser, path))
+}
+
+fn request_fields<'a>(
+    func: Node,
+    code: &'a [u8],
+    bindings: &PythonBindings,
+) -> Option<(HashSet<&'a str>, bool)> {
+    let (parser, path) = decorators(func, code, bindings)?;
     let mut passes_keywords = match path.as_str() {
         "flask_apispec.use_kwargs"
         | "flask_apispec.annotations.use_kwargs"
@@ -101,7 +117,7 @@ fn request_fields<'a>(
         "webargs.flaskparser.use_args" => false,
         _ => return None,
     };
-    route(register, code, bindings)?;
+    let mut location = None;
     let mut args = named(parser.child_by_field_name("arguments")?);
     let schema = args.next()?;
     if schema.kind() != "dictionary" {
@@ -115,22 +131,27 @@ fn request_fields<'a>(
             "as_kwargs" if path == "webargs.flaskparser.use_args" && value.kind() == "true" => {
                 passes_keywords = true
             }
-            "location"
-                if path.starts_with("webargs.flaskparser.")
-                    && matches!(
-                        string_key(value, code)?,
-                        "query"
-                            | "querystring"
-                            | "json"
-                            | "form"
-                            | "json_or_form"
-                            | "headers"
-                            | "cookies"
-                    ) => {}
+            "location" if path.starts_with("webargs.flaskparser.") => {
+                let name = string_key(value, code)?;
+                if !matches!(
+                    name,
+                    "query"
+                        | "querystring"
+                        | "json"
+                        | "form"
+                        | "json_or_form"
+                        | "headers"
+                        | "cookies"
+                ) {
+                    return None;
+                }
+                location = Some(name);
+            }
             _ => return None,
         }
     }
-    if !passes_keywords {
+    let hooks = ParserHooks::get(func, code, bindings);
+    if !passes_keywords || hooks.overrides_input(&path, location) {
         return None;
     }
     let mut fields = HashMap::new();
@@ -160,12 +181,15 @@ fn request_fields<'a>(
             }
         }
     }
-    Some(names)
+    Some((
+        names,
+        path.starts_with("flask_apispec.") && !hooks.custom_formatter,
+    ))
 }
 
 pub(super) fn mark_bound_formals(func: Node, code: &[u8], names: &[String], flags: &mut [bool]) {
     BINDINGS.with_borrow(|bindings| {
-        if let Some(fields) = bindings
+        if let Some((fields, _)) = bindings
             .as_ref()
             .and_then(|bindings| request_fields(func, code, bindings))
         {
@@ -174,4 +198,71 @@ pub(super) fn mark_bound_formals(func: Node, code: &[u8], names: &[String], flag
             }
         }
     });
+}
+
+/// The default flask-apispec formatter JSON-encodes ordinary return values.
+/// Response objects bypass it and explicit response headers can change the media type.
+pub(super) fn returns_json_field(
+    ret: Node,
+    value: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+) -> bool {
+    let Some(func) = std::iter::successors(ret.parent(), |node| node.parent())
+        .find(|node| node.kind() == "function_definition")
+    else {
+        return false;
+    };
+    let Some((fields, true)) = request_fields(func, code, bindings) else {
+        return false;
+    };
+    let mut value = super::unwrap_parens(value);
+    if matches!(value.kind(), "tuple" | "expression_list") {
+        let mut parts = named(value);
+        let Some(body) = parts.next() else {
+            return false;
+        };
+        if !parts
+            .next()
+            .is_some_and(|status| status.kind() == "integer")
+            || parts.next().is_some()
+        {
+            return false;
+        }
+        value = super::unwrap_parens(body);
+    }
+    encoded_request_text(value, code, bindings, &fields, 8) == Some(true)
+}
+
+// Only refine returns made from these request fields. Unrelated values can be
+// Response objects, and explicit response objects bypass the formatter.
+fn encoded_request_text(
+    value: Node,
+    code: &[u8],
+    bindings: &PythonBindings,
+    fields: &HashSet<&str>,
+    depth: u8,
+) -> Option<bool> {
+    if depth == 0 {
+        return None;
+    }
+    let value = super::unwrap_parens(value);
+    let read = |child| encoded_request_text(child, code, bindings, fields, depth - 1);
+    match value.kind() {
+        "identifier" if bindings.parameter(value, code).is_some() => {
+            fields.contains(value.utf8_text(code).ok()?).then_some(true)
+        }
+        "identifier" => read(bindings.constant_candidate(value, code)?),
+        "string" | "concatenated_string" | "interpolation" | "binary_operator" => {
+            let mut field = false;
+            for child in named(value) {
+                match child.kind() {
+                    "string_start" | "string_end" | "string_content" | "type_conversion" => {}
+                    _ => field |= read(child)?,
+                }
+            }
+            Some(field)
+        }
+        _ => None,
+    }
 }

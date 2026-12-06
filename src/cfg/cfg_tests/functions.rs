@@ -334,3 +334,95 @@ def shadowed(value=None):
         assert!(bound(name).is_empty(), "{name}");
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn flask_schema_parser_and_formatter_overrides() {
+    for (setup, decorator, body, bound, html) in [
+        ("", "api", "name", true, false),
+        ("", "api", "f'page {name}'", true, false),
+        ("", "api", "'page ' + name", true, false),
+        ("app.json.mimetype = 'text/html'", "api", "name", true, true),
+        (
+            "",
+            "api",
+            "name, 200, {'Content-Type': 'text/html'}",
+            true,
+            true,
+        ),
+        ("", "api", "redirect(name)", true, false),
+        (
+            "app.config.update(APISPEC_FORMAT_RESPONSE=None)",
+            "api",
+            "name",
+            true,
+            true,
+        ),
+        (
+            "settings = app.config\nsettings['APISPEC_WEBARGS_PARSER'] = local",
+            "api",
+            "name",
+            false,
+            true,
+        ),
+        ("app.config.from_object(local)", "api", "name", false, true),
+        (
+            "app.config.update(APISPEC_WEBARGS_PARSER=local)",
+            "query",
+            "name",
+            true,
+            true,
+        ),
+        (
+            "@engine.location_loader('query')\ndef load(req, schema): return {}",
+            "query",
+            "name",
+            false,
+            true,
+        ),
+        (
+            "@engine.location_loader('cookies')\ndef load(req, schema): return {}",
+            "query",
+            "name",
+            true,
+            true,
+        ),
+        ("engine.parse = local", "query", "name", false, true),
+        (
+            "fields.Str._deserialize = local",
+            "query",
+            "name",
+            false,
+            true,
+        ),
+        ("local.parse = local", "query", "name", true, true),
+    ] {
+        let parser = if decorator == "api" {
+            "api({'name': fields.Str()})"
+        } else {
+            "query({'name': fields.Str()}, location='query')"
+        };
+        let source = format!(
+            "from flask import Flask, redirect\nfrom marshmallow import fields\nfrom flask_apispec import use_kwargs as api\nfrom webargs.flaskparser import use_kwargs as query, parser as engine\nfrom catalog import local\napp = Flask(__name__)\n{setup}\n@app.get('/report')\n@{parser}\ndef report(name=None):\n    return {body}\n"
+        );
+        let cfg = parse_to_file_cfg(
+            source.as_bytes(),
+            "python",
+            tree_sitter_python::LANGUAGE.into(),
+        );
+        let handler = cfg
+            .bodies
+            .iter()
+            .find(|b| b.meta.name.as_deref() == Some("report"))
+            .unwrap();
+        assert_eq!(handler.meta.param_route_capture, [bound], "{source}");
+        assert_eq!(
+            handler
+                .graph
+                .node_weights()
+                .any(|node| node.call.callee.as_deref() == Some("__flask_html_body__")),
+            html,
+            "{source}"
+        );
+    }
+}
