@@ -165,6 +165,12 @@ fn declaration<'t>(site: Node<'t>, code: &[u8]) -> Option<(Node<'t>, Value<'t>)>
     }
 }
 
+/// The lexical region in which a value declaration binds this name.
+#[cfg(not(feature = "dynamic"))]
+pub(in crate::cfg) fn value_binding_region<'t>(site: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    declaration(site, code).map(|(region, _)| region)
+}
+
 #[derive(Default)]
 struct Name<'t> {
     declarations: SmallVec<[(Node<'t>, Value<'t>); 1]>,

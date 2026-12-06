@@ -1162,6 +1162,16 @@ pub(super) fn stable_builtins_except<'t>(
     code: &[u8],
     benign_global: impl Fn(Node<'t>) -> bool,
 ) -> bool {
+    stable_builtins_with_globals(root, code, |name, node| {
+        name == "globalThis" && benign_global(node)
+    })
+}
+
+pub(super) fn stable_builtins_with_globals<'t>(
+    root: Node<'t>,
+    code: &[u8],
+    benign_global: impl Fn(&str, Node<'t>) -> bool,
+) -> bool {
     // Dynamic scope and prototype/global mutation defeat a proof based on
     // the standard URL constructor, regex test, and string/array primitives.
     descendants(root).all(|node| match node.fkind() {
@@ -1181,11 +1191,10 @@ pub(super) fn stable_builtins_except<'t>(
                         | "defineProperty"
                         | "defineProperties"
                         | "Reflect"
-                        | "window"
                         | "global"
                         | "Symbol"
                 )
-                && (name != "globalThis" || benign_global(node))
+                && (!matches!(name, "globalThis" | "window") || benign_global(name, node))
                 && !(name == "constructor"
                     && node
                         .parent()
@@ -1227,7 +1236,7 @@ fn local_statement(node: Node) -> Option<Node> {
         })
 }
 
-fn is_name(node: Node, name: &str, code: &[u8]) -> bool {
+pub(super) fn is_name(node: Node, name: &str, code: &[u8]) -> bool {
     matches!(
         node.fkind(),
         "identifier"
@@ -1252,7 +1261,7 @@ pub(super) fn string_literal<'c>(node: Node, code: &'c [u8]) -> Option<&'c str> 
     (node.fkind() == "string" && !text.contains('\\')).then(|| &text[1..text.len() - 1])
 }
 
-fn arguments(call: Node) -> Option<SmallVec<[Node; 8]>> {
+pub(super) fn arguments(call: Node) -> Option<SmallVec<[Node; 8]>> {
     if call.child_by_field_name("optional_chain").is_some() {
         return None;
     }
@@ -1262,14 +1271,14 @@ fn arguments(call: Node) -> Option<SmallVec<[Node; 8]>> {
         .then_some(args)
 }
 
-fn sole_argument(node: Node) -> Option<Node> {
+pub(super) fn sole_argument(node: Node) -> Option<Node> {
     match arguments(node)?.as_slice() {
         [argument] => Some(*argument),
         _ => None,
     }
 }
 
-fn member<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str)> {
+pub(super) fn member<'t, 'c>(node: Node<'t>, code: &'c [u8]) -> Option<(Node<'t>, &'c str)> {
     if node.fkind() != "member_expression" || node.child_by_field_name("optional_chain").is_some() {
         return None;
     }

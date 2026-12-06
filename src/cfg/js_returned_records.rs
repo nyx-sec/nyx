@@ -19,7 +19,7 @@ fn children(n: Node) -> impl DoubleEndedIterator<Item = Node> {
         .into_iter()
 }
 
-fn const_binding(n: Node) -> Option<(Node, Node)> {
+pub(super) fn const_binding(n: Node) -> Option<(Node, Node)> {
     if n.fkind() != "lexical_declaration" || n.child_by_field_name("kind")?.fkind() != "const" {
         return None;
     }
