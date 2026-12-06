@@ -298,3 +298,47 @@ app.get('/record', show);
         }
     }
 }
+
+#[test]
+fn callback_header_reads_and_literals_leave_later_sink_inputs_visible() {
+    let source = r#"const app = require('express')();
+function show(req, res) {
+    const key = req.query.key;
+    lookup(key, (response, entry) => {
+        PREFIX
+        res.redirect(DESTINATION);
+    });
+}
+app.get('/record', show);
+"#;
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        for prefix in [
+            "note({headers: response.headers});",
+            "res.redirect('/start');",
+        ] {
+            for (destination, expected) in [("entry", true), ("'/home'", false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let code = source
+                    .replace("PREFIX", prefix)
+                    .replace("DESTINATION", destination);
+                std::fs::write(dir.path().join(format!("route.{ext}")), code).unwrap();
+                let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+                let mut caps: Vec<_> = findings
+                    .iter()
+                    .filter(|f| f.id.starts_with("taint-"))
+                    .map(|f| f.evidence.as_ref().unwrap().sink_caps)
+                    .collect();
+                caps.sort_unstable();
+                caps.dedup();
+                let want = if expected {
+                    vec![Cap::OPEN_REDIRECT.bits()]
+                } else {
+                    vec![]
+                };
+                assert_eq!(caps, want, "{ext} {prefix} {destination}: {findings:?}");
+            }
+        }
+    }
+}
