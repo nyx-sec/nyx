@@ -35,6 +35,33 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tree_sitter::{Node, Tree};
 
+/// Attributes outside this set may remove or rewrite an item before name resolution.
+pub(crate) fn has_uncertain_attribute(f: Node, code: &[u8]) -> bool {
+    std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
+        .filter(|n| !n.is_extra())
+        .take_while(|n| n.kind() == "attribute_item")
+        .any(|item| {
+            !matches!(
+                item.named_child(0)
+                    .and_then(|a| a.named_child(0))
+                    .and_then(|n| n.utf8_text(code).ok()),
+                Some(
+                    "inline"
+                        | "cold"
+                        | "must_use"
+                        | "doc"
+                        | "allow"
+                        | "warn"
+                        | "deny"
+                        | "forbid"
+                        | "expect"
+                        | "deprecated"
+                        | "track_caller"
+                )
+            )
+        })
+}
+
 /// Per-file Rust import surface produced once during pass 1.
 ///
 /// `aliases` maps local identifiers to their fully qualified paths
@@ -172,7 +199,10 @@ pub(crate) fn rust_source_scopes(
 /// has one. When `scan_root` is provided we stop at the scan root rather than
 /// climbing past it, so a project nested inside the workspace does not pick
 /// up an outer crate's `Cargo.toml`.
-fn find_crate_root(file_path: &Path, scan_root: Option<&Path>) -> Option<std::path::PathBuf> {
+pub(crate) fn find_crate_root(
+    file_path: &Path,
+    scan_root: Option<&Path>,
+) -> Option<std::path::PathBuf> {
     let mut cur = file_path.parent()?;
     loop {
         let manifest = cur.join("Cargo.toml");

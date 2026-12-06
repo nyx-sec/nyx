@@ -346,7 +346,9 @@ impl ParsedFile<'_> {
             #[cfg(not(feature = "dynamic"))]
             if let Some(globals) = global_summaries {
                 for candidate in &self.file_cfg.rust_credential_comparisons {
-                    if candidate.confirmed(globals, &namespace) {
+                    if candidate.confirmed(globals, &namespace, self.source.path, scan_root)
+                        && (!candidate.uses_format || !*inherited_format)
+                    {
                         emit(
                             candidate.source,
                             candidate.comparison,

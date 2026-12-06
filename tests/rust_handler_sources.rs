@@ -1119,7 +1119,7 @@ fn ordinary_credential_equality_requires_a_keyed_request_read_and_an_authenticat
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("review.rs"), r#"
 use std::collections::HashMap;
-pub struct DeskRequest { headers: HashMap<String, String>, title: String }
+pub struct DeskRequest { pub headers: HashMap<String, String>, pub title: String }
 impl DeskRequest {
     pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
     pub fn display(&self, _: &str) -> String { self.title.clone() }
@@ -1202,6 +1202,27 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
             for (case, text) in [
                 ("wrapped_success", wrapped),
                 (
+                    "wrapped_refusal",
+                    format!("fn decline() -> super::review::DeskResponse {{ super::review::DeskResponse::close(\"deny\") }}\n{}",
+                        source.replace(r#"super::review::DeskResponse::close("closed")"#, "decline()")),
+                ),
+                (
+                    "return_in_success_argument",
+                    source.replace(success, r#"super::review::DeskResponse::done({ return super::review::DeskResponse::close("denied"); })"#),
+                ),
+                (
+                    "scheme_only",
+                    source.replace("sample-key-for-unit-test", "Bearer"),
+                ),
+                (
+                    "unreachable_comparison",
+                    format!("fn stop() -> ! {{ loop {{}} }}\n{}", source.replace("let stored =", "let unused = stop(); let stored =")),
+                ),
+                (
+                    "raw_receiver_shadow",
+                    source.replace("let value =", "let r#request = &super::review::DeskRequest { headers: Default::default(), title: String::new() }; let value ="),
+                ),
+                (
                     "both_reject",
                     source.replace(success, r#"super::review::DeskResponse::close("other")"#),
                 ),
@@ -1253,7 +1274,8 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
             BTreeSet::from([
                 "membership".into(),
                 "other_order".into(),
-                "wrapped_success".into()
+                "wrapped_success".into(),
+                "wrapped_refusal".into()
             ])
         );
     }

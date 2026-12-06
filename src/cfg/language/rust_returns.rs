@@ -723,31 +723,7 @@ pub(in crate::cfg) fn resolved_functions(
     for &f in &functions {
         // cfg can remove a declaration, and an attribute macro can replace
         // it. An outer binding may then be the one reached by a plain call.
-        let uncertain_item =
-            std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
-                .filter(|n| !n.is_extra())
-                .take_while(|n| n.kind() == "attribute_item")
-                .any(|item| {
-                    !matches!(
-                        item.named_child(0)
-                            .and_then(|a| a.named_child(0))
-                            .and_then(|n| n.utf8_text(code).ok()),
-                        Some(
-                            "inline"
-                                | "cold"
-                                | "must_use"
-                                | "doc"
-                                | "allow"
-                                | "warn"
-                                | "deny"
-                                | "forbid"
-                                | "expect"
-                                | "deprecated"
-                                | "track_caller"
-                        )
-                    )
-                });
-        if uncertain_item {
+        if crate::rust_resolve::has_uncertain_attribute(f, code) {
             continue;
         }
         let scope_ok = f.parent().is_some_and(|p| match p.kind() {

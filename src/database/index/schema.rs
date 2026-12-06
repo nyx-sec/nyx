@@ -363,8 +363,9 @@ pub(super) const SCHEMA: &str = r#"
 ///   of C-style variadic functions.
 /// * `13` (static-only builds), re-extract Python predicate signatures from unchanged files.
 /// * `14` (static-only builds), record credential getter and response roles on Rust methods.
+/// * `15` (static-only builds), refresh roles on conditionally defined Rust methods.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "14"
+    "15"
 };
