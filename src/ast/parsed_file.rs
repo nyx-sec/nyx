@@ -104,6 +104,11 @@ impl<'a> ParsedFile<'a> {
                 .as_ref()
                 .is_some_and(|graph| graph.emits_decorator_metadata(source.path));
         let _decorator_metadata = crate::cfg::DecoratorMetadataScope::enter(decorator_metadata);
+        #[cfg(not(feature = "dynamic"))]
+        let _flask_registrations = crate::cfg::FlaskRegistrationScope::enter(
+            cfg.flask_registrations.as_deref(),
+            source.path,
+        );
         let _http_request_scope =
             crate::cfg::JsHttpRequestScope::enter(cfg.js_http_contracts.as_deref(), source.path);
         // Included files inherit their caller's traits. An external crate or Cargo
@@ -156,6 +161,24 @@ impl<'a> ParsedFile<'a> {
                 source.lang_slug,
             );
             if !bindings.is_empty() {
+                #[cfg(not(feature = "dynamic"))]
+                if matches!(source.lang_slug, "typescript" | "tsx")
+                    && bindings.iter().any(|b| {
+                        matches!(
+                            b.source_module.as_str(),
+                            "@nestjs/typeorm" | "@nestjs/common"
+                        )
+                    })
+                {
+                    crate::cfg::ts_repository::mark(
+                        &mut file_cfg.bodies,
+                        &source.tree,
+                        source.lang_slug,
+                        source.bytes,
+                        &bindings,
+                        graph.emits_provider_metadata(source.path),
+                    );
+                }
                 graph.record_imports_for_file(source.path.to_path_buf(), bindings.clone());
                 file_cfg.resolved_imports = bindings;
             }

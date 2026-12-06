@@ -117,9 +117,23 @@ pub(in crate::cfg) fn mark_tail_returns(
             code,
             entry.declares_string_return,
         );
-        entry.rust_stores_response_body = entry.rust_forwards_text
-            && !entry.declares_string_return
-            && super::super::rust_returned_text::stores_response_body(func, code);
+        let response = if entry.rust_forwards_text && !entry.declares_string_return {
+            super::super::rust_returned_text::response_body(func, code)
+        } else {
+            None
+        };
+        entry.rust_stores_response_body = response
+            .as_ref()
+            .is_some_and(|r| !matches!(r.status, Some(204 | 205 | 304)));
+        #[cfg(not(feature = "dynamic"))]
+        if entry.rust_forwards_text {
+            entry.rust_credential_role = super::super::rust_credential::method_role(
+                func,
+                code,
+                entry.declares_string_return,
+                response.and_then(|r| r.status),
+            );
+        }
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {
@@ -714,31 +728,7 @@ pub(in crate::cfg) fn resolved_functions(
     for &f in &functions {
         // cfg can remove a declaration, and an attribute macro can replace
         // it. An outer binding may then be the one reached by a plain call.
-        let uncertain_item =
-            std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
-                .filter(|n| !n.is_extra())
-                .take_while(|n| n.kind() == "attribute_item")
-                .any(|item| {
-                    !matches!(
-                        item.named_child(0)
-                            .and_then(|a| a.named_child(0))
-                            .and_then(|n| n.utf8_text(code).ok()),
-                        Some(
-                            "inline"
-                                | "cold"
-                                | "must_use"
-                                | "doc"
-                                | "allow"
-                                | "warn"
-                                | "deny"
-                                | "forbid"
-                                | "expect"
-                                | "deprecated"
-                                | "track_caller"
-                        )
-                    )
-                });
-        if uncertain_item {
+        if crate::rust_resolve::has_uncertain_attribute(f, code) {
             continue;
         }
         let scope_ok = f.parent().is_some_and(|p| match p.kind() {

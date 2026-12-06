@@ -57,6 +57,55 @@ pub(super) fn inherits_format(file: &Path, root: Option<&Path>) -> bool {
 }
 
 fn ambiguous(path: &Path, descendants: &[&std::ffi::OsStr]) -> bool {
+    check_source(
+        path,
+        |bytes| bytes.contains(&b'!') || bytes.contains(&b'#'),
+        |root, bytes| declares_after_format(root, descendants, bytes),
+    )
+}
+
+/// An inline module or a path override can select a different type from the
+/// same-named sibling on disk. A partial source tree may omit its declaring file.
+#[cfg(not(feature = "dynamic"))]
+pub(crate) fn file_module_overridden(dir: &Path, name: &str, root: Option<&Path>) -> bool {
+    [
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+        dir.join("mod.rs"),
+        dir.with_extension("rs"),
+    ]
+    .iter()
+    .filter(|path| root.is_none_or(|root| path.starts_with(root)))
+    .any(|path| {
+        check_source(
+            path,
+            |_| true,
+            |root, bytes| {
+                if crate::rust_resolve::parse_scope_uses(bytes, root)
+                    .aliases
+                    .contains_key(name)
+                {
+                    return true;
+                }
+                root.named_children(&mut root.walk()).any(|item| {
+                    item.kind() == "mod_item"
+                        && item
+                            .child_by_field_name("name")
+                            .and_then(|n| n.utf8_text(bytes).ok())
+                            .is_some_and(|s| s.trim_start_matches("r#") == name)
+                        && (item.child_by_field_name("body").is_some()
+                            || crate::rust_resolve::has_uncertain_attribute(item, bytes))
+                })
+            },
+        )
+    })
+}
+
+fn check_source(
+    path: &Path,
+    relevant: impl Fn(&[u8]) -> bool,
+    check: impl Fn(Node, &[u8]) -> bool,
+) -> bool {
     const MAX_BYTES: u64 = 256 * 1024;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -82,14 +131,14 @@ fn ambiguous(path: &Path, descendants: &[&std::ffi::OsStr]) -> bool {
     {
         return true;
     }
-    if !bytes.contains(&b'!') && !bytes.contains(&b'#') {
+    if !relevant(&bytes) {
         return false;
     }
     let Ok(Some(source)) = ParsedSource::try_new(&bytes, path, None) else {
         return true;
     };
     let root = source.tree.root_node();
-    root.has_error() || declares_after_format(root, descendants, &bytes)
+    root.has_error() || check(root, &bytes)
 }
 
 fn declares_after_format(scope: Node, descendants: &[&std::ffi::OsStr], bytes: &[u8]) -> bool {

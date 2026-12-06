@@ -401,9 +401,13 @@ fn emit_call_arg_sources(
         let log_source = (lang == "go")
             .then(|| crate::cfg::imports::go_log_source(call_ast, pos))
             .flatten();
+        let member_label = request_source
+            .is_none()
+            .then(|| helpers::first_member_label_with_node(*child, lang, code, extra))
+            .flatten();
         let src_label = request_source
             .map(|_| DataLabel::Source(Cap::all()))
-            .or_else(|| first_member_label(*child, lang, code, extra))
+            .or_else(|| member_label.map(|(label, _)| label))
             .or_else(|| log_source.map(|_| DataLabel::Source(Cap::LOG_INJECTION)));
         #[cfg(not(feature = "dynamic"))]
         // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
@@ -426,6 +430,11 @@ fn emit_call_arg_sources(
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
             let span = log_source.unwrap_or_else(|| (child.start_byte(), child.end_byte()));
+            let callback_member = member_label
+                .filter(|(_, member)| {
+                    js && helpers::js_callback_returned_member(*child) == Some(*member)
+                })
+                .map(|(_, member)| member);
             let member_text = if h3_query.is_some() {
                 Some(js_http_route_proof::h3::SOURCE.to_owned())
             } else if let Some((start, end)) = request_source.or(log_source) {
@@ -433,8 +442,9 @@ fn emit_call_arg_sources(
                     .ok()
                     .map(str::to_owned)
             } else {
-                first_member_text(*child, code, true)
+                first_member_text(callback_member.unwrap_or(*child), code, true)
             };
+            let callback_span = callback_member.map(|node| (node.start_byte(), node.end_byte()));
 
             let mut src_labels: SmallVec<[DataLabel; 2]> = SmallVec::new();
             src_labels.push(DataLabel::Source(caps));
@@ -443,7 +453,7 @@ fn emit_call_arg_sources(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
-                    callee_span: request_source.or(log_source),
+                    callee_span: request_source.or(callback_span).or(log_source),
                     ..Default::default()
                 },
                 taint: TaintMeta {

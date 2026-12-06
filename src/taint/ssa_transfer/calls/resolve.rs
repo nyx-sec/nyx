@@ -449,7 +449,23 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
     );
 
     #[cfg(not(feature = "dynamic"))]
-    let result = {
+    let result = if transfer.lang == Lang::TypeScript
+        && let Some(local) = decl.class
+    {
+        imported_provider_method(transfer, local, callee, arity_hint)
+            .map(Rc::new)
+            .or_else(|| {
+                resolve_callee_uncached(
+                    transfer,
+                    callee,
+                    caller_func,
+                    call_ordinal,
+                    arity_hint,
+                    receiver_type,
+                    None,
+                )
+            })
+    } else {
         // The name-based result does not depend on `dispatch`.  A dispatching
         // lookup (sink detection) takes it through the memo entry of the plain
         // lookup of the same call, which the transfer of that call shares, so
@@ -515,6 +531,35 @@ pub(in crate::taint::ssa_transfer) fn resolve_callee_full(
         }
     });
     result
+}
+
+#[cfg(not(feature = "dynamic"))]
+/// Nest's module registration fixes the provider token. Restrict method
+/// lookup to the class in the file that supplies the controller's import.
+fn imported_provider_method(
+    transfer: &SsaTaintTransfer,
+    local: &str,
+    callee: &str,
+    arity: Option<usize>,
+) -> Option<ResolvedSummary> {
+    let globals = transfer.global_summaries?;
+    let imports = transfer.cross_package_imports.or_else(|| {
+        globals
+            .get_cross_package_imports(transfer.namespace)
+            .map(|map| map.as_ref())
+    })?;
+    let provider = imports.get(local)?;
+    let mut methods = globals
+        .ssa_keys_by_qualified(provider.lang, &provider.namespace, callee_leaf_name(callee))
+        .iter()
+        .filter(|key| key.container == provider.name && key.accepts_arity(arity));
+    let key = methods.next()?;
+    if methods.next().is_some() {
+        return None;
+    }
+    globals
+        .get_ssa(key)
+        .map(|s| convert_ssa_to_resolved_for_caller(s, Some(transfer.namespace)))
 }
 
 fn resolve_callee_uncached(

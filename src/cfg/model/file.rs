@@ -104,7 +104,8 @@ pub struct BodyMeta {
     /// appears as a path capture in a framework routing decorator on this
     /// function (Flask `@app.route("/users/<name>")`, blueprint-prefixed
     /// `@bp.get("/u/<int:id>")`, FastAPI / Starlette verb decorators,
-    /// Sinatra `:name` segments). For Java, `true` iff the formal carries a
+    /// Sinatra `:name` segments), or a Flask parser supplies that keyword
+    /// from a request field in a static scan. For Java, `true` iff the formal carries a
     /// Spring / JAX-RS binding annotation or has a non-infrastructure type
     /// (see `params::java_formal_is_request_bound`). For TypeScript, `true`
     /// iff the formal carries a request-binding parameter decorator (NestJS
@@ -174,6 +175,8 @@ pub type PromisifyAliases = HashMap<String, PromisifyAlias>;
 /// All CFGs for a file.
 #[derive(Debug)]
 pub struct FileCfg {
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) rust_credential_comparisons: Vec<crate::cfg::rust_credential::Comparison>,
     pub bodies: Vec<BodyCfg>,
     pub summaries: FuncSummaries,
     /// Import alias bindings: local alias → (original name, module path).

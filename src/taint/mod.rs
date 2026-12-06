@@ -1330,14 +1330,8 @@ fn analyse_body_with_seed(
     // parameters (`@app.route("/users/<name>")` + `def view(name):`)
     // materialise as `SsaOp::Param` ops the entry-point seeding pass paints
     // as `Source(UserInput)`. The per-formal seed decision is gated against
-    // `BodyMeta.param_route_capture`, so only formals whose names appear as
-    // path captures in the routing decorator are painted; implicit globals
-    // (`request`, `g`, `session`) and DI-injected formals stay un-seeded.
-    // Restricted to Flask (`FlaskRoute`) here because FastAPI / Django
-    // free-name capture shapes (`request`, `b64decode`) bubble up as
-    // synthetic externals under scoped lowering and shift source
-    // attribution, while Flask handlers have all formals = path captures
-    // (precision lands cleanly).
+    // `BodyMeta.param_route_capture`, which records path captures and, in
+    // static scans, named request fields supplied by the Flask parser.
     let is_python_flask_route = lang == Lang::Python
         && body.meta.kind == crate::cfg::BodyKind::NamedFunction
         && body

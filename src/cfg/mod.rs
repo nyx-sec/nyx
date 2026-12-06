@@ -99,6 +99,12 @@ mod nested_calls;
 mod params;
 pub(crate) mod python_bindings;
 mod python_configparser;
+#[cfg(not(feature = "dynamic"))]
+mod python_flask_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) use python_flask_fields::FlaskRegistrationScope;
+#[cfg(not(feature = "dynamic"))]
+pub use python_flask_fields::FlaskRegistrations;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;
@@ -112,6 +118,8 @@ mod python_pathlib;
 mod python_redirect;
 pub(crate) mod python_shapes;
 mod rust_collections;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod rust_credential;
 mod rust_fixed_map_slots;
 pub(crate) mod rust_format_dirs;
 mod rust_fs;
@@ -125,6 +133,8 @@ pub(crate) mod rust_spawn;
 mod rust_std_names;
 mod rust_string_mutation;
 pub mod safe_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) mod ts_repository;
 use blocks::{build_begin_rescue, build_switch, build_try, in_duplicate_finally_copy};
 use conditions::{
     build_condition_chain, build_ternary_diamond, classify_ternary_lhs,

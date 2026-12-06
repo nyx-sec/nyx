@@ -274,11 +274,9 @@ fn run_ssa_taint_internal(
                     EntryKind::FlaskRoute { .. } | EntryKind::SinatraRoute { .. }
                 )
             {
-                // Python Flask handlers carry path-bound captures
-                // (`@app.route("/u/<name>")` + `def view(name):`) alongside
-                // implicit globals (`request`, `g`) and DI-injected
-                // formals (webargs, dependency injection). Only the
-                // path-bound captures qualify as adversary input.
+                // Flask binds path captures and, in a static scan, proven
+                // keyword fields from a request parser. Other parameters
+                // can be injected by application code.
                 //
                 // Ruby Sinatra handlers (`get "/u/:name" do |name| ... end`)
                 // share the same per-formal model: the block formal `name`
@@ -287,8 +285,8 @@ fn run_ssa_taint_internal(
                 // recognised capture in the route pattern to seed.
                 //
                 // `BodyMeta.param_route_capture` is populated at CFG
-                // construction time from `extract_route_path_captures`;
-                // formals not in the capture set fall back to existing
+                // construction time for request-bound formals.
+                // Other formals fall back to existing
                 // label rules (`request.json()`, `params['x']`, ...)
                 // for source attribution.
                 let seed_capture = param_index

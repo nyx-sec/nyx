@@ -479,7 +479,7 @@ pub(in crate::cfg) fn build_function_arm<'a>(
         Vec::new()
     };
     let route_captures = extract_route_path_captures(ast, lang, code);
-    let param_route_capture: Vec<bool> = if lang == "java" {
+    let mut param_route_capture: Vec<bool> = if lang == "java" {
         params::java_request_bound_flags(ast, code, param_names.len())
     } else if route_captures.is_empty() {
         vec![false; param_names.len()]
@@ -492,6 +492,9 @@ pub(in crate::cfg) fn build_function_arm<'a>(
             })
             .collect()
     };
+    if lang == "python" {
+        python_flask_fields::mark_bound_formals(ast, code, &param_names, &mut param_route_capture);
+    }
     bodies.push(BodyCfg {
         meta: BodyMeta {
             returned_request_text,
