@@ -2124,3 +2124,350 @@ fn rust_raw_slice_checks_the_backing_array() {
         );
     }
 }
+
+#[test]
+fn rust_raw_pointer_requires_an_explicit_drop_of_its_box() {
+    // These source fragments are only parsed. The application supplies the replacement value.
+    let owner = "let mut slot = Box::new(7u32);";
+    let borrow = "let raw = &mut *slot as *mut u32;";
+    let access = "unsafe { std::ptr::write(raw, replacement()); }";
+    let release = "std::mem::drop(slot);";
+    let samples = [
+        ("direct", format!("{owner}{borrow}{release}{access}"), true),
+        (
+            "unrelated_call",
+            format!("{owner}{borrow}record(7u32); {release}{access}"),
+            true,
+        ),
+        (
+            "pointer_replacement_call",
+            format!(
+                "{owner}let mut raw = &mut *slot as *mut u32; redirect(&mut raw); {release}{access}"
+            ),
+            false,
+        ),
+        (
+            "linted_item",
+            format!("#[allow(dead_code)] struct Tag; {owner}{borrow}drop(slot); {access}"),
+            true,
+        ),
+        (
+            "returned_before_allocation",
+            format!("return; {owner}{borrow}{release}{access}"),
+            false,
+        ),
+        (
+            "returned_from_argument",
+            format!("{owner}{borrow}{release}unsafe {{ std::ptr::write(raw, {{return; 1}}); }}"),
+            false,
+        ),
+        (
+            "access_in_return",
+            format!("{owner}{borrow}{release}return unsafe {{ std::ptr::read(raw); }};"),
+            true,
+        ),
+        (
+            "block_tail",
+            format!("let raw = {{ {owner}{borrow}drop(slot); raw }}; {access}"),
+            true,
+        ),
+        (
+            "owner_and_pointer_alias",
+            format!(
+                "{owner}{borrow}let next = slot; let alias = raw; std::mem::drop(next); let raw = alias; {access}"
+            ),
+            true,
+        ),
+        ("live", format!("{owner}{borrow}{access}{release}"), false),
+        (
+            "other",
+            format!("{owner}{borrow}let other = Box::new(4u32); drop(other); {access}"),
+            false,
+        ),
+        (
+            "shadowed_owner",
+            format!("{owner}{borrow}{{ let slot = Box::new(4u32); drop(slot); }} {access}"),
+            false,
+        ),
+        (
+            "new_pointer",
+            format!(
+                "{owner}{borrow}{release}let mut live = Box::new(5u32); let raw = &mut *live as *mut u32; {access}"
+            ),
+            false,
+        ),
+        (
+            "conditional",
+            format!("{owner}{borrow}if enabled {{ drop(slot); }} {access}"),
+            false,
+        ),
+        (
+            "replaced",
+            format!(
+                "{owner}{borrow}let replacement = Box::new(3u32); let old = std::mem::replace(&mut slot, replacement); drop(slot); {access}"
+            ),
+            false,
+        ),
+        (
+            "leak",
+            format!("{owner}{borrow}std::mem::forget(slot); {access}"),
+            false,
+        ),
+        (
+            "into_raw",
+            format!("{owner}let raw = Box::into_raw(slot); {access}"),
+            false,
+        ),
+        (
+            "owner_wrapper",
+            format!(
+                "{owner}{borrow}let wrapper = std::mem::ManuallyDrop::new(slot); drop(wrapper); {access}"
+            ),
+            false,
+        ),
+        (
+            "local_drop",
+            format!(
+                "fn drop<T>(v: T) {{ std::mem::forget(v) }} {owner}{borrow}drop(slot); {access}"
+            ),
+            false,
+        ),
+        (
+            "drop_binding",
+            format!("let drop = std::mem::forget; {owner}{borrow}drop(slot); {access}"),
+            false,
+        ),
+        (
+            "fake_box",
+            format!("use alternate::Box; {owner}{borrow}{release}{access}"),
+            false,
+        ),
+        (
+            "fake_write",
+            format!("{owner}{borrow}{release}adapter::write(raw, replacement());"),
+            false,
+        ),
+        (
+            "attribute",
+            format!("{owner}{borrow}#[cfg(any())] drop(slot); {access}"),
+            false,
+        ),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    for (label, snippet, _) in &samples {
+        std::fs::write(
+            tmp.path().join(format!("{label}.rs")),
+            format!("fn inspect() {{ {snippet} }}"),
+        )
+        .unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let findings = nyx_scanner::scan_no_index(tmp.path(), &cfg).unwrap();
+    for (label, _, expected) in samples {
+        assert_eq!(
+            findings
+                .iter()
+                .any(|d| d.id == "rs.memory.dropped_box_borrow"
+                    && Path::new(&d.path).file_stem().and_then(|s| s.to_str()) == Some(label)),
+            expected && !cfg!(feature = "dynamic"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn rust_box_borrow_resolves_names_in_the_declaring_module() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = 'store'\nversion = '0.0.1'\nedition = '2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod wrapper; mod retained; mod shadow; mod qualified;",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("wrapper.rs"),
+        r#"
+        pub struct Box<T: 'static>(&'static mut T);
+        impl<T> Box<T> {
+            pub fn new(v: T) -> Self { Self(std::boxed::Box::leak(std::boxed::Box::new(v))) }
+        }
+        impl<T> std::ops::Deref for Box<T> {
+            type Target = T;
+            fn deref(&self) -> &T { self.0 }
+        }
+        impl<T> std::ops::DerefMut for Box<T> {
+            fn deref_mut(&mut self) -> &mut T { self.0 }
+        }
+        pub fn retain<T>(v: T) { std::mem::forget(v); }
+    "#,
+    )
+    .unwrap();
+    for (name, imports, owner, drop_fn) in [
+        (
+            "retained",
+            "use crate::wrapper::retain as drop;",
+            "Box",
+            "drop",
+        ),
+        (
+            "shadow",
+            "use crate::wrapper::Box;",
+            "Box",
+            "std::mem::drop",
+        ),
+        ("qualified", "", "std::boxed::Box", "std::mem::drop"),
+    ] {
+        let source = format!(
+            "{imports} fn inspect(replacement: u32) {{ let mut item = {owner}::new(0u32); let raw = &mut *item as *mut u32; {drop_fn}(item); unsafe {{ std::ptr::write(raw, replacement); }} }}"
+        );
+        std::fs::write(src.join(format!("{name}.rs")), source).unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    for (path, complete) in [(root.path(), true), (src.as_path(), false)] {
+        let findings = nyx_scanner::scan_no_index(path, &cfg).unwrap();
+        let names: Vec<_> = findings
+            .iter()
+            .filter(|d| d.id == "rs.memory.dropped_box_borrow")
+            .map(|d| Path::new(&d.path).file_stem().unwrap().to_str().unwrap())
+            .collect();
+        if complete && !cfg!(feature = "dynamic") {
+            assert_eq!(names, ["qualified"]);
+        } else {
+            assert!(names.is_empty(), "{names:?}");
+        }
+    }
+}
+
+#[test]
+fn rust_box_borrow_checks_custom_crate_roots_and_included_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname='storage'\nversion='0.0.1'\nedition='2015'\n[lib]\npath='engine.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("alternate.rs"),
+        "extern crate std as actual; pub use self::actual::{boxed,ptr}; pub mod mem { pub fn drop<T>(value: T) { super::actual::mem::forget(value) } }",
+    ).unwrap();
+    std::fs::write(
+        root.path().join("client.rs"),
+        "use std::{boxed::Box, mem, ptr}; fn inspect(value: u32) { let mut item = Box::new(9u32); let raw = &mut *item as *mut u32; mem::drop(item); unsafe { ptr::write(raw, value); } }",
+    ).unwrap();
+    let file = root.path().join("engine.rs");
+    for (entry, expected) in [
+        ("mod client;", true),
+        (
+            "#![no_std]\n#[path=\"alternate.rs\"] mod std; mod client;",
+            false,
+        ),
+        ("mod client { include!(\"client.rs\"); }", false),
+    ] {
+        std::fs::write(&file, entry).unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        assert_eq!(
+            findings
+                .iter()
+                .any(|d| d.id == "rs.memory.dropped_box_borrow"),
+            expected && !cfg!(feature = "dynamic"),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn rust_box_borrow_checks_each_access_to_the_released_allocation() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("app.rs"),
+        "fn apply(value: u32) {
+        let mut item = Box::new(3u32);
+        let raw = &mut *item as *mut u32;
+        std::mem::drop(item);
+        unsafe { std::ptr::write(raw, value); }
+        unsafe { std::ptr::write(raw, value); }
+    }",
+    )
+    .unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+    let count = findings
+        .iter()
+        .filter(|d| d.id == "rs.memory.dropped_box_borrow")
+        .count();
+    assert_eq!(count, if cfg!(feature = "dynamic") { 0 } else { 2 });
+}
+
+#[test]
+fn rust_box_borrow_tracks_redirected_modules_from_their_crate() {
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("store");
+    let shared = root.path().join("shared");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname='store'\nversion='0.0.1'\nedition='2015'\n[lib]\npath='lib.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("std.rs"), "extern crate std as actual; pub use self::actual::{boxed,ptr}; pub mod mem { pub use super::actual::mem::forget as drop; }").unwrap();
+    std::fs::write(shared.join("bridge.rs"), "#[path=\"leaf.rs\"] mod leaf;").unwrap();
+    let client = "use std::{boxed::Box,mem,ptr};
+        fn inspect(value: u32) { let mut item = Box::new(9u32);
+        let raw = &mut *item as *mut u32; mem::drop(item); unsafe { ptr::write(raw,value); } }";
+    for name in ["leaf.rs", "neighbor.rs"] {
+        std::fs::write(shared.join(name), client).unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    for (prefix, attribute, expected) in [
+        (
+            "",
+            "#[path=\"../shared/bridge.rs\"]",
+            vec!["leaf.rs", "neighbor.rs"],
+        ),
+        (
+            "#![no_std]\nmod std;",
+            "#[path=\"../shared/bridge.rs\"]",
+            vec!["neighbor.rs"],
+        ),
+        (
+            "#![no_std]\nmod std;",
+            "#[cfg_attr(all(), path=\"../shared/bridge.rs\")]",
+            vec!["neighbor.rs"],
+        ),
+    ] {
+        std::fs::write(
+            package.join("lib.rs"),
+            format!("{prefix}\n{attribute} mod bridge;"),
+        )
+        .unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        let mut names: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id == "rs.memory.dropped_box_borrow")
+            .map(|f| Path::new(&f.path).file_name().unwrap().to_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            if cfg!(feature = "dynamic") {
+                vec![]
+            } else {
+                expected
+            },
+            "{prefix} {attribute}"
+        );
+    }
+}

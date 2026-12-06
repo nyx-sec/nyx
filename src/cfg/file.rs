@@ -435,6 +435,12 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
         mark_unstable_elem_bases(&mut bodies, tree.root_node(), code);
         language::go::tuple_slots::mark(&mut bodies, tree.root_node(), code);
     }
+    #[cfg(not(feature = "dynamic"))]
+    let rust_credential_comparisons = if lang == "rust" {
+        rust_credential::collect(tree.root_node(), code)
+    } else {
+        Vec::new()
+    };
     if lang == "rust" {
         language::rust_returns::mark_constant_call_uses(&mut bodies, tree.root_node(), code);
         language::rust_returns::clear_standard_names();
@@ -520,6 +526,8 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     };
 
     FileCfg {
+        #[cfg(not(feature = "dynamic"))]
+        rust_credential_comparisons,
         bodies,
         summaries,
         import_bindings,

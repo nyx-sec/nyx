@@ -362,9 +362,12 @@ pub(super) const SCHEMA: &str = r#"
 /// * `12` (`11` in dynamic builds), store the required and total fixed slots
 ///   of C-style variadic functions.
 /// * `13` (static-only builds), re-extract Python predicate signatures from unchanged files.
-/// * `14` (static-only builds), re-extract TypeScript constructor field and provider metadata.
+/// * `14` (static-only builds), record credential getter and response roles on Rust methods.
+/// * `15` (static-only builds), refresh roles on conditionally defined Rust methods.
+/// * `16` (static-only builds), include successful responses without an HTTP body.
+/// * `17` (static-only builds), re-extract TypeScript constructor field and provider metadata.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "14"
+    "17"
 };

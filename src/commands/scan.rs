@@ -572,13 +572,22 @@ pub(crate) fn with_source_contracts(
     let mongo = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::MongoPackages::collect(root, files))
         .flatten();
+    #[cfg(not(feature = "dynamic"))]
+    let flask = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
+        .then(|| crate::cfg::FlaskRegistrations::collect(root, files))
+        .flatten();
+    #[cfg(not(feature = "dynamic"))]
+    let same_flask = flask.is_none() && cfg.flask_registrations.is_none();
+    #[cfg(feature = "dynamic")]
+    let same_flask = true;
     let cpp_defaults = (cfg.scanner.mode != crate::utils::config::AnalysisMode::Ast)
         .then(|| crate::cfg::CppVariadicDefaults::collect(files))
         .flatten();
     let (rust_includes, rust_crates) = crate::rust_resolve::rust_source_scopes(root, files)
         .map(|(includes, crates)| (Some(includes), crates))
         .unwrap_or_default();
-    if rust_includes.is_none()
+    if same_flask
+        && rust_includes.is_none()
         && cfg.rust_include_paths.is_none()
         && cfg.rust_crate_scopes.is_none()
         && routes.is_none()
@@ -596,6 +605,10 @@ pub(crate) fn with_source_contracts(
     cfg.js_http_contracts = routes.map(std::sync::Arc::new);
     cfg.go_mongo_packages = mongo.map(std::sync::Arc::new);
     cfg.cpp_variadic_defaults = cpp_defaults.map(std::sync::Arc::new);
+    #[cfg(not(feature = "dynamic"))]
+    {
+        cfg.flask_registrations = flask.map(std::sync::Arc::new);
+    }
     Some(cfg)
 }
 

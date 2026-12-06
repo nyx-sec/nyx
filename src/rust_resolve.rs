@@ -35,6 +35,33 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tree_sitter::{Node, Tree};
 
+/// Attributes outside this set may remove or rewrite an item before name resolution.
+pub(crate) fn has_uncertain_attribute(f: Node, code: &[u8]) -> bool {
+    std::iter::successors(f.prev_named_sibling(), |n| n.prev_named_sibling())
+        .filter(|n| !n.is_extra())
+        .take_while(|n| n.kind() == "attribute_item")
+        .any(|item| {
+            !matches!(
+                item.named_child(0)
+                    .and_then(|a| a.named_child(0))
+                    .and_then(|n| n.utf8_text(code).ok()),
+                Some(
+                    "inline"
+                        | "cold"
+                        | "must_use"
+                        | "doc"
+                        | "allow"
+                        | "warn"
+                        | "deny"
+                        | "forbid"
+                        | "expect"
+                        | "deprecated"
+                        | "track_caller"
+                )
+            )
+        })
+}
+
 /// Per-file Rust import surface produced once during pass 1.
 ///
 /// `aliases` maps local identifiers to their fully qualified paths
@@ -70,6 +97,9 @@ pub(crate) fn rust_source_scopes(
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
     let mut uses_vector_arguments = false;
+
+    #[cfg(not(feature = "dynamic"))]
+    let mut borrow_redirects = Vec::new();
     let mut macro_files = Vec::new();
     let mut any_rust = false;
     for path in rust_files.clone() {
@@ -79,6 +109,10 @@ pub(crate) fn rust_source_scopes(
             macro_files.push(path);
         }
         if let Ok(text) = std::str::from_utf8(&bytes) {
+            #[cfg(not(feature = "dynamic"))]
+            if text.contains('#') && text.contains("path") && text.contains("mod") {
+                borrow_redirects.push(path);
+            }
             uses_vector_arguments =
                 uses_vector_arguments || text.contains("args") && text.contains("vec");
             uses_crate_scopes = uses_crate_scopes
@@ -147,6 +181,10 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
+    #[cfg(not(feature = "dynamic"))]
+    if uses_crate_scopes {
+        crate_scopes.check_borrow_root(root, files, &borrow_redirects);
+    }
     if uses_vector_arguments {
         crate_scopes.collect_vector_modules(root, &macro_files);
     }
@@ -172,7 +210,10 @@ pub(crate) fn rust_source_scopes(
 /// has one. When `scan_root` is provided we stop at the scan root rather than
 /// climbing past it, so a project nested inside the workspace does not pick
 /// up an outer crate's `Cargo.toml`.
-fn find_crate_root(file_path: &Path, scan_root: Option<&Path>) -> Option<std::path::PathBuf> {
+pub(crate) fn find_crate_root(
+    file_path: &Path,
+    scan_root: Option<&Path>,
+) -> Option<std::path::PathBuf> {
     let mut cur = file_path.parent()?;
     loop {
         let manifest = cur.join("Cargo.toml");
