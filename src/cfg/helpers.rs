@@ -1084,10 +1084,6 @@ pub(super) fn first_member_label_with_node<'a>(
     let own_args = crate::cfg::lower::stores::is_js_ts_lang(lang)
         .then(|| crate::cfg::literals::find_call_node(n, lang))
         .flatten()
-        .filter(|call| {
-            call.child_by_field_name("function")
-                .is_some_and(|callee| callee.fkind() == "identifier")
-        })
         .and_then(|call| call.child_by_field_name("arguments"));
     first_member_label_at(n, lang, code, extra_labels, own_args)
 }
@@ -1218,16 +1214,20 @@ fn first_member_label_at<'a>(
                 {
                     continue;
                 }
+                // A direct callback belongs to this call. Keep its sink
+                // provenance, including payload positions and literal values.
                 Some((DataLabel::Sink(_), _))
-                    if nested_member_sink_calls(child, lang, code, extra_labels).is_some_and(
-                        |calls| {
-                            !calls.is_empty()
-                                && calls.into_iter().all(|call| {
-                                    crate::cfg::lower::calls::compute_hoisted_sink(call, lang, code)
+                    if own_args != Some(n)
+                        && nested_member_sink_calls(child, lang, code, extra_labels)
+                            .is_some_and(|calls| {
+                                !calls.is_empty()
+                                    && calls.into_iter().all(|call| {
+                                        crate::cfg::lower::calls::compute_hoisted_sink(
+                                            call, lang, code,
+                                        )
                                         .is_constant()
-                                })
-                        },
-                    ) =>
+                                    })
+                            }) =>
                 {
                     continue;
                 }
@@ -2389,7 +2389,10 @@ fn js_callback_value_is_discarded(args: Node, callback: Node, code: &[u8]) -> bo
     else {
         return false;
     };
-    let Some(name) = node_str(callee, code) else {
+    let Some(name) = (callee.fkind() == "identifier")
+        .then(|| node_str(callee, code))
+        .flatten()
+    else {
         return false;
     };
     let root = std::iter::successors(Some(callee), |n| n.parent())
