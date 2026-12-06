@@ -173,9 +173,7 @@ fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -
     };
     let mut pending = vec![scope];
     while let Some(node) = pending.pop() {
-        if node.fkind() == "with_statement"
-            || (node.fkind() == "identifier" && node.utf8_text(code).ok() == Some("eval"))
-        {
+        if node.fkind() == "with_statement" {
             return false;
         }
         if matches!(
@@ -183,11 +181,17 @@ fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -
             "identifier"
                 | "shorthand_property_identifier"
                 | "shorthand_property_identifier_pattern"
-        ) && node.utf8_text(code).ok() == Some(name)
-            && node != read
-            && !other_uses.contains(&node)
-        {
-            return false;
+        ) {
+            let Ok(spelling) = node.utf8_text(code) else {
+                return false;
+            };
+            // An escape can spell the same binding or a direct eval.
+            if spelling.contains('\\')
+                || node.fkind() == "identifier" && spelling == "eval"
+                || spelling == name && node != read && !other_uses.contains(&node)
+            {
+                return false;
+            }
         }
         pending.extend(node.named_children(&mut node.walk()));
     }
