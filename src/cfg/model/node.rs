@@ -131,6 +131,8 @@ pub enum PythonValue {
     /// Synthetic argument slot for the proven pathlib receiver expression.
     PathlibSink(usize),
     Ldap3Constructor,
+    #[cfg(not(feature = "dynamic"))]
+    Predicate(Box<super::super::python_predicate::Call>),
 }
 
 impl PythonValue {

@@ -2,6 +2,7 @@ use crate::taint::ssa_transfer::*;
 
 /// Resolve sink caps from labels or callee summary.
 /// Resolved sink information: aggregate caps plus optional per-parameter detail.
+#[derive(Default)]
 pub(in crate::taint::ssa_transfer) struct SinkInfo {
     pub(in crate::taint::ssa_transfer) caps: Cap,
     /// When non-empty, only these caller argument positions flow to sinks.
@@ -29,6 +30,10 @@ pub(in crate::taint::ssa_transfer) fn resolve_sink_info(
     info: &NodeInfo,
     transfer: &SsaTaintTransfer,
 ) -> SinkInfo {
+    #[cfg(not(feature = "dynamic"))]
+    if let Some(crate::cfg::PythonValue::Predicate(call)) = &info.python_value {
+        return predicate_sink(call, info.call.arg_uses.len(), transfer).unwrap_or_default();
+    }
     let label_sink_caps = info.taint.labels.iter().fold(Cap::empty(), |acc, lbl| {
         if let DataLabel::Sink(caps) = lbl {
             acc | *caps
@@ -121,6 +126,108 @@ pub(in crate::taint::ssa_transfer) fn resolve_sink_info(
         param_to_sink_sites: vec![],
         param_to_gate_filters: vec![],
     }
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn predicate_sink(
+    call: &crate::cfg::python_predicate::Call,
+    count: usize,
+    transfer: &SsaTaintTransfer,
+) -> Option<SinkInfo> {
+    use crate::cfg::python_predicate::Target;
+    use crate::symbol::FuncKind;
+    use std::path::Path;
+
+    let global = transfer.global_summaries;
+    let (summary, signature) = match &call.target {
+        Target::Local(name, definition) => {
+            let local =
+                crate::taint::ssa_transfer::calls::local_names::with_indexed_local_candidates(
+                    name,
+                    Lang::Python,
+                    |keys| {
+                        keys.iter()
+                            .copied()
+                            .find(|key| {
+                                key.kind == FuncKind::Function
+                                    && key.container.is_empty()
+                                    && key.disambig == Some(*definition)
+                            })
+                            .cloned()
+                    },
+                )
+                .flatten()?;
+            let signature = transfer
+                .local_summaries
+                .get(&local)?
+                .python_predicate_signature
+                .as_ref()?;
+            let mut key = local;
+            key.set_namespace(transfer.namespace);
+            let summary = global
+                .and_then(|g| g.get_ssa(&key))
+                .or_else(|| transfer.ssa_summaries?.get(&key))?;
+            (summary, signature)
+        }
+        Target::Import(path) => {
+            let global = global?;
+            let qualified = path.trim_start_matches('.');
+            let depth = path.len() - qualified.len();
+            let (module, name) = qualified.rsplit_once('.').unwrap_or(("", qualified));
+            if module.is_empty() && depth == 0 {
+                return None;
+            }
+            let mut parent = Path::new("");
+            if depth > 0 {
+                parent = Path::new(transfer.namespace);
+                for _ in 0..depth {
+                    parent = parent.parent()?;
+                }
+            }
+            let module_path = parent.join(module.replace('.', "/"));
+            let file = (!module.is_empty()).then(|| module_path.with_extension("py"));
+            let package = module_path.join("__init__.py");
+            let mut candidates = file
+                .iter()
+                .chain(std::iter::once(&package))
+                .flat_map(|p| {
+                    global.ssa_keys_by_qualified(Lang::Python, &p.to_string_lossy(), name)
+                })
+                .filter(|key| key.kind == FuncKind::Function && key.container.is_empty());
+            let key = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            (
+                global.get_ssa(key)?,
+                global.get(key)?.python_predicate_signature.as_ref()?,
+            )
+        }
+    };
+    let actuals = signature.arguments(call, count)?;
+    let mut result = SinkInfo::default();
+    for (formal, sites) in &summary.param_to_sink {
+        let Some(&Some(actual)) = actuals.get(*formal) else {
+            continue;
+        };
+        let sites: SmallVec<[SinkSite; 1]> = sites
+            .iter()
+            .filter(|site| site.from_chain || signature.can_reach(call, &actuals, site.line))
+            .cloned()
+            .collect();
+        let caps = sites
+            .iter()
+            .fold(Cap::empty(), |caps, site| caps | site.cap);
+        if caps.is_empty() {
+            continue;
+        }
+        result.caps |= caps;
+        result.param_to_sink.push((actual, caps));
+        // Each used formal keeps its own cap class even for multi-sink helpers.
+        result.param_to_gate_filters.push((actual, caps));
+        result.param_to_sink_sites.push((actual, sites));
+    }
+    Some(result)
 }
 
 /// Check if a dotted var_name looks like a method call expression rather than

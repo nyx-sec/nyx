@@ -35,6 +35,11 @@ pub(super) fn with_bindings<R>(root: Node, code: &[u8], f: impl FnOnce() -> R) -
         }
     }
     let _restore = Restore(BINDINGS.with(|active| active.replace(bindings)));
+    #[cfg(not(feature = "dynamic"))]
+    {
+        super::python_predicate::with_file(f)
+    }
+    #[cfg(feature = "dynamic")]
     f()
 }
 
@@ -60,6 +65,7 @@ struct Binding {
 }
 
 enum BindingKind {
+    ModuleImport(String),
     Import(String),
     RelativeImport(String),
     Value(Span),
@@ -357,7 +363,7 @@ impl PythonBindings {
         let expression = unparen(expression);
         match expression.kind() {
             "identifier" => match &self.resolve(expression, code)?.kind {
-                BindingKind::Import(path) => Some(path.clone()),
+                BindingKind::Import(path) | BindingKind::ModuleImport(path) => Some(path.clone()),
                 _ => None,
             },
             "attribute" => {
@@ -403,7 +409,9 @@ impl PythonBindings {
                 return None;
             }
             match &bindings.resolve(expression, code)?.kind {
-                BindingKind::Import(path) | BindingKind::RelativeImport(path) => Some(path.clone()),
+                BindingKind::ModuleImport(path)
+                | BindingKind::Import(path)
+                | BindingKind::RelativeImport(path) => Some(path.clone()),
                 BindingKind::Value(span) => {
                     let value = node_at_span(expression, *span)?;
                     resolve(bindings, value, code, remaining - 1)
@@ -416,6 +424,49 @@ impl PythonBindings {
             return None;
         }
         resolve(self, expression, code, 8)
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(super) fn imported_callable(&self, mut expression: Node, code: &[u8]) -> Option<String> {
+        for _ in 0..8 {
+            expression = unparen(expression);
+            if expression.kind() == "attribute" {
+                let attr = expression
+                    .child_by_field_name("attribute")?
+                    .utf8_text(code)
+                    .ok()?;
+                if self.attributes_may_be_written(&[attr]) {
+                    return None;
+                }
+                return self.qualify_imported_alias(expression, code);
+            }
+            match &self.resolve(expression, code)?.kind {
+                BindingKind::Import(_) | BindingKind::RelativeImport(_) => {
+                    return self.qualify_imported_alias(expression, code);
+                }
+                BindingKind::Value(span) => expression = node_at_span(expression, *span)?,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[cfg(not(feature = "dynamic"))]
+    pub(crate) fn exported_function<'t>(&self, root: Node<'t>, name: &str) -> Option<Node<'t>> {
+        if self.has_non_ascii_identifiers || self.external_writes.contains(name) {
+            return None;
+        }
+        let bindings = self.scopes.get(&root.id())?;
+        if bindings.contains_key("*") {
+            return None;
+        }
+        let [binding] = bindings.get(name)?.as_slice() else {
+            return None;
+        };
+        let BindingKind::ModuleFunction(span) = binding.kind else {
+            return None;
+        };
+        node_at_span(root, span)
     }
 
     /// A statically visible module-level function, with its original name.
@@ -606,7 +657,7 @@ impl PythonBindings {
                     let module = path.split('.').next().unwrap_or(path);
                     self.imports.insert(module.to_owned());
                     let bound = if alias.is_some() { path } else { module };
-                    BindingKind::Import(bound.to_owned())
+                    BindingKind::ModuleImport(bound.to_owned())
                 }
             };
             self.record(

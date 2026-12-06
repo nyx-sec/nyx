@@ -452,6 +452,8 @@ mod namespace_qualifier_authority_tests {
             sanitizer_caps: Cap::empty(),
             sink_caps: Cap::empty(),
             param_count: arity,
+            #[cfg(not(feature = "dynamic"))]
+            python_predicate_signature: None,
             param_names: Vec::new(),
             propagating_params: Vec::new(),
             tainted_sink_params: Vec::new(),

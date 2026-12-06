@@ -47,6 +47,7 @@ mod dto;
 mod env_reads;
 
 mod fast_kind;
+mod go_append_log;
 mod go_cookie;
 pub(crate) mod go_decode_target;
 pub(crate) mod go_http;
@@ -101,6 +102,8 @@ mod python_configparser;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;
+#[cfg(not(feature = "dynamic"))]
+pub mod python_predicate;
 mod python_request;
 mod python_returned_closure;
 pub(crate) use python_literal_collections::is_constant_read as python_constant_collection_read;
@@ -214,7 +217,7 @@ use expressions::go_collections::go_const_index_reads;
 use expressions::strings::arg_prefix_of_expression;
 #[cfg(test)]
 pub(crate) use file::build_cfg;
-pub(crate) use file::build_cfg_with_project_scope;
+pub(crate) use file::{RustProjectScope, build_cfg_with_project_scope};
 #[cfg(test)]
 use language::java_types::is_java_borrowed_connection_owner;
 use language::java_types::{

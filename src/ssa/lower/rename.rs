@@ -167,6 +167,20 @@ pub(super) fn rename_variables(
                     .receiver
                     .as_ref()
                     .and_then(|r| var_stacks.get(r).and_then(|s| s.last().copied()));
+                #[cfg(not(feature = "dynamic"))]
+                if matches!(info.python_value, Some(PythonValue::Predicate(_))) {
+                    let args = info
+                        .call
+                        .arg_uses
+                        .iter()
+                        .map(|arg| {
+                            arg.iter()
+                                .filter_map(|name| var_stacks.get(name)?.last().copied())
+                                .collect()
+                        })
+                        .collect();
+                    return (args, None);
+                }
                 let args = if !info.call.arg_uses.is_empty() {
                     let mut args: Vec<SmallVec<[SsaValue; 2]>> = info
                         .call

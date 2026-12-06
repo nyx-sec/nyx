@@ -960,6 +960,7 @@ struct GoImportState {
     package: String,
     imports: Vec<GoImport>,
     has_database_driver: bool,
+    append_logs: super::go_append_log::Sites,
     websocket_destinations: HashMap<usize, &'static [usize]>,
     declarations: GoLocalDeclarations,
     function: Option<(usize, usize, Vec<String>)>,
@@ -968,6 +969,19 @@ struct GoImportState {
 thread_local! {
     static GO_IMPORT_VIEW: std::cell::RefCell<GoImportState> =
         std::cell::RefCell::new(GoImportState::default());
+}
+
+pub(super) fn go_log_payload(call: Node) -> Option<Vec<usize>> {
+    GO_IMPORT_VIEW.with_borrow(|s| s.append_logs.sinks.get(&call.id()).cloned())
+}
+
+pub(super) fn go_log_source(call: Node, pos: usize) -> Option<(usize, usize)> {
+    GO_IMPORT_VIEW.with_borrow(|s| {
+        s.append_logs
+            .aliased_sources
+            .get(&(call.id(), pos))
+            .copied()
+    })
 }
 
 pub(super) fn go_websocket_gate(call: Node) -> Option<crate::labels::GateMatch> {
@@ -1068,7 +1082,7 @@ impl GoLocalDeclarations {
 /// Run `f` with the Go file's imports published to label classification.
 /// The previous state comes back on drop, so a nested build composes.
 pub(crate) fn with_go_imports<R>(imports: Vec<GoImport>, f: impl FnOnce() -> R) -> R {
-    with_go_file_imports(imports, "", HashMap::new(), f)
+    with_go_file_imports(imports, "", HashMap::new(), Default::default(), f)
 }
 
 /// Publish the file's imports and package identity for the duration of a CFG build.
@@ -1076,6 +1090,7 @@ pub(super) fn with_go_file_imports<R>(
     imports: Vec<GoImport>,
     package: &str,
     websocket_destinations: HashMap<usize, &'static [usize]>,
+    append_logs: super::go_append_log::Sites,
     f: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Option<GoImportState>);
@@ -1096,6 +1111,7 @@ pub(super) fn with_go_file_imports<R>(
                 imports,
                 package: package.to_owned(),
                 websocket_destinations,
+                append_logs,
                 ..GoImportState::default()
             },
         )

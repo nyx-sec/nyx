@@ -10,6 +10,7 @@ struct Names {
     paths: StdPathNames,
     command_import: bool,
     command_methods_ambiguous: bool,
+    vector_scope: bool,
     fs_import: bool,
     hash_map_import: bool,
     tree_map_import: bool,
@@ -32,7 +33,7 @@ thread_local! {
 pub(super) fn with_file_scope<R>(
     root: Node,
     code: &[u8],
-    standard_map_scope: bool,
+    project: super::RustProjectScope,
     build: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Names);
@@ -43,7 +44,8 @@ pub(super) fn with_file_scope<R>(
     }
     let mut names = Names {
         paths: std_path_names(root, code),
-        map_scope_available: standard_map_scope && !root.has_error(),
+        vector_scope: project.standard_vectors && !root.has_error(),
+        map_scope_available: project.standard_maps && !root.has_error(),
         match_methods_ambiguous: code.windows(9).any(|w| w == b"macro_use"),
         ..Names::default()
     };
@@ -86,6 +88,8 @@ pub(super) fn with_file_scope<R>(
                     names.collection_method_ambiguous |=
                         !path.starts_with("std::") && !path.starts_with("core::");
                     let name = name.strip_prefix("r#").unwrap_or(&name);
+                    names.vector_scope &= !matches!(name, "vec" | "std" | "*")
+                        && (name != "Command" || path == "std::process::Command");
                     let top_level = n.parent().is_some_and(|p| p.fkind() == "source_file");
                     match (name, path) {
                         ("HashMap", "std::collections::HashMap") if top_level => {
@@ -148,6 +152,7 @@ pub(super) fn with_file_scope<R>(
             "attribute_item" | "inner_attribute_item" => {
                 names.opaque_item_scope = true;
                 names.opaque_mutation_scope |= !builtin_derive(n, code);
+                names.vector_scope = false;
             }
             "macro_invocation" => {
                 let opaque = n.parent().is_some_and(|parent| {
@@ -156,6 +161,19 @@ pub(super) fn with_file_scope<R>(
                         "source_file" | "declaration_list" | "block" | "expression_statement"
                     )
                 });
+                // A standard vec! that is the final value of a branch cannot
+                // introduce a binding for a later statement.
+                let vector_tail = n
+                    .child_by_field_name("macro")
+                    .and_then(|m| node_str(m, code))
+                    == Some("vec")
+                    && n.parent().is_some_and(|p| {
+                        p.fkind() == "block"
+                            && p.parent().is_some_and(|p| {
+                                matches!(p.fkind(), "if_expression" | "else_clause")
+                            })
+                    });
+                names.vector_scope &= !opaque || vector_tail;
                 names.opaque_item_scope |= opaque;
                 names.opaque_mutation_scope |= opaque;
             }
@@ -184,6 +202,8 @@ pub(super) fn with_file_scope<R>(
                     fs_rebound |= name == "fs";
                     names.quote_names_ambiguous |= matches!(name, "str" | "std" | "alloc");
                     names.format_rebound |= name == "format";
+                    names.vector_scope &= n.fkind() != "macro_definition"
+                        && !matches!(name, "std" | "Command" | "vec");
                     names.scalar_rebound |= primitive(name);
                 }
             }
@@ -299,6 +319,11 @@ pub(super) fn format_macro(name: &str) -> bool {
         "std::format" | "alloc::format" => true,
         _ => false,
     }
+}
+
+pub(super) fn standard_vector_arguments() -> bool {
+    let names = NAMES.get();
+    names.vector_scope && !names.command_methods_ambiguous
 }
 
 pub(super) fn fixed_command_methods_available() -> bool {
