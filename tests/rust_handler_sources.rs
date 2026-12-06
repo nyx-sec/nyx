@@ -1283,3 +1283,82 @@ pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskRespon
         );
     }
 }
+
+#[test]
+fn constant_operand_cannot_select_a_denial_response() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("response.rs"),
+        r#"
+pub struct RequestInfo { pub viewer: String, pub owner: String }
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn show(body: &str) -> Self { Self { status: 200, body: body.to_string() } }
+    pub fn close(body: &str) -> Self { Self { status: 403, body: body.to_string() } }
+}
+"#,
+    )
+    .unwrap();
+    let accepted = r#"super::response::DeskResponse::show(&input.viewer)"#;
+    let rejected = r#"super::response::DeskResponse::close("private")"#;
+    let cases = [
+        (
+            "early",
+            format!("if input.viewer == input.owner || true {{ return {accepted}; }} {rejected}"),
+        ),
+        (
+            "deny_first",
+            format!(
+                "if false && (input.owner != input.viewer) {{ {rejected} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "normal",
+            format!("if input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"),
+        ),
+        (
+            "restrictive",
+            format!(
+                "if input.viewer == input.owner && false {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "both_accepted",
+            format!(
+                "if true || input.owner == input.viewer {{ {accepted} }} else {{ {accepted} }}"
+            ),
+        ),
+        (
+            "discarded",
+            format!("if input.owner == input.viewer || true {{ {accepted}; }} {rejected}"),
+        ),
+        (
+            "prior_exit",
+            format!(
+                "return {rejected}; if true || input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+    ];
+    for (name, body) in cases {
+        let source = format!(
+            "pub fn read(input: &super::response::RequestInfo) -> super::response::DeskResponse {{ {body} }}"
+        );
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let actual: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|finding| finding.id == "rs.auth.unreachable_denial")
+        .map(|finding| {
+            std::path::Path::new(&finding.path)
+                .file_stem()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from(["early".into(), "deny_first".into()])
+    };
+    assert_eq!(actual, expected);
+}

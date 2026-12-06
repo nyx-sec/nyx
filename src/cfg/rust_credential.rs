@@ -1,4 +1,5 @@
-//! Ordinary string equality used to decide access from an incoming credential.
+//! Authentication and authorization decisions in returned HTTP responses.
+mod denial;
 use super::helpers::node_str;
 use super::language::rust_returns::{resolved_functions, standard_name, standard_string_type};
 use super::rust_format_dirs::{StringAccessor, accessor, method};
@@ -74,15 +75,34 @@ pub(super) fn method_role(
 }
 
 #[derive(Clone, Debug)]
+enum Decision {
+    Credential(StringAccessor),
+    UnreachableDenial,
+}
+
+#[derive(Clone, Debug)]
 pub struct Comparison {
     pub source: usize,
     pub comparison: usize,
     pub uses_format: bool,
-    accessor: StringAccessor,
+    decision: Decision,
     denied: StringAccessor,
     accepted: StringAccessor,
 }
 impl Comparison {
+    pub(crate) fn diagnostic(&self) -> (&'static str, &'static str) {
+        match self.decision {
+            Decision::Credential(_) => (
+                "rs.authn.timing_unsafe_compare",
+                "An incoming credential is compared with ordinary string equality to decide an authentication rejection. Use a constant-time credential check.",
+            ),
+            Decision::UnreachableDenial => (
+                "rs.auth.unreachable_denial",
+                "A constant boolean operand prevents this comparison from selecting the HTTP denial response.",
+            ),
+        }
+    }
+
     pub(crate) fn confirmed(
         &self,
         globals: &GlobalSummaries,
@@ -151,7 +171,11 @@ impl Comparison {
                 .info
                 .rust_credential_role
         };
-        role(&self.accessor) == Some(ResponseOrHeader::KeyedHeader)
+        let source_confirmed = match &self.decision {
+            Decision::Credential(accessor) => role(accessor) == Some(ResponseOrHeader::KeyedHeader),
+            Decision::UnreachableDenial => true,
+        };
+        source_confirmed
             && role(&self.denied) == Some(ResponseOrHeader::Denial)
             && role(&self.accepted) == Some(ResponseOrHeader::Success)
     }
@@ -367,7 +391,10 @@ pub(super) fn collect(root: Node, code: &[u8]) -> Vec<Comparison> {
     let helpers = LazyCell::new(|| resolved_helpers(root, code));
     root.named_children(&mut root.walk())
         .filter(|n| n.kind() == "function_item")
-        .filter_map(|function| candidate(function, code, &helpers))
+        .filter_map(|function| {
+            candidate(function, code, &helpers)
+                .or_else(|| denial::candidate(function, code, &helpers))
+        })
         .collect()
 }
 
@@ -476,7 +503,7 @@ fn candidate(
                 uses_format: deny_format || accept_format,
                 source: read.start_byte(),
                 comparison: cond.start_byte(),
-                accessor: access,
+                decision: Decision::Credential(access),
                 denied,
                 accepted,
             });
