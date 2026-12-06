@@ -1,12 +1,11 @@
 use super::{PythonBindings, named, string_key};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Visible replacements for the default parser, field deserializer or formatter.
 #[derive(Default)]
 pub(in crate::cfg) struct ParserHooks {
-    custom_apispec_parser: bool,
-    pub(super) custom_formatter: bool,
+    apps: HashMap<usize, AppSettings>,
     custom_parser: bool,
     locations: HashSet<String>,
     fields: HashSet<String>,
@@ -36,17 +35,15 @@ impl ParserHooks {
         })
     }
 
-    fn config_key(&mut self, key: Option<&str>) {
-        let Some(key) = key else {
-            self.custom_formatter = true;
-            self.custom_apispec_parser = true;
-            return;
-        };
-        match key {
-            "APISPEC_WEBARGS_PARSER" => self.custom_apispec_parser = true,
-            "APISPEC_FORMAT_RESPONSE" => self.custom_formatter = true,
-            _ => {}
-        }
+    pub(super) fn app(
+        &self,
+        receiver: Node,
+        code: &[u8],
+        bindings: &PythonBindings,
+    ) -> AppSettings {
+        app_constructor(receiver, code, bindings)
+            .and_then(|id| self.apps.get(&id).copied())
+            .unwrap_or_default()
     }
 
     fn inspect_write(&mut self, target: Node, code: &[u8], bindings: &PythonBindings) {
@@ -59,19 +56,14 @@ impl ParserHooks {
                 let key = target
                     .child_by_field_name("subscript")
                     .and_then(|key| string_key(key, code));
-                if is_config(receiver, code, bindings) {
-                    self.config_key(key);
+                if let Some(app) = config_app(receiver, code, bindings) {
+                    self.apps.entry(app).or_default().set(key);
                 } else if attr(receiver) == Some("__location_map__")
                     && receiver
                         .child_by_field_name("object")
                         .is_some_and(|object| parser_receiver(object, code, bindings))
                 {
                     self.location(key);
-                }
-            }
-            "identifier" => {
-                if let Ok(name) = target.utf8_text(code) {
-                    self.config_key(Some(name));
                 }
             }
             "attribute" => {
@@ -81,19 +73,17 @@ impl ParserHooks {
                 let Some(object) = target.child_by_field_name("object") else {
                     return;
                 };
-                if matches!(
-                    method,
-                    "json" | "json_provider_class" | "response_class" | "make_response"
-                ) && super::route_receiver(object, "get", code, bindings)
-                    || matches!(method, "mimetype" | "response")
-                        && object
-                            .child_by_field_name("attribute")
-                            .is_some_and(|attr| attr.utf8_text(code) == Ok("json"))
-                        && object
-                            .child_by_field_name("object")
-                            .is_some_and(|app| super::route_receiver(app, "get", code, bindings))
-                {
-                    self.custom_formatter = true;
+                let app = match method {
+                    "json" | "json_provider_class" | "response_class" | "make_response" => {
+                        Some(object)
+                    }
+                    "mimetype" | "response" if attr(object) == Some("json") => {
+                        object.child_by_field_name("object")
+                    }
+                    _ => None,
+                };
+                if let Some(id) = app.and_then(|app| app_constructor(app, code, bindings)) {
+                    self.apps.entry(id).or_default().formatter = true;
                 }
                 if parser_receiver(object, code, bindings) {
                     // A replacement parser method, schema class or default request can supply
@@ -122,35 +112,36 @@ impl ParserHooks {
             .child_by_field_name("attribute")
             .and_then(|n| n.utf8_text(code).ok());
         if let Some(object) = function.child_by_field_name("object")
-            && is_config(object, code, bindings)
+            && let Some(app) = config_app(object, code, bindings)
         {
+            let settings = self.apps.entry(app).or_default();
             match method {
                 Some("setdefault") => {
-                    self.config_key(named(args).next().and_then(|key| string_key(key, code)))
+                    settings.set(named(args).next().and_then(|key| string_key(key, code)))
                 }
                 Some("update" | "from_mapping") => {
                     for arg in named(args) {
                         if arg.kind() == "keyword_argument" {
-                            self.config_key(
+                            settings.set(
                                 arg.child_by_field_name("name")
                                     .and_then(|n| n.utf8_text(code).ok()),
                             );
                         } else if arg.kind() == "dictionary" {
                             for pair in named(arg) {
-                                self.config_key(
+                                settings.set(
                                     pair.child_by_field_name("key")
                                         .and_then(|key| string_key(key, code)),
                                 );
                             }
                         } else {
-                            self.config_key(None);
+                            settings.set(None);
                         }
                     }
                 }
                 Some(
                     "from_object" | "from_pyfile" | "from_envvar" | "from_prefixed_env"
                     | "from_file",
-                ) => self.config_key(None),
+                ) => settings.set(None),
                 _ => {}
             }
         } else if bindings
@@ -172,9 +163,8 @@ impl ParserHooks {
         }
     }
 
-    pub(super) fn overrides_input(&self, path: &str, location: Option<&str>) -> bool {
+    pub(super) fn overrides_input(&self, location: Option<&str>) -> bool {
         self.custom_parser
-            || (self.custom_apispec_parser && path.starts_with("flask_apispec."))
             || location.map_or_else(
                 || !self.locations.is_empty(),
                 |name| self.locations.contains(name),
@@ -205,19 +195,43 @@ fn is_parser_path(path: &str) -> bool {
     )
 }
 
-fn is_config(mut node: Node, code: &[u8], bindings: &PythonBindings) -> bool {
+fn config_app(mut node: Node, code: &[u8], bindings: &PythonBindings) -> Option<usize> {
     for _ in 0..8 {
         node = super::super::unwrap_parens(node);
         if let Some(attr) = node.child_by_field_name("attribute") {
-            return attr.utf8_text(code) == Ok("config")
-                && node.child_by_field_name("object").is_some_and(|receiver| {
-                    super::route_receiver(receiver, "get", code, bindings)
-                });
+            if attr.utf8_text(code) != Ok("config") {
+                return None;
+            }
+            return app_constructor(node.child_by_field_name("object")?, code, bindings);
         }
-        let Some(value) = bindings.constant_candidate(node, code) else {
-            return false;
-        };
-        node = value;
+        node = bindings.constant_candidate(node, code)?;
     }
-    false
+    None
+}
+
+fn app_constructor(mut app: Node, code: &[u8], bindings: &PythonBindings) -> Option<usize> {
+    for _ in 0..8 {
+        app = super::super::unwrap_parens(app);
+        if app.kind() == "call" {
+            let class =
+                bindings.qualify_imported_alias(app.child_by_field_name("function")?, code)?;
+            return matches!(class.as_str(), "flask.Flask" | "flask.app.Flask")
+                .then_some(app.start_byte());
+        }
+        app = bindings.constant_candidate(app, code)?;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub(super) struct AppSettings {
+    pub(super) parser: bool,
+    pub(super) formatter: bool,
+}
+
+impl AppSettings {
+    fn set(&mut self, key: Option<&str>) {
+        self.parser |= key.is_none_or(|k| k == "APISPEC_WEBARGS_PARSER");
+        self.formatter |= key.is_none_or(|k| k == "APISPEC_FORMAT_RESPONSE");
+    }
 }

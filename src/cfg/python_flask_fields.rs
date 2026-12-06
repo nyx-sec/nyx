@@ -7,14 +7,18 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 mod hooks;
+mod project;
 pub(super) use hooks::ParserHooks;
+pub(crate) use project::FlaskRegistrationScope;
+pub use project::FlaskRegistrations;
 
 fn call_path(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<String> {
     let path = bindings.imported_callable(call.child_by_field_name("function")?, code)?;
-    if path
-        .split('.')
-        .skip(1)
-        .any(|part| bindings.attributes_may_be_written(&[part]))
+    if !project::external(&path)
+        || path
+            .split('.')
+            .skip(1)
+            .any(|part| bindings.attributes_may_be_written(&[part]))
     {
         return None;
     }
@@ -53,7 +57,7 @@ fn input_field(field: Node, code: &[u8], bindings: &PythonBindings) -> Option<bo
     Some(loaded)
 }
 
-fn route(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
+fn route<'t>(call: Node<'t>, code: &[u8], bindings: &PythonBindings) -> Option<Node<'t>> {
     let target = call.child_by_field_name("function")?;
     let method = target
         .child_by_field_name("attribute")?
@@ -67,7 +71,7 @@ fn route(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
         return None;
     }
     let receiver = target.child_by_field_name("object")?;
-    if !route_receiver(receiver, method, code, bindings) {
+    if !project::external("flask") || !route_receiver(receiver, method, code, bindings) {
         return None;
     }
     let mut args = named(call.child_by_field_name("arguments")?);
@@ -80,14 +84,14 @@ fn route(call: Node, code: &[u8], bindings: &PythonBindings) -> Option<()> {
                 .child_by_field_name("name")
                 .is_some_and(|n| n.utf8_text(code) == Ok("methods"))
     })
-    .then_some(())
+    .then_some(receiver)
 }
 
 fn decorators<'a>(
     func: Node<'a>,
     code: &[u8],
     bindings: &PythonBindings,
-) -> Option<(Node<'a>, String)> {
+) -> Option<(Node<'a>, String, Node<'a>)> {
     let decorated = func.parent()?;
     if decorated.kind() != "decorated_definition" || decorated.parent()?.kind() != "module" {
         return None;
@@ -100,8 +104,7 @@ fn decorators<'a>(
         return None;
     }
     let path = call_path(parser, code, bindings)?;
-    route(register, code, bindings)?;
-    Some((parser, path))
+    Some((parser, path, route(register, code, bindings)?))
 }
 
 fn request_fields<'a>(
@@ -109,7 +112,7 @@ fn request_fields<'a>(
     code: &'a [u8],
     bindings: &PythonBindings,
 ) -> Option<(HashSet<&'a str>, bool)> {
-    let (parser, path) = decorators(func, code, bindings)?;
+    let (parser, path, receiver) = decorators(func, code, bindings)?;
     let mut passes_keywords = match path.as_str() {
         "flask_apispec.use_kwargs"
         | "flask_apispec.annotations.use_kwargs"
@@ -151,7 +154,14 @@ fn request_fields<'a>(
         }
     }
     let hooks = ParserHooks::get(func, code, bindings);
-    if !passes_keywords || hooks.overrides_input(&path, location) {
+    let mut app = hooks.app(receiver, code, bindings);
+    if let Ok(name) = receiver.utf8_text(code) {
+        let registered = project::settings(name);
+        app.parser |= registered.parser;
+        app.formatter |= registered.formatter;
+    }
+    let apispec = path.starts_with("flask_apispec.");
+    if !passes_keywords || hooks.overrides_input(location) || (apispec && app.parser) {
         return None;
     }
     let mut fields = HashMap::new();
@@ -181,10 +191,7 @@ fn request_fields<'a>(
             }
         }
     }
-    Some((
-        names,
-        path.starts_with("flask_apispec.") && !hooks.custom_formatter,
-    ))
+    Some((names, apispec && !app.formatter))
 }
 
 pub(super) fn mark_bound_formals(func: Node, code: &[u8], names: &[String], flags: &mut [bool]) {

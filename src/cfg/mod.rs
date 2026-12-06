@@ -101,6 +101,10 @@ pub(crate) mod python_bindings;
 mod python_configparser;
 #[cfg(not(feature = "dynamic"))]
 mod python_flask_fields;
+#[cfg(not(feature = "dynamic"))]
+pub(crate) use python_flask_fields::FlaskRegistrationScope;
+#[cfg(not(feature = "dynamic"))]
+pub use python_flask_fields::FlaskRegistrations;
 pub(crate) mod python_flask_html;
 mod python_html_tokens;
 mod python_literal_collections;

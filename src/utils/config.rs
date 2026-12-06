@@ -963,6 +963,11 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(skip)]
     pub js_http_contracts: Option<std::sync::Arc<crate::cfg::JsHttpContracts>>,
+    /// Flask parser and response settings on applications that register a blueprint.
+    #[cfg(not(feature = "dynamic"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub flask_registrations: Option<std::sync::Arc<crate::cfg::FlaskRegistrations>>,
     /// Package declarations visible across the selected Go source files.
     #[doc(hidden)]
     #[serde(skip)]
@@ -1033,9 +1038,13 @@ impl Config {
                 .map(|p| p.as_os_str().as_encoded_bytes()).collect::<Vec<_>>()),
             "java_resources": self.java_resources.as_deref().map(|resources| resources.fingerprint().to_hex().to_string()),
         });
-        blake3::hash(inputs.to_string().as_bytes())
-            .to_hex()
-            .to_string()
+        let mut hash = blake3::Hasher::new();
+        hash.update(inputs.to_string().as_bytes());
+        #[cfg(not(feature = "dynamic"))]
+        if let Some(registrations) = self.flask_registrations.as_deref() {
+            hash.update(&registrations.fingerprint().to_le_bytes());
+        }
+        hash.finalize().to_hex().to_string()
     }
 
     /// Load config and return `(config, optional_note)`.
