@@ -142,6 +142,20 @@ fn visit_runtime_matches(
     }
 }
 
+/// The first matching configured rule, in priority order.
+pub(crate) fn runtime_label(
+    trimmed: &[u8],
+    normalized: &[u8],
+    extra: Option<&[RuntimeLabelRule]>,
+) -> Option<DataLabel> {
+    let mut result = None;
+    visit_runtime_matches(extra?, trimmed, normalized, |label| {
+        result = Some(label);
+        true
+    });
+    result
+}
+
 fn classify_view(
     lang: &str,
     view: &CalleeView<'_>,
@@ -165,15 +179,8 @@ fn classify_view(
     let full_norm_bytes = full_normalized.as_bytes();
 
     // Runtime rules take priority over built-in rules.
-    if let Some(extras) = extra {
-        let mut hit = None;
-        visit_runtime_matches(extras, trimmed, full_norm_bytes, |label| {
-            hit = Some(label);
-            true
-        });
-        if hit.is_some() {
-            return hit;
-        }
+    if let Some(label) = runtime_label(trimmed, full_norm_bytes, extra) {
+        return Some(label);
     }
 
     // ── Built-in static rules ────────────────────────────────────────

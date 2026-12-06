@@ -12,6 +12,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "go_response_body.rs"]
+pub(super) mod response_body;
+
 #[path = "go_decode_fields.rs"]
 mod decode_fields;
 
@@ -112,6 +115,7 @@ struct PackageBindings {
     collections: BTreeSet<String>,
     sessions: BTreeMap<String, Kind>,
     decoders: BTreeMap<String, decoder_helpers::Effect>,
+    http_client_factories: BTreeSet<String>,
     custom_json: BTreeSet<String>,
 }
 
@@ -243,6 +247,7 @@ impl MongoPackages {
             if !custom_json
                 && !(unconditional
                     && (src.contains(DRIVER) && src.contains("Collection")
+                        || src.contains("net/http") && src.contains("Client")
                         || src.contains(SESSIONS)
                         || src.contains("encoding/json") && src.contains("NewDecoder")))
             {
@@ -286,8 +291,9 @@ impl MongoPackages {
             } else {
                 BTreeMap::new()
             };
+            let factories = response_body::client_factories(node, &bytes, &im);
             let names = locals(node, &bytes, im);
-            if !names.is_empty() || !decoders.is_empty() {
+            if !names.is_empty() || !decoders.is_empty() || !factories.is_empty() {
                 let Some(dir) = path.parent().and_then(|d| d.canonicalize().ok()) else {
                     continue;
                 };
@@ -298,6 +304,7 @@ impl MongoPackages {
                     .entry(pkg.to_owned())
                     .or_default();
                 bindings.decoders.extend(decoders);
+                bindings.http_client_factories.extend(factories);
                 for (name, kind) in names {
                     if kind == Kind::Collection {
                         bindings.collections.insert(name.to_owned());

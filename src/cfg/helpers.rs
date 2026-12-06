@@ -1121,7 +1121,17 @@ fn first_member_label_at<'a>(
                 let capped_len = capped_path_len(&full);
                 let mut candidate = full.as_str();
                 loop {
-                    if let Some(lbl) = classify(lang, candidate, extra_labels) {
+                    if let Some(lbl) = classify(lang, candidate, extra_labels)
+                        && !(lang == "go"
+                            && matches!(lbl, DataLabel::Source(_))
+                            && super::imports::go_response_body(n, candidate)
+                            && crate::labels::runtime_label(
+                                candidate.as_bytes(),
+                                candidate.as_bytes(),
+                                extra_labels,
+                            )
+                            .is_none())
+                    {
                         if candidate.len() == capped_len
                             || (matches!(lbl, DataLabel::Source(_))
                                 && long_source_path_ok(candidate))
