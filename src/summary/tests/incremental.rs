@@ -110,6 +110,7 @@ fn summary_change_log_matches_snapshot_diff() {
     // a change.
     let site = |line| SinkSite {
         file_rel: "a.java".into(),
+        package_prefix_len: 0,
         line,
         col: 1,
         snippet: String::new(),
@@ -134,6 +135,7 @@ fn summary_change_log_matches_snapshot_diff() {
 fn site(line: u32, cap: Cap, from_chain: bool) -> SinkSite {
     SinkSite {
         file_rel: "main.go".into(),
+        package_prefix_len: 0,
         line,
         col: 2,
         snippet: format!("line {line}"),

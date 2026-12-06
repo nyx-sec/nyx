@@ -472,3 +472,57 @@ fn indexed_request_member_names_the_read_in_the_static_report() {
         assert_eq!((first.step, last.step, last.line), (1, 2, 4));
     }
 }
+
+#[cfg(all(unix, not(feature = "dynamic")))]
+#[test]
+fn cross_file_sink_uses_the_physical_path_in_a_package() {
+    let tmp = tempfile::tempdir().expect("temporary project");
+    let root = tmp.path().canonicalize().expect("project root");
+    let subdir = root.join("routes::v2");
+    std::fs::create_dir(&subdir).unwrap();
+    let physical_sink = subdir.join("route.js");
+    let caller = root.join("handler.js");
+    std::fs::write(
+        &physical_sink,
+        "exports.forward = (res, dest) => res.redirect(dest);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &caller,
+        "const links = require('./routes::v2/route');\nexports.visit = function(req, res) {\n  const next = req.query.destination;\n  links.forward(res, next);\n};\n",
+    )
+    .unwrap();
+    for with_package in [false, true] {
+        if with_package {
+            std::fs::write(root.join("package.json"), r#"{"name":"@reader/links"}"#).unwrap();
+        }
+        let diags = scan_fixture_dir(&root, AnalysisMode::Full);
+        let matching = diags.iter().any(|d| {
+            let Some(evidence) = &d.evidence else {
+                return false;
+            };
+            d.id.starts_with("taint-open-redirect")
+                && Path::new(&d.path) == physical_sink
+                && d.line == 1
+                && evidence
+                    .flow_steps
+                    .last()
+                    .is_some_and(|step| Path::new(&step.file) == physical_sink)
+                && evidence
+                    .trace_file_hashes
+                    .contains_key(physical_sink.to_str().unwrap())
+                && evidence
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| Path::new(&s.path) == caller && s.line == 3)
+                && evidence
+                    .sink
+                    .as_ref()
+                    .is_some_and(|s| Path::new(&s.path) == physical_sink && s.line == 1)
+        });
+        assert!(
+            matching,
+            "missing source and physical sink, package={with_package}: {diags:?}"
+        );
+    }
+}

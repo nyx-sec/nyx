@@ -862,6 +862,7 @@ mod primary_sink_location_tests {
         // the callee at "other.rs":42:10.
         let site = SinkSite {
             file_rel: "other.rs".into(),
+            package_prefix_len: 0,
             line: 42,
             col: 10,
             snippet: "Command::new(cmd).status()".into(),
@@ -2493,6 +2494,7 @@ mod fanout_merge_tests {
     fn merge_param_to_sink_sites_dedups() {
         let shared = SinkSite {
             file_rel: "src/lib.rs".into(),
+            package_prefix_len: 0,
             line: 10,
             col: 5,
             snippet: "exec(q)".into(),
@@ -2501,6 +2503,7 @@ mod fanout_merge_tests {
         };
         let unique_a = SinkSite {
             file_rel: "src/a.rs".into(),
+            package_prefix_len: 0,
             line: 20,
             col: 3,
             snippet: "do_a(q)".into(),
@@ -2509,6 +2512,7 @@ mod fanout_merge_tests {
         };
         let unique_b = SinkSite {
             file_rel: "src/b.rs".into(),
+            package_prefix_len: 0,
             line: 30,
             col: 7,
             snippet: "do_b(q)".into(),
@@ -5071,6 +5075,7 @@ mod distinct_summary_sink_caps_tests {
     fn site(line: u32, cap: Cap) -> SinkSite {
         SinkSite {
             file_rel: "Fetcher.java".to_string(),
+            package_prefix_len: 0,
             line,
             col: 9,
             snippet: String::new(),

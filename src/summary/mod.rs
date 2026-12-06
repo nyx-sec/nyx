@@ -60,6 +60,10 @@ use std::hash::{Hash, Hasher};
 pub struct SinkSite {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file_rel: String,
+    /// Bytes preceding the filesystem path in a package-qualified namespace.
+    #[cfg_attr(feature = "dynamic", serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub package_prefix_len: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub line: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -75,6 +79,12 @@ pub struct SinkSite {
 }
 
 impl SinkSite {
+    pub(crate) fn diagnostic_path(&self) -> &str {
+        self.file_rel
+            .get(self.package_prefix_len as usize..)
+            .unwrap_or(&self.file_rel)
+    }
+
     /// Dedup key: two sites with the same `(file_rel, line, col, cap)`
     /// describe the same consumption and collapse on merge.  `from_chain`
     /// is intentionally excluded, the upgrade rule in [`union_sink_sites`]
@@ -88,6 +98,7 @@ impl SinkSite {
     pub fn cap_only(cap: Cap) -> Self {
         Self {
             file_rel: String::new(),
+            package_prefix_len: 0,
             line: 0,
             col: 0,
             snippet: String::new(),
@@ -108,6 +119,7 @@ pub struct SinkSiteLocator<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub bytes: &'a [u8],
     pub file_rel: &'a str,
+    pub package_prefix_len: u32,
 }
 
 impl<'a> SinkSiteLocator<'a> {
@@ -124,6 +136,7 @@ impl<'a> SinkSiteLocator<'a> {
         let snippet = line_snippet(self.bytes, byte).unwrap_or_default();
         SinkSite {
             file_rel: self.file_rel.to_string(),
+            package_prefix_len: self.package_prefix_len,
             line: (point.row + 1) as u32,
             col: (point.column + 1) as u32,
             snippet,

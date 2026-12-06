@@ -348,7 +348,7 @@ impl<'a> ParsedFile<'a> {
     ) {
         let caller_lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::Rust);
         let scan_root_str = scan_root.map(|p| p.to_string_lossy());
-        let namespace = crate::symbol::namespace_with_package(
+        let (namespace, package_prefix_len) = crate::symbol::namespace_with_path_offset(
             &self.source.file_path_str,
             scan_root_str.as_deref(),
             module_graph,
@@ -361,6 +361,11 @@ impl<'a> ParsedFile<'a> {
             tree: &self.source.tree,
             bytes: self.source.bytes,
             file_rel: &namespace,
+            package_prefix_len: if cfg!(feature = "dynamic") {
+                0
+            } else {
+                package_prefix_len
+            },
         };
         let (summaries, bodies) = crate::taint::extract_ssa_artifacts_from_file_cfg(
             &self.file_cfg,
@@ -417,7 +422,7 @@ impl<'a> ParsedFile<'a> {
     ) {
         let caller_lang = Lang::from_slug(self.source.lang_slug).unwrap_or(Lang::Rust);
         let scan_root_str = scan_root.map(|p| p.to_string_lossy());
-        let namespace = crate::symbol::namespace_with_package(
+        let (namespace, package_prefix_len) = crate::symbol::namespace_with_path_offset(
             &self.source.file_path_str,
             scan_root_str.as_deref(),
             module_graph,
@@ -426,6 +431,11 @@ impl<'a> ParsedFile<'a> {
             tree: &self.source.tree,
             bytes: self.source.bytes,
             file_rel: &namespace,
+            package_prefix_len: if cfg!(feature = "dynamic") {
+                0
+            } else {
+                package_prefix_len
+            },
         };
         crate::taint::lower_all_functions_from_bodies(
             &self.file_cfg,

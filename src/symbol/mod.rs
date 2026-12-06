@@ -586,15 +586,22 @@ pub fn namespace_with_package(
     root: Option<&str>,
     module_graph: Option<&crate::resolve::ModuleGraph>,
 ) -> String {
+    namespace_with_path_offset(abs_path, root, module_graph).0
+}
+
+/// The offset marks the physical path inside the symbol namespace. A filename
+/// can itself contain the namespace separator on Unix.
+pub(crate) fn namespace_with_path_offset(
+    abs_path: &str,
+    root: Option<&str>,
+    module_graph: Option<&crate::resolve::ModuleGraph>,
+) -> (String, u32) {
     let plain = normalize_namespace(abs_path, root);
-    let Some(graph) = module_graph else {
-        return plain;
+    let Some(pkg) = module_graph.and_then(|g| g.package_for(std::path::Path::new(abs_path))) else {
+        return (plain, 0);
     };
-    let path = std::path::Path::new(abs_path);
-    match graph.package_for(path) {
-        Some(pkg) => format!("{}::{}", pkg.name, plain),
-        None => plain,
-    }
+    let offset = u32::try_from(pkg.name.len() + 2).unwrap_or(0);
+    (format!("{}::{}", pkg.name, plain), offset)
 }
 
 /// Maximum bytes of `head_bytes` consulted by the shebang / content sniff.

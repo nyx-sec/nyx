@@ -114,6 +114,7 @@ mod tests {
         let key = FuncKey::new_function(Lang::Python, "app.py", "render", None);
         let site = SinkSite {
             file_rel: "app.py".into(),
+            package_prefix_len: 0,
             line: 17,
             col: 9,
             snippet: "Template(x).render()".into(),
