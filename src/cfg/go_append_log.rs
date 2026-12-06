@@ -182,7 +182,7 @@ fn preserves_input(value: Node, request: &str, code: &[u8], budget: &mut u32) ->
     }
 }
 
-fn raw_path(stmt: Node, args: &[Node], request: &str, code: &[u8]) -> Option<()> {
+fn raw_path(stmt: Node, args: &[Node], request: &str, code: &[u8], sites: &Sites) -> Option<()> {
     let list = stmt.parent()?;
     let mut names = HashSet::from([request]);
     let uses = |n: Node, names: &HashSet<&str>| {
@@ -194,7 +194,10 @@ fn raw_path(stmt: Node, args: &[Node], request: &str, code: &[u8]) -> Option<()>
         .named_children(&mut list.walk())
         .take_while(|p| *p != stmt)
     {
-        if !uses(prev, &names) || prev.kind() == "if_statement" {
+        if !uses(prev, &names)
+            || prev.kind() == "if_statement"
+            || only_child(prev).is_some_and(|call| sites.sinks.contains_key(&call.id()))
+        {
             continue;
         }
         let (target, value) = match prev.kind() {
@@ -600,7 +603,7 @@ fn record<'t>(
     }
     let function = append_file(*writer, stmt, code)?;
     let (request, aliased) = request_parameter(function, code)?;
-    raw_path(stmt, args, request, code)?;
+    raw_path(stmt, args, request, code, sites)?;
     let mut start = 1;
     let mut slots = vec![true; args.len()];
     if method == "Fprintf" && args.len() > 1 {

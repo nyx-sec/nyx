@@ -1,5 +1,5 @@
 use nyx_scanner::utils::config::{AnalysisMode, Config};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[test]
 fn report_raw_form_strings_only_at_writable_append_logs() {
@@ -17,6 +17,11 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
             true,
         ),
         ("aliased_request", "printer.Fprintln(out, value)", true),
+        (
+            "two_files",
+            "printer.Fprintln(out, value)\n printer.Fprintln(second, value)",
+            true,
+        ),
         ("unformatted", "printer.Fprintln(out, value)", true),
         (
             "quoted",
@@ -102,7 +107,7 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
             false,
         ),
     ];
-    let mut expected = BTreeMap::new();
+    let mut expected = BTreeSet::new();
     for (name, write, reported) in cases {
         let dir = root.path().join(name);
         std::fs::create_dir(&dir).unwrap();
@@ -158,8 +163,13 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
             ),
             _ => ("_ http.ResponseWriter, req *http.Request", ""),
         };
+        let open_check = if name == "two_files" {
+            "_ = err\n second, _ := files.OpenFile(\"other.log\", files.O_APPEND|files.O_WRONLY, 0600)"
+        } else {
+            "if err != nil { return }"
+        };
         let source = format!(
-            "package audit\nimport (\n{}\n)\n{custom}\n{helper}\n{caller}\nfunc Store({params}) {{\n {prepare}\n value := req.FormValue(\"name\")\n _ = value\n out, err := files.OpenFile(\"{path}\", {mode}, 0600)\n if err != nil {{ return }}\n defer out.Close()\n {write}\n}}\n",
+            "package audit\nimport (\n{}\n)\n{custom}\n{helper}\n{caller}\nfunc Store({params}) {{\n {prepare}\n value := req.FormValue(\"name\")\n _ = value\n out, err := files.OpenFile(\"{path}\", {mode}, 0600)\n {open_check}\n defer out.Close()\n {write}\n}}\n",
             imports.join("\n")
         );
         let source = if name == "aliased_request" {
@@ -172,12 +182,14 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
         let file = dir.join("write.go");
         std::fs::write(&file, &source).unwrap();
         if reported {
-            let line = source
-                .lines()
-                .position(|line| line.trim() == write)
-                .unwrap()
-                + 1;
-            expected.insert(file, line);
+            for operation in write.lines() {
+                let line = source
+                    .lines()
+                    .position(|line| line.trim() == operation.trim())
+                    .unwrap()
+                    + 1;
+                expected.insert((file.clone(), line));
+            }
         }
     }
     let mut config = Config::default();
@@ -186,7 +198,7 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
     config.scanner.read_vcsignore = false;
     config.scanner.include_nonprod = true;
     let findings = nyx_scanner::scan_no_index(root.path(), &config).unwrap();
-    let actual: BTreeMap<_, _> = findings
+    let actual: BTreeSet<_> = findings
         .into_iter()
         .filter(|d| d.id.starts_with("taint-log-injection"))
         .map(|d| (std::path::PathBuf::from(d.path), d.line))
