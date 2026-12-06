@@ -86,21 +86,27 @@ pub(super) fn resolve_file_rel(
     }
 }
 
-/// A source read can follow the acquisition of its receiver or arguments.
+/// A JavaScript request member can be classified on its declaration while the
+/// trace starts at the enclosing function's entry. Locate that exact member.
 #[cfg(not(feature = "dynamic"))]
-fn traced_source_byte(
+fn request_member_source_byte(
+    lang: Lang,
     finding: &crate::taint::Finding,
     cfg: &crate::cfg::Cfg,
     tree: &tree_sitter::Tree,
     src: &[u8],
 ) -> Option<usize> {
-    let first = finding.flow_steps.first()?.cfg_node;
+    if !matches!(lang, Lang::JavaScript | Lang::TypeScript) {
+        return None;
+    }
+    let first = finding.flow_steps.first()?;
+    let entry = cfg.node_weight(first.cfg_node)?;
     let origin = cfg.node_weight(finding.source)?;
     let callee = origin.call.callee.as_deref()?;
-    if first == finding.source
-        || finding.sink == finding.source
-        || cfg.node_weight(first)?.ast.enclosing_func.as_ref()?
-            != origin.ast.enclosing_func.as_ref()?
+    if entry.kind != crate::cfg::StmtKind::Entry
+        || !matches!(first.op_kind, crate::evidence::FlowStepKind::Source)
+        || finding.source == finding.sink
+        || entry.ast.enclosing_func.as_ref()? != origin.ast.enclosing_func.as_ref()?
         || !origin
             .taint
             .labels
@@ -113,19 +119,16 @@ fn traced_source_byte(
     {
         return None;
     }
-    // A hoisted callee can retain an entire declaration as its span. Follow
-    // the evaluated expression until the source name has its own syntax node.
+    // Hoisting can retain an entire declaration as the classification span.
+    // Only its evaluated value can supply the member named by the finding.
     let (start, end) = origin.classification_span();
     let mut expr = tree
         .root_node()
         .named_descendant_for_byte_range(start, end)?;
     loop {
         expr = match expr.kind() {
-            "member_expression" | "attribute" | "selector_expression" | "identifier" => {
-                let spelling = expr.utf8_text(src).ok()?;
-                // Python can qualify an imported receiver in the diagnostic.
-                return (spelling == callee || callee.strip_suffix(spelling)?.ends_with('.'))
-                    .then_some(expr.start_byte());
+            "member_expression" if expr.utf8_text(src).ok()? == callee => {
+                return Some(expr.start_byte());
             }
             "lexical_declaration" | "variable_declaration" | "parenthesized_expression"
                 if expr.named_child_count() == 1 =>
@@ -134,7 +137,6 @@ fn traced_source_byte(
             }
             "variable_declarator" => expr.child_by_field_name("value")?,
             "subscript_expression" => expr.child_by_field_name("object")?,
-            "call" | "call_expression" => expr.child_by_field_name("function")?,
             _ => return None,
         };
     }
@@ -183,7 +185,8 @@ pub(super) fn build_taint_diag(
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
     #[cfg(not(feature = "dynamic"))]
-    let source_byte = traced_source_byte(finding, cfg_graph, tree, src).unwrap_or(source_byte);
+    let source_byte =
+        request_member_source_byte(lang, finding, cfg_graph, tree, src).unwrap_or(source_byte);
     let source_point = byte_offset_to_point(tree, source_byte);
 
     // Prefer the source CFG node's callee string when it's a call expression
