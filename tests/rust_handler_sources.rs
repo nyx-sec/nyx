@@ -1113,3 +1113,148 @@ async fn browse(Query(params): Query<Catalog>, context: Data<Settings>) -> Reply
             .any(|d| d.id.starts_with("taint-open-redirect"))
     );
 }
+
+#[test]
+fn ordinary_credential_equality_requires_a_keyed_request_read_and_an_authentication_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("review.rs"), r#"
+use std::collections::HashMap;
+pub struct DeskRequest { headers: HashMap<String, String>, title: String }
+impl DeskRequest {
+    pub fn header(&self, name: &str) -> String { self.headers.get(name).cloned().unwrap_or_default() }
+    pub fn display(&self, _: &str) -> String { self.title.clone() }
+    pub fn pinned(&self, _: &str) -> String { self.headers.get("Display").cloned().unwrap_or_default() }
+}
+pub struct DeskResponse { pub status: u16, pub body: String }
+impl DeskResponse {
+    pub fn close(msg: &str) -> Self { Self { status: 401, body: msg.to_owned() } }
+    pub fn done(msg: &str) -> Self { Self { status: 200, body: msg.to_owned() } }
+}
+"#).unwrap();
+    for (name, getter, key, comparison, rejected) in [
+        (
+            "membership",
+            "header",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "other_order",
+            "header",
+            "X-API-Key",
+            "stored == value",
+            "close",
+        ),
+        (
+            "language",
+            "header",
+            "Accept-Language",
+            "value == stored",
+            "close",
+        ),
+        (
+            "display",
+            "display",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "fixed_field",
+            "pinned",
+            "Authorization",
+            "value == stored",
+            "close",
+        ),
+        (
+            "public_pages",
+            "header",
+            "Authorization",
+            "value == stored",
+            "done",
+        ),
+        (
+            "same_input",
+            "header",
+            "Authorization",
+            "value == value",
+            "close",
+        ),
+    ] {
+        let source = format!(
+            r#"
+fn configured() -> String {{ "sample-key-for-unit-test".to_string() }}
+pub fn answer(request: &super::review::DeskRequest) -> super::review::DeskResponse {{
+    let value = request.{getter}("{key}");
+    let stored = configured();
+    if {comparison} {{ super::review::DeskResponse::done("ready") }}
+    else {{ super::review::DeskResponse::{rejected}("closed") }}
+}}
+"#
+        );
+        if name == "membership" {
+            let success = r#"super::review::DeskResponse::done("ready")"#;
+            let wrapped = format!(
+                "fn finish() -> super::review::DeskResponse {{ {success} }}\n{}",
+                source.replace(success, "finish()")
+            );
+            for (case, text) in [
+                ("wrapped_success", wrapped),
+                (
+                    "both_reject",
+                    source.replace(success, r#"super::review::DeskResponse::close("other")"#),
+                ),
+                (
+                    "terminated",
+                    source.replace(
+                        "let stored = configured();",
+                        r#"let stored = { return super::review::DeskResponse::done("done"); };"#,
+                    ),
+                ),
+                (
+                    "missing_secret",
+                    source.replace("sample-key-for-unit-test", ""),
+                ),
+                (
+                    "other_read",
+                    source.replace(
+                        "let stored = configured();",
+                        r#"let stored = request.header("Display");"#,
+                    ),
+                ),
+                (
+                    "different_type",
+                    source.replace("value == stored", "value.len() == stored.len()"),
+                ),
+            ] {
+                std::fs::write(dir.path().join(format!("{case}.rs")), text).unwrap();
+            }
+        }
+        std::fs::write(dir.path().join(format!("{name}.rs")), source).unwrap();
+    }
+    let actual: BTreeSet<String> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "rs.authn.timing_unsafe_compare")
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    if cfg!(feature = "dynamic") {
+        assert!(actual.is_empty());
+    } else {
+        assert_eq!(
+            actual,
+            BTreeSet::from([
+                "membership".into(),
+                "other_order".into(),
+                "wrapped_success".into()
+            ])
+        );
+    }
+}

@@ -120,6 +120,15 @@ pub(in crate::cfg) fn mark_tail_returns(
         entry.rust_stores_response_body = entry.rust_forwards_text
             && !entry.declares_string_return
             && super::super::rust_returned_text::stores_response_body(func, code);
+        #[cfg(not(feature = "dynamic"))]
+        if entry.rust_forwards_text {
+            entry.rust_credential_role = super::super::rust_credential::method_role(
+                func,
+                code,
+                entry.declares_string_return,
+                entry.rust_stores_response_body,
+            );
+        }
     }
     let Some(tails) = value_tails(body).or_else(|| literal_tail(body, code).map(|t| vec![t]))
     else {

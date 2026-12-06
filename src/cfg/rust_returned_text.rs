@@ -453,7 +453,7 @@ fn format_parts<'a>(mac: Node, code: &'a [u8]) -> Option<(&'a str, &'a str, &'a 
     Some((left, operand, right))
 }
 
-fn returned_value<'a>(
+pub(super) fn returned_value<'a>(
     mut tail: Node<'a>,
     function: Node,
     code: &[u8],

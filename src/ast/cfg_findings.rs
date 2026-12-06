@@ -301,24 +301,7 @@ impl ParsedFile<'_> {
                 }
                 sites
             });
-            for (body, candidate) in self
-                .file_cfg
-                .bodies
-                .iter()
-                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
-            {
-                // The candidate body has a single request read and one use of
-                // that value. Prefer a modeled sink of the same kind when it consumes that input.
-                if consumed.contains(&(
-                    body.meta.id,
-                    candidate.source,
-                    candidate.kind.capability().bits(),
-                )) || !candidate.confirmed(global_summaries, &namespace)
-                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
-                        && *inherited_format)
-                {
-                    continue;
-                }
+            let mut emit = |source_byte, sink_byte, sink_kind, id: &str, message: &str| {
                 let location = |offset, kind: &str| {
                     let point = byte_offset_to_point(&self.source.tree, offset);
                     SpanEvidence {
@@ -329,18 +312,18 @@ impl ParsedFile<'_> {
                         snippet: None,
                     }
                 };
-                let construction = location(candidate.construction, "construction");
+                let construction = location(sink_byte, sink_kind);
                 out.push(Diag {
                     path: construction.path.clone(),
                     line: construction.line as usize,
                     col: construction.col as usize,
-                    id: candidate.kind.id().to_owned(),
+                    id: id.to_owned(),
                     severity: crate::patterns::Severity::Medium,
                     category: FindingCategory::Security,
-                    message: Some(candidate.kind.message().to_owned()),
+                    message: Some(message.to_owned()),
                     confidence: Some(crate::evidence::Confidence::Medium),
                     evidence: Some(Evidence {
-                        source: Some(location(candidate.source, "source")),
+                        source: Some(location(source_byte, "source")),
                         sink: Some(construction),
                         ..Default::default()
                     }),
@@ -359,6 +342,46 @@ impl ParsedFile<'_> {
                     alternative_finding_ids: Vec::new(),
                     stable_hash: 0,
                 });
+            };
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(globals) = global_summaries {
+                for candidate in &self.file_cfg.rust_credential_comparisons {
+                    if candidate.confirmed(globals, &namespace) {
+                        emit(
+                            candidate.source,
+                            candidate.comparison,
+                            "comparison",
+                            "rs.authn.timing_unsafe_compare",
+                            "An incoming credential is compared with ordinary string equality to decide an authentication rejection. Use a constant-time credential check.",
+                        );
+                    }
+                }
+            }
+            for (body, candidate) in self
+                .file_cfg
+                .bodies
+                .iter()
+                .filter_map(|b| Some((b, b.meta.returned_request_text.as_deref()?)))
+            {
+                // The candidate body has a single request read and one use of
+                // that value. Prefer a modeled sink of the same kind when it consumes that input.
+                if consumed.contains(&(
+                    body.meta.id,
+                    candidate.source,
+                    candidate.kind.capability().bits(),
+                )) || !candidate.confirmed(global_summaries, &namespace)
+                    || (candidate.kind != crate::cfg::rust_returned_text::TemplateKind::Sql
+                        && *inherited_format)
+                {
+                    continue;
+                }
+                emit(
+                    candidate.source,
+                    candidate.construction,
+                    "construction",
+                    candidate.kind.id(),
+                    candidate.kind.message(),
+                );
             }
         }
         // Drain the path-safe-suppressed sink-span set published by the
