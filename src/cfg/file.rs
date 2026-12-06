@@ -194,10 +194,12 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             packages,
             std::path::Path::new(file_path),
         );
+        let logs = super::go_append_log::sites(tree.root_node(), code, &imports);
         super::imports::with_go_file_imports(
             imports,
             package,
             websocket_destinations,
+            logs,
             build_top_level,
         )
     } else if !js_imports.is_empty() || ts_purifier {

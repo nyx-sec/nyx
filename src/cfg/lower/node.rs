@@ -1108,14 +1108,24 @@ pub(in crate::cfg) fn push_node<'a>(
     // call_expression) where the call sits at depth 3. When using the deeper
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
-    let mut sink_payload_args = java_response_format_payload.or_else(|| {
-        (java_batch_sink
-            || java_xpath_call.is_some()
-            || express_end_html_sink
-            || sqlite_prepare_sink.is_some())
-        .then(|| vec![0])
-        .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
-    });
+    let go_log_positions = if lang == "go" {
+        call_ast.and_then(super::super::imports::go_log_payload)
+    } else {
+        None
+    };
+    if go_log_positions.is_some() {
+        labels.push(DataLabel::Sink(Cap::LOG_INJECTION));
+    }
+    let mut sink_payload_args = go_log_positions
+        .or(java_response_format_payload)
+        .or_else(|| {
+            (java_batch_sink
+                || java_xpath_call.is_some()
+                || express_end_html_sink
+                || sqlite_prepare_sink.is_some())
+            .then(|| vec![0])
+            .or_else(|| go_decode_sink.and_then(|d| d.payload_arg).map(|p| vec![p]))
+        });
     let mut destination_uses: Option<Vec<String>> = None;
     let mut c_va_format = None;
     let mut gate_filters: Vec<GateFilter> = Vec::new();

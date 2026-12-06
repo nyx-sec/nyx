@@ -33,6 +33,7 @@ pub fn parse_cap(s: &str) -> Option<Cap> {
         "trust_boundary" => Some(Cap::TRUST_BOUNDARY),
         "nosql_query" => Some(Cap::NOSQL_QUERY),
         "prototype_pollution" | "proto_pollution" => Some(Cap::PROTOTYPE_POLLUTION),
+        "log_injection" => Some(Cap::LOG_INJECTION),
         "all" => Some(Cap::all()),
         _ => None,
     }
@@ -100,6 +101,7 @@ pub fn cap_to_name(cap: Cap) -> &'static str {
         Cap::TRUST_BOUNDARY => "trust_boundary",
         Cap::NOSQL_QUERY => "nosql_query",
         Cap::PROTOTYPE_POLLUTION => "prototype_pollution",
+        Cap::LOG_INJECTION => "log_injection",
         _ => "unknown",
     }
 }
@@ -334,6 +336,17 @@ pub static CAP_RULE_REGISTRY: &[CapRuleMeta] = &[
         description: "Attacker-controlled XML reaches a parser configured to resolve external \
              entities (or missing the secure-processing feature), enabling SSRF, file \
              read, and DoS.",
+        default_enabled: true,
+        emission_active: true,
+    },
+    CapRuleMeta {
+        cap: Cap::LOG_INJECTION,
+        rule_id: "taint-log-injection",
+        title: "Log Injection",
+        severity: crate::patterns::Severity::Low,
+        owasp_code: "A03",
+        owasp_label: "Injection",
+        description: "Request-controlled text reaches a plain-text log where line breaks can start another record.",
         default_enabled: true,
         emission_active: true,
     },
