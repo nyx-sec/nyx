@@ -427,7 +427,9 @@ fn emit_call_arg_sources(
                     .child_by_field_name("body")
                     .filter(|body| {
                         body.fkind() == "member_expression"
-                            && text_of(*body, code) == member_text.as_deref()
+                            && member_text
+                                .as_deref()
+                                .is_some_and(|member| body.utf8_text(code) == Ok(member))
                     })
                     .map(|body| (body.start_byte(), body.end_byte()))
             } else {
