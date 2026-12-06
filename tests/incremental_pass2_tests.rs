@@ -438,6 +438,48 @@ fn python_condition_helper_resolves_its_local_declaration() {
     );
 }
 
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn python_condition_helper_refreshes_a_persisted_index() {
+    let _guard = lock();
+    let project = Project::empty();
+    project.write(
+        "catalog.py",
+        "def available(name):\n    open(name)\n    return True\n",
+    );
+    project.write("reader.py", "from catalog import available\ndef read():\n    entry = input()\n    if available(entry):\n        return True\n");
+    let (first, _) = project.indexed(false);
+    assert!(
+        first
+            .iter()
+            .any(|f| f.id.starts_with("taint-unsanitised-flow"))
+    );
+    {
+        let conn = rusqlite::Connection::open(&project.db).unwrap();
+        let rows = conn.execute("UPDATE function_summaries SET summary = json_remove(summary, '$.python_predicate_signature') WHERE name = 'available' AND json_type(summary, '$.python_predicate_signature') = 'object'", []).unwrap();
+        assert_eq!(rows, 1);
+        conn.execute(
+            "UPDATE nyx_metadata SET value = '12' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let (migrated, stats) = project.indexed(false);
+    assert!(stats.units_analysed > 0);
+    assert_same(
+        &first,
+        &migrated,
+        &project.root,
+        "prior Python predicate schema",
+    );
+    assert_eq!(
+        project
+            .step("reopened Python predicate index")
+            .units_analysed,
+        0
+    );
+}
+
 #[test]
 fn new_definition_resolves_a_previously_unresolved_call() {
     let _g = lock();

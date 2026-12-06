@@ -361,8 +361,9 @@ pub(super) const SCHEMA: &str = r#"
 ///   exact aggregate elements and definite heap releases.
 /// * `12` (`11` in dynamic builds), store the required and total fixed slots
 ///   of C-style variadic functions.
+/// * `13` (static-only builds), re-extract Python predicate signatures from unchanged files.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "12"
+    "13"
 };
