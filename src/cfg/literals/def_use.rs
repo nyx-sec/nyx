@@ -29,6 +29,68 @@ fn rmw_def_use(rmw: &RmwAssign, code: &[u8]) -> (Option<String>, Vec<String>) {
     (defs, uses)
 }
 
+/// PHP single-quoted strings cannot interpolate. Double-quoted strings may
+/// contain variables, member accesses, or subscripts as named children.
+fn php_fixed_string(node: Node) -> bool {
+    match node.fkind() {
+        "string" => true,
+        "encapsed_string" => node
+            .named_children(&mut node.walk())
+            .all(|part| matches!(part.fkind(), "string_content" | "escape_sequence")),
+        _ => false,
+    }
+}
+
+/// Every concatenation operand must supply only authored text. An opaque call
+/// can return an alias of the selector even when all of its arguments are fixed.
+fn php_fixed_concatenation(rhs: Node) -> bool {
+    let concatenate = |node: Node| {
+        node.fkind() == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.fkind() == ".")
+    };
+    let rhs = crate::cfg::conditions::unwrap_parens(rhs);
+    if !concatenate(rhs) {
+        return false;
+    }
+    let mut pending: SmallVec<[Node; 8]> = smallvec::smallvec![rhs];
+    while let Some(operand) = pending.pop() {
+        let node = crate::cfg::conditions::unwrap_parens(operand);
+        if concatenate(node)
+            && let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            )
+        {
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
+        if php_fixed_string(node) {
+            continue;
+        }
+        if !crate::cfg::conditions::ternary_parts(node).is_some_and(|(condition, yes, no)| {
+            condition.fkind() == "variable_name" && php_fixed_string(yes) && php_fixed_string(no)
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn assignment_value_uses(
+    rhs: Node,
+    lang: &str,
+    code: &[u8],
+    idents: &mut Vec<String>,
+    paths: &mut Vec<String>,
+) {
+    if lang != "php" || rhs.has_error() || !php_fixed_concatenation(rhs) {
+        collect_idents_with_paths(rhs, code, idents, paths);
+    }
+}
+
 /// Primary define and extra defines of a Java / PHP assignment LHS (see
 /// [`collect_assign_targets`]).
 fn assign_targets(lhs: Node, code: &[u8]) -> (Option<String>, Vec<String>) {
@@ -131,7 +193,7 @@ pub(in crate::cfg) fn def_use(
                 if let Some(val) = val_node {
                     let mut idents = Vec::new();
                     let mut paths = Vec::new();
-                    collect_idents_with_paths(val, code, &mut idents, &mut paths);
+                    assignment_value_uses(val, lang, code, &mut idents, &mut paths);
                     uses.extend(paths);
                     uses.extend(idents);
                     // Rust format-string named-arg capture: `let q =
@@ -224,7 +286,7 @@ pub(in crate::cfg) fn def_use(
                         if let Some(val_node) = child_value {
                             let mut idents = Vec::new();
                             let mut paths = Vec::new();
-                            collect_idents_with_paths(val_node, code, &mut idents, &mut paths);
+                            assignment_value_uses(val_node, lang, code, &mut idents, &mut paths);
                             uses.extend(paths);
                             uses.extend(idents);
                             uses.extend(extract_rust_format_macro_named_idents_in(val_node, code));
@@ -340,7 +402,7 @@ pub(in crate::cfg) fn def_use(
             if let Some(rhs) = ast.child_by_field_name("right") {
                 let mut idents = Vec::new();
                 let mut paths = Vec::new();
-                collect_idents_with_paths(rhs, code, &mut idents, &mut paths);
+                assignment_value_uses(rhs, lang, code, &mut idents, &mut paths);
                 uses.extend(paths);
                 uses.extend(idents);
                 uses.extend(extract_rust_format_macro_named_idents_in(rhs, code));
