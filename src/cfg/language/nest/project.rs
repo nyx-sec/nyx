@@ -12,7 +12,14 @@ struct Module {
     imports: Vec<String>,
     controllers: Vec<String>,
     #[cfg(not(feature = "dynamic"))]
-    providers: Vec<String>,
+    providers: Vec<Provider>,
+}
+
+#[cfg(not(feature = "dynamic"))]
+enum Provider {
+    Class(String),
+    Replacement(String),
+    Unknown,
 }
 
 #[derive(Default)]
@@ -22,7 +29,7 @@ pub(in crate::cfg) struct NestFile {
     modules: HashMap<String, Module>,
     controllers: HashMap<String, usize>,
     #[cfg(not(feature = "dynamic"))]
-    providers: HashSet<String>,
+    providers: HashMap<String, bool>,
     imports: HashMap<String, (PathBuf, String)>,
     exports: HashMap<String, String>,
 }
@@ -42,41 +49,72 @@ fn nodes(n: Node) -> impl Iterator<Item = Node> {
         .into_iter()
 }
 
+fn property_name<'a>(field: Node, code: &'a [u8]) -> Option<&'a str> {
+    let key = field.child_by_field_name("key")?;
+    match key.fkind() {
+        "property_identifier" => node_str(key, code),
+        "string" => super::string_literal(key, code),
+        _ => None,
+    }
+    .filter(|s| !s.contains('\\'))
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn provider(item: Node, code: &[u8]) -> Option<Provider> {
+    if item.fkind() == "identifier" {
+        return node_str(item, code).map(|name| Provider::Class(name.to_owned()));
+    }
+    if item.fkind() != "object" {
+        return Some(Provider::Unknown);
+    }
+    let mut token = None;
+    for field in nodes(item) {
+        match property_name(field, code) {
+            Some("provide") => token = field.child_by_field_name("value"),
+            Some(_) => {}
+            None => token = None,
+        }
+    }
+    match token {
+        Some(value) if value.fkind() == "identifier" => {
+            node_str(value, code).map(|name| Provider::Replacement(name.to_owned()))
+        }
+        // A string token cannot replace a class.
+        Some(value) if value.fkind() == "string" => None,
+        _ => Some(Provider::Unknown),
+    }
+}
+
 fn registered_module(call: Node, code: &[u8]) -> Option<Module> {
     let options = nodes(call.child_by_field_name("arguments")?)
         .next()
         .filter(|n| n.fkind() == "object")?;
     let mut module = Module::default();
     for field in nodes(options) {
-        let Some(name) = field
-            .child_by_field_name("key")
-            .and_then(|key| match key.fkind() {
-                "property_identifier" => node_str(key, code).filter(|s| !s.contains('\\')),
-                "string" => super::string_literal(key, code).filter(|s| !s.contains('\\')),
-                _ => None,
-            })
-        else {
+        let Some(name) = property_name(field, code) else {
             // A spread or computed key can replace either list.
             module = Module::default();
             continue;
         };
+        let array = field
+            .child_by_field_name("value")
+            .filter(|n| n.fkind() == "array");
+        #[cfg(not(feature = "dynamic"))]
+        if name == "providers" {
+            module.providers = array
+                .into_iter()
+                .flat_map(nodes)
+                .filter_map(|n| provider(n, code))
+                .collect();
+            continue;
+        }
         let items = match name {
             "controllers" => &mut module.controllers,
             "imports" => &mut module.imports,
-            #[cfg(not(feature = "dynamic"))]
-            "providers" => &mut module.providers,
             _ => continue,
         };
         items.clear();
-        if let Some(arr) = field
-            .child_by_field_name("value")
-            .filter(|n| n.fkind() == "array")
-        {
-            // A factory, alias or spread may override a class registration.
-            #[cfg(not(feature = "dynamic"))]
-            if name == "providers" && nodes(arr).any(|item| item.fkind() != "identifier") {
-                continue;
-            }
+        if let Some(arr) = array {
             items.extend(
                 nodes(arr)
                     .filter(|n| n.fkind() == "identifier")
@@ -297,8 +335,9 @@ pub(in crate::cfg) fn project_file(
                             }
                         }
                         #[cfg(not(feature = "dynamic"))]
-                        Some(("Injectable", _)) => {
-                            file.providers.insert(name.to_owned());
+                        Some(("Injectable", call)) => {
+                            file.providers
+                                .insert(name.to_owned(), super::has_no_arguments(call));
                         }
                         Some(("Controller", _)) => {
                             file.controllers.insert(name.to_owned(), class.start_byte());
@@ -331,7 +370,7 @@ pub(in crate::cfg) fn project_file(
     {
         return None;
     }
-    for binding in crate::resolve::walk_js_root_imports(root, code) {
+    for binding in crate::resolve::walk_js_runtime_imports(root, code) {
         if let Some(target) = resolver
             .resolve_specifier(path, &binding.source_spec)
             .and_then(|r| r.file)
@@ -383,16 +422,33 @@ pub(in crate::cfg) fn express_controllers<'a>(
         };
         pending.extend(module.imports.iter().filter_map(|name| resolve(path, name)));
         #[cfg(not(feature = "dynamic"))]
-        let providers: HashSet<_> = module
-            .providers
-            .iter()
-            .filter_map(|name| resolve(path, name))
-            .filter(|(target, class)| {
-                files
-                    .get(*target)
-                    .is_some_and(|f| f.providers.contains(*class))
-            })
-            .collect();
+        let providers = {
+            let mut classes = HashMap::new();
+            let mut unknown_registration = false;
+            for entry in &module.providers {
+                let class = match entry {
+                    Provider::Class(name) | Provider::Replacement(name) => resolve(path, name),
+                    Provider::Unknown => None,
+                };
+                let Some((key, default_scope)) =
+                    class.and_then(|key| Some((key, *files.get(key.0)?.providers.get(key.1)?)))
+                else {
+                    // A variable may supply a custom provider for any class.
+                    unknown_registration = true;
+                    classes.clear();
+                    continue;
+                };
+                if matches!(entry, Provider::Replacement(_)) {
+                    classes.insert(key, false);
+                } else if default_scope {
+                    classes.insert(key, true);
+                } else {
+                    // Nest retains an existing registration for transient providers.
+                    classes.entry(key).or_insert(!unknown_registration);
+                }
+            }
+            classes
+        };
         for (path, name) in module
             .controllers
             .iter()
@@ -409,7 +465,7 @@ pub(in crate::cfg) fn express_controllers<'a>(
                         .keys()
                         .filter(|local| {
                             resolve(path, local)
-                                .is_some_and(|provider| providers.contains(&provider))
+                                .is_some_and(|provider| providers.get(&provider) == Some(&true))
                         })
                         .cloned()
                         .collect();

@@ -1780,16 +1780,13 @@ fn nest_query_uses_the_provider_registered_for_the_controller() {
         "package.json",
         r#"{"name":"record-catalog","dependencies":{"@nestjs/platform-express":"^11"}}"#,
     );
-    write(
-        "routes.ts",
-        r#"
-import { Controller, Get, Query } from '@nestjs/common';
+    let routes = r#"
+import { Controller, Get, Query, Inject as Bind } from '@nestjs/common';
 import { Archive as Catalog } from './store';
 @Controller() export class Pages {
     constructor(private catalog: Catalog) {}
     @Get() search(@Query('order') value = '') { return this.catalog.search(value); }
-}"#,
-    );
+}"#;
     let store = r#"import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import type { Repository } from 'typeorm';
@@ -1799,13 +1796,56 @@ class Record {}
     search(key: string) {
         return this.records.query("select title from records order by " + key);
     }
-}"#;
-    write("store.ts", store);
+}
+const local = {query: () => []} as unknown as Repository<Record>;"#;
     write("unrelated.ts", store);
-    for (registered, active) in [
-        ("Archive", true),
-        ("{provide: Archive, useValue: {search: () => []}}", false),
+    let substituted = "Archive, {provide: Archive, useValue: {search: () => []}}";
+    let restored = "{provide: Archive, useValue: {search: () => []}}, Archive";
+    let other = "Archive, {provide: 'archive-label', useValue: 'open'}";
+    for (registered, import, before_query, active) in [
+        ("Archive", "import", "", true),
+        (substituted, "import", "", false),
+        (restored, "import", "", true),
+        (other, "import", "", true),
+        ("Archive", "import type", "", false),
+        ("Archive", "implicit without metadata", "", false),
+        ("Archive", "explicit without metadata", "", true),
+        (
+            "Archive",
+            "import",
+            "const self = this; self.records = local;",
+            false,
+        ),
+        ("Archive", "import", "(this).records = local;", false),
+        (
+            "Archive",
+            "import",
+            "function configure(this: any) { this.records = local; } configure.call({});",
+            true,
+        ),
     ] {
+        let metadata = !import.ends_with("without metadata");
+        write(
+            "tsconfig.json",
+            &format!(
+                r#"{{"compilerOptions":{{"experimentalDecorators":true,"emitDecoratorMetadata":{metadata}}}}}"#
+            ),
+        );
+        let routes = match import {
+            "import type" => routes.replace("import { Archive", "import type { Archive"),
+            "explicit without metadata" => {
+                routes.replace("constructor(private", "constructor(@Bind(Catalog) private")
+            }
+            _ => routes.to_owned(),
+        };
+        write("routes.ts", &routes);
+        write(
+            "store.ts",
+            &store.replace(
+                "return this.records",
+                &format!("{before_query} return this.records"),
+            ),
+        );
         write(
             "main.ts",
             &format!(
@@ -1835,6 +1875,9 @@ NestFactory.create(Root);"#
         } else {
             std::collections::BTreeSet::new()
         };
-        assert_eq!(sql_sources, expected, "provider registration {registered}");
+        assert_eq!(
+            sql_sources, expected,
+            "provider registration {registered}, binding {import}, write {before_query}"
+        );
     }
 }

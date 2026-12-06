@@ -1,8 +1,8 @@
 //! Resolve calls through constructor properties on registered Nest providers.
 use super::BodyCfg;
-use super::helpers::node_str;
+use super::helpers::{node_str, unwrap_ts_expression_wrappers};
 use super::language::nest::named_imports;
-use super::literals::find_call_node;
+use super::literals::{find_call_node, js_local_initializer};
 use crate::resolve::ImportBinding;
 use crate::ssa::type_facts::TypeKind;
 use std::collections::{HashMap, HashSet};
@@ -14,11 +14,17 @@ enum Field<'a> {
     Provider(&'a str),
 }
 
+struct Injection<'a> {
+    repositories: HashSet<&'a str>,
+    repository_decorators: HashSet<&'a str>,
+    common: HashMap<&'a str, &'a str>,
+    metadata: bool,
+}
+
 fn declared_field<'a>(
     param: Node,
     code: &'a [u8],
-    types: &HashSet<&str>,
-    injectors: &HashSet<&str>,
+    injection: &Injection,
     class: usize,
 ) -> Option<(&'a str, Field<'a>)> {
     if param.kind() != "required_parameter"
@@ -36,48 +42,104 @@ fn declared_field<'a>(
         return None;
     }
     let name = node_str(binding, code)?;
-    let ty = param.child_by_field_name("type")?.named_child(0)?;
+    let ty = param
+        .child_by_field_name("type")
+        .and_then(|n| n.named_child(0));
     let mut cursor = param.walk();
     let mut decorators = param.children_by_field_name("decorator", &mut cursor);
-    match decorators.next() {
-        None if ty.kind() == "type_identifier" => {
-            let local = node_str(ty, code)?;
-            super::js_http_context::nest_provides(class, local)
-                .then_some((name, Field::Provider(local)))
+    let token = if let Some(decorator) = decorators.next() {
+        if decorators.next().is_some() {
+            return None;
         }
-        Some(decorator)
-            if decorators.next().is_none()
-                && ty.kind() == "generic_type"
-                && types.contains(node_str(ty.child_by_field_name("name")?, code)?) =>
+        let call = decorator
+            .named_child(0)
+            .filter(|n| n.kind() == "call_expression")?;
+        let callee = node_str(
+            call.child_by_field_name("function")
+                .filter(|n| n.kind() == "identifier")?,
+            code,
+        )?;
+        let arguments = call.child_by_field_name("arguments")?;
+        let mut arg_cursor = arguments.walk();
+        let mut args = arguments
+            .named_children(&mut arg_cursor)
+            .filter(|n| !n.is_extra());
+        let first = args.next()?;
+        if injection.repository_decorators.contains(callee)
+            && ty.is_some_and(|ty| {
+                ty.kind() == "generic_type"
+                    && ty
+                        .child_by_field_name("name")
+                        .and_then(|name| node_str(name, code))
+                        .is_some_and(|name| injection.repositories.contains(name))
+            })
         {
-            let call = decorator.named_child(0)?;
-            let callee = call.child_by_field_name("function")?;
-            (call.kind() == "call_expression"
-                && callee.kind() == "identifier"
-                && injectors.contains(node_str(callee, code)?)
-                && call.child_by_field_name("arguments")?.named_child_count() > 0)
-                .then_some((name, Field::Repository))
+            return Some((name, Field::Repository));
         }
-        _ => None,
+        if injection.common.get(callee) != Some(&"Inject")
+            || first.kind() != "identifier"
+            || args.next().is_some()
+        {
+            return None;
+        }
+        first
+    } else {
+        ty.filter(|ty| injection.metadata && ty.kind() == "type_identifier")?
+    };
+    let local = node_str(token, code)?;
+    super::js_http_context::nest_provides(class, local).then_some((name, Field::Provider(local)))
+}
+
+fn receiver_value<'t>(mut value: Node<'t>, code: &[u8]) -> Node<'t> {
+    loop {
+        value = unwrap_ts_expression_wrappers(value);
+        if value.kind() != "identifier" {
+            return value;
+        }
+        let Some(init) = node_str(value, code)
+            .and_then(|name| js_local_initializer(value, name, code))
+            .filter(|init| init.end_byte() <= value.start_byte())
+            .filter(|init| {
+                init.parent().and_then(|p| p.parent()).is_some_and(|decl| {
+                    decl.children(&mut decl.walk()).any(|n| n.kind() == "const")
+                })
+            })
+        else {
+            return value;
+        };
+        value = init;
     }
 }
-fn this_field<'a>(member: Node, code: &'a [u8]) -> Option<&'a str> {
-    if member.kind() != "member_expression"
-        || member.child_by_field_name("object")?.kind() != "this"
-    {
+
+fn this_member<'t, 'c>(
+    member: Node<'t>,
+    code: &'c [u8],
+    follow_alias: bool,
+) -> Option<(Node<'t>, Option<&'c str>)> {
+    let member = unwrap_ts_expression_wrappers(member);
+    let field = match member.kind() {
+        "member_expression" => node_str(member.child_by_field_name("property")?, code),
+        "subscript_expression" => {
+            super::js_host_guard::string_literal(member.child_by_field_name("index")?, code)
+        }
+        _ => return None,
+    };
+    let object = member.child_by_field_name("object")?;
+    let object = if follow_alias {
+        receiver_value(object, code)
+    } else {
+        unwrap_ts_expression_wrappers(object)
+    };
+    if object.kind() != "this" {
         return None;
     }
-    let field = member.child_by_field_name("property")?;
-    (field.kind() == "property_identifier")
-        .then(|| node_str(field, code))
-        .flatten()
+    Some((instance_body(object)?, field))
 }
 
 fn class_fields<'a>(
     class: Node,
     code: &'a [u8],
-    types: &HashSet<&str>,
-    injectors: &HashSet<&str>,
+    injection: &Injection,
 ) -> Option<(usize, HashMap<&'a str, Field<'a>>)> {
     if class.kind() != "class_declaration" || class.child_by_field_name("type_parameters").is_some()
     {
@@ -97,7 +159,7 @@ fn class_fields<'a>(
     }
     let mut fields: HashMap<_, _> = params
         .named_children(&mut params.walk())
-        .filter_map(|p| declared_field(p, code, types, injectors, class.start_byte()))
+        .filter_map(|p| declared_field(p, code, injection, class.start_byte()))
         .collect();
     if fields.is_empty() {
         return None;
@@ -105,11 +167,14 @@ fn class_fields<'a>(
     let mut nodes = vec![body];
     while let Some(n) = nodes.pop() {
         let target = match n.kind() {
-            "assignment_expression" | "augmented_assignment_expression" => {
+            "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
                 n.child_by_field_name("left")
             }
             "update_expression" => n.child_by_field_name("argument"),
-            "public_field_definition" | "method_definition" => {
+            "public_field_definition" | "method_definition"
+                if n.parent() == Some(body)
+                    && !n.children(&mut n.walk()).any(|n| n.kind() == "static") =>
+            {
                 if let Some(name) = n
                     .child_by_field_name("name")
                     .and_then(|k| node_str(k, code))
@@ -120,16 +185,14 @@ fn class_fields<'a>(
             }
             _ => None,
         };
-        if let Some(target) = target {
-            if let Some(field) = this_field(target, code) {
-                fields.remove(field);
-            }
-            if target.kind() == "subscript_expression"
-                && target
-                    .child_by_field_name("object")
-                    .is_some_and(|o| o.kind() == "this")
-            {
-                return None;
+        if let Some((owner, field)) = target.and_then(|t| this_member(t, code, true))
+            && owner == body
+        {
+            match field {
+                Some(field) => {
+                    fields.remove(field);
+                }
+                None => return None,
             }
         }
         nodes.extend(n.named_children(&mut n.walk()));
@@ -143,8 +206,12 @@ fn member_field<'a>(call: Node, code: &'a [u8]) -> Option<(usize, &'a str, &'a s
         return None;
     }
     let name = node_str(method.child_by_field_name("property")?, code)?;
-    let field = this_field(method.child_by_field_name("object")?, code)?;
-    let mut owner = call.parent()?;
+    let (body, field) = this_member(method.child_by_field_name("object")?, code, false)?;
+    Some((body.start_byte(), field?, name))
+}
+
+fn instance_body(receiver: Node) -> Option<Node> {
+    let mut owner = receiver.parent()?;
     loop {
         match owner.kind() {
             "method_definition" => {
@@ -156,7 +223,7 @@ fn member_field<'a>(call: Node, code: &'a [u8]) -> Option<(usize, &'a str, &'a s
                 {
                     return None;
                 }
-                return Some((class_body.start_byte(), field, name));
+                return Some(class_body);
             }
             "function_declaration"
             | "function_expression"
@@ -174,6 +241,7 @@ pub(crate) fn mark(
     lang: &str,
     code: &[u8],
     imports: &[ImportBinding],
+    metadata: bool,
 ) {
     let root = tree.root_node();
     if root.has_error() {
@@ -203,6 +271,12 @@ pub(crate) fn mark(
             _ => {}
         }
     }
+    let injection = Injection {
+        repositories: types,
+        repository_decorators: injectors,
+        common: named_imports(root, code, "@nestjs/common"),
+        metadata,
+    };
     let fields: HashMap<_, _> = root
         .named_children(&mut root.walk())
         .filter_map(|item| {
@@ -211,7 +285,7 @@ pub(crate) fn mark(
             } else {
                 item
             };
-            class_fields(class, code, &types, &injectors)
+            class_fields(class, code, &injection)
         })
         .collect();
     if fields.is_empty() {

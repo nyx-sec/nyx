@@ -171,6 +171,7 @@ impl<'a> ParsedFile<'a> {
                         source.lang_slug,
                         source.bytes,
                         &bindings,
+                        graph.emits_provider_metadata(source.path),
                     );
                 }
                 graph.record_imports_for_file(source.path.to_path_buf(), bindings.clone());
