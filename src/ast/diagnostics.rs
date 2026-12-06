@@ -184,8 +184,40 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
+    // A render reads state through a synthetic entry parameter. Its persisted origin
+    // points back to the value written by the effect in this same file.
+    let state_origin = if cfg!(feature = "dynamic") {
+        None
+    } else {
+        finding
+            .flow_steps
+            .get(1)
+            .and_then(|step| cfg_graph.node_weight(step.cfg_node))
+            .filter(|read| read.cross_body_operand == crate::cfg::CrossBodyOperand::StateRead)
+            .and(finding.source_span)
+    };
+    let state_source_name = state_origin.and_then(|byte| {
+        let leaf = tree
+            .root_node()
+            .named_descendant_for_byte_range(byte, byte)?;
+        let member = std::iter::successors(Some(leaf), |n| n.parent())
+            .take_while(|n| n.start_byte() == byte)
+            .filter(|n| n.kind() == "member_expression")
+            .last();
+        let expr = member.or_else(|| match leaf.kind() {
+            "identifier" | "subscript_expression" => Some(leaf),
+            "lexical_declaration" | "variable_declaration" => {
+                leaf.named_child(0)?.child_by_field_name("value")
+            }
+            _ => None,
+        })?;
+        expr.utf8_text(src).ok()
+    });
     let member_source_byte = request_member_source_byte(lang, finding, cfg_graph, tree, src);
-    let source_point = byte_offset_to_point(tree, member_source_byte.unwrap_or(source_byte));
+    let source_point = byte_offset_to_point(
+        tree,
+        state_origin.or(member_source_byte).unwrap_or(source_byte),
+    );
 
     // Prefer the source CFG node's callee string when it's a call expression
     // (e.g. `os.getenv("X")`). For property-access sources like
@@ -210,8 +242,9 @@ pub(super) fn build_taint_diag(
             String::from_utf8_lossy(&rest[..end]).trim().to_string()
         })
         .filter(|t| !t.is_empty());
-    let source_callee = inline_source_callee
-        .as_deref()
+    let source_callee = state_source_name
+        .or_else(|| state_origin.and_then(|_| finding.flow_steps.get(1)?.var_name.as_deref()))
+        .or(inline_source_callee.as_deref())
         .or_else(|| source_info.and_then(|i| i.call.callee.as_deref()))
         .map(sanitize_desc)
         .or_else(|| {
@@ -335,8 +368,10 @@ pub(super) fn build_taint_diag(
         .enumerate()
         .map(|(i, raw)| {
             let member_read = member_source_byte.filter(|_| i == 0);
-            let step_byte =
-                member_read.unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
+            let state_write = state_origin.filter(|_| i == 0);
+            let step_byte = state_write
+                .or(member_read)
+                .unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
             let point = byte_offset_to_point(tree, step_byte);
             let snippet = extract_line_snippet(src, step_byte);
             let info = &cfg_graph[raw.cfg_node];
@@ -348,7 +383,7 @@ pub(super) fn build_taint_diag(
                     .call
                     .callee_span
                     .is_some_and(|(start, end)| start < info.ast.span.0 || end > info.ast.span.1);
-            let (function, kind) = if writer {
+            let (function, kind) = if writer || state_write.is_some() {
                 let origin = tree
                     .root_node()
                     .named_descendant_for_byte_range(step_byte, step_byte);
@@ -385,7 +420,11 @@ pub(super) fn build_taint_diag(
                 line: (point.row + 1) as u32,
                 col: (point.column + 1) as u32,
                 snippet,
-                variable: raw.var_name.clone(),
+                variable: if state_write.is_some() {
+                    state_source_name.map(str::to_owned)
+                } else {
+                    raw.var_name.clone()
+                },
                 callee,
                 function,
                 is_cross_file: false,

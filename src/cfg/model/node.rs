@@ -181,12 +181,22 @@ pub(crate) struct JsRecordRead {
     pub(crate) inputs: Vec<JsRecordInput>,
 }
 
+/// Named SSA values shared between function bodies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CrossBodyOperand {
+    #[default]
+    None,
+    Export,
+    StateRead,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NodeInfo {
     #[serde(skip)]
     pub(crate) js_record_read: Option<Box<JsRecordRead>>,
+    /// A named value read by another body through a lexical seed or a field summary.
     #[serde(skip)]
-    pub(crate) js_record_operand: bool,
+    pub(crate) cross_body_operand: CrossBodyOperand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) if_arms: Option<Box<IfArms>>,
     pub kind: StmtKind,

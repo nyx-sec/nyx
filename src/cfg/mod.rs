@@ -81,6 +81,8 @@ mod js_http_route_proof;
 pub(crate) use js_http_route_proof::h3::SOURCE as H3_QUERY_SOURCE;
 mod js_object_projection;
 mod js_package_calls;
+#[cfg(not(feature = "dynamic"))]
+mod js_react_state;
 mod js_returned_records;
 mod js_template_compilers;
 #[doc(hidden)]
@@ -275,7 +277,7 @@ pub use model::node::{
     MatchGuardBindings, MembershipLookup, NodeInfo, PassedPointer, PointerReads, PythonLdapSearch,
     PythonValue, RhsShape, StmtKind,
 };
-pub(crate) use model::node::{JsRecordInput, JsRecordRead};
+pub(crate) use model::node::{CrossBodyOperand, JsRecordInput, JsRecordRead};
 pub use model::taint::{GateFilter, RhsArraySlot, RhsObjectLiteral, RhsObjectSlot, TaintMeta};
 pub(crate) use summaries::export_summaries;
 

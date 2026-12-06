@@ -143,7 +143,8 @@ fn is_dead(inst: &SsaInst, use_counts: &HashMap<SsaValue, usize>, cfg: &Cfg) -> 
 
     // Never remove instructions whose CFG node has Sink, Source, or Sanitizer labels
     !cfg.node_weight(inst.cfg_node).is_some_and(|info| {
-        (info.js_record_operand && inst.var_name == info.taint.defines)
+        (info.cross_body_operand == crate::cfg::CrossBodyOperand::Export
+            && inst.var_name == info.taint.defines)
             || info.taint.labels.iter().any(|l| {
                 matches!(
                     l,
