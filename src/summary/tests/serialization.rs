@@ -301,6 +301,7 @@ fn mixed_callee_form_deserializes() {
 fn sink_site_serde_round_trip_solo() {
     let site = SinkSite {
         file_rel: "src/auth/token.rs".into(),
+        package_prefix_len: 0,
         line: 42,
         col: 9,
         snippet: "Command::new(\"sh\").arg(cmd).status()".into(),
@@ -333,6 +334,7 @@ fn ssa_summary_serde_round_trip_with_sink_sites() {
     use smallvec::smallvec;
     let site_a = SinkSite {
         file_rel: "db.py".into(),
+        package_prefix_len: 0,
         line: 10,
         col: 4,
         snippet: "cursor.execute(sql)".into(),
@@ -341,6 +343,7 @@ fn ssa_summary_serde_round_trip_with_sink_sites() {
     };
     let site_b = SinkSite {
         file_rel: "exec.py".into(),
+        package_prefix_len: 0,
         line: 33,
         col: 12,
         snippet: "subprocess.call(cmd, shell=True)".into(),

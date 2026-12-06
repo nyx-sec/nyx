@@ -1514,10 +1514,22 @@ fn resolve_callee_steps(
     // same qualified-first policy as the global resolver.
     if let Some(key) = local_key.as_ref() {
         if let Some(ls) = transfer.local_summaries.get(key) {
+            // A recursive call cannot establish its own property-key flow.
+            // The direct write supplies parameter evidence during SSA extraction.
+            let sink_caps = if transfer.recording_summary
+                && matches!(transfer.lang, Lang::JavaScript | Lang::TypeScript)
+                && callee == caller_func
+                && key.name == caller_func
+                && ls.tainted_sink_params.is_empty()
+            {
+                ls.sink_caps - Cap::PROTOTYPE_POLLUTION
+            } else {
+                ls.sink_caps
+            };
             let mut resolved = ResolvedSummary {
                 source_caps: ls.source_caps,
                 sanitizer_caps: ls.sanitizer_caps,
-                sink_caps: ls.sink_caps,
+                sink_caps,
                 param_to_sink: ls
                     .tainted_sink_params
                     .iter()

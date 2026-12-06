@@ -711,6 +711,7 @@ fn merge_unions_sink_sites_with_dedup() {
 
     let site_a = SinkSite {
         file_rel: "svc.py".into(),
+        package_prefix_len: 0,
         line: 10,
         col: 1,
         snippet: "execute(sql)".into(),
@@ -719,6 +720,7 @@ fn merge_unions_sink_sites_with_dedup() {
     };
     let site_b = SinkSite {
         file_rel: "svc.py".into(),
+        package_prefix_len: 0,
         line: 20,
         col: 4,
         snippet: "os.system(cmd)".into(),

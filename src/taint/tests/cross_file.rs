@@ -230,6 +230,7 @@ fn cross_file_sink_finding_carries_primary_location() {
     // Summary: param 0 (`cmd`) flows to a shell-exec sink at file_a.rs:42:5.
     let sink_site = SinkSite {
         file_rel: "file_a.rs".into(),
+        package_prefix_len: 0,
         line: 42,
         col: 5,
         snippet: "Command::new(\"sh\").arg(cmd).status().unwrap();".into(),

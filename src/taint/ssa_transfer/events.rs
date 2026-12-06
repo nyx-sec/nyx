@@ -468,7 +468,7 @@ pub fn ssa_events_to_findings(
                 None
             } else {
                 Some(crate::taint::SinkLocation {
-                    file_rel: s.file_rel.clone(),
+                    file_rel: s.diagnostic_path().to_owned(),
                     line: s.line,
                     col: s.col,
                     snippet: s.snippet.clone(),
