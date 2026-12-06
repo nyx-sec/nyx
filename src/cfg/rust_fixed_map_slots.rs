@@ -74,6 +74,61 @@ fn mentions_except(
     Some(found)
 }
 
+fn within(node: Node, scope: Node) -> bool {
+    node.start_byte() >= scope.start_byte() && node.end_byte() <= scope.end_byte()
+}
+
+fn mentions_map(node: Node, binding: &str, code: &[u8], budget: &mut usize) -> Option<bool> {
+    // A shorthand field binds a new local. Only a pattern in the surrounding
+    // block can replace the map that the later lookup reads.
+    let pattern = node.child_by_field_name("pattern");
+    mentions_except(node, binding, code, budget, |id| {
+        id.fkind() == "shorthand_field_identifier"
+            && !(node.fkind() == "let_declaration" && pattern.is_some_and(|p| within(id, p)))
+    })
+}
+
+// A copy of the reference can be replaced through a mutable alias. The CFG
+// may still see its original definition when a later call reads the copy.
+// Refine only calls that consume the bound value and discard their result.
+fn discarded_argument(mut value: Node, code: &[u8]) -> Option<bool> {
+    for _ in 0..8 {
+        let parent = value.parent()?;
+        match parent.fkind() {
+            "reference_expression" | "parenthesized_expression" => value = parent,
+            "field_expression" if parent.child_by_field_name("value") == Some(value) => {
+                let call = parent.parent()?;
+                let (receiver, _, args) = method(call, code)?;
+                if receiver != value || children(args).next().is_some() {
+                    return None;
+                }
+                value = call;
+            }
+            "arguments" => {
+                let call = parent.parent()?;
+                let target = call.child_by_field_name("function")?;
+                let stmt = call.parent()?;
+                if call.fkind() != "call_expression"
+                    || !matches!(target.fkind(), "identifier" | "scoped_identifier")
+                    || children(parent).nth(1).is_some()
+                {
+                    return None;
+                }
+                return Some(match stmt.fkind() {
+                    "let_declaration" => {
+                        stmt.child_by_field_name("value") == Some(call)
+                            && stmt.child_by_field_name("pattern")?.fkind() == "_"
+                    }
+                    "expression_statement" => true,
+                    _ => false,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 // The CFG keys definitions by name. Only refine an if-let binding when all
 // its other occurrences are reads in the matching branch. In particular an
 // outer binding used by the else branch or after the if keeps its own flow.
@@ -96,18 +151,8 @@ fn condition_binding_is_scoped(expr: Node, func: Node, defines: &str, code: &[u8
         return None;
     }
     let body = expr.child_by_field_name("consequence")?;
-    let allowed = |n: Node| {
-        n == bound
-            || n.start_byte() >= body.start_byte()
-                && n.end_byte() <= body.end_byte()
-                && n.parent().is_some_and(|p| {
-                    p.fkind() == "arguments"
-                        || matches!(
-                            p.fkind(),
-                            "reference_expression" | "field_expression" | "let_declaration"
-                        ) && p.child_by_field_name("value") == Some(n)
-                })
-    };
+    let allowed =
+        |n: Node| n == bound || within(n, body) && discarded_argument(n, code) == Some(true);
     Some(!mentions_except(func, defines, code, &mut 1024, allowed)?)
 }
 
@@ -213,7 +258,7 @@ pub(super) fn binding_reads_literal<'a>(
             }
             return Some(value);
         }
-        if !mentions_except(prior, binding, code, &mut budget, |_| false)? {
+        if !mentions_map(prior, binding, code, &mut budget)? {
             continue;
         }
         if prior.fkind() != "expression_statement" {
@@ -227,7 +272,7 @@ pub(super) fn binding_reads_literal<'a>(
             || node_str(target, code)? != binding
             || insert != "insert"
             || operands.next().is_some()
-            || mentions_except(value, binding, code, &mut budget, |_| false)?
+            || mentions_map(value, binding, code, &mut budget)?
         {
             return None;
         }

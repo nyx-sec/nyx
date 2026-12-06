@@ -612,6 +612,51 @@ fn rust_map_if_let_preserves_unproven_bindings() {
 }
 
 #[test]
+fn rust_map_if_let_preserves_writes_through_a_copied_reference() {
+    let body = RUST_MAP_CONDITION.replace(
+        "let _ = std::fs::read_to_string(entry);",
+        r#"let mut held = entry;
+        let alias = &mut held;
+        *alias = &user;
+        let _ = std::fs::read_to_string(held);"#,
+    );
+    assert_eq!(
+        lang_taint_sink_lines(&rust_fixture("", &body), "rust"),
+        [11]
+    );
+}
+
+#[test]
+fn rust_map_shorthand_bindings_follow_their_scope() {
+    let fixture = |between: &str| {
+        let body = format!(
+            r#"    let mut catalog = HashMap::new();
+    catalog.insert("form", user.clone());
+    catalog.insert("guide", "guide.txt".to_string());
+    {between}
+    let entry = catalog.get("guide").unwrap();
+    let _ = std::fs::read_to_string(entry);
+"#
+        );
+        format!(
+            "{}struct Tag {{ catalog: u32 }}\nstruct Record {{ catalog: HashMap<&'static str, String> }}\n",
+            rust_fixture("", &body)
+        )
+    };
+    for unrelated in [
+        "{ let Tag { catalog } = Tag { catalog: 1 }; }",
+        "let _ = match (Tag { catalog: 1 }) { Tag { catalog } => 1 };",
+    ] {
+        assert_taint_clean("rust", &fixture(unrelated));
+    }
+    let rebound = r#"let mut incoming = HashMap::new();
+    incoming.insert("guide", user);
+    let record = Record { catalog: incoming };
+    let Record { catalog } = record;"#;
+    assert_taint_fires("rust", &fixture(rebound));
+}
+
+#[test]
 fn rust_map_inline_source_under_other_key_is_clean() {
     let src = "use std::collections::BTreeMap;\npub fn h(headers: &http::HeaderMap) {\n    let mut m: BTreeMap<&str, String> = BTreeMap::new();\n    m.insert(\"name\", headers.get(\"f\").unwrap().to_str().unwrap().to_string());\n    m.insert(\"cfg\", \"/srv/app.toml\".to_string());\n    let p = m.get(\"cfg\").unwrap();\n    let _ = std::fs::read_to_string(p);\n}\n";
     assert_taint_clean("rust", src);
