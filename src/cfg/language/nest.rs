@@ -688,10 +688,41 @@ fn string_response_operand(node: Node) -> bool {
                 .any(string_response_operand))
 }
 
+// A fallback may make a response constant on the arm where its input is
+// absent. Only project the input out of an unconditional, straight-line
+// return where no other part of the expression reads or changes it.
+fn html_fallback_input<'t>(expr: Node<'t>, code: &[u8]) -> Option<Node<'t>> {
+    let right = conditions::unwrap_parens(expr.child_by_field_name("right")?);
+    if right.fkind() != "string" {
+        return None;
+    }
+    let left = conditions::unwrap_parens(expr.child_by_field_name("left")?);
+    let ret = std::iter::successors(expr.parent(), |n| n.parent())
+        .find(|n| n.fkind() == "return_statement")?;
+    let body = ret.parent()?;
+    let first = body
+        .named_children(&mut body.walk())
+        .find(|n| !n.is_extra());
+    (body.parent()?.fkind() == "method_definition"
+        && first == Some(ret)
+        && lower::sink_labels::runs_unconditionally(ret, expr)
+        && literals::js_has_single_read(left, ret, code))
+    .then_some(left)
+}
+
 fn collect_html_uses(expr: Node, code: &[u8], out: &mut Vec<String>, object_fields: bool) {
     match expr.fkind() {
         "identifier" | "shorthand_property_identifier" => out.extend(text_of(expr, code)),
         "member_expression" => out.extend(member_expr_text(expr, code)),
+        "binary_expression"
+            if expr
+                .child_by_field_name("operator")
+                .is_some_and(|op| matches!(op.fkind(), "||" | "??")) =>
+        {
+            if let Some(input) = html_fallback_input(expr, code) {
+                out.extend(text_of(input, code));
+            }
+        }
         "binary_expression"
             if expr
                 .child_by_field_name("operator")

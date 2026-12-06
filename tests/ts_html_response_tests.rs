@@ -429,6 +429,26 @@ fn nest_implicit_html_requires_a_managed_string_and_express_bootstrap() {
     @Read() join(@Input('label') label: string) {
         return 'Page ' + label; // html sink
     }
+    @Read() blank(@Input('label') label: string) {
+        return `Page ${label || 'unknown'}`; // html sink
+    }
+    @Read() missing(@Input('label') label: string) {
+        return `Page ${label ?? ('unknown')}`; // html sink
+    }
+    @Read() guarded(@Input('label') label: string) {
+        if (!label) return `Page ${label || 'unknown'}`;
+        return 'published';
+    }
+    @Read() early(@Input('label') label: string) {
+        if (label != null) return 'published';
+        return `Page ${label ?? 'unknown'}`;
+    }
+    @Read() fixedFirst(@Input('label') label: string) {
+        return `Page ${'published' || label}`;
+    }
+    @Read() predicate(@Input('label') label: string) {
+        return `Page ${(label === 'one') || 'unknown'}`;
+    }
     @Read() conditional(@Input('label') label: string) {
         return label === 'other' ? 'Hello ' + label : 'Hi'; // html sink
     }
