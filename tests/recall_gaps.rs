@@ -836,6 +836,23 @@ fn orm_builders() {
         );
     }
 
+    let injected = "sqli_nest_injected_repository.ts";
+    let sql_lines: std::collections::BTreeSet<_> = findings
+        .iter()
+        .filter(|f| {
+            f.path.ends_with(injected)
+                && f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+        })
+        .map(|f| f.line)
+        .collect();
+    if cfg!(feature = "dynamic") {
+        assert!(sql_lines.is_empty());
+    } else {
+        assert_eq!(sql_lines, std::collections::BTreeSet::from([10]));
+    }
+
     let negatives = [
         "sqli_typeorm_safe_parameterized.ts",
         "sqli_no_orm_import_safe.ts",
@@ -1753,4 +1770,71 @@ fn baseline_loads() {
         map.len(),
         distinct
     );
+}
+
+#[test]
+fn nest_query_uses_the_provider_registered_for_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write(
+        "package.json",
+        r#"{"name":"record-catalog","dependencies":{"@nestjs/platform-express":"^11"}}"#,
+    );
+    write(
+        "routes.ts",
+        r#"
+import { Controller, Get, Query } from '@nestjs/common';
+import { Archive as Catalog } from './store';
+@Controller() export class Pages {
+    constructor(private catalog: Catalog) {}
+    @Get() search(@Query('order') value = '') { return this.catalog.search(value); }
+}"#,
+    );
+    let store = r#"import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import type { Repository } from 'typeorm';
+class Record {}
+@Injectable() export class Archive {
+    constructor(@InjectRepository(Record) private records: Repository<Record>) {}
+    search(key: string) {
+        return this.records.query("select title from records order by " + key);
+    }
+}"#;
+    write("store.ts", store);
+    write("unrelated.ts", store);
+    for (registered, active) in [
+        ("Archive", true),
+        ("{provide: Archive, useValue: {search: () => []}}", false),
+    ] {
+        write(
+            "main.ts",
+            &format!(
+                r#"
+import {{Module}} from '@nestjs/common';
+import {{NestFactory}} from '@nestjs/core';
+import {{Archive}} from './store';
+import {{Pages}} from './routes';
+@Module({{controllers: [Pages], providers: [{registered}]}}) class Root {{}}
+NestFactory.create(Root);"#
+            ),
+        );
+        let findings =
+            common::scan_fixture_dir(dir.path(), nyx_scanner::utils::config::AnalysisMode::Full);
+        let sql_sources: std::collections::BTreeSet<_> = findings
+            .iter()
+            .filter(|f| {
+                f.evidence
+                    .as_ref()
+                    .is_some_and(|e| e.sink_caps & Cap::SQL_QUERY.bits() != 0)
+                    && f.id.starts_with("taint-unsanitised-flow")
+            })
+            .map(|f| (f.path.rsplit('/').next().unwrap(), f.line))
+            .collect();
+        let expected = if active && !cfg!(feature = "dynamic") {
+            std::collections::BTreeSet::from([("record-catalog::store.ts", 8)])
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        assert_eq!(sql_sources, expected, "provider registration {registered}");
+    }
 }

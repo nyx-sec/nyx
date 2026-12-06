@@ -11,6 +11,8 @@ use tree_sitter::Node;
 struct Module {
     imports: Vec<String>,
     controllers: Vec<String>,
+    #[cfg(not(feature = "dynamic"))]
+    providers: Vec<String>,
 }
 
 #[derive(Default)]
@@ -19,6 +21,8 @@ pub(in crate::cfg) struct NestFile {
     roots: Vec<String>,
     modules: HashMap<String, Module>,
     controllers: HashMap<String, usize>,
+    #[cfg(not(feature = "dynamic"))]
+    providers: HashSet<String>,
     imports: HashMap<String, (PathBuf, String)>,
     exports: HashMap<String, String>,
 }
@@ -27,6 +31,8 @@ pub(in crate::cfg) struct NestFile {
 pub(in crate::cfg) struct NestControllers {
     pub(in crate::cfg) local_common: bool,
     pub(in crate::cfg) express: BTreeSet<usize>,
+    #[cfg(not(feature = "dynamic"))]
+    pub(in crate::cfg) providers: BTreeMap<usize, BTreeSet<String>>,
 }
 
 fn nodes(n: Node) -> impl Iterator<Item = Node> {
@@ -57,6 +63,8 @@ fn registered_module(call: Node, code: &[u8]) -> Option<Module> {
         let items = match name {
             "controllers" => &mut module.controllers,
             "imports" => &mut module.imports,
+            #[cfg(not(feature = "dynamic"))]
+            "providers" => &mut module.providers,
             _ => continue,
         };
         items.clear();
@@ -64,6 +72,11 @@ fn registered_module(call: Node, code: &[u8]) -> Option<Module> {
             .child_by_field_name("value")
             .filter(|n| n.fkind() == "array")
         {
+            // A factory, alias or spread may override a class registration.
+            #[cfg(not(feature = "dynamic"))]
+            if name == "providers" && nodes(arr).any(|item| item.fkind() != "identifier") {
+                continue;
+            }
             items.extend(
                 nodes(arr)
                     .filter(|n| n.fkind() == "identifier")
@@ -283,6 +296,10 @@ pub(in crate::cfg) fn project_file(
                                 file.modules.insert(name.to_owned(), m);
                             }
                         }
+                        #[cfg(not(feature = "dynamic"))]
+                        Some(("Injectable", _)) => {
+                            file.providers.insert(name.to_owned());
+                        }
                         Some(("Controller", _)) => {
                             file.controllers.insert(name.to_owned(), class.start_byte());
                         }
@@ -303,7 +320,15 @@ pub(in crate::cfg) fn project_file(
             }
         }
     }
-    if file.roots.is_empty() && file.modules.is_empty() && file.controllers.is_empty() {
+    #[cfg(not(feature = "dynamic"))]
+    let has_providers = !file.providers.is_empty();
+    #[cfg(feature = "dynamic")]
+    let has_providers = false;
+    if file.roots.is_empty()
+        && file.modules.is_empty()
+        && file.controllers.is_empty()
+        && !has_providers
+    {
         return None;
     }
     for binding in crate::resolve::walk_js_root_imports(root, code) {
@@ -357,15 +382,43 @@ pub(in crate::cfg) fn express_controllers<'a>(
             continue;
         };
         pending.extend(module.imports.iter().filter_map(|name| resolve(path, name)));
+        #[cfg(not(feature = "dynamic"))]
+        let providers: HashSet<_> = module
+            .providers
+            .iter()
+            .filter_map(|name| resolve(path, name))
+            .filter(|(target, class)| {
+                files
+                    .get(*target)
+                    .is_some_and(|f| f.providers.contains(*class))
+            })
+            .collect();
         for (path, name) in module
             .controllers
             .iter()
             .filter_map(|name| resolve(path, name))
         {
             if let Some(&start) = files.get(path).and_then(|f| f.controllers.get(name)) {
-                Arc::make_mut(controllers.entry(path.clone()).or_default())
-                    .express
-                    .insert(start);
+                let contract = Arc::make_mut(controllers.entry(path.clone()).or_default());
+                contract.express.insert(start);
+                #[cfg(not(feature = "dynamic"))]
+                {
+                    // Keep only tokens bound by every module registering this controller.
+                    let locals: BTreeSet<_> = files[path]
+                        .imports
+                        .keys()
+                        .filter(|local| {
+                            resolve(path, local)
+                                .is_some_and(|provider| providers.contains(&provider))
+                        })
+                        .cloned()
+                        .collect();
+                    contract
+                        .providers
+                        .entry(start)
+                        .and_modify(|old| old.retain(|name| locals.contains(name)))
+                        .or_insert(locals);
+                }
             }
         }
     }

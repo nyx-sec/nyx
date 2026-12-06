@@ -95,6 +95,16 @@ pub(super) fn nest_common() -> bool {
     NEST_CONTROLLERS.with_borrow(|classes| classes.as_ref().is_none_or(|items| !items.local_common))
 }
 
+#[cfg(not(feature = "dynamic"))]
+pub(super) fn nest_provides(class_start: usize, local: &str) -> bool {
+    NEST_CONTROLLERS.with_borrow(|classes| {
+        classes
+            .as_ref()
+            .and_then(|classes| classes.providers.get(&class_start))
+            .is_some_and(|tokens| tokens.contains(local))
+    })
+}
+
 pub(super) fn nest_express(class_start: usize) -> bool {
     NEST_CONTROLLERS.with_borrow(|classes| {
         classes
