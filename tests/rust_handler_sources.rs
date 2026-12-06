@@ -1414,7 +1414,7 @@ impl RouteReply {
     let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
     std::fs::write(
         src.join("lib.rs"),
-        format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted;"),
+        format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted; mod desk {{ mod model; mod nested; #[cfg(any())] mod inactive; }}"),
     )
     .unwrap();
     for (name, decision) in [
@@ -1433,6 +1433,16 @@ impl RouteReply {
         )
         .unwrap();
     }
+    let desk = src.join("desk");
+    std::fs::create_dir(&desk).unwrap();
+    std::fs::write(desk.join("model.rs"), response).unwrap();
+    for file in ["nested.rs", "inactive.rs"] {
+        std::fs::write(
+            desk.join(file),
+            handler.replace("RouteReply", "super::model::RouteReply"),
+        )
+        .unwrap();
+    }
     let paths: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
         .into_iter()
         .filter(|d| d.id == "rs.auth.unreachable_denial")
@@ -1446,7 +1456,7 @@ impl RouteReply {
     let expected = if cfg!(feature = "dynamic") {
         BTreeSet::new()
     } else {
-        BTreeSet::from(["active.rs".into(), "ordinary.rs".into()])
+        BTreeSet::from(["active.rs".into(), "ordinary.rs".into(), "nested.rs".into()])
     };
     assert_eq!(paths, expected);
 }
