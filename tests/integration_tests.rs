@@ -2723,7 +2723,7 @@ fn c_string_length_overflow_and_safe_twins() {
     );
     let copies = ["c.memory.strcpy", "c.memory.strcat"];
     assert!(reported("copy_fits.c", &copies).is_empty());
-    for name in ["branch_copy.c", "branch_copy.cpp"] {
+    for name in ["branch_copy.c", "branch_copy.cpp", "branch_translation.c"] {
         assert_eq!(
             reported(
                 name,

@@ -61,3 +61,41 @@ void copy_unconfirmed_source(const char *external, bool external_source) {
         memcpy(token, "tan", 4);
     strcpy(copy, source); /* KEEP */
 }
+
+void change_character(char &);
+
+void referenced_terminator() {
+    char label[] = "south";
+    char copy[3];
+    if (true) label[1] = 0;
+    change_character(label[1]);
+    strcpy(copy, label); /* KEEP */
+}
+
+void conditional_element(bool first) {
+    char label[] = "south";
+    char copy[3];
+    if (true) label[1] = 0;
+    (first ? label[1] : label[2]) = 'a';
+    strcpy(copy, label); /* KEEP */
+}
+
+struct Token {};
+bool operator==(char *, Token);
+void operator+=(char &, Token);
+
+void compared_buffer() {
+    char label[] = "south";
+    char copy[3];
+    if (true) label[1] = 0;
+    label == Token{};
+    strcpy(copy, label); /* KEEP */
+}
+
+void overloaded_assignment() {
+    char label[] = "south";
+    char copy[3];
+    if (true) label[1] = 0;
+    label[3] += Token{};
+    strcpy(copy, label); /* KEEP */
+}

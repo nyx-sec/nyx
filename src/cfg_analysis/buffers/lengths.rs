@@ -27,6 +27,7 @@ use crate::abstract_interp::extent::{LengthFact, NulRange, Stored, Unit};
 use crate::cfg::{
     CStringLiteral, Cfg, EdgeKind, c_char_literal, c_define_string_literal, c_string_literal,
 };
+use crate::symbol::Lang;
 use petgraph::Direction;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
@@ -164,6 +165,7 @@ struct Solved<'t> {
 #[derive(Clone, Copy)]
 pub(super) struct Scope<'a, 't, 'c> {
     pub syn: &'a FnSyntax<'t, 'c>,
+    pub lang: Lang,
     pub cfg: &'a Cfg,
     pub entry: NodeIndex,
     pub root: Node<'t>,
@@ -885,7 +887,10 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
                 if matches!(
                     op,
                     Some("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||")
-                ) {
+                ) && (!sc.syn.literal_paths
+                    || sc.lang != Lang::Cpp
+                    || sc.syn.builtin_operand(p, sc.root, self, 0))
+                {
                     Role::Read
                 } else {
                     escape
@@ -893,7 +898,18 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             }
             "unary_expression" => Role::Read,
             "conditional_expression" if is("condition") => Role::Read,
-            "comma_expression" if is("left") => Role::Read,
+            "comma_expression" if is("left") => {
+                if sc.syn.literal_paths
+                    && sc.lang == Lang::Cpp
+                    && !p
+                        .child_by_field_name("right")
+                        .is_some_and(|r| sc.syn.builtin_operand(r, sc.root, self, 0))
+                {
+                    escape
+                } else {
+                    Role::Read
+                }
+            }
             "sizeof_expression"
             | "alignof_expression"
             | "decltype"
@@ -942,7 +958,15 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         match p.kind() {
             "assignment_expression" if is("left") => {
                 let op = p.child_by_field_name("operator").map(|o| self.text(o));
-                let value = match (op, p.child_by_field_name("right")) {
+                let rhs = p.child_by_field_name("right");
+                if sc.syn.literal_paths
+                    && sc.lang == Lang::Cpp
+                    && op != Some("=")
+                    && !rhs.is_some_and(|r| sc.syn.builtin_operand(r, sc.root, self, 0))
+                {
+                    return Role::Effect(p, Effect::Escape);
+                }
+                let value = match (op, rhs) {
                     (Some("="), Some(r)) => stored_value(r, self.code),
                     _ => Stored::Unknown,
                 };
@@ -957,6 +981,17 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
             {
                 Role::Effect(p, Effect::Escape)
             }
+            // A C++ element is an lvalue. A reference, an overloaded operator
+            // or a conditional lvalue can expose it to a later write.
+            _ if sc.syn.literal_paths && sc.lang == Lang::Cpp => match p.kind() {
+                "condition_clause"
+                | "unary_expression"
+                | "sizeof_expression"
+                | "alignof_expression"
+                | "expression_statement" => Role::Read,
+                "binary_expression" if sc.syn.builtin_operand(p, sc.root, self, 0) => Role::Read,
+                _ => Role::Effect(p, Effect::Escape),
+            },
             _ => Role::Read,
         }
     }
@@ -984,6 +1019,21 @@ impl<'a, 't, 'c> Lengths<'a, 't, 'c> {
         let Some(pos) = args.iter().position(|a| a.id() == arg.id()) else {
             return escape;
         };
+        // A variadic pointer can be the output of a %n conversion.
+        if sc.syn.literal_paths {
+            let format = match name {
+                "printf" | "wprintf" => Some(0),
+                "fprintf" | "fwprintf" | "sprintf" => Some(1),
+                "snprintf" | "swprintf" => Some(2),
+                _ => None,
+            };
+            if let Some(format) = format.filter(|f| pos > *f) {
+                let fmt = args[format];
+                if fmt.kind() != "string_literal" || self.text(fmt).contains(['n', '\\']) {
+                    return Role::Effect(call, Effect::Kill);
+                }
+            }
+        }
         if reads_only(name) {
             return Role::Read;
         }

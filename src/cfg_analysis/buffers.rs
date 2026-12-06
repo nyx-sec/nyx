@@ -654,11 +654,22 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
         self.has_storage_class(decl, &["static", "extern", "thread_local", "_Thread_local"])
     }
 
+    /// A selected branch proves byte counts only for the built-in character types.
+    /// A typedef can shadow a familiar type name, and other element sizes vary by target.
+    fn element_type(&self, spelling: &str) -> Option<Unit> {
+        if self.literal_paths && !matches!(spelling, "char" | "signed char" | "unsigned char") {
+            return None;
+        }
+        Some(Unit::of_type(spelling))
+    }
+
     fn shape(&self, d: LocalDecl<'t>) -> LocalShape {
         let Some(ty) = d.decl.child_by_field_name("type") else {
             return LocalShape::Other;
         };
-        let base = Unit::of_type(self.text(ty));
+        let Some(base) = self.element_type(self.text(ty)) else {
+            return LocalShape::Other;
+        };
         let mut decl = d.declarator;
         if decl.kind() == "init_declarator" {
             match decl.child_by_field_name("declarator") {
@@ -816,7 +827,7 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 };
             }
             return Some(Quantity::size(
-                Unit::of_type(self.text(ty)),
+                self.element_type(self.text(ty))?,
                 IntervalFact::exact(1),
             ));
         }
@@ -834,7 +845,7 @@ impl<'t, 'c> FnSyntax<'t, 'c> {
                 // type; its unit only compares against objects declared with
                 // that same element type.
                 None if !self.is_parameter(self.text(v)) => Some(Quantity::size(
-                    Unit::of_type(self.text(v)),
+                    self.element_type(self.text(v))?,
                     IntervalFact::exact(1),
                 )),
                 None => None,
@@ -1357,6 +1368,7 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
     fn scope(&self) -> Scope<'_, 't, 'c> {
         Scope {
             syn: &self.syn,
+            lang: self.hidden.lang,
             cfg: self.cfg,
             entry: self.entry,
             root: self.root,
@@ -1861,11 +1873,10 @@ impl<'a, 't, 'c> BodyFacts<'a, 't, 'c> {
                     .child_by_field_name("length")
                     .and_then(|l| self.syn.eval(l))
                     .filter(|q| q.unit.is_none());
-                match len {
-                    Some(q) => ExtentTransfer::Seed(ExtentFact::known(Size::new(
-                        Unit::of_type(self.syn.text(ty)),
-                        q.count,
-                    ))),
+                match len.zip(self.syn.element_type(self.syn.text(ty))) {
+                    Some((q, unit)) => {
+                        ExtentTransfer::Seed(ExtentFact::known(Size::new(unit, q.count)))
+                    }
                     None => top,
                 }
             }
@@ -2949,6 +2960,16 @@ fn literal_copy_branches(
         }
     }
     if skip.is_empty() {
+        return None;
+    }
+    // Translation can shorten a literal, splice a comment or introduce a directive.
+    if syn.code.windows(3).any(|w| {
+        w.starts_with(b"??")
+            && matches!(
+                w[2],
+                b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'
+            )
+    }) {
         return None;
     }
     // A switch label can enter an if arm without evaluating its condition.

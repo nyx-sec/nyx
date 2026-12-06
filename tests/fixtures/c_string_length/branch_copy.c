@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -91,4 +92,37 @@ void multiplied_capacity(void) {
     char output[65536U * 65536U + 4U];
     if (1) memcpy(token, "green", 6);
     strcpy(output, token); /* KEEP */
+}
+
+void count_output(void) {
+    char label[] = "south";
+    char copy[3];
+    if (1) label[0] = 0;
+    printf("x%hhn", (signed char *)label);
+    strcpy(copy, label); /* KEEP */
+}
+
+void printed_string(void) {
+    char label[] = "south";
+    char copy[3];
+    if (1) label[1] = 0;
+    printf("%s", label);
+    strcpy(copy, label);
+}
+
+void selected_byte_count(void) {
+    char label[8];
+    char *copy = malloc(sizeof(double) * 8192U);
+    if (!copy) return;
+    if (1) memcpy(label, "sun", 4);
+    strcpy(copy, label); /* KEEP */
+    free(copy);
+}
+
+void wider_alias(void) {
+    typedef unsigned short byte;
+    byte label[4] = { 16705, 16706, 0, 0 };
+    char copy[2];
+    if (1) label[1] = 0;
+    strcpy(copy, (const char *)label); /* KEEP */
 }
