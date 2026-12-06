@@ -168,3 +168,28 @@ app.get('/display', handle);
         }
     }
 }
+
+#[test]
+fn nested_local_callback_keeps_the_unguarded_redirect() {
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let source = r#"const app = require('express')();
+function value(cb) { function invoke() { return cb(); } return invoke(); }
+function route(req, res) {
+  const color = value(() => req.query.palette);
+  res.redirect(color);
+}
+app.get('/display', route);
+"#;
+    for ext in ["js", "ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(format!("route.{ext}")), source).unwrap();
+        let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|d| d.id == "cfg-unguarded-sink" && (d.line, d.col) == (5, 3)),
+            "{ext}: {findings:?}"
+        );
+    }
+}
