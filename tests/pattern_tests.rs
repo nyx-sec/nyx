@@ -2126,6 +2126,162 @@ fn rust_raw_slice_checks_the_backing_array() {
 }
 
 #[test]
+fn rust_raw_slice_checks_a_freshly_collected_byte_vector() {
+    let root = tempfile::tempdir().unwrap();
+    let vector = "let octets: Vec<u8> = (0..width).map(|i| i as u8).collect();";
+    let slice = |length: &str| {
+        format!("unsafe {{ core::slice::from_raw_parts(octets.as_ptr(), {length}); }}")
+    };
+    let extra = slice("width + 3");
+    let local = "let width: usize = requested;";
+    let cases = [
+        ("local_count", format!("{local} {vector} {extra}"), true),
+        ("parameter", format!("{vector} {extra}"), true),
+        (
+            "vector_length",
+            format!("{vector} {}", slice("1 + octets.len()")),
+            true,
+        ),
+        (
+            "turbofish",
+            format!(
+                "let octets = (0..width).map(|i| i as u8).collect::<Vec<u8>>(); {}",
+                slice("2 + width")
+            ),
+            true,
+        ),
+        ("exact", format!("{vector} {}", slice("width")), false),
+        (
+            "zero_increment",
+            format!("{vector} {}", slice("width + 0")),
+            false,
+        ),
+        (
+            "other_count",
+            format!("{vector} {}", slice("requested + 3")),
+            false,
+        ),
+        (
+            "overflow",
+            format!("{vector} {}", slice("width + 65536usize")),
+            false,
+        ),
+        (
+            "inclusive",
+            format!("{} {extra}", vector.replace("0..width", "0..=width")),
+            false,
+        ),
+        (
+            "different_cardinality",
+            format!(
+                "{} {extra}",
+                vector.replace(".collect()", ".chain([0; 4]).collect()")
+            ),
+            false,
+        ),
+        (
+            "changed_storage",
+            format!(
+                "{} octets.resize(width + 4, 0); {extra}",
+                vector.replace("let octets", "let mut octets")
+            ),
+            false,
+        ),
+        (
+            "changed_count",
+            format!(
+                "let mut width: usize = requested; {} {extra}",
+                vector.replace("|i| i as u8", "|_| { width = 0; 0 }")
+            ),
+            false,
+        ),
+        (
+            "nested_item",
+            format!(
+                "{vector} {}",
+                extra.replace("; }", "; const width: usize = 0; }")
+            ),
+            false,
+        ),
+        (
+            "custom_vec",
+            format!("use other::Vec; {local} {vector} {extra}"),
+            false,
+        ),
+        (
+            "method_import",
+            format!("use other::Collect; {local} {vector} {extra}"),
+            false,
+        ),
+        (
+            "other_pointee",
+            format!("let octets: Vec<()> = (0..width).map(|_| ()).collect(); {extra}"),
+            false,
+        ),
+    ];
+    for (label, body, _) in &cases {
+        std::fs::write(
+            root.path().join(format!("{label}.rs")),
+            format!("fn inspect(width: usize, requested: usize) {{ {body} }}"),
+        )
+        .unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+    for (label, _, expected) in cases {
+        assert_eq!(
+            findings.iter().any(|f| f.id == "rs.memory.raw_extent"
+                && Path::new(&f.path).file_stem().and_then(|s| s.to_str()) == Some(label)),
+            expected && !cfg!(feature = "dynamic"),
+            "{label}"
+        );
+    }
+}
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn rust_collected_extent_checks_the_slice_modules_crate() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest =
+        "[package]\nname='frames'\nversion='0.1.0'\nedition='2015'\n[lib]\npath='lib.rs'\n";
+    let source = "use core::slice;
+        pub fn inspect(count: usize) {
+            let bytes: Vec<u8> = (0..count).map(|_| 0).collect();
+            unsafe { slice::from_raw_parts(bytes.as_ptr(), count + 1); }
+        }";
+    std::fs::write(root.path().join("view.rs"), source).unwrap();
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    for (entry, dependencies, expected) in [
+        ("extern crate core; mod view;", "", true),
+        (
+            "mod core { pub mod slice { pub fn from_raw_parts<T>(_: *const T, _: usize) {} } } mod view;",
+            "",
+            false,
+        ),
+        (
+            "extern crate core; mod view;",
+            "[dependencies]\ncore={package='frame_api',version='1'}",
+            false,
+        ),
+    ] {
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            format!("{manifest}{dependencies}"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("lib.rs"), entry).unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        assert_eq!(
+            findings.iter().any(|f| f.id == "rs.memory.raw_extent"),
+            expected,
+            "{entry} {dependencies}"
+        );
+    }
+}
+
+#[test]
 fn rust_raw_pointer_requires_an_explicit_drop_of_its_box() {
     // These source fragments are only parsed. The application supplies the replacement value.
     let owner = "let mut slot = Box::new(7u32);";

@@ -673,7 +673,7 @@ impl ParsedSource<'_> {
                 .as_deref()
                 .is_some_and(|files| !files.contains(self.path))
                 || !vuln_node.is_some_and(|call| {
-                    crate::patterns::rust::oversized_array_slice(
+                    crate::patterns::rust::oversized_raw_slice(
                         call,
                         self.bytes,
                         cfg.rust_crate_scopes.as_deref().map(|s| (s, self.path)),

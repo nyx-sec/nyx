@@ -118,6 +118,9 @@ pub(crate) fn rust_source_scopes(
             uses_crate_scopes = uses_crate_scopes
                 || text.contains("HashMap")
                 || text.contains("BTreeMap")
+                || (cfg!(not(feature = "dynamic"))
+                    && text.contains("from_raw_parts")
+                    && text.contains("collect"))
                 || text.contains("assume_init")
                 || text.contains("set_len")
                 || (text.contains("as") && text.contains('*'));

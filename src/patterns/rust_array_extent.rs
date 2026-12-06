@@ -1,6 +1,5 @@
-//! A slice made from a local array cannot contain more nonzero-sized elements
-//! than the array. Limit the proof to the array's own pointer and the nearest
-//! dominating declaration, where no reassignment or escape can intervene.
+//! Bound a raw slice by the initialized elements of its local storage.
+//! Only follow the storage's own pointer from an adjacent declaration.
 use super::{CrateScope, StandardPath, name_field, resolves_to_std_path};
 use tree_sitter::Node;
 
@@ -75,7 +74,7 @@ fn previous(mut node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn local_len(mut site: Node<'_>, name: &str, src: &[u8], scope: CrateScope) -> Option<u128> {
+fn local_storage<'tree>(mut site: Node<'tree>, name: &str, src: &[u8]) -> Option<Node<'tree>> {
     while let Some(parent) = site.parent() {
         match parent.kind() {
             "block" => {
@@ -85,8 +84,8 @@ fn local_len(mut site: Node<'_>, name: &str, src: &[u8], scope: CrateScope) -> O
                     {
                         return None;
                     }
-                    let (declared, bound) = array_storage(decl, src, scope)?;
-                    return (declared == name).then_some(bound);
+                    return (local_name(decl.child_by_field_name("pattern")?, src)? == name)
+                        .then_some(decl);
                 }
                 if parent.parent()?.kind() != "unsafe_block" {
                     return None;
@@ -108,24 +107,31 @@ fn local_len(mut site: Node<'_>, name: &str, src: &[u8], scope: CrateScope) -> O
 // Require the same conclusion on each supported target pointer width.
 const USIZE_MASKS: [u128; 3] = [u16::MAX as u128, u32::MAX as u128, u64::MAX as u128];
 
+fn constant_increment<'tree>(size: Node<'tree>, src: &[u8]) -> Option<(Node<'tree>, Node<'tree>)> {
+    let size = unparen(size);
+    if size.kind() != "binary_expression" || name_field(size, "operator", src)? != "+" {
+        return None;
+    }
+    let left = size.child_by_field_name("left")?;
+    let right = size.child_by_field_name("right")?;
+    if unparen(right).kind() == "integer_literal" {
+        Some((left, unparen(right)))
+    } else {
+        let extra = unparen(left);
+        (extra.kind() == "integer_literal").then_some((right, extra))
+    }
+}
+
 fn requested_len(size: Node<'_>, buffer: Node<'_>, bound: u128, src: &[u8]) -> Option<u128> {
     let size = unparen(size);
     if let Some(value) = literal(size, src) {
         return Some(value);
     }
-    if size.kind() != "binary_expression"
-        || name_field(size, "operator", src)? != "+"
-        || buffer.kind() != "identifier"
-    {
+    if buffer.kind() != "identifier" {
         return None;
     }
-    let left = size.child_by_field_name("left")?;
-    let right = size.child_by_field_name("right")?;
-    let (length, extra) = if let Some(extra) = literal(right, src) {
-        (left, extra)
-    } else {
-        (right, literal(left, src)?)
-    };
+    let (length, extra) = constant_increment(size, src)?;
+    let extra = literal(extra, src)?;
     let method = length.child_by_field_name("function")?;
     let receiver = method.child_by_field_name("value")?;
     if name_field(method, "field", src)? != "len"
@@ -144,7 +150,7 @@ fn requested_len(size: Node<'_>, buffer: Node<'_>, bound: u128, src: &[u8]) -> O
         .filter(|value| *value <= u128::from(u16::MAX))
 }
 
-pub(crate) fn oversized_array_slice<'s>(
+pub(crate) fn oversized_raw_slice<'s>(
     call: Node<'_>,
     src: &'s [u8],
     scope: CrateScope,
@@ -177,20 +183,22 @@ pub(crate) fn oversized_array_slice<'s>(
         return None;
     }
     let buffer = unparen(access.child_by_field_name("value")?);
-    let bound = match buffer.kind() {
-        "identifier" => local_len(
-            call,
-            buffer.utf8_text(src).ok()?.trim_start_matches("r#"),
-            src,
-            scope,
-        )?,
-        "array_expression" => array_len(buffer, src)?,
-        _ => return None,
+    let decl = local_name(buffer, src).and_then(|name| local_storage(call, name, src));
+    let bound = match decl {
+        Some(decl) => array_storage(decl, src, scope).map(|(_, bound)| bound),
+        None => array_len(buffer, src),
     };
-    let requested = requested_len(size, buffer, bound, src)?;
-    if !USIZE_MASKS
-        .iter()
-        .all(|mask| (requested & mask) > (bound & mask))
+    let oversized = bound.and_then(|bound| {
+        let requested = requested_len(size, buffer, bound, src)?;
+        Some(
+            USIZE_MASKS
+                .iter()
+                .all(|mask| (requested & mask) > (bound & mask)),
+        )
+    });
+    #[cfg(not(feature = "dynamic"))]
+    let oversized = oversized.or_else(|| collected_extent(call, decl?, size, src, scope));
+    if !oversized?
         || !bounds.array_methods_unambiguous(call, src, |import| module_import(import, src, scope))
     {
         return Some(false);
@@ -230,6 +238,126 @@ fn preceding_local(node: Node<'_>) -> Option<Node<'_>> {
     (local.kind() == "let_declaration"
         && !previous(local).is_some_and(|p| p.kind() == "attribute_item"))
     .then_some(local)
+}
+
+// The standard map yields one element per input. The count is an immutable
+// usize, so a callback cannot change it during collection. The fresh Vec has
+// no intervening uses that could initialize additional elements.
+#[cfg(not(feature = "dynamic"))]
+fn collected_extent(
+    call: Node<'_>,
+    decl: Node<'_>,
+    size: Node<'_>,
+    src: &[u8],
+    scope: CrateScope,
+) -> Option<bool> {
+    if scope.is_some_and(|(scopes, file)| !scopes.standard_storage_scope(file)) {
+        return None;
+    }
+    let count = collected_count(decl, src, scope)?;
+    let binding = adjacent_count_binding(decl, count, src)?;
+    let ty = binding.child_by_field_name("type")?;
+    if named(binding).any(|n| n.kind() == "mutable_specifier")
+        || ty.kind() != "primitive_type"
+        || ty.utf8_text(src).ok()? != "usize"
+        || !resolves_to_std_path(ty, src, "usize".to_owned(), StandardPath::Primitive, scope)
+    {
+        return None;
+    }
+    // Items declared later in a nested unsafe block could shadow either local.
+    let outer = decl.parent()?;
+    if std::iter::successors(Some(call), |n| n.parent())
+        .take_while(|n| *n != outer)
+        .any(|n| n.kind() == "block" && named(n).nth(1).is_some())
+    {
+        return None;
+    }
+    let (base, extra) = constant_increment(size, src)?;
+    let vector = local_name(decl.child_by_field_name("pattern")?, src)?;
+    if local_name(base, src) != Some(count) && receiver(base, "len", src) != Some(vector) {
+        return None;
+    }
+    // A successful byte allocation fits in isize::MAX. This increment cannot
+    // wrap on any supported pointer width, even with overflow checks disabled.
+    Some((1..=32767).contains(&super::usize_literal(extra, src)?))
+}
+
+#[cfg(not(feature = "dynamic"))]
+fn collected_count<'s>(decl: Node<'_>, src: &'s [u8], scope: CrateScope) -> Option<&'s str> {
+    let collect = unparen(decl.child_by_field_name("value")?);
+    let function = collect.child_by_field_name("function")?;
+    let method = function.child_by_field_name("function").unwrap_or(function);
+    if name_field(method, "field", src)? != "collect"
+        || named(collect.child_by_field_name("arguments")?)
+            .next()
+            .is_some()
+    {
+        return None;
+    }
+    let ty = decl.child_by_field_name("type").or_else(|| {
+        let mut types = named(function.child_by_field_name("type_arguments")?);
+        let ty = types.next()?;
+        types.next().is_none().then_some(ty)
+    })?;
+    let vector = ty.child_by_field_name("type")?;
+    let mut args = named(ty.child_by_field_name("type_arguments")?);
+    let element = args.next()?;
+    if args.next().is_some()
+        || element.utf8_text(src).ok()? != "u8"
+        || !super::requires_initialized_bytes(element, src, scope)
+        || !resolves_to_std_path(
+            vector,
+            src,
+            super::type_path(vector, src)?,
+            StandardPath::Vector,
+            scope,
+        )
+    {
+        return None;
+    }
+
+    let map = unparen(method.child_by_field_name("value")?);
+    let method = map.child_by_field_name("function")?;
+    if name_field(method, "field", src)? != "map"
+        || named(map.child_by_field_name("arguments")?).count() != 1
+    {
+        return None;
+    }
+    let range = unparen(method.child_by_field_name("value")?);
+    let mut ends = named(range);
+    if range.kind() != "range_expression"
+        || !range.children(&mut range.walk()).any(|n| n.kind() == "..")
+        || super::usize_literal(unparen(ends.next()?), src)? != 0
+    {
+        return None;
+    }
+    local_name(ends.next()?, src)
+}
+
+fn adjacent_count_binding<'tree>(
+    first: Node<'tree>,
+    name: &str,
+    src: &[u8],
+) -> Option<Node<'tree>> {
+    if previous(first).is_some() {
+        let decl = preceding_local(first)?;
+        return (local_name(decl.child_by_field_name("pattern")?, src)? == name).then_some(decl);
+    }
+    let function = first.parent()?.parent()?;
+    if function.kind() != "function_item" {
+        return None;
+    }
+    let params = function.child_by_field_name("parameters")?;
+    if named(params).any(|n| {
+        n.kind() == "attribute_item" || named(n).any(|child| child.kind() == "attribute_item")
+    }) {
+        return None;
+    }
+    named(params).find(|p| {
+        p.child_by_field_name("pattern")
+            .and_then(|id| local_name(id, src))
+            == Some(name)
+    })
 }
 
 fn array_storage<'s>(decl: Node<'_>, src: &'s [u8], scope: CrateScope) -> Option<(&'s str, u128)> {
@@ -327,32 +455,7 @@ pub(crate) fn bounded_array_copy<'s>(
             return Some(fits(upper.min(len(array)?)));
         }
         if let Some(name) = local_name(count, src) {
-            let ty = if previous(first).is_some() {
-                let decl = preceding_local(first)?;
-                if local_name(decl.child_by_field_name("pattern")?, src)? != name {
-                    return None;
-                }
-                decl.child_by_field_name("type")?
-            } else {
-                let function = first.parent()?.parent()?;
-                if function.kind() != "function_item" {
-                    return None;
-                }
-                let params = function.child_by_field_name("parameters")?;
-                if named(params).any(|n| {
-                    n.kind() == "attribute_item"
-                        || named(n).any(|child| child.kind() == "attribute_item")
-                }) {
-                    return None;
-                }
-                named(params)
-                    .find(|p| {
-                        p.child_by_field_name("pattern")
-                            .and_then(|id| local_name(id, src))
-                            == Some(name)
-                    })?
-                    .child_by_field_name("type")?
-            };
+            let ty = adjacent_count_binding(first, name, src)?.child_by_field_name("type")?;
             return Some(
                 fits(upper)
                     && ty.kind() == "primitive_type"

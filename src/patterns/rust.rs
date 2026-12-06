@@ -78,7 +78,11 @@ pub const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         id: "rs.memory.raw_extent",
-        description: "Raw slice length exceeds its backing array",
+        description: if cfg!(feature = "dynamic") {
+            "Raw slice length exceeds its backing array"
+        } else {
+            "Raw slice length exceeds its initialized storage"
+        },
         query: r#"(call_expression
                      function: [(scoped_identifier name: (identifier) @method)
                                 (generic_function function: (scoped_identifier name: (identifier) @method))]
@@ -694,4 +698,4 @@ pub(crate) fn assumes_fresh_uninit(
 
 #[path = "rust_array_extent.rs"]
 mod array_extent;
-pub(crate) use array_extent::{bounded_array_copy, oversized_array_slice};
+pub(crate) use array_extent::{bounded_array_copy, oversized_raw_slice};
