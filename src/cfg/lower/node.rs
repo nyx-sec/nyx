@@ -707,6 +707,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // found inside the node rather than the node's own callee.
     let mut text_from_member_label = false;
     let mut member_sink_in_callback = false;
+    let mut callback_member = None;
 
     // For declarations/assignments whose RHS is a member expression (not a call),
     // try to classify the member expression text as a source.
@@ -750,7 +751,6 @@ pub(in crate::cfg) fn push_node<'a>(
     {
         let hoisted_is_sink = matches!(found, DataLabel::Sink(_));
         let hoisted_is_source = matches!(found, DataLabel::Source(_));
-        labels.push(found);
         // When the hoisted label is a Sink contributed from inside a
         // callback-argument function literal (the `sequelize.transaction(async
         // (t) => { sequelize.query(`…`, opts) })` idiom), record the INNER sink
@@ -769,13 +769,25 @@ pub(in crate::cfg) fn push_node<'a>(
         // and that unrelated `'ok'` literal then masqueraded as a constant
         // payload and suppressed a real SSRF finding.
         if hoisted_is_sink {
-            member_sink_in_callback = matches!(lang, "javascript" | "typescript" | "tsx")
-                && std::iter::successors(member.parent(), |node| node.parent())
+            let callback = if crate::cfg::lower::stores::is_js_ts_lang(lang) {
+                std::iter::successors(member.parent(), |node| node.parent())
                     .take_while(|node| node.id() != ast.id())
-                    .any(|node| lookup_node(lang, node) == Kind::Function);
+                    .find(|node| lookup_node(lang, *node) == Kind::Function)
+            } else {
+                None
+            };
+            member_sink_in_callback = callback.is_some();
+            if let Some(callback) = callback {
+                callback_member = Some((callback, member, found));
+            }
             if let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
                 hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
             }
+        }
+        // The callback has its own CFG. Its sink consumes the callback's
+        // operands and must not consume the registration call's operands.
+        if !member_sink_in_callback {
+            labels.push(found);
         }
         // Update text so the callee name reflects the source.
         // Preserve the original callee in outer_callee so inter-procedural
@@ -789,7 +801,7 @@ pub(in crate::cfg) fn push_node<'a>(
         // and the synthetic `source_to_callback` emission recognise it.
         // The Source label still attaches, so the resolved-value taint
         // flows from the inner `Promise.resolve(req.body)`.
-        if !outer_is_promise_callback {
+        if !outer_is_promise_callback && !member_sink_in_callback {
             let callback_source = hoisted_is_source
                 && crate::cfg::lower::stores::is_js_ts_lang(lang)
                 && scope
@@ -1429,6 +1441,11 @@ pub(in crate::cfg) fn push_node<'a>(
                     {
                         continue;
                     }
+                    if member_sink_in_callback {
+                        // The gate uses this call's payload, independently
+                        // of any literal in the callback.
+                        hoisted_sink = None;
+                    }
                     if has_sink_label {
                         if !labels.contains(&gm.label) {
                             labels.push(gm.label);
@@ -1583,6 +1600,20 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // An opaque registration can supply its inputs to a callback parameter.
+    // Keep that possible flow when the registration has no sink of its own.
+    if let Some((callback, member, first)) = callback_member
+        && gate_filters.is_empty()
+        && !labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(_)))
+        && let Some((sink, call)) =
+            helpers::js_callback_input_sink(callback, member, first, lang, code, extra)
+    {
+        labels.push(sink);
+        hoisted_sink = call.map(|node| Box::new(compute_hoisted_sink(node, lang, code)));
     }
 
     // A Go sink nested in an argument reads only its own payload arguments:

@@ -2486,6 +2486,110 @@ fn js_callback_value_is_discarded(args: Node, callback: Node, code: &[u8]) -> bo
             })
 }
 
+/// A registration may pass values through these explicit or implicit inputs.
+fn js_callback_may_read_arguments(callback: Node, code: &[u8]) -> bool {
+    callback.child_by_field_name("parameter").is_some()
+        || callback
+            .child_by_field_name("parameters")
+            .is_some_and(|params| {
+                params
+                    .named_children(&mut params.walk())
+                    .any(|n| !n.is_extra())
+            })
+        || callback.child_by_field_name("body").is_some_and(|body| {
+            crate::cfg::js_host_guard::descendants(body).any(|node| {
+                node.fkind() == "this"
+                    || (node.fkind() == "identifier" && node_str(node, code) == Some("arguments"))
+            })
+        })
+}
+
+/// Passing the header collection or placing it in a record reads the property.
+fn js_header_collection_read(member: Node, label: DataLabel, code: &[u8]) -> bool {
+    if label != DataLabel::Sink(Cap::HEADER_INJECTION)
+        || !member
+            .child_by_field_name("property")
+            .and_then(|p| node_str(p, code))
+            .is_some_and(|name| name.eq_ignore_ascii_case("headers"))
+    {
+        return false;
+    }
+    let mut value = member;
+    while let Some(parent) = value.parent()
+        && unwrap_ts_expression_wrappers(parent) == member
+    {
+        value = parent;
+    }
+    value.parent().is_some_and(|p| {
+        matches!(
+            p.fkind(),
+            "arguments" | "array" | "return_statement" | "await_expression"
+        ) || p.child_by_field_name("value") == Some(value)
+            && matches!(p.fkind(), "pair" | "variable_declarator")
+            || p.child_by_field_name("right") == Some(value)
+    })
+}
+
+/// The first classified member can be a read or a constant call. A later
+/// write in the same callback can still consume a registration input.
+pub(super) fn js_callback_input_sink<'a>(
+    callback: Node<'a>,
+    member: Node<'a>,
+    first: DataLabel,
+    lang: &str,
+    code: &[u8],
+    extra: Option<&[crate::labels::RuntimeLabelRule]>,
+) -> Option<(DataLabel, Option<Node<'a>>)> {
+    if !js_callback_may_read_arguments(callback, code) {
+        return None;
+    }
+    let constant_call = |call: Node| {
+        if !super::has_only_literal_args(call, code) {
+            return false;
+        }
+        let Some(callee) = call
+            .child_by_field_name("function")
+            .and_then(|f| member_expr_text(f, code))
+        else {
+            return false;
+        };
+        !super::literals::classify_gates_at_call(lang, &callee, call, code).is_empty()
+    };
+    let call = member
+        .parent()
+        .filter(|p| p.child_by_field_name("function") == Some(member));
+    if !js_header_collection_read(member, first, code) && !call.is_some_and(constant_call) {
+        return Some((first, call));
+    }
+    let mut sinks = Cap::empty();
+    let mut sole_call = None;
+    for node in crate::cfg::js_host_guard::descendants(callback) {
+        let label = if lookup_node(lang, node) == Kind::Assignment
+            && let Some(lhs) = node.child_by_field_name("left")
+            && !(node.fkind() == "assignment_expression"
+                && node
+                    .child_by_field_name("right")
+                    .is_some_and(|rhs| super::literals::is_syntactic_literal(rhs, code)))
+        {
+            super::lower::emit::classify_assignment_lhs(lhs, lang, code, extra)
+        } else if node.fkind() == "call_expression"
+            && let Some(callee) = node.child_by_field_name("function")
+            && let Some(name) = member_expr_text(callee, code)
+            && let Some(label @ DataLabel::Sink(_)) = classify(lang, &name, extra)
+            && !constant_call(node)
+        {
+            Some(label)
+        } else {
+            None
+        };
+        if let Some(DataLabel::Sink(bits)) = label {
+            sole_call = (sinks.is_empty() && node.fkind() == "call_expression").then_some(node);
+            sinks |= bits;
+        }
+    }
+    (!sinks.is_empty()).then_some((DataLabel::Sink(sinks), sole_call))
+}
+
 /// A callback that returns one member directly, with or without an explicit return.
 pub(super) fn js_callback_returned_member(callback: Node) -> Option<Node> {
     let callback = unwrap_ts_expression_wrappers(callback);
