@@ -113,19 +113,19 @@ fn traced_source_byte(
     {
         return None;
     }
-    if let Some((start, _)) = origin.call.callee_span {
-        return Some(start);
-    }
-    // A JavaScript member source can be hoisted onto its declaration.
-    // Follow only the evaluated value, retaining the actual member column.
-    let (start, end) = origin.ast.span;
+    // A hoisted callee can retain an entire declaration as its span. Follow
+    // the evaluated expression until the source name has its own syntax node.
+    let (start, end) = origin.classification_span();
     let mut expr = tree
         .root_node()
         .named_descendant_for_byte_range(start, end)?;
     loop {
         expr = match expr.kind() {
-            "member_expression" if expr.utf8_text(src).ok()? == callee => {
-                return Some(expr.start_byte());
+            "member_expression" | "attribute" | "selector_expression" | "identifier" => {
+                let spelling = expr.utf8_text(src).ok()?;
+                // Python can qualify an imported receiver in the diagnostic.
+                return (spelling == callee || callee.strip_suffix(spelling)?.ends_with('.'))
+                    .then_some(expr.start_byte());
             }
             "lexical_declaration" | "variable_declaration" | "parenthesized_expression"
                 if expr.named_child_count() == 1 =>
@@ -134,6 +134,7 @@ fn traced_source_byte(
             }
             "variable_declarator" => expr.child_by_field_name("value")?,
             "subscript_expression" => expr.child_by_field_name("object")?,
+            "call" | "call_expression" => expr.child_by_field_name("function")?,
             _ => return None,
         };
     }
