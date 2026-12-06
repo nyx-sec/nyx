@@ -86,6 +86,62 @@ pub(super) fn resolve_file_rel(
     }
 }
 
+/// A JavaScript request member can be classified on its declaration while the
+/// trace starts at the enclosing function's entry. Locate that exact member.
+fn request_member_source_byte(
+    lang: Lang,
+    finding: &crate::taint::Finding,
+    cfg: &crate::cfg::Cfg,
+    tree: &tree_sitter::Tree,
+    src: &[u8],
+) -> Option<usize> {
+    if cfg!(feature = "dynamic") || !matches!(lang, Lang::JavaScript | Lang::TypeScript) {
+        return None;
+    }
+    let [first, read, ..] = finding.flow_steps.as_slice() else {
+        return None;
+    };
+    let entry = cfg.node_weight(first.cfg_node)?;
+    let origin = cfg.node_weight(finding.source)?;
+    let callee = origin.call.callee.as_deref()?;
+    if entry.kind != crate::cfg::StmtKind::Entry
+        || !matches!(first.op_kind, crate::evidence::FlowStepKind::Source)
+        || first.var_name.as_deref() != Some(callee)
+        || read.cfg_node != finding.source
+        || !matches!(read.op_kind, crate::evidence::FlowStepKind::Call)
+        || finding.source == finding.sink
+        || entry.ast.enclosing_func.as_ref()? != origin.ast.enclosing_func.as_ref()?
+        || !origin
+            .taint
+            .labels
+            .iter()
+            .any(|label| matches!(label, crate::labels::DataLabel::Source(_)))
+    {
+        return None;
+    }
+    // Hoisting can retain an entire declaration as the classification span.
+    // Only its evaluated value can supply the member named by the finding.
+    let (start, end) = origin.classification_span();
+    let mut expr = tree
+        .root_node()
+        .named_descendant_for_byte_range(start, end)?;
+    loop {
+        expr = match expr.kind() {
+            "member_expression" if expr.utf8_text(src).ok()? == callee => {
+                return Some(expr.start_byte());
+            }
+            "lexical_declaration" | "variable_declaration" | "parenthesized_expression"
+                if expr.named_child_count() == 1 =>
+            {
+                expr.named_child(0)?
+            }
+            "variable_declarator" => expr.child_by_field_name("value")?,
+            "subscript_expression" => expr.child_by_field_name("object")?,
+            _ => return None,
+        };
+    }
+}
+
 /// Build a [`Diag`] from a taint [`Finding`], the CFG that produced it,
 /// the parsed tree (for byte→line/col conversion) and the file path.
 ///
@@ -128,7 +184,8 @@ pub(super) fn build_taint_diag(
         .or(finding.source_span)
         .or_else(|| source_info.map(|i| i.classification_span().0))
         .unwrap_or(call_site_byte);
-    let source_point = byte_offset_to_point(tree, source_byte);
+    let member_source_byte = request_member_source_byte(lang, finding, cfg_graph, tree, src);
+    let source_point = byte_offset_to_point(tree, member_source_byte.unwrap_or(source_byte));
 
     // Prefer the source CFG node's callee string when it's a call expression
     // (e.g. `os.getenv("X")`). For property-access sources like
@@ -266,12 +323,20 @@ pub(super) fn build_taint_diag(
     // really the Call, reclassify it and append a synthetic Sink step
     // pointing at the callee-internal dangerous instruction so analysts
     // see both the call site and the final sink in the trace.
-    let mut flow_steps: Vec<FlowStep> = finding
-        .flow_steps
+    // The entry seed and its immediately following member read describe one
+    // source. Display the read once and retain the remaining operations.
+    let raw_steps = if member_source_byte.is_some() {
+        &finding.flow_steps[1..]
+    } else {
+        &finding.flow_steps
+    };
+    let mut flow_steps: Vec<FlowStep> = raw_steps
         .iter()
         .enumerate()
         .map(|(i, raw)| {
-            let step_byte = cfg_graph[raw.cfg_node].classification_span().0;
+            let member_read = member_source_byte.filter(|_| i == 0);
+            let step_byte =
+                member_read.unwrap_or_else(|| cfg_graph[raw.cfg_node].classification_span().0);
             let point = byte_offset_to_point(tree, step_byte);
             let snippet = extract_line_snippet(src, step_byte);
             let info = &cfg_graph[raw.cfg_node];
@@ -305,6 +370,11 @@ pub(super) fn build_taint_diag(
                     .and_then(|node| node.utf8_text(src).ok())
                     .map(str::to_owned);
                 (function, crate::evidence::FlowStepKind::Source)
+            } else if member_read.is_some() {
+                (
+                    info.ast.enclosing_func.clone(),
+                    crate::evidence::FlowStepKind::Source,
+                )
             } else {
                 (info.ast.enclosing_func.clone(), raw.op_kind.clone())
             };
