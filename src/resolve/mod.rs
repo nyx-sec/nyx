@@ -83,6 +83,7 @@ pub struct TsConfigPaths {
 #[cfg(not(feature = "dynamic"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MetadataProject {
+    settings: Box<TsConfigPaths>,
     directory: PathBuf,
     files: Vec<String>,
     include: Vec<String>,
@@ -113,6 +114,32 @@ impl MetadataProject {
                 })
         };
         self.include.iter().any(matches) && !self.exclude.iter().any(matches)
+    }
+}
+
+impl TsConfigPaths {
+    fn resolve_alias(&self, spec: &str) -> Option<PathBuf> {
+        for (pat, targets) in &self.paths {
+            let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
+                (true, Some(rest)) => Some(rest),
+                (false, _) if spec == pat.prefix => Some(""),
+                _ => None,
+            };
+            let Some(suffix) = suffix else { continue };
+            for target in targets {
+                let candidate_str = if pat.has_wildcard {
+                    target.to_string_lossy().replace('*', suffix)
+                } else {
+                    target.to_string_lossy().into_owned()
+                };
+                let mut candidate = self.base_url.clone();
+                candidate.push(candidate_str);
+                if let Some(file) = resolve_file_or_index(&candidate) {
+                    return Some(file);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -304,7 +331,7 @@ impl ModuleGraph {
                 || config
                     .referenced_metadata_project
                     .as_ref()
-                    .is_some_and(|p| p.includes(&importer))
+                    .is_some_and(|p| p.settings.emits_decorator_metadata && p.includes(&importer))
         })
     }
 
@@ -476,25 +503,16 @@ impl ModuleGraph {
         candidates.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
 
         for (_, ts) in candidates {
-            for (pat, targets) in &ts.paths {
-                let suffix = match (pat.has_wildcard, spec.strip_prefix(&pat.prefix)) {
-                    (true, Some(rest)) => Some(rest),
-                    (false, _) if spec == pat.prefix => Some(""),
-                    _ => None,
-                };
-                let Some(suffix) = suffix else { continue };
-                for target in targets {
-                    let candidate_str = if pat.has_wildcard {
-                        target.to_string_lossy().replace('*', suffix)
-                    } else {
-                        target.to_string_lossy().into_owned()
-                    };
-                    let mut candidate = ts.base_url.clone();
-                    candidate.push(candidate_str);
-                    if let Some(file) = resolve_file_or_index(&candidate) {
-                        return Some(file);
-                    }
-                }
+            #[cfg(not(feature = "dynamic"))]
+            if let Some(project) = ts.referenced_metadata_project.as_ref()
+                && !project.settings.paths.is_empty()
+                && project.includes(&canonical_importer)
+                && let Some(file) = project.settings.resolve_alias(spec)
+            {
+                return Some(file);
+            }
+            if let Some(file) = ts.resolve_alias(spec) {
+                return Some(file);
             }
         }
         None
@@ -1089,9 +1107,7 @@ fn referenced_metadata_project(path: &Path, config: &serde_json::Value) -> Optio
         return None;
     }
     let config: serde_json::Value = parse_json_lenient(&std::fs::read(&project).ok()?).ok()?;
-    if !metadata_enabled(config.get("compilerOptions")?) {
-        return None;
-    }
+    let opts = config.get("compilerOptions")?;
     let strings = |key| -> Option<Vec<String>> {
         let Some(value) = config.get(key) else {
             return Some(Vec::new());
@@ -1116,6 +1132,7 @@ fn referenced_metadata_project(path: &Path, config: &serde_json::Value) -> Optio
         return None;
     }
     Some(MetadataProject {
+        settings: Box::new(tsconfig_options(project.parent()?, opts)),
         directory: project.parent()?.to_owned(),
         files,
         include,
@@ -1134,7 +1151,18 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
         .unwrap_or(&serde_json::Value::Null);
     #[cfg(feature = "dynamic")]
     let opts = json.get("compilerOptions")?;
-    let dir = path.parent()?.to_path_buf();
+    let mut settings = tsconfig_options(path.parent()?, opts);
+    settings.emits_decorator_metadata &=
+        path.file_name().is_some_and(|name| name == "tsconfig.json");
+    #[cfg(not(feature = "dynamic"))]
+    {
+        settings.referenced_metadata_project = referenced_metadata_project;
+    }
+    Some(settings)
+}
+
+fn tsconfig_options(directory: &Path, opts: &serde_json::Value) -> TsConfigPaths {
+    let dir = directory.to_path_buf();
     let base_url = match opts.get("baseUrl").and_then(|v| v.as_str()) {
         Some(rel) => dir.join(rel),
         None => dir,
@@ -1168,14 +1196,13 @@ fn parse_tsconfig(path: &Path) -> Option<TsConfigPaths> {
             ));
         }
     }
-    Some(TsConfigPaths {
+    TsConfigPaths {
         base_url,
         paths: paths_out,
-        emits_decorator_metadata: path.file_name().is_some_and(|name| name == "tsconfig.json")
-            && metadata_enabled(opts),
+        emits_decorator_metadata: metadata_enabled(opts),
         #[cfg(not(feature = "dynamic"))]
-        referenced_metadata_project,
-    })
+        referenced_metadata_project: None,
+    }
 }
 
 fn parse_json_lenient(bytes: &[u8]) -> Result<serde_json::Value, serde_json::Error> {

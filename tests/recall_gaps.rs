@@ -1810,6 +1810,7 @@ const local = {query: () => []} as unknown as Repository<Record>;"#;
         ("Archive", "import type", "", false),
         ("Archive", "implicit without metadata", "", false),
         ("Archive", "explicit without metadata", "", true),
+        ("Archive", "referenced decorator alias", "", false),
         (
             "Archive",
             "import",
@@ -1831,6 +1832,20 @@ const local = {query: () => []} as unknown as Repository<Record>;"#;
                 r#"{{"compilerOptions":{{"experimentalDecorators":true,"emitDecoratorMetadata":{metadata}}}}}"#
             ),
         );
+        if import == "referenced decorator alias" {
+            write(
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./app.json"}]}"#,
+            );
+            write(
+                "app.json",
+                r#"{"compilerOptions":{"experimentalDecorators":true,"emitDecoratorMetadata":true,"paths":{"@nestjs/typeorm":["./mock"]}},"include":["*.ts"]}"#,
+            );
+            write(
+                "mock.ts",
+                "export const InjectRepository = (_: unknown) => () => {};",
+            );
+        }
         let routes = match import {
             "import type" => routes.replace("import { Archive", "import type { Archive"),
             "explicit without metadata" => {
