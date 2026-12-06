@@ -526,3 +526,30 @@ fn cross_file_sink_uses_the_physical_path_in_a_package() {
         );
     }
 }
+
+#[cfg(not(feature = "dynamic"))]
+#[test]
+fn recursive_property_writes_use_the_key_operand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"@review/records"}"#).unwrap();
+    let dir = root.join("test/tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("records.js");
+
+    for (key, expected) in [("0", false), ("record.key", true)] {
+        let source = format!(
+            "function fold(record) {{\n  const out = {{}};\n  out[{key}] = record.title;\n  if (record.next) return fold(record.next);\n  return out;\n}}\nexports.page = function(req, res) {{ return fold(req.query); }};\n"
+        );
+        std::fs::write(&file, source).unwrap();
+        let diags = scan_fixture_dir(&root, AnalysisMode::Full);
+        let found = diags.iter().any(|d| {
+            d.id.starts_with("taint-prototype-pollution")
+                && d.evidence
+                    .as_ref()
+                    .and_then(|e| e.source.as_ref())
+                    .is_some_and(|s| Path::new(&s.path) == file && s.line == 7)
+        });
+        assert_eq!(found, expected, "property key {key}: {diags:?}");
+    }
+}
