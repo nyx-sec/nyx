@@ -77,35 +77,94 @@ fn callback_reads_point_to_the_member_that_supplied_the_value() {
 function read(cb) { return cb(); }
 function ignore(cb) { return '/home'; }
 function handle(req, res) {
-    const selected = WRAPPER(() => req.query.palette);
+    const selected = WRAPPER(CALLBACK);
     res.redirect(selected);
 }
 app.get('/display', handle);
 "#;
     for ext in ["js", "ts"] {
-        for wrapper in ["read", "ignore"] {
-            let file = source.replace("WRAPPER", wrapper);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(format!("routes.{ext}")), &file).unwrap();
-            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
-            let flows: Vec<_> = findings
-                .iter()
-                .filter(|d| d.id.starts_with("taint-open-redirect"))
-                .collect();
-            if wrapper == "ignore" {
-                assert!(flows.is_empty(), "{ext}: {flows:?}");
-                continue;
+        let mut callbacks = vec![
+            "() => req.query.palette",
+            "(() => (req.query.palette))",
+            "() => {\n        return req.query.palette;\n    }",
+            "function () {\n        return req.query.palette;\n    }",
+        ];
+        if ext == "ts" {
+            callbacks.push("(() => req.query.palette) as () => string");
+        }
+        for callback in callbacks {
+            for wrapper in ["read", "ignore"] {
+                let file = source
+                    .replace("WRAPPER", wrapper)
+                    .replace("CALLBACK", callback);
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(format!("routes.{ext}")), &file).unwrap();
+                let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+                let flows: Vec<_> = findings
+                    .iter()
+                    .filter(|d| d.id.starts_with("taint-open-redirect"))
+                    .collect();
+                if wrapper == "ignore" {
+                    assert!(flows.is_empty(), "{ext} {callback}: {flows:?}");
+                    continue;
+                }
+                assert_eq!(flows.len(), 1, "{ext} {callback}: {flows:?}");
+                let input = flows[0].evidence.as_ref().unwrap().source.as_ref().unwrap();
+                let (row, line) = file
+                    .lines()
+                    .enumerate()
+                    .find(|(_, line)| line.contains("req.query.palette"))
+                    .unwrap();
+                assert_eq!(input.line as usize, row + 1, "{ext} {callback}");
+                assert_eq!(
+                    input.col as usize,
+                    line.find("req.query.palette").unwrap() + 1,
+                    "{ext} {callback}"
+                );
+                assert_eq!(input.snippet.as_deref(), Some("req.query.palette"));
+                let sink = file
+                    .lines()
+                    .position(|l| l.contains("res.redirect("))
+                    .unwrap()
+                    + 1;
+                assert_eq!((flows[0].line, flows[0].col), (sink, 5));
             }
-            assert_eq!(flows.len(), 1, "{ext}: {flows:?}");
-            let input = flows[0].evidence.as_ref().unwrap().source.as_ref().unwrap();
-            assert_eq!(input.line, 5);
-            let line = file.lines().nth(4).unwrap();
-            assert_eq!(
-                input.col as usize,
-                line.find("req.query.palette").unwrap() + 1
+        }
+    }
+}
+
+#[test]
+fn nested_invocations_keep_their_callback_results() {
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    let template = r#"const app = require('express')();
+function first(a, b) { return a; }
+function read(cb) { return cb(); }
+function handle(req, res) {
+    const chosen = EXPR;
+    res.redirect(chosen);
+}
+app.get('/display', handle);
+"#;
+    for ext in ["js", "ts"] {
+        for expression in [
+            "[1].map(() => req.query.palette)[0]",
+            "first(read(() => req.query.palette), () => '/home')",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(format!("route.{ext}")),
+                template.replace("EXPR", expression),
+            )
+            .unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.id.starts_with("taint-open-redirect")
+                        && (finding.line, finding.col) == (6, 5)),
+                "{ext} {expression}: {findings:?}"
             );
-            assert_eq!(input.snippet.as_deref(), Some("req.query.palette"));
-            assert_eq!(flows[0].line, 6);
         }
     }
 }
