@@ -1109,7 +1109,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // walker we must also derive the callee text from the inner call node, not
     // the outer statement `text`, so gate matcher names like `"fetch"` hit.
     let go_log_positions = if lang == "go" {
-        call_ast.and_then(|call| super::super::go_append_log::payload(call, code))
+        call_ast.and_then(super::super::imports::go_log_payload)
     } else {
         None
     };

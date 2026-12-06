@@ -386,9 +386,13 @@ fn emit_call_arg_sources(
             js.then(|| js_http_route_proof::session_fields::source_for(*child))
                 .flatten()
         });
+        let log_source = (lang == "go")
+            .then(|| crate::cfg::imports::go_log_source(call_ast, pos))
+            .flatten();
         let src_label = request_source
             .map(|_| DataLabel::Source(Cap::all()))
-            .or_else(|| first_member_label(*child, lang, code, extra));
+            .or_else(|| first_member_label(*child, lang, code, extra))
+            .or_else(|| log_source.map(|_| DataLabel::Source(Cap::LOG_INJECTION)));
         #[cfg(not(feature = "dynamic"))]
         // Ruby `File.open(File.join(DIR, File.basename(params[:p])))`: the
         // source reaches the argument through a sanitizer call, which no
@@ -409,10 +413,10 @@ fn emit_call_arg_sources(
             // Use the *current* node count as a unique token, it equals the
             // index the new Source node will receive.
             let synth_name = format!("__nyx_src_{}_{}", g.node_count(), pos);
-            let span = (child.start_byte(), child.end_byte());
+            let span = log_source.unwrap_or_else(|| (child.start_byte(), child.end_byte()));
             let member_text = if h3_query.is_some() {
                 Some(js_http_route_proof::h3::SOURCE.to_owned())
-            } else if let Some((start, end)) = request_source {
+            } else if let Some((start, end)) = request_source.or(log_source) {
                 std::str::from_utf8(&code[start..end])
                     .ok()
                     .map(str::to_owned)
@@ -427,7 +431,7 @@ fn emit_call_arg_sources(
                 kind: StmtKind::Seq,
                 call: CallMeta {
                     callee: member_text,
-                    callee_span: request_source,
+                    callee_span: request_source.or(log_source),
                     ..Default::default()
                 },
                 taint: TaintMeta {

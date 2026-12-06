@@ -16,6 +16,7 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
             "io.WriteString(out, req.PostFormValue(\"alias\"))",
             true,
         ),
+        ("aliased_request", "printer.Fprintln(out, value)", true),
         ("unformatted", "printer.Fprintln(out, value)", true),
         (
             "quoted",
@@ -74,6 +75,23 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
             "printer.Fprintln(out, out.Close(), value)",
             false,
         ),
+        (
+            "checked_argument",
+            "printer.Fprintln(out, mustBeFixed(value), value)",
+            false,
+        ),
+        (
+            "checked_alias",
+            "copy := value\n mustBeFixed(copy)\n printer.Fprintln(out, value)",
+            false,
+        ),
+        (
+            "index_check",
+            "rows := map[string][]int{\"fixed\": {1}}\n _ = rows[value][0]\n printer.Fprintln(out, value)",
+            false,
+        ),
+        ("outbound_request", "printer.Fprintln(out, value)", false),
+        ("forwarded", "printer.Fprintln(out, value)", true),
         ("readonly", "printer.Fprintln(out, value)", false),
         ("truncate", "printer.Fprintln(out, value)", false),
         ("other_file", "printer.Fprintln(out, value)", false),
@@ -127,10 +145,30 @@ fn report_raw_form_strings_only_at_writable_append_logs() {
         if name == "formatter_shadow" {
             imports.retain(|i| !i.contains("fmt"));
         }
+        let helper = if write.contains("mustBeFixed") {
+            "func mustBeFixed(s string) string { if s != \"fixed\" {panic(\"invalid\")}; return s }"
+        } else {
+            ""
+        };
+        let (params, caller) = match name {
+            "outbound_request" => ("req *http.Request", "func replay(){Store(&http.Request{})}"),
+            "forwarded" => (
+                "req *http.Request",
+                "func Handler(w http.ResponseWriter, r *http.Request){Store(r)}",
+            ),
+            _ => ("_ http.ResponseWriter, req *http.Request", ""),
+        };
         let source = format!(
-            "package audit\nimport (\n{}\n)\n{custom}\nfunc store(req *http.Request) {{\n {prepare}\n value := req.FormValue(\"name\")\n _ = value\n out, err := files.OpenFile(\"{path}\", {mode}, 0600)\n if err != nil {{ return }}\n defer out.Close()\n {write}\n}}\n",
+            "package audit\nimport (\n{}\n)\n{custom}\n{helper}\n{caller}\nfunc Store({params}) {{\n {prepare}\n value := req.FormValue(\"name\")\n _ = value\n out, err := files.OpenFile(\"{path}\", {mode}, 0600)\n if err != nil {{ return }}\n defer out.Close()\n {write}\n}}\n",
             imports.join("\n")
         );
+        let source = if name == "aliased_request" {
+            source
+                .replace("\"net/http\"", "web \"net/http\"")
+                .replace("http.", "web.")
+        } else {
+            source
+        };
         let file = dir.join("write.go");
         std::fs::write(&file, &source).unwrap();
         if reported {
