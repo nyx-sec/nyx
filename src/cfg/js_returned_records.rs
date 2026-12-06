@@ -1091,7 +1091,8 @@ pub(super) fn mark(
             };
             for input in &inputs {
                 if let JsRecordInput::Value(node) | JsRecordInput::Binding(node, _) = *input {
-                    bodies[f.body].graph[node].js_record_operand = true;
+                    bodies[f.body].graph[node].cross_body_operand =
+                        crate::cfg::CrossBodyOperand::Export;
                 }
             }
             for read in reads {

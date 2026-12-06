@@ -385,6 +385,10 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
                 js_command_output::label_captured_reads(&mut bodies, tree, code);
             }
         }
+        #[cfg(not(feature = "dynamic"))]
+        if local_imports.values().any(|module| module == "react") {
+            js_react_state::mark(&mut bodies, tree, code);
+        }
         if local_imports
             .values()
             .any(|module| matches!(module.as_str(), "net" | "node:net"))
