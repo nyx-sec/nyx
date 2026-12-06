@@ -1400,7 +1400,7 @@ fn unreachable_denial_uses_the_declared_response_module_and_type() {
     std::fs::create_dir(&src).unwrap();
     std::fs::write(
         dir.path().join("Cargo.toml"),
-        "[package]\nname='records'\nversion='0.1.0'\nedition='2021'\n",
+        "[package]\nname='records'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='moved'\npath='dashboard.rs'\n",
     )
     .unwrap();
     let response = r#"pub struct RouteReply { status: u16, body: String }
@@ -1412,6 +1412,11 @@ impl RouteReply {
     if a == b || true { RouteReply::yes("here") } else { RouteReply::no("closed") }
 }"#;
     let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
+    std::fs::create_dir(src.join("bin")).unwrap();
+    let executable = format!("{response}\n{handler}\nfn main() {{}}");
+    for file in ["src/bin/delivery.rs", "src/bin/moved.rs", "dashboard.rs"] {
+        std::fs::write(dir.path().join(file), &executable).unwrap();
+    }
     std::fs::write(
         src.join("lib.rs"),
         format!("{contract}\nmod active; mod ordinary; mod generic; #[cfg(any())] mod omitted; mod desk {{ mod model; mod nested; #[cfg(any())] mod inactive; }}"),
@@ -1456,7 +1461,13 @@ impl RouteReply {
     let expected = if cfg!(feature = "dynamic") {
         BTreeSet::new()
     } else {
-        BTreeSet::from(["active.rs".into(), "ordinary.rs".into(), "nested.rs".into()])
+        BTreeSet::from([
+            "active.rs".into(),
+            "ordinary.rs".into(),
+            "nested.rs".into(),
+            "delivery.rs".into(),
+            "dashboard.rs".into(),
+        ])
     };
     assert_eq!(paths, expected);
 }

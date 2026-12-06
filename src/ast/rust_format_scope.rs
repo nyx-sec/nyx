@@ -145,19 +145,30 @@ fn file_module(dir: &Path, names: &[&str], root: Option<&Path>) -> Declaration {
 /// use the sibling convention. Within a crate, every out-of-line declaration
 /// must select the file that supplied the summary.
 #[cfg(not(feature = "dynamic"))]
-pub(crate) fn unambiguous_response_module(file: &Path, root: Option<&Path>) -> bool {
+pub(crate) fn unambiguous_response_module(
+    file: &Path,
+    root: Option<&Path>,
+    allow_entrypoint: bool,
+) -> bool {
     let Some(root) = root else { return false };
     if super::rust_crate_scope::partial_rust_tree(root) {
         return false;
     }
-    let src = crate::rust_resolve::find_crate_root(file, Some(root)).map(|dir| dir.join("src"));
+    let package = crate::rust_resolve::find_crate_root(file, Some(root));
+    let src = package.as_ref().map(|dir| dir.join("src"));
+    let standalone = || {
+        allow_entrypoint
+            && package
+                .as_ref()
+                .is_some_and(|dir| super::rust_crate_scope::cargo_target_entrypoint(file, dir))
+    };
     let (Some(mut dir), Some(mut child)) =
         (file.parent(), file.file_stem().and_then(|s| s.to_str()))
     else {
         return false;
     };
     if src.as_ref().is_some_and(|src| !file.starts_with(src)) {
-        return false;
+        return standalone();
     }
     if matches!(child, "lib" | "main") && src.as_deref().is_none_or(|src| dir == src) {
         return true;
@@ -176,12 +187,12 @@ pub(crate) fn unambiguous_response_module(file: &Path, root: Option<&Path>) -> b
         // check their declarations in the next enclosing source file.
         names.push(child);
         match file_module(dir, &names, Some(root)) {
-            Declaration::Replaced => return false,
+            Declaration::Replaced => return standalone(),
             Declaration::External => names.clear(),
             Declaration::Missing => (),
         }
         if dir == root || src.as_deref() == Some(dir) {
-            return src.is_none() || names.is_empty();
+            return src.is_none() || names.is_empty() || standalone();
         }
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str()))
         else {

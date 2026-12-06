@@ -170,7 +170,7 @@ impl Comparison {
             }
             if module.is_some() && matches!(self.decision, Decision::UnreachableDenial) {
                 let path = scan_root?.join(key.namespace.strip_prefix(package)?);
-                if !crate::ast::unambiguous_response_module(&path, scan_root) {
+                if !crate::ast::unambiguous_response_module(&path, scan_root, false) {
                     return None;
                 }
             }
@@ -183,7 +183,9 @@ impl Comparison {
         };
         let source_confirmed = match &self.decision {
             Decision::Credential(accessor) => role(accessor) == Some(ResponseOrHeader::KeyedHeader),
-            Decision::UnreachableDenial => crate::ast::unambiguous_response_module(file, scan_root),
+            Decision::UnreachableDenial => {
+                crate::ast::unambiguous_response_module(file, scan_root, true)
+            }
         };
         source_confirmed
             && role(&self.denied) == Some(ResponseOrHeader::Denial)
