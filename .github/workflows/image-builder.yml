@@ -9,8 +9,7 @@ name: image-builder
 # `IMAGE_DIGESTS`.
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 on:
   schedule:
@@ -27,8 +26,13 @@ jobs:
   refresh-digests:
     name: refresh image digests
     runs-on: ubuntu-latest
+    env:
+      DIGEST_APP_CONFIGURED: ${{ vars.IMAGE_DIGEST_APP_CLIENT_ID != '' && secrets.IMAGE_DIGEST_APP_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -46,10 +50,30 @@ jobs:
         run: |
           cargo run -F image-builder --bin nyx-image-builder -- verify
 
+      - name: Check drift when the digest app is unconfigured
+        if: env.DIGEST_APP_CONFIGURED != 'true'
+        run: |
+          if ! git diff --quiet HEAD -- tools/image-builder/images.toml; then
+            echo "::error::Configure IMAGE_DIGEST_APP_CLIENT_ID and IMAGE_DIGEST_APP_PRIVATE_KEY to open a digest refresh pull request."
+            exit 1
+          fi
+
+      - name: Create digest app token
+        if: env.DIGEST_APP_CONFIGURED == 'true'
+        id: digest-app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.IMAGE_DIGEST_APP_CLIENT_ID }}
+          private-key: ${{ secrets.IMAGE_DIGEST_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open PR on drift
+        if: steps.digest-app-token.outputs.token != ''
         uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.digest-app-token.outputs.token }}
+          add-paths: tools/image-builder/images.toml
           commit-message: "image-builder: refresh pinned digests"
           title: "image-builder: refresh pinned digests"
           body: |
