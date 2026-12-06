@@ -69,18 +69,25 @@ pub(crate) fn rust_source_scopes(
     let mut crate_scopes = crate::ast::RustCrateScopes::default();
     let mut directories = std::collections::BTreeSet::new();
     let mut uses_crate_scopes = false;
+    let mut uses_vector_arguments = false;
+    let mut macro_files = Vec::new();
     let mut any_rust = false;
     for path in rust_files.clone() {
         any_rust = true;
         let bytes = std::fs::read(path).ok()?;
-        uses_crate_scopes = uses_crate_scopes
-            || std::str::from_utf8(&bytes).is_ok_and(|s| {
-                s.contains("HashMap")
-                    || s.contains("BTreeMap")
-                    || s.contains("assume_init")
-                    || s.contains("set_len")
-                    || (s.contains("as") && s.contains('*'))
-            });
+        if bytes.contains(&b'!') || bytes.contains(&b'#') {
+            macro_files.push(path);
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            uses_vector_arguments =
+                uses_vector_arguments || text.contains("args") && text.contains("vec");
+            uses_crate_scopes = uses_crate_scopes
+                || text.contains("HashMap")
+                || text.contains("BTreeMap")
+                || text.contains("assume_init")
+                || text.contains("set_len")
+                || (text.contains("as") && text.contains('*'));
+        }
         let tree = if INCLUDE.is_match(&bytes) {
             Some(crate::ast::rust_include_tree(&bytes, path, root)?)
         } else {
@@ -140,7 +147,11 @@ pub(crate) fn rust_source_scopes(
     if !any_rust {
         return None;
     }
-    let crates = (uses_crate_scopes && crate_scopes.has_bindings()).then_some(crate_scopes);
+    if uses_vector_arguments {
+        crate_scopes.collect_vector_modules(root, &macro_files);
+    }
+    let crates = ((uses_crate_scopes || uses_vector_arguments) && crate_scopes.has_bindings())
+        .then_some(crate_scopes);
     if included.is_empty() {
         return Some((included, crates));
     }
@@ -634,6 +645,20 @@ mod tests {
     }
 
     // ── derive_module_path ─────────────────────────────────────────────
+
+    #[test]
+    fn rust_optional_vectors_preserve_other_scopes_on_an_unparsed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.rs");
+        let opaque = dir.path().join("asset.rs");
+        std::fs::write(&main, "fn display() { let args = vec![1]; }").unwrap();
+        std::fs::write(&opaque, b"!\0").unwrap();
+        let (includes, scopes) = rust_source_scopes(dir.path(), &[main.clone(), opaque]).unwrap();
+        let scopes = scopes.unwrap();
+        assert!(includes.is_empty());
+        assert!(!scopes.standard_vector_scope(&main));
+        assert!(scopes.standard_map_scope(&main));
+    }
 
     #[test]
     fn rust_fixed_map_root_imports_have_a_bounded_proof() {

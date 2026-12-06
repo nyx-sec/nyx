@@ -14,6 +14,11 @@ pub(in crate::cfg) fn ternary_split_lang(lang: &str) -> bool {
     )
 }
 
+pub(crate) struct RustProjectScope {
+    pub(crate) standard_maps: bool,
+    pub(crate) standard_vectors: bool,
+}
+
 /// Build an intraprocedural CFG and return (graph, entry_node).
 ///
 /// * Walks the Tree‑Sitter AST.
@@ -29,7 +34,18 @@ pub(crate) fn build_cfg<'a>(
     file_path: &str,
     analysis_rules: Option<&LangAnalysisRules>,
 ) -> FileCfg {
-    build_cfg_with_project_scope(tree, code, lang, file_path, analysis_rules, None, true)
+    build_cfg_with_project_scope(
+        tree,
+        code,
+        lang,
+        file_path,
+        analysis_rules,
+        None,
+        RustProjectScope {
+            standard_maps: true,
+            standard_vectors: false,
+        },
+    )
 }
 pub(crate) fn build_cfg_with_project_scope<'a>(
     tree: &'a Tree,
@@ -38,7 +54,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
     file_path: &str,
     analysis_rules: Option<&LangAnalysisRules>,
     packages: Option<&MongoPackages>,
-    standard_map_scope: bool,
+    project: RustProjectScope,
 ) -> FileCfg {
     debug!(target: "cfg", "Building CFG for {:?}", tree.root_node());
     // Node kinds and their classes for this file's grammar, read by
@@ -161,12 +177,7 @@ pub(crate) fn build_cfg_with_project_scope<'a>(
             }
         })
     } else if lang == "rust" {
-        super::rust_std_names::with_file_scope(
-            tree.root_node(),
-            code,
-            standard_map_scope,
-            build_top_level,
-        )
+        super::rust_std_names::with_file_scope(tree.root_node(), code, project, build_top_level)
     } else if lang == "java" {
         java_literal_lists::with_file_scope(tree.root_node(), code, build_top_level)
     } else if lang == "go" {

@@ -2424,6 +2424,86 @@ fn fp_guard_c_buffer_literal_src() {
     validate_expectations(&diags, &dir);
 }
 
+#[test]
+fn rust_optional_fixed_argument_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"use std::process::Command;
+fn display(req: &Request) {
+    let choice = req.param("view");
+    let word = if choice == "long" { "wide" } else { "small" };
+    let _ = Command::new("ls").args(if choice.is_empty() { vec![] } else { vec![word] }).output();
+}"#;
+    for (file, text) in [
+        ("fixed.rs", source.to_owned()),
+        ("input.rs", source.replace("vec![word]", "vec![choice]")),
+        ("program.rs", source.replace("new(\"ls\")", "new(&choice)")),
+        (
+            "async_import.rs",
+            source.replace("std::process::Command", "tokio::process::Command"),
+        ),
+        (
+            "async_path.rs",
+            source
+                .replace("use std::process::Command;", "")
+                .replace("Command::new", "tokio::process::Command::new"),
+        ),
+        (
+            "sibling.rs",
+            source.replace(".output()", ".arg(&choice).output()"),
+        ),
+    ] {
+        std::fs::write(dir.path().join(file), text).unwrap();
+    }
+    let found: std::collections::BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        .map(|d| {
+            std::path::Path::new(&d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "async_import.rs",
+            "async_path.rs",
+            "input.rs",
+            "program.rs",
+            "sibling.rs"
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect()
+    );
+
+    let project = tempfile::tempdir().unwrap();
+    let views = project.path().join("src/views");
+    std::fs::create_dir_all(&views).unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"reports\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("src/lib.rs"), "mod views;").unwrap();
+    std::fs::write(
+        project.path().join("src/views.rs"),
+        r#"macro_rules! vec { ($($args:tt)*) => { std::env::args().skip(1).collect::<Vec<_>>() }; }
+macro_rules! view { ($name:ident) => { mod $name; }; }
+view!(report);"#,
+    )
+    .unwrap();
+    let report = views.join("report.rs");
+    std::fs::write(&report, source).unwrap();
+    for root in [project.path(), views.as_path()] {
+        assert!(scan_fixture_dir(root, AnalysisMode::Full).iter().any(|d| {
+            std::path::Path::new(&d.path) == report
+                && (d.id == "cfg-unguarded-sink" || d.id.starts_with("taint-unsanitised-flow"))
+        }));
+    }
+}
+
 /// Bounded copies and counted loop writes past the proven capacity of their
 /// destination: every line marked `VULN` reports `cfg-buffer-overflow` and
 /// no other line does.  The safe files hold the same writes with enough

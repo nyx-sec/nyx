@@ -25,11 +25,71 @@ impl Prelude {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct RustCrateScopes {
     roots: BTreeMap<PathBuf, BTreeMap<PathBuf, Prelude>>,
+    uncertain_vector_modules: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
 impl RustCrateScopes {
+    pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) {
+        // Scanning only a package's subtree can omit its macro imports and
+        // declaring modules. This also applies to loose Rust module trees.
+        if root.ancestors().skip(1).any(|dir| {
+            ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
+                .iter()
+                .any(|name| dir.join(name).is_file())
+        }) {
+            self.uncertain_vector_modules.insert(root.to_owned());
+        }
+        for file in files {
+            if self.uncertain_vector_modules.contains(root) {
+                break;
+            }
+            let checked = std::fs::read(file)
+                .ok()
+                .and_then(|bytes| self.record_vector_modules(root, file, &bytes));
+            if checked.is_none() {
+                self.uncertain_vector_modules.insert(root.to_owned());
+                break;
+            }
+        }
+    }
+
+    fn record_vector_modules(&mut self, root: &Path, file: &Path, bytes: &[u8]) -> Option<()> {
+        let dir = file.parent()?;
+        let tree = crate::ast::rust_include_tree(bytes, file, root)?;
+        let tree = tree.root_node();
+        let mut external_module = false;
+        let mut opaque = tree.has_error();
+        let mut redirect = false;
+        let mut pending = vec![tree];
+        while let Some(node) = pending.pop() {
+            match node.kind() {
+                "mod_item" => external_module |= node.child_by_field_name("body").is_none(),
+                "macro_definition" | "macro_invocation" => opaque = true,
+                "source_file" | "declaration_list" if has_item_macro(node) => {
+                    // An item macro can emit a module declaration with a path
+                    // attribute. Its target may lie outside this directory.
+                    self.uncertain_vector_modules.insert(root.to_owned());
+                    return Some(());
+                }
+                "attribute_item" | "inner_attribute_item" => {
+                    opaque = true;
+                    redirect |= node
+                        .utf8_text(bytes)
+                        .is_ok_and(|attr| attr.contains("path"));
+                }
+                _ => {}
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        if external_module && opaque {
+            self.uncertain_vector_modules
+                .insert(if redirect { root } else { dir }.to_owned());
+        }
+        Some(())
+    }
+
     pub(crate) fn record(
         &mut self,
         scan_root: &Path,
@@ -146,13 +206,21 @@ impl RustCrateScopes {
     }
 
     pub(crate) fn has_bindings(&self) -> bool {
-        !self.roots.is_empty()
+        !self.uncertain_vector_modules.is_empty()
+            || !self.roots.is_empty()
             || self.dependencies.values().any(|deps| !deps.is_empty())
             || self.map_root_scopes.values().any(|standard| !standard)
     }
 
     pub(crate) fn fingerprint(&self) -> u64 {
         crate::summary::deps::fp_value(self)
+    }
+
+    pub(crate) fn standard_vector_scope(&self, file: &Path) -> bool {
+        !file
+            .ancestors()
+            .any(|p| self.uncertain_vector_modules.contains(p))
+            && self.standard_crate(file, "std") != Some(false)
     }
 
     pub(crate) fn dependency(&self, file: &Path, name: &str) -> bool {
