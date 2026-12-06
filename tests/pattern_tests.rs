@@ -2408,3 +2408,66 @@ fn rust_box_borrow_checks_each_access_to_the_released_allocation() {
         .count();
     assert_eq!(count, if cfg!(feature = "dynamic") { 0 } else { 2 });
 }
+
+#[test]
+fn rust_box_borrow_tracks_redirected_modules_from_their_crate() {
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("store");
+    let shared = root.path().join("shared");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname='store'\nversion='0.0.1'\nedition='2015'\n[lib]\npath='lib.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("std.rs"), "extern crate std as actual; pub use self::actual::{boxed,ptr}; pub mod mem { pub use super::actual::mem::forget as drop; }").unwrap();
+    std::fs::write(shared.join("bridge.rs"), "#[path=\"leaf.rs\"] mod leaf;").unwrap();
+    let client = "use std::{boxed::Box,mem,ptr};
+        fn inspect(value: u32) { let mut item = Box::new(9u32);
+        let raw = &mut *item as *mut u32; mem::drop(item); unsafe { ptr::write(raw,value); } }";
+    for name in ["leaf.rs", "neighbor.rs"] {
+        std::fs::write(shared.join(name), client).unwrap();
+    }
+    let mut cfg = common::test_config(nyx_scanner::utils::config::AnalysisMode::Ast);
+    cfg.scanner.verify = false;
+    for (prefix, attribute, expected) in [
+        (
+            "",
+            "#[path=\"../shared/bridge.rs\"]",
+            vec!["leaf.rs", "neighbor.rs"],
+        ),
+        (
+            "#![no_std]\nmod std;",
+            "#[path=\"../shared/bridge.rs\"]",
+            vec!["neighbor.rs"],
+        ),
+        (
+            "#![no_std]\nmod std;",
+            "#[cfg_attr(all(), path=\"../shared/bridge.rs\")]",
+            vec!["neighbor.rs"],
+        ),
+    ] {
+        std::fs::write(
+            package.join("lib.rs"),
+            format!("{prefix}\n{attribute} mod bridge;"),
+        )
+        .unwrap();
+        let findings = nyx_scanner::scan_no_index(root.path(), &cfg).unwrap();
+        let mut names: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id == "rs.memory.dropped_box_borrow")
+            .map(|f| Path::new(&f.path).file_name().unwrap().to_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            if cfg!(feature = "dynamic") {
+                vec![]
+            } else {
+                expected
+            },
+            "{prefix} {attribute}"
+        );
+    }
+}

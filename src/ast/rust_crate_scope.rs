@@ -1,4 +1,7 @@
 //! Crate-root extern names and Cargo dependency aliases.
+#[cfg(not(feature = "dynamic"))]
+#[path = "rust_borrow_modules.rs"]
+mod borrow_modules;
 use crate::patterns::rust::{conditional_item, has_item_macro, name_field};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -29,6 +32,8 @@ pub struct RustCrateScopes {
     #[cfg(not(feature = "dynamic"))]
     partial_borrow_root: bool,
     #[cfg(not(feature = "dynamic"))]
+    relocated_borrow_files: BTreeSet<PathBuf>,
+    #[cfg(not(feature = "dynamic"))]
     #[serde(skip)]
     explicit_targets: BTreeSet<PathBuf>,
     dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -45,13 +50,26 @@ fn partial_rust_tree(root: &Path) -> bool {
 
 impl RustCrateScopes {
     #[cfg(not(feature = "dynamic"))]
-    pub(crate) fn check_borrow_root(&mut self, root: &Path) {
+    pub(crate) fn check_borrow_root(
+        &mut self,
+        root: &Path,
+        files: &[PathBuf],
+        redirects: &[&PathBuf],
+    ) {
         self.partial_borrow_root = partial_rust_tree(root);
+        if !self.partial_borrow_root {
+            match borrow_modules::relocated(self, root, files, redirects) {
+                Some(relocated) => self.relocated_borrow_files = relocated,
+                None => self.partial_borrow_root = true,
+            }
+        }
     }
 
     #[cfg(not(feature = "dynamic"))]
     pub(crate) fn standard_borrow_scope(&self, file: &Path) -> bool {
-        !self.partial_borrow_root && self.standard_map_scope(file)
+        !self.partial_borrow_root
+            && !self.relocated_borrow_files.contains(file)
+            && self.standard_map_scope(file)
     }
 
     pub(crate) fn collect_vector_modules(&mut self, root: &Path, files: &[&PathBuf]) {
