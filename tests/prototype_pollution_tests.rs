@@ -372,3 +372,101 @@ fn inherited_selection_keeps_the_key_and_the_written_receiver_distinct() {
         );
     }
 }
+
+#[test]
+fn selected_record_requires_a_native_query_value_at_the_read() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    let template = r#"export function update() {
+    const qs = new URLSearchParams(window.location.search);
+    const key = qs.get('q');
+    const table = { home: {} };
+    const selected = table[key];
+    selected.color = 'blue';
+    return table;
+}"#;
+    let query = "window.location.search";
+    for (original, replacement, expected) in [
+        (query, "window.location.search ? 'q=home' : 'q=info'", false),
+        (query, "{ q: 'home', other: window.location.search }", false),
+        ("qs.get('q')", "qs.get()", false),
+        ("update()", "update(window)", false),
+        (
+            "const qs",
+            "const window = { location: { search: 'q=home' } }; const qs",
+            false,
+        ),
+        (
+            "export function",
+            "Object.getPrototypeOf(new URLSearchParams()).get = () => 'home'; export function",
+            false,
+        ),
+        (
+            "export function",
+            "function test(URLSearchParams) { return URLSearchParams; } export function",
+            true,
+        ),
+        (
+            "return table",
+            "function test(qs) { return qs; } return table",
+            true,
+        ),
+        ("return table", "qs.set('q', 'home'); return table", true),
+        (
+            "const qs = new URLSearchParams(window.location.search)",
+            "const search = window.location.search; const qs = new URLSearchParams(search)",
+            true,
+        ),
+        (
+            "const key = qs.get('q')",
+            "const field = 'q'; const key = qs.get(field)",
+            true,
+        ),
+        (
+            "selected.color = 'blue'",
+            "selected.color = Object.freeze(selected)",
+            false,
+        ),
+    ] {
+        let source = template.replace(original, replacement);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("theme.js"), source).unwrap();
+        let findings = common::scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.line == 6 && f.id.starts_with("taint-prototype-pollution")),
+            expected && !cfg!(feature = "dynamic"),
+            "{replacement}: {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn selected_record_preserves_the_query_requirement_at_a_local_call() {
+    use nyx_scanner::utils::config::AnalysisMode;
+    for (source, expected) in [
+        ("window.location.search", true),
+        ("window.location.search ? 'q=home' : 'q=archive'", false),
+    ] {
+        let js = format!(
+            "function update(raw) {{
+    const params = new URLSearchParams(raw);
+    const key = params.get('q');
+    const sections = {{home: {{}}}};
+    const selected = sections[key];
+    selected.tint = 'blue';
+}}
+update({source});"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings.js"), js).unwrap();
+        let findings = common::scan_fixture_dir(dir.path(), AnalysisMode::Full);
+        assert_eq!(
+            findings
+                .iter()
+                .any(|f| f.line == 8 && f.id.starts_with("taint-prototype-pollution")),
+            expected && !cfg!(feature = "dynamic"),
+            "{source}: {findings:#?}"
+        );
+    }
+}

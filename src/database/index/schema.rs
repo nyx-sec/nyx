@@ -368,8 +368,9 @@ pub(super) const SCHEMA: &str = r#"
 /// * `17` (static-only builds), re-extract TypeScript constructor field and provider metadata.
 /// * `18` (static-only builds), retain physical package sink paths and refresh property-key summaries.
 /// * `19` (static-only builds), rebuild property-write summaries for inherited receivers.
+/// * `20` (static-only builds), refresh query provenance in property-write summaries.
 pub const SCHEMA_VERSION: &str = if cfg!(feature = "dynamic") {
     "11"
 } else {
-    "19"
+    "20"
 };
