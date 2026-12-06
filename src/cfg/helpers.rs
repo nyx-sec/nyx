@@ -2486,6 +2486,37 @@ fn js_callback_value_is_discarded(args: Node, callback: Node, code: &[u8]) -> bo
             })
 }
 
+/// A registration may pass values through these explicit or implicit inputs.
+pub(super) fn js_callback_may_read_arguments(callback: Node, code: &[u8]) -> bool {
+    callback.child_by_field_name("parameter").is_some()
+        || callback
+            .child_by_field_name("parameters")
+            .is_some_and(|params| {
+                params
+                    .named_children(&mut params.walk())
+                    .any(|n| !n.is_extra())
+            })
+        || callback.child_by_field_name("body").is_some_and(|body| {
+            crate::cfg::js_host_guard::descendants(body).any(|node| {
+                node.fkind() == "this"
+                    || (node.fkind() == "identifier" && node_str(node, code) == Some("arguments"))
+            })
+        })
+}
+
+/// Passing the header collection or placing it in a record reads the property.
+pub(super) fn js_header_collection_read(member: Node, label: DataLabel, code: &[u8]) -> bool {
+    label == DataLabel::Sink(Cap::HEADER_INJECTION)
+        && member
+            .child_by_field_name("property")
+            .and_then(|p| node_str(p, code))
+            .is_some_and(|name| name.eq_ignore_ascii_case("headers"))
+        && member.parent().is_some_and(|p| {
+            matches!(p.fkind(), "arguments" | "array" | "return_statement")
+                || p.child_by_field_name("value") == Some(member) && p.fkind() == "pair"
+        })
+}
+
 /// A callback that returns one member directly, with or without an explicit return.
 pub(super) fn js_callback_returned_member(callback: Node) -> Option<Node> {
     let callback = unwrap_ts_expression_wrappers(callback);

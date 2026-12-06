@@ -707,6 +707,7 @@ pub(in crate::cfg) fn push_node<'a>(
     // found inside the node rather than the node's own callee.
     let mut text_from_member_label = false;
     let mut member_sink_in_callback = false;
+    let mut callback_input_sink = None;
 
     // For declarations/assignments whose RHS is a member expression (not a call),
     // try to classify the member expression text as a source.
@@ -768,10 +769,20 @@ pub(in crate::cfg) fn push_node<'a>(
         // and that unrelated `'ok'` literal then masqueraded as a constant
         // payload and suppressed a real SSRF finding.
         if hoisted_is_sink {
-            member_sink_in_callback = matches!(lang, "javascript" | "typescript" | "tsx")
-                && std::iter::successors(member.parent(), |node| node.parent())
+            let callback = if crate::cfg::lower::stores::is_js_ts_lang(lang) {
+                std::iter::successors(member.parent(), |node| node.parent())
                     .take_while(|node| node.id() != ast.id())
-                    .any(|node| lookup_node(lang, node) == Kind::Function);
+                    .find(|node| lookup_node(lang, *node) == Kind::Function)
+            } else {
+                None
+            };
+            member_sink_in_callback = callback.is_some();
+            if let Some(callback) = callback
+                && helpers::js_callback_may_read_arguments(callback, code)
+                && !helpers::js_header_collection_read(member, found, code)
+            {
+                callback_input_sink = Some(found);
+            }
             if let Some(inner) = first_callback_sink_call(ast, lang, code, extra) {
                 hoisted_sink = Some(Box::new(compute_hoisted_sink(inner, lang, code)));
             }
@@ -1592,6 +1603,17 @@ pub(in crate::cfg) fn push_node<'a>(
                 }
             }
         }
+    }
+
+    // An opaque registration can supply its inputs to a callback parameter.
+    // Keep that possible flow when the registration has no sink of its own.
+    if let Some(sink) = callback_input_sink
+        && gate_filters.is_empty()
+        && !labels
+            .iter()
+            .any(|label| matches!(label, DataLabel::Sink(_)))
+    {
+        labels.push(sink);
     }
 
     // A Go sink nested in an argument reads only its own payload arguments:

@@ -261,3 +261,40 @@ fn callback_registration_reports_a_captured_destination_once() {
         assert_eq!(sites, [(2, 36)], "{ext}");
     }
 }
+
+#[test]
+fn callback_receiving_the_registered_value_keeps_its_sink() {
+    let source = r#"const app = require('express')();
+DEFINITION
+function show(req, res) {
+    const destination = req.query.destination;
+    register(destination, value => {
+        const next = value;
+        res.redirect(next);
+    });
+}
+app.get('/record', show);
+"#;
+    let mut config = common::test_config(AnalysisMode::Full);
+    config.scanner.verify = false;
+    for ext in ["js", "ts"] {
+        for definition in [
+            "function register(value, cb) { const run = cb; run(value); }",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(format!("route.{ext}")),
+                source.replace("DEFINITION", definition),
+            )
+            .unwrap();
+            let findings = nyx_scanner::scan_no_index(dir.path(), &config).unwrap();
+            assert!(
+                findings.iter().any(
+                    |f| f.id.starts_with("taint-open-redirect") && (f.line == 5 || f.line == 7)
+                ),
+                "{ext}: {definition}: {findings:?}"
+            );
+        }
+    }
+}
