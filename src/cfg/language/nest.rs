@@ -246,6 +246,73 @@ fn response_header(decorators: &[(&str, Node)], name: &str, code: &[u8]) -> Opti
     Some(value)
 }
 
+fn reads_http_metadata(binding: Node, request: bool, code: &[u8]) -> bool {
+    let Some(member) = binding.parent().filter(|node| {
+        node.fkind() == "member_expression" && node.child_by_field_name("object") == Some(binding)
+    }) else {
+        return false;
+    };
+    let scalars: &[&str] = if request {
+        &[
+            "path",
+            "url",
+            "originalUrl",
+            "baseUrl",
+            "method",
+            "protocol",
+            "hostname",
+            "ip",
+            "secure",
+            "xhr",
+        ]
+    } else {
+        &[
+            "statusCode",
+            "statusMessage",
+            "headersSent",
+            "writableEnded",
+        ]
+    };
+    member
+        .child_by_field_name("property")
+        .and_then(|key| node_str(key, code))
+        .is_some_and(|property| scalars.contains(&property))
+        && member.parent().is_some_and(|parent| {
+            matches!(
+                parent.fkind(),
+                "template_substitution"
+                    | "binary_expression"
+                    | "ternary_expression"
+                    | "arguments"
+                    | "return_statement"
+            )
+        })
+}
+
+fn response_binding_is_passive(
+    param: Node,
+    params: Node,
+    method: Node,
+    request: bool,
+    code: &[u8],
+) -> bool {
+    let (Some(binding), Some(body)) = (
+        param.child_by_field_name("pattern"),
+        method.child_by_field_name("body"),
+    ) else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    let defaults = params
+        .named_children(&mut cursor)
+        .filter_map(|p| p.child_by_field_name("value"));
+    std::iter::once(body).chain(defaults).all(|scope| {
+        literals::js_binding_reads_match(binding, scope, code, |node| {
+            reads_http_metadata(node, request, code)
+        })
+    })
+}
+
 fn uses_managed_response(
     method: Node,
     route: &NestRoute<'_, '_>,
@@ -277,22 +344,18 @@ fn uses_managed_response(
                                 if name == "Next" {
                                     return true;
                                 }
-                                match name {
+                                let request = match name {
                                     "Res" | "Response" if !response_passthrough(call, code) => {
                                         return true;
                                     }
-                                    "Req" | "Request" if implicit_body => {}
-                                    "Res" | "Response" => {}
+                                    "Req" | "Request" if implicit_body => true,
+                                    "Res" | "Response" => false,
                                     _ => return false,
-                                }
+                                };
                                 // These bindings expose the response and can change its headers.
                                 check_headers
-                                    && !param.child_by_field_name("pattern").is_some_and(
-                                        |binding| {
-                                            method.child_by_field_name("body").is_some_and(|body| {
-                                                literals::js_has_single_read(binding, body, code)
-                                            })
-                                        },
+                                    && !response_binding_is_passive(
+                                        param, params, method, request, code,
                                     )
                             },
                         )

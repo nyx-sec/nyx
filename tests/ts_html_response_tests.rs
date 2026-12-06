@@ -188,6 +188,10 @@ class Fixed { intercept() { return 'constant'; } }
     @Get() @Header('Content-Type','text/html') initialized(@Query('q') text: string, _ = (text = 'fixed')) { return `${text || 'none'}`; }
     @Get() @Header('Content-Type','text/html') recordString(@Query() query: object) { return `Page ${query || 'none'}`; }
     @Get() @Header('Content-Type','text/html') recordFields(@Query() query: object) { return { data: query || 'none' }; } // html sink
+    @Get() @Header('Content-Type','text/html') status(@Query('q') text: string, @Res({passthrough:true}) response: any) { return `Status ${response.statusCode}: ${text || 'none'}`; } // html sink
+    @Get() @Header('Content-Type','text/html') path(@Query('q') text: string, @Req() request: any) { return `${request.path ? 'Path' : 'Page'}: ${text ?? 'none'}`; } // html sink
+    @Get() @Header('Content-Type','text/html') empty(@Query('q') text: string, @Res({passthrough:true}) response: any) { return `${(response.statusCode = 204)}${text ?? 'none'}`; }
+    @Get() @Header('Content-Type','text/html') defaultHeader(@Query('q') text: string, @Req() request: any, _ = request.res.type('text/plain')) { return `Page ${text ?? 'none'}`; }
 }
 "#;
     assert_nest_sink_lines(source, Cap::HTML_ESCAPE, "// html sink");

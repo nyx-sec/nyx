@@ -165,6 +165,15 @@ fn binding_used_only_at(read: Node, declaration: Option<Node>, scope: Node, code
 }
 
 fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -> bool {
+    js_binding_reads_match(read, scope, code, |node| other_uses.contains(&node))
+}
+
+pub(in crate::cfg) fn js_binding_reads_match(
+    read: Node,
+    scope: Node,
+    code: &[u8],
+    accepts: impl Fn(Node) -> bool,
+) -> bool {
     if read.fkind() != "identifier" {
         return false;
     }
@@ -188,7 +197,7 @@ fn binding_uses_are(read: Node, other_uses: &[Node], scope: Node, code: &[u8]) -
             // An escape can spell the same binding or a direct eval.
             if spelling.contains('\\')
                 || node.fkind() == "identifier" && spelling == "eval"
-                || spelling == name && node != read && !other_uses.contains(&node)
+                || spelling == name && node != read && !accepts(node)
             {
                 return false;
             }
