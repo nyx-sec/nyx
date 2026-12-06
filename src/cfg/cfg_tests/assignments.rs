@@ -1579,6 +1579,8 @@ fn php_concatenation_keeps_only_string_operands() {
         ("($value ? 'visible' : $value)", true),
         ("($value ?: 'hidden')", true),
         ("($value ? 'on' : 'off') . $value", true),
+        ("($value ? 'on' : 'off') . $copy", true),
+        ("$options['shade'] . ($value ? 'on' : 'off')", true),
         ("$value . ($value ? 'on' : 'off')", true),
         (r#"($value ? "note $value" : 'hidden')"#, true),
         ("($flag ? 'visible' $value : 'hidden')", true),

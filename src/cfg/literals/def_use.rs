@@ -29,8 +29,8 @@ fn rmw_def_use(rmw: &RmwAssign, code: &[u8]) -> (Option<String>, Vec<String>) {
     (defs, uses)
 }
 
-/// A PHP concatenation takes its bytes from its operands. A plain variable
-/// selecting between two literal strings contributes no bytes itself.
+/// A bare PHP variable selecting literal strings contributes no bytes. Keep all
+/// reads when another operand uses a variable that could alias the selector.
 fn assignment_value_uses(
     rhs: Node,
     lang: &str,
@@ -50,6 +50,9 @@ fn assignment_value_uses(
         collect_idents_with_paths(rhs, code, idents, paths);
         return;
     }
+    let initial_idents = idents.len();
+    let initial_paths = paths.len();
+    let mut skipped_selector = false;
     let mut pending: SmallVec<[Node; 8]> = smallvec::smallvec![rhs];
     while let Some(operand) = pending.pop() {
         let node = crate::cfg::conditions::unwrap_parens(operand);
@@ -69,9 +72,15 @@ fn assignment_value_uses(
                 arm.fkind() == "string" && super::constant_values::is_syntactic_literal(*arm, code)
             })
         {
+            skipped_selector = true;
             continue;
         }
         collect_idents_with_paths(node, code, idents, paths);
+    }
+    if skipped_selector && (idents.len() != initial_idents || paths.len() != initial_paths) {
+        idents.truncate(initial_idents);
+        paths.truncate(initial_paths);
+        collect_idents_with_paths(rhs, code, idents, paths);
     }
 }
 
