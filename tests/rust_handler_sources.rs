@@ -1313,6 +1313,30 @@ impl DeskResponse {
             ),
         ),
         (
+            "explicit_tail",
+            format!(
+                "if true || input.owner == input.viewer {{ return {accepted}; }} return {rejected};"
+            ),
+        ),
+        (
+            "nested_values",
+            format!(
+                "{{ {{ if (input.owner == input.viewer) || true {{ {{ {accepted} }} }} else {{ {{ {rejected} }} }} }} }}"
+            ),
+        ),
+        (
+            "operand_return",
+            format!(
+                "if ({{ return {rejected}; input }}).owner == input.viewer || true {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
+            "skipped_operand",
+            format!(
+                "if true || ({{ return {rejected}; input }}).owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"
+            ),
+        ),
+        (
             "normal",
             format!("if input.owner == input.viewer {{ {accepted} }} else {{ {rejected} }}"),
         ),
@@ -1358,7 +1382,71 @@ impl DeskResponse {
     let expected = if cfg!(feature = "dynamic") {
         BTreeSet::new()
     } else {
-        BTreeSet::from(["early".into(), "deny_first".into()])
+        BTreeSet::from([
+            "early".into(),
+            "deny_first".into(),
+            "explicit_tail".into(),
+            "nested_values".into(),
+            "skipped_operand".into(),
+        ])
     };
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn unreachable_denial_uses_the_declared_response_module_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname='records'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    let response = r#"pub struct RouteReply { status: u16, body: String }
+impl RouteReply {
+    pub fn yes(s: &str) -> Self { Self { status: 200, body: s.to_owned() } }
+    pub fn no(s: &str) -> Self { Self { status: 401, body: s.to_owned() } }
+}"#;
+    let handler = r#"pub fn choose(a: u32, b: u32) -> RouteReply {
+    if a == b || true { RouteReply::yes("here") } else { RouteReply::no("closed") }
+}"#;
+    let contract = "pub trait Make { fn yes(s: &str) -> Self; fn no(s: &str) -> Self; }";
+    std::fs::write(
+        src.join("lib.rs"),
+        "mod active; mod ordinary; mod generic; #[cfg(any())] mod omitted;",
+    )
+    .unwrap();
+    for (name, decision) in [
+        ("active", handler.to_string()),
+        ("ordinary", handler.replace("fn choose(", "fn choose<T>(")),
+        (
+            "generic",
+            handler.replace("fn choose(", "fn choose<r#RouteReply: Make>("),
+        ),
+        ("omitted", handler.to_string()),
+        ("unreferenced", handler.to_string()),
+    ] {
+        std::fs::write(
+            src.join(format!("{name}.rs")),
+            format!("{response}\n{contract}\n{decision}"),
+        )
+        .unwrap();
+    }
+    let paths: BTreeSet<_> = scan_fixture_dir(dir.path(), AnalysisMode::Full)
+        .into_iter()
+        .filter(|d| d.id == "rs.auth.unreachable_denial")
+        .map(|d| {
+            std::path::PathBuf::from(d.path)
+                .file_name()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let expected = if cfg!(feature = "dynamic") {
+        BTreeSet::new()
+    } else {
+        BTreeSet::from(["active.rs".into(), "ordinary.rs".into()])
+    };
+    assert_eq!(paths, expected);
 }

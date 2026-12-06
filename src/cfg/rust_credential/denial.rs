@@ -24,13 +24,27 @@ fn outcome<'a>(cond: Node<'a>, code: &[u8]) -> Option<(bool, Node<'a>)> {
             && ["left", "right"].iter().all(|field| {
                 test.child_by_field_name(field)
                     .and_then(ungroup)
-                    .is_some_and(|n| matches!(n.kind(), "identifier" | "field_expression"))
+                    .is_some_and(|n| {
+                        matches!(n.kind(), "identifier" | "field_expression")
+                            && (value == left
+                                || field_root(n).is_some_and(|n| n.kind() == "identifier"))
+                    })
             })
         {
             return Some((result, value));
         }
     }
     None
+}
+
+fn field_root(mut node: Node) -> Option<Node> {
+    loop {
+        node = ungroup(node)?;
+        if node.kind() != "field_expression" {
+            return Some(node);
+        }
+        node = node.child_by_field_name("value")?;
+    }
 }
 
 fn ungroup(mut node: Node) -> Option<Node> {
@@ -43,27 +57,31 @@ fn ungroup(mut node: Node) -> Option<Node> {
 /// Restrict responses to direct constructors with inert arguments. An inner
 /// return or a macro in the argument could prevent that response from being made.
 fn direct_response(tail: Node, function: Node, code: &[u8]) -> Option<StringAccessor> {
-    let (arg, ctor) = super::super::rust_returned_text::returned_value(tail, function, code)?;
-    let mut value = arg;
-    while value.kind() == "field_expression" {
-        value = value.child_by_field_name("value")?;
-    }
+    let (arg, ctor) =
+        super::super::rust_returned_text::returned_value(branch_of(tail)?, function, code)?;
     matches!(
-        value.kind(),
+        field_root(arg)?.kind(),
         "identifier" | "string_literal" | "raw_string_literal"
     )
     .then_some(())?;
     ctor
 }
 
-fn branch_of(n: Node) -> Option<Node> {
-    if n.kind() == "expression_statement" {
-        if n.children(&mut n.walk()).any(|c| c.kind() == ";") {
-            return None;
+fn branch_of(mut n: Node) -> Option<Node> {
+    loop {
+        match n.kind() {
+            "expression_statement" => {
+                let inner = one(n)?;
+                if inner.kind() != "return_expression"
+                    && n.children(&mut n.walk()).any(|c| c.kind() == ";")
+                {
+                    return None;
+                }
+                n = inner;
+            }
+            "block" | "parenthesized_expression" => n = one(n)?,
+            _ => return Some(n),
         }
-        one(n)
-    } else {
-        Some(n)
     }
 }
 
@@ -72,7 +90,9 @@ pub(super) fn candidate(
     code: &[u8],
     helpers: &Helpers<impl FnOnce() -> HashMap<String, Helper>>,
 ) -> Option<Comparison> {
-    if has_uncertain_attribute(function, code) {
+    if has_uncertain_attribute(function, code)
+        || crate::rust_resolve::uncertain_module_body(function.parent()?, code)
+    {
         return None;
     }
     let body = function.child_by_field_name("body")?;
@@ -94,11 +114,7 @@ pub(super) fn candidate(
             return None;
         }
         let then = one(guard.child_by_field_name("consequence")?)?;
-        let expr = if then.kind() == "expression_statement" {
-            one(then)?
-        } else {
-            then
-        };
+        let expr = branch_of(then)?;
         if expr.kind() != "return_expression" {
             return None;
         }
@@ -116,6 +132,7 @@ pub(super) fn candidate(
     let denied = direct_response(denied, function, code)?;
     let accepted = direct_response(accepted, function, code)?;
     if !super::super::rust_request::is_handler_response_type(function, &denied.receiver_type)
+        || super::super::rust_request::type_parameter_shadows(function, &denied.receiver_type, code)
         || accepted.receiver_type != denied.receiver_type
     {
         return None;

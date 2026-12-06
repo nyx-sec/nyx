@@ -33,8 +33,12 @@ pub(super) fn method_role(
     string: bool,
     status: Option<u16>,
 ) -> Option<ResponseOrHeader> {
+    let methods = function.parent()?;
+    let implementation = methods.parent()?;
     if has_uncertain_attribute(function, code)
-        || has_uncertain_attribute(function.parent()?.parent()?, code)
+        || has_uncertain_attribute(implementation, code)
+        || crate::rust_resolve::uncertain_module_body(methods, code)
+        || crate::rust_resolve::uncertain_module_body(implementation.parent()?, code)
     {
         return None;
     }
@@ -164,6 +168,12 @@ impl Comparison {
             {
                 return None;
             }
+            if module.is_some() && matches!(self.decision, Decision::UnreachableDenial) {
+                let path = scan_root?.join(key.namespace.strip_prefix(package)?);
+                if !crate::ast::unambiguous_response_module(&path, scan_root) {
+                    return None;
+                }
+            }
             globals
                 .get_body_shape(key)?
                 .node_meta
@@ -173,7 +183,7 @@ impl Comparison {
         };
         let source_confirmed = match &self.decision {
             Decision::Credential(accessor) => role(accessor) == Some(ResponseOrHeader::KeyedHeader),
-            Decision::UnreachableDenial => true,
+            Decision::UnreachableDenial => crate::ast::unambiguous_response_module(file, scan_root),
         };
         source_confirmed
             && role(&self.denied) == Some(ResponseOrHeader::Denial)

@@ -40,11 +40,16 @@ pub struct RustCrateScopes {
     map_root_scopes: BTreeMap<PathBuf, bool>,
 }
 
-fn partial_rust_tree(root: &Path) -> bool {
+pub(super) fn partial_rust_tree(root: &Path) -> bool {
     root.ancestors().skip(1).any(|dir| {
         ["Cargo.toml", "lib.rs", "main.rs", "mod.rs"]
             .iter()
-            .any(|name| dir.join(name).is_file())
+            .any(|name| {
+                let path = dir.join(name);
+                let found = path.is_file();
+                crate::summary::deps::note_is_file(&path, found);
+                found
+            })
     })
 }
 
